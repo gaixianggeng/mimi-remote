@@ -1,0 +1,1240 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
+import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
+import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { errorText, logger } from "../util/logging.ts";
+import type { AcpClient } from "../acp/client.ts";
+import type {
+  AcpAvailableCommand,
+  AcpPromptResult,
+  AcpRequestPermissionParams,
+  AcpRequestPermissionResult,
+  AcpSessionOpenResult,
+  AcpSessionUpdate,
+} from "../acp/types.ts";
+import { updatesToTurns } from "../agy/history.ts";
+import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
+import type { PersistedToolMapping } from "../agy/overlay.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { parseAgyChildToolCallId, type SwarmSnapshot } from "../agy/swarm.ts";
+import {
+  detectExternalConcurrentWrite,
+  type ExternalWriteBaseline,
+  type OwnTurnTranscriptWatermark,
+  type TranscriptActivityInfo,
+  type TranscriptSnapshotResult,
+  type TranscriptTurnSnapshot,
+} from "../agy/transcript.ts";
+import { desktopOwnerSummary } from "../handlers/threads.ts";
+import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
+import { transcriptRevisionOf } from "./externalWatcher.ts";
+import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
+import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
+import { toAcpPromptBlocks } from "./userInput.ts";
+
+export const EXTERNAL_WRITE_CONFLICT_MESSAGE =
+  "Another Antigravity process on this computer wrote to this session; this turn and any pending approval were stopped to avoid conflicting changes. Refresh to view the latest messages.";
+
+export const EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE =
+  "Could not verify whether another Antigravity process modified this session before applying your approval; the approval was cancelled to protect session state. Refresh to view the latest messages.";
+
+type ExternalWriteCheckResult = "ok" | "conflict" | "unknown";
+
+interface PendingApprovalState {
+  requestKey: string;
+  turn: LiveTurn | undefined;
+  abortController: AbortController;
+  baseline?: ExternalWriteBaseline;
+}
+
+function normalizeTranscriptInspection(
+  raw: TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined,
+): TranscriptSnapshotResult {
+  if (raw === undefined) {
+    return { kind: "missing" };
+  }
+  if ("kind" in raw && (raw.kind === "present" || raw.kind === "missing" || raw.kind === "error")) {
+    return raw;
+  }
+  return { kind: "present", snapshot: raw as TranscriptTurnSnapshot };
+}
+
+const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
+const INTERRUPT_GRACE_MS = 3_000;
+const SWARM_BACKGROUND_POLL_MS = 1_500;
+const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
+
+export interface RuntimeHost {
+  swarmRoster?(sessionId: string, appDataDirName?: string): Promise<SwarmSnapshot>;
+  swarmClock?: { now(): number; pause(signal: AbortSignal): Promise<void> };
+  publish(threadId: string, method: string, params: Record<string, unknown>): void;
+  request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
+  acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
+  releaseClient?(client: AcpClient, appDataDirName?: string): void;
+  retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
+  idleCloseMs: number;
+  externalWritePollMs?: number;
+  onSessionOpen?(openResult: AcpSessionOpenResult): void;
+  onAvailableCommands?(cwd: string, commands: AcpAvailableCommand[]): void;
+  onTitleUpdated?(threadId: string, title: string): void;
+  onOwnTurnWatermark?(threadId: string, watermark: OwnTurnTranscriptWatermark | null): void;
+  onTurnPersisted?(
+    threadId: string,
+    patch: {
+      preview?: string;
+      updatedAt?: number;
+      turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      turnAttemptUpdate?: {
+        attemptId: string;
+        turnId: string;
+        promptText?: string;
+        promptHash?: string;
+        promptTruncated?: boolean;
+        clientId?: string;
+        afterPersistedTurnCount?: number;
+        status: "completed" | "failed" | "interrupted";
+        error?: string | null;
+        persisted?: boolean;
+        nativeUserStepIndex?: number;
+        startedAtMs?: number;
+        completedAtMs?: number;
+        syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
+      };
+      toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
+      ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
+    },
+  ): void;
+  reserveTurnAttempt?(
+    threadId: string,
+    info: {
+      minTurnOrdinal: number;
+      afterPersistedTurnCount: number;
+      promptText: string;
+      promptHash?: string;
+      promptTruncated?: boolean;
+      clientId?: string;
+      startedAtMs?: number;
+    },
+  ): Promise<{ turnId: string; attemptId: string }>;
+  projectReplay?(threadId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins };
+  existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
+  existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
+  recordTurnClientId?(turnId: string, clientId: string): void;
+  inspectTranscriptState?(threadId: string): Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
+  externalActivity?(threadId: string, options?: { bypassProcessCache?: boolean }): Promise<TranscriptActivityInfo | undefined>;
+  onExternalActivityObserved?(threadId: string, info: TranscriptActivityInfo): void;
+  onOwnTurnSettled?(threadId: string): void;
+}
+
+export interface TurnStartRequest {
+  input: UserInput[];
+  clientUserMessageId: string | null;
+  settings: Partial<AgyRunSettings>;
+  /** 为 true 时沿用会话原有权限/模式，不主动下发 session/set_mode 覆盖上游状态（#1177）。 */
+  preservePermissions?: boolean;
+  /** 单轮协作模式为 plan；只影响本轮，不覆盖会话基础权限。 */
+  planMode?: boolean;
+}
+
+export class ThreadRuntime {
+  private client: AcpClient | undefined;
+  private unsubSession: (() => void) | undefined;
+  private unsubPermission: (() => void) | undefined;
+  private appliedMode: string | undefined;
+  private appliedModel: string | undefined;
+  private appliedEffort: string | undefined;
+  private preserveExistingMode: boolean;
+  private baseMode: AgyModeId | undefined;
+  private transientPlanMode = false;
+  private currentTurn: LiveTurn | undefined;
+  private cancelPendingPrompt: (() => void) | undefined;
+  private stopBackgroundWait: (() => void) | undefined;
+  private currentAttempt:
+    | {
+        attemptId: string;
+        turnId: string;
+        promptText: string;
+        promptHash?: string;
+        promptTruncated: boolean;
+        clientId?: string;
+        afterPersistedTurnCount: number;
+        startedAtMs: number;
+      }
+    | undefined;
+  private startingTurn = false;
+  private turnGeneration = 0;
+  private totalUsage: TurnUsage | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private externalWriteTimer: ReturnType<typeof setInterval> | undefined;
+  private externalWriteCheckInFlight: {
+    turn: LiveTurn;
+    seq: number;
+    promise: Promise<ExternalWriteCheckResult>;
+  } | undefined;
+  private externalWriteCheckSeq = 0;
+  private externalWriteBaseline: ExternalWriteBaseline | undefined;
+  private externalWriteConflict: string | undefined;
+  private readonly pendingApprovals = new Map<string, PendingApprovalState>();
+  private approvalRequestSeq = 0;
+  private historyTurns: Turn[] | undefined;
+  private liveOrigins: CursorOrigins = new Map();
+  // ACP 回放中的原生数量加随后成功的回合，不受合成失败项或终态回填影响。
+  private historyNativeCount = 0;
+  private availableCommands: AcpAvailableCommand[] | undefined;
+  readonly createdAt: number;
+  updatedAt: number;
+  title: string | null;
+
+  constructor(
+    public threadId: string,
+    readonly cwd: string,
+    private readonly host: RuntimeHost,
+    private settings: AgyRunSettings,
+    private persisted: boolean,
+    initialTitle: string | null = null,
+    readonly appDataDirName?: string,
+    initialTimestamps?: { createdAt?: number; updatedAt?: number },
+    preserveExistingMode = false,
+  ) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.createdAt = initialTimestamps?.createdAt ?? nowSec;
+    this.updatedAt = initialTimestamps?.updatedAt ?? this.createdAt;
+    this.title = initialTitle;
+    this.preserveExistingMode = preserveExistingMode;
+    this.baseMode = preserveExistingMode ? undefined : settings.mode;
+  }
+
+  get activeTurnId(): string | undefined {
+    return this.currentTurn?.id;
+  }
+
+  get currentSettings(): AgyRunSettings {
+    return this.settings;
+  }
+
+  get effectiveMode(): AgyModeId {
+    if (isAgyModeId(this.appliedMode)) return this.appliedMode;
+    return this.baseMode ?? this.settings.mode;
+  }
+
+  isBusy(): boolean {
+    return this.currentTurn !== undefined || this.startingTurn;
+  }
+
+  isLoaded(): boolean {
+    return this.client !== undefined || this.isBusy();
+  }
+
+  hasLiveProcess(): boolean {
+    return this.client !== undefined && !this.client.isClosed;
+  }
+
+  liveCommands(): AcpAvailableCommand[] | undefined {
+    return this.availableCommands;
+  }
+
+  liveHistoryTurns(): Turn[] | undefined {
+    if (!this.historyTurns) return undefined;
+    if (this.currentTurn) {
+      const turns = [...this.historyTurns, this.currentTurn.snapshot(true)];
+      registerOrigins(turns, this.liveOrigins);
+      return turns;
+    }
+    // 已落盘的会话在空闲时优先走磁盘/transcript 读取，避免桌面端或终端追加的新消息被旧内存快照遮蔽。
+    if (this.persisted) return undefined;
+    registerOrigins(this.historyTurns, this.liveOrigins);
+    return this.historyTurns;
+  }
+
+  /**
+   * 为 `thread/start` 在常驻共享 `agy acp` 实例上创建新会话并取得原生分配的 `sessionId`。
+   */
+  async initializeNewSession(): Promise<string> {
+    const client = await this.host.acquireClient(this.appDataDirName);
+    try {
+      const open = await client.sessionNew(this.cwd);
+      this.threadId = open.sessionId;
+      this.attachClient(client, this.threadId);
+      this.historyTurns = [];
+      // 已创建的会话照常保留，旧代次的结果不能刷新账户级模型与额度信息。
+      this.recordSessionMeta(open, client.canPublishAccountMetadata);
+      await this.applySessionControls(client, this.settings);
+      this.scheduleIdleClose();
+      return this.threadId;
+    } finally {
+      this.host.releaseClient?.(client, this.appDataDirName);
+    }
+  }
+
+  async startTurn(req: TurnStartRequest): Promise<Turn> {
+    if (this.isBusy()) {
+      throw RpcError.invalidParams(`会话 ${this.threadId} 已有进行中的回合`);
+    }
+    this.startingTurn = true;
+    this.cancelIdleClose();
+
+    let client: AcpClient | undefined;
+    try {
+      const preservingPermissions = req.preservePermissions === true;
+      const planMode = req.planMode === true;
+      if (!preservingPermissions) {
+        this.preserveExistingMode = false;
+        const nextExecutionPolicy = req.settings.executionPolicy ?? this.settings.executionPolicy;
+        const nextBaseMode = req.settings.mode ?? this.baseMode ?? this.settings.mode;
+        this.baseMode = nextBaseMode;
+        this.transientPlanMode = planMode && nextBaseMode !== "plan";
+        this.settings = {
+          model: req.settings.model ?? this.settings.model,
+          effort: req.settings.effort ?? this.settings.effort,
+          mode: planMode ? "plan" : nextBaseMode,
+          executionPolicy: nextExecutionPolicy,
+        };
+      } else {
+        this.settings = {
+          ...this.settings,
+          model: req.settings.model ?? this.settings.model,
+          effort: req.settings.effort ?? this.settings.effort,
+        };
+      }
+      const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
+
+      // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
+      client = await this.host.acquireClient(this.appDataDirName, this.threadId);
+      const roster = this.persisted ? await this.readRoster() : undefined;
+      if (client !== this.client) {
+        this.detachSessionHandlers();
+        const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
+        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
+        const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
+        this.attachClient(client, this.threadId);
+        this.historyTurns = projected?.turns ?? nativeTurns;
+        this.liveOrigins = projected?.origins ?? new Map();
+        this.historyNativeCount = nativeTurns.length;
+        this.recordSessionMeta(result, false);
+      }
+
+      let modeToApply: AgyModeId | undefined;
+      if (!preservingPermissions) {
+        modeToApply = this.settings.mode;
+      } else if (planMode) {
+        this.transientPlanMode = true;
+        modeToApply = "plan";
+      } else if (this.transientPlanMode) {
+        this.transientPlanMode = false;
+        modeToApply = this.baseMode;
+      } else if (!this.preserveExistingMode) {
+        modeToApply = this.baseMode ?? this.settings.mode;
+      }
+      if (modeToApply) {
+        this.settings = { ...this.settings, mode: modeToApply };
+      }
+
+      await this.applySessionControls(client, this.settings, { modeToApply });
+
+      // 预留不可复用回合序号与发布回合之前，绕过 300ms 进程缓存重新确认当前持有者（C11 round5），
+      // 防止写前判断到 sessionLoadWithReplay 之间的异步窗口内已被外部进程抢先接手。
+      if (this.host.externalActivity) {
+        const freshExt = await this.host.externalActivity(this.threadId, { bypassProcessCache: true });
+        if (freshExt?.externallyBusy) {
+          throw RpcError.invalidParams(
+            "Another Antigravity process on this computer is currently active on this session. Wait for it to finish and refresh before sending.",
+          );
+        }
+      }
+
+      const diskInfo = this.persisted
+        ? (await this.host.existingTurnInfo?.(this.threadId, this.cwd, this.appDataDirName).catch(() => undefined))
+          ?? {
+            nativeTurnCount: (await this.host.existingTurnCount?.(this.threadId, this.cwd, this.appDataDirName).catch(() => 0)) ?? 0,
+            maxTurnOrdinal: 0,
+          }
+        : { nativeTurnCount: 0, maxTurnOrdinal: 0 };
+      const persistedBefore = Math.max(this.historyNativeCount, diskInfo.nativeTurnCount);
+      const nextTurnIndex = Math.max(this.historyTurns?.length ?? 0, diskInfo.nativeTurnCount, diskInfo.maxTurnOrdinal) + 1;
+      const startedAtMs = Date.now();
+      const clientId = req.clientUserMessageId?.trim() ? req.clientUserMessageId : undefined;
+      const reserved = await this.host.reserveTurnAttempt?.(this.threadId, {
+        minTurnOrdinal: nextTurnIndex,
+        afterPersistedTurnCount: persistedBefore,
+        promptText: preview,
+        ...(promptHash ? { promptHash } : {}),
+        promptTruncated,
+        ...(clientId ? { clientId } : {}),
+        startedAtMs,
+      });
+      const turnId = reserved?.turnId ?? `${this.threadId}:turn:${nextTurnIndex}`;
+      const attemptMeta = {
+        attemptId: reserved?.attemptId ?? `${turnId}:attempt`,
+        turnId,
+        promptText: preview,
+        ...(promptHash ? { promptHash } : {}),
+        promptTruncated,
+        ...(clientId ? { clientId } : {}),
+        afterPersistedTurnCount: persistedBefore,
+        startedAtMs,
+      };
+      if (clientId) {
+        this.host.recordTurnClientId?.(turnId, clientId);
+      }
+      const turn = new LiveTurn(turnId, this.threadId, this.cwd, (method, params) => {
+        this.host.publish(this.threadId, method, params);
+      });
+      const turnGeneration = ++this.turnGeneration;
+      this.currentTurn = turn;
+      this.currentAttempt = attemptMeta;
+      this.liveOrigins.set(turnId, { attempt: attemptMeta.attemptId });
+      this.startingTurn = false;
+
+      this.host.onOwnTurnWatermark?.(this.threadId, null);
+      this.host.publish(this.threadId, "thread/status/changed", {
+        threadId: this.threadId,
+        status: { type: "active", activeFlags: [] },
+      });
+      turn.begin(req.clientUserMessageId, req.input);
+      if (roster?.members.length) turn.seedKnownChildren(roster.members);
+      this.updatedAt = Math.floor(Date.now() / 1000);
+      this.host.onTurnPersisted?.(this.threadId, {
+        ...(preview ? { preview } : {}),
+        updatedAt: this.updatedAt,
+        ownTurnWatermark: null,
+      });
+
+      const initialInspection = await this.inspectTranscript();
+      const initialSnapshot = initialInspection.kind === "present" ? initialInspection.snapshot : undefined;
+      this.externalWriteConflict = undefined;
+      this.externalWriteCheckInFlight = undefined;
+      this.externalWriteBaseline = {
+        userInputCount: initialSnapshot?.userInputs.length ?? 0,
+        expectedPromptText: preview,
+        hasTranscript: initialInspection.kind === "present",
+        ...(initialInspection.kind === "error" ? { initialReadFailed: true } : {}),
+      };
+      this.startExternalWriteMonitor(turn);
+
+      void this.runPrompt(client, turn, turnGeneration, blocks, attemptMeta, initialSnapshot);
+      client = undefined;
+      return turn.snapshot(false);
+    } catch (error) {
+      if (client) this.host.releaseClient?.(client, this.appDataDirName);
+      this.stopExternalWriteMonitor();
+      this.externalWriteBaseline = undefined;
+      this.externalWriteConflict = undefined;
+      this.startingTurn = false;
+      this.currentTurn = undefined;
+      this.currentAttempt = undefined;
+      this.scheduleIdleClose();
+      throw error;
+    }
+  }
+
+  interrupt(turnId?: string): Record<string, never> {
+    const active = this.currentTurn;
+    if (!active || active.finished) return {};
+    if (turnId && active.id !== turnId) {
+      throw RpcError.invalidParams(`回合 ${turnId} 已不在运行`);
+    }
+    active.markInterrupted();
+    this.cancelPendingPrompt?.();
+    // 收到本地中断时立即撤销该回合全部挂起审批，避免等待上游结束期间继续响应旧卡片（C12 round4）。
+    for (const entry of [...this.pendingApprovals.values()]) {
+      if (entry.turn === active) {
+        entry.abortController.abort();
+      }
+    }
+    return {};
+  }
+
+  async close(): Promise<void> {
+    this.turnGeneration += 1;
+    this.stopBackgroundWait?.();
+    this.stopBackgroundWait = undefined;
+    this.cancelPendingPrompt = undefined;
+    this.cancelIdleClose();
+    this.stopExternalWriteMonitor();
+    for (const entry of this.pendingApprovals.values()) {
+      entry.abortController.abort();
+    }
+    this.pendingApprovals.clear();
+    if (this.currentTurn && !this.currentTurn.finished) {
+      this.currentTurn.markInterrupted();
+      const { turn } = this.currentTurn.finish(undefined, "session closed", this.totalUsage);
+      this.historyTurns = [...(this.historyTurns ?? []), turn];
+      const attempt = this.currentAttempt;
+      this.host.onTurnPersisted?.(this.threadId, {
+        updatedAt: Math.floor(Date.now() / 1000),
+        ...(attempt
+          ? {
+              turnAttemptUpdate: {
+                attemptId: attempt.attemptId,
+                turnId: turn.id,
+                promptText: attempt.promptText,
+                ...(attempt.promptHash ? { promptHash: attempt.promptHash } : {}),
+                promptTruncated: attempt.promptTruncated,
+                ...(attempt.clientId ? { clientId: attempt.clientId } : {}),
+                afterPersistedTurnCount: attempt.afterPersistedTurnCount,
+                status: "interrupted",
+                error: null,
+                startedAtMs: attempt.startedAtMs,
+                completedAtMs: Date.now(),
+                syntheticTurn: turn,
+              },
+            }
+          : { turnOutcome: { turnId: turn.id, status: "interrupted" } }),
+      });
+      this.currentTurn = undefined;
+      this.currentAttempt = undefined;
+    }
+    await this.closeClient();
+  }
+
+  private async runPrompt(
+    client: AcpClient,
+    turn: LiveTurn,
+    turnGeneration: number,
+    blocks: Parameters<AcpClient["sessionPrompt"]>[1],
+    attemptMeta: {
+      attemptId: string;
+      turnId: string;
+      promptText: string;
+      promptHash?: string;
+      promptTruncated: boolean;
+      clientId?: string;
+      afterPersistedTurnCount: number;
+      startedAtMs: number;
+    },
+    initialSnapshot: TranscriptTurnSnapshot | undefined,
+  ): Promise<void> {
+    let finishedTurn: Turn | undefined;
+    let interruptTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      let res: AcpPromptResult | undefined;
+      // 中断可能发生在读取初始转写时，此时无需再发送 prompt。
+      if (!turn.explicitlyInterrupted) {
+        const promptAbort = new AbortController();
+        this.cancelPendingPrompt = () => {
+          if (interruptTimer !== undefined) return;
+          interruptTimer = setTimeout(() => {
+            if (this.currentTurn !== turn || turn.finished || this.client !== client || client.isClosed) return;
+            // 先阻止新回合使用旧进程，再停止本回合的等待和监听。其他会话仍可继续。
+            void this.host.retireClient?.(client, this.appDataDirName).catch(() => {});
+            this.detachSessionHandlers();
+            promptAbort.abort();
+          }, INTERRUPT_GRACE_MS);
+          interruptTimer.unref?.();
+          try {
+            client.sessionCancel(this.threadId);
+          } catch {
+            // 取消帧写入失败时仍由同一个期限结束等待，保留中断或外部冲突的原始原因。
+          }
+        };
+        res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        this.persisted = true;
+        // coordinator prompt 返回后 worker 可能仍在跑；结算前继续跟踪花名册与子工具。
+        if (res.stopReason !== "cancelled" && !turn.explicitlyInterrupted && !this.externalWriteConflict) {
+          this.stopBackgroundWait = () => promptAbort.abort();
+          this.cancelPendingPrompt = () => {
+            if (promptAbort.signal.aborted) return;
+            promptAbort.abort();
+            try {
+              client.sessionCancel(this.threadId);
+            } catch {
+              // 后台等待已解除。ACP 进程退出时也保留中断或冲突的原始原因。
+            }
+          };
+          await this.awaitSwarmBackgroundWork(turn, promptAbort.signal, client);
+        }
+      }
+      if (turn.finished) return;
+      const conflict = this.externalWriteConflict;
+      const finished = turn.finish(res, conflict, this.totalUsage);
+      finishedTurn = finished.turn;
+      if (finished.usage) this.totalUsage = finished.usage;
+      this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
+    } catch (error) {
+      if (turn.finished) return;
+      const conflict = this.externalWriteConflict;
+      if (conflict) this.persisted = true;
+      if (client.isClosed && !turn.explicitlyInterrupted) turn.endTracking("processExit");
+      const finished = turn.finish(undefined, conflict ?? errorText(error), this.totalUsage);
+      finishedTurn = finished.turn;
+      this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
+    } finally {
+      clearTimeout(interruptTimer);
+      if (this.currentTurn === turn) this.stopBackgroundWait = undefined;
+      for (const request of this.pendingApprovals.values()) {
+        if (request.turn === turn) request.abortController.abort();
+      }
+      this.host.releaseClient?.(client, this.appDataDirName);
+      // close() 已结算的回合不再写入转写水位和回合终态。
+      if (!finishedTurn) return;
+      if (finishedTurn.status === "completed") this.historyNativeCount++;
+      const isCurrentTurn = this.currentTurn === turn;
+      const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
+      const savedBaseline = isCurrentTurn ? this.externalWriteBaseline : undefined;
+      const completedAtMs = Date.now();
+      const attemptStatus: "completed" | "failed" | "interrupted" =
+        finishedTurn?.status === "failed"
+          ? "failed"
+          : finishedTurn?.status === "interrupted"
+            ? "interrupted"
+            : "completed";
+      if (isCurrentTurn) {
+        if (hadConflict) {
+          this.host.onOwnTurnWatermark?.(this.threadId, null);
+        } else {
+          const beforeLastUserStepIndex = initialSnapshot?.userInputStepIndices?.length
+            ? (initialSnapshot.userInputStepIndices[initialSnapshot.userInputStepIndices.length - 1] ?? null)
+            : null;
+          this.host.onOwnTurnWatermark?.(this.threadId, {
+            status: attemptStatus,
+            completedAtMs,
+            size: initialSnapshot?.size ?? 0,
+            mtimeMs: initialSnapshot?.mtimeMs ?? 0,
+            lastUserStepIndex: null,
+            lastStepIndex: initialSnapshot?.lastStepIndex ?? null,
+            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            provisional: true,
+            beforeLastUserStepIndex,
+          });
+        }
+        this.stopExternalWriteMonitor();
+        this.externalWriteBaseline = undefined;
+        this.externalWriteCheckInFlight = undefined;
+        this.externalWriteConflict = undefined;
+        this.cancelPendingPrompt = undefined;
+        this.currentTurn = undefined;
+        this.currentAttempt = undefined;
+      }
+      this.updatedAt = Math.max(this.updatedAt, Math.floor(completedAtMs / 1000));
+      const afterInspection = await this.inspectTranscript();
+      const afterSnapshot = afterInspection.kind === "present" ? afterInspection.snapshot : undefined;
+      let attemptPersisted: boolean | undefined;
+      let nativeUserStepIndex: number | undefined;
+      const beforeCount = initialSnapshot?.userInputs.length ?? attemptMeta.afterPersistedTurnCount;
+      if (finishedTurn?.status === "completed") {
+        attemptPersisted = true;
+      } else if (initialSnapshot !== undefined && afterSnapshot !== undefined) {
+        attemptPersisted = afterSnapshot.userInputs.length > initialSnapshot.userInputs.length;
+      } else if (afterSnapshot !== undefined && afterSnapshot.userInputs.length > attemptMeta.afterPersistedTurnCount) {
+        attemptPersisted = true;
+      }
+      if (
+        attemptPersisted === true
+        && afterSnapshot !== undefined
+        && afterSnapshot.userInputs.length === beforeCount + 1
+        && afterSnapshot.userInputStepIndices
+      ) {
+        const idx = afterSnapshot.userInputStepIndices[afterSnapshot.userInputStepIndices.length - 1];
+        if (typeof idx === "number") {
+          nativeUserStepIndex = idx;
+        }
+      }
+      const finalExternalWriteConflict =
+        hadConflict
+        || (
+          savedBaseline !== undefined
+          && afterSnapshot !== undefined
+          && detectExternalConcurrentWrite(savedBaseline, afterSnapshot).detected
+        );
+      let settledWatermark: OwnTurnTranscriptWatermark | null | undefined;
+      if (this.turnGeneration === turnGeneration) {
+        if (finalExternalWriteConflict || afterInspection.kind === "error") {
+          settledWatermark = null;
+        } else if (afterSnapshot !== undefined) {
+          const lastUserStepIndex = afterSnapshot.userInputStepIndices?.length
+            ? (afterSnapshot.userInputStepIndices[afterSnapshot.userInputStepIndices.length - 1] ?? null)
+            : null;
+          settledWatermark = {
+            status: attemptStatus,
+            completedAtMs,
+            size: afterSnapshot.size,
+            mtimeMs: afterSnapshot.mtimeMs,
+            lastUserStepIndex,
+            lastStepIndex: afterSnapshot.lastStepIndex ?? null,
+            ...(attemptPersisted !== undefined ? { persistedAtSettlement: attemptPersisted } : {}),
+            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+          };
+        } else {
+          settledWatermark = {
+            status: attemptStatus,
+            completedAtMs,
+            size: 0,
+            mtimeMs: 0,
+            lastUserStepIndex: null,
+            lastStepIndex: null,
+            persistedAtSettlement: false,
+            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+          };
+        }
+        this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
+      }
+      const toolEntries = turn.toolMappings();
+      const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
+        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
+      this.host.onTurnPersisted?.(this.threadId, {
+        updatedAt: this.updatedAt,
+        turnAttemptUpdate: {
+          attemptId: attemptMeta.attemptId,
+          turnId: finishedTurn?.id ?? attemptMeta.turnId,
+          promptText: attemptMeta.promptText,
+          ...(attemptMeta.promptHash ? { promptHash: attemptMeta.promptHash } : {}),
+          promptTruncated: attemptMeta.promptTruncated,
+          ...(attemptMeta.clientId ? { clientId: attemptMeta.clientId } : {}),
+          afterPersistedTurnCount: attemptMeta.afterPersistedTurnCount,
+          status: attemptStatus,
+          error: finishedTurn?.error?.message ?? null,
+          ...(attemptPersisted !== undefined ? { persisted: attemptPersisted } : {}),
+          ...(nativeUserStepIndex !== undefined ? { nativeUserStepIndex } : {}),
+          startedAtMs: attemptMeta.startedAtMs,
+          completedAtMs,
+          ...(planEntries ? { planEntries } : {}),
+          ...(attemptStatus !== "completed" && finishedTurn ? { syntheticTurn: finishedTurn } : {}),
+        },
+        ...(toolEntries.length > 0 ? { toolMappings: { turnId: finishedTurn?.id ?? attemptMeta.turnId, entries: toolEntries } } : {}),
+        ...(settledWatermark !== undefined ? { ownTurnWatermark: settledWatermark } : {}),
+      });
+      // 若在异步收尾期间已有新回合启动或会话已关闭，不得发布旧回合的终态覆盖新状态。
+      if (this.turnGeneration !== turnGeneration) {
+        return;
+      }
+      const ext = finalExternalWriteConflict
+        ? await this.host.externalActivity?.(this.threadId).catch(() => undefined)
+        : undefined;
+      if (this.turnGeneration !== turnGeneration) {
+        return;
+      }
+      if (ext?.externallyBusy) {
+        const hasFile = Boolean(ext.path && ext.size > 0);
+        const mtimeMs = hasFile && Number.isFinite(ext.mtimeMs) && ext.mtimeMs > 0 ? Math.floor(ext.mtimeMs) : 0;
+        const revision = hasFile ? transcriptRevisionOf(ext.size, mtimeMs) : undefined;
+        this.host.onExternalActivityObserved?.(this.threadId, ext);
+        this.host.publish(this.threadId, "thread/status/changed", {
+          threadId: this.threadId,
+          status: { type: "active", activeFlags: [] },
+          canAcceptDirectInput: false,
+          claudeOwner: desktopOwnerSummary(ext.mtimeMs, ext.holderPid ?? null),
+          externalActivity: "busy",
+          externalSyncReason: "ownership",
+          ...(revision ? { transcriptRevision: revision } : {}),
+          ...(mtimeMs > 0 ? { transcriptUpdatedAt: mtimeMs, updatedAt: Math.floor(mtimeMs / 1000) } : {}),
+        });
+      } else {
+        this.host.onOwnTurnSettled?.(this.threadId);
+        this.host.publish(this.threadId, "thread/status/changed", {
+          threadId: this.threadId,
+          status: { type: "idle" },
+        });
+      }
+      if (!this.isBusy()) {
+        this.scheduleIdleClose();
+      }
+    }
+  }
+
+  private attachClient(client: AcpClient, sessionId: string): void {
+    this.detachSessionHandlers();
+    this.client = client;
+    this.appliedMode = undefined;
+    this.appliedModel = undefined;
+    this.appliedEffort = undefined;
+    this.unsubSession = client.onSession(sessionId, (update) => this.handleSessionUpdate(sessionId, update));
+    this.unsubPermission = client.onPermission(sessionId, (params, signal) => this.handlePermissionRequest(params, signal));
+  }
+
+  private detachSessionHandlers(): void {
+    this.unsubSession?.();
+    this.unsubSession = undefined;
+    this.unsubPermission?.();
+    this.unsubPermission = undefined;
+  }
+
+  private async applySessionControls(
+    client: AcpClient,
+    settings: AgyRunSettings,
+    options?: { modeToApply?: AgyModeId | undefined },
+  ): Promise<void> {
+    const desiredMode = options && "modeToApply" in options ? options.modeToApply : settings.mode;
+    if (desiredMode && desiredMode !== this.appliedMode) {
+      await client.sessionSetMode(this.threadId, desiredMode);
+      this.appliedMode = desiredMode;
+    }
+    if (settings.model && settings.model !== this.appliedModel) {
+      await client.sessionSetConfigOption(this.threadId, "model", settings.model);
+      this.appliedModel = settings.model;
+    }
+    if (settings.effort && settings.effort !== this.appliedEffort) {
+      await client
+        .sessionSetConfigOption(this.threadId, "thought_level", settings.effort)
+        .then(() => {
+          this.appliedEffort = settings.effort;
+        })
+        .catch((error) => {
+          // 诸如 `gemini-pro-orchestrator` 等不支持思考档位的模型拒绝 `thought_level` 时忽略并继续对话。
+          if (!isAgySuspension(error)) {
+            logger.debug("agy.thought_level.skipped", { model: settings.model ?? null, effort: settings.effort, error: errorText(error) });
+          }
+        });
+    }
+  }
+
+  private recordSessionMeta(open: AcpSessionOpenResult, updateGlobalModelCatalog: boolean): void {
+    // 仅 `session/new` 返回运行时全局默认模型；`session/load` 的 currentValue 是该历史会话固定的模型，
+    // 不能覆写全局 ModelCatalog 的 isDefault（B20）。
+    if (updateGlobalModelCatalog) {
+      this.host.onSessionOpen?.(open);
+    }
+    if (open.modes?.currentModeId) {
+      this.appliedMode = open.modes.currentModeId;
+      if (this.preserveExistingMode && !this.transientPlanMode && isAgyModeId(open.modes.currentModeId)) {
+        this.baseMode = open.modes.currentModeId;
+        this.settings = { ...this.settings, mode: open.modes.currentModeId };
+      }
+    }
+    for (const opt of open.configOptions ?? []) {
+      if (opt.id === "model") this.appliedModel = opt.currentValue;
+      if (opt.id === "thought_level") this.appliedEffort = opt.currentValue;
+    }
+  }
+
+  private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
+    if (this.threadId && sessionId !== this.threadId) return;
+    if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+      this.availableCommands = update.availableCommands;
+      this.host.onAvailableCommands?.(this.cwd, update.availableCommands);
+      return;
+    }
+    if (update.sessionUpdate === "session_info_update") {
+      const nextTitle = typeof update.title === "string" ? update.title.trim() : "";
+      if (nextTitle && nextTitle !== this.title) {
+        this.title = nextTitle;
+        this.host.onTitleUpdated?.(this.threadId, nextTitle);
+      }
+      return;
+    }
+    if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+      this.appliedMode = update.currentModeId;
+      if (this.preserveExistingMode && !this.transientPlanMode && isAgyModeId(update.currentModeId)) {
+        this.baseMode = update.currentModeId;
+        this.settings = { ...this.settings, mode: update.currentModeId };
+      }
+      return;
+    }
+    this.currentTurn?.onUpdate(update);
+  }
+
+  private async handlePermissionRequest(
+    params: AcpRequestPermissionParams,
+    signal: AbortSignal,
+  ): Promise<AcpRequestPermissionResult> {
+    const boundTurn = this.currentTurn;
+    if (signal.aborted || (boundTurn && (boundTurn.finished || boundTurn.explicitlyInterrupted))) {
+      return { outcome: { outcome: "cancelled" } };
+    }
+    if (this.settings.executionPolicy.type === "dangerFullAccess") {
+      return selectPermissionOption(params.options, "allow_any");
+    }
+    if (this.settings.executionPolicy.type === "readOnly") {
+      const kind = params.toolCall.kind ?? "";
+      if (kind === "edit" || kind === "delete" || kind === "move" || kind === "execute") {
+        return selectPermissionOption(params.options, "reject_once");
+      }
+    }
+    const approvalId = params.toolCall.toolCallId;
+    let childCall = boundTurn && parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
+    if (boundTurn && !childCall && approvalId.includes(":")) {
+      // 成员审批有时早于 add 回执。允许名单先补齐真实身份，不凭前缀认领。
+      const roster = await this.readRoster();
+      if (signal.aborted || this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+      boundTurn.registerKnownChildren(roster.members, "refresh");
+      childCall = parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
+    }
+    const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
+    if (childCall) boundTurn?.noteMemberApproval(childCall.childSessionId, requestKey, true);
+    try {
+      return await this.requestApproval(params, signal, boundTurn, requestKey, childCall?.childSessionId);
+    } finally {
+      if (childCall) boundTurn?.noteMemberApproval(childCall.childSessionId, requestKey, false);
+    }
+  }
+
+  private async requestApproval(
+    params: AcpRequestPermissionParams,
+    signal: AbortSignal,
+    boundTurn: LiveTurn | undefined,
+    requestKey: string,
+    swarmMemberId?: string,
+  ): Promise<AcpRequestPermissionResult> {
+    const boundTurnId = boundTurn?.id ?? `${this.threadId}:approval`;
+    const approvalId = params.toolCall.toolCallId;
+    const swarmMemberLabel = swarmMemberId
+      ? (boundTurn?.memberLabel(swarmMemberId) ?? `@${swarmMemberId.slice(0, 8)}`)
+      : undefined;
+    const itemId = boundTurn?.itemIdForToolCall(approvalId);
+    const spec = serverApprovalFor(params, {
+      threadId: this.threadId,
+      turnId: boundTurnId,
+      cwd: this.cwd,
+      ...(itemId ? { itemId } : {}),
+      ...(swarmMemberLabel ? { swarmMemberLabel, swarmMemberId } : {}),
+    });
+
+    const localAbort = new AbortController();
+    const isStillOwned = (): boolean => {
+      if (signal.aborted || localAbort.signal.aborted || this.externalWriteConflict) return false;
+      if (boundTurn && (this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted)) return false;
+      return true;
+    };
+
+    let approvalBaseline: ExternalWriteBaseline | undefined;
+    if (boundTurn) {
+      const preCheck = await this.checkExternalWriteConflict(boundTurn, { failClosedOnUnknown: true });
+      if (preCheck !== "ok" || !isStillOwned()) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+      if (this.externalWriteBaseline && this.host.inspectTranscriptState) {
+        const preInspection = await this.inspectTranscript();
+        if (!isStillOwned()) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+        if (preInspection.kind === "error") {
+          this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, preInspection.reason);
+          return { outcome: { outcome: "cancelled" } };
+        }
+        if (this.externalWriteBaseline.hasTranscript && preInspection.kind === "missing") {
+          this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "pre_approval_transcript_missing");
+          return { outcome: { outcome: "cancelled" } };
+        }
+        approvalBaseline = {
+          userInputCount: this.externalWriteBaseline.userInputCount,
+          expectedPromptText: this.externalWriteBaseline.expectedPromptText,
+          hasTranscript: this.externalWriteBaseline.hasTranscript || preInspection.kind === "present",
+          ...(this.externalWriteBaseline.initialReadFailed ? { initialReadFailed: true } : {}),
+          ...(preInspection.kind === "present"
+            ? {
+                approvalUserInputCount: preInspection.snapshot.userInputs.length,
+                approvalPlannerResponseCount: preInspection.snapshot.plannerResponseCount,
+              }
+            : {}),
+        };
+        if (preInspection.kind === "present") {
+          this.externalWriteBaseline.hasTranscript = true;
+        }
+      }
+    }
+
+    const onUpstreamAbort = () => localAbort.abort();
+    signal.addEventListener("abort", onUpstreamAbort, { once: true });
+    this.pendingApprovals.set(requestKey, {
+      requestKey,
+      turn: boundTurn,
+      abortController: localAbort,
+      ...(approvalBaseline ? { baseline: approvalBaseline } : {}),
+    });
+    this.host.publish(this.threadId, "thread/status/changed", {
+      threadId: this.threadId,
+      status: { type: "active", activeFlags: ["waitingOnApproval"] },
+    });
+    try {
+      const response = await this.host.request(this.threadId, spec.method, spec.params, localAbort.signal);
+      if (!isStillOwned() || !this.pendingApprovals.has(requestKey)) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+      if (boundTurn) {
+        const postCheck = await this.checkExternalWriteConflict(boundTurn, {
+          requireFresh: true,
+          failClosedOnUnknown: true,
+          approvalBaseline,
+        });
+        if (postCheck !== "ok" || !isStillOwned() || !this.pendingApprovals.has(requestKey)) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+      }
+      return spec.toAcpResult(response);
+    } catch {
+      return { outcome: { outcome: "cancelled" } };
+    } finally {
+      signal.removeEventListener("abort", onUpstreamAbort);
+      this.pendingApprovals.delete(requestKey);
+      const sameActiveTurn = !boundTurn || (this.currentTurn === boundTurn && !boundTurn.finished);
+      const hasRemainingApprovalsForTurn = [...this.pendingApprovals.values()].some((entry) => entry.turn === boundTurn);
+      if (
+        sameActiveTurn
+        && !hasRemainingApprovalsForTurn
+        && this.currentTurn
+        && !this.currentTurn.finished
+        && !this.externalWriteConflict
+      ) {
+        this.host.publish(this.threadId, "thread/status/changed", {
+          threadId: this.threadId,
+          status: { type: "active", activeFlags: [] },
+        });
+      }
+    }
+  }
+
+  private async inspectTranscript(): Promise<TranscriptSnapshotResult> {
+    if (!this.host.inspectTranscriptState) {
+      return { kind: "missing" };
+    }
+    try {
+      const raw = await this.host.inspectTranscriptState(this.threadId);
+      return normalizeTranscriptInspection(raw);
+    } catch (error) {
+      return {
+        kind: "error",
+        reason: "transcript_inspect_error",
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private startExternalWriteMonitor(boundTurn: LiveTurn): void {
+    this.stopExternalWriteMonitor();
+    if (!this.host.inspectTranscriptState) return;
+    const pollMs = this.host.externalWritePollMs ?? DEFAULT_EXTERNAL_WRITE_POLL_MS;
+    if (pollMs <= 0) return;
+    this.externalWriteTimer = setInterval(() => {
+      void this.checkExternalWriteConflict(boundTurn);
+    }, pollMs);
+    this.externalWriteTimer.unref?.();
+  }
+
+  private stopExternalWriteMonitor(): void {
+    if (this.externalWriteTimer) {
+      clearInterval(this.externalWriteTimer);
+      this.externalWriteTimer = undefined;
+    }
+  }
+
+  private triggerExternalWriteFailure(
+    boundTurn: LiveTurn,
+    boundTurnId: string,
+    message: string,
+    reason: string,
+  ): void {
+    if (this.currentTurn !== boundTurn || boundTurn.finished) return;
+    if (!this.externalWriteConflict) {
+      this.externalWriteConflict = message;
+    }
+    logger.info("agy.concurrent_write.detected", {
+      thread: this.threadId,
+      turn: boundTurnId,
+      reason,
+    });
+    this.stopExternalWriteMonitor();
+    for (const entry of [...this.pendingApprovals.values()]) {
+      if (entry.turn === boundTurn) {
+        entry.abortController.abort();
+      }
+    }
+    // 复用中断的超时退役机制，但保留外部冲突的失败语义。
+    this.cancelPendingPrompt?.();
+  }
+
+  private async checkExternalWriteConflict(
+    boundTurn: LiveTurn,
+    options: { requireFresh?: boolean; failClosedOnUnknown?: boolean; approvalBaseline?: ExternalWriteBaseline } = {},
+  ): Promise<ExternalWriteCheckResult> {
+    if (this.currentTurn !== boundTurn || boundTurn.finished) {
+      return "ok";
+    }
+    if (this.externalWriteConflict) return "conflict";
+    const baseline = this.externalWriteBaseline;
+    if (!baseline || !this.host.inspectTranscriptState) {
+      return "ok";
+    }
+
+    const boundTurnId = boundTurn.id;
+    if (baseline.initialReadFailed || options.approvalBaseline?.initialReadFailed) {
+      if (options.failClosedOnUnknown) {
+        this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "initial_transcript_inspect_error");
+      }
+      return "unknown";
+    }
+
+    // 用单调递增序号判定“本次检查是否严格晚于请求发起”，绝不依赖毫秒级墙钟（C12）。
+    const requestedSeq = ++this.externalWriteCheckSeq;
+    while (true) {
+      const inFlight = this.externalWriteCheckInFlight;
+      if (!inFlight || inFlight.turn !== boundTurn) {
+        break;
+      }
+      const existingResult = await inFlight.promise;
+      if (this.currentTurn !== boundTurn || boundTurn.finished) {
+        return "ok";
+      }
+      if (existingResult === "conflict") {
+        return "conflict";
+      }
+      if (existingResult === "unknown") {
+        if (options.failClosedOnUnknown) {
+          this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "transcript_inspect_unknown");
+        }
+        return "unknown";
+      }
+      if (!options.requireFresh || inFlight.seq > requestedSeq) {
+        return "ok";
+      }
+    }
+
+    const runSeq = ++this.externalWriteCheckSeq;
+    const runCheck = async (): Promise<ExternalWriteCheckResult> => {
+      const inspection = await this.inspectTranscript();
+      if (this.currentTurn !== boundTurn || boundTurn.finished) {
+        return "ok";
+      }
+      if (inspection.kind === "error") {
+        if (options.failClosedOnUnknown) {
+          this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, inspection.reason);
+        }
+        return "unknown";
+      }
+      const currentBaseline = this.externalWriteBaseline ?? baseline;
+      const expectedTranscript =
+        currentBaseline.hasTranscript === true
+        || options.approvalBaseline?.hasTranscript === true
+        || [...this.pendingApprovals.values()].some((entry) => entry.turn === boundTurn && entry.baseline?.hasTranscript === true);
+      if (expectedTranscript && inspection.kind === "missing") {
+        if (options.failClosedOnUnknown) {
+          this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "transcript_missing_unexpectedly");
+        }
+        return "unknown";
+      }
+      if (inspection.kind === "missing") {
+        return "ok";
+      }
+      const current = inspection.snapshot;
+      const baselinesToCheck: ExternalWriteBaseline[] = [currentBaseline];
+      if (options.approvalBaseline) {
+        baselinesToCheck.push(options.approvalBaseline);
+      }
+      for (const entry of this.pendingApprovals.values()) {
+        if (entry.turn === boundTurn && entry.baseline) {
+          baselinesToCheck.push(entry.baseline);
+        }
+      }
+      for (const candidateBaseline of baselinesToCheck) {
+        const detection = detectExternalConcurrentWrite(candidateBaseline, current);
+        if (detection.detected) {
+          this.triggerExternalWriteFailure(
+            boundTurn,
+            boundTurnId,
+            EXTERNAL_WRITE_CONFLICT_MESSAGE,
+            detection.reason ?? "external_write",
+          );
+          return "conflict";
+        }
+      }
+      // 本地多工具回合正常推进也会增加 plannerResponseCount；仅在观测到独立外部进程 PID 时才将其视为外部冲突（C12 round4）。
+      const plannerIncreasedDuringApproval = baselinesToCheck.some(
+        (b) => b.approvalPlannerResponseCount !== undefined && current.plannerResponseCount > b.approvalPlannerResponseCount,
+      );
+      if (plannerIncreasedDuringApproval && this.host.externalActivity) {
+        const ext = await this.host.externalActivity(this.threadId, { bypassProcessCache: true }).catch(() => undefined);
+        if (this.currentTurn !== boundTurn || boundTurn.finished) {
+          return "ok";
+        }
+        if (ext?.holderPid != null) {
+          this.triggerExternalWriteFailure(
+            boundTurn,
+            boundTurnId,
+            EXTERNAL_WRITE_CONFLICT_MESSAGE,
+            "external_holder_during_pending_approval",
+          );
+          return "conflict";
+        }
+      }
+      if (this.externalWriteBaseline) {
+        this.externalWriteBaseline.hasTranscript = true;
+      }
+      return "ok";
+    };
+
+    const promise = runCheck();
+    const entry = { turn: boundTurn, seq: runSeq, promise };
+    this.externalWriteCheckInFlight = entry;
+    try {
+      return await promise;
+    } finally {
+      if (this.externalWriteCheckInFlight === entry) {
+        this.externalWriteCheckInFlight = undefined;
+      }
+    }
+  }
+
+  private async readRoster(): Promise<SwarmSnapshot> {
+    if (!this.host.swarmRoster) return { availability: "missing", members: [] };
+    return this.host.swarmRoster(this.threadId, this.appDataDirName)
+      .catch(() => ({ availability: "unreadable" as const, members: [] }));
+  }
+
+  private async awaitSwarmBackgroundWork(turn: LiveTurn, signal: AbortSignal, client: AcpClient): Promise<void> {
+    const clock = this.host.swarmClock ?? {
+      now: () => performance.now(),
+      pause: (signal: AbortSignal) => wait(SWARM_BACKGROUND_POLL_MS, undefined, { signal, ref: false }),
+    };
+    const started = clock.now();
+    let missingSince: number | undefined;
+    while (!signal.aborted && !turn.explicitlyInterrupted && !this.externalWriteConflict && !turn.finished) {
+      const roster = await this.readRoster();
+      if (turn.finished || signal.aborted || turn.explicitlyInterrupted || this.externalWriteConflict) return;
+      turn.registerKnownChildren(roster.members, "refresh");
+      if (!turn.hasBackgroundWork()) return;
+      if (client.isClosed) {
+        turn.endTracking("processExit");
+        throw new Error("Antigravity disconnected during background work.");
+      }
+      const now = clock.now();
+      if (now - started >= SWARM_BACKGROUND_MAX_WAIT_MS) {
+        turn.endTracking("timeout");
+        throw new Error("Timed out while confirming Antigravity background work. Refresh to check member status.");
+      }
+      // 名单可能在 add 回执后才创建，也可能短暂读到半写文件。只在无活动证据时降级。
+      if (!turn.needsRosterConfirmation(roster.members)) {
+        missingSince = undefined;
+      } else if (now - (missingSince ??= now) >= 3 * SWARM_BACKGROUND_POLL_MS) {
+        const confirmed = new Set(roster.members.filter((m) => m.memberStatus !== "unknown").map((m) => m.conversationId));
+        turn.endTracking("rosterUnavailable", confirmed);
+        if (!turn.hasBackgroundWork()) return;
+      }
+      await clock.pause(signal).catch((error) => {
+        if (!signal.aborted) throw error;
+      });
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.cancelIdleClose();
+    if (this.host.idleCloseMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      if (!this.isBusy()) {
+        void this.closeClient();
+      }
+    }, this.host.idleCloseMs);
+    this.idleTimer.unref?.();
+  }
+
+  private cancelIdleClose(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private async closeClient(): Promise<void> {
+    this.detachSessionHandlers();
+    const client = this.client;
+    this.client = undefined;
+    this.appliedMode = undefined;
+    this.appliedModel = undefined;
+    this.appliedEffort = undefined;
+    if (!client || client.isClosed) return;
+    if (this.threadId) {
+      await client.sessionClose(this.threadId).catch(() => {});
+    }
+  }
+}

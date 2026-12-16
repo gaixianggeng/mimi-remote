@@ -3,10 +3,10 @@ import SwiftUI
 /// iPad 和 iPhone 共用同一套路由；宽屏使用侧栏，窄屏使用真正的 push 导航。
 /// 不能只依赖 NavigationSplitView 自动折叠：折叠后的详情列没有返回栈，也就没有系统左缘返回手势。
 struct UnifiedWorkbenchShell: View {
-    @EnvironmentObject private var appStore: AppStore
+    @EnvironmentObject var appStore: AppStore
     @EnvironmentObject var sessionStore: SessionStore
     @EnvironmentObject var themeStore: ThemeStore
-    @EnvironmentObject private var workspaceAppearanceStore: WorkspaceAppearanceStore
+    @EnvironmentObject var workspaceAppearanceStore: WorkspaceAppearanceStore
     @EnvironmentObject private var notificationResponseAdapter: SessionNotificationResponseAdapter
     @EnvironmentObject var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
     @Environment(\.colorScheme) var colorScheme
@@ -14,22 +14,31 @@ struct UnifiedWorkbenchShell: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
-    @Namespace private var presentationNamespace
+    @Namespace var presentationNamespace
 
     @Binding var showingInspector: Bool
     @Binding var restorationRoute: WorkbenchRestorationRoute
+    var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
     @StateObject var settingsNavigation = SettingsNavigationState()
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
+    @State private var isLandscapeWindow = false
+    @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
+    /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
+    /// 运行期永不回写，也不在 `body` 读取，避免切 Tab 触发第二轮 Shell 失效。
+    @SceneStorage(CompactSelectedTabPersistenceBox.defaultStorageKey)
+    private var legacySceneStoredCompactTabRawValue = ""
+    @State var compactSelectedTabStorage = CompactSelectedTabPersistenceBox()
     @State private var floatingSidebarPresentation = FloatingSidebarPresentationState()
     @State private var floatingSidebarRenderedProgress = FloatingSidebarRenderedProgressTracker(
         initialValue: FloatingSidebarVisibility.open.progress
     )
     @State private var didRestoreFloatingSidebarVisibility = false
     @State private var sheetPresentationState = WorkbenchSheetPresentationState()
+    @State private var presentedHostSwitchNoticeID: UUID?
     /// 横幅的「重新配对」打开设置 sheet 时，要直接落到设备页并弹出扫码页（#554）。
     /// 只对那一次呈现出 true，sheet 关闭时复位，普通打开设置不受影响。
     @State private var settingsSheetOpensRepair = false
@@ -37,7 +46,7 @@ struct UnifiedWorkbenchShell: View {
     @State private var sessionActionPresentation: SessionActionPresentation?
     @State private var transcriptPresentation = ConversationTranscriptPresentation()
     @State private var notificationVisibilitySceneID = UUID()
-    @State private var navigationBindingScheduler = WorkbenchNavigationBindingScheduler()
+    @State var navigationBindingScheduler = WorkbenchNavigationBindingScheduler()
     @State private var layoutModeCommitGate = WorkbenchLayoutModeCommitGate()
     @State private var composerLayoutHandoff = ComposerLayoutHandoff()
     @StateObject private var sidebarHighlightCoordinator = SessionSidebarHighlightCoordinator()
@@ -48,16 +57,21 @@ struct UnifiedWorkbenchShell: View {
     private var preferredWorkspaceRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledWorkspaceRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+    @AppStorage(WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
+    private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
-    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionState()
-    @State private var sessionHistory = WorkbenchSessionHistory()
-    @State private var isSessionJumpPanelPresented = false
+    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State private var allSessionsRequestID: UUID?
+    @State var sessionHistory = WorkbenchSessionHistory()
+    @State var isSessionJumpPanelPresented = false
+    @State var sidebarShortcutCache = WorkbenchSidebarShortcutCache()
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let scope = sessionScopeSync
 
         GeometryReader { proxy in
-            let interfaceIdiom = UIDevice.current.userInterfaceIdiom
+            let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
             let makeLayout = { (keepsCompactNavigation: Bool?) in
                 WorkbenchLayout(
                     containerWidth: proxy.size.width,
@@ -114,9 +128,17 @@ struct UnifiedWorkbenchShell: View {
                         isInitialSetup: false,
                         opensConnectionForRepair: settingsSheetOpensRepair
                     )
+                    .hostSwitchToastsInSettingsSheet(
+                        showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
+                        presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
+                    )
                 }
             }
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
+            .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
+                // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
+                settingsModalHasCompactWidth = presented ? horizontalSizeClass == .compact : nil
+            }
             .sheet(isPresented: $isSessionJumpPanelPresented) {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),
@@ -128,21 +150,27 @@ struct UnifiedWorkbenchShell: View {
             .onAppear {
                 lastCompactNavigation = layout.usesCompactNavigation
                 restoreFloatingSidebarVisibilityIfNeeded()
-                synchronizeNavigation(for: layout)
+                synchronizeNavigation(for: layout, restoresCompactTab: true)
                 applyDebugLaunchRouteIfNeeded(layout: layout)
-                synchronizeSidebarLifecycle()
+                if !appStore.canEnterWorkbench && !appStore.hasNoConfiguredHost && !didApplyDebugLaunchRoute {
+                    openConnectionSettings(layout: layout)
+                }
             }
-            .task(id: sessionStore.mimiRelaySetupProfileID) {
+            .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
             }
-            .task(id: managedConnectionEntitlementStore.pendingRoute) {
+            .task(id: pendingManagedConnectionRouteTaskID) {
                 applyPendingManagedConnectionRoute(layout: layout)
             }
-            .onChange(of: sidebarLifecycleObservations) { _, _ in
-                synchronizeSidebarLifecycle()
+            .onChange(
+                of: sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation),
+                initial: true
+            ) { _, input in
+                guard input.usesCompactNavigation == (lastCompactNavigation ?? layout.usesCompactNavigation),
+                      input.hostScope == appStore.activeHostScope else { return }
+                sidebarHighlightCoordinator.synchronize(input)
             }
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
-                synchronizeSidebarLifecycle()
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
@@ -151,10 +179,15 @@ struct UnifiedWorkbenchShell: View {
             .onChange(of: preferredWorkspaceRuntimeRawValue) { _, _ in
                 workspaceRuntimeSelection.reset()
             }
+            .onChange(of: defaultShowAllWorkspaceRuntimes) { _, _ in
+                workspaceRuntimeSelection.reset()
+            }
             .onChange(of: enabledWorkspaceRuntimesRawValue) { _, newValue in
                 let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: newValue)
                 if let manual = workspaceRuntimeSelection.manualRuntime,
                    !enabledSet.contains(manual) {
+                    workspaceRuntimeSelection.reset()
+                } else if enabledSet.count <= 1, workspaceRuntimeSelection.manualBrowseScope == .all {
                     workspaceRuntimeSelection.reset()
                 }
             }
@@ -196,11 +229,21 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .environment(\.composerLayoutHandoff, composerLayoutHandoff)
+        .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
                 .accessibilityHidden(true)
         }
-        .background(tokens.background.ignoresSafeArea())
+        .background {
+            // 只测量整个窗口。键盘或顶部横幅压缩正文时，竖屏侧栏不应误显示设备菜单。
+            tokens.background
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.size.width > proxy.size.height
+                } action: { isLandscape in
+                    isLandscapeWindow = isLandscape
+                }
+                .ignoresSafeArea()
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             if appStore.requiresRePairing {
                 credentialsInvalidBanner(tokens: tokens)
@@ -209,31 +252,54 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         // 所有 setStatusMessage 写入口的统一可见呈现（#508）。
-        .operationFeedbackToasts()
+        .operationFeedbackToasts(
+            showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: false),
+            presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
+        )
+    }
+
+    private func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
+        Binding(
+            get: { (sheetPresentationState.presentation?.destination == .settings) == inSettingsSheet },
+            set: { _ in }
+        )
     }
 
     private var sheetPresentationBinding: Binding<WorkbenchSheetPresentation?> {
         Binding(
             get: { sheetPresentationState.presentation },
-            set: { sheetPresentationState.replace(with: $0) }
+            set: { presentation in updateSheetPresentation { $0.replace(with: presentation) } }
         )
     }
 
-    private func presentSheet(
+    func presentSheet(
         _ destination: WorkbenchSheetDestination,
         source: NewSessionPresentationSource? = nil
     ) {
-        sheetPresentationState.present(
-            destination,
-            source: source,
-            reduceMotion: reduceMotion
-        )
+        updateSheetPresentation {
+            $0.present(destination, source: source, reduceMotion: reduceMotion)
+        }
     }
 
     private func dismissSheet() {
         // 关闭后必须清空来源，下一次键盘、恢复或程序化展示才能安全走 fallback。
         settingsSheetOpensRepair = false
-        sheetPresentationState.dismiss()
+        updateSheetPresentation { $0.dismiss() }
+    }
+
+    private func updateSheetPresentation(_ update: (inout WorkbenchSheetPresentationState) -> Void) {
+        let previous = sheetPresentationState
+        var next = previous
+        update(&next)
+        guard next != previous else { return }
+        if (previous.presentation?.destination == .settings) != (next.presentation?.destination == .settings) {
+            // 只结束旧宿主已显示的提示。关闭后的 onDismiss 和迟到的旧计时器都不能清掉新通知。
+            if let id = presentedHostSwitchNoticeID {
+                OperationFeedbackToastHost.dismissHostSwitchNotice(id: id, in: sessionStore)
+            }
+            presentedHostSwitchNoticeID = nil
+        }
+        sheetPresentationState = next
     }
 
     @ViewBuilder
@@ -561,7 +627,8 @@ struct UnifiedWorkbenchShell: View {
     }
 
     private var settingsModalIsPresented: Bool {
-        settingsQRCodeScanner.intent != nil
+        settingsQRCodeScanner.isCoverPresented
+            || settingsQRCodeScanner.intent != nil
             || settingsQRCodeScanner.isRequestingCameraAuthorization
             || settingsNavigation.profileRenamePresentation.route != nil
     }
@@ -643,7 +710,7 @@ struct UnifiedWorkbenchShell: View {
         .accessibilityIdentifier("connection.networkUnavailable")
     }
 
-    private func sidebar(
+    func sidebar(
         tokens: ThemeTokens,
         layout: WorkbenchLayout,
         bottomSafeAreaInset: CGFloat
@@ -680,7 +747,8 @@ struct UnifiedWorkbenchShell: View {
         } toolbarHeader: {
             sidebarBrandHeader(tokens: tokens, layout: layout)
         }
-        .task {
+        .task(id: "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)") {
+            guard !appStore.hasNoConfiguredHost else { return }
             await sessionStore.refreshSessionLibraryIndex()
         }
     }
@@ -750,7 +818,19 @@ struct UnifiedWorkbenchShell: View {
                 )
             }
 
-            if WorkbenchSidebarDutyBoardLayout.showsQuietState(sectionKinds: renderedKinds) {
+            if appStore.hasNoConfiguredHost {
+                Section {
+                    UnpairedHostEmptyStateView(
+                        context: .sidebar,
+                        onConnectComputer: {
+                            openConnectionSettings(layout: layout)
+                        }
+                    )
+                    .listRowInsets(.init(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                }
+            } else if WorkbenchSidebarDutyBoardLayout.showsQuietState(sectionKinds: renderedKinds) {
                 Section {
                     WorkbenchSidebarQuietRow()
                 }
@@ -824,25 +904,36 @@ struct UnifiedWorkbenchShell: View {
             AIUsageRingsControl(
                 codexDisplay: sessionStore.accountCodexUsageWindowsDisplay,
                 claudeDisplay: sessionStore.accountClaudeUsageWindowsDisplay,
+                includesCodex: sessionStore.hasCodexUsageChannel,
                 includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                agyDisplay: sessionStore.accountAgyUsageWindowsDisplay,
+                includesAgy: sessionStore.hasAgyRuntimeChannel,
                 usesCondensedVisual: usesFloatingChrome,
                 onRefresh: {
-                    await sessionStore.refreshCodexUsage()
-                    if sessionStore.hasClaudeRuntimeChannel {
-                        await sessionStore.refreshClaudeUsage()
-                    }
+                    guard !appStore.hasNoConfiguredHost else { return }
+                    async let codexQuota: Void = sessionStore.isCodexRuntimeChannelAvailable
+                        ? sessionStore.refreshCodexUsage()
+                        : ()
+                    async let claudeQuota: Void = sessionStore.hasClaudeRuntimeChannel
+                        ? sessionStore.refreshClaudeUsage()
+                        : ()
+                    async let agyQuota: Void = sessionStore.hasAgyRuntimeChannel
+                        ? sessionStore.refreshAgyUsage()
+                        : ()
+                    _ = await (codexQuota, claudeQuota, agyQuota)
                 }
             )
             .fixedSize()
 
-            HostSwitcherMenu(
-                presentation: .sidebar,
-                usesCondensedSidebarMetrics: usesFloatingChrome,
-                manageConnections: {
-                    open(.me, layout: layout)
-                }
-            )
-            .layoutPriority(1)
+            if layout.showsSidebarHostSwitcher(isLandscapeWindow: isLandscapeWindow) {
+                HostSwitcherMenu(
+                    usesCondensedSidebarMetrics: usesFloatingChrome,
+                    manageConnections: {
+                        openConnectionSettings(layout: layout)
+                    }
+                )
+                .layoutPriority(1)
+            }
         }
         .frame(width: constrainedWidth, alignment: .leading)
     }
@@ -885,7 +976,7 @@ struct UnifiedWorkbenchShell: View {
                 }
             }
         }
-        .sessionRowActions(session)
+        .sessionRowActions(session, hostScope: appStore.activeHostScope)
         // 竖线对齐行首的状态标记；子行缩进后，它的状态标记正好落在父行图标下方。
         .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 14, contentInset: 8)
         .sessionRowSwipeActions(session)
@@ -904,7 +995,7 @@ struct UnifiedWorkbenchShell: View {
             session: session,
             kind: kind,
             isSelected: navigationState.selection == .session(session.id),
-            isRecentlyCompleted: sidebarHighlightCoordinator.highlightedSessionID == session.id,
+            isRecentlyCompleted: sidebarHighlightCoordinator.isHighlighted(session.id, in: appStore.activeHostScope),
             completionObservedAt: sessionStore.historyCompletionObservedAtBySessionID[session.id],
             // 各分区只在组头显示项目头像；运行分区同时隐藏后续同项目的重复状态菊花。
             // 派生子会话例外：它们挂在父会话下，自己的运行状态必须看得见。
@@ -916,11 +1007,13 @@ struct UnifiedWorkbenchShell: View {
                         projectID: session.projectID
                     )
                 : nil,
-            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id)
+            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id),
+            memberSlot: appStore.memberIndex.presentationSlot(for: session)
         )
     }
 
-    private func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
+    func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
+        guard !appStore.hasNoConfiguredHost else { return [] }
         let chronologicallySortedSessions = SessionStore.sortedSessions(
             sessionStore.openedWorkspaceSessionLibrarySessions
         )
@@ -928,7 +1021,8 @@ struct UnifiedWorkbenchShell: View {
             sessions: chronologicallySortedSessions,
             pinnedIDs: sessionStore.pinnedSessionIDs,
             completionObservedAtByID: sessionStore.historyCompletionObservedAtBySessionID,
-            now: now
+            now: now,
+            members: appStore.memberIndex.groups
         )
     }
 
@@ -939,19 +1033,22 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private var sidebarLifecycleObservations: [SessionLifecycleObservation] {
-        sessionStore.sessions.map { session in
-            SessionLifecycleObservation(
-                session: session,
-                foregroundActivity: sessionStore.foregroundActivity(for: session.id)
-            )
+    private func sidebarLifecycleInput(usesCompactNavigation: Bool) -> SessionSidebarLifecycleInput {
+        let hostScope = appStore.activeHostScope
+        let observations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+            usesCompactNavigation: usesCompactNavigation
+        ) {
+            sessionStore.sessions.map { session in
+                SessionLifecycleObservation(
+                    session: session,
+                    foregroundActivity: sessionStore.foregroundActivity(for: session.id)
+                )
+            }
         }
-    }
-
-    private func synchronizeSidebarLifecycle() {
-        sidebarHighlightCoordinator.observe(
-            profileID: appStore.activeHostScope.profileID,
-            observations: sidebarLifecycleObservations
+        return SessionSidebarLifecycleInput(
+            usesCompactNavigation: usesCompactNavigation,
+            hostScope: hostScope,
+            observations: observations
         )
     }
 
@@ -1038,15 +1135,20 @@ struct UnifiedWorkbenchShell: View {
                     relation: relation,
                     parentSessionID: parentID,
                     showsCloseButton: false,
-                    shouldHideTabBar: shouldHideTabBar,
+                    shouldHideTabBar: shouldHideTabBar || layout.usesPhoneIntegratedBottomChrome,
                     onClose: {}
                 )
             } else {
-                ContentUnavailableView(
+                let unavailable = ContentUnavailableView(
                     L10n.text("ui.sub_agent"),
                     systemImage: "person.2.slash",
                     description: Text(L10n.text("ui.sub_agent_unavailable"))
                 )
+                if layout.usesPhoneIntegratedBottomChrome {
+                    unavailable.toolbar(.hidden, for: .tabBar)
+                } else {
+                    unavailable
+                }
             }
         }
     }
@@ -1078,11 +1180,8 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        let manageConnections: (() -> Void)? = layout.usesCompactNavigation && layout.isPhone
-            ? { openConnectionSettings(layout: layout) }
-            : nil
-
-        return SessionListView(
+        SessionListView(
+            allSessionsRequestID: $allSessionsRequestID,
             onNewSession: { source in
                 presentSheet(.newSession, source: source)
             },
@@ -1093,7 +1192,10 @@ struct UnifiedWorkbenchShell: View {
                 // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
                 open(.workspaces, layout: layout)
             },
-            manageConnections: manageConnections,
+            onConnectComputer: {
+                openConnectionSettings(layout: layout)
+            },
+            isPhone: layout.isPhone,
             prefersTableDensity: layout.prefersSessionTableDensity,
             usesCompactNavigation: layout.usesCompactNavigation,
             visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation),
@@ -1105,34 +1207,82 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    func workspaces(layout: WorkbenchLayout) -> some View {
+    private var preferredWorkspaceRuntime: WorkspaceSessionRuntimeChoice {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredWorkspaceRuntimeRawValue,
+            enabledRawValue: enabledWorkspaceRuntimesRawValue
+        )
+    }
+
+    private var resolvedWorkspaceScope: WorkspaceSessionBrowseScope {
+        workspaceRuntimeSelection.resolvedBrowseScope(
+            preferredRuntime: preferredWorkspaceRuntime,
+            defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
+            availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
+            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledWorkspaceRuntimesRawValue)
+        )
+    }
+
+    private struct SessionScopeSync: Equatable {
+        let host: HostScope
+        let generation: Int
+        let enabled: [WorkspaceSessionRuntimeChoice]
+        let selection: WorkspaceSessionBrowseScope
+    }
+
+    private var sessionScopeSync: SessionScopeSync? {
+        guard scenePhase == .active, appStore.connectionStatus.isConnected,
+              !appStore.isCredentialMemorySuspended, !appStore.requiresRePairing else { return nil }
+        return SessionScopeSync(
+            host: appStore.activeHostScope,
+            generation: appStore.connectionGeneration,
+            enabled: WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledWorkspaceRuntimesRawValue),
+            selection: resolvedWorkspaceScope
+        )
+    }
+
+    private func synchronizeSessionScope(_ input: SessionScopeSync?) async {
+        guard let input, !Task.isCancelled, input == sessionScopeSync,
+              let token = try? appStore.client().token,
+              let scope = MimiClientPresence.rememberScope(
+                  token: token, enabled: input.enabled.map(\.runtimeProvider), selection: input.selection.id
+              ) else { return }
+        await MimiClientPresence.synchronize(scope) {
+            guard input == sessionScopeSync, let client = try? appStore.client(), client.token == token else { return nil }
+            return client
+        }
+    }
+
+    func workspaces(
+        layout: WorkbenchLayout,
+        bottomContentMargin: CGFloat? = nil
+    ) -> some View {
         WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
-            isPhone: layout.isPhone,
-            onManageConnections: {
+            bottomContentMargin: bottomContentMargin,
+            onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },
             onOpenSession: { session in
                 // 选择会话和切换路由由同一个入口发起，避免 selectedSessionID 的回调再次 open。
                 openSession(session, source: .workspaces, layout: layout)
             },
-            selectedRuntime: Binding(
-                get: {
-                    workspaceRuntimeSelection.resolvedRuntime(
-                        preferredRuntime: WorkspaceSessionRuntimeChoice.resolvedPreferred(
-                            preferredRawValue: preferredWorkspaceRuntimeRawValue,
-                            enabledRawValue: enabledWorkspaceRuntimesRawValue
-                        ),
-                        availableRuntimeProviders: sessionStore.availableRuntimeProviders,
-                        enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-                            from: enabledWorkspaceRuntimesRawValue
-                        )
-                    )
-                },
-                set: { workspaceRuntimeSelection.manualRuntime = $0 }
+            browseScope: Binding(
+                get: { resolvedWorkspaceScope },
+                set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
-            browseSelection: $workspaceBrowseSelection
+            preferredRuntime: preferredWorkspaceRuntime,
+            browseSelection: workspaceBrowseSelection
         )
+        .environment(
+            \.workspaceSessionRowsCovered,
+            layout.isPhone && layout.usesCompactNavigation
+                && navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation) != nil
+        )
+        .environment(\.workspaceOpenAllSessions, {
+            allSessionsRequestID = UUID()
+            open(.sessions, layout: layout)
+        })
     }
 
     private func detailedTranscriptMenuToggle(_ selection: Binding<Bool>) -> some View {
@@ -1140,6 +1290,33 @@ struct UnifiedWorkbenchShell: View {
             Label(L10n.text("ui.detailed_transcript"), systemImage: "text.page")
         }
         .accessibilityIdentifier("conversation.detailedTranscript")
+    }
+
+    @ViewBuilder
+    private func compactSessionMoreMenuContent(
+        detailedTranscript: Binding<Bool>,
+        layout: WorkbenchLayout
+    ) -> some View {
+        CurrentSessionRefreshMenuButton()
+        detailedTranscriptMenuToggle(detailedTranscript)
+
+        Button {
+            toggleInspector(layout: layout)
+        } label: {
+            Label(
+                showingInspector ? L10n.text("ui.hide_details") : L10n.text("ui.show_details"),
+                systemImage: "sidebar.right"
+            )
+        }
+
+        if let session = sessionStore.selectedSession {
+            Divider()
+            SessionActionMenuContent(
+                session: session,
+                hostScope: appStore.activeHostScope,
+                presentation: $sessionActionPresentation
+            )
+        }
     }
 
     func sessionDetail(
@@ -1151,9 +1328,22 @@ struct UnifiedWorkbenchShell: View {
         // 紧凑导航的退出页必须保留自己的会话身份。pop 同帧全局 route 已回到根页，
         // 若继续从 route 取 ID，退出中的标题会在转场结束前被替换。
         let detailSessionID = destinationSessionID ?? navigationState.route.detailSessionID
-        let canPresentSessionDetail = navigationState.canPresentSessionDetail(
-            selectedSessionID: sessionStore.selectedSessionID
-        )
+        let hidesTabBarForRelatedSession: Bool
+        if layout.usesPhoneIntegratedBottomChrome,
+           case .subagent(let parentID, _) = compactPath(for: navigationState.compactSelectedTab).last {
+            // 父详情仍留在栈内，Tab 栏可见性也要跟随当前的子页路由。
+            hidesTabBarForRelatedSession = parentID == detailSessionID
+        } else {
+            hidesTabBarForRelatedSession = false
+        }
+        let canPresentSessionDetail = layout.usesPhoneIntegratedBottomChrome
+            ? detailSessionID == sessionStore.selectedSessionID
+            : navigationState.canPresentSessionDetail(selectedSessionID: sessionStore.selectedSessionID)
+        let isDetailActiveOnScreen = !layout.usesPhoneIntegratedBottomChrome
+            || navigationState.isSessionDetailActiveOnScreen(
+                sessionID: detailSessionID,
+                usesCompactNavigation: layout.usesCompactNavigation
+            )
         let detailSession = detailSessionID.flatMap { sessionStore.sessionsByID[$0] }
         let transcriptScope = detailSessionID.map { sessionStore.conversationStore.scopedSessionID(for: $0) }
         let detailedTranscript = Binding(
@@ -1165,8 +1355,10 @@ struct UnifiedWorkbenchShell: View {
             ?? L10n.text("ui.session")
         let navigationTitleSession = detailSession
             ?? (canPresentSessionDetail ? sessionStore.selectedSession : nil)
+        let usesFloatingCapsuleHeader = PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: layout)
+        let resolvedColorScheme = themeStore.resolvedColorScheme(for: colorScheme)
 
-        return Group {
+        let baseDetailContent = Group {
             if canPresentSessionDetail {
                 WorkspaceView {
                     open(.workspaces, layout: layout)
@@ -1179,139 +1371,174 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .environment(\.conversationDetailedTranscript, detailedTranscript)
-        .navigationTitle(detailTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if navigationState.showsWorkspaceBackButton(
-                usesCompactNavigation: layout.usesCompactNavigation
-            ) {
-                ToolbarItem(placement: .navigation) {
-                    Button {
-                        open(.workspaces, layout: layout)
-                    } label: {
-                        Label(L10n.text("ui.workspace"), systemImage: "chevron.backward")
+        .environment(\.workbenchUsesFloatingCapsuleHeader, usesFloatingCapsuleHeader)
+
+        return Group {
+            if usesFloatingCapsuleHeader {
+                baseDetailContent
+                    .navigationTitle(detailTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar(.hidden, for: .navigationBar)
+                    .toolbarColorScheme(resolvedColorScheme, for: .navigationBar)
+                    .background {
+                        NavigationInteractivePopEnabler()
+                            .frame(width: 0, height: 0)
+                            .accessibilityHidden(true)
                     }
-                    // 宽屏需要显式动作，紧凑布局由外层 NavigationStack 提供系统返回。
-                    // 保留原生 toolbar 样式，同时显式扩展交互形状，避免只按图标可见区域命中。
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(.interaction, Rectangle())
-                    .accessibilityLabel(L10n.text("ui.workspace"))
-                    .accessibilityHint(L10n.text("ui.return_to_previous_level"))
-                    .accessibilityIdentifier("sessionDetail.workspaceBack")
-                }
-            }
-            // 第一帧就使用最终的两行标题和右侧菜单槽。目标会话尚未完成选择时只禁用动作，
-            // 不替换 ToolbarContent，避免 push 过程中导航栏重新测量。
-            ToolbarItem(placement: .principal) {
-                Group {
-                    if canPresentSessionDetail,
-                       sessionStore.selectedRuntimeActivitySnapshot != nil {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            sessionDetailNavigationTitle(
-                                session: navigationTitleSession,
-                                usesSelectedSessionState: true,
-                                layout: layout,
-                                tokens: tokens,
-                                now: context.date
-                            )
-                        }
-                    } else {
-                        sessionDetailNavigationTitle(
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        phoneSessionDetailFloatingCapsuleHeader(
                             session: navigationTitleSession,
-                            usesSelectedSessionState: canPresentSessionDetail,
+                            canPresentSessionDetail: canPresentSessionDetail,
                             layout: layout,
                             tokens: tokens,
-                            now: Date()
+                            onBack: {
+                                let activeTab = navigationState.compactSelectedTab
+                                let lane: WorkbenchNavigationBindingScheduler.Lane = activeTab == .workspaces
+                                    ? .compactWorkspacesPath
+                                    : .compactSessionsPath
+                                applyInteractiveNavigation(
+                                    .compactPathChanged(tab: activeTab, path: []),
+                                    lane: lane,
+                                    layout: layout
+                                )
+                            },
+                            moreMenuContent: {
+                                compactSessionMoreMenuContent(
+                                    detailedTranscript: detailedTranscript,
+                                    layout: layout
+                                )
+                            }
                         )
                     }
-                }
-            }
-            if layout.usesCompactNavigation {
-                workbenchChromeToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        CurrentSessionRefreshMenuButton()
-                        detailedTranscriptMenuToggle(detailedTranscript)
-
-                        Button {
-                            toggleInspector(layout: layout)
-                        } label: {
-                            Label(
-                                showingInspector ? L10n.text("ui.hide_details") : L10n.text("ui.show_details"),
-                                systemImage: "sidebar.right"
-                            )
+            } else {
+                baseDetailContent
+                    .navigationTitle(detailTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if navigationState.showsWorkspaceBackButton(
+                            usesCompactNavigation: layout.usesCompactNavigation
+                        ) {
+                            ToolbarItem(placement: .navigation) {
+                                Button {
+                                    open(.workspaces, layout: layout)
+                                } label: {
+                                    Label(L10n.text("ui.workspace"), systemImage: "chevron.backward")
+                                }
+                                // 宽屏需要显式动作，紧凑布局由外层 NavigationStack 提供系统返回。
+                                // 保留原生 toolbar 样式，同时显式扩展交互形状，避免只按图标可见区域命中。
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(.interaction, Rectangle())
+                                .accessibilityLabel(L10n.text("ui.workspace"))
+                                .accessibilityHint(L10n.text("ui.return_to_previous_level"))
+                                .accessibilityIdentifier("sessionDetail.workspaceBack")
+                            }
                         }
-
-                        if let session = sessionStore.selectedSession {
-                            Divider()
-                            SessionActionMenuContent(
-                                session: session,
-                                presentation: $sessionActionPresentation
-                            )
+                        // 第一帧就使用最终的两行标题和右侧菜单槽。目标会话尚未完成选择时只禁用动作，
+                        // 不替换 ToolbarContent，避免 push 过程中导航栏重新测量。
+                        ToolbarItem(placement: .principal) {
+                            Group {
+                                if canPresentSessionDetail,
+                                   isDetailActiveOnScreen,
+                                   sessionStore.selectedRuntimeActivitySnapshot != nil {
+                                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                                        sessionDetailNavigationTitle(
+                                            session: navigationTitleSession,
+                                            usesSelectedSessionState: true,
+                                            layout: layout,
+                                            tokens: tokens,
+                                            now: context.date
+                                        )
+                                    }
+                                } else {
+                                    sessionDetailNavigationTitle(
+                                        session: navigationTitleSession,
+                                        usesSelectedSessionState: canPresentSessionDetail,
+                                        layout: layout,
+                                        tokens: tokens,
+                                        now: Date()
+                                    )
+                                }
+                            }
                         }
-                    } label: {
-                        WorkbenchChromeIcon(systemName: "ellipsis")
-                            .foregroundStyle(tokens.primaryText.opacity(0.72))
-                            .workbenchToolbarChromeCircle(tokens: tokens)
-                    }
-                    .menuOrder(.fixed)
-                    .disabled(!canPresentSessionDetail)
-                    .accessibilityLabel(L10n.text("ui.options"))
-                }
-            } else if canPresentSessionDetail {
-                if let session = sessionStore.selectedSession {
-                    workbenchChromeToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            CurrentSessionRefreshMenuButton()
-                            detailedTranscriptMenuToggle(detailedTranscript)
-                            Divider()
-                            SessionActionMenuContent(
-                                session: session,
-                                presentation: $sessionActionPresentation
-                            )
-                        } label: {
-                            WorkbenchChromeIcon(systemName: "ellipsis")
-                                .foregroundStyle(tokens.secondaryText)
-                                .workbenchToolbarChromeCircle(tokens: tokens)
-                        }
-                        .menuOrder(.fixed)
-                        .accessibilityLabel(L10n.text("ui.options"))
-                    }
-                    if #available(iOS 26.0, *) {
-                        ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                    }
-                }
+                        if layout.usesCompactNavigation {
+                            workbenchChromeToolbarItem(placement: .topBarTrailing) {
+                                Menu {
+                                    compactSessionMoreMenuContent(
+                                        detailedTranscript: detailedTranscript,
+                                        layout: layout
+                                    )
+                                } label: {
+                                    WorkbenchChromeIcon(systemName: "ellipsis")
+                                        .foregroundStyle(tokens.primaryText.opacity(0.72))
+                                        .workbenchToolbarChromeCircle(tokens: tokens)
+                                }
+                                .menuOrder(.fixed)
+                                .disabled(!canPresentSessionDetail)
+                                .accessibilityLabel(L10n.text("ui.options"))
+                            }
+                        } else if canPresentSessionDetail {
+                            if let session = sessionStore.selectedSession {
+                                workbenchChromeToolbarItem(placement: .topBarTrailing) {
+                                    Menu {
+                                        CurrentSessionRefreshMenuButton()
+                                        detailedTranscriptMenuToggle(detailedTranscript)
+                                        Divider()
+                                        SessionActionMenuContent(
+                                            session: session,
+                                            hostScope: appStore.activeHostScope,
+                                            presentation: $sessionActionPresentation
+                                        )
+                                    } label: {
+                                        WorkbenchChromeIcon(systemName: "ellipsis")
+                                            .foregroundStyle(tokens.secondaryText)
+                                            .workbenchToolbarChromeCircle(tokens: tokens)
+                                    }
+                                    .menuOrder(.fixed)
+                                    .accessibilityLabel(L10n.text("ui.options"))
+                                }
+                                if #available(iOS 26.0, *) {
+                                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                                }
+                            }
 
-                workbenchChromeToolbarItem(placement: .topBarTrailing) {
-                    workbenchToolbarIconButton(
-                        systemImage: "arrow.clockwise",
-                        accessibilityLabel: L10n.text("ui.refresh_current_session"),
-                        tokens: tokens,
-                        isDisabled: sessionStore.isRefreshingSelectedSession || sessionStore.isLoading
-                    ) {
-                        Task { await sessionStore.refreshCurrentContext(origin: .routine) }
+                            workbenchChromeToolbarItem(placement: .topBarTrailing) {
+                                workbenchToolbarIconButton(
+                                    systemImage: "arrow.clockwise",
+                                    accessibilityLabel: L10n.text("ui.refresh_current_session"),
+                                    tokens: tokens,
+                                    isDisabled: sessionStore.isRefreshingSelectedSession || sessionStore.isLoading
+                                ) {
+                                    Task { await sessionStore.refreshCurrentContext(origin: .routine) }
+                                }
+                            }
+                            // 顶栏按钮各自独立，用固定间隔把磨砂圆之间的距离钉死，不靠系统按内容估算。
+                            if #available(iOS 26.0, *) {
+                                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                            }
+                            inspectorToolbarItem(layout: layout, tokens: tokens)
+                        }
                     }
-                }
-                // 顶栏按钮各自独立，用固定间隔把磨砂圆之间的距离钉死，不靠系统按内容估算。
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-                inspectorToolbarItem(layout: layout, tokens: tokens)
+                    .modifier(
+                        SessionNavigationMaterialModifier(
+                            usesCompactNavigation: layout.usesCompactNavigation,
+                            tokens: tokens,
+                            colorScheme: resolvedColorScheme,
+                            reduceTransparency: reduceTransparency
+                        )
+                    )
             }
         }
         .background(tokens.conversationCanvasBackground.ignoresSafeArea())
-        .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
-        .modifier(
-            SessionNavigationMaterialModifier(
-                usesCompactNavigation: layout.usesCompactNavigation,
-                tokens: tokens,
-                colorScheme: themeStore.resolvedColorScheme(for: colorScheme),
-                reduceTransparency: reduceTransparency
-            )
-        )
-        .sessionActionSheets(presentation: $sessionActionPresentation)
+        .modifier(SessionBottomTabBarModifier(
+            usesPhoneIntegratedBottomChrome: layout.usesPhoneIntegratedBottomChrome,
+            shouldHideTabBar: shouldHideTabBar || hidesTabBarForRelatedSession,
+            isActiveDetail: isDetailActiveOnScreen
+        ))
+        .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
+                if subagent.displayedTurn != nil, sessionStore.presentMemberQuestion(subagent, fromProgress: true) { return }
                 openRelatedSubagent(subagent, layout: layout)
             }
         )
@@ -1395,7 +1622,17 @@ struct UnifiedWorkbenchShell: View {
             get: { navigationState.compactSelectedTab },
             set: { tab in
                 let expectedTab = navigationState.compactSelectedTab
-                guard tab != expectedTab else { return }
+                if tab == expectedTab {
+                    guard layout.usesPhoneIntegratedBottomChrome,
+                          !tab.isGlobalSettings,
+                          !compactPath(for: tab).isEmpty else { return }
+                    applyInteractiveNavigation(
+                        .compactTabChanged(tab),
+                        lane: .compactTab,
+                        layout: layout
+                    )
+                    return
+                }
                 applyInteractiveNavigation(
                     .compactTabChanged(tab),
                     lane: .compactTab,
@@ -1416,7 +1653,7 @@ struct UnifiedWorkbenchShell: View {
         }
     }
 
-    private func open(
+    func open(
         _ destination: AppDestination,
         source: WorkbenchRootPage? = nil,
         layout: WorkbenchLayout,
@@ -1430,7 +1667,7 @@ struct UnifiedWorkbenchShell: View {
         applyNavigation(.open(destination, source: source), layout: layout, origin: origin)
     }
 
-    private func openSession(
+    func openSession(
         _ session: AgentSession,
         source: WorkbenchRootPage,
         layout: WorkbenchLayout
@@ -1442,8 +1679,19 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func synchronizeNavigation(for layout: WorkbenchLayout) {
-        applyNavigation(.synchronize(restorationRoute), layout: layout)
+    private func synchronizeNavigation(
+        for layout: WorkbenchLayout,
+        restoresCompactTab: Bool = false
+    ) {
+        let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
+            ? compactSelectedTabStorage.restoredTab(
+                legacyRawValue: legacySceneStoredCompactTabRawValue
+            )
+            : nil
+        applyNavigation(
+            .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
+            layout: layout
+        )
     }
 
     private func applyDebugLaunchRouteIfNeeded(layout: WorkbenchLayout) {
@@ -1488,6 +1736,10 @@ struct UnifiedWorkbenchShell: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             lastCompactNavigation = layout.usesCompactNavigation
+            // 即使两次换树落在同一轮渲染，也要按每次实际提交暂停或重建观察基线。
+            sidebarHighlightCoordinator.synchronize(
+                sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation)
+            )
             handleLayoutModeChange(
                 usesCompactNavigation: layout.usesCompactNavigation,
                 layout: layout
@@ -1555,7 +1807,7 @@ struct UnifiedWorkbenchShell: View {
         showingInspector = true
     }
 
-    private func toggleInspector(
+    func toggleInspector(
         layout: WorkbenchLayout,
         source: InspectorPresentationSource? = nil
     ) {
@@ -1649,342 +1901,4 @@ struct UnifiedWorkbenchShell: View {
             break
         }
     }
-
-    /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
-    private func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
-        let sidebarShortcuts = sidebarMonitorSections(now: Date())
-            .flatMap(\.sessions)
-            .prefix(9)
-            .map { WorkbenchCommandActions.SidebarShortcut(id: $0.id, title: $0.title) }
-        let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
-        let canStop = sessionStore.selectedSession.map { session in
-            session.id == visibleID && session.isRunning && session.activeTurnID != nil
-                && sessionStore.canControlSession(session)
-        } ?? false
-        let stopCurrentReply: (() -> Void)? = canStop ? { sessionStore.interruptSelectedTurn() } : nil
-        return WorkbenchCommandActions(
-            sidebarShortcuts: Array(sidebarShortcuts),
-            openJumpPanel: { isSessionJumpPanelPresented = true },
-            openSession: { open(.session($0), source: .sessions, layout: layout) },
-            newSession: { presentSheet(.newSession) },
-            stopCurrentReply: stopCurrentReply,
-            goBack: sessionHistory.canGoBack ? { stepSessionHistory(back: true, layout: layout) } : nil,
-            goForward: sessionHistory.canGoForward ? { stepSessionHistory(back: false, layout: layout) } : nil
-        )
-    }
-
-    private func stepSessionHistory(back: Bool, layout: WorkbenchLayout) {
-        var history = sessionHistory
-        // 已归档的会话仍留在 sessions 里，只是从列表投影中隐藏；前后切换要一起跳过。
-        let isAvailable: (SessionID) -> Bool = { id in
-            !sessionStore.archivedSessionIDs.contains(id) && sessionStore.sessions.contains { $0.id == id }
-        }
-        let target = back ? history.goBack(isAvailable: isAvailable) : history.goForward(isAvailable: isAvailable)
-        sessionHistory = history
-        if let target {
-            open(.session(target), source: .sessions, layout: layout)
-        }
-    }
-
-    private func applyNavigation(
-        _ event: WorkbenchNavigationEvent,
-        layout: WorkbenchLayout,
-        preferredSession: AgentSession? = nil,
-        origin: WorkbenchNavigationOrigin = .user
-    ) {
-        let commit = makeNavigationCommit(event, layout: layout, origin: origin)
-        commitVisualNavigation(commit)
-        commitNavigationSideEffects(
-            commit,
-            layout: layout,
-            preferredSession: preferredSession
-        )
-    }
-
-    /// TabView / NavigationStack 的 selection/path 必须在 Binding setter 所在事务内更新，
-    /// 否则系统高亮或返回手势会先走一帧，内容下一轮才跳到目标页。外部副作用继续延后，
-    /// 并以完整导航快照校验，避免快速连点或恢复事件执行已经过期的网络操作。
-    private func applyInteractiveNavigation(
-        _ event: WorkbenchNavigationEvent,
-        lane: WorkbenchNavigationBindingScheduler.Lane,
-        layout: WorkbenchLayout
-    ) {
-        navigationBindingScheduler.commit(
-            on: lane,
-            visualUpdate: {
-                let commit = makeNavigationCommit(event, layout: layout)
-                commitVisualNavigation(commit)
-                return commit
-            },
-            deferredSideEffect: { commit in
-                guard navigationState == commit.state else { return }
-                commitNavigationSideEffects(commit, layout: layout)
-            }
-        )
-    }
-
-    private func makeNavigationCommit(
-        _ event: WorkbenchNavigationEvent,
-        layout: WorkbenchLayout,
-        origin: WorkbenchNavigationOrigin = .user
-    ) -> WorkbenchNavigationCommit {
-        var nextState = navigationState
-        let effect = nextState.reduce(
-            event,
-            usesCompactNavigation: layout.usesCompactNavigation,
-            selectedSessionID: sessionStore.selectedSessionID
-        )
-        // 忽略 SwiftUI 对相同 path/tab 的回写；真实交互在视觉事务内撤销旧通知。
-        if nextState != navigationState || effect != nil {
-            sessionStore.notificationNavigation.observe(event, origin: origin)
-        }
-        return WorkbenchNavigationCommit(state: nextState, effect: effect)
-    }
-
-    private func commitVisualNavigation(_ commit: WorkbenchNavigationCommit) {
-        // 一个事件只提交一个本地导航状态，避免 NavigationStack 在同一帧接收多次 path 写入。
-        if commit.state != navigationState {
-            navigationState = commit.state
-        }
-    }
-
-    private func commitNavigationSideEffects(
-        _ commit: WorkbenchNavigationCommit,
-        layout: WorkbenchLayout,
-        preferredSession: AgentSession? = nil
-    ) {
-        if restorationRoute != commit.state.route {
-            restorationRoute = commit.state.route
-        }
-
-        switch commit.effect {
-        case .returnToSessionList:
-            sessionStore.returnToSessionList()
-        case .selectSession(let sessionID):
-            let session = preferredSession?.id == sessionID
-                ? preferredSession
-                : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
-            guard let session else {
-                applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
-                return
-            }
-            Task {
-                await sessionStore.selectSession(session)
-                applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
-            }
-        case nil:
-            break
-        }
-    }
-
-    @ToolbarContentBuilder
-    private func inspectorToolbarItem(
-        layout: WorkbenchLayout,
-        tokens: ThemeTokens
-    ) -> some ToolbarContent {
-        if layout.usesSheetInspectorNavigation, #available(iOS 26.0, *) {
-            ToolbarItem(placement: .topBarTrailing) {
-                inspectorToolbarButton(
-                    layout: layout,
-                    tokens: tokens,
-                    source: .sessionToolbarInspector
-                )
-            }
-            // 只有中等宽度的独立按钮是稳定锚点；attached Inspector 不参与 Sheet zoom。
-            .matchedTransitionSource(
-                id: InspectorPresentationSource
-                    .sessionToolbarInspector
-                    .transitionSourceID,
-                in: presentationNamespace
-            )
-            // 按钮自带磨砂圆，系统共享玻璃必须关掉，否则是两层背景。
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            // iOS 18–25 仍可打开 Inspector，只取消依赖新 Toolbar API 的 zoom 来源。
-            workbenchChromeToolbarItem(placement: .topBarTrailing) {
-                inspectorToolbarButton(
-                    layout: layout,
-                    tokens: tokens,
-                    source: nil
-                )
-            }
-        }
-    }
-
-    private func inspectorToolbarButton(
-        layout: WorkbenchLayout,
-        tokens: ThemeTokens,
-        source: InspectorPresentationSource?
-    ) -> some View {
-        workbenchToolbarIconButton(
-            systemImage: "sidebar.right",
-            accessibilityLabel: showingInspector
-                ? L10n.text("ui.hide_details")
-                : L10n.text("ui.show_details"),
-            tokens: tokens,
-            isActive: showingInspector
-        ) {
-            toggleInspector(layout: layout, source: source)
-        }
-        .accessibilityIdentifier("sessionDetail.inspector")
-    }
-
-    /// 顶栏图标按钮的统一形态：44pt 扁平磨砂圆，和工作区胶囊、侧栏控件同一档材质。
-    /// 调用方必须把它放进 `workbenchChromeToolbarItem`（或自行 `sharedBackgroundVisibility(.hidden)`），
-    /// 否则 iOS 26 的系统玻璃底板会叠在这层磨砂下面。
-    private func workbenchToolbarIconButton(
-        systemImage: String,
-        accessibilityLabel: String,
-        tokens: ThemeTokens,
-        isActive: Bool = false,
-        isDisabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            // 磨砂圆只作为背景，不参与布局；外层 ToolbarItem 负责关掉
-            // iOS 26 自动附加的系统玻璃底板。
-            WorkbenchChromeIcon(systemName: systemImage)
-                .workbenchToolbarChromeCircle(tokens: tokens)
-        }
-        .foregroundStyle(isActive ? tokens.tint(for: .active) : tokens.secondaryText)
-        .disabled(isDisabled)
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    private func sessionDetailNavigationTitle(
-        session: AgentSession?,
-        usesSelectedSessionState: Bool,
-        layout: WorkbenchLayout,
-        tokens: ThemeTokens,
-        now: Date
-    ) -> some View {
-        let showsStatus = usesSelectedSessionState && selectedSessionShowsNavigationStatus
-        let subtitle = usesSelectedSessionState
-            ? sessionTitleSubtitle(now: now)
-            : SessionNavigationTitlePresentation.pendingSubtitle(session: session)
-        let subtitleColor = usesSelectedSessionState
-            ? sessionTitleSubtitleColor(tokens: tokens, now: now)
-            : tokens.secondaryText
-        return VStack(spacing: 1) {
-            // 标题只保留一行当前任务；普通状态收进固定副标题槽，
-            // 避免 running / idle 切换时把整条时间线向下推。
-            Text(session?.title ?? L10n.text("ui.session"))
-                .font(.headline)
-                .foregroundStyle(tokens.primaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            HStack(spacing: 5) {
-                if showsStatus {
-                    Circle()
-                        .fill(subtitleColor)
-                        .frame(width: 5, height: 5)
-                        .accessibilityHidden(true)
-                }
-                Text(subtitle)
-                    .font(
-                        SessionNavigationTitlePresentation.subtitleFont(
-                            layout: layout,
-                            themeStore: themeStore
-                        )
-                    )
-                    .foregroundStyle(subtitleColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-        .multilineTextAlignment(.center)
-        .frame(width: layout.titleMaxWidth)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(session?.title ?? L10n.text("ui.session"))
-        .accessibilityValue(
-            usesSelectedSessionState ? sessionTitleAccessibilityValue(now: now) : subtitle
-        )
-        .accessibilityIdentifier("sessionDetail.title")
-    }
-
-    private func sessionTitleSubtitle(now: Date) -> String {
-        guard let session = sessionStore.selectedSession else {
-            return L10n.text("ui.session")
-        }
-
-        if selectedSessionShowsNavigationStatus {
-            let status = session.displayStatus(foregroundActivity: sessionStore.selectedForegroundActivity)
-            if let snapshot = sessionStore.selectedRuntimeActivitySnapshot {
-                let elapsed = RuntimeActivityDisplay.compactClockDuration(
-                    now.timeIntervalSince(snapshot.turnStartedAt)
-                )
-                return "\(status.title) · \(elapsed)"
-            }
-            return status.title
-        }
-
-        let project = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
-        return project.isEmpty ? session.displayStatus(foregroundActivity: sessionStore.selectedForegroundActivity).title : project
-    }
-
-    private func sessionTitleAccessibilityValue(now: Date) -> String {
-        guard let session = sessionStore.selectedSession else {
-            return L10n.text("ui.session")
-        }
-        guard selectedSessionShowsNavigationStatus else {
-            return sessionTitleSubtitle(now: now)
-        }
-
-        let status = session.displayStatus(foregroundActivity: sessionStore.selectedForegroundActivity)
-        if let runtimeDisplay = RuntimeActivityDisplay.make(
-            snapshot: sessionStore.selectedRuntimeActivitySnapshot,
-            webSocketStatus: sessionStore.webSocketStatus,
-            now: now
-        ) {
-            // 视觉副标题只留状态和时长；连接诊断仍完整提供给 VoiceOver。
-            return "\(status.title) · \(runtimeDisplay.detailText)"
-        }
-        return status.title
-    }
-
-    private var selectedSessionShowsNavigationStatus: Bool {
-        guard let session = sessionStore.selectedSession else {
-            return false
-        }
-        return session.isRunning ||
-            sessionStore.selectedForegroundActivity != nil ||
-            session.pendingApproval != nil ||
-            session.status == SessionStatus.failed.rawValue ||
-            session.status == SessionStatus.waitingForInput.rawValue ||
-            session.status == SessionStatus.waitingForApproval.rawValue
-    }
-
-    private func sessionTitleSubtitleColor(tokens: ThemeTokens, now: Date) -> Color {
-        guard selectedSessionShowsNavigationStatus else {
-            return tokens.tertiaryText
-        }
-        if let runtimeDisplay = RuntimeActivityDisplay.make(
-            snapshot: sessionStore.selectedRuntimeActivitySnapshot,
-            webSocketStatus: sessionStore.webSocketStatus,
-            now: now
-        ) {
-            return tokens.tint(for: runtimeDisplay.tone)
-        }
-        return selectedSessionStatusColor(tokens: tokens)
-    }
-
-    private func selectedSessionStatusColor(tokens: ThemeTokens) -> Color {
-        guard let session = sessionStore.selectedSession else {
-            return tokens.tertiaryText
-        }
-        switch session.displayStatus(foregroundActivity: sessionStore.selectedForegroundActivity).tone {
-        case .active:
-            return tokens.tint(for: .active)
-        case .warning:
-            return tokens.warning
-        case .danger:
-            return .red
-        case .complete:
-            return tokens.success
-        case .neutral:
-            return tokens.tertiaryText
-        }
-    }
-
 }

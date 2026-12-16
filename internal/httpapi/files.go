@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"errors"
 	"io/fs"
 	"mime"
@@ -62,6 +61,7 @@ type fileReadResponse struct {
 	Size              int64  `json:"size"`
 	ContentBase64     string `json:"content_base64"`
 	OriginalByteCount int64  `json:"original_byte_count,omitempty"`
+	ContentVersion    string `json:"contentVersion,omitempty"`
 }
 
 type fileReadResolvedPath struct {
@@ -171,13 +171,7 @@ func (r *Router) fileReadHandler(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "仅支持图片预览")
 		return
 	}
-	writeJSON(w, http.StatusOK, fileReadResponse{
-		Path:          realPath,
-		Name:          filepath.Base(realPath),
-		ContentType:   contentType,
-		Size:          int64(len(data)),
-		ContentBase64: base64.StdEncoding.EncodeToString(data),
-	})
+	writeFileReadResult(w, req, realPath, contentType, data)
 }
 
 var errFilePathOutsideScope = errors.New("file path outside scope")
@@ -264,11 +258,8 @@ func (r *Router) filePathLexicallyInScope(raw string) bool {
 				}
 			}
 		}
-		// 只读查找，不推进 LastUsedAt、不登记 pending use：分类错误不是一次真实访问。
-		if _, ok := r.managedWorktreeForPathFromMemory(candidate); ok {
-			return true
-		}
-		if _, ok := r.managedWorktreeForPathFromRegistry(candidate); ok {
+		// 只读查找，不推进 LastUsedAt、不登记 pending use、不触发并发旧记录迁移写盘：分类错误不是一次真实访问。
+		if r.hasManagedWorktreeForLexicalPath(candidate) {
 			return true
 		}
 		for _, root := range r.cfg.BrowseRoots {

@@ -23,7 +23,7 @@
 ## 工具边界
 
 - 禁止调用 `list_threads`、`wait_threads`、`read_thread`、`send_message_to_thread`，也禁止通过组合工具、浏览器、脚本或其他名字间接调用 Codex Desktop 的任务列表/任务历史能力。
-- 任务状态只使用持久化证据：GitHub Issue 描述与评论、dispatch-intent、Branch、Worktree、Commit、PR、CI 和合并状态。证据不足时 fail-closed，不恢复、不创建、不追求补满并发。
+- 任务状态只使用持久化证据：GitHub Issue 描述与评论、dispatch-intent、Branch、Worktree、Commit、PR、CI 和合并状态。证据不足时 fail-closed，不恢复、不创建。
 - 禁止运行 build、test、xcodebuild、Simulator/真机、浏览器、图片生成、外部高级代理、GitHub CI 长轮询或大日志读取。
 - 单轮墙钟上限仍为 8 分钟；第 7 分钟停止新查询和派发并结束。这个规则不能强制取消尚未返回的平台工具；guard 负责留下阻塞阶段并阻止后续轮重叠。
 - 每次调用非 guard 外部工具前，先更新阶段：
@@ -71,8 +71,8 @@
 1. 获取租约。
 2. 用 GitHub MCP 或 `gh --repo gaixianggeng/mimi-remote` 精简查询 Open Issue 的 `status: In Progress`、`status: Verify`、`status: Todo` 标签，只取判定所需字段。
 3. 使用 GitHub 评论、Branch/Worktree、Commit/PR 同步可客观确认的 `Verify`/`Done`；不能确认则不改。
-4. 低于 AGENTS.md 规定的并发上限时，可从 Todo 选择独立、信息充分、无阻塞且无任何派发证据的候选。排序：bug > Feature > 非 UI 改进/发布/自动化 > 纯 UI；同类按已有优先级、范围清晰度和创建时间。
+4. 可从 Todo 选择独立、信息充分、无阻塞且无任何派发证据的候选。排序：bug > Feature > 非 UI 改进/发布/自动化 > 纯 UI；同类按已有优先级、范围清晰度和创建时间。
 5. 每张候选严格执行 dispatch-intent 事务；任何未知结果立即停止本轮剩余派发。
 6. 第 7 分钟或工作完成时停止新工具，调用 guard `finish`，输出简短可审计摘要。
 
-输出必须区分：In Progress / Verify 数量、持久化在途数量、本轮同步、创建的 intent 与结果、未补位原因。每次 GitHub 写入都明确告知。不得声称平台级强制取消或 8 分钟终态已经由项目侧实现。
+输出必须区分：In Progress / Verify 数量、持久化在途数量、本轮同步、创建的 intent 与结果、未派发原因。每次 GitHub 写入都明确告知。不得声称平台级强制取消或 8 分钟终态已经由项目侧实现。

@@ -59,6 +59,10 @@ func (d *deepSeekCredentialRenewal) release() { <-d.gate }
 // Harness 拒绝 token 时（通常是它重启过），先为受管连接换上同一地址上的新凭据，再试一次。
 // 返回的错误可用 errors.Is 区分：地址不可用、凭据读不到、凭据被拒，其余按服务不可达处理。
 func (r *Router) authenticatedDeepSeekClient(ctx context.Context) (*harnessclient.Client, error) {
+	return r.openDeepSeekClient(ctx, true)
+}
+
+func (r *Router) openDeepSeekClient(ctx context.Context, allowRenewal bool) (*harnessclient.Client, error) {
 	for renewed := false; ; renewed = true {
 		token, err := readDeepSeekTokenFile(r.cfg.DeepSeek.TokenFile)
 		if err != nil {
@@ -76,7 +80,7 @@ func (r *Router) authenticatedDeepSeekClient(ctx context.Context) (*harnessclien
 		if err == nil {
 			return client, nil
 		}
-		if renewed || !errors.Is(err, harnessclient.ErrCredentialsRejected) ||
+		if !allowRenewal || renewed || !errors.Is(err, harnessclient.ErrCredentialsRejected) ||
 			!r.renewRejectedDeepSeekCredential(ctx, token) {
 			return nil, err
 		}
@@ -116,7 +120,11 @@ func (r *Router) renewRejectedDeepSeekCredential(ctx context.Context, rejected s
 	renewCtx, cancel := context.WithTimeout(ctx, deepSeekCredentialRenewalTimeout)
 	defer cancel()
 	if err := r.renewDeepSeekCredential(renewCtx); err != nil {
-		renewal.failedAt = time.Now()
+		// 调用方主动取消（或自带更短 deadline 提前到期）不是系统探测失败，
+		// 不能写入共享冷却时间去阻塞仍在门外等待的健康调用方。
+		if ctx.Err() == nil {
+			renewal.failedAt = time.Now()
+		}
 		log.Printf("DeepSeek 启动凭据未能自动更新 err=%s", sanitizeGatewayDiagnostic(err.Error()))
 		return false
 	}

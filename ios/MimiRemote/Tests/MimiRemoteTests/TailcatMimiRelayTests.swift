@@ -279,7 +279,41 @@ extension TailcatExperimentRoutingTests {
         await sessions.mimiRelay.task?.value
 
         XCTAssertEqual(fixture.controller.relayServiceChoice(profileID: profileID), .tailcatDefault)
-        XCTAssertNotNil(sessions.mimiRelayNotice, "用户要能看到这次为什么没启用")
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format("ui.relay_activation_failed", L10n.text("ui.pairing_onboarding_no_enabled_assistant"))
+        )
+    }
+
+    func testInvalidRelayActivationReceiptUsesRecoveryMessage() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        // 依次模拟缺少必需字段和回执不属于本次启用。两者都不能把内部错误拼进提示。
+        for receipt in [#"{"state":"completed"}"#, #"{"id":"other","state":"pending"}"#] {
+            ManagedUpgradeURLProtocol.configure { request in
+                if request.request.url?.lastPathComponent == "rollback" {
+                    request.respond(body: #"{"state":"rolled_back"}"#)
+                } else {
+                    request.respond(body: receipt)
+                }
+            }
+            let fixture = try makeControllerFixture(startResults: [])
+            defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+            try await seedUpgradeProfile(fixture.store, endpoint: "http://localhost:9")
+            let sessions = SessionStore(
+                appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+                tailcatExperimentController: fixture.controller
+            )
+
+            sessions.activateMimiRelay()
+            await sessions.mimiRelay.task?.value
+
+            XCTAssertEqual(
+                sessions.mimiRelayNotice,
+                L10n.format("ui.relay_activation_failed", L10n.text("ui.error_invalid_response"))
+            )
+            XCTAssertEqual(ManagedUpgradeURLProtocol.requests.last?.url?.lastPathComponent, "rollback")
+        }
     }
 
     func testTransportFailureRollbackUsesNewRequestForRetry() async throws {
@@ -302,6 +336,13 @@ extension TailcatExperimentRoutingTests {
         )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format(
+                "ui.relay_activation_failed",
+                L10n.text("ui.managed_devices_pairing_network_error")
+            )
+        )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
 
@@ -315,6 +356,13 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(ids.count, 2)
         XCTAssertEqual(Set(ids).count, 2, "传输失败后已回滚的请求不能再次用于启用")
         XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "rollback" }.count, 2)
+    }
+
+    func testRelayActivationTimeoutUsesTimedOutRecoveryMessage() {
+        XCTAssertEqual(
+            SessionStore.mimiRelayActivationFailureReason(URLError(.timedOut)),
+            L10n.text("ui.error_timed_out")
+        )
     }
 
     func testCancelledActivationClearsRequestWithoutDeletingNextAttempt() async throws {
@@ -719,6 +767,294 @@ extension TailcatExperimentRoutingTests {
         XCTAssertNil(sessions.inFlightConnectionChangeGeneration)
         let starts = await fixture.runtime.startCallCount()
         XCTAssertEqual(starts, 1)
+    }
+
+    /// 启用任务刚创建尚未调度就被取消时，旧任务不能延迟写入 requestID 或误回滚随后启动的新任务（#1200）。
+    func testImmediateCancelBeforeTaskStartsDoesNotReuseRequestIDOrRollbackNextActivation() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        let secondStarted = expectation(description: "second activation reached server")
+        ManagedUpgradeURLProtocol.configure { request in
+            if request.request.url?.lastPathComponent == "rollback" {
+                request.respond(body: #"{"state":"rolled_back"}"#)
+            } else {
+                secondStarted.fulfill()
+                // 用确定拒绝快速结束第二次任务，避免轮询等待 90 秒。
+                request.respond(status: 409, body: #"{"code":"tailcat_agents_disabled","error":"全部助手已关闭"}"#)
+            }
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9", dnsName: nil)
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+
+        sessions.activateMimiRelay()
+        let firstTask = try XCTUnwrap(sessions.mimiRelay.task)
+        let firstID = fixture.controller.relayActivationRequestID(profileID: profileID)
+        sessions.cancelMimiRelay()
+        sessions.activateMimiRelay()
+        let secondTask = try XCTUnwrap(sessions.mimiRelay.task)
+        let secondID = fixture.controller.relayActivationRequestID(profileID: profileID)
+
+        XCTAssertNotEqual(secondID, firstID, "同帧取消后重建启用必须分配新 requestID")
+        await fulfillment(of: [secondStarted], timeout: 3)
+        await firstTask.value
+        await secondTask.value
+
+        let requests = ManagedUpgradeURLProtocol.requests
+        let activations = requests.filter { $0.url?.lastPathComponent == "managed-pairing-operations" }
+        XCTAssertEqual(activations.count, 1, "未调度即取消的旧任务不得向服务端发起启用")
+        let body = try XCTUnwrap(activations.first?.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(payload["request_id"], secondID.uuidString)
+        XCTAssertFalse(
+            requests.contains { $0.url?.path.contains(firstID.uuidString) == true },
+            "未发出启用请求的旧任务不得对服务端发送回滚"
+        )
+    }
+
+    func testProfileEditedBeforeActivationStartsSendsNeitherRequestNorRollback() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(status: 409, body: #"{"code":"unexpected_request"}"#)
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9")
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+
+        sessions.activateMimiRelay()
+        let task = try XCTUnwrap(sessions.mimiRelay.task)
+        // 同一个 MainActor 回合里编辑档案，任务开始时已捕获的 revision 过期。
+        XCTAssertTrue(try fixture.store.renameConnectionProfile(id: profileID, displayName: "Renamed Mac"))
+        await task.value
+
+        XCTAssertTrue(ManagedUpgradeURLProtocol.requests.isEmpty, "过期档案不能向原电脑发送启用或回滚")
+    }
+
+    /// 新增电脑切到新档案后，同一帧连续触发多次 reconcileMimiRelay 不得打断刚为新档案启动的启用（#1200）。
+    func testRepeatedReconcileAfterProfileSwitchKeepsNewActivationAlive() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        let activated = expectation(description: "single activation request")
+        ManagedUpgradeURLProtocol.configure { request in
+            if request.request.url?.lastPathComponent == "rollback" {
+                request.respond(body: #"{"state":"rolled_back"}"#)
+            } else {
+                activated.fulfill()
+                request.respond(status: 409, body: #"{"code":"tailcat_agents_disabled","error":"全部助手已关闭"}"#)
+            }
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9", dnsName: nil)
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        fixture.controller.selectRelayService(.mimi, profileID: profileID)
+
+        let grant = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "ent-1", productID: ManagedConnectionProductID.betaRedemption, status: .active,
+                expiresAt: Date().addingTimeInterval(3600)
+            ),
+            token: "tok", tokenExpiresAt: Date().addingTimeInterval(900)
+        )
+        struct StubEntitlementAPI: ManagedConnectionEntitlementAPIClient {
+            let grant: ManagedConnectionEntitlementGrant
+            func resolve(signedAppTransaction: String, signedTransaction: String) async throws -> ManagedConnectionEntitlementGrant { grant }
+            func redeem(code: String) async throws -> ManagedConnectionEntitlementGrant { grant }
+        }
+        let entitlements = ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: StubEntitlementAPI(grant: grant)
+        )
+        await entitlements.redeem(code: "MIMI-TEST-1200")
+
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+        // 模拟此前正在跟踪旧电脑档案，随后新增并切换到当前档案。
+        sessions.mimiRelay.profileID = "previous-mac"
+
+        sessions.reconcileMimiRelay(entitlements)
+        let firstOperationID = try XCTUnwrap(sessions.mimiRelay.operationID)
+        let firstTask = try XCTUnwrap(sessions.mimiRelay.task)
+
+        // 模拟同帧后续 .onChange(of: activeConnectionProfileID) 再次触发对账。
+        sessions.reconcileMimiRelay(entitlements)
+        XCTAssertEqual(sessions.mimiRelay.operationID, firstOperationID, "同一新档案的后续对账不能取消刚启动的启用")
+        XCTAssertFalse(firstTask.isCancelled)
+
+        await fulfillment(of: [activated], timeout: 3)
+        await firstTask.value
+    }
+
+    func testDelayedDisableDoesNotClearNewerEnabledRoute() async throws {
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"),
+                .success("http://127.0.0.1:49153"),
+            ],
+            managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49152"))
+
+        await fixture.runtime.blockNextStop()
+        let disableTask = Task {
+            await fixture.controller.setEnabled(false, appStore: fixture.store)
+        }
+        await fixture.runtime.waitForBlockedStop()
+
+        // While the earlier disable awaits runtime.stop(), a newer enable completes.
+        let reEnabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(reEnabled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+
+        await fixture.runtime.releaseBlockedStop()
+        let disableSettled = await disableTask.value
+        XCTAssertFalse(disableSettled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+    }
+
+    func testDelayedSavedRouteFallbackStopDoesNotClearNewerEnabledRoute() async throws {
+        let probedEndpoints = TailcatRouteRecorder()
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"),
+                .success("http://127.0.0.1:49153"),
+            ],
+            managedProfile: true,
+            routeProbe: { endpoint, _, _ in
+                await probedEndpoints.record(endpoint)
+            }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        XCTAssertTrue(fixture.store.canUseSavedFallback(.tailscale))
+
+        await fixture.runtime.blockNextStop()
+        let fallbackTask = Task {
+            await fixture.controller.useSavedRouteOnce(.tailscale, appStore: fixture.store)
+        }
+        await fixture.runtime.waitForBlockedStop()
+
+        let reEnabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(reEnabled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+
+        await fixture.runtime.releaseBlockedStop()
+        let fallbackConnected = await fallbackTask.value
+        XCTAssertFalse(fallbackConnected)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+        let recorded = await probedEndpoints.endpoints
+        XCTAssertTrue(recorded.isEmpty, "retired fallback stop must not start preflight")
+    }
+
+    func testDelayedSavedRoutePreflightDoesNotOverwriteReplacementProfileState() async throws {
+        let suiteName = "TailcatExperimentRoutingTests.FallbackSwitch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profiles = [
+            ConnectionProfile(
+                id: "mac-a",
+                displayName: "Mac A",
+                endpoint: "http://100.64.0.10:8787",
+                lastSuccessfulAt: nil,
+                connectionRoute: .managedTailcat
+            ),
+            ConnectionProfile(
+                id: "mac-b",
+                displayName: "Mac B",
+                endpoint: "http://100.64.0.20:8787",
+                lastSuccessfulAt: nil,
+                connectionRoute: .managedTailcat
+            ),
+        ]
+        defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
+        defaults.set("mac-a", forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        for profile in profiles {
+            try tokenStore.save("token-\(profile.id)", profileID: profile.id)
+            try tokenStore.saveTailcatAddress("tailcat:\(profile.id)", profileID: profile.id)
+        }
+
+        let probeGate = TailcatLocalProbeGate()
+        let store = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { endpoint, _, _ in
+                if endpoint == "http://100.64.0.10:8787" {
+                    let allowed = await probeGate.probe()
+                    if !allowed {
+                        throw URLError(.cannotConnectToHost)
+                    }
+                }
+            }
+        )
+        let runtime = TailcatExperimentRuntimeStub(startResults: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+        ])
+        let controller = TailcatExperimentController(
+            appStore: store,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: runtime,
+            bridge: .init(
+                isAvailable: true,
+                generatePrivateKey: { "private-key" },
+                publicKey: { _ in "nodekey:public-key" }
+            )
+        )
+
+        let macAReady = await controller.prepareRoute(appStore: store)
+        XCTAssertTrue(macAReady)
+        XCTAssertTrue(store.canUseSavedFallback(.tailscale))
+
+        let fallbackTask = Task {
+            await controller.useSavedRouteOnce(.tailscale, appStore: store)
+        }
+        await probeGate.waitForProbe()
+
+        // Switch active profile to Mac B while Mac A's saved-route preflight is still suspended.
+        let preparedB = try await controller.prepareConnectionProfileSwitch(id: "mac-b", appStore: store)
+        try await controller.stagePreparedRouteIfNeeded(preparedB, appStore: store)
+        _ = try await store.commitConnectionSettings(preparedB)
+        await controller.commitPreparedRouteIfNeeded(preparedB, appStore: store)
+        XCTAssertEqual(store.activeConnectionProfileID, "mac-b")
+        XCTAssertEqual(controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+
+        await probeGate.finish(false)
+        let fallbackConnected = await fallbackTask.value
+        XCTAssertFalse(fallbackConnected)
+        XCTAssertEqual(store.activeConnectionProfileID, "mac-b")
+        XCTAssertEqual(controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(store.isTailcatExperimentModeEnabled)
     }
 
 }

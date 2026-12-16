@@ -11,6 +11,7 @@ tailcat_output="$bundle_root/Resources/mimi-tailcat-experiment"
 # fallback behind claude.legacy_bridge.
 bridge_output="$bundle_root/Resources/alleycat-claude-bridge"
 adapter_output="$bundle_root/Resources/mimi-claude-adapter"
+agy_adapter_output="$bundle_root/Resources/mimi-agy-adapter"
 launch_agent_output="$bundle_root/Library/LaunchAgents/com.gaixianggeng.mimi.mac.agentd.plist"
 launch_agent_source="$SRCROOT/Resources/LaunchAgents/com.gaixianggeng.mimi.mac.agentd.plist"
 configuration="${CONFIGURATION:-Debug}"
@@ -113,6 +114,17 @@ else
   /usr/bin/lipo -create "${outputs[@]}" -output "$agentd_output"
 fi
 chmod 0755 "$agentd_output"
+# The UI may offer doctor --fix only when this bundled CLI includes the reviewed
+# identity-preserving implementation. Older, unverified, and shallow builds fail closed.
+capability_file="$bundle_root/Resources/agentd-onboarding-capability"
+: > "$capability_file"
+reviewed_doctor_commit=296e901cbf3325d7291b717074390d36d7afa51e
+if [[ -f "$project_root/cmd/agentd/doctor_permissions.go" ]] &&
+   git -C "$project_root" merge-base --is-ancestor "$reviewed_doctor_commit" HEAD 2>/dev/null &&
+   backend_changes="$(git -C "$project_root" status --porcelain --untracked-files=all -- cmd/agentd internal go.mod go.sum)" &&
+   [[ -z "$backend_changes" ]]; then
+  printf '%s' 'identity_preserving_doctor_fix' > "$capability_file"
+fi
 cp "$launch_agent_source" "$launch_agent_output"
 /usr/bin/plutil -lint "$launch_agent_output" >/dev/null
 log "agentd 已内嵌：archs=${architectures[*]}"
@@ -176,6 +188,8 @@ if [[ -z "$cargo_binary" ]]; then
   exit 1
 fi
 
+bridge_stage="$(mktemp -d "${TARGET_BUILD_DIR%/}/mimi-claude-bridge.XXXXXX")"
+trap 'rm -rf -- "$bridge_stage"' EXIT
 bridge_outputs=()
 for architecture in "${architectures[@]}"; do
   case "$architecture" in
@@ -184,34 +198,18 @@ for architecture in "${architectures[@]}"; do
   esac
   # target-dir 按 profile/target 分开，Cargo 的增量产物可以跨 build phase 复用。
   rust_target_dir="$cache_root/rust/$rust_profile/$rust_target"
-  mkdir -p "$rust_target_dir"
-  cargo_args=(
-    build
-    --locked
-    --manifest-path "$project_root/Cargo.toml"
-    --package alleycat-claude-bridge
-    --bin alleycat-claude-bridge
-    --target "$rust_target"
-    --target-dir "$rust_target_dir"
-  )
-  if [[ "$rust_profile" == "release" ]]; then
-    cargo_args+=(--release)
-  fi
-  bridge_binary="$rust_target_dir/$rust_target/$rust_profile/alleycat-claude-bridge"
+  bridge_binary="$bridge_stage/$rust_target"
   rust_started_at=$SECONDS
   log "构建 Claude bridge：arch=${architecture} target=${rust_target} profile=${rust_profile} target-dir=${rust_target_dir}"
-  # Drop MACOSX_DEPLOYMENT_TARGET for this build. Xcode sets it for the Swift
-  # target, and cargo applies it to host artifacts too — which breaks the
-  # proc-macro crates rustc has to load at compile time (`can't find crate for
-  # tokio_macros`). The bridge's own deployment floor comes from the target
-  # triple, so nothing is lost by unsetting it here.
-  if ! env -u MACOSX_DEPLOYMENT_TARGET "$cargo_binary" "${cargo_args[@]}"; then
+  # 先在共享 target 锁内复制每个切片，再合成或写入此构建的 App。
+  if ! bash "$project_root/scripts/development-cache-lock.sh" "$rust_target_dir.lock" -- \
+    python3 "$SRCROOT/Scripts/build-embedded-claude-bridge.py" \
+      "$project_root" "$cargo_binary" "$rust_target" "$rust_profile" "$rust_target_dir" \
+      "$bridge_binary" "$bridge_stage/inputs"; then
     echo "Mimi Remote Mac 构建失败：无法为 $rust_target 构建 Claude bridge。" >&2
     echo "缺少目标时先安装：rustup target add $rust_target" >&2
     exit 1
   fi
-  [[ -x "$bridge_binary" ]] \
-    || { echo "Mimi Remote Mac 构建失败：Cargo 未产出 $bridge_binary。" >&2; exit 1; }
   log "Claude bridge 构建完成：arch=${architecture} elapsed=$((SECONDS - rust_started_at))s"
   bridge_outputs+=("$bridge_binary")
 done
@@ -278,6 +276,31 @@ fi
 chmod 0755 "$adapter_output"
 log "Claude 适配器已内嵌：archs=${architectures[*]} bun=${bun_version} elapsed=$((SECONDS - adapter_started_at))s"
 
+# --- Antigravity ACP 适配器 --------------------------------------------------
+agy_adapter_root="$project_root/bridges/agy-acp"
+agy_started_at=$SECONDS
+(cd "$agy_adapter_root" && "$bun_binary" install --frozen-lockfile --omit optional >/dev/null)
+agy_adapter_outputs=()
+for architecture in "${architectures[@]}"; do
+  case "$architecture" in
+    arm64) bun_target=bun-darwin-arm64 ;;
+    x86_64) bun_target=bun-darwin-x64 ;;
+  esac
+  agy_adapter_build="$cache_root/agy-adapter/$architecture/mimi-agy-adapter"
+  mkdir -p "$(dirname "$agy_adapter_build")"
+  log "构建 Antigravity 适配器：arch=${architecture} target=${bun_target}"
+  (cd "$agy_adapter_root" && "$bun_binary" build --compile --minify --target="$bun_target" src/main.ts --outfile "$agy_adapter_build" >/dev/null)
+  agy_adapter_outputs+=("$agy_adapter_build")
+done
+
+if [[ ${#agy_adapter_outputs[@]} -eq 1 ]]; then
+  cp "${agy_adapter_outputs[0]}" "$agy_adapter_output"
+else
+  /usr/bin/lipo -create "${agy_adapter_outputs[@]}" -output "$agy_adapter_output"
+fi
+chmod 0755 "$agy_adapter_output"
+log "Antigravity 适配器已内嵌：archs=${architectures[*]} bun=${bun_version} elapsed=$((SECONDS - agy_started_at))s"
+
 entitlements_args=()
 if [[ -n "${CODE_SIGN_ENTITLEMENTS:-}" && -f "$SRCROOT/$CODE_SIGN_ENTITLEMENTS" ]]; then
   entitlements_args=(--entitlements "$SRCROOT/$CODE_SIGN_ENTITLEMENTS")
@@ -297,6 +320,10 @@ if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTIT
     --entitlements "$SRCROOT/Resources/ClaudeAdapter.entitlements" \
     --options runtime --timestamp=none "$adapter_output"
   /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+    --identifier com.gaixianggeng.mimi.mac.agy-adapter \
+    --entitlements "$SRCROOT/Resources/ClaudeAdapter.entitlements" \
+    --options runtime --timestamp=none "$agy_adapter_output"
+  /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
     --identifier com.gaixianggeng.mimi.mac.tailcat \
     --options runtime --timestamp=none "$tailcat_output"
 fi
@@ -306,6 +333,8 @@ fi
 "$bridge_output" --version >/dev/null
 "$adapter_output" --version >/dev/null
 "$adapter_output" --capabilities >/dev/null
+"$agy_adapter_output" --version >/dev/null
+"$agy_adapter_output" --capabilities >/dev/null
 log "内嵌二进制 smoke check 通过"
 
 # This phase runs after Xcode has sealed the bundle, so the binaries it just

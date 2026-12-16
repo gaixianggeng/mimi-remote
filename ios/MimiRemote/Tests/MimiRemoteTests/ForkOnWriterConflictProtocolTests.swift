@@ -91,6 +91,55 @@ final class ForkOnWriterConflictProtocolTests: XCTestCase {
         XCTAssertEqual(forked.id, "thread-forked")
     }
 
+    func testSuccessfulForkResponseWithoutUsableThreadKeepsOutcomeUnconfirmed() async throws {
+        let project = AgentProject(id: "proj-fork", name: "Fork", path: "/tmp/fork-boundary")
+        let unusableResults = [
+            #"{}"#,
+            #"{"thread":{"cwd":"/tmp/fork-boundary"}}"#,
+            #"{"thread":{"id":" ","cwd":"/tmp/fork-boundary"}}"#
+        ]
+        for reply in unusableResults {
+            let transport = FakeCodexAppServerTransport()
+            let runtime = CodexAppServerSessionRuntime(
+                endpoint: "http://127.0.0.1:8787",
+                token: "outer-token",
+                transportFactory: { transport },
+                configProvider: {
+                    makeDirectAppServerConfig(
+                        project: project,
+                        allowedMethods: ["initialize", "initialized", "thread/fork"]
+                    )
+                }
+            )
+            let client = CodexAppServerSessionAPIClient(runtime: runtime)
+            let task = Task {
+                try await client.forkSession(
+                    threadID: "thread-source",
+                    workspace: AgentWorkspace(project: project),
+                    reason: .worktreeHandoff
+                )
+            }
+            defer { task.cancel() }
+            let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            transportResponse(
+                transport,
+                id: initialize.id,
+                result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#
+            )
+            let fork = try await waitForFakeAppServerRequest(transport, method: "thread/fork", after: 1)
+            transportResponse(transport, id: fork.id, result: reply)
+
+            do {
+                _ = try await task.value
+                XCTFail("Fork result had no usable thread identity: \(reply)")
+            } catch {
+                XCTAssertEqual(UserFacingError(error).category, .outcomeUnknown, reply)
+            }
+            let pendingReconciliations = await runtime.pendingForkReconciliationsByToken.count
+            XCTAssertEqual(pendingReconciliations, 0)
+        }
+    }
+
     func testForkTimeoutReconcilesLateResponseFromThreadStarted() async throws {
         let project = AgentProject(id: "proj-late-fork", name: "Late Fork", path: "/tmp/late-fork")
         let transport = FakeCodexAppServerTransport()

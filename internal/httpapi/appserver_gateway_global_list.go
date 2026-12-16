@@ -1,13 +1,11 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,10 +17,46 @@ import (
 // appServerGatewayGlobalListGitWait 是全局发现响应等待 Git 归属判定的上限（#789）。
 // 响应策略在每条连接唯一的读循环里同步执行，等待越久，同连接后面的作用域列表、
 // 历史读取就排得越久。缓存命中时不需要等待；冷缓存或 Git 变慢时最多等这么久，
-// 还没结论的目录让本页返回“重取本页”的 cursor，判定在后台继续并写入缓存。
+// 还没结论时返回重取游标，判定在后台继续并写入缓存。
 var appServerGatewayGlobalListGitWait = 300 * time.Millisecond
 
+const gatewayGlobalListTokenPrefix = "mimi_"
+
+type gatewayGlobalListCursor struct {
+	upstream      string
+	query         string
+	samePageRetry bool
+}
+
+type agyGlobalListSearch struct {
+	term          string
+	query         string
+	dirs          []string
+	params        map[string]any
+	matches       []agyGlobalListSearchMatch
+	startCursor   string
+	samePageRetry bool
+	degradedMeta  map[string]any
+	worktreeEpoch uint64
+}
+
+type agyGlobalListSearchMatch struct {
+	raw          json.RawMessage
+	claimVersion uint64
+}
+
+func (search *agyGlobalListSearch) claimVersionAt(index int, current uint64) uint64 {
+	if index < len(search.matches) {
+		return search.matches[index].claimVersion
+	}
+	return current
+}
+
 func (p *appServerGatewayPolicy) resolveGlobalListCursor(params map[string]any) error {
+	return p.resolveGlobalListCursorForSearch(params, nil)
+}
+
+func (p *appServerGatewayPolicy) resolveGlobalListCursorForSearch(params map[string]any, search *agyGlobalListSearch) error {
 	raw, exists := params["cursor"]
 	if !exists || raw == nil {
 		return nil
@@ -33,17 +67,24 @@ func (p *appServerGatewayPolicy) resolveGlobalListCursor(params map[string]any) 
 		return fmt.Errorf("thread/list.cursor 必须是非空字符串")
 	}
 	p.mu.Lock()
-	upstream, found := p.globalListCursors[token]
+	cursor, found := p.globalListCursors[token]
 	p.mu.Unlock()
-	if !found {
-		return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接")
+	var query string
+	if search != nil {
+		query = search.query
 	}
-	if strings.TrimSpace(upstream) == "" {
+	if !found || cursor.query != query {
+		return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
+	}
+	if search != nil {
+		search.samePageRetry = cursor.samePageRetry
+	}
+	if strings.TrimSpace(cursor.upstream) == "" {
 		// 重试首页的 cursor（见 storeGlobalListRetryCursor）：上游首页本来就不带 cursor。
 		delete(params, "cursor")
 		return nil
 	}
-	params["cursor"] = upstream
+	params["cursor"] = cursor.upstream
 	return nil
 }
 
@@ -63,194 +104,167 @@ func (p *appServerGatewayPolicy) storeGlobalListRetryCursor(upstream string) (st
 }
 
 func (p *appServerGatewayPolicy) storeGlobalListCursorToken(upstream string) (string, error) {
-	raw := make([]byte, 18)
-	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("生成 thread/list 安全 cursor 失败")
+	token, err := generateRandomGlobalListToken()
+	if err != nil {
+		return "", err
 	}
-	token := "mimi_" + base64.RawURLEncoding.EncodeToString(raw)
 	p.mu.Lock()
-	if p.globalListCursors == nil || len(p.globalListCursors) >= appServerGatewayGlobalCursorMax {
-		// cursor 只在当前 gateway 连接内有效。容量到顶时整体换代比逐项 LRU 更简单，
-		// 旧页继续请求会明确失败，不会退回接受 upstream 原始 cursor。
-		p.globalListCursors = map[string]string{}
-	}
-	p.globalListCursors[token] = upstream
+	p.storeGlobalListCursorsLocked(map[string]gatewayGlobalListCursor{token: {upstream: upstream}})
 	p.mu.Unlock()
 	return token, nil
 }
 
-func (p *appServerGatewayPolicy) sanitizeGlobalThreadListResponse(
-	payload []byte,
-	pending appServerGatewayPendingThreadRequest,
-) ([]byte, []appServerGatewayAllowedThread, error) {
-	var response map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &response); err != nil {
-		return nil, nil, fmt.Errorf("thread/list response 无效")
+func (p *appServerGatewayPolicy) storeGlobalListCursorsLocked(cursors map[string]gatewayGlobalListCursor) {
+	if p.globalListCursors == nil || len(p.globalListCursors)+len(cursors) > appServerGatewayGlobalCursorMax {
+		// 按整页换代，避免后写的反向游标清掉同页的前向游标。
+		p.globalListCursors = map[string]gatewayGlobalListCursor{}
 	}
-	var resultFields map[string]json.RawMessage
-	if raw := response["result"]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &resultFields) != nil {
-		return nil, nil, fmt.Errorf("thread/list response.result 必须是对象")
-	}
-	dataRaw, ok := resultFields["data"]
-	if !ok || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
-		return nil, nil, fmt.Errorf("thread/list response.data 必须是数组")
-	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(dataRaw, &rawItems); err != nil {
-		return nil, nil, fmt.Errorf("thread/list response.data 必须是数组")
-	}
+	maps.Copy(p.globalListCursors, cursors)
+}
 
-	limit := int64(appServerGatewayThreadListMaxLimit)
-	if pending.responseLimitSet {
-		limit = pending.responseLimit
-	}
-	if limit <= 0 || limit > appServerGatewayThreadListMaxLimit {
-		limit = appServerGatewayThreadListMaxLimit
-	}
-	// 先收集需要 Git 归属判定的 browse-root 目录，统一并行判定，再逐条裁剪。
-	type globalListCandidate struct {
-		itemFields map[string]json.RawMessage
-		thread     appServerGatewayThreadWire
-		threadID   string
-		scope      gatewayScope
-	}
-	candidates := make([]globalListCandidate, 0, len(rawItems))
-	var gitPaths []string
-	seenGitPaths := map[string]struct{}{}
-	for _, rawItem := range rawItems {
-		var itemFields map[string]json.RawMessage
-		var thread appServerGatewayThreadWire
-		if json.Unmarshal(rawItem, &itemFields) != nil || json.Unmarshal(rawItem, &thread) != nil {
-			continue
-		}
-		threadIDRaw := firstNonEmptyRaw(thread.ID, thread.ThreadID, thread.SessionID)
-		cwdRaw := firstNonEmptyRaw(thread.CWD, thread.Path)
-		threadID := strings.TrimSpace(threadIDRaw)
-		cwd := strings.TrimSpace(cwdRaw)
-		if threadID == "" || threadID != threadIDRaw || cwd == "" || cwd != cwdRaw || !filepath.IsAbs(cwd) {
-			continue
-		}
-		scope, ok := p.router.gatewayScopeForPath(cwd)
-		if !ok {
-			continue
-		}
-		info, err := os.Stat(scope.realPath)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		if strings.TrimSpace(scope.project.ID) == "" && scope.browse {
-			if _, seen := seenGitPaths[scope.realPath]; !seen {
-				seenGitPaths[scope.realPath] = struct{}{}
-				gitPaths = append(gitPaths, scope.realPath)
-			}
-		}
-		candidates = append(candidates, globalListCandidate{itemFields: itemFields, thread: thread, threadID: threadID, scope: scope})
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), appServerGatewayGlobalListGitWait)
-	defer cancel()
-	projectByPath, unsettledPaths := p.resolveGlobalListBrowseProjects(ctx, gitPaths)
+func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any, dirs []string) string {
+	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params, dirs))
+}
 
-	// incomplete 表示本页有条目在等待预算内没能判定归属。这些条目既不能放行，
-	// 也不能当作“已不存在”，所以本页不能推进 cursor。
-	incomplete := false
-	safeItems := make([]map[string]any, 0, min(len(candidates), int(limit)))
-	allowedThreads := make([]appServerGatewayAllowedThread, 0, cap(safeItems))
-	for _, candidate := range candidates {
-		if int64(len(safeItems)) >= limit {
-			break
-		}
-		itemFields, thread, threadID, scope := candidate.itemFields, candidate.thread, candidate.threadID, candidate.scope
-		project := scope.project
-		if strings.TrimSpace(project.ID) == "" && scope.browse {
-			if _, unsettled := unsettledPaths[scope.realPath]; unsettled {
-				incomplete = true
-				continue
-			}
-			project = projectByPath[scope.realPath]
-		}
-		if strings.TrimSpace(project.ID) == "" {
-			continue
-		}
-
-		// 外部 browse-root Worktree 和所有显式 parent 子会话都只有“可读发现”资格。
-		// 上游即使声明 canAcceptDirectInput=true，也不能越过 Phase 1 父会话管理边界。
-		forceReadOnly := scope.browse || strings.TrimSpace(thread.ParentThreadID) != ""
-		canAccept := false
-		directInputKnown := forceReadOnly || thread.CanAcceptDirectInput != nil
-		if thread.CanAcceptDirectInput != nil && !forceReadOnly {
-			canAccept = *thread.CanAcceptDirectInput
-		}
-
-		safeThread := copyGatewayRawFields(itemFields,
-			"id", "sessionId", "threadId", "parentThreadId", "cwd", "path",
-			"name", "preview", "status", "modelProvider", "source", "threadSource",
-			"agentNickname", "agentRole", "gitInfo", "createdAt", "updatedAt", "recencyAt",
-			"canAcceptDirectInput",
-			// Claude bridge 在会话被本机其他 Claude 进程持有时附带的持有方摘要
-			// （entrypoint/kind/status/pid），只用于展示"正在 Mac 上运行"，不参与授权。
-			"claudeOwner",
-			// Claude 桌面版"主会话派生会话"的父会话 ID，只用于列表分组展示。
-			// 它不是 parentThreadId：派生会话是完整会话，不因此变成只读。
-			"spawnedFromThreadId",
-		)
-		if forceReadOnly {
-			safeThread["canAcceptDirectInput"] = false
-		}
-		safeThread["mimiRemote"] = map[string]any{
-			"projectId":   project.ID,
-			"projectName": project.Name,
-			"projectPath": project.Path,
-			"discovery":   "global",
-			"readOnly":    forceReadOnly,
-		}
-		safeItems = append(safeItems, safeThread)
-		allowedThreads = append(allowedThreads, appServerGatewayAllowedThread{
-			id:                   threadID,
-			runtimeID:            normalizeAppServerRuntimeID(p.runtimeID),
-			cwd:                  scope.realPath,
-			scopeID:              scope.id,
-			canAcceptDirectInput: canAccept,
-			directInputKnown:     directInputKnown,
-			readOnly:             forceReadOnly,
-		})
+func (search *agyGlobalListSearch) backwardsQuery() string {
+	params := maps.Clone(search.params)
+	params["sortDirection"] = "asc"
+	if search.params["sortDirection"] == "asc" {
+		params["sortDirection"] = "desc"
 	}
+	return gatewayAgyGlobalListQuery(appServerRuntimeAgyID, params, search.dirs)
+}
 
-	safeResult := map[string]any{"data": safeItems}
-	if incomplete {
-		cursor, err := p.storeGlobalListRetryCursor(pending.upstreamCursor)
-		if err != nil {
-			return nil, nil, err
-		}
-		log.Printf("app-server gateway global thread/list incomplete runtime=%s returned=%d upstream=%d; client will retry the same page", p.runtimeID, len(safeItems), len(rawItems))
-		safeResult["nextCursor"] = cursor
-	} else if rawCursor, exists := resultFields["nextCursor"]; exists && !bytes.Equal(bytes.TrimSpace(rawCursor), []byte("null")) {
-		var upstreamCursor string
-		if json.Unmarshal(rawCursor, &upstreamCursor) == nil && strings.TrimSpace(upstreamCursor) != "" {
-			cursor, err := p.storeGlobalListCursor(upstreamCursor)
-			if err != nil {
-				return nil, nil, err
-			}
-			safeResult["nextCursor"] = cursor
-		}
-	} else if exists {
-		safeResult["nextCursor"] = nil
+func (search *agyGlobalListSearch) cursorAt(row threadListStageACandidate, inclusive bool) (string, error) {
+	// Agy 的 keyset 游标使用排序时间和 id。按最后返回的命中定位，
+	// 避免丢掉同一个上游页内用于确认续页的额外命中。
+	field := "updatedAt"
+	if key := search.params["sortKey"]; key == nil || key == "created_at" {
+		field = "createdAt"
 	}
-	safeResponse := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      response["id"],
-		"result":  safeResult,
+	var timestamp *float64
+	if json.Unmarshal(row.itemFields[field], &timestamp) != nil || timestamp == nil {
+		return "", fmt.Errorf("Antigravity thread/list 响应缺少有效的排序时间")
 	}
-	rewritten, err := json.Marshal(safeResponse)
+	cursor, err := json.Marshal(struct {
+		Value     float64 `json:"v"`
+		ID        string  `json:"id"`
+		Inclusive bool    `json:"incl,omitempty"`
+	}{Value: *timestamp, ID: row.threadID, Inclusive: inclusive})
 	if err != nil {
-		return nil, nil, fmt.Errorf("重写 thread/list response 失败：%w", err)
+		return "", err
 	}
-	return rewritten, allowedThreads, nil
+	return base64.RawURLEncoding.EncodeToString(cursor), nil
+}
+
+func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessage) bool {
+	if search.term == "" {
+		return true
+	}
+	var name, preview string
+	_ = json.Unmarshal(fields["name"], &name)
+	var searchPreview *string
+	if raw, ok := fields["searchPreview"]; ok && json.Unmarshal(raw, &searchPreview) == nil && searchPreview != nil {
+		preview = *searchPreview
+	} else {
+		_ = json.Unmarshal(fields["preview"], &preview)
+	}
+	return strings.Contains(adapterThreadListSearchLower(name+"\n"+preview), search.term)
+}
+
+func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListRequestBinding, stageA threadListStageACandidates, matches []agyGlobalListSearchMatch) upstreamFrameDecision {
+	pending := binding.pendingThread
+	search := *pending.agySearch
+	search.matches = matches
+	if stageA.upstreamListMeta["complete"] == false {
+		search.degradedMeta = stageA.upstreamListMeta
+	}
+	params := maps.Clone(search.params)
+	params["cursor"] = stageA.trimmedNextCursor
+	request, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": binding.frameID, "method": "thread/list", "params": params,
+	})
+	if err != nil {
+		return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error()))
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.recheckOrCleanThreadListBindingLocked(binding, p.now(), false) {
+		return upstreamFrameDecision{}
+	}
+	// 同一 RPC 的上游请求串行发送，复用原 id、预算和等待截止时间。
+	pending.upstreamCursor = stageA.trimmedNextCursor
+	pending.agySearch = &search
+	p.pendingThreads[binding.key] = pending
+	return upstreamFrameDecision{
+		upstreamRequest: request,
+		abortUpstreamRequest: func() {
+			p.finishAgyGlobalListSearch(binding.key, pending.pendingSeq)
+		},
+	}
+}
+
+func (p *appServerGatewayPolicy) rememberAgySearchClientRequest(id *json.RawMessage) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := gatewayRequestIDKey(id)
+	if p.closed || p.historyRetired || p.agySearchStopped || p.pendingThreads[key].agySearch == nil {
+		return false
+	}
+	if p.pendingClientRequests == nil {
+		p.pendingClientRequests = map[string]appServerGatewayPendingClientRequest{}
+	}
+	p.pendingClientRequests[key] = appServerGatewayPendingClientRequest{method: "thread/list", createdAt: p.now()}
+	return true
+}
+
+func (p *appServerGatewayPolicy) canSendAgyGlobalListContinuation() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && !p.historyRetired && !p.agySearchStopped
+}
+
+func (p *appServerGatewayPolicy) finishAgyGlobalListSearch(key string, seq uint64) {
+	p.mu.Lock()
+	history := p.removeAgyGlobalListSearchLocked(key, seq)
+	p.mu.Unlock()
+	p.releaseHistoryInflight(history)
+}
+
+// observer 只接管审批与运行态。客户端离开后禁止新增搜索登记，并释放所有原搜索的指纹。
+func (p *appServerGatewayPolicy) stopAgyGlobalListSearches() {
+	p.mu.Lock()
+	p.agySearchStopped = true
+	var histories []appServerGatewayPendingHistoryRequest
+	for key, pending := range p.pendingThreads {
+		if pending.agySearch != nil {
+			histories = append(histories, p.removeAgyGlobalListSearchLocked(key, pending.pendingSeq))
+		}
+	}
+	p.mu.Unlock()
+	for _, history := range histories {
+		p.releaseHistoryInflight(history)
+	}
+}
+
+func (p *appServerGatewayPolicy) removeAgyGlobalListSearchLocked(key string, seq uint64) appServerGatewayPendingHistoryRequest {
+	pending := p.pendingThreads[key]
+	if pending.agySearch == nil || pending.pendingSeq != seq {
+		return appServerGatewayPendingHistoryRequest{}
+	}
+	// 三张表共享原 thread 登记的生命周期，不能按可复用的 RPC id 单独删除。
+	delete(p.pendingThreads, key)
+	delete(p.pendingClientRequests, key)
+	history := p.pendingHistory[key]
+	delete(p.pendingHistory, key)
+	return history
 }
 
 // resolveGlobalListBrowseProjects 判定 browse-root 目录各自归属哪个已登记项目（归属不到
 // 时为空 Project）。unsettled 里的目录在等待预算内没有结论：本页对它们既不放行，
 // 也不当作不存在。目录都不在 Git 仓库里时不扫描已登记项目。
-func (p *appServerGatewayPolicy) resolveGlobalListBrowseProjects(ctx context.Context, paths []string) (map[string]projects.Project, map[string]struct{}) {
+func (p *appServerGatewayPolicy) resolveGlobalListBrowseProjects(ctx context.Context, paths []string, refreshedProjects []projects.Project) (map[string]projects.Project, map[string]struct{}) {
 	projectByPath := map[string]projects.Project{}
 	unsettled := map[string]struct{}{}
 	if len(paths) == 0 {
@@ -263,7 +277,7 @@ func (p *appServerGatewayPolicy) resolveGlobalListBrowseProjects(ctx context.Con
 		// 未判定的目录之后仍可能属于某个仓库：也要把已登记项目的判定一并发起，
 		// 预算用完时它们在后台继续，客户端重取本页时两边都已命中缓存。
 		if !result.settled || result.ok {
-			projectByCommonDir, projectsSettled = p.authorizedProjectsByGitCommonDir(ctx)
+			projectByCommonDir, projectsSettled = p.authorizedProjectsByGitCommonDirWithSnapshot(ctx, refreshedProjects)
 			break
 		}
 	}
@@ -288,9 +302,17 @@ func (p *appServerGatewayPolicy) resolveGlobalListBrowseProjects(ctx context.Con
 // authorizedProjectsByGitCommonDir 按 Git common-dir 归并已登记项目。settled=false 表示
 // 有项目的 Git 没给出结论：此时查不到归属不能当作“仓库未授权”的证据。
 func (p *appServerGatewayPolicy) authorizedProjectsByGitCommonDir(ctx context.Context) (map[string]projects.Project, bool) {
+	return p.authorizedProjectsByGitCommonDirWithSnapshot(ctx, nil)
+}
+
+func (p *appServerGatewayPolicy) authorizedProjectsByGitCommonDirWithSnapshot(ctx context.Context, refreshedProjects []projects.Project) (map[string]projects.Project, bool) {
 	grouped := map[string][]projects.Project{}
 	out := map[string]projects.Project{}
-	registered := p.router.projects.List()
+	registered := refreshedProjects
+	if registered == nil && p.router != nil && p.router.projects != nil {
+		// 阶段 A 锁外解析 Git 归属时刷新已登记项目的规范路径，避免配置符号链接改指后仍归属到旧仓库。
+		registered = p.router.projects.List()
+	}
 	paths := make([]string, 0, len(registered))
 	for _, project := range registered {
 		paths = append(paths, project.RealPath)

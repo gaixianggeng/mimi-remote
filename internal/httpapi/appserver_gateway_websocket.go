@@ -17,7 +17,14 @@ func (r *Router) proxyAppServerGateway(ctx context.Context, client *websocket.Co
 	configureGatewayReadConn(client)
 	configureGatewayReadConn(upstream)
 	policy := newAppServerGatewayPolicy(r, "codex")
-	defer policy.releaseAllHistoryInflight()
+	if r != nil && r.codexWriterLocks != nil {
+		policy.attachCodexExternalWatcher(ctx, r.codexWriterLocks, func(payload []byte) {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = writeWebSocketFrame(client, &clientWriteMu, websocket.TextMessage, payload)
+		})
+	}
 	defer policy.close()
 
 	go func() {
@@ -43,16 +50,23 @@ func (r *Router) proxyAppServerGateway(ctx context.Context, client *websocket.Co
 // newAppServerGatewayPolicy 初始化一次连接（或一个 broker 会话）的全部策略状态。
 // broker 与一对一代理必须共用同一套初始化，否则两条路径的裁剪规则会悄悄分叉。
 func newAppServerGatewayPolicy(r *Router, runtimeID string) *appServerGatewayPolicy {
+	var evictionEpoch uint64
+	if r != nil {
+		r.gatewayThreadsMu.Lock()
+		evictionEpoch = r.gatewayRestrictionEvictionEpoch
+		r.gatewayThreadsMu.Unlock()
+	}
 	return &appServerGatewayPolicy{
-		router:                r,
-		runtimeID:             runtimeID,
-		pendingThreads:        map[string]appServerGatewayPendingThreadRequest{},
-		pendingClientRequests: map[string]appServerGatewayPendingClientRequest{},
-		pendingServerRequests: map[string]appServerGatewayPendingServerRequest{},
-		activeServerTurns:     map[string]struct{}{},
-		pendingHistory:        map[string]appServerGatewayPendingHistoryRequest{},
-		historyBudgets:        map[string]appServerGatewayHistoryBudget{},
-		allowedThreads:        map[string]appServerGatewayAllowedThread{},
+		router:                   r,
+		runtimeID:                runtimeID,
+		restrictionEvictionEpoch: evictionEpoch,
+		pendingThreads:           map[string]appServerGatewayPendingThreadRequest{},
+		pendingClientRequests:    map[string]appServerGatewayPendingClientRequest{},
+		pendingServerRequests:    map[string]appServerGatewayPendingServerRequest{},
+		activeServerTurns:        map[string]struct{}{},
+		pendingHistory:           map[string]appServerGatewayPendingHistoryRequest{},
+		historyBudgets:           map[string]appServerGatewayHistoryBudget{},
+		allowedThreads:           map[string]appServerGatewayAllowedThread{},
 	}
 }
 
@@ -89,14 +103,18 @@ func pingGatewayConnection(ctx context.Context, conn *websocket.Conn, writeMu *s
 type clientFrameInterceptor func(payload []byte) (handled bool, response []byte)
 
 // clientFrameForwardTracker 在帧写入前登记 broker 必须保留的生命周期状态。
-// 返回的 rollback 只在上游写入失败时调用。
-type clientFrameForwardTracker func(messageType int, payload []byte) (rollback func())
+// 返回的 rollback 只在上游写入失败时调用。登记失败时由调用方撤销在途请求。
+type clientFrameForwardTracker func(messageType int, payload []byte) (rollback func(), policyErr *appServerGatewayPolicyError)
 
 // clientFrameAuthorizer 在策略校验前确认当前连接仍有上游写权限。broker 用同一把
 // frameMu 串行化接管与整帧处理，避免旧连接先消费审批状态、随后才发现自己已被替换。
 type clientFrameAuthorizer func() bool
 
 func (r *Router) copyClientFramesToAppServer(ctx context.Context, client *websocket.Conn, upstream *websocket.Conn, clientWriteMu *sync.Mutex, upstreamWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, frameMu *sync.Mutex, authorize clientFrameAuthorizer, intercept clientFrameInterceptor, trackForward clientFrameForwardTracker) string {
+	return r.copyClientFramesToAppServerForSink(ctx, client, upstream, clientWriteMu, upstreamWriteMu, policy, monitor, frameMu, authorize, intercept, trackForward, 0)
+}
+
+func (r *Router) copyClientFramesToAppServerForSink(ctx context.Context, client *websocket.Conn, upstream *websocket.Conn, clientWriteMu *sync.Mutex, upstreamWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, frameMu *sync.Mutex, authorize clientFrameAuthorizer, intercept clientFrameInterceptor, trackForward clientFrameForwardTracker, clientSinkGen uint64) string {
 	for {
 		messageType, payload, err := client.ReadMessage()
 		if err != nil {
@@ -105,7 +123,7 @@ func (r *Router) copyClientFramesToAppServer(ctx context.Context, client *websoc
 		if frameMu != nil {
 			frameMu.Lock()
 		}
-		reason, stop := r.processClientFrameToAppServer(ctx, client, upstream, clientWriteMu, upstreamWriteMu, policy, monitor, authorize, intercept, trackForward, messageType, payload)
+		reason, stop := r.processClientFrameToAppServerForSink(ctx, client, upstream, clientWriteMu, upstreamWriteMu, policy, monitor, authorize, intercept, trackForward, messageType, payload, clientSinkGen)
 		if frameMu != nil {
 			frameMu.Unlock()
 		}
@@ -116,6 +134,10 @@ func (r *Router) copyClientFramesToAppServer(ctx context.Context, client *websoc
 }
 
 func (r *Router) processClientFrameToAppServer(ctx context.Context, client *websocket.Conn, upstream *websocket.Conn, clientWriteMu *sync.Mutex, upstreamWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, authorize clientFrameAuthorizer, intercept clientFrameInterceptor, trackForward clientFrameForwardTracker, messageType int, payload []byte) (string, bool) {
+	return r.processClientFrameToAppServerForSink(ctx, client, upstream, clientWriteMu, upstreamWriteMu, policy, monitor, authorize, intercept, trackForward, messageType, payload, 0)
+}
+
+func (r *Router) processClientFrameToAppServerForSink(ctx context.Context, client *websocket.Conn, upstream *websocket.Conn, clientWriteMu *sync.Mutex, upstreamWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, authorize clientFrameAuthorizer, intercept clientFrameInterceptor, trackForward clientFrameForwardTracker, messageType int, payload []byte, clientSinkGen uint64) (string, bool) {
 	if authorize != nil && !authorize() {
 		return "broker_sink_replaced", true
 	}
@@ -130,15 +152,33 @@ func (r *Router) processClientFrameToAppServer(ctx context.Context, client *webs
 		}
 	}
 	policyStart := time.Now()
-	forwardPayload, policyErr := policy.validateClientFrameContext(ctx, messageType, payload)
+	forwardPayload, policyErr := policy.validateClientFrameForSink(ctx, messageType, payload, clientSinkGen)
 	policyDuration := time.Since(policyStart)
 	monitor.logSessionListStage(payload, "request_policy", policyDuration)
+	var rollbackForward func()
+	if policyErr == nil {
+		if cachedPayload, ok := policy.cachedAccountTokenUsageResponse(payload, time.Now()); ok {
+			writeStart := time.Now()
+			if err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, cachedPayload); err != nil {
+				return gatewayCloseReason("client_cache_write", err), true
+			}
+			monitor.recordForward("upstream_to_client", len(cachedPayload), len(cachedPayload), policyDuration, time.Since(writeStart), cachedPayload)
+			return "", false
+		}
+		if trackForward != nil {
+			// 先登记再写上游，极快的回执或事件才能找到所属提交。
+			rollbackForward, policyErr = trackForward(messageType, forwardPayload)
+			if policyErr != nil {
+				policy.consumePendingClientRequest(policyErr.id)
+			}
+		}
+	}
 	if policyErr != nil {
 		monitor.recordPolicyError("client_to_upstream", policy.runtimeID, payload, policyErr, policyDuration)
 		if policyErr.historyBudgetRejected {
 			monitor.recordHistoryBudgetRejected()
 		}
-		// 非法请求只回 JSON-RPC error，不把高危帧送到 app-server。
+		// 被策略拒绝的请求只回 JSON-RPC 错误，避免发送给上游。
 		if !writeGatewayPolicyError(client, clientWriteMu, policyErr) {
 			return "client_policy_error_write_failed", true
 		}
@@ -147,21 +187,7 @@ func (r *Router) processClientFrameToAppServer(ctx context.Context, client *webs
 		}
 		return "", false
 	}
-	if cachedPayload, ok := policy.cachedAccountTokenUsageResponse(payload, time.Now()); ok {
-		writeStart := time.Now()
-		if err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, cachedPayload); err != nil {
-			return gatewayCloseReason("client_cache_write", err), true
-		}
-		monitor.recordForward("upstream_to_client", len(cachedPayload), len(cachedPayload), policyDuration, time.Since(writeStart), cachedPayload)
-		return "", false
-	}
 	requestID := monitor.beginRPCRequest(forwardPayload, len(forwardPayload))
-	var rollbackForward func()
-	if trackForward != nil {
-		// 必须先登记再写上游；否则极快的 turn/started 或 turn/completed
-		// 可能先被 broker 读到，留下反向的生命周期竞态。
-		rollbackForward = trackForward(messageType, forwardPayload)
-	}
 	writeStart := time.Now()
 	if err := writeWebSocketFrame(upstream, upstreamWriteMu, messageType, forwardPayload); err != nil {
 		if rollbackForward != nil {
@@ -190,10 +216,17 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 		}
 		monitor.logSessionListStage(payload, "upstream_received", 0)
 		policyStart := time.Now()
-		forwardPayload, forward, policyErr := policy.observeUpstreamFrame(messageType, payload)
+		decision := policy.observeUpstreamFrameDecision(messageType, payload)
 		policyDuration := time.Since(policyStart)
 		monitor.logSessionListStage(payload, "response_policy", policyDuration)
-		if policyErr != nil {
+		if decision.policyErr != nil {
+			if decision.releasePins != nil {
+				decision.releasePins(0)
+			}
+			policyErr := decision.policyErr
+			if policyErr.resetConnection {
+				return "ambiguous_server_request"
+			}
 			monitor.recordPolicyError("upstream_to_client", policy.runtimeID, payload, policyErr, policyDuration)
 			if policyErr.historyResponseBlocked {
 				monitor.recordHistoryResponseBlocked(len(payload), payload)
@@ -207,17 +240,26 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 			}
 			continue
 		}
-		if !forward {
+		if !decision.forward {
+			if decision.releasePins != nil {
+				decision.releasePins(0)
+			}
 			monitor.recordDropped("upstream_to_client", len(payload), policyDuration)
 			continue
 		}
 		writeStart := time.Now()
-		if err := writeWebSocketFrame(to, toWriteMu, messageType, forwardPayload); err != nil {
+		if err := writeWebSocketFrame(to, toWriteMu, messageType, decision.forwardPayload); err != nil {
+			if decision.releasePins != nil {
+				decision.releasePins(0)
+			}
 			return gatewayCloseReason("client_write", err)
+		}
+		if decision.releasePins != nil {
+			decision.releasePins(appServerHistoryMediaReadGrace)
 		}
 		writeDuration := time.Since(writeStart)
 		monitor.logSessionListStage(payload, "client_written", writeDuration)
-		monitor.recordForward("upstream_to_client", len(payload), len(forwardPayload), policyDuration, writeDuration, forwardPayload)
+		monitor.recordForward("upstream_to_client", len(payload), len(decision.forwardPayload), policyDuration, writeDuration, decision.forwardPayload)
 	}
 }
 

@@ -279,13 +279,30 @@ func (m *relayMonitor) releaseHistoryInflight(fingerprint string, owner string) 
 	defer m.mu.Unlock()
 	request, exists := m.historyInflight[fingerprint]
 	if exists && request.owner == owner {
-		delete(m.historyInflight, fingerprint)
-		stats := m.gateway.Methods[request.method]
-		if stats.Inflight > 0 {
-			stats.Inflight--
-		}
-		m.gateway.Methods[request.method] = stats
+		m.removeHistoryInflightLocked(fingerprint, request)
 	}
+}
+
+func (m *relayMonitor) releaseHistoryInflightByOwnerPrefix(ownerPrefix string) {
+	if m == nil || ownerPrefix == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for fingerprint, request := range m.historyInflight {
+		if strings.HasPrefix(request.owner, ownerPrefix) {
+			m.removeHistoryInflightLocked(fingerprint, request)
+		}
+	}
+}
+
+func (m *relayMonitor) removeHistoryInflightLocked(fingerprint string, request relayHistoryInflightRequest) {
+	delete(m.historyInflight, fingerprint)
+	stats := m.gateway.Methods[request.method]
+	if stats.Inflight > 0 {
+		stats.Inflight--
+	}
+	m.gateway.Methods[request.method] = stats
 }
 
 func (m *relayMonitor) recordHistoryResponseMetrics(method string, responseBytes int, blocked bool) {

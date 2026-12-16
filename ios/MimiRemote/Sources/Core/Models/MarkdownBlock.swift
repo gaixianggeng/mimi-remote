@@ -72,13 +72,26 @@ struct MarkdownBlock: Identifiable, Hashable {
     let id: Int
     let sourceByteRange: Range<Int>?
     let kind: Kind
+    let rawHTML: String?
+
+    init(id: Int, sourceByteRange: Range<Int>?, kind: Kind, rawHTML: String? = nil) {
+        self.id = id
+        self.sourceByteRange = sourceByteRange
+        self.kind = kind
+        self.rawHTML = rawHTML
+    }
+
+    func renumbered(to id: Int) -> Self {
+        Self(id: id, sourceByteRange: sourceByteRange, kind: kind, rawHTML: rawHTML)
+    }
 
     static func == (lhs: MarkdownBlock, rhs: MarkdownBlock) -> Bool {
-        lhs.kind == rhs.kind
+        lhs.kind == rhs.kind && lhs.rawHTML == rhs.rawHTML
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(kind)
+        hasher.combine(rawHTML)
     }
 }
 

@@ -9,20 +9,32 @@ struct AIUsageRingsControl: View {
 
     let codexDisplay: CodexUsageWindowsDisplay
     let claudeDisplay: CodexUsageWindowsDisplay
+    let includesCodex: Bool
     let includesClaude: Bool
+    let agyDisplay: CodexUsageWindowsDisplay
+    let includesAgy: Bool
     let usesCondensedVisual: Bool
     let onRefresh: () async -> Void
 
     init(
         codexDisplay: CodexUsageWindowsDisplay,
         claudeDisplay: CodexUsageWindowsDisplay,
+        includesCodex: Bool = true,
         includesClaude: Bool,
+        agyDisplay: CodexUsageWindowsDisplay = CodexUsageWindowsDisplay.make(
+            rateLimit: nil,
+            fallbackDisplayName: "Gemini"
+        ),
+        includesAgy: Bool = false,
         usesCondensedVisual: Bool = false,
         onRefresh: @escaping () async -> Void
     ) {
         self.codexDisplay = codexDisplay
         self.claudeDisplay = claudeDisplay
+        self.includesCodex = includesCodex
         self.includesClaude = includesClaude
+        self.agyDisplay = agyDisplay
+        self.includesAgy = includesAgy
         self.usesCondensedVisual = usesCondensedVisual
         self.onRefresh = onRefresh
     }
@@ -40,8 +52,8 @@ struct AIUsageRingsControl: View {
 
         CombinedUsageRingsGraphic(
             items: items,
-            // 三环也是稳定的品牌识别；额度未接入时保留灰色轨道，不退化成单环。
-            expectedRingCount: 3,
+            // 仅有两个窗口时（如纯 Gemini）画 2 环避免空内轨；空态或单窗口保留 3 环识别。
+            expectedRingCount: items.count == 2 ? 2 : 3,
             diameter: metrics.diameter,
             lineWidth: metrics.lineWidth,
             ringSpacing: metrics.ringSpacing
@@ -127,9 +139,14 @@ struct AIUsageRingsControl: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                usageCreditLine(name: "Codex", display: codexDisplay)
+                if includesCodex {
+                    usageCreditLine(name: "Codex", display: codexDisplay)
+                }
                 if includesClaude {
                     usageCreditLine(name: "Claude", display: claudeDisplay)
+                }
+                if includesAgy {
+                    usageCreditLine(name: "Gemini", display: agyDisplay)
                 }
             }
             .foregroundStyle(tokens.secondaryText)
@@ -198,15 +215,27 @@ struct AIUsageRingsControl: View {
         CombinedUsageItem.make(
             codexDisplay: codexDisplay,
             claudeDisplay: claudeDisplay,
+            includesCodex: includesCodex,
             includesClaude: includesClaude,
+            agyDisplay: agyDisplay,
+            includesAgy: includesAgy,
             colorScheme: colorScheme
         )
     }
 
     private var windowSummaryText: String {
-        var summaries = [codexDisplay.windowSummaryText]
+        var summaries: [String] = []
+        if includesCodex {
+            summaries.append(codexDisplay.windowSummaryText)
+        }
         if includesClaude {
             summaries.append(claudeDisplay.windowSummaryText)
+        }
+        if includesAgy {
+            summaries.append(agyDisplay.windowSummaryText)
+        }
+        if summaries.isEmpty {
+            return L10n.text("ui.account_usage_has_not_been_obtained_yet")
         }
         return summaries.joined(separator: " · ")
     }
@@ -242,7 +271,7 @@ enum WorkbenchNavigationIcon {
     case devices
     case me
 
-    private var assetName: String {
+    var assetName: String {
         switch self {
         case .sessions: return "SessionsNavigation"
         case .workspaces: return "WorkspaceNavigation"
@@ -287,7 +316,7 @@ struct WorkbenchSidebarDestinationButton: View {
                     .frame(width: 20, height: 20)
                     .font(themeStore.uiFont(size: 18, weight: isSelected ? .semibold : .medium))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(titleColor)
+                    .foregroundStyle(isSelected ? tokens.accentText : titleColor)
                     .frame(width: 24)
 
                 Text(title)
@@ -298,19 +327,7 @@ struct WorkbenchSidebarDestinationButton: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            .background(
-                isSelected ? tokens.selectionFill : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(alignment: .leading) {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(tokens.primaryAction)
-                        .frame(width: 3, height: 22)
-                        .padding(.leading, 3)
-                }
-            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -449,7 +466,7 @@ struct WorkbenchSidebarFooter: View {
         }
     }
 
-    /// 两个入口共用一枚磨砂胶囊、等分宽度，读法与紧凑布局的底部 Tab 一致：
+    /// 两个入口共用一枚透明玻璃胶囊、等分宽度，读法与紧凑布局的底部玻璃 Tab 一致：
     /// 选中项是胶囊里的一块中性提亮，不再一个有底、一个透明。
     private var floatingDestinationBar: some View {
         HStack(spacing: 0) {
@@ -470,7 +487,7 @@ struct WorkbenchSidebarFooter: View {
                 action: onOpenSettings
             )
         }
-        .background { WorkbenchChromeMaterial(shape: Capsule(), tokens: tokens) }
+        .workbenchGlassSurface(shape: Capsule(), tokens: tokens, interactive: true)
     }
 
     private func floatingDestinationButton(
@@ -666,6 +683,7 @@ struct SessionSidebarMonitorRow: View {
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var timeZone
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// 侧栏最近条目比导航入口低一档：标题 subheadline 15、时间 footnote 13；
     /// 同样先跟随系统字号，再叠应用内比例（#563）。
     @ScaledMetric(relativeTo: .subheadline) private var titlePointSize: CGFloat = 15
@@ -679,6 +697,7 @@ struct SessionSidebarMonitorRow: View {
     var showsStateMarker: Bool = true
     let projectIcon: WorkspaceProjectIconContent?
     let runtimeActivitySnapshot: RuntimeActivitySnapshot?
+    var memberSlot: MemberActivitySlot? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -687,7 +706,12 @@ struct SessionSidebarMonitorRow: View {
             // 所有状态共用固定 leading 槽；同项目后续行只隐藏视觉菊花，
             // 仍保留“进行中”无障碍语义，同时避免标题横向跳动。
             Group {
-                if showsStateMarker {
+                if isRecentlyCompleted {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tokens.success)
+                        .accessibilityHidden(true)
+                } else if showsStateMarker {
                     stateMarker(tokens: tokens)
                 } else if kind == .running {
                     Color.clear
@@ -709,32 +733,31 @@ struct SessionSidebarMonitorRow: View {
             }
             .frame(width: 20, height: 20)
 
-            // 15pt 常规字重：比照 Notion iPad 侧栏的条目，13pt 中粗在大屏上显得局促。
-            // 非选中条目用列表标题灰（跳转器再降一档），选中才提亮到正文色。
-            Text(SessionListPresentation.titleDisplayText(for: session))
-                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(titleColor(tokens: tokens))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
+            let accessibility = dynamicTypeSize.isAccessibilitySize
+            let layout = accessibility
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+            layout {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(SessionListPresentation.titleDisplayText(for: session))
+                        .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(titleColor(tokens: tokens))
+                        .lineLimit(accessibility ? nil : 1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let memberSlot { MemberActivityLabel(slot: memberSlot) }
+                }
 
-            Spacer(minLength: 4)
-            detail(tokens: tokens)
+                detail(tokens: tokens)
+            }
         }
         .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .background {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(rowFill(tokens: tokens))
-        }
-        .overlay(alignment: .leading) {
-            if isSelected {
-                Capsule()
-                    .fill(tokens.primaryAction)
-                    .frame(width: 3)
-                    .padding(.vertical, 7)
-                    .padding(.leading, 1)
-            }
+                .padding(.vertical, 2)
         }
         .animation(
             MimiMotion.stateTransition.animation(reduceMotion: reduceMotion),
@@ -795,10 +818,10 @@ struct SessionSidebarMonitorRow: View {
             }
         }
         .font(themeStore.uiFont(size: detailPointSize))
-        .foregroundStyle(tokens.tertiaryText)
+        .foregroundStyle(kind == .needYou ? tokens.conversationSecondaryText : tokens.conversationTertiaryText)
         .monospacedDigit()
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
+        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+        .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
     }
 
     private func titleColor(tokens: ThemeTokens) -> Color {
@@ -809,9 +832,6 @@ struct SessionSidebarMonitorRow: View {
     }
 
     private func rowFill(tokens: ThemeTokens) -> Color {
-        if isRecentlyCompleted {
-            return tokens.success.opacity(colorScheme == .dark ? 0.18 : 0.12)
-        }
         if isSelected {
             return tokens.selectionFill
         }

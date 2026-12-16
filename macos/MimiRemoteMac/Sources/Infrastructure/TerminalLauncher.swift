@@ -9,6 +9,32 @@ struct TerminalHandoffCommand: Decodable, Equatable, Sendable {
     var env: [String: String]? = nil
 }
 
+enum TerminalLaunchError: LocalizedError, Equatable {
+    case invalidCommand
+    case appNotInstalled(String)
+    case scriptPreparationFailed
+    case appUnavailable(String)
+    case appNotReady(String)
+    case commandRejected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidCommand:
+            "没有可以在终端运行的命令。"
+        case .appNotInstalled(let appTitle):
+            "没有找到 \(appTitle)。"
+        case .scriptPreparationFailed:
+            "没能准备继续会话的终端命令。请重试。"
+        case .appUnavailable(let appTitle):
+            "没能在\(appTitle)里打开。请确认\(appTitle)可以正常启动后重试。"
+        case .appNotReady(let appTitle):
+            "\(appTitle) 的窗口没有就绪。请打开 \(appTitle) 后重试。"
+        case .commandRejected(let appTitle):
+            "\(appTitle) 没有接受继续会话的命令。请重试。"
+        }
+    }
+}
+
 /// 把命令写成一次性的 .command 脚本，交给用户选的终端打开。
 /// 不用 AppleScript 控制终端，免去「自动化」授权。
 enum TerminalLauncher {
@@ -46,17 +72,30 @@ enum TerminalLauncher {
         return ["do", "tab.new", String(decoding: data, as: UTF8.self)]
     }
 
+    static func userFacingError(_ error: Error, appTitle: String) -> TerminalLaunchError {
+        if let terminalError = error as? TerminalLaunchError {
+            return terminalError
+        }
+        return .appUnavailable(appTitle)
+    }
+
     @MainActor
     static func launch(_ command: TerminalHandoffCommand, in app: TerminalApp, title: String) async throws {
-        guard !command.argv.isEmpty else { throw AgentClientError.commandFailed("没有可以在终端运行的命令。") }
+        guard !command.argv.isEmpty else { throw TerminalLaunchError.invalidCommand }
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleID) else {
-            throw AgentClientError.commandFailed("没有找到 \(app.title)。")
+            throw TerminalLaunchError.appNotInstalled(app.title)
         }
         let directory = FileManager.default.temporaryDirectory.appending(path: "mimi-handoff", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = directory.appending(path: "continue-\(UUID().uuidString.prefix(8)).command")
-        try Data(script(for: command).utf8).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            try Data(script(for: command).utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        } catch {
+            throw TerminalLaunchError.scriptPreparationFailed
+        }
         do {
             switch app {
             case .herdr:
@@ -66,7 +105,7 @@ enum TerminalLauncher {
             }
         } catch {
             try? FileManager.default.removeItem(at: url)
-            throw AgentClientError.commandFailed("没能在 \(app.title) 里打开：\(error.localizedDescription)")
+            throw userFacingError(error, appTitle: app.title)
         }
     }
 
@@ -81,15 +120,14 @@ enum TerminalLauncher {
             if status?.status == 0 { ready = true; break }
             try await Task.sleep(for: .milliseconds(500))
         }
-        guard ready else { throw AgentClientError.commandFailed("Herdr 的窗口没有就绪。") }
+        guard ready else { throw TerminalLaunchError.appNotReady(TerminalApp.herdr.title) }
         let result = try await ProcessExecutor.shared.run(
             executable: executable,
             arguments: herdrArguments(scriptPath: scriptPath, cwd: cwd, title: title),
             timeout: .seconds(10)
         )
         guard result.status == 0 else {
-            let detail = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AgentClientError.commandFailed(detail.isEmpty ? "Herdr 没有接受命令。" : String(detail.prefix(200)))
+            throw TerminalLaunchError.commandRejected(TerminalApp.herdr.title)
         }
     }
 }

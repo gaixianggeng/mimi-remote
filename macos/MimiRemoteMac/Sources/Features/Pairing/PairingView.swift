@@ -5,108 +5,48 @@ import SwiftUI
 struct PairingView: View {
     let store: HostStore
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var didCopyPairingLink = false
-    @State private var isRefreshing = false
-    @State private var selectedNetwork: PairingNetwork = .tailscale
-    @State private var suppressNextNetworkChange = false
-    @State private var copyFeedbackTask: Task<Void, Never>?
-    @State private var contentOverflows = false
+    @State private var pairingStore: PairingWindowStore?
     @State private var isApplyingRelay = false
 
-    /// 窗口可以被拉宽，但这一页只有一件事：扫码。内容始终是一列固定宽度，不跟着窗口摊开。
-    static let columnWidth: CGFloat = 340
-
     var body: some View {
-        VStack(spacing: 10) {
-            PairingNetworkPicker(
-                selection: $selectedNetwork,
-                isRefreshing: isRefreshing || store.isBusy,
-                networks: [.tailcat, .tailscale, .localNetwork]
-            )
-            .padding(.top, 14)
-            Group {
-                if (!store.canPair || store.isBusy) && !isRefreshing {
-                    PairingUnavailableState(
-                        title: "配对暂不可用",
-                        description: store.isBusy ? "正在更新服务设置，请完成后刷新。" : store.pairingUnavailableReason(for: selectedNetwork),
-                        isRetrying: isRefreshing || store.isBusy,
-                        retry: { Task { await store.refresh(); await store.refreshTailcatStatus(); refreshPairing(network: selectedNetwork) } }
-                    )
-                } else if let pairing = store.pairing, store.availablePairingNetworks.contains(pairing.network) {
-                    pairingContent(pairing)
-                } else if !isRefreshing, let error = store.lastError {
-                    PairingUnavailableState(
-                        title: "暂时无法生成二维码",
-                        description: error,
-                        isRetrying: isRefreshing,
-                        retry: { refreshPairing() }
-                    )
-                } else {
-                    PairingLoadingState()
+        PairingSheet(store: store, pairingStore: pairingStore, isApplyingRelay: $isApplyingRelay)
+            .presentationSizing(.fitted)
+            .task {
+                let controller = ensurePairingStore()
+                let preferred = store.preferredPairingTransport
+                store.preferredPairingTransport = nil
+                await controller.handleAppear(preferredTransport: preferred)
+            }
+            .onChange(of: store.preferredPairingTransport) { _, preferred in
+                guard let preferred, let pairingStore else { return }
+                store.preferredPairingTransport = nil
+                pairingStore.selectTransport(preferred)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if !isApplyingRelay { pairingStore?.handleApplicationDidBecomeActive() }
+            }
+            .task(id: pairingStore?.issuedPairing?.expiresAt) {
+                guard let pairingStore, pairingStore.issuedPairing != nil else { return }
+                while !Task.isCancelled && pairingStore.issuedPairing != nil {
+                    pairingStore.clearIssuedPairingIfExpired()
+                    if pairingStore.issuedPairing == nil { break }
+                    try? await Task.sleep(for: .seconds(1))
                 }
             }
-        }
-        .frame(minWidth: 420, minHeight: 560)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            pairingFooter
-        }
-        // macOS 26 的玻璃材质留给窗口 chrome 和操作控件，二维码内容层保持安静、稳定。
-        .containerBackground(for: .window) {
-            PairingWindowBackdrop()
-        }
-        .task {
-            await store.refreshIfNeeded()
-            await store.refreshTailcatStatus()
-            if let network = store.pairing?.network, store.availablePairingNetworks.contains(network), selectedNetwork != network {
-                suppressNextNetworkChange = true
-                selectedNetwork = network
-            } else if let first = store.availablePairingNetworks.first, !store.availablePairingNetworks.contains(selectedNetwork) {
-                suppressNextNetworkChange = true
-                selectedNetwork = first
-            }
-            restorePairingIfNeeded()
-        }
-        .onChange(of: selectedNetwork) { _, network in
-            if suppressNextNetworkChange {
-                suppressNextNetworkChange = false
-                return
-            }
-            refreshPairing(network: network)
-        }
-        .onChange(of: store.availablePairingNetworks) { _, networks in
-            if !isRefreshing, !isApplyingRelay, let first = networks.first, !networks.contains(selectedNetwork) {
-                selectedNetwork = first
-            }
-            restorePairingIfNeeded()
-        }
-        .onChange(of: store.isBusy) { _, busy in
-            if !busy { restorePairingIfNeeded() }
-        }
-        .onChange(of: store.canPair) { _, available in
-            if available { restorePairingIfNeeded() }
-        }
-        .onChange(of: isRefreshing) { _, refreshing in
-            if !refreshing { restorePairingIfNeeded() }
-        }
-        .onChange(of: isApplyingRelay) { _, applying in
-            if !applying {
-                if selectedNetwork == .tailcat, store.tailcatError != nil {
-                    refreshPairing(network: .tailcat)
-                } else {
-                    restorePairingIfNeeded()
+            .onChange(of: isApplyingRelay) { _, applying in
+                if applying {
+                    pairingStore?.cancelPreflight()
+                    pairingStore?.invalidateIssuedPairing()
                 }
             }
-        }
-        .onChange(of: store.pairing?.network) { _, network in
-            if let network, network != selectedNetwork {
-                suppressNextNetworkChange = true
-                selectedNetwork = network
+            .onChange(of: store.canPair) { _, ready in
+                if !ready, !isApplyingRelay, pairingStore?.issuedPairing != nil {
+                    pairingStore?.startPreflight()
+                }
             }
-        }
-        .onDisappear {
-            copyFeedbackTask?.cancel()
-        }
+            .onDisappear {
+                pairingStore?.handleDisappear()
+            }
     }
 
     static func showsEndpoint(for pairing: PairingInfo) -> Bool {
@@ -115,224 +55,533 @@ struct PairingView: View {
     }
 
     static func visibleWarnings(for pairing: PairingInfo, lastError: String?) -> [String] {
-        // 内置连接的有效期已由二维码下方的倒计时胶囊展示，不再重复渲染静态实验提示框挤压页面。
+        // 内置连接的有效期已由二维码旁的倒计时展示，不再重复渲染静态实验提示框挤压页面。
         let filtered = pairing.warnings.filter { warning in
-            !(pairing.network == .tailcat && warning.hasPrefix("Tailcat 是邀请实验"))
+            !(pairing.network == .tailcat && warning.hasPrefix("Tailcat 二维码"))
         }
         return filtered + [lastError].compactMap { $0 }
     }
 
-    private func pairingContent(_ pairing: PairingInfo) -> some View {
-        let visibleWarnings = Self.visibleWarnings(for: pairing, lastError: store.lastError)
-        let showsEndpoint = Self.showsEndpoint(for: pairing)
-        return ScrollView {
-            VStack(spacing: 0) {
-                PairingIntroduction()
-                    .padding(.bottom, 14)
+    private func ensurePairingStore() -> PairingWindowStore {
+        if let pairingStore { return pairingStore }
+        let created = PairingWindowStore(
+            dependencies: .live(hostStore: store, openWindow: { window in
+                leavePairing(for: window == .diagnostics ? .diagnostics : .overview)
+            }) { target in
+                handleOpenSettings(target)
+            },
+            verifiedCapability: store.verifiedOnboardingCapability
+        )
+        pairingStore = created
+        return created
+    }
 
-                PairingCodeCard(value: pairing.pairURL, isRefreshing: isRefreshing)
-                    .padding(.bottom, 12)
-
-                if showsEndpoint {
-                    // 地址只用于排查，不是这一页要用户读的内容。
-                    Text(pairing.endpoint)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-
-                if !pairing.expiresAt.isEmpty {
-                    PairingExpiryStatus(rawValue: pairing.expiresAt)
-                        .padding(.top, showsEndpoint ? 8 : 0)
-                }
-
-                if !visibleWarnings.isEmpty {
-                    PairingWarningList(warnings: visibleWarnings)
-                        .padding(.top, 12)
-                }
-            }
-            .frame(width: Self.columnWidth)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 8)
-            .padding(.bottom, contentOverflows ? 22 : 12)
+    private func handleOpenSettings(_ target: OnboardingSettingsTarget) {
+        switch target {
+        case .loginItems:
+            store.openLoginItemsSettings()
+        case .filesAndFolders:
+            store.openFilesAndFoldersSettings()
+        case .localNetwork:
+            store.openLocalNetworkSettings()
+        case .photos:
+            store.openPhotosPrivacySettings()
+        case .fullDiskAccess:
+            store.openFullDiskAccessSettings()
+        case .dateTime:
+            store.openDateTimeSettings()
+        case .assistants:
+            leavePairing(for: .assistants)
+        case .managedConnection:
+            leavePairing(for: .connections)
+            store.workspace.reveal(.tailcat)
+        case .connections:
+            leavePairing(for: .connections)
+        case .hostRecovery:
+            store.requestedDiagnosticsFocus = .hostRecovery
+            leavePairing(for: .diagnostics)
+        case .windowsFirewall, .windowsNetworkProfile:
+            break
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            let available = geometry.containerSize.height
-                - geometry.contentInsets.top
-                - geometry.contentInsets.bottom
-            return geometry.contentSize.height > available + 1
-        } action: { _, overflows in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                contentOverflows = overflows
+    }
+
+    private func leavePairing(for page: WorkspacePage) {
+        guard let pairingStore else { return }
+        pairingStore.invalidateIssuedPairing()
+        store.workspace.leavePairing(for: page, transport: pairingStore.selectedTransport)
+    }
+}
+
+/// 生命周期和配对请求由 PairingView 管理，所有呈现状态共用同一个弹窗。
+struct PairingSheet: View {
+    let store: HostStore
+    let pairingStore: PairingWindowStore?
+    @Binding var isApplyingRelay: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    private var cannotDismiss: Bool {
+        isApplyingRelay || pairingStore?.isApplyingFix == true || pairingStore?.isEnablingTransport == true
+    }
+
+    /// 主窗口最小为 600 × 480 pt。标题、切换器和操作都包含在弹窗尺寸内。
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Text("配对设备")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(cannotDismiss)
+            }
+            if let controller = pairingStore {
+                PairingNetworkPicker(
+                    selection: Binding(
+                        get: { controller.selectedTransport },
+                        set: { controller.selectTransport($0) }
+                    ),
+                    recommended: controller.recommendedTransport,
+                    isDisabled: cannotDismiss,
+                    transports: controller.orderedTransports
+                )
+                if !isApplyingRelay, let pairing = controller.activePairing, let url = pairing.pairURL {
+                    pairingContent(controller, pairing: pairing, pairURL: url)
+                } else {
+                    pairingStatus(controller)
+                }
+            } else {
+                PairingLoadingState()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 18)
+        .frame(width: 568, height: 378)
+        .background(.background)
+        .interactiveDismissDisabled(cannotDismiss)
+    }
+
+    /// 检查未完成时不保留旧码。长诊断和自建中转错误放在同一个滚动区，关闭和切换始终可见。
+    private func pairingStatus(_ controller: PairingWindowStore) -> some View {
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 12) {
+                    if isApplyingRelay {
+                        PairingLoadingState(title: "正在切换中转服务", message: "完成后将重新检查配对条件。")
+                    } else {
+                        mainContent(controller)
+                        relayPicker(controller)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .id(controller.selectedTransport)
+        }
+    }
+
+    @ViewBuilder
+    private func mainContent(_ pairingStore: PairingWindowStore) -> some View {
+        if pairingStore.isServiceRequiresApproval {
+            serviceApprovalGateView(pairingStore)
+        } else if pairingStore.isCheckingPreflight && pairingStore.report == nil {
+            PairingLoadingState(
+                title: "正在检查配对条件",
+                message: "正在核对后台服务、可用代理与连接方式，不会自动开启任何通道。"
+            )
+        } else if let preflightError = pairingStore.preflightError {
+            PairingPreflightBlockedView(
+                title: "暂时无法确认配对条件",
+                diagnostic: preflightError,
+                isWorking: pairingStore.isCheckingPreflight,
+                onPrimaryAction: { Task { await pairingStore.performDiagnosticAction(preflightError) } },
+                onRetry: { Task { await pairingStore.runPreflight() } }
+            )
+        } else if !pairingStore.canIssuePairingQR
+            && !(pairingStore.corePrerequisitesReady
+                && pairingStore.canExplicitlyEnable(pairingStore.selectedTransport))
+        {
+            prerequisitesBlockedView(pairingStore)
+        } else if !pairingStore.isTransportReady(pairingStore.selectedTransport) {
+            selectedTransportCardView(pairingStore)
+        } else if pairingStore.isIssuingPairing {
+            PairingLoadingState()
+        } else if let pairingError = pairingStore.pairingError {
+            PairingPreflightBlockedView(
+                title: "暂时无法生成二维码",
+                diagnostic: pairingError,
+                isWorking: pairingStore.isIssuingPairing || pairingStore.isCheckingPreflight,
+                onPrimaryAction: { Task { await pairingStore.performDiagnosticAction(pairingError) } },
+                onRetry: { Task { await pairingStore.issuePairingQR(for: pairingStore.selectedTransport) } }
+            )
+        } else if pairingStore.didExpireCurrentPairing {
+            PairingUnavailableState(
+                title: "二维码已过期",
+                description: "刷新二维码后重新扫描。已配对的设备不受影响。",
+                buttonTitle: "刷新二维码",
+                isRetrying: pairingStore.isIssuingPairing,
+                retry: { Task { await pairingStore.issuePairingQR(for: pairingStore.selectedTransport) } }
+            )
+        } else {
+            PairingUnavailableState(
+                title: "准备就绪",
+                description: "点击下方按钮生成新的短期配对二维码。",
+                buttonTitle: "生成二维码",
+                isRetrying: pairingStore.isIssuingPairing,
+                retry: { Task { await pairingStore.issuePairingQR(for: pairingStore.selectedTransport) } }
+            )
+        }
+    }
+
+    private func serviceApprovalGateView(_ pairingStore: PairingWindowStore) -> some View {
+        InfoCard("需要先允许后台服务运行") {
+            Text(OnboardingCopyCatalog.localizedMessage(
+                code: "service_requires_approval",
+                step: .serviceDaemon
+            ))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button("打开登录项设置…") {
+                    store.openLoginItemsSettings()
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("重新检查") {
+                    Task { await pairingStore.runPreflight() }
+                }
+                .disabled(pairingStore.isCheckingPreflight)
             }
         }
     }
 
-    private var pairingFooter: some View {
-        VStack(spacing: 12) {
-            if selectedNetwork == .tailcat {
-                // 配置不依赖二维码存在，更换失败后仍可查看错误、修改中转。
-                TailcatRelayPicker(store: store, showsCaption: false, isApplying: $isApplyingRelay) {
-                    isRefreshing = true
-                    await store.refreshPairing(network: .tailcat)
-                    isRefreshing = false
+    private func prerequisitesBlockedView(_ pairingStore: PairingWindowStore) -> some View {
+        InfoCard("配对前需要完成以下检查") {
+            ForEach(pairingStore.blockingChecks) { check in
+                PairingCheckItemRow(
+                    check: check,
+                    resolved: pairingStore.diagnostic(for: check),
+                    isConfigured: pairingStore.report?.configured ?? false,
+                    isWorking: pairingStore.isCheckingPreflight || pairingStore.isApplyingFix || pairingStore.isEnablingTransport,
+                    onPrimary: { Task { await pairingStore.performCheckPrimaryAction(for: check) } },
+                    onSecondary: { Task { await pairingStore.performCheckSecondaryAction(for: check) } }
+                )
+                if check.id == .assistantAny {
+                    ForEach(pairingStore.assistantChecks.filter { $0.state != .ok }) { assistant in
+                        PairingCheckItemRow(
+                            check: assistant,
+                            resolved: pairingStore.diagnostic(for: assistant),
+                            isConfigured: pairingStore.report?.configured ?? false,
+                            isWorking: pairingStore.isCheckingPreflight || pairingStore.isApplyingFix,
+                            onPrimary: { Task { await pairingStore.performCheckPrimaryAction(for: assistant) } },
+                            onSecondary: { Task { await pairingStore.performCheckSecondaryAction(for: assistant) } }
+                        )
+                        .padding(.leading, 12)
+                    }
                 }
-                .disabled(isRefreshing)
-                .accessibilityElement(children: .contain)
+                if check.id == .networkAny {
+                    ForEach(pairingStore.networkChecks.filter { $0.state != .ok }) { network in
+                        PairingCheckItemRow(
+                            check: network,
+                            resolved: pairingStore.diagnostic(for: network),
+                            isConfigured: pairingStore.report?.configured ?? false,
+                            isWorking: pairingStore.isCheckingPreflight || pairingStore.isEnablingTransport,
+                            onPrimary: { Task { await pairingStore.performCheckPrimaryAction(for: network) } },
+                            onSecondary: { Task { await pairingStore.performCheckSecondaryAction(for: network) } }
+                        )
+                        .padding(.leading, 12)
+                    }
+                }
+                if check.id != pairingStore.blockingChecks.last?.id {
+                    Divider().opacity(0.35)
+                }
             }
-            if let pairing = store.pairing, store.availablePairingNetworks.contains(pairing.network),
-               (store.canPair && !store.isBusy) || isRefreshing {
+
+            HStack(spacing: 10) {
+                Button("重新检查") {
+                    Task { await pairingStore.runPreflight() }
+                }
+                .disabled(pairingStore.isCheckingPreflight || pairingStore.isEnablingTransport)
+
+                if pairingStore.canExplicitlyEnable(pairingStore.selectedTransport) {
+                    Button("启用\(pairingStore.selectedTransport.localizedTitle)") {
+                        Task { await pairingStore.enableSelectedTransport(pairingStore.selectedTransport) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pairingStore.isEnablingTransport)
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func selectedTransportCardView(_ pairingStore: PairingWindowStore) -> some View {
+        let transport = pairingStore.selectedTransport
+        let transportCheck = pairingStore.check(for: transport.checkID)
+        let resolved = transportCheck.flatMap { pairingStore.diagnostic(for: $0) }
+        return InfoCard("\(transport.localizedTitle) 尚未就绪") {
+            if let transportCheck {
+                PairingCheckItemRow(
+                    check: transportCheck,
+                    resolved: resolved,
+                    isConfigured: pairingStore.report?.configured ?? false,
+                    isWorking: pairingStore.isCheckingPreflight || pairingStore.isEnablingTransport,
+                    hidesPrimaryAction: pairingStore.canExplicitlyEnable(transport),
+                    onPrimary: { Task { await pairingStore.performCheckPrimaryAction(for: transportCheck) } },
+                    onSecondary: { Task { await pairingStore.performCheckSecondaryAction(for: transportCheck) } }
+                )
+            } else {
+                Text("该连接方式当前未启用或不可用。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let pairingError = pairingStore.pairingError {
+                Text(pairingError.message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                if pairingStore.canExplicitlyEnable(transport) {
+                    Button(pairingStore.isEnablingTransport ? "正在启用并复核…" : "启用\(transport.localizedTitle)") {
+                        Task { await pairingStore.enableSelectedTransport(transport) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pairingStore.isEnablingTransport)
+                }
+
+                Button("重新检查") {
+                    Task { await pairingStore.runPreflight() }
+                }
+                .disabled(pairingStore.isCheckingPreflight || pairingStore.isEnablingTransport)
+            }
+        }
+    }
+
+    private func pairingContent(
+        _ controller: PairingWindowStore,
+        pairing: PairingInfo,
+        pairURL: String
+    ) -> some View {
+        let warnings = PairingView.visibleWarnings(for: pairing, lastError: controller.pairingError?.message)
+        return HStack(spacing: 22) {
+            PairingCodeCard(value: pairURL)
+            VStack(alignment: .leading, spacing: 12) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("用 iPhone 或 iPad 扫码")
+                                .font(.title3.weight(.semibold))
+                            Text("在 mimi 中打开「连接电脑」，扫描左侧二维码或粘贴配对链接。")
+                                .fixedSize(horizontal: false, vertical: true)
+                                .help("在 App Store 搜索 Mimi Remote")
+                        }
+                        if !pairing.expiresAt.isEmpty {
+                            PairingExpiryStatus(rawValue: pairing.expiresAt, inline: true)
+                        }
+                        if PairingView.showsEndpoint(for: pairing) {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("本机地址").font(.headline)
+                                Text(pairing.endpoint)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .environment(\.layoutDirection, .leftToRight)
+                            }
+                        }
+                        relayPicker(controller)
+                        if let warning = controller.mainAppLoginItemWarning {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label(warning, systemImage: "exclamationmark.triangle")
+                                    .font(.callout)
+                                Button("打开登录项设置…") { store.openLoginItemsSettings() }
+                                    .controlSize(.small)
+                            }
+                        }
+                        if !warnings.isEmpty {
+                            PairingWarningList(warnings: warnings)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 2)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .id(controller.selectedTransport)
+
                 PairingActionBar(
-                    didCopy: didCopyPairingLink,
-                    isRefreshing: isRefreshing,
-                    copy: { copyPairingLink(pairing.pairURL) },
-                    refresh: { refreshPairing() }
+                    didCopy: controller.didCopyPairingLink,
+                    canCopy: controller.canCopyPairingLink,
+                    copy: { _ = controller.copyPairingLink() },
+                    refresh: { Task { await controller.issuePairingQR(for: controller.selectedTransport) } }
                 )
             }
+            .frame(maxWidth: .infinity)
         }
-        .frame(width: Self.columnWidth)
-        .frame(maxWidth: .infinity)
-        .padding(.top, 10)
-        .padding(.bottom, 16)
-        // 内容真的会滚到操作栏底下时才加边缘虚化，页面放得下时不留一条多余的横带。
-        .background(alignment: .top) {
-            if contentOverflows {
-                PairingScrollEdge()
-            }
-        }
+        .frame(maxHeight: .infinity)
     }
 
-    private func copyPairingLink(_ value: String) {
-        guard store.canPair, !store.isBusy,
-              let pairing = store.pairing, pairing.pairURL == value,
-              store.availablePairingNetworks.contains(pairing.network) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-
-        copyFeedbackTask?.cancel()
-        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 1)) {
-            didCopyPairingLink = true
-        }
-        copyFeedbackTask = Task {
-            try? await Task.sleep(for: .seconds(1.6))
-            guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 1)) {
-                didCopyPairingLink = false
+    @ViewBuilder
+    private func relayPicker(_ controller: PairingWindowStore) -> some View {
+        if controller.selectedTransport == .tailcat, controller.report?.configured == true {
+            Divider()
+            TailcatRelayPicker(store: store, showsCaption: false, isApplying: $isApplyingRelay) {
+                await controller.runPreflight()
             }
-        }
-    }
-
-    /// A module change invalidates its QR while the service is busy. Refresh only
-    /// once it is usable again; a real generation error stays visible for retry.
-    private func restorePairingIfNeeded() {
-        // 换中转是多步操作，中途不能抢着生成二维码，否则下一步会因服务忙而失败。
-        guard !isRefreshing, !isApplyingRelay, !store.isBusy, store.canPair,
-              store.pairing == nil, store.lastError == nil else { return }
-        let network: PairingNetwork = store.availablePairingNetworks.contains(selectedNetwork)
-            ? selectedNetwork : .automatic
-        refreshPairing(network: network)
-    }
-
-    private func refreshPairing(network: PairingNetwork? = nil) {
-        guard !isRefreshing, !store.isBusy, store.canPair else { return }
-        let targetNetwork = network ?? selectedNetwork
-        isRefreshing = true
-        Task {
-            await store.refreshPairingFromPicker(targetNetwork)
-            // A superseded request may finish with no QR. Its remembered route
-            // must not replace the user's current, available selection.
-            if let network = store.pairing?.network, network != selectedNetwork {
-                suppressNextNetworkChange = true
-                selectedNetwork = network
-            }
-            isRefreshing = false
+            .disabled(controller.isIssuingPairing || controller.isEnablingTransport)
+            .accessibilityElement(children: .contain)
         }
     }
 }
 
-private struct PairingIntroduction: View {
+private struct PairingCheckItemRow: View {
+    let check: OnboardingCheck
+    let resolved: OnboardingResolvedDiagnostic?
+    let isConfigured: Bool
+    let isWorking: Bool
+    var hidesPrimaryAction = false
+    let onPrimary: () -> Void
+    let onSecondary: () -> Void
+
     var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "iphone.and.arrow.forward")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background(Circle().fill(Color.accentColor.gradient))
-                .shadow(color: Color.accentColor.opacity(0.3), radius: 10, y: 4)
-                .accessibilityHidden(true)
-
-            VStack(spacing: 5) {
-                Text("扫描二维码")
-                    .font(.system(size: 24, weight: .bold))
-                    // 大字号里字距要收紧，否则标题看起来是散的。
-                    .tracking(-0.5)
-
-                // iOS 主屏上的名字是 mimi，App Store 里叫 Mimi Remote；两个名字都写出来，
-                // 用户在手机上才找得到（#554）。扫不了码时，复制下方链接到手机上粘贴即可。
-                Text("在 iPhone 或 iPad 上打开 mimi（App Store 里叫 Mimi Remote），扫描下方二维码。扫不了码就点「复制配对链接」，在手机上粘贴。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 320)
+        let visiblePrimary = hidesPrimaryAction || resolved?.primaryAction == .skip ? nil : resolved?.primaryAction
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 8) {
+                OnboardingStateIcon(state: check.state)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(check.id.localizedTitle)
+                        .font(.callout.weight(.semibold))
+                    Text(resolved?.message ?? OnboardingCopyCatalog.safeFallbackCopy)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if resolved?.isTrusted == true,
+                       visiblePrimary != nil || resolved?.secondaryAction != nil
+                    {
+                        HStack(spacing: 8) {
+                            if let primary = visiblePrimary {
+                                Button(primaryTitle(primary), action: onPrimary)
+                                .controlSize(.small)
+                                .disabled(isWorking)
+                            }
+                            if let secondary = resolved?.secondaryAction {
+                                Button(resolved?.secondaryLabel ?? OnboardingActionLabels.primaryTitle(
+                                    for: secondary,
+                                    code: resolved?.code,
+                                    isConfigured: isConfigured
+                                ), action: onSecondary)
+                                .controlSize(.small)
+                                .disabled(isWorking)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
             }
         }
-        .accessibilityElement(children: .combine)
+        .padding(.vertical, 2)
+    }
+    private func primaryTitle(_ action: OnboardingFix) -> String {
+        switch action {
+        case .choosePath, .runFix(.doctorFix): "打开诊断…"
+        case .runFix(.takeoverHomebrew): "查看服务归属…"
+        case .runFix(.saveSetup): "继续首次设置…"
+        default: OnboardingActionLabels.primaryTitle(for: action, code: resolved?.code, isConfigured: isConfigured)
+        }
+    }
+
+}
+
+private struct PairingPreflightBlockedView: View {
+    let title: String
+    let diagnostic: OnboardingResolvedDiagnostic
+    let isWorking: Bool
+    let onPrimaryAction: () -> Void
+    let onRetry: () -> Void
+
+    var body: some View {
+        PairingPlaceholder(
+            symbol: "exclamationmark.triangle",
+            symbolColor: .orange,
+            title: title,
+            message: diagnostic.message,
+            isMessageSelectable: true
+        ) {
+            HStack(spacing: 10) {
+                if diagnostic.isTrusted, let fix = diagnostic.primaryAction, fix != .retry {
+                    Button(OnboardingActionLabels.primaryTitle(
+                        for: fix,
+                        code: diagnostic.code,
+                        isConfigured: true
+                    ), action: onPrimaryAction)
+                    .modifier(PairingActionButtonStyleModifier(isProminent: true))
+                    .disabled(isWorking)
+                }
+                Button("重新检查", action: onRetry)
+                    .modifier(PairingActionButtonStyleModifier(isProminent: diagnostic.primaryAction == nil || diagnostic.primaryAction == .retry))
+                    .disabled(isWorking)
+            }
+            .controlSize(.large)
+        }
     }
 }
 
 private struct PairingNetworkPicker: View {
-    @Binding var selection: PairingNetwork
-    let isRefreshing: Bool
-    let networks: [PairingNetwork]
+    @Binding var selection: OnboardingTransport
+    let recommended: OnboardingTransport?
+    let isDisabled: Bool
+    let transports: [OnboardingTransport]
 
     var body: some View {
         VStack(spacing: 6) {
             Picker("连接方式", selection: $selection) {
-                ForEach(networks) { network in
-                    Text(network == .localNetwork ? "同一局域网" : network == .tailcat ? "内置连接" : "Tailscale")
-                        .tag(network)
+                ForEach(transports, id: \.self) { transport in
+                    Text(label(for: transport))
+                        .tag(transport)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .controlSize(.large)
-            .frame(maxWidth: 320)
-            .disabled(isRefreshing)
+            .controlSize(.regular)
+            .frame(maxWidth: .infinity)
+            .disabled(isDisabled)
             .accessibilityHint("选择用于生成配对二维码的连接网络")
 
             Label(hint, systemImage: hintSymbol)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .contentTransition(.opacity)
-                .id(selection)
-                .frame(minHeight: 18)
+                .font(.callout)
+                .foregroundStyle(.primary.opacity(0.8))
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.center)
         }
         .accessibilityElement(children: .contain)
     }
 
+    private func label(for transport: OnboardingTransport) -> String {
+        if recommended == transport {
+            return "\(transport.localizedTitle)（推荐）"
+        }
+        return transport.localizedTitle
+    }
+
     private var hint: String {
         switch selection {
-        case .automatic:
-            "自动选择可用网络"
         case .tailscale:
-            "默认推荐 · 支持跨网络连接"
-        case .localNetwork:
-            "手机和电脑需要处于同一局域网"
+            "两台设备需接入同一个 Tailscale 网络"
         case .tailcat:
-            "免费可用，无需安装其他工具"
+            "支持跨网连接，无需安装其他工具"
+        case .lan:
+            "两台设备需连接同一个受信任的局域网"
         }
     }
 
     private var hintSymbol: String {
         switch selection {
-        case .automatic: "arrow.triangle.branch"
         case .tailscale: "network"
-        case .localNetwork: "wifi"
+        case .lan: "wifi"
         case .tailcat: "point.3.connected.trianglepath.dotted"
         }
     }
@@ -340,37 +589,22 @@ private struct PairingNetworkPicker: View {
 
 private struct PairingCodeCard: View {
     let value: String
-    let isRefreshing: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // 二维码底板固定为白色：扫码对比度不跟随外观模式，深色模式下也要能扫。
         QRCodeView(value: value, size: 216)
             .padding(14)
-            .background(.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(.white, in: RoundedRectangle(cornerRadius: 14))
             .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(.black.opacity(0.06), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(.black.opacity(0.1))
             }
-            .overlay {
-                if isRefreshing {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .fill(.white.opacity(0.7))
-                        .overlay {
-                            ProgressView()
-                                .controlSize(.large)
-                        }
-                }
-            }
-            .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isRefreshing)
-            .accessibilityValue(isRefreshing ? "正在生成新的二维码" : "可扫描")
+            .accessibilityValue("可扫描")
     }
 }
 
 struct PairingExpiryStatus: View {
     let rawValue: String
+    var inline = false
 
     var body: some View {
         if let expiryDate = Self.expiryDate(from: rawValue) {
@@ -388,23 +622,21 @@ struct PairingExpiryStatus: View {
     private func statusLabel(at now: Date, expiryDate: Date) -> some View {
         let expired = expiryDate <= now
         let text = statusText(at: now, expiryDate: expiryDate)
-        return Label(
-            text,
-            systemImage: expired ? "exclamationmark.lock" : "clock.badge.checkmark"
-        )
-        .pairingStatusCapsule(foregroundColor: expired ? .orange : .secondary)
+        let label = Label(text, systemImage: expired ? "exclamationmark.lock" : "clock.badge.checkmark")
+        return Group {
+            if inline {
+                label.font(.callout.monospacedDigit())
+                    .foregroundStyle(expired ? Color.orange : .primary.opacity(0.8))
+            } else {
+                label.pairingStatusCapsule(foregroundColor: expired ? .orange : .secondary)
+            }
+        }
         .accessibilityLabel("配对二维码有效期")
         .accessibilityValue(text)
     }
 
     static func expiryDate(from rawValue: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: rawValue) {
-            return date
-        }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: rawValue)
+        OnboardingDateParser.parseRFC3339(rawValue)
     }
 
     static func fallbackText(for rawValue: String) -> String {
@@ -473,92 +705,49 @@ private struct PairingWarningList: View {
     }
 }
 
-/// 内容滚到操作栏下面时，用一层渐隐材质把文字收进 chrome，而不是压出一条硬分割线。
-private struct PairingScrollEdge: View {
-    var body: some View {
-        Rectangle()
-            .fill(.thinMaterial)
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black.opacity(0.5), location: 0.35),
-                        .init(color: .black, location: 0.66),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .allowsHitTesting(false)
-            .transition(.opacity)
-    }
-}
-
 private struct PairingActionBar: View {
     let didCopy: Bool
-    let isRefreshing: Bool
+    let canCopy: Bool
     let copy: () -> Void
     let refresh: () -> Void
 
     var body: some View {
-        Group {
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer(spacing: 10) {
-                    actionButtons
-                }
-            } else {
-                actionButtons
-            }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { actions }
+            VStack(spacing: 6) { actions }
         }
-        .controlSize(.large)
+        .controlSize(.regular)
+        .buttonStyle(.bordered)
     }
 
-    private var actionButtons: some View {
-        HStack(spacing: 10) {
-            Button(action: copy) {
-                Label(
-                    didCopy ? "已复制" : "复制配对链接",
-                    systemImage: didCopy ? "checkmark" : "doc.on.doc"
-                )
-                .frame(maxWidth: .infinity, minHeight: 22)
-                .contentShape(Rectangle())
-            }
-            .modifier(PairingActionButtonStyleModifier(isProminent: false))
-            .help("复制这条十分钟有效的配对链接")
-            .accessibilityLabel(didCopy ? "配对链接已复制" : "复制配对链接")
-            .accessibilityHint("将当前十分钟有效的配对链接复制到剪贴板")
-
-            Button(action: refresh) {
-                HStack(spacing: 6) {
-                    if isRefreshing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    Text(isRefreshing ? "正在刷新" : "刷新二维码")
-                }
-                .frame(maxWidth: .infinity, minHeight: 22)
-                .contentShape(Rectangle())
-            }
-            .modifier(PairingActionButtonStyleModifier(isProminent: true))
-            .disabled(isRefreshing)
-            .keyboardShortcut("r", modifiers: .command)
-            .help("生成一张新的十分钟配对二维码（⌘R）")
-            .accessibilityLabel(isRefreshing ? "正在刷新二维码" : "刷新二维码")
-            .accessibilityHint("生成一张新的十分钟配对二维码")
-            .accessibilityValue(isRefreshing ? "进行中" : "就绪")
+    @ViewBuilder private var actions: some View {
+        Button(action: copy) {
+            Label(didCopy ? "已复制" : "复制配对链接", systemImage: didCopy ? "checkmark" : "doc.on.doc")
+                .frame(maxWidth: .infinity, minHeight: 20)
         }
+        .disabled(!canCopy)
+        .help("复制当前有效的短期配对链接")
+        .accessibilityLabel(didCopy ? "配对链接已复制" : "复制配对链接")
+
+        Button(action: refresh) {
+            Label("刷新二维码", systemImage: "arrow.clockwise")
+                .frame(maxWidth: .infinity, minHeight: 20)
+        }
+        .keyboardShortcut("r", modifiers: .command)
+        .help("生成一张新的短期配对二维码（⌘R）")
     }
 }
 
 private struct PairingLoadingState: View {
+    var title = "正在生成二维码"
+    var message = "配对码仅在短时间内有效。"
+
     var body: some View {
         PairingPlaceholder(
             symbol: "qrcode.viewfinder",
             symbolColor: .accentColor,
-            title: "正在生成二维码",
-            message: "配对码仅在短时间内有效。"
+            title: title,
+            message: message
         ) {
             ProgressView()
                 .controlSize(.small)
@@ -569,6 +758,7 @@ private struct PairingLoadingState: View {
 private struct PairingUnavailableState: View {
     let title: String
     let description: String
+    var buttonTitle = "重新生成"
     let isRetrying: Bool
     let retry: () -> Void
 
@@ -588,7 +778,7 @@ private struct PairingUnavailableState: View {
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
-                    Text(isRetrying ? "正在重新生成" : "重新生成")
+                    Text(isRetrying ? "正在重新生成" : buttonTitle)
                 }
                 .frame(minWidth: 132, minHeight: 22)
                 .contentShape(Rectangle())
@@ -597,14 +787,13 @@ private struct PairingUnavailableState: View {
             .controlSize(.large)
             .disabled(isRetrying)
             .keyboardShortcut("r", modifiers: .command)
-            .accessibilityLabel(isRetrying ? "正在重新生成二维码" : "重新生成二维码")
-            .accessibilityHint("重试生成一张新的十分钟配对二维码")
+            .accessibilityLabel(isRetrying ? "正在重新生成二维码" : buttonTitle)
+            .accessibilityHint("重试生成一张新的短期配对二维码")
             .accessibilityValue(isRetrying ? "进行中" : "可重试")
         }
     }
 }
 
-/// 加载态和失败态共用同一套排版，二维码没出现时页面重心也不会跳。
 private struct PairingPlaceholder<Action: View>: View {
     let symbol: String
     let symbolColor: Color
@@ -613,11 +802,10 @@ private struct PairingPlaceholder<Action: View>: View {
     var isMessageSelectable = false
     @ViewBuilder let action: () -> Action
 
-    // 失败态的报错要能被选中复制，加载态的固定文案不需要。
     @ViewBuilder private var messageText: some View {
         let base = Text(message)
             .font(.callout)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.primary.opacity(0.8))
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
         if isMessageSelectable {
@@ -628,9 +816,9 @@ private struct PairingPlaceholder<Action: View>: View {
     }
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: 38, weight: .medium))
+                .font(.system(size: 30, weight: .medium))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(symbolColor)
 
@@ -644,8 +832,8 @@ private struct PairingPlaceholder<Action: View>: View {
             action()
                 .padding(.top, 2)
         }
-        .frame(width: PairingView.columnWidth)
-        .padding(36)
+        .frame(maxWidth: 440)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -655,7 +843,6 @@ private struct PairingActionButtonStyleModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        // 仅让支持 Liquid Glass 的系统使用玻璃按钮，旧系统保留相同的原生交互语义。
         if #available(macOS 26.0, *) {
             if isProminent {
                 content.buttonStyle(.glassProminent)
@@ -670,32 +857,8 @@ private struct PairingActionButtonStyleModifier: ViewModifier {
     }
 }
 
-private struct PairingWindowBackdrop: View {
-    var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-
-            // 只留一处品牌光晕落在标题后面，避免多个彩色渐变互相染成脏色。
-            RadialGradient(
-                colors: [Color.accentColor.opacity(0.16), .clear],
-                center: UnitPoint(x: 0.5, y: 0),
-                startRadius: 0,
-                endRadius: 420
-            )
-
-            LinearGradient(
-                colors: [.clear, Color.black.opacity(0.05)],
-                startPoint: .center,
-                endPoint: .bottom
-            )
-        }
-    }
-}
-
 #if DEBUG
     #Preview {
-        PairingView(store: .preview(.ready))
-            .frame(width: 520, height: 720)
+        PairingSheet(store: .preview(.ready), pairingStore: nil, isApplyingRelay: .constant(false))
     }
 #endif

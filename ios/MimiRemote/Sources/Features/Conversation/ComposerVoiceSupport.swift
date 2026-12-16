@@ -339,6 +339,7 @@ struct ManualSkillInputSheet: View {
 struct AdvancedTurnOptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: CodexAppServerTurnOptions
+    @State private var openingHarnessModelSelection: HarnessModelSelection?
     @State private var configText: String
     @State private var outputSchemaText: String
     @State private var errorMessage: String?
@@ -352,6 +353,7 @@ struct AdvancedTurnOptionsSheet: View {
         onSave: @escaping (CodexAppServerTurnOptions) -> Void
     ) {
         _draft = State(initialValue: options)
+        _openingHarnessModelSelection = State(initialValue: options.harnessModelSelection)
         _configText = State(initialValue: Self.jsonText(from: options.config))
         _outputSchemaText = State(initialValue: Self.jsonText(from: options.outputSchema))
         self.modelOptions = modelOptions
@@ -508,10 +510,18 @@ struct AdvancedTurnOptionsSheet: View {
             normalizeCatalogCapabilities()
             draft.config = try parseOptionalJSON(configText, requireObject: true, label: "config")
             draft.outputSchema = try parseOptionalJSON(outputSchemaText, requireObject: false, label: "outputSchema")
+            Self.applyModelEdit(to: &draft, openingSelection: openingHarnessModelSelection)
             onSave(draft)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    static func applyModelEdit(to options: inout CodexAppServerTurnOptions, openingSelection: HarnessModelSelection?) {
+        if RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider), let selection = options.harnessModelSelection,
+           selection != openingSelection {
+            options.harnessComposerModelSource = nil
         }
     }
 
@@ -995,10 +1005,18 @@ final class VoiceInputController: NSObject, ObservableObject {
                 guard startRequestID == requestID else {
                     return
                 }
-                errorMessage = error.localizedDescription
+                errorMessage = Self.userFacingCodexRecordingStartupError(error)
                 finish(fileURL: nil)
             }
         }
+    }
+
+    nonisolated static func userFacingCodexRecordingStartupError(_ error: Error) -> String {
+        // 系统音频错误常含设备和实现细节；启动失败只给出稳定结论与明确恢复动作。
+        [
+            L10n.text("ui.recording_startup_failed"),
+            L10n.text("ui.please_try_again_later")
+        ].joined(separator: "\n")
     }
 
     @available(iOS 26.0, *)
@@ -1079,7 +1097,7 @@ final class VoiceInputController: NSObject, ObservableObject {
                         // 防止外层启动任务随后又把已经失败的会话标成录音中。
                         startRequestID = nil
                         cancelAppleStartupWatchdog()
-                        errorMessage = userFacingAppleSpeechError(error)
+                        errorMessage = Self.userFacingAppleSpeechError(error)
                         isPreparing = false
                         isRecording = false
                         levelMeter.reset()
@@ -1108,7 +1126,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch {
                 await session.cancel()
                 guard startRequestID == requestID else { return }
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 completeAppleInteraction(notifyFinish: true)
             }
         }
@@ -1170,7 +1188,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch is CancellationError {
                 await session.cancel()
             } catch {
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 await session.cancel()
             }
             completeAppleInteraction(notifyFinish: true)
@@ -1241,14 +1259,14 @@ final class VoiceInputController: NSObject, ObservableObject {
                 return
             }
             (self.appleSession as? AppleSpeechTranscriptionSession)?.logStartupTimeout()
-            self.errorMessage = self.userFacingAppleSpeechError(
+            self.errorMessage = Self.userFacingAppleSpeechError(
                 AppleSpeechTranscriptionError.startupTimedOut
             )
             self.cancelAppleTranscription(notifyFinish: true)
         }
     }
 
-    private func userFacingAppleSpeechError(_ error: Error) -> String {
+    static func userFacingAppleSpeechError(_ error: Error) -> String {
         let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             return L10n.text("ui.apple_voice_input_is_currently_unavailable")
@@ -1256,7 +1274,8 @@ final class VoiceInputController: NSObject, ObservableObject {
         if error is AppleSpeechTranscriptionError {
             return message
         }
-        return L10n.format("ui.apple_voice_input_failed", message)
+        // 系统语音框架的原始说明仅供诊断，输入区应给出用户可以执行的恢复动作。
+        return L10n.text("ui.apple_voice_input_stopped_please_try_again")
     }
 
     func setErrorMessage(_ message: String?) {

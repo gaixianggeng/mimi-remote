@@ -52,6 +52,13 @@ export class TranscriptIndex {
     return this.files.get(sessionId);
   }
 
+  /** 单文件 stat 命中更新时直接刷新内存索引，避免紧随通知而来的历史读取命中旧 size 缓存。 */
+  observeFile(sessionId: string, filePath: string, size: number, mtimeMs: number): TranscriptFile {
+    const file: TranscriptFile = { sessionId, path: filePath, size, mtimeMs };
+    this.files.set(sessionId, file);
+    return file;
+  }
+
   private startScan(): Promise<void> {
     if (!this.scanning) {
       const mark = nextFreshnessMark();

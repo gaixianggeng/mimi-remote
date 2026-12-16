@@ -32,7 +32,23 @@ actor TailcatLocalProbeGate {
     }
 }
 
-enum TailcatRuntimeStubError: Error, Equatable {
+enum TailcatRuntimeStubError: LocalizedError, Equatable {
+    var errorDescription: String? {
+        switch self {
+        case .timedOut:
+            return "context deadline exceeded"
+        case .relayUnreachable:
+            return "连接 Tailcat 服务端（relay_unreachable）：context deadline exceeded"
+        case .peerUnreachable:
+            return "连接 Tailcat 服务端（peer_unreachable）：context deadline exceeded"
+        case .startFailed, .unhealthy, .closeFailed:
+            return nil
+        }
+    }
+
+    case timedOut
+    case relayUnreachable
+    case peerUnreachable
     case startFailed
     case unhealthy
     case closeFailed
@@ -58,6 +74,9 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     private var preparedAddressLog: [String] = []
     private var hasPreparedContinuation: CheckedContinuation<Void, Never>?
     private var hasPreparedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var blocksStop = false
+    private var stopContinuation: CheckedContinuation<Void, Never>?
+    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(
         startResults: [Result<String, TailcatRuntimeStubError>],
@@ -80,10 +99,9 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
 
     func prepare(address: String, privateKey: String) async throws -> String {
         preparedAddressLog.append(address)
-        if let preparedEndpoint {
-            _ = try await discardPrepared(endpoint: preparedEndpoint)
-        }
-        let previousAddress = activeAddress
+        let previousAddress = preparedEndpoint != nil ? preparedPreviousAddress : activeAddress
+        preparedEndpoint = nil
+        preparedPreviousAddress = nil
         closeActiveEngine()
         do {
             let endpoint = try await nextEndpoint()
@@ -152,10 +170,17 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
         return TailcatDiscoPingPayload(path: "direct", latencyMillis: 1, derpRegionCode: nil)
     }
 
-    func stop() throws {
+    func stop() async throws {
         closeActiveEngine()
         preparedEndpoint = nil
         preparedPreviousAddress = nil
+        if blocksStop {
+            await withCheckedContinuation { continuation in
+                stopContinuation = continuation
+                stopWaiters.forEach { $0.resume() }
+                stopWaiters = []
+            }
+        }
     }
 
     func stop(ifCurrentEndpoint endpoint: String) throws {
@@ -233,6 +258,27 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
         blocksHasPrepared = false
         hasPreparedContinuation?.resume()
         hasPreparedContinuation = nil
+    }
+
+    func blockNextStop() {
+        blocksStop = true
+    }
+
+    func waitForBlockedStop() async {
+        guard stopContinuation == nil else { return }
+        await withCheckedContinuation { continuation in
+            guard stopContinuation == nil else {
+                continuation.resume()
+                return
+            }
+            stopWaiters.append(continuation)
+        }
+    }
+
+    func releaseBlockedStop() {
+        blocksStop = false
+        stopContinuation?.resume()
+        stopContinuation = nil
     }
 
     func waitForBlockedStart() async {

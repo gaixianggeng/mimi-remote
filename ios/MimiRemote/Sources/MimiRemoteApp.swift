@@ -82,13 +82,14 @@ struct SessionNotificationRoute: Equatable, Hashable {
         self.runtimeProvider = runtimeProvider
     }
 
-    /// 只接受两个已知 runtime；其它值视为未知，交给本地会话路由推断。
+    /// 只接受已登记的已知 runtime；其它值视为未知，交给本地会话路由推断。
     private static func normalizedRuntimeProvider(_ value: String?) -> String? {
-        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              value == "codex" || value == "claude" else {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
             return nil
         }
-        return value
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(raw)
+        return RuntimeFeatureSupport.isKnownRuntimeProvider(normalized) ? normalized : nil
     }
 
     private static func normalizedIdentifier(_ value: Any?) -> String? {
@@ -220,9 +221,9 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
             return .quiet
         }
         if let message {
-            // 审批推送有时效，必须当场看到；只有回复类消息改成轻提示。
+            // 旧版主机的在途审批、等待提醒不再打断当前会话。
             guard let tone = ForegroundSessionNotice.Tone(event: message.event) else {
-                return .system
+                return .quiet
             }
             return replyPresentation(
                 tone: tone,
@@ -233,6 +234,7 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
             // 定时提醒、路由缺失或状态不确定时继续提醒，避免把真正需要处理的后台事件静默掉。
             return .system
         }
+        if SessionRuntimeNotification.Kind(notificationUserInfo: userInfo) == .approval { return .quiet }
         if isTargetVisible(.route(route)) {
             // 目标会话就在眼前：审批卡片和回复都已经显示在页面里。
             return .quiet
@@ -289,8 +291,7 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
     /// 轻提示点按与点系统横幅走同一个入口，不另建跳转逻辑。
     func openForegroundNotice(_ notice: ForegroundSessionNotice) async {
         dismissForegroundNotice(notice.id)
-        // 用户已经通过轻提示去看这个会话，通知中心里同一会话的回复提醒随之清掉。
-        removeListedReplyNotifications(for: notice.target)
+        // 在 setVisibleSessionRoute 确认已进入目标后再清理。离线时保留通知供重试。
         NotificationRouteDiagnostics.record(
             stage: NotificationRouteDiagnostics.Stage.foreground,
             outcome: "in_app_opened"
@@ -310,7 +311,7 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
             return .quiet
         }
         guard presentingNoticeSceneID() != nil else {
-            return .system
+            return tone == .failed ? .system : .silentBanner
         }
         return .inApp(tone, target)
     }
@@ -462,6 +463,11 @@ struct MimiRemoteApp: App {
     }
 
     init() {
+        #if targetEnvironment(macCatalyst)
+        MimiClientPresence.configure(.mac)
+        #else
+        MimiClientPresence.configure(UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone)
+        #endif
         let appStore = AppStore()
         let conversationStore = ConversationStore()
         let logStore = LogStore()
@@ -530,6 +536,10 @@ struct MimiRemoteApp: App {
 			lockScreenApprovalStore: lockScreenApprovalStore
 		)
 		_notificationTitleCacheWriter = StateObject(wrappedValue: notificationTitleCacheWriter)
+		// 仅提醒终态。升级时也终止旧活动，attach 会补做票据撤销和主机注销。
+		if LiveActivityPreferences.isToggleOn() {
+			LiveActivityPreferences.setToggle(false)
+		}
 		let liveActivityCoordinator = LiveActivityCoordinator()
 		liveActivityCoordinator.makeClient = { [weak appStore] profileID in
 			guard let appStore else { throw LockScreenApprovalRoutingError.sourceProfileUnavailable }
@@ -616,6 +626,12 @@ struct MimiRemoteApp: App {
 #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--debug-image-recovery-fixture") {
             DebugImageRecoveryFixture(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-agy-html-preview-fixture") {
+            DebugAgyHTMLPreviewFixture(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-writer-conflict-guide-fixture") {
+            DebugWriterConflictGuideFixture(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-seed-perf-workspace-ui") {
+            DebugWorkspacePerfFixtureView(appStore: appStore)
         } else {
             RootView()
         }
@@ -637,6 +653,7 @@ struct MimiRemoteApp: App {
                 .environmentObject(logStore)
                 .environmentObject(contextStore)
                 .environmentObject(themeStore)
+                .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
                 .environmentObject(workspaceAppearanceStore)
                 .environmentObject(notificationResponseAdapter)
                 .environmentObject(hostStatusStore)

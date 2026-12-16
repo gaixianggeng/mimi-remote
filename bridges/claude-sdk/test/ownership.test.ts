@@ -54,3 +54,38 @@ test("ownership broadcasts public waiting changes without replaying identical sn
   expect(observed).toHaveLength(7);
   expect(observed.at(-1)).toBeUndefined();
 });
+
+test.each(["deferred", "failed"] as const)("ownership retries an unchanged holder after a %s change", async (outcome) => {
+  const holder: SessionHolder = {
+    pid: 4242,
+    entrypoint: "cli",
+    kind: "interactive",
+    status: "busy",
+    version: "2",
+    startedAt: 100,
+    statusUpdatedAt: 1_000,
+  };
+  let attempts = 0;
+  const delivered: SessionHolder[] = [];
+  const watcher = new OwnershipWatcher({
+    dir: "unused",
+    tracked: () => ["thread"],
+    read: async () => new Map([["thread", holder]]),
+    onChange: async (_, current) => {
+      attempts += 1;
+      if (attempts === 1) {
+        if (outcome === "deferred") return false;
+        throw new Error("temporary failure");
+      }
+      if (current) delivered.push(current);
+    },
+    log: () => {},
+  });
+
+  await watcher.scanNow();
+  expect(delivered).toEqual([]);
+  await watcher.scanNow();
+  expect(delivered).toEqual([holder]);
+  await watcher.scanNow();
+  expect(attempts).toBe(2);
+});

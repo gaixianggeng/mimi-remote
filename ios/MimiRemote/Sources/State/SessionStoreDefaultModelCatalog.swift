@@ -45,8 +45,9 @@ extension SessionStore {
     /// 设置页根层、工作区页或发送路径可能正有一次聚合刷新在途：新的刷新会被它去重直接跳过；
     /// 它失败时还会改写各 Runtime 的补拉时间，让并发发出的定向结果被当成过期丢掉。先等它收尾。
     private func waitForInFlightAggregateModelRefresh() async {
-        guard isRefreshingAppServerModels else { return }
-        for await isRefreshing in $isRefreshingAppServerModels.values where !isRefreshing {
+        let hostScope = appStore.activeHostScope
+        guard appServerModelRefreshLease?.hostScope == hostScope else { return }
+        for await lease in $appServerModelRefreshLease.values where lease?.hostScope != hostScope {
             break
         }
     }

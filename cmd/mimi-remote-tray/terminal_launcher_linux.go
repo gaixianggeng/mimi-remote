@@ -21,7 +21,7 @@ func validLinuxTerminalAction(action string) bool {
 
 func linuxTerminalCommand(executable, agent, action string, lookup func(string) (string, error)) (*exec.Cmd, error) {
 	if !validLinuxTerminalAction(action) {
-		return nil, errors.New("未知终端页面")
+		return nil, errors.New(linuxText("未知终端页面", "Unknown management page"))
 	}
 	args := []string{executable, "--agent", agent, "--terminal", action}
 	if terminal, err := lookup("xdg-terminal-exec"); err == nil {
@@ -37,7 +37,7 @@ func linuxTerminalCommand(executable, agent, action string, lookup func(string) 
 			return exec.Command(terminal, append([]string{separator}, args...)...), nil
 		}
 	}
-	return nil, errors.New("未找到终端，请安装 xdg-terminal-exec 或常用终端模拟器")
+	return nil, errors.New(linuxText("未找到终端，请安装 xdg-terminal-exec 或常用终端模拟器", "Install xdg-terminal-exec or a supported terminal emulator."))
 }
 
 func launchLinuxTerminal(agent, action string) error {
@@ -54,11 +54,11 @@ func launchLinuxTerminal(agent, action string) error {
 	// A terminal may stay attached to this process. Quitting the tray must not
 	// close it, so there is deliberately no CommandContext or timed cancellation.
 	if err = cmd.Start(); err != nil {
-		return fmt.Errorf("打开终端失败：%w", err)
+		return fmt.Errorf(linuxText("打开终端失败：%w", "Cannot open the terminal — %w"), err)
 	}
 	go func() {
 		if err := cmd.Wait(); err != nil {
-			fmt.Fprintln(os.Stderr, "终端已退出：", err)
+			fmt.Fprintln(os.Stderr, linuxText("终端已退出：", "Terminal exited —"), err)
 		}
 	}()
 	return nil
@@ -84,7 +84,7 @@ func lockLinuxTrayOperation() (func(), error) {
 	}
 	if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, errors.New("另一个 Mimi Remote 窗口正在执行操作，请稍后重试")
+		return nil, errors.New(linuxText("另一个 Mimi Remote 窗口正在执行操作，请稍后重试", "Another Mimi Remote window is busy. Try again shortly."))
 	}
 	return func() { _ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN); _ = file.Close() }, nil
 }

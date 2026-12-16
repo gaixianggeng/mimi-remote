@@ -20,7 +20,7 @@ func TestClassifyHostLogKeepsOnlyWhitelistedFields(t *testing.T) {
 		want   HostEvent
 	}{
 		{"meow", "got meow from %v", []any{public.String()}, HostEvent{Name: HostEventPeerContact, Peer: public.ShortString()}},
-		{"rejected", "ignoring meow from %v: not in allowedClients", []any{public.String()}, HostEvent{Name: HostEventPeerRejected, Peer: public.ShortString()}},
+		{"rejected", "ignoring meow from %v: rejected by AllowClient", []any{public.String()}, HostEvent{Name: HostEventPeerRejected, Peer: public.ShortString()}},
 		{"direct", "magicsock: disco: node %v %v now using %v mtu=%v tx=%x", []any{public.ShortString(), "d:abc", secretAddress, 1280, []byte{1}}, HostEvent{Name: HostEventPathDirect, Peer: public.ShortString()}},
 		{"derp up", "magicsock: derp-%d connected; connGen=%v", []any{tailcfg.DERPRegionID(901), 3}, HostEvent{Name: HostEventDERPConnected, Region: 901}},
 		{"derp lost", "magicsock: [%p] derp.Recv(derp-%d): %v", []any{&struct{}{}, 901, errors.New("read tcp " + secretAddress + ": i/o timeout")}, HostEvent{Name: HostEventDERPLost, Region: 901, Reason: "timeout"}},

@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $metadataPath)) { throw "Missing metadata: $met
 $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
 if ($metadata.installer -ne [IO.Path]::GetFileName($installer)) { throw 'Metadata installer name does not match artifact.' }
 if ($ExpectedVersion -and $metadata.version -ne $ExpectedVersion.TrimStart('v')) { throw "Metadata version $($metadata.version) does not match the expected release $ExpectedVersion." }
-$binaries = @('agentd.exe', 'mimi-agent-host.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-tailcat-experiment.exe', 'app/MimiRemote.exe')
+$binaries = @('agentd.exe', 'Mimi-Remote-Maintenance.exe', 'mimi-agent-host.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-tailcat-experiment.exe', 'app/MimiRemote.exe')
 foreach ($binary in $binaries) {
     if ($metadata.binaries -notcontains $binary) { throw "Metadata does not declare embedded binary: $binary" }
 }
@@ -42,6 +42,9 @@ $signature = Get-AuthenticodeSignature -LiteralPath $installer
 if ($metadata.signing -in @('unsigned-snapshot', 'unsigned-release')) {
     if ($signature.Status -ne 'NotSigned') { throw "Unsigned installer must report NotSigned, got $($signature.Status)." }
 } elseif ($metadata.signing -eq 'authenticode-pfx') {
+    if ($metadata.assets -notcontains 'maintenance-identity.p7m' -or $metadata.payload_sha256.'maintenance-identity.p7m' -notmatch '^[0-9a-f]{64}$') {
+        throw 'Signed installer must contain the authenticated maintenance receipt.'
+    }
     if ($signature.Status -ne 'Valid') { throw "Signed installer signature is not valid: $($signature.Status)." }
 } else { throw "Unknown signing mode: $($metadata.signing)" }
 if ($RequireSignature -and $signature.Status -ne 'Valid') { throw 'A valid Authenticode signature is required.' }

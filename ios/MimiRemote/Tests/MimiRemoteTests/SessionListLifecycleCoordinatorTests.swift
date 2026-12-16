@@ -44,6 +44,42 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
         ]))
     }
 
+    func testSidebarHighlightRebaselinesForTheSameProfileWithANewHostGeneration() throws {
+        let firstScope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let nextScope = HostScope(profileID: "host", installationID: "installation", generation: 2)
+        let pending = observation("same-session", .waiting)
+        let finished = observation("same-session", .completion)
+        var expiryActions: [@MainActor () -> Void] = []
+        var cancellations = 0
+        let highlights = SessionSidebarHighlightCoordinator { expire in
+            expiryActions.append(expire)
+            return { cancellations += 1 }
+        }
+
+        func observe(_ observation: SessionLifecycleObservation, hostScope: HostScope) {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: false, hostScope: hostScope, observations: [observation]
+            ))
+        }
+
+        observe(pending, hostScope: firstScope)
+        observe(finished, hostScope: firstScope)
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: firstScope))
+        XCTAssertFalse(highlights.isHighlighted(finished.id, in: nextScope))
+        let previousExpiry = try XCTUnwrap(expiryActions.first)
+
+        observe(finished, hostScope: nextScope)
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(cancellations, 1)
+        observe(pending, hostScope: nextScope)
+        observe(finished, hostScope: nextScope)
+
+        // 即使已取消的旧回调迟到，也不能清除新代次同一个 ID 的高亮。
+        previousExpiry()
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: nextScope))
+        XCTAssertEqual(expiryActions.count, 2)
+    }
+
     func testWaitingSessionCompletesOnceAndTerminalCorrectionDoesNotRepeat() {
         var tracker = SessionLifecycleFeedbackTracker()
 

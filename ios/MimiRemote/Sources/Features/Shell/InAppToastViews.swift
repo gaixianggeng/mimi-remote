@@ -32,6 +32,8 @@ struct InAppToast: Identifiable, Equatable {
     let style: Style
     let title: String
     let subtitle: String?
+    /// 覆盖默认朗读文案（例如把视觉分隔符「·」换成自然停顿）。
+    let accessibilityLabel: String?
     /// 原始技术描述，只在用户展开「显示详情」后出现，并可复制给支持人员。
     let technicalDetail: String?
     let systemImage: String?
@@ -40,27 +42,32 @@ struct InAppToast: Identifiable, Equatable {
     let tapAction: (@MainActor () -> Void)?
     /// 自动收起时长；nil 使用按样式给出的默认值。
     let duration: TimeInterval?
+    let automaticallyDismisses: Bool
 
     init(
         id: AnyHashable,
         style: Style,
         title: String,
         subtitle: String? = nil,
+        accessibilityLabel: String? = nil,
         technicalDetail: String? = nil,
         systemImage: String? = nil,
         action: Action? = nil,
         tapAction: (@MainActor () -> Void)? = nil,
-        duration: TimeInterval? = nil
+        duration: TimeInterval? = nil,
+        automaticallyDismisses: Bool = true
     ) {
         self.id = id
         self.style = style
         self.title = title
         self.subtitle = subtitle
+        self.accessibilityLabel = accessibilityLabel
         self.technicalDetail = technicalDetail
         self.systemImage = systemImage
         self.action = action
         self.tapAction = tapAction
         self.duration = duration
+        self.automaticallyDismisses = automaticallyDismisses
     }
 
     /// 失败需要更长的阅读时间，带按钮的再多留一些；VoiceOver 打开时整体加倍，
@@ -83,7 +90,10 @@ struct InAppToast: Identifiable, Equatable {
     }
 
     var accessibilityAnnouncement: String {
-        [title, subtitle].compactMap { $0 }.joined(separator: "\n")
+        if let accessibilityLabel, !accessibilityLabel.isEmpty {
+            return accessibilityLabel
+        }
+        return [title, subtitle].compactMap { $0 }.joined(separator: "\n")
     }
 
     static func == (lhs: InAppToast, rhs: InAppToast) -> Bool {
@@ -91,7 +101,9 @@ struct InAppToast: Identifiable, Equatable {
             && lhs.style == rhs.style
             && lhs.title == rhs.title
             && lhs.subtitle == rhs.subtitle
+            && lhs.accessibilityLabel == rhs.accessibilityLabel
             && lhs.technicalDetail == rhs.technicalDetail
+            && lhs.automaticallyDismisses == rhs.automaticallyDismisses
             && lhs.action?.title == rhs.action?.title
             && (lhs.tapAction == nil) == (rhs.tapAction == nil)
     }
@@ -111,16 +123,26 @@ extension InAppToast {
     }
 }
 
+enum InAppToastPresentationStyle: Equatable {
+    case topCard
+    case bottomPill
+}
+
 extension View {
-    /// 在当前视图顶部挂载 App 内轻提示。`toast` 变为 nil 或换成另一条时浮层随之更新；
+    /// 在当前视图挂载 App 内轻提示。`toast` 变为 nil 或换成另一条时浮层随之更新；
     /// 自动收起、轻扫或点关闭后调用 `onDismiss`，由数据源清掉对应提示。
-    func inAppToast(_ toast: InAppToast?, onDismiss: @escaping (AnyHashable) -> Void) -> some View {
-        modifier(InAppToastHost(toast: toast, onDismiss: onDismiss))
+    func inAppToast(
+        _ toast: InAppToast?,
+        presentation: InAppToastPresentationStyle = .topCard,
+        onDismiss: @escaping (AnyHashable) -> Void
+    ) -> some View {
+        modifier(InAppToastHost(toast: toast, presentation: presentation, onDismiss: onDismiss))
     }
 }
 
 private struct InAppToastHost: ViewModifier {
     let toast: InAppToast?
+    let presentation: InAppToastPresentationStyle
     let onDismiss: (AnyHashable) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -135,21 +157,52 @@ private struct InAppToastHost: ViewModifier {
         content.overlay(alignment: .top) {
             GeometryReader { proxy in
                 let hostFrame = proxy.frame(in: .global)
-                toastLayer(hostMinY: hostFrame.minY)
-                    .onChange(
-                        of: PlacementInputs(
-                            toastID: toast?.id,
-                            hostFrame: hostFrame,
-                            protectedRegionBottom: placement?.protectedRegionBottom
-                        ),
-                        initial: true
-                    ) { _, inputs in
-                        boundaryMeasurement = inputs.toastID.map {
-                            BoundaryMeasurement(toastID: $0, boundary: placement?.topBoundary())
+                if presentation == .bottomPill,
+                   let bottomPadding = InAppNoticePlacement.toastBottomPadding(
+                       composerTopY: placement?.composerTopBoundary,
+                       hostMaxY: hostFrame.maxY
+                   ) {
+                    bottomPillLayer(bottomPadding: bottomPadding)
+                } else {
+                    toastLayer(hostMinY: hostFrame.minY)
+                        .onChange(
+                            of: PlacementInputs(
+                                toastID: toast?.id,
+                                hostFrame: hostFrame,
+                                protectedRegionBottom: placement?.protectedRegionBottom
+                            ),
+                            initial: true
+                        ) { _, inputs in
+                            boundaryMeasurement = inputs.toastID.map {
+                                BoundaryMeasurement(toastID: $0, boundary: placement?.topBoundary())
+                            }
                         }
+                }
+            }
+        }
+    }
+
+    private func bottomPillLayer(bottomPadding: CGFloat) -> some View {
+        ZStack {
+            if let toast {
+                InAppToastPill(toast: toast, onDismiss: { onDismiss(toast.id) })
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, bottomPadding)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity)
+                    )
+                    .id(toast.id)
+                    .task(id: toast.id) {
+                        showsDetail = false
+                        AccessibilityNotification.Announcement(toast.accessibilityAnnouncement).post()
+                        await autoDismiss(toast)
                     }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.28), value: toast?.id)
     }
 
     private struct BoundaryMeasurement {
@@ -203,6 +256,7 @@ private struct InAppToastHost: ViewModifier {
     }
 
     private func autoDismiss(_ toast: InAppToast) async {
+        guard toast.automaticallyDismisses else { return }
         let duration = toast.displayDuration(voiceOverRunning: voiceOverEnabled)
         try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
         // 用户展开详情说明正在阅读，不在阅读中途收走；收起详情后由下一次交互或关闭按钮结束。
@@ -214,6 +268,69 @@ private struct InAppToastHost: ViewModifier {
 }
 
 /// 提示卡片本身。宿主负责位置与生命周期；单独暴露给快照测试和需要内嵌展示的页面。
+struct InAppToastPill: View {
+    let toast: InAppToast
+    let onDismiss: () -> Void
+
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let summaryText = Self.summaryText(for: toast)
+
+        HStack(spacing: 8) {
+            FeedbackStatusIcon(style: toast.style, systemImage: toast.systemImage, tokens: tokens)
+            Text(summaryText)
+                .font(themeStore.uiFont(.footnote, weight: .medium))
+                .foregroundStyle(tokens.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(minHeight: 38)
+        .background {
+            Capsule()
+                .fill(tokens.elevatedSurface)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 10, y: 4)
+        }
+        .overlay {
+            Capsule()
+                .stroke(tokens.border.opacity(0.75), lineWidth: 0.75)
+        }
+        .contentShape(Capsule())
+        .onTapGesture {
+            if let tapAction = toast.tapAction {
+                onDismiss()
+                tapAction()
+            } else {
+                onDismiss()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    if value.translation.height > 16 {
+                        onDismiss()
+                    }
+                }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(toast.tapAction == nil ? [] : .isButton)
+        .accessibilityIdentifier("inAppToast.bottomPill")
+    }
+
+    static func summaryText(for toast: InAppToast) -> String {
+        guard let subtitle = toast.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !subtitle.isEmpty,
+              subtitle != toast.title else {
+            return toast.title
+        }
+        return "\(toast.title) — \(subtitle)"
+    }
+}
+
 struct InAppToastCard: View {
     let toast: InAppToast
     @Binding var showsDetail: Bool
@@ -293,8 +410,9 @@ struct InAppToastCard: View {
         .accessibilityIdentifier("inAppToast")
     }
 
+    @ViewBuilder
     private func messageStack(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let stack = VStack(alignment: .leading, spacing: 2) {
             Text(toast.title)
                 .font(themeStore.uiFont(.subheadline, weight: .semibold))
                 .foregroundStyle(tokens.primaryText)
@@ -304,11 +422,16 @@ struct InAppToastCard: View {
                 Text(subtitle)
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .combine)
+        if let accessibilityLabel = toast.accessibilityLabel, !accessibilityLabel.isEmpty {
+            stack.accessibilityLabel(accessibilityLabel)
+        } else {
+            stack
+        }
     }
 
     private func closeButton(tokens: ThemeTokens) -> some View {
@@ -578,7 +701,7 @@ private struct FeedbackStatusIcon: View {
     }
 }
 
-private struct TechnicalDetailToggle: View {
+struct TechnicalDetailToggle: View {
     @Binding var isExpanded: Bool
 
     var body: some View {
@@ -597,7 +720,7 @@ private struct TechnicalDetailToggle: View {
 }
 
 /// 展开后的技术详情：等宽、可选中、可一键复制（附 App 版本，方便与支持人员对齐）。
-private struct TechnicalDetailPanel: View {
+struct TechnicalDetailPanel: View {
     let detail: String
 
     @EnvironmentObject private var themeStore: ThemeStore
@@ -641,21 +764,86 @@ private struct TechnicalDetailPanel: View {
 
 extension View {
     /// 把 `SessionStore.operationFeedback`（即所有 `setStatusMessage` 写入口）挂到顶部轻提示上。
-    func operationFeedbackToasts() -> some View {
-        modifier(OperationFeedbackToastHost())
+    func operationFeedbackToasts(
+        showsHostSwitchNotice: Binding<Bool>,
+        presentedHostSwitchNoticeID: Binding<UUID?>
+    ) -> some View {
+        modifier(OperationFeedbackToastHost(
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            presentedHostSwitchNoticeID: presentedHostSwitchNoticeID,
+            inSettingsSheet: false
+        ))
+    }
+
+    func hostSwitchToastsInSettingsSheet(
+        showsHostSwitchNotice: Binding<Bool>,
+        presentedHostSwitchNoticeID: Binding<UUID?>
+    ) -> some View {
+        modifier(OperationFeedbackToastHost(
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            presentedHostSwitchNoticeID: presentedHostSwitchNoticeID,
+            inSettingsSheet: true
+        ))
     }
 }
 
-private struct OperationFeedbackToastHost: ViewModifier {
+struct OperationFeedbackToastHost: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
+    @Binding var showsHostSwitchNotice: Bool
+    @Binding var presentedHostSwitchNoticeID: UUID?
+    let inSettingsSheet: Bool
 
     func body(content: Content) -> some View {
-        content.inAppToast(visibleToast) { id in
-            sessionStore.dismissOperationFeedback(id: id.base as? UUID)
+        let toast = Self.visibleToast(
+            in: sessionStore,
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            inSettingsSheet: inSettingsSheet
+        )
+        content.inAppToast(toast) { id in
+            guard let id = id.base as? UUID else { return }
+            if !Self.dismissHostSwitchNotice(id: id, in: sessionStore), !inSettingsSheet {
+                sessionStore.dismissOperationFeedback(id: id)
+            }
+        }
+        .onChange(of: toast?.id, initial: true) { _, id in
+            guard showsHostSwitchNotice,
+                  let id = id?.base as? UUID,
+                  sessionStore.hostSwitchNotice?.id == id else { return }
+            presentedHostSwitchNoticeID = id
         }
     }
 
-    private var visibleToast: InAppToast? {
+    @discardableResult
+    static func dismissHostSwitchNotice(id: UUID, in sessionStore: SessionStore) -> Bool {
+        guard sessionStore.hostSwitchNotice?.id == id else { return false }
+        sessionStore.hostSwitchNotice = nil
+        return true
+    }
+
+    static func visibleToast(
+        in sessionStore: SessionStore,
+        showsHostSwitchNotice: Bool,
+        inSettingsSheet: Bool
+    ) -> InAppToast? {
+        if showsHostSwitchNotice, let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
+            let title = L10n.format("ui.host_switch_completed", notice.targetName)
+            let summary = HostSwitchConnectionSummary(
+                thisTimeMethod: notice.thisTimeMethod,
+                thisTimeFailedToConnect: false,
+                previous: notice.previous,
+                previousStillConnected: false
+            )
+            return InAppToast(
+                id: notice.id,
+                style: .success,
+                title: title,
+                subtitle: summary.twoLineText,
+                accessibilityLabel: "\(title)\n\(summary.accessibilityText)",
+                duration: 6,
+                automaticallyDismisses: true
+            )
+        }
+        if inSettingsSheet { return nil }
         guard let feedback = sessionStore.operationFeedback else {
             return nil
         }
@@ -691,5 +879,45 @@ struct OperationFailureFootnote: View {
             }
         }
         .padding(.top, 4)
+    }
+}
+
+/// 设备设置页切换电脑失败的内联错误区：标题用 warning 色，「这次 / 之前」用次要正文色，指引用正文色。
+struct HostSwitchFailureInlineRow: View {
+    let failure: HostSwitchFailure
+
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(failure.title)
+                .font(themeStore.uiFont(.footnote, weight: .semibold))
+                .foregroundStyle(tokens.warning)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(failure.summary.thisTimeLine)
+                if let previousLine = failure.summary.previousLine {
+                    Text(previousLine)
+                }
+            }
+            .font(themeStore.uiFont(.footnote))
+            .foregroundStyle(tokens.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(failure.summary.accessibilityText)
+
+            if !failure.guidance.isEmpty {
+                Text(failure.guidance)
+                    .font(themeStore.uiFont(.footnote))
+                    .foregroundStyle(tokens.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .settingsRow(.descriptive)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.connection.error")
     }
 }

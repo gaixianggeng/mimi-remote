@@ -1685,7 +1685,7 @@ final class ManagedConnectionEntitlementAPIClientTests: XCTestCase {
     }
 }
 
-private actor StoreKitFake: ManagedConnectionStoreKitClient {
+actor StoreKitFake: ManagedConnectionStoreKitClient {
     nonisolated private let updates: AsyncStream<ManagedConnectionTransactionUpdate>
     nonisolated private let updatesContinuation: AsyncStream<ManagedConnectionTransactionUpdate>.Continuation
     nonisolated private let storefrontEvents: AsyncStream<Void>
@@ -1827,7 +1827,7 @@ private actor SleepUntilFake {
     }
 }
 
-private actor EntitlementAPIFake: ManagedConnectionEntitlementAPIClient {
+actor EntitlementAPIFake: ManagedConnectionEntitlementAPIClient {
     private var result: Result<ManagedConnectionEntitlementGrant, Error>
     private(set) var resolveCount = 0
     private var shouldPauseResolve = false

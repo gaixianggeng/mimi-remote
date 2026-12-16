@@ -212,3 +212,35 @@ describe("background tasks and idle close", () => {
     }
   });
 });
+
+test("agent progress stays on the original turn when the coordinator and a shell finish first", async () => {
+  const started = await call("thread/start", { cwd: sandbox });
+  const threadId: string = started.thread.id;
+  const { turn } = await call("turn/start", { threadId, input: text("review") });
+  const spawn = (id: string) => ({ type: "tool_use", id, name: "Agent", input: { description: "review" } });
+  script.emit({ type: "assistant", user_message_uuid: turn.id, message: { id: "message", content: [spawn("a"), spawn("b")] } });
+  script.emit({ type: "system", subtype: "task_started", task_type: "local_agent",
+    tool_use_id: "b", task_id: "task", run_id: "01", is_backgrounded: true });
+  script.emit({ type: "system", subtype: "task_started", ...bashTask });
+  script.emit({ type: "assistant", parent_tool_use_id: "b", message: { id: "child",
+    content: [{ type: "text", text: "private detail" }, { type: "tool_use", id: "read", name: "Read" }] } });
+  for (const id of ["a", "b"]) {
+    script.emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "receipt" }] },
+      tool_use_result: id === "a" ? { status: "completed", content: [{ type: "text", text: "done" }] }
+        : { status: "async_launched", agentId: "task" } });
+  }
+  script.emit({ type: "result", subtype: "success", user_message_uuids: [turn.id] });
+  script.emit({ type: "system", subtype: "task_notification", task_id: "task", run_id: "01", status: "failed" });
+  await settle();
+  const published = frames.filter((frame: any) => frame.params?.threadId === threadId) as any[];
+  const updates = published.filter(f => f.method === "thread/claudeProgress/updated");
+  expect(updates.at(-1).params).toMatchObject({ sourceTurnId: turn.id, progress: {
+    members: [{ id: "subagent-b", status: "failed", background: true }],
+  } });
+  expect(updates.some(f => f.params.progress.members[0].message === "Read")).toBe(true);
+  expect(published.filter(f => f.method === "turn/started")).toHaveLength(1);
+  expect(JSON.stringify(published)).not.toContain("private detail");
+  const items = published.filter(f => f.method === "item/completed" && f.params.item.type === "collabAgentToolCall");
+  expect(items.map(f => Object.values(f.params.item.agentsStates).map((s: any) => s.status))).toEqual([["completed"], ["running"]]);
+  expect(app.manager.get(threadId)?.progress.snapshot(turn.id)?.members?.map(m => m.status)).toEqual(["completed", "failed"]);
+});

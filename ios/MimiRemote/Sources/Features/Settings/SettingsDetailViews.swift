@@ -634,6 +634,21 @@ struct AppearanceView: View {
             .settingsGroupRowStyle()
 
             Section {
+                InterfaceStylePickerRow(
+                    selection: $themeStore.interfaceStyle,
+                    tokens: tokens
+                )
+                .padding(.vertical, 2)
+                .settingsRow(.descriptive)
+            } header: {
+                SettingsGroupHeader(title: L10n.text("ui.interface_style"))
+            } footer: {
+                Text(L10n.text("ui.interface_style_footer"))
+                    .settingsSectionFooterStyle()
+            }
+            .settingsGroupRowStyle()
+
+            Section {
                 ScrollViewReader { scrollProxy in
                     ScrollView(.horizontal) {
                         LazyHGrid(
@@ -781,6 +796,7 @@ struct AppearanceView: View {
         .navigationTitle(L10n.text("ui.personalization"))
         .preferredColorScheme(resolvedColorScheme)
         .environment(\.colorScheme, resolvedColorScheme)
+        .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
         .tint(tokens.accent)
     }
 
@@ -963,6 +979,209 @@ private struct WorkspaceIconStylePressButtonStyle: ButtonStyle {
                     : .spring(response: 0.22, dampingFraction: 1),
                 value: configuration.isPressed
             )
+    }
+}
+
+/// 「外观」页双卡可视化界面风格选择器：左侧「经典」（不透明扁平圆），右侧「玻璃」（半透明液态玻璃圆）。
+private struct InterfaceStylePickerRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @Binding var selection: ThemeInterfaceStyle
+    let tokens: ThemeTokens
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(ThemeInterfaceStyle.allCases) { style in
+                styleCard(style)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.appearance.interfaceStyle")
+    }
+
+    private func styleCard(_ style: ThemeInterfaceStyle) -> some View {
+        let isSelected = selection == style
+        return Button {
+            guard selection != style else { return }
+            if reduceMotion {
+                selection = style
+            } else {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    selection = style
+                }
+            }
+        } label: {
+            VStack(spacing: 5) {
+                previewTile(for: style)
+                    .padding(3)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? tokens.accent : Color.clear,
+                                lineWidth: 2
+                            )
+                    }
+
+                Text(style.title)
+                    .font(themeStore.uiFont(.footnote, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(tokens.primaryText)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityLabel(style.title)
+        .accessibilityValue(isSelected ? L10n.text("ui.selected") : L10n.text("ui.not_selected"))
+        .accessibilityHint(style.subtitle)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("settings.appearance.interfaceStyle.\(style.rawValue)")
+    }
+
+    private func previewTile(for style: ThemeInterfaceStyle) -> some View {
+        let tileShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let isDark = colorScheme == .dark
+        return ZStack {
+            // 跟随当前主题与明暗外观的微缩界面底纹，让「经典」实色遮挡与「玻璃」透底折射一眼可辨。
+            LinearGradient(
+                colors: isDark
+                    ? [tokens.background, tokens.surface]
+                    : [tokens.elevatedSurface, tokens.background],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            LinearGradient(
+                colors: [
+                    tokens.accent.opacity(isDark ? 0.16 : 0.10),
+                    Color.clear
+                ],
+                startPoint: .topTrailing,
+                endPoint: .bottomLeading
+            )
+
+            previewSurfaceStrips(isDark: isDark)
+
+            previewOrb(for: style)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 52)
+        .clipShape(tileShape)
+        .overlay {
+            tileShape.strokeBorder(tokens.groupRule.opacity(isDark ? 0.9 : 0.85), lineWidth: 0.75)
+        }
+    }
+
+    /// 模拟当前主题里的一小块对话界面条纹，居中穿过预览圆后方以衬托经典实色与玻璃通透的差别。
+    private func previewSurfaceStrips(isDark: Bool) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Capsule()
+                    .fill(tokens.primaryText.opacity(isDark ? 0.10 : 0.08))
+                    .frame(height: 6)
+                Capsule()
+                    .fill(tokens.accent.opacity(isDark ? 0.34 : 0.24))
+                    .frame(width: 34, height: 6)
+            }
+
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            tokens.primaryText.opacity(isDark ? 0.12 : 0.09),
+                            tokens.accent.opacity(isDark ? 0.30 : 0.22),
+                            tokens.primaryText.opacity(isDark ? 0.08 : 0.06)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 7)
+
+            HStack(spacing: 6) {
+                Capsule()
+                    .fill(tokens.secondaryText.opacity(isDark ? 0.16 : 0.13))
+                    .frame(width: 42, height: 6)
+                Capsule()
+                    .fill(tokens.border.opacity(isDark ? 0.65 : 0.75))
+                    .frame(height: 6)
+            }
+        }
+        .padding(.horizontal, 12)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func previewOrb(for style: ThemeInterfaceStyle) -> some View {
+        let orbSize: CGFloat = 32
+        switch style {
+        case .classic:
+            Circle()
+                .fill(colorScheme == .dark ? tokens.elevatedSurface : tokens.surface)
+                .overlay {
+                    Circle()
+                        .strokeBorder(tokens.groupRule, lineWidth: 0.85)
+                }
+                .frame(width: orbSize, height: orbSize)
+        case .glass:
+            glassPreviewOrb(size: orbSize)
+        }
+    }
+
+    /// 玻璃预览圆先画一层始终可见的磨砂高光圆，再在 iOS 26 叠液态玻璃。
+    /// 快照宿主往往栅格化不出 `glassEffect`；若只用 `Color.clear` + `glassEffect`，右卡会只剩底纹。
+    @ViewBuilder
+    private func glassPreviewOrb(size: CGFloat) -> some View {
+        let isDark = colorScheme == .dark
+        let base = Circle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(isDark ? 0.20 : 0.45),
+                                Color.clear
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .overlay {
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: isDark
+                                ? [
+                                    Color.white.opacity(0.62),
+                                    Color.white.opacity(0.16),
+                                    Color.white.opacity(0.42)
+                                ]
+                                : [
+                                    Color.white.opacity(0.88),
+                                    tokens.border.opacity(0.55),
+                                    tokens.primaryText.opacity(0.18)
+                                ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .frame(width: size, height: size)
+
+        if #available(iOS 26.0, *), !reduceTransparency {
+            base.overlay {
+                Color.clear
+                    .glassEffect(.regular, in: Circle())
+            }
+        } else {
+            base
+        }
     }
 }
 
@@ -1304,13 +1523,16 @@ struct TailcatExperimentSettingsView: View {
                         ?? L10n.text("ui.route_not_probed"),
                     isFailed: controller.lastDiagnostic.map(ConnectionRouteFormatting.isFailure) ?? false,
                     isBusy: isRefreshingRoute,
-                    isEnabled: controller.isEnabled,
+                    isEnabled: appStore.isTailcatExperimentModeEnabled,
                     refreshAccessibilityIdentifier: "settings.experimentalFeatures.refreshPath"
                 ) {
                     Task {
                         isRefreshingRoute = true
                         defer { isRefreshingRoute = false }
-                        _ = await controller.refreshPathDiagnostic(appStore: appStore)
+                        _ = await controller.refreshPathDiagnostic(
+                            appStore: appStore,
+                            reconnectIfNeeded: true
+                        )
                     }
                 }
                 .settingsRow()

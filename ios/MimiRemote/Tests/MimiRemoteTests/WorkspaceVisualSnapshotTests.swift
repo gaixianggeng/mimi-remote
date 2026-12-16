@@ -48,6 +48,13 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         )
     }
 
+    func testWorkspacePinAndUnreadAtSplitWidth() async throws {
+        try await renderWorkspaceSnapshot(
+            width: 375, height: 812, hasBottomTabBar: false,
+            testName: "testWorkspacePinAndUnreadAtSplitWidth", showsPin: true
+        )
+    }
+
     func testAccessibilityWorkspaceRowsGrowAndKeepDistinctPreview() async throws {
         try await renderWorkspaceSnapshot(
             width: 744,
@@ -65,7 +72,8 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         hasBottomTabBar: Bool,
         testName: String,
         dynamicTypeSize: DynamicTypeSize = .large,
-        precision: Float = 0.98
+        precision: Float = 0.98,
+        showsPin: Bool = false
     ) async throws {
         let previousLanguage = UserDefaults.standard.string(forKey: AppLanguage.preferenceKey)
         UserDefaults.standard.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
@@ -85,6 +93,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
             tokenStore: TokenStore(keychain: TestKeychainOperations())
         )
         appStore.endpoint = "http://demo-mac.local:8787"
+        appStore.token = "snapshot-token"
 
         let projects = [
             AgentProject(
@@ -216,6 +225,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         )
         sessionStore.reloadRecentWorkspaces()
         sessionStore.sessions = sessions
+        if showsPin { sessionStore.pinnedSessionIDs = ["workspace-history"] }
         sessionStore.workspaceGitSummaryByPath = [
             projects[0].path: gitSummary(
                 project: projects[0],
@@ -280,7 +290,6 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
             selectedSessionRuntime: .constant(.codex),
             onStartSession: { _, _ in },
             onOpenSession: { _ in },
-            manageConnections: hasBottomTabBar ? {} : nil,
             embedsNavigationStack: false,
             appearanceStore: appearanceStore,
             initialWorkspaceID: projects[0].id,
@@ -292,6 +301,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         .environmentObject(themeStore)
         .environment(\.colorScheme, .light)
         .environment(\.workbenchHasCompactTabBar, true)
+        .environment(\.compactWorkspaceWidth, width)
         .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.calendar, snapshotCalendar)
@@ -300,6 +310,13 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
+        // iOS 27 的玻璃边框和阴影不同。手机宽度沿用该系统原有基线，iOS 26 保留 CI 基线。
+        let baseline: String?
+        if #available(iOS 27.0, *), hasBottomTabBar {
+            baseline = "ios27"
+        } else {
+            baseline = nil
+        }
         if let failure = verifySnapshot(
             of: view,
             as: .image(
@@ -307,6 +324,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
                 precision: precision,
                 layout: .fixed(width: width, height: height)
             ),
+            named: baseline,
             snapshotDirectory: referenceSnapshotDirectory,
             testName: testName
         ) {

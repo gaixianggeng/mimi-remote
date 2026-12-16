@@ -2,16 +2,25 @@ import SwiftUI
 import UIKit
 
 struct ConversationTimelineView: View {
+#if DEBUG
+    static var testingRowObserver: ((String, ConversationTimelineScrollController) -> Void)?
+#endif
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
+    @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
+    @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
+    @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
+    @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
     let explicitSessionID: SessionID?
     let allowsTopUnderlap: Bool
     let deepensTopScrollEdge: Bool
+    let hidesBottomScrollEdge: Bool
     @State private var expandedActivityIDs: Set<String> = []
     @State private var expandedProcessMessageIDs: Set<UUID> = []
     @State private var collapsedProcessMessageIDs: Set<UUID> = []
@@ -19,6 +28,8 @@ struct ConversationTimelineView: View {
     @State private var timelineItemCache = ConversationTimelineItemCache()
     @State private var presentedSnapshot = ConversationTimelineSnapshot.empty
     @State private var scrollController = ConversationTimelineScrollController()
+    @State private var frozenRowContextBox = ConversationTimelineFrozenRowContextBox()
+    @State private var timestampFormattingGeneration = 0
     @Environment(\.conversationDetailedTranscript) private var detailedTranscript
 
     private var showsDetailedTranscript: Bool { detailedTranscript.wrappedValue }
@@ -32,12 +43,14 @@ struct ConversationTimelineView: View {
         layout: ConversationLayout,
         sessionID: SessionID? = nil,
         allowsTopUnderlap: Bool = false,
-        deepensTopScrollEdge: Bool = false
+        deepensTopScrollEdge: Bool = false,
+        hidesBottomScrollEdge: Bool = false
     ) {
         self.layout = layout
         explicitSessionID = sessionID
         self.allowsTopUnderlap = allowsTopUnderlap
         self.deepensTopScrollEdge = deepensTopScrollEdge
+        self.hidesBottomScrollEdge = hidesBottomScrollEdge
     }
 
     private var displayedSessionID: SessionID? {
@@ -46,59 +59,115 @@ struct ConversationTimelineView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let source = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
+        let isDetailActive = isPhoneDetailActive
+        let currentSource = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
+        let frame = isDetailActive ? sessionStore.timelineFrame(for: displayedSessionID, source: currentSource) : nil
+        let source = frame?.source ?? currentSource
         let scope = source.scope
-        let displayedSession = displayedSessionID.flatMap { sessionStore.sessionsByID[$0] }
+        let displayedSession = frame?.session
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
-        // body 只读来源与已发布列表；投影、旧位置捕获和发布在同一个 onChange 中完成。
-        let timelineSnapshot = presentedSnapshot.scope == scope ? presentedSnapshot : .empty
+        // body 只读来源与已发布列表；投影、时间分隔、旧位置捕获和发布在同一个 onChange 中完成。
+        // 处于后台非活跃 Tab 时冻结已发布快照与行输入，避免后台流式持续触发 Markdown 解析与 TextKit 排版。
+        let timelineSnapshot = ConversationTimelineForegroundGate.displayedSnapshot(
+            presented: presentedSnapshot,
+            currentScope: scope,
+            isActive: isDetailActive
+        )
+        let renderedScope = ConversationTimelineForegroundGate.renderedScope(
+            presented: presentedSnapshot,
+            currentScope: scope,
+            isActive: isDetailActive
+        )
         let timelineItems = timelineSnapshot.rows
+        let rowIDs = timelineSnapshot.rowIDs
+        let indexedItems = rowIDs.indices.lazy.map { (index: $0, id: rowIDs[$0]) }
+        let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
-            scope: scope,
+            scope: renderedScope,
             hasTimelineContent: !timelineItems.isEmpty,
             presentationGeneration: scrollController.epoch
         )
         let isTimelineReadable = timelineItems.isEmpty || scrollController.isReadable
-        let activeUserDeliveryMessageID = Self.activeUserDeliveryMessageID(in: source.messages)
-        let crossSessionOriginMessageID = Self.crossSessionOriginMessageID(
-            session: displayedSession,
-            messages: source.messages
-        )
-        let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
-        let liveStatus = displayedSessionID.flatMap { sessionID -> ConversationLiveStatus? in
-            guard let session = displayedSession else { return nil }
-            return ConversationLiveStatus.make(
-                session: session,
-                messages: source.messages,
-                foregroundActivity: sessionStore.foregroundActivity(for: sessionID),
-                runtimeActivity: sessionStore.runtimeActivitySnapshot(for: sessionID),
-                tokenCounter: sessionStore.turnOutputTokensBySessionID[sessionID],
-                readiness: sessionStore.conversationReadiness(for: session)
+        let activeTurn: ConversationTimelineActiveTurn?
+        let rowContext: ConversationTimelineFrozenRowContext
+        let tailStatus: ConversationLiveStatusRow.Content?
+        let incomingIdentity: ConversationTimelineSnapshotIdentity
+        if isDetailActive {
+            let activeUserDeliveryMessageID = Self.activeUserDeliveryMessageID(in: source.messages)
+            let crossSessionOriginMessageID = Self.crossSessionOriginMessageID(
+                session: displayedSession,
+                messages: source.messages
             )
+            let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
+            let liveStatus = frame?.status
+            activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
+            let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
+                appLocale: locale
+            )
+            incomingIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
+                isActive: true,
+                input: ConversationTimelinePresentationInput(
+                    scope: scope,
+                    revision: source.revision,
+                    progress: sessionStore.contextStore.turnProgress.layout(for: scope),
+                    provider: timelineProvider,
+                    showsDetailedTranscript: showsDetailedTranscript,
+                    expandedProcessMessageIDs: expandedProcessMessageIDs,
+                    collapsedProcessMessageIDs: collapsedProcessMessageIDs,
+                    activeTurn: activeTurn,
+                    timestampFormattingGeneration: timestampFormattingGeneration,
+                    localeIdentifier: effectiveTimestampLocale.identifier,
+                    hourCycle: effectiveTimestampLocale.hourCycle,
+                    calendarIdentifier: calendar.identifier,
+                    timeZoneIdentifier: calendar.timeZone.identifier
+                )
+            )
+            let isLoadingEarlierHistory = sessionStore.isLoadingEarlierHistory(sessionID: displayedSessionID)
+            let shouldShowInlineHistoryLoading = Self.shouldShowInlineHistoryLoading(
+                timelineItemsAreEmpty: timelineItems.isEmpty,
+                isHistoryLoading: isHistoryLoading,
+                isLoadingEarlierHistory: isLoadingEarlierHistory,
+                hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
+                liveStatusReadiness: liveStatus?.readiness
+            )
+            // 主会话的输入区已有只读提示，阅读侧栏和没有输入框的页面仍需保留尾部状态。
+            let repeatsObservation = liveStatus?.readiness == .observing
+                && explicitSessionID == nil
+                && !sessionStore.selectedSessionShowsWriterConflictCard
+                && sessionStore.selectedSessionControlNotice != nil
+            if repeatsObservation {
+                tailStatus = nil
+            } else {
+                tailStatus = liveStatus.map { .live($0) }
+                    ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            }
+            rowContext = ConversationTimelineFrozenRowContext(
+                provider: timelineProvider,
+                activeUserDeliveryMessageID: activeUserDeliveryMessageID,
+                crossSessionOriginMessageID: crossSessionOriginMessageID,
+                skills: sessionStore.capabilityList?.skills ?? [],
+                isHistoryLoading: isHistoryLoading,
+                canLoadEarlierHistory: sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
+            )
+            frozenRowContextBox.lastActive = rowContext
+        } else {
+            activeTurn = nil
+            rowContext = frozenRowContextBox.lastActive
+            tailStatus = nil
+            incomingIdentity = .suspended
         }
-        let activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
-        let incomingIdentity = ConversationTimelineSnapshotIdentity(
-            scope: scope,
-            revision: source.revision,
-            isInteracting: scrollController.isInteracting,
-            provider: timelineProvider,
-            showsDetailedTranscript: showsDetailedTranscript,
-            expandedProcessMessageIDs: expandedProcessMessageIDs,
-            collapsedProcessMessageIDs: collapsedProcessMessageIDs,
-            activeTurn: activeTurn
+        let rowInput = ConversationTimelineRowInput(
+            list: timelineListIdentity,
+            revision: timelineSnapshot.revision,
+            layout: layout,
+            context: rowContext,
+            minHeight: defaultMinListRowHeight,
+            separatorSize: separatorSize,
+            themeVersion: themeStore.themeVersion,
+            colorScheme: colorScheme
         )
-        let isLoadingEarlierHistory = sessionStore.isLoadingEarlierHistory(sessionID: displayedSessionID)
-        let shouldShowInlineHistoryLoading = Self.shouldShowInlineHistoryLoading(
-            timelineItemsAreEmpty: timelineItems.isEmpty,
-            isHistoryLoading: isHistoryLoading,
-            isLoadingEarlierHistory: isLoadingEarlierHistory,
-            hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
-            liveStatusReadiness: liveStatus?.readiness
-        )
-        let tailStatus: ConversationLiveStatusRow.Content? = liveStatus.map { .live($0) }
-            ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -107,27 +176,44 @@ struct ConversationTimelineView: View {
                 List {
                     Section {
                         if timelineItems.isEmpty {
-                            timelineEmptyState(isHistoryLoading: isHistoryLoading)
+                            timelineEmptyState(isHistoryLoading: rowContext.isHistoryLoading)
                                 .padding(.top, 80)
                                 .frame(maxWidth: .infinity)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(layout.messageRowInsets)
                                 .listRowBackground(Color.clear)
                         } else {
-                            if sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID) {
+                            if rowContext.canLoadEarlierHistory {
                                 loadEarlierRow
                                     .frame(minHeight: systemMinimumRowContentHeight(insets: layout.messageRowInsets))
                                     .listRowSeparator(.hidden)
                                     .listRowInsets(layout.messageRowInsets)
                                     .listRowBackground(Color.clear)
                             }
-                            ForEach(timelineItems) { item in
-                                timelineListRow(
-                                    item,
-                                    provider: timelineProvider,
-                                    activeUserDeliveryMessageID: activeUserDeliveryMessageID,
-                                    crossSessionOriginMessageID: crossSessionOriginMessageID
+                            // 用已发布快照的 ID 做列表标识与滚动目标，正文更新由快照版本驱动。
+                            ForEach(indexedItems, id: \.id) { index, id in
+                                let timestamp = timestampSeparators[id]
+                                let insets = layout.timelineRowInsets(
+                                    at: index, in: timelineItems, hasTimestamp: timestamp != nil
                                 )
+                                ConversationTimelineRowContent(item: timelineItems[index], input: rowInput) {
+                                    timelineListRow(
+                                        timelineItems[index],
+                                        insets: insets,
+                                        provider: rowContext.provider,
+                                        activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
+                                        crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
+                                        skills: rowContext.skills,
+                                        timestampSeparator: timestamp,
+                                        repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
+                                            at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+                                        ),
+                                        tokens: tokens
+                                    )
+                                }
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(insets)
+                                .listRowBackground(Color.clear)
                             }
                             if let tailStatus {
                                 // 独立于 timelineItems 的尾部行：不参与条目 ID、历史锚点与分组投影，
@@ -176,7 +262,7 @@ struct ConversationTimelineView: View {
                 }
                 .listStyle(.plain)
                 // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
-                // systemMinimumRowContentHeight），间距与改动前一致。
+                // systemMinimumRowContentHeight）。
                 .environment(\.defaultMinListRowHeight, 0)
                 // 支持该语义的系统会在 List 首次提交前计算底部 offset；其余系统由下方
                 // 的稳定遮罩兜住首次布局，不能让尚未贴底的正文成为可读画面。
@@ -193,7 +279,8 @@ struct ConversationTimelineView: View {
                 // 不再在任一边缘切出一整块与页面不同的实色底板。
                 .workbenchSoftConversationScrollEdges(
                     allowsTopUnderlap: allowsTopUnderlap,
-                    deepensTopEdge: deepensTopScrollEdge
+                    deepensTopEdge: deepensTopScrollEdge,
+                    hidesBottomEdge: hidesBottomScrollEdge
                 )
                 // 是否贴近底部用滚动几何实时判断，只在贴底时跟随流式输出，
                 // 用户上翻历史时不会被尾部更新甩回底部。
@@ -203,22 +290,29 @@ struct ConversationTimelineView: View {
                     scrollController.geometryChanged(
                         metrics,
                         epoch: timelineListIdentity.presentationGeneration
-                    )
+                    ) {
+                        // Rapid replacement can skip the matching onChange callback. Current List
+                        // geometry has the correct epoch and can restore the missing connection.
+                        connectScrollCommands(proxy: proxy, epoch: timelineListIdentity.presentationGeneration)
+                    }
                 }
                 .onScrollPhaseChange { _, phase in
+                    guard isPhoneDetailActive else { return }
                     scrollController.phaseChanged(phase, epoch: timelineListIdentity.presentationGeneration)
                 }
 
 
                 if shouldShowReturnToTailButton(timelineItems: timelineItems) {
+                    let isCompactPhone = phoneKeyboardVisible != nil
                     ConversationReturnToTailButton(
                         tokens: tokens,
-                        accessibilityLabel: returnToTailAccessibilityLabel
+                        accessibilityLabel: returnToTailAccessibilityLabel,
+                        isCompactPhone: isCompactPhone
                     ) {
                         scrollController.returnToTail()
                     }
                     // 放在输入区正上方的视觉中轴，不与用户气泡或右侧滚动条争抢空间。
-                    .padding(.bottom, 10)
+                    .padding(.bottom, isCompactPhone ? 6 : 10)
                 }
 
                 if !isTimelineReadable {
@@ -230,18 +324,37 @@ struct ConversationTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .onChange(of: incomingIdentity, initial: true) { _, _ in
-                publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
+            .background {
+                ConversationTimelineInteraction(
+                    controller: scrollController,
+                    store: sessionStore,
+                    input: incomingIdentity,
+                    isPhone: phoneKeyboardVisible != nil
+                ) {
+                    publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
+                }
             }
             .onChange(of: timelineListIdentity, initial: true) { _, identity in
                 connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
             }
             .onAppear {
+                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+                    return
+                }
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
+            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                timestampFormattingGeneration &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+                timestampFormattingGeneration &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+                timestampFormattingGeneration &+= 1
+            }
             .environment(\.conversationMediaLayoutWillChange, scrollController.mediaLayoutWillChange)
+            .environment(\.conversationDeferredMedia, scrollController.mediaReadyDuringScroll)
             .environment(\.conversationBindAnchorView, anchorViewBinder())
-            .environment(\.conversationTimelineIsScrolling, scrollController.isInteracting)
             .onDisappear {
                 scrollController.invalidate()
             }
@@ -251,16 +364,47 @@ struct ConversationTimelineView: View {
     @ViewBuilder
     private func timelineListRow(
         _ item: ConversationTimelineItem,
+        insets: EdgeInsets,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
-        crossSessionOriginMessageID: UUID?
+        crossSessionOriginMessageID: UUID?,
+        skills: [SkillCapability],
+        timestampSeparator: String?,
+        repeatsTimestamp: Bool,
+        tokens: ThemeTokens
     ) -> some View {
-        timelineRow(
-            item,
-            provider: provider,
-            activeUserDeliveryMessageID: activeUserDeliveryMessageID,
-            crossSessionOriginMessageID: crossSessionOriginMessageID
-        )
+#if DEBUG
+        let _ = Self.testingRowObserver?(item.id, scrollController)
+#endif
+        Group {
+            if let timestampSeparator {
+                VStack(spacing: ConversationMetrics.turnSpacing / 2) {
+                    Text(timestampSeparator)
+                        .font(themeStore.uiFont(size: separatorSize, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(tokens.conversationTertiaryText)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("conversation.timeline.timestampSeparator")
+                    timelineRow(
+                        item,
+                        provider: provider,
+                        activeUserDeliveryMessageID: activeUserDeliveryMessageID,
+                        crossSessionOriginMessageID: crossSessionOriginMessageID,
+                        skills: skills
+                    )
+                }
+            } else {
+                timelineRow(
+                    item,
+                    provider: provider,
+                    activeUserDeliveryMessageID: activeUserDeliveryMessageID,
+                    crossSessionOriginMessageID: crossSessionOriginMessageID,
+                    skills: skills
+                )
+            }
+        }
+        .environment(\.conversationRepeatedTimestamp, repeatsTimestamp)
         .modifier(ConversationHistoryAnchorGeometryModifier(
             // List 只实例化视口附近的少量 cell。持续量这些真实行，才能在派生行 ID
             // 重建时仍按 raw message UUID 选中锚点。
@@ -269,12 +413,7 @@ struct ConversationTimelineView: View {
             action: anchorFrameRecorder(),
             bindView: anchorViewBinder()
         ))
-        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: layout.messageRowInsets))
-        .id(item.id)
-        // List 行属性必须位于自定义 modifier 外层，否则 SwiftUI 会恢复默认分隔线和 inset。
-        .listRowSeparator(.hidden)
-        .listRowInsets(item.isActivityStep ? layout.processStepRowInsets : layout.messageRowInsets)
-        .listRowBackground(Color.clear)
+        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: insets))
     }
 
     /// List 的系统最小行高包含行 inset，随系统版本和字号变化；这里读的是 List 外层的原值。
@@ -291,19 +430,38 @@ struct ConversationTimelineView: View {
         _ item: ConversationTimelineItem,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
-        crossSessionOriginMessageID: UUID?
+        crossSessionOriginMessageID: UUID?,
+        skills: [SkillCapability]
     ) -> some View {
         switch item {
+        case .progress(let turnID):
+            if let scope = presentedSnapshot.scope,
+               let slot = sessionStore.contextStore.turnProgress.slot(for: scope, turn: turnID) {
+                ConversationTurnProgressCard(
+                    slot: slot,
+                    canNavigate: sessionStore.appStore.activeHostScope.profileID == scope.profileID
+                        && (sessionStore.selectedSessionID == scope.sessionID
+                            || (sessionStore.relatedSessionSocketID == scope.sessionID && sessionStore.relatedSessionSocket != nil)),
+                    turnID: turnID
+                )
+                .modifier(ConversationProgressScrollState(controller: scrollController))
+                .id(TurnProgressCardIdentity(scope: scope, turn: turnID))
+            }
         case .message(let message) where message.activityPayload?.asyncQuestion != nil:
             ConversationAsyncQuestionCard(message: message, layout: layout, sessionID: displayedSessionID)
         case .message(let message) where message.activityPayload?.needsDesktopWorktreeNotice == true:
             ConversationDesktopWorktreeNotice(message: message, layout: layout)
         case .message(let message) where message.activityPayload?.turnHint != nil:
             if let hint = message.activityPayload?.turnHint {
+                let presentation = SessionRuntimePresentation(
+                    runtimeProvider: sessionStore.selectedSession?.runtimeProvider ?? "claude",
+                    source: sessionStore.selectedSession?.source ?? "claude"
+                )
                 ConversationTurnHintCard(
                     hint: hint,
                     layout: layout,
                     canAct: canActOnTurnHint(message),
+                    runtimePresentation: presentation,
                     onAction: { action in
                         startTurnHintAction(action, from: message)
                     }
@@ -316,7 +474,7 @@ struct ConversationTimelineView: View {
                 layout: layout,
                 showsActiveDeliveryStatus: message.id == activeUserDeliveryMessageID,
                 showsCrossSessionOrigin: message.id == crossSessionOriginMessageID,
-                skills: sessionStore.capabilityList?.skills ?? [],
+                skills: skills,
                 retry: { message in
                     Task { await sessionStore.retryFailedUserMessage(message) }
                 },
@@ -325,7 +483,8 @@ struct ConversationTimelineView: View {
                 },
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
-                }
+                },
+                supportsAgyHTML: provider == .agy
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
@@ -354,11 +513,8 @@ struct ConversationTimelineView: View {
             Button {
                 showFileChanges(changes)
             } label: {
-                Label(L10n.text("ui.view_file_changes"), systemImage: "doc.text.magnifyingglass")
-                    .font(themeStore.uiFont(.footnote, weight: .medium))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                ConversationTranscriptLabel(title: L10n.text("ui.view_file_changes"))
+                    .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("conversation.fileChanges.\(changes.id)")
@@ -546,59 +702,44 @@ struct ConversationTimelineView: View {
 
     private var emptyState: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        return VStack(spacing: 14) {
+        return VStack(spacing: 18) {
             Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(themeStore.uiFont(size: 24, weight: .semibold))
+                .font(themeStore.uiFont(size: 32, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tokens.accentText)
-                .frame(width: 52, height: 52)
-                .background(tokens.accentSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityHidden(true)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 10) {
                 Text(L10n.text("ui.start_this_conversation"))
-                    .font(themeStore.uiFont(.headline, weight: .semibold))
+                    .font(themeStore.uiFont(size: 22, weight: .semibold))
                     .foregroundStyle(workbenchPrimaryText)
+                    .accessibilityAddTraits(.isHeader)
                 Text(L10n.text("ui.enter_your_tasks_below_and_mimi_remote_retains"))
-                    .font(themeStore.uiFont(.callout))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: layout.emptyStateMaxWidth)
+                    .font(themeStore.uiFont(size: 16))
+                    .lineSpacing(4)
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .frame(maxWidth: 320)
             }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let directoryPath = emptyStateDirectoryPath {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Image(systemName: "folder")
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.accentText)
-
                     Text(directoryPath)
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(workbenchSecondaryText)
                         .lineLimit(1)
-                        // 中间截断同时保留根路径和末级目录名，长路径也不会撑破空状态卡。
                         .truncationMode(.middle)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(tokens.border.opacity(0.45), lineWidth: 1)
-                }
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .padding(.vertical, 4)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.format("ui.directory_value", directoryPath))
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 26)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 28)
         .frame(maxWidth: layout.emptyStateMaxWidth)
-        .background(tokens.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(tokens.border.opacity(0.58), lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(tokens.resolvedScheme == .light ? 0.045 : 0.16), radius: 12, y: 5)
         .frame(maxWidth: .infinity)
     }
 
@@ -666,18 +807,27 @@ struct ConversationTimelineView: View {
         provider: ConversationTimelineProvider,
         activeTurn: ConversationTimelineActiveTurn?
     ) {
+        guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+            return
+        }
         HostSwitchSignpost.begin(
             "conversation_timeline_projection",
             metadata: "messages=\(source.messages.count) revision=\(source.revision) interacting=\(scrollController.isInteracting)"
         )
+        let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
+            appLocale: locale
+        )
         let snapshot = timelineItemCache.snapshot(
             from: source,
+            progress: sessionStore.contextStore.turnProgress.layout(for: source.scope),
             provider: provider,
             showsDetailedTranscript: showsDetailedTranscript,
             expandedProcessMessageIDs: presentedSnapshot.scope == source.scope ? expandedProcessMessageIDs : [],
             collapsedProcessMessageIDs: presentedSnapshot.scope == source.scope ? collapsedProcessMessageIDs : [],
             activeTurn: activeTurn,
-            suspendingUpdates: scrollController.isInteracting
+            suspendingUpdates: scrollController.isInteracting,
+            calendar: calendar,
+            locale: effectiveTimestampLocale
         )
         let reusedPresentedSnapshot = snapshot.scope == presentedSnapshot.scope
             && snapshot.revision == presentedSnapshot.revision
@@ -689,7 +839,9 @@ struct ConversationTimelineView: View {
             "conversation_timeline_projection",
             metadata: "mode=\(measuredProjectionMode) projected=\(measuredMessageCount) rows=\(snapshot.rows.count)"
         )
-        guard scrollController.prepare(snapshot) else { return }
+        guard scrollController.prepare(
+            snapshot, canvas: UIColor(themeStore.tokens(for: colorScheme).conversationCanvasBackground)
+        ) else { return }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
             expandedProcessMessageIDs.removeAll()
@@ -771,21 +923,166 @@ struct ConversationTimelineView: View {
 
 }
 
+private struct ConversationTimelineRowInput: Equatable {
+    let list: ConversationTimelineListIdentity
+    let revision: Int
+    let layout: ConversationLayout
+    let context: ConversationTimelineFrozenRowContext
+    let minHeight: CGFloat
+    let separatorSize: CGFloat
+    let themeVersion: Int
+    let colorScheme: ColorScheme
+}
+
+private struct ConversationTimelineRowContent<Row: View>: View {
+    let item: ConversationTimelineItem
+    let input: ConversationTimelineRowInput
+    let makeRow: () -> Row
+
+    var body: some View {
+        // 只有普通消息的输入完全来自已发布快照和行上下文。进度、问答和操作卡
+        // 还读取实时权限、展开状态等，不能以快照未变化为由跳过更新。
+        if case .message(let message) = item, message.activityPayload == nil {
+            MessageContent(id: message.id, input: input, makeRow: makeRow).equatable()
+        } else {
+            makeRow()
+        }
+    }
+
+    private struct MessageContent: View, Equatable {
+        let id: UUID
+        let input: ConversationTimelineRowInput
+        let makeRow: () -> Row
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.input == rhs.input
+        }
+
+        var body: some View { makeRow() }
+    }
+}
+
 private struct ConversationTimelineListIdentity: Hashable {
     let scope: ScopedSessionID
     let hasTimelineContent: Bool
     let presentationGeneration: Int
 }
 
-private struct ConversationTimelineSnapshotIdentity: Equatable {
+struct ConversationTimelinePresentationInput: Equatable {
     let scope: ScopedSessionID
     let revision: UInt64
-    let isInteracting: Bool
+    var progress: TurnProgressLayout = .init()
     let provider: ConversationTimelineProvider
     let showsDetailedTranscript: Bool
     let expandedProcessMessageIDs: Set<UUID>
     let collapsedProcessMessageIDs: Set<UUID>
     let activeTurn: ConversationTimelineActiveTurn?
+    let timestampFormattingGeneration: Int
+    let localeIdentifier: String
+    let hourCycle: Locale.HourCycle
+    let calendarIdentifier: Calendar.Identifier
+    let timeZoneIdentifier: String
+}
+
+enum ConversationTimelineSnapshotIdentity: Equatable {
+    case suspended
+    case active(ConversationTimelinePresentationInput)
+}
+
+/// 仅进度卡需要等待停稳再改变行高。避免让所有已显示的缩略图随手势反复挂载。
+private struct ConversationProgressScrollState: ViewModifier {
+    let controller: ConversationTimelineScrollController
+
+    func body(content: Content) -> some View {
+        content.environment(\.conversationTimelineIsScrolling, controller.isInteracting)
+    }
+}
+
+/// 独立观察手势，不把每次减速、停止写入整张 List 的环境。
+struct ConversationTimelineInteraction: View {
+    let controller: ConversationTimelineScrollController
+    let store: SessionStore
+    let input: ConversationTimelineSnapshotIdentity
+    let isPhone: Bool
+    let publish: () -> Void
+
+    @State private var owner = UUID()
+    @State private var pendingUpdate = false
+
+    var body: some View {
+        let scrolling = input != .suspended && controller.isInteracting
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: isPhone && scrolling, initial: true) { _, active in
+                store.setConversationScrollActive(active, owner: owner)
+            }
+            .onChange(of: input, initial: true) { _, _ in publishIfActive() }
+            .onChange(of: scrolling) { _, active in
+                if !active && pendingUpdate { publishIfActive() }
+            }
+            .onDisappear {
+                store.setConversationScrollActive(false, owner: owner)
+            }
+    }
+
+    private func publishIfActive() {
+        guard input != .suspended else {
+            pendingUpdate = false
+            controller.endInteractionForHiddenTimeline()
+            return
+        }
+        // 与缓存层在同一时刻读取手势状态。换会话仍能发布首屏，同会话的变化停稳后重放。
+        pendingUpdate = controller.isInteracting
+        publish()
+    }
+}
+
+struct ConversationTimelineFrozenRowContext: Equatable {
+    var provider: ConversationTimelineProvider = .codex
+    var activeUserDeliveryMessageID: UUID? = nil
+    var crossSessionOriginMessageID: UUID? = nil
+    var skills: [SkillCapability] = []
+    var isHistoryLoading = false
+    var canLoadEarlierHistory = false
+}
+
+private final class ConversationTimelineFrozenRowContextBox {
+    var lastActive = ConversationTimelineFrozenRowContext()
+}
+
+/// 控制后台非活跃 Tab 下的时间线快照冻结与切回前台即时同步 flush。
+enum ConversationTimelineForegroundGate {
+    static func snapshotIdentity(
+        isActive: Bool,
+        input: @autoclosure () -> ConversationTimelinePresentationInput
+    ) -> ConversationTimelineSnapshotIdentity {
+        guard isActive else { return .suspended }
+        return .active(input())
+    }
+
+    static func shouldPublishSnapshot(isActive: Bool) -> Bool {
+        isActive
+    }
+
+    static func displayedSnapshot(
+        presented: ConversationTimelineSnapshot,
+        currentScope: ScopedSessionID,
+        isActive: Bool
+    ) -> ConversationTimelineSnapshot {
+        guard isActive else { return presented }
+        return presented.scope == currentScope ? presented : .empty
+    }
+
+    static func renderedScope(
+        presented: ConversationTimelineSnapshot,
+        currentScope: ScopedSessionID,
+        isActive: Bool
+    ) -> ScopedSessionID {
+        guard !isActive else { return currentScope }
+        return presented.scope ?? currentScope
+    }
 }
 
 struct ConversationHistoryAnchorGeometryModifier: ViewModifier {
@@ -867,6 +1164,7 @@ private struct ConversationTimelineScrollViewLocator: UIViewRepresentable {
         }
 
         func resolveIfNeeded() {
+            guard window != nil else { return }
             var ancestor = superview
             while let view = ancestor {
                 if let scrollView = view as? UIScrollView {
@@ -934,52 +1232,75 @@ private struct ConversationTimelineStabilizingCover: UIViewRepresentable {
     }
 }
 
+enum ConversationReturnToTailButtonMetrics: Equatable {
+    struct Spec: Equatable {
+        let visualDiameter: CGFloat
+        let hitDiameter: CGFloat
+        let symbolName: String
+        let symbolSize: CGFloat
+        let symbolWeight: Font.Weight
+    }
+
+    static func resolve(isCompactPhone: Bool) -> Spec {
+        if isCompactPhone {
+            // iPhone 输入框上方空间紧凑，视觉收精为 36pt 轻盈圆盘，仍保持 44pt 触控热区。
+            return Spec(
+                visualDiameter: 36,
+                hitDiameter: 44,
+                symbolName: "chevron.down",
+                symbolSize: 14,
+                symbolWeight: .semibold
+            )
+        }
+        return Spec(
+            visualDiameter: 48,
+            hitDiameter: 48,
+            symbolName: "arrow.down",
+            symbolSize: 17,
+            symbolWeight: .medium
+        )
+    }
+}
+
 /// 回到底部按钮和滚动实现放在同一文件，避免为单个私有控件扩张工程文件清单。
 private struct ConversationReturnToTailButton: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
     let tokens: ThemeTokens
     let accessibilityLabel: String
+    var isCompactPhone = false
     let action: () -> Void
+
+    private var metrics: ConversationReturnToTailButtonMetrics.Spec {
+        ConversationReturnToTailButtonMetrics.resolve(isCompactPhone: isCompactPhone)
+    }
 
     var body: some View {
         Button(action: action) {
             buttonLabel
+                .frame(width: metrics.hitDiameter, height: metrics.hitDiameter)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .contentShape(Circle())
         .accessibilityLabel(accessibilityLabel)
         .accessibilityIdentifier("conversation.returnToTail")
     }
 
     private var buttonLabel: some View {
         baseLabel
-            // 与顶栏按钮、侧栏控件、工作区胶囊共用同一档扁平磨砂。这里原本用
-            // `.glassEffect(.regular.interactive())`，浮在 Composer 正上方时就是一屏里
-            // 第二种玻璃浓度——「回到底部」比输入卡还亮，反而抢了视线。
-            // 描边和阴影保留：这枚按钮浮在滚动正文之上，需要边界和高度差才读得出层级。
-            .background { WorkbenchChromeMaterial(shape: Circle(), tokens: tokens) }
-            .overlay {
-                Circle()
-                    .stroke(
-                        colorScheme == .light
-                            ? Color.black.opacity(reduceTransparency ? 0.22 : 0.10)
-                            : Color.white.opacity(reduceTransparency ? 0.28 : 0.14),
-                        lineWidth: 0.75
-                    )
-            }
-            .shadow(
-                color: Color.black.opacity(reduceTransparency ? 0.12 : 0.07),
-                radius: 6,
-                y: 2
+            // 与顶栏玻璃按钮、底部透明输入框、工作区胶囊共用同一套透明玻璃材质，
+            // iOS 26+ 原生交互式 Liquid Glass，旧系统与辅助功能由修饰符统一回退描边与阴影。
+            .workbenchGlassSurface(
+                shape: Circle(),
+                tokens: tokens,
+                interactive: true,
+                showsClassicBorder: true
             )
     }
 
     private var baseLabel: some View {
-        Image(systemName: "arrow.down")
-            .font(.system(size: 17, weight: .medium))
+        Image(systemName: metrics.symbolName)
+            .font(.system(size: metrics.symbolSize, weight: metrics.symbolWeight))
             .foregroundStyle(tokens.primaryText)
-            .frame(width: 48, height: 48)
+            .frame(width: metrics.visualDiameter, height: metrics.visualDiameter)
     }
 }
 

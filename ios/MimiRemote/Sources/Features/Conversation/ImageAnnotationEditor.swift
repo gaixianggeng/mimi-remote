@@ -13,7 +13,6 @@ struct ImageAnnotationEditor: View {
     let onDone: (UIImage) -> Void
 
     @State private var canvasView = PKCanvasView()
-    @State private var canvasSize: CGSize = .zero
     @State private var isCropping = false
     /// 以图片宽高为 1 的归一化裁剪框。
     @State private var cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -35,8 +34,6 @@ struct ImageAnnotationEditor: View {
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
-                .onAppear { canvasSize = fitted }
-                .onChange(of: fitted) { _, size in canvasSize = size }
             }
             .background(Color.black.opacity(colorScheme == .dark ? 1 : 0.92))
             .navigationTitle(L10n.text("ui.annotate_image"))
@@ -78,7 +75,7 @@ struct ImageAnnotationEditor: View {
         ImageAnnotationGeometry.render(
             image: image,
             drawing: canvasView.drawing,
-            canvasSize: canvasSize,
+            canvasSize: canvasView.bounds.size,
             normalizedCrop: cropRect
         )
     }
@@ -88,9 +85,10 @@ enum ImageAnnotationGeometry {
     /// 等比缩放到可用区域内（四周留白），与 `Image.scaledToFit` 一致。
     static func fittedSize(_ imageSize: CGSize, in container: CGSize, padding: CGFloat) -> CGSize {
         let available = CGSize(
-            width: max(1, container.width - padding * 2),
-            height: max(1, container.height - padding * 2)
+            width: container.width - padding * 2,
+            height: container.height - padding * 2
         )
+        guard available.width > 0, available.height > 0 else { return .zero }
         guard imageSize.width > 0, imageSize.height > 0 else { return available }
         let scale = min(available.width / imageSize.width, available.height / imageSize.height)
         return CGSize(width: floor(imageSize.width * scale), height: floor(imageSize.height * scale))
@@ -137,7 +135,7 @@ private struct AnnotationCanvas: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> PKCanvasView {
+    func makeUIView(context: Context) -> Viewport {
         canvasView.backgroundColor = .clear
         canvasView.isOpaque = false
         canvasView.drawingPolicy = .anyInput
@@ -147,21 +145,51 @@ private struct AnnotationCanvas: UIViewRepresentable {
             context.coordinator.toolPicker.setVisible(true, forFirstResponder: canvasView)
             canvasView.becomeFirstResponder()
         }
-        return canvasView
+        return Viewport(canvasView: canvasView)
     }
 
-    func updateUIView(_ uiView: PKCanvasView, context: Context) {
+    func updateUIView(_ uiView: Viewport, context: Context) {
         uiView.isUserInteractionEnabled = isDrawingEnabled
-        context.coordinator.toolPicker.setVisible(isDrawingEnabled, forFirstResponder: uiView)
+        context.coordinator.toolPicker.setVisible(isDrawingEnabled, forFirstResponder: canvasView)
     }
 
-    static func dismantleUIView(_ uiView: PKCanvasView, coordinator: Coordinator) {
-        coordinator.toolPicker.setVisible(false, forFirstResponder: uiView)
-        coordinator.toolPicker.removeObserver(uiView)
+    static func dismantleUIView(_ uiView: Viewport, coordinator: Coordinator) {
+        coordinator.toolPicker.setVisible(false, forFirstResponder: uiView.canvasView)
+        coordinator.toolPicker.removeObserver(uiView.canvasView)
     }
 
     final class Coordinator {
         let toolPicker = PKToolPicker()
+    }
+
+    /// PencilKit 的笔迹和撤销记录使用初始画布坐标，仅缩放画布的显示区域。
+    final class Viewport: UIView {
+        let canvasView: PKCanvasView
+
+        init(canvasView: PKCanvasView) {
+            self.canvasView = canvasView
+            super.init(frame: .zero)
+            addSubview(canvasView)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("Use init(canvasView:)")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard !bounds.isEmpty else { return }
+            if canvasView.bounds.isEmpty {
+                canvasView.bounds = CGRect(origin: .zero, size: bounds.size)
+            }
+            let documentSize = canvasView.bounds.size
+            canvasView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            canvasView.transform = CGAffineTransform(
+                scaleX: bounds.width / documentSize.width,
+                y: bounds.height / documentSize.height
+            )
+        }
     }
 }
 

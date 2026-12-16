@@ -2,11 +2,17 @@ import AppKit
 import Darwin
 import SwiftUI
 
-/// Mimi Remote Mac 只运行菜单栏 App；后台 Codex App Server 由 agentd 托管。
+/// Mimi Remote Mac 使用主窗口和菜单栏；后台 Codex App Server 由 agentd 托管。
 @main
 enum MimiRemoteMacMain {
     @MainActor
     static func main() {
+#if DEBUG
+        if let testHome = ProcessInfo.processInfo.environment["MIMI_TEST_SSH_CRASH_STAGING_HOME"],
+           !testHome.isEmpty {
+            runDebugSSHStagingCrashHelper(homePath: testHome)
+        }
+#endif
         // 覆盖升级后，旧 LaunchAgent 可能仍带着该参数启动新二进制。
         // 这里只退出，绝不恢复已移除的共享 daemon，也不误开第二个菜单栏 App。
         if CommandLine.arguments.contains("--codex-daemon-supervisor") {
@@ -35,54 +41,107 @@ enum MimiRemoteMacMain {
             let alert = NSAlert()
             alert.messageText = "请先安装 Mimi Remote Mac"
             alert.informativeText = error
+            alert.addButton(withTitle: ServiceManagementClient.openApplicationsFolderButtonTitle)
             alert.addButton(withTitle: "退出")
             app.activate(ignoringOtherApps: true)
-            alert.runModal()
+            if alert.runModal() == .alertFirstButtonReturn {
+                ServiceManagementClient.openApplicationsFolder()
+            }
             return
         }
         MimiRemoteMacApp.main()
     }
+
+#if DEBUG
+    /// 仅 Debug 单测使用：在独立子进程中执行真实独占密钥暂存并落盘 inode 后立即 `SIGKILL` 自杀，验证跳过 Swift `defer` 时的磁盘残留可被 `remove()` 按 inode 完整清理。
+    private static func runDebugSSHStagingCrashHelper(homePath: String) -> Never {
+        let homeURL = URL(fileURLWithPath: homePath, isDirectory: true)
+        Task.detached {
+            let configurator = CodexLocalSSHConfigurator(
+                homeDirectory: homeURL,
+                username: "alice",
+                systemSSHConfigPath: nil,
+                beforeAtomicCommit: { targetURL in
+                    if targetURL.lastPathComponent == CodexLocalSSHConfigurator.keyFileName {
+                        _ = Darwin.kill(Darwin.getpid(), SIGKILL)
+                        // 阻塞当前线程，防止多核环境下 SIGKILL 投递前闭包返回并继续执行 renameatx_np 移走暂存私钥。
+                        while true {
+                            _ = Darwin.pause()
+                        }
+                    }
+                }
+            )
+            _ = try? await configurator.configure(verifyConnection: false)
+            Darwin._exit(2)
+        }
+        dispatchMain()
+    }
+#endif
 }
 
 struct MimiRemoteMacApp: App {
     @State private var store: HostStore
     @State private var updates: AppUpdateStore
-    /// 菜单栏 App 没有 Dock 图标，首次打开时如果什么窗口都不出现，用户只会看到右上角
-    /// 多了一个小图标，结论往往是「装了但没装上」（#554）。还没有配置时直接弹出首次设置窗口。
-    private let presentsSetupAtLaunch: Bool
+    @NSApplicationDelegateAdaptor(WorkspaceDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage("showMenuBarExtra") private var showsMenu = true
 
     init() {
 #if DEBUG
-        let usesSeedUI = ProcessInfo.processInfo.arguments.contains("--debug-seed-ui")
-        // README 截图使用受控的演示数据，避免把本机地址、项目数量和账户额度带入公开仓库。
-        let store = usesSeedUI ? HostStore.preview(.ready) : HostStore.live()
+        let demo = ProcessInfo.processInfo.arguments.contains("--debug-seed-ui")
+        let store = demo ? HostStore.preview(.ready) : HostStore.live()
 #else
         let store = HostStore.live()
 #endif
         _store = State(initialValue: store)
-        // 单测以 App 为宿主启动，CI 上没有配置文件，不能因此弹出窗口。
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-#if DEBUG
-        presentsSetupAtLaunch = !usesSeedUI && !isRunningTests && !store.hasConfiguration()
-#else
-        presentsSetupAtLaunch = !isRunningTests && !store.hasConfiguration()
-#endif
         let updates = AppUpdateStore()
         _updates = State(initialValue: updates)
-#if DEBUG
-        guard !usesSeedUI else { return }
-#endif
-        Task { @MainActor in
-            await store.bootstrap()
-        }
-        if !isRunningTests {
-            Task { await updates.runAutomaticChecks() }
-        }
+        guard !WorkspaceDelegate.runningTests, !store.workspace.isDemo else { return }
+        Task { await store.bootstrap() }
+        Task { await updates.runAutomaticChecks() }
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarContentView(store: store, updates: updates)
+        let _ = delegate.bind(store: store, openWindow: openWindow)
+        Window("Mimi Remote Mac", id: AppWindow.dashboard.rawValue) {
+            WorkspaceView(store: store)
+                .background(WorkspaceWindowReader(delegate: delegate))
+        }
+        .defaultSize(width: 1060, height: 680)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .commands {
+            SidebarCommands()
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    store.workspace.settings = .updates
+                    openSettings()
+                    Task { await updates.check(manual: true) }
+                }
+                .disabled(store.workspace.isDemo || updates.isChecking)
+            }
+            CommandMenu("前往") {
+                Button("打开主窗口") { delegate.show() }
+                    .keyboardShortcut("0")
+                Divider()
+                ForEach(WorkspacePage.allCases) { page in
+                    Button(page.title) {
+                        store.workspace.navigate(page)
+                        delegate.show()
+                    }
+                    .keyboardShortcut(page.shortcut)
+                    .disabled(store.requiresSetup || store.workspace.sheet != nil)
+                }
+                Divider()
+                Button("配对设备…") { delegate.show(.pairing) }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .disabled(store.requiresSetup || store.workspace.sheet != nil)
+            }
+        }
+
+        MenuBarExtra(isInserted: $showsMenu) {
+            MenuBarContentView(store: store, updates: updates, delegate: delegate)
         } label: {
             // 菜单栏使用稳定的品牌标记，服务状态交由弹窗内的语义图标表达。
             HStack(spacing: 2) {
@@ -94,27 +153,6 @@ struct MimiRemoteMacApp: App {
             .accessibilityLabel("Mimi Remote Mac：\(store.lifecycle.title)\(updates.showsUpdateNotice ? "，有新版本可更新" : "")")
         }
         .menuBarExtraStyle(.window)
-
-        Window("Mimi Remote Mac", id: AppWindow.dashboard.rawValue) {
-            DashboardView(store: store, activatesOnAppear: presentsSetupAtLaunch)
-        }
-        .defaultSize(width: 560, height: 520)
-        .defaultLaunchBehavior(presentsSetupAtLaunch ? .presented : .automatic)
-
-        Window("配对设备", id: AppWindow.pairing.rawValue) {
-            PairingView(store: store)
-        }
-        .defaultSize(width: 500, height: 740)
-
-        Window("诊断与日志", id: AppWindow.diagnostics.rawValue) {
-            DiagnosticsView(store: store)
-        }
-        .defaultSize(width: 720, height: 620)
-
-        Window("会话", id: AppWindow.sessions.rawValue) {
-            SessionsWindowView(host: store)
-        }
-        .defaultSize(width: 720, height: 560)
 
         Settings {
             MacSettingsView(store: store, updates: updates)
@@ -140,4 +178,5 @@ enum AppWindow: String {
     case pairing
     case diagnostics
     case sessions
+    case codexSharedSetup
 }

@@ -18,6 +18,8 @@ extension HostStore {
         tailcatStatus?.isManagedMode ?? false
     }
 
+    nonisolated static let tailcatTagline = "免费可用 · 支持跨网"
+
     var tailcatStatusDetail: String {
         if owner == .homebrew {
             return "先完成 App 服务接管，再由 Mimi Remote Mac 管理 Tailcat 模块。"
@@ -26,7 +28,7 @@ extension HostStore {
         if let tailcatNotice { return tailcatNotice }
         if let error = tailcatStatus?.error, !error.isEmpty { return error }
         guard let tailcatStatus, tailcatStatus.enabled else {
-            return "内置连接免费可用。开启后即可扫码；Mimi 中转可在手机上开通。"
+            return "内置连接\(Self.tailcatTagline)。开启后即可扫码；Mimi 中转可在手机上开通。"
         }
         return "已配对 \(tailcatStatus.pairedDeviceCount) 台设备。"
     }
@@ -52,10 +54,29 @@ extension HostStore {
         return status.networkStatus?.mode == "tailscale" || status.networkStatus?.allowLAN == true
     }
     var canPair: Bool {
-        status?.serviceOK == true && (codexEnabled || claudeEnabled || deepSeekEnabled)
-            && (!availablePairingNetworks.isEmpty
-                || (tailcatStatus != nil && canChangeTailcat)
-                || (status?.moduleStatus?.lanAvailable == true && canChangeModule(.lan)))
+        guard !isOnboardingInProgress else { return false }
+        if agentRegistrationState == .requiresApproval && owner != .homebrew {
+            return false
+        }
+        guard status?.serviceOK == true else { return false }
+        guard hasEnabledAssistantForPairing else { return false }
+        return !availablePairingNetworks.isEmpty
+    }
+
+    private var hasEnabledAssistantForPairing: Bool {
+        let enabledAgents: [HostModuleID] = [.codex, .claude, .agy, .deepseek].filter { moduleEnabled($0) }
+        guard !enabledAgents.isEmpty else { return false }
+        guard let runtimes = status?.runtimeStatus?.runtimes, !runtimes.isEmpty else {
+            return true
+        }
+        return enabledAgents.contains { module in
+            guard let runtime = runtime(for: module) else {
+                // 旧版或局部状态快照未包含该运行时条目时，保留兼容判定；
+                // 实时配对窗口由 `preflight --stage pair` 的 `assistant_any == ok` 严格门控。
+                return true
+            }
+            return runtime.state == .available || runtime.state == .connected
+        }
     }
     var availablePairingNetworks: [PairingNetwork] {
         guard status?.serviceOK == true else { return [] }
@@ -77,8 +98,8 @@ extension HostStore {
         pairingUnavailableReason(for: .automatic)
     }
     func pairingUnavailableReason(for selection: PairingNetwork) -> String {
-        if !(codexEnabled || claudeEnabled || deepSeekEnabled) {
-            return "全部 AI 编程助手已关闭。请先启用至少一个助手。"
+        if !(codexEnabled || claudeEnabled || agyEnabled || deepSeekEnabled) {
+            return "AI 编程代理已全部关闭。请在「代理」中启用至少一个。"
         }
         switch selection {
         case .localNetwork:
@@ -113,16 +134,11 @@ extension HostStore {
         }
         return "没有可用的连接方式。请开启并连接 Tailscale、局域网或 Tailcat 后再配对。"
     }
-    /// 配对窗口里用户显式切换连接方式或点击重试：选内置连接或同一局域网即授权开启对应连接方式，
-    /// 不再要求退回菜单栏手动打开开关；自动模式（`.automatic`）不静默扩大监听范围。
+    /// 配对窗口切换连接方式或点击刷新仅刷新当前选定通道，严禁在选中时自动开启任何网络通道。
     func refreshPairingFromPicker(_ targetNetwork: PairingNetwork) async {
-        if targetNetwork == .tailcat, !tailcatEnabled, canChangeTailcat {
-            await setTailcatEnabled(true)
-        } else if targetNetwork == .localNetwork, !lanEnabled, canChangeModule(.lan) {
-            await setLANEnabled(true)
-        }
         await refreshPairing(network: targetNetwork)
     }
+
     func runtime(for module: HostModuleID) -> AgentRuntimeStatus? {
         guard module.isAgent else { return nil }
         return status?.runtimeStatus?.runtimes.first { $0.id.lowercased() == module.rawValue }
@@ -168,6 +184,7 @@ extension HostStore {
         switch module {
         case .codex: codexEnabled
         case .claude: claudeEnabled
+        case .agy: agyEnabled
         case .deepseek: deepSeekEnabled
         case .tailscale: tailscaleEnabled
         case .lan: lanEnabled
@@ -178,6 +195,7 @@ extension HostStore {
         switch module {
         case .codex: codexError
         case .claude: claudeError
+        case .agy: agyError
         case .deepseek: deepSeekError
         case .tailscale, .lan:
             networkErrorModule == module ? networkError : nil
@@ -186,6 +204,7 @@ extension HostStore {
     }
     func moduleStateTitle(_ module: HostModuleID) -> String {
         if updatingModule == module || (module == .claude && isUpdatingClaude) ||
+            (module == .agy && isUpdatingAgy) ||
             (module == .tailcat && isUpdatingTailcat) ||
             (module == .deepseek && isUpdatingDeepSeek) { return "正在更新" }
         if moduleError(module) != nil { return "失败" }
@@ -215,6 +234,7 @@ extension HostStore {
         switch module {
         case .codex: await setCodexEnabled(enabled)
         case .claude: await setClaudeEnabled(enabled)
+        case .agy: await setAgyEnabled(enabled)
         case .deepseek: await setDeepSeekEnabled(enabled)
         case .tailscale: await setTailscaleEnabled(enabled)
         case .lan: await setLANEnabled(enabled)

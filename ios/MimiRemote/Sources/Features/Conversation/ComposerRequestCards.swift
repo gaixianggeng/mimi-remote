@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension Notification.Name {
     static let agentQuestionInputFocusDidChange = Notification.Name("MimiRemote.agentQuestionInputFocusDidChange")
@@ -52,6 +53,7 @@ struct AgentQuestionStepPager: View {
 
     @Binding var stepIndex: Int
     let totalSteps: Int
+    var numberedHeader: String? = nil
     var onStepWillChange: (() -> Void)?
 
     var body: some View {
@@ -68,15 +70,16 @@ struct AgentQuestionStepPager: View {
                     Image(systemName: "chevron.left")
                         .font(themeStore.uiFont(.caption2, weight: .bold))
                         .foregroundStyle(clamped > 0 ? tokens.secondaryText : tokens.tertiaryText.opacity(0.45))
-                        .frame(width: 26, height: 26)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(clamped <= 0)
                 .accessibilityIdentifier("conversation.questionPager.previous")
 
-                Text("\(clamped + 1) / \(totalSteps)")
-                    .font(themeStore.uiFont(.caption2, weight: .semibold).monospacedDigit())
+                let current = numberedHeader ?? String(clamped + 1)
+                Text("\(current) / \(totalSteps)")
+                    .font(themeStore.uiFont(.caption, weight: .semibold).monospacedDigit())
                     .foregroundStyle(tokens.secondaryText)
                     .padding(.horizontal, 2)
 
@@ -88,7 +91,7 @@ struct AgentQuestionStepPager: View {
                     Image(systemName: "chevron.right")
                         .font(themeStore.uiFont(.caption2, weight: .bold))
                         .foregroundStyle(clamped < totalSteps - 1 ? tokens.secondaryText : tokens.tertiaryText.opacity(0.45))
-                        .frame(width: 26, height: 26)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -96,7 +99,7 @@ struct AgentQuestionStepPager: View {
                 .accessibilityIdentifier("conversation.questionPager.next")
             }
             .padding(.horizontal, 4)
-            .frame(height: 26)
+            .frame(minHeight: 44)
             .background(tokens.elevatedSurface, in: Capsule())
             .overlay {
                 Capsule()
@@ -112,6 +115,7 @@ struct AgentQuestionOptionRow: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let index: Int
+    var allowsMultipleSelection: Bool? = nil
     let label: String
     let description: String?
     let isSelected: Bool
@@ -123,7 +127,14 @@ struct AgentQuestionOptionRow: View {
 
         Button(action: action) {
             HStack(alignment: description == nil ? .center : .top, spacing: 10) {
-                if isSelected {
+                if let allowsMultipleSelection {
+                    let symbol = allowsMultipleSelection ? "square" : "circle"
+                    Image(systemName: isSelected ? "checkmark.\(symbol).fill" : symbol)
+                        .font(themeStore.uiFont(.title3, weight: .regular))
+                        .foregroundStyle(isSelected ? tokens.accent : tokens.secondaryText)
+                        .frame(minWidth: 24, minHeight: 24)
+                        .accessibilityHidden(true)
+                } else if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(themeStore.uiFont(.callout, weight: .semibold))
                         .foregroundStyle(tokens.accent)
@@ -159,22 +170,25 @@ struct AgentQuestionOptionRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+            .padding(.vertical, allowsMultipleSelection == nil ? 9 : 12)
+            .frame(maxWidth: .infinity, minHeight: allowsMultipleSelection == nil ? 42 : 44, alignment: .leading)
             .background(
                 isSelected ? tokens.selectionFill : tokens.inputBackground,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: allowsMultipleSelection == nil ? 10 : 0, style: .continuous)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? tokens.accent.opacity(0.55) : tokens.border.opacity(0.75),
-                        lineWidth: 1
-                    )
+                if allowsMultipleSelection == nil {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? tokens.accent.opacity(0.55) : tokens.border.opacity(0.75),
+                            lineWidth: 1
+                        )
+                }
             }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .disabled(isDisabled)
     }
 }
@@ -291,6 +305,7 @@ struct AgentQuestionStepBody: View {
     let isDisabled: Bool
     @Binding var draft: PendingUserInputDraft
     let focusedQuestionID: FocusState<String?>.Binding?
+    var numberedHeader: String? = nil
     var onPrimaryStepAction: (() -> Void)?
 
     var body: some View {
@@ -302,7 +317,7 @@ struct AgentQuestionStepBody: View {
             let titles = resolvedTitles(for: question)
 
             VStack(alignment: .leading, spacing: 10) {
-                if let badge = titles.badge {
+                if let badge = titles.badge, numberedHeader == nil {
                     Text(badge)
                         .font(themeStore.uiFont(.caption, weight: .semibold))
                         .foregroundStyle(tokens.secondaryText)
@@ -319,10 +334,14 @@ struct AgentQuestionStepBody: View {
                             .font(themeStore.uiFont(.caption2))
                             .foregroundStyle(tokens.secondaryText)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(question.options.enumerated()), id: \.element.id) { index, option in
+                            if index > 0 {
+                                Divider().padding(.leading, 46)
+                            }
                             AgentQuestionOptionRow(
                                 index: index,
+                                allowsMultipleSelection: question.allowsMultipleSelection,
                                 label: option.label,
                                 description: option.description,
                                 isSelected: draft.isSelected(option.label, for: question.id),
@@ -334,6 +353,12 @@ struct AgentQuestionStepBody: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tokens.inputBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(tokens.border.opacity(0.7), lineWidth: 0.75)
+                    }
                 }
                 if question.isOther || question.options.isEmpty {
                     AgentQuestionOtherField(
@@ -490,11 +515,81 @@ private struct OptionalAccessibilityIdentifierModifier: ViewModifier {
     }
 }
 
+private struct PhoneConversationAvailableHeightKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+private struct PhoneApprovalMaximumHeightKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var phoneConversationAvailableHeight: CGFloat? {
+        get { self[PhoneConversationAvailableHeightKey.self] }
+        set { self[PhoneConversationAvailableHeightKey.self] = newValue }
+    }
+
+    var phoneApprovalMaximumHeight: CGFloat? {
+        get { self[PhoneApprovalMaximumHeightKey.self] }
+        set { self[PhoneApprovalMaximumHeightKey.self] = newValue }
+    }
+}
+
+enum PhoneApprovalCardDisplayMode: Equatable {
+    case expanded(maxHeight: CGFloat)
+    case collapsedToInlineSummary
+    case collapsedToSheetSummary
+}
+
+enum PhoneApprovalCardLayout {
+    static let maximumExpandedHeight: CGFloat = 240
+    static let minimumExpandedHeight: CGFloat = 156
+    static let minimumTimelineHeight: CGFloat = 180
+    static let verticalChromeSpacing: CGFloat = 24
+    static let maximumDetailHeightRatio: CGFloat = 0.36
+
+    /// 基于详情容器和输入框的实测高度计算审批卡上限；空间不够时返回较小值，绝不硬保留最小高度。
+    static func maximumCardHeight(
+        availableDetailHeight: CGFloat,
+        measuredComposerHeight: CGFloat,
+        keyboardVisible: Bool
+    ) -> CGFloat {
+        guard !keyboardVisible else { return 0 }
+        let remaining = availableDetailHeight
+            - measuredComposerHeight
+            - verticalChromeSpacing
+            - minimumTimelineHeight
+        return max(0, min(maximumExpandedHeight, availableDetailHeight * maximumDetailHeightRatio, remaining))
+    }
+
+    static func displayMode(
+        maximumHeight: CGFloat,
+        isManuallyCollapsed: Bool,
+        keyboardVisible: Bool,
+        isAccessibilitySize: Bool
+    ) -> PhoneApprovalCardDisplayMode {
+        if keyboardVisible {
+            return isAccessibilitySize ? .collapsedToSheetSummary : .collapsedToInlineSummary
+        }
+        if isAccessibilitySize || maximumHeight < minimumExpandedHeight {
+            return .collapsedToSheetSummary
+        }
+        if isManuallyCollapsed {
+            return .collapsedToInlineSummary
+        }
+        return .expanded(maxHeight: maximumHeight)
+    }
+}
+
 struct PendingApprovalActionCard: View {
+    @ScaledMetric(relativeTo: .footnote) private var commandSize: CGFloat = 13
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
+    @Environment(\.phoneApprovalMaximumHeight) private var phoneApprovalMaximumHeight
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let approval: ApprovalSummary
     let runtimePresentation: SessionRuntimePresentation
@@ -503,39 +598,177 @@ struct PendingApprovalActionCard: View {
 
     @State private var persistentGrant: PersistentPermissionGrant?
     @State private var isDetailsExpanded = false
+    @State private var isPhoneCardCollapsed = false
+    @State private var showsPhoneApprovalSheet = false
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        VStack(alignment: .leading, spacing: 12) {
-            approvalHeader(tokens: tokens)
-            approvalSummary(tokens: tokens)
-            if let previewText {
-                approvalDetailsDisclosure(previewText, tokens: tokens)
+        Group {
+            if let maximumHeight = phoneApprovalMaximumHeight {
+                phoneCard(maximumHeight: maximumHeight, tokens: tokens)
+            } else {
+                legacyCard(tokens: tokens)
             }
-            if !approval.hasDecisionContext {
-                missingContextWarning(tokens: tokens)
-            }
-            if isSendingDecision {
-                sendingDecisionStatus(tokens: tokens)
-            }
-            approvalButtons(tokens: tokens)
         }
-        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(
-            AgentRequestCardSurface(
-                tokens: tokens,
-                borderColor: tokens.border
-            )
-        )
-        // 审批卡位于输入框上方，用户无需跳转到 Inspector 才能作出决定。
+        .modifier(AgentRequestCardSurface(tokens: tokens, borderColor: tokens.border))
         .accessibilityElement(children: .contain)
         .sheet(item: $persistentGrant) { grant in
             PersistentPermissionConfirmationSheet(grant: grant) {
                 onDecision("acceptWithPermissionUpdate")
             }
             .environmentObject(themeStore)
+        }
+    }
+
+    private func legacyCard(tokens: ThemeTokens) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            approvalHeader(tokens: tokens)
+            approvalContent(tokens: tokens, scrollsDetails: true)
+            approvalButtons(tokens: tokens)
+            primaryApprovalButtons(tokens: tokens)
+        }
+        .padding(16)
+    }
+
+    private func phoneCard(maximumHeight: CGFloat, tokens: ThemeTokens) -> some View {
+        let mode = PhoneApprovalCardLayout.displayMode(
+            maximumHeight: maximumHeight,
+            isManuallyCollapsed: isPhoneCardCollapsed,
+            keyboardVisible: phoneKeyboardVisible == true,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+        return Group {
+            switch mode {
+            case .collapsedToInlineSummary, .collapsedToSheetSummary:
+                phoneSummaryButton(
+                    opensSheet: mode == .collapsedToSheetSummary,
+                    tokens: tokens
+                )
+            case .expanded(let resolvedMaxHeight):
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        approvalHeader(tokens: tokens)
+                        Button {
+                            isPhoneCardCollapsed = true
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.text("ui.hide_details"))
+                        .accessibilityIdentifier("approval.collapseCard")
+                    }
+                    // 正文和扩展授权共用一个滚动区。一次允许和拒绝固定在卡片底部。
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            approvalContent(tokens: tokens, scrollsDetails: false)
+                            approvalButtons(tokens: tokens)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    primaryApprovalButtons(tokens: tokens)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+                .frame(maxHeight: resolvedMaxHeight)
+            }
+        }
+        .onChange(of: approval.id) { _, _ in
+            // 只对当前审批保留折叠和确认状态。新请求到达时丢弃上一个确认入口。
+            isPhoneCardCollapsed = false
+            isDetailsExpanded = false
+            persistentGrant = nil
+            showsPhoneApprovalSheet = false
+        }
+        .sheet(isPresented: $showsPhoneApprovalSheet) {
+            NavigationStack {
+                ScrollView {
+                    PendingApprovalActionCard(
+                        approval: approval,
+                        runtimePresentation: runtimePresentation,
+                        isSendingDecision: isSendingDecision,
+                        onDecision: onDecision
+                    )
+                    .environment(\.phoneApprovalMaximumHeight, nil)
+                    .padding()
+                }
+                .navigationTitle(L10n.text("ui.waiting_for_approval"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.text("ui.done")) {
+                            showsPhoneApprovalSheet = false
+                        }
+                    }
+                }
+            }
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func phoneSummaryButton(opensSheet: Bool, tokens: ThemeTokens) -> some View {
+        Button {
+            isPhoneCardCollapsed = false
+            if phoneKeyboardVisible == true {
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                if opensSheet {
+                    showsPhoneApprovalSheet = true
+                }
+            } else if opensSheet {
+                showsPhoneApprovalSheet = true
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("\(approvalHeaderTitle) · \(kindLabel)", systemImage: "exclamationmark.shield")
+                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(approval.isFromSubagent ? nil : 2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let riskLabel {
+                        Text(riskLabel)
+                            .font(themeStore.uiFont(.caption2, weight: .semibold))
+                            .foregroundStyle(riskTone(tokens: tokens))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(riskTone(tokens: tokens).opacity(0.10), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(riskTone(tokens: tokens).opacity(0.24), lineWidth: 1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.down")
+                    .foregroundStyle(tokens.secondaryText)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(L10n.text("ui.show_details"))
+        .accessibilityIdentifier("approval.expandCard")
+    }
+
+    @ViewBuilder
+    private func approvalContent(tokens: ThemeTokens, scrollsDetails: Bool) -> some View {
+        approvalSummary(tokens: tokens)
+        if let previewText {
+            approvalDetailsDisclosure(previewText, tokens: tokens, scrollsDetails: scrollsDetails)
+        }
+        if !approval.hasDecisionContext {
+            missingContextWarning(tokens: tokens)
+        }
+        if isSendingDecision {
+            sendingDecisionStatus(tokens: tokens)
         }
     }
 
@@ -593,19 +826,35 @@ struct PendingApprovalActionCard: View {
         }
     }
 
+    private var approvalHeaderTitle: String {
+        if let name = approval.sourceSubagentDisplayName {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        if runtimePresentation.kind == .antigravity,
+           let name = SwarmMemberPresentation.memberLabel(from: approval.title, approval.body) {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        return L10n.text("ui.waiting_for_approval")
+    }
+
     private func approvalHeader(tokens: ThemeTokens) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Label(L10n.text("ui.waiting_for_approval"), systemImage: "exclamationmark.shield")
+            Label(approvalHeaderTitle, systemImage: "exclamationmark.shield")
                 .font(themeStore.uiFont(.caption, weight: .semibold))
                 .foregroundStyle(tokens.secondaryText)
+                .lineLimit(approval.isFromSubagent ? nil : 1)
+                .fixedSize(horizontal: false, vertical: approval.isFromSubagent)
+                .minimumScaleFactor(0.85)
+                .accessibilityIdentifier(
+                    approval.isFromSubagent ? "approval.subagentHeader" : "approval.sessionHeader"
+                )
 
-            Text(kindLabel)
-                .font(themeStore.uiFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(tokens.elevatedSurface, in: Capsule())
-                .fixedSize(horizontal: true, vertical: false)
+            if approval.kind != "command" {
+                Text(kindLabel)
+                    .font(themeStore.uiFont(.caption2, weight: .medium))
+                    .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let riskLabel {
                 Text(riskLabel)
@@ -614,10 +863,6 @@ struct PendingApprovalActionCard: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(riskTone(tokens: tokens).opacity(0.10), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(riskTone(tokens: tokens).opacity(0.24), lineWidth: 1)
-                    }
                     .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -641,7 +886,7 @@ struct PendingApprovalActionCard: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func approvalDetailsDisclosure(_ text: String, tokens: ThemeTokens) -> some View {
+    private func approvalDetailsDisclosure(_ text: String, tokens: ThemeTokens, scrollsDetails: Bool) -> some View {
         VStack(spacing: 0) {
             Button {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.92)) {
@@ -649,21 +894,22 @@ struct PendingApprovalActionCard: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "terminal")
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.secondaryText)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            tokens.elevatedSurface,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(tokens.border.opacity(0.8), lineWidth: 1)
-                        }
-                    Text(L10n.text("ui.approval_details"))
-                        .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    Spacer(minLength: 8)
+                    if approval.kind == "command", !isDetailsExpanded {
+                        Text(verbatim: text)
+                            .font(themeStore.codeFont(scaledMetric: commandSize))
+                            .foregroundStyle(tokens.codeText)
+                            .lineSpacing(3)
+                            .lineLimit(horizontalSizeClass == .compact ? 3 : 4)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel(L10n.text("ui.approval_details"))
+                            .accessibilityValue(text)
+                    } else {
+                        Text(L10n.text("ui.approval_details"))
+                            .font(themeStore.uiFont(.subheadline, weight: .medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     Image(systemName: "chevron.down")
                         .font(themeStore.uiFont(.caption, weight: .bold))
                         .foregroundStyle(tokens.secondaryText)
@@ -683,27 +929,30 @@ struct PendingApprovalActionCard: View {
                 Divider()
                     .overlay(tokens.border.opacity(0.7))
 
-                ScrollView {
-                    Text(text)
-                        .font(themeStore.codeFont(.footnote))
-                        .foregroundStyle(tokens.codeText)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
+                Group {
+                    if scrollsDetails {
+                        ScrollView { approvalDetailsText(text, tokens: tokens) }
+                            .frame(maxHeight: horizontalSizeClass == .compact ? 170 : 230)
+                    } else {
+                        approvalDetailsText(text, tokens: tokens)
+                    }
                 }
-                // 详情默认折叠；展开后也限制高度，避免长命令把决策按钮推离触手可及的位置。
-                .frame(maxHeight: horizontalSizeClass == .compact ? 170 : 230)
                 .background(tokens.codeBlock)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(tokens.inputBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tokens.border.opacity(0.75), lineWidth: 1)
-        }
+        .background(approval.kind == "command" ? tokens.codeBlock : tokens.elevatedSurface)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func approvalDetailsText(_ text: String, tokens: ThemeTokens) -> some View {
+        Text(verbatim: text)
+            .font(themeStore.codeFont(scaledMetric: commandSize))
+            .foregroundStyle(tokens.codeText)
+            .lineSpacing(3)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
     }
 
     private func missingContextWarning(tokens: ThemeTokens) -> some View {
@@ -774,22 +1023,59 @@ struct PendingApprovalActionCard: View {
             .accessibilityHint(L10n.text("ui.after_confirmation_write_the_precise_rules_suggested_by"))
         }
 
+        if approval.canAcceptForSession {
+            sessionTrustButton(
+                title: L10n.text("ui.allow_for_this_session"),
+                systemImage: "clock.badge.checkmark",
+                decision: "acceptForSession",
+                identifier: "approval.allowForSession",
+                accessibilityHint: nil,
+                tokens: tokens
+            )
+        }
+
+        if approval.canAcceptAlways {
+            let alwaysTitle: String = {
+                if let label = approval.alwaysAllowLabel, !label.isEmpty {
+                    return "\(L10n.text("ui.always_allowed")) (\(label))"
+                }
+                return L10n.text("ui.always_allowed")
+            }()
+            sessionTrustButton(
+                title: alwaysTitle,
+                systemImage: "checkmark.shield",
+                decision: "acceptAlways",
+                identifier: "approval.allowAlways",
+                accessibilityHint: approval.alwaysAllowScopeNotice ?? approval.alwaysAllowLabel,
+                tokens: tokens
+            )
+            if let scopeNotice = approval.alwaysAllowScopeNotice {
+                Label(scopeNotice, systemImage: "info.circle")
+                    .font(themeStore.uiFont(.footnote))
+                    .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("approval.allowAlwaysScopeNotice")
+            }
+        }
+
         if approval.canAcceptMCPToolForSession {
-            mcpTrustButton(
+            sessionTrustButton(
                 title: L10n.text("ui.allow_for_this_session"),
                 systemImage: "clock.badge.checkmark",
                 decision: "acceptForSession",
                 identifier: "approval.allowMCPForSession",
+                accessibilityHint: L10n.text("ui.codex_saves_this_choice_on_the_mac"),
                 tokens: tokens
             )
         }
 
         if approval.canAlwaysAllowMCPTool {
-            mcpTrustButton(
+            sessionTrustButton(
                 title: L10n.text("ui.always_allow_this_tool"),
                 systemImage: "checkmark.shield",
                 decision: "acceptAlways",
                 identifier: "approval.alwaysAllowMCPTool",
+                accessibilityHint: L10n.text("ui.codex_saves_this_choice_on_the_mac"),
                 tokens: tokens
             )
         }
@@ -803,25 +1089,33 @@ struct PendingApprovalActionCard: View {
             .foregroundStyle(tokens.secondaryText)
             .fixedSize(horizontal: false, vertical: true)
         }
+    }
 
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                approveButton(tokens: tokens)
-                rejectButton(tokens: tokens)
-            }
+    @ViewBuilder
+    private func primaryApprovalButtons(tokens: ThemeTokens) -> some View {
+        if approval.canApproveOnce {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    approveButton(tokens: tokens)
+                    rejectButton(tokens: tokens)
+                }
 
-            VStack(spacing: 10) {
-                approveButton(tokens: tokens)
-                rejectButton(tokens: tokens)
+                VStack(spacing: 10) {
+                    approveButton(tokens: tokens)
+                    rejectButton(tokens: tokens)
+                }
             }
+        } else {
+            rejectButton(tokens: tokens)
         }
     }
 
-    private func mcpTrustButton(
+    private func sessionTrustButton(
         title: String,
         systemImage: String,
         decision: String,
         identifier: String,
+        accessibilityHint: String?,
         tokens: ThemeTokens
     ) -> some View {
         Button {
@@ -857,24 +1151,20 @@ struct PendingApprovalActionCard: View {
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(isSendingDecision || !approval.hasDecisionContext)
         .accessibilityIdentifier(identifier)
-        .accessibilityHint(L10n.text("ui.codex_saves_this_choice_on_the_mac"))
+        .accessibilityHint(accessibilityHint ?? "")
     }
 
     private func rejectButton(tokens: ThemeTokens) -> some View {
         Button(role: .destructive) {
             onDecision("decline")
         } label: {
-            Label(L10n.text("ui.reject"), systemImage: "xmark.circle")
-                .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                .foregroundStyle(Color.red)
+            Text(L10n.text("ui.reject"))
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(tokens.primaryText)
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.red.opacity(0.34), lineWidth: 1)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(isSendingDecision)
@@ -891,16 +1181,16 @@ struct PendingApprovalActionCard: View {
         return Button {
             onDecision("accept")
         } label: {
-            Label(title, systemImage: "checkmark.circle.fill")
-                .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                .foregroundStyle(isEnabled ? tokens.primaryActionForeground : tokens.tertiaryText)
+            Text(title)
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(isEnabled ? tokens.accentText : tokens.tertiaryText)
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
-                    isEnabled ? tokens.primaryAction : tokens.selectionFill,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    isEnabled ? tokens.accent.opacity(0.10) : tokens.selectionFill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!isEnabled)
@@ -1099,7 +1389,10 @@ struct PendingUserInputPresentation: Identifiable, Equatable {
     }
 
     static func id(for request: AgentUserInputRequest) -> String {
-        "\(request.threadID):\(request.id)"
+        let parts: [String?] = [request.threadID, request.turnID, request.id, request.itemID, request.sourceMemberID]
+        return parts.map { value in
+            value.map { "\($0.utf8.count):\($0)" } ?? "-"
+        }.joined()
     }
 }
 
@@ -1126,6 +1419,14 @@ struct PendingUserInputFormState: Equatable {
         draft = PendingUserInputDraft()
     }
 
+    mutating func synchronize(
+        _ next: PendingUserInputPresentation, narrow: Bool, presented: PendingUserInputPresentation?
+    ) -> PendingUserInputPresentation? {
+        activate(next.id)
+        // A progress shortcut can also open a sheet above the wide inline form.
+        return narrow || presented != nil ? next : nil
+    }
+
     mutating func resetForSessionChange() {
         activePresentationID = nil
         draft = PendingUserInputDraft()
@@ -1135,6 +1436,21 @@ struct PendingUserInputFormState: Equatable {
 struct PendingUserInputSelectionIdentity: Equatable {
     let sessionID: SessionID?
     let requestPresentationID: String?
+}
+
+private extension AgentUserInputRequest {
+    // 仅将同一前缀、逐题连续编号的短题头并入进度，保留每道题的完整正文。
+    func numberedHeader(at index: Int) -> String? {
+        guard questions.count > 1, questions.indices.contains(index) else { return nil }
+        let header = questions[index].header.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = header.dropLast(String(index + 1).count)
+        guard prefix.count <= 10, questions.enumerated().allSatisfy({ offset, question in
+            let title = question.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = question.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !prompt.isEmpty && title != prompt && title == "\(prefix)\(offset + 1)"
+        }) else { return nil }
+        return header
+    }
 }
 
 struct PendingUserInputActionCard: View {
@@ -1170,6 +1486,7 @@ struct PendingUserInputActionCard: View {
                 isDisabled: isSubmitting,
                 draft: $draft,
                 focusedQuestionID: $focusedQuestionID,
+                numberedHeader: request.numberedHeader(at: clampedStep),
                 onPrimaryStepAction: {
                     if clampedStep >= totalSteps - 1 {
                         _ = onSubmit(draft.answerPayload(for: request))
@@ -1290,11 +1607,14 @@ struct PendingUserInputSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let member = request.sourceMemberID {
+                        MemberQuestionAttribution(parent: request.threadID, member: member)
+                    }
                     PendingUserInputHeader(
                         request: request,
                         runtimePresentation: presentation.runtimePresentation,
                         isSubmitting: isSubmitting,
-                        showsSectionLabel: true,
+                        showsSectionLabel: false,
                         stepIndex: $stepIndex,
                         onStepWillChange: { focusedQuestionID = nil }
                     )
@@ -1304,6 +1624,7 @@ struct PendingUserInputSheet: View {
                         isDisabled: isSubmitting,
                         draft: $draft,
                         focusedQuestionID: $focusedQuestionID,
+                        numberedHeader: request.numberedHeader(at: clampedStep),
                         onPrimaryStepAction: {
                             if clampedStep >= totalSteps - 1 {
                                 _ = submitAndDismiss(draft.answerPayload(for: request))
@@ -1315,15 +1636,8 @@ struct PendingUserInputSheet: View {
                         }
                     )
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .modifier(
-                    AgentRequestCardSurface(
-                        tokens: tokens,
-                        borderColor: tokens.border
-                    )
-                )
-                .padding(.horizontal, 16)
+                .frame(maxWidth: 640, alignment: .leading)
+                .padding(.horizontal, 20)
                 .padding(.top, 12)
                 .padding(.bottom, 16)
             }
@@ -1338,7 +1652,9 @@ struct PendingUserInputSheet: View {
                     onPrepareAction: { focusedQuestionID = nil },
                     onSubmit: submitAndDismiss
                 )
-                .padding(.horizontal, 16)
+                .frame(maxWidth: 640)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
                 .background {
                     if reduceTransparency {
@@ -1394,12 +1710,13 @@ private struct PendingUserInputHeader: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         HStack(alignment: .center, spacing: 8) {
-            Label(
-                showsSectionLabel ? L10n.text("ui.supplementary_information") : request.title,
-                systemImage: "questionmark.bubble"
-            )
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .foregroundStyle(tokens.secondaryText)
+            if showsSectionLabel {
+                Label(L10n.text("ui.supplementary_information"), systemImage: "questionmark.bubble")
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .foregroundStyle(tokens.secondaryText)
+            } else {
+                AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            }
 
             if isSubmitting {
                 Label(L10n.text("ui.answer_sent"), systemImage: "hourglass")
@@ -1412,10 +1729,13 @@ private struct PendingUserInputHeader: View {
             AgentQuestionStepPager(
                 stepIndex: $stepIndex,
                 totalSteps: request.questions.count,
+                numberedHeader: request.numberedHeader(at: stepIndex),
                 onStepWillChange: onStepWillChange
             )
 
-            AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            if showsSectionLabel {
+                AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            }
         }
     }
 }

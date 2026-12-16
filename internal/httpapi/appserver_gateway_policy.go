@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/websocket"
@@ -22,10 +20,14 @@ You are now in Default mode. Any previous instructions for other modes (e.g. Pla
 Your active mode changes only when new developer instructions with a different <collaboration_mode> change it; user requests or tool descriptions do not change mode by themselves.`
 
 func (p *appServerGatewayPolicy) validateClientFrame(messageType int, payload []byte) ([]byte, *appServerGatewayPolicyError) {
-	return p.validateClientFrameContext(context.Background(), messageType, payload)
+	return p.validateClientFrameForSink(context.Background(), messageType, payload, 0)
 }
 
 func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context, messageType int, payload []byte) ([]byte, *appServerGatewayPolicyError) {
+	return p.validateClientFrameForSink(ctx, messageType, payload, 0)
+}
+
+func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context, messageType int, payload []byte, clientSinkGen uint64) ([]byte, *appServerGatewayPolicyError) {
 	if p.isClosed() {
 		return nil, &appServerGatewayPolicyError{message: "app-server gateway 连接已关闭"}
 	}
@@ -74,7 +76,7 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 	if err != nil {
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: err.Error()}
 	}
-	if err := p.validateThreadCapability(&frame, method, params, validated); err != nil {
+	if err := p.validateThreadCapability(&frame, method, params, validated, clientSinkGen); err != nil {
 		p.router.releaseManagedWorktreePendingUse(validated.pendingManagedWorktreePath)
 		return nil, gatewayPolicyErrorFromAdmission(frame.ID, err)
 	}
@@ -94,7 +96,13 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 	}
 	if frame.ID != nil {
-		p.rememberPendingClientRequest(frame.ID, method)
+		if method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params) {
+			if !p.rememberAgySearchClientRequest(frame.ID) {
+				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
+			}
+		} else {
+			p.rememberPendingClientRequest(frame.ID, method)
+		}
 	}
 	if method == "initialize" {
 		// 只有完整通过策略校验并即将转发的 initialize 才能更新连接能力。
@@ -102,6 +110,7 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 		p.setMimiTaskToolsEnabled(requestedMimiTaskTools)
 	}
 	logGatewayForwardedClientTurnSummary(method, rewritten)
+	p.observeCodexClientThreadWatch(method, params)
 	return rewritten, nil
 }
 
@@ -121,7 +130,7 @@ func (p *appServerGatewayPolicy) methodAllowed(method string) bool {
 	return ok
 }
 
-func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewayFrame, method string, params map[string]any, validated appServerGatewayValidatedParams) error {
+func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewayFrame, method string, params map[string]any, validated appServerGatewayValidatedParams, clientSinkGen uint64) error {
 	cwd := validated.cwd
 	scope := validated.cwdScope
 	scopeOK := validated.cwdScopeOK
@@ -138,7 +147,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				if !ok || normalizeAppServerRuntimeID(parent.runtimeID) != appServerRuntimeClaudeID {
 					return fmt.Errorf("thread/start.mimiTaskProposal.parentThreadId 未由当前 Claude gateway 连接授权")
 				}
-				if parent.readOnly {
+				if parent.readOnly || parent.pushSeededOnly {
 					return fmt.Errorf("thread/start.mimiTaskProposal.parentThreadId 是只读子会话")
 				}
 				// proposal 在 adapter 内还会按随机 ID 与原 cwd 复验；gateway 先把它绑定到
@@ -149,32 +158,98 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if method == "thread/list" {
+			agySearch := agyThreadListUsesSearchTransaction(p.runtimeID, params)
+			explicitAgySearch := agySearch && params["cwd"] != nil
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
-			if !validated.hasCWD {
+			if err := validateGatewayThreadListSearchTerm(p.runtimeID, params); err != nil {
+				return err
+			}
+			if direction, ok := gatewayStringParam(params, "sortDirection"); ok {
+				if direction == "asc" && !explicitAgySearch {
+					return fmt.Errorf("thread/list.sortDirection 不支持：%s", params["sortDirection"])
+				}
+				if explicitAgySearch {
+					params["sortDirection"] = direction
+				}
+			}
+			var search *agyGlobalListSearch
+			if agySearch {
+				var authorizedDirs []string
+				if validated.hasCWD {
+					authorizedDirs = []string{scope.realPath}
+				} else if rawDirs := params["cwd"]; rawDirs != nil {
+					dirs, ok := rawDirs.([]any)
+					if !ok || len(dirs) == 0 {
+						return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+					}
+					for _, dir := range dirs {
+						path, ok := dir.(string)
+						if !ok || strings.TrimSpace(path) == "" {
+							return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+						}
+						allowed, ok := p.router.gatewayReadOnlyScopeForHistoryPath(path)
+						if !ok {
+							return fmt.Errorf("thread/list.cwd 必须来自 projects allowlist 或 browse_roots")
+						}
+						authorizedDirs = append(authorizedDirs, allowed.realPath)
+					}
+					slices.Sort(authorizedDirs)
+					authorizedDirs = slices.Compact(authorizedDirs)
+				}
+				search = &agyGlobalListSearch{
+					term:          adapterThreadListSearchLower(agyGlobalThreadListSearchTerm(p.runtimeID, params)),
+					query:         gatewayAgyGlobalListQuery(p.runtimeID, params, authorizedDirs),
+					dirs:          authorizedDirs,
+					worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
+				}
+			}
+			if search != nil || !validated.hasCWD {
 				// 受控全局发现只依赖 cwd → 项目 / browse-root / git common-dir 的映射
 				// （见 sanitizeThreadListResponse），与 runtime 无关：Claude 的 thread
 				// 载荷同样带 cwd 与 gitInfo，裁剪逻辑逐字适用。此前限定 codex 是保守
 				// 起见，代价是 Claude 会话在「会话」tab 完全不可见，只能逐目录去翻。
-				if err := p.resolveGlobalListCursor(params); err != nil {
+				if err := p.resolveGlobalListCursorForSearch(params, search); err != nil {
 					return err
 				}
 				limit := int64(appServerGatewayThreadListMaxLimit)
 				if value, ok := params["limit"]; ok && value != nil {
 					limit, _ = gatewayJSONNumberInt64(value)
+				} else if search != nil {
+					// 省略 limit 时沿用 Antigravity 适配器的客户端页长。
+					limit = 25
 				}
 				upstreamCursor, _ := params["cursor"].(string)
+				if search != nil {
+					search.startCursor = upstreamCursor
+					search.params = sanitizedGatewayThreadListParams(p.runtimeID, params)
+				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 					method:           method,
+					cwd:              cwd,
+					scopeID:          scope.id,
 					responseLimit:    limit,
 					responseLimitSet: true,
-					globalDiscovery:  true,
+					globalDiscovery:  search == nil || len(search.dirs) == 0,
 					upstreamCursor:   upstreamCursor,
+					agySearch:        search,
+					clientSinkGen:    clientSinkGen,
 				})
 			}
+			// 普通单目录列表仍透传适配器游标，网关签发的游标只能通过上面的授权查询解析。
+			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID &&
+				strings.HasPrefix(gatewayOptionalStringParam(params, "cursor"), gatewayGlobalListTokenPrefix) {
+				return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
+			}
 		}
-		if err := p.rememberPendingThreadResponseWithManagedUse(frame.ID, method, cwd, scope.id, validated.pendingManagedWorktreePath); err != nil {
+		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+			method:              method,
+			cwd:                 cwd,
+			scopeID:             scope.id,
+			managedWorktreePath: validated.pendingManagedWorktreePath,
+			clientSinkGen:       clientSinkGen,
+		}); err != nil {
 			return err
 		}
 	case "thread/search":
@@ -218,9 +293,13 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		// 接管的对象恰好是 canAcceptDirectInput=false 的会话，所以不套
-		// gatewayThreadRejectsWrites；但 browse / 子会话这类协议只读线程仍不能接管。
+		// gatewayThreadRejectsWrites；但 browse / 子会话这类协议只读线程，以及仅靠推送定位补种的
+		// pushSeededOnly 会话（缺少当前运行时写权限证据）均不能接管。
 		if thread.readOnly {
 			return fmt.Errorf("%s.threadId 是只读子会话，不能接管", method)
+		}
+		if thread.pushSeededOnly {
+			return fmt.Errorf("%s.threadId 当前仅由推送定位恢复只读访问，请先调用 thread/read 读取会话后再接管", method)
 		}
 		if !scopeOK || scope.id != thread.scopeID {
 			return fmt.Errorf("%s.cwd 必须匹配已授权 thread 的工作区", method)
@@ -229,20 +308,6 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		// 覆盖缓存的 false，否则接管后 turn/start 仍会被本连接拒绝。
 		if err := p.rememberPendingThreadResponseWithManagedUse(frame.ID, method, cwd, scope.id, validated.pendingManagedWorktreePath); err != nil {
 			return err
-		}
-	case "thread/desktop/open":
-		threadID, ok := gatewayStringParam(params, "threadId")
-		if !ok {
-			return fmt.Errorf("%s.threadId 不能为空", method)
-		}
-		thread, ok := p.allowedThread(threadID)
-		if !ok {
-			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
-		}
-		// 与接管相同不套只读拒写：桌面版已经持有的会话（canAcceptDirectInput=false）再打开只是
-		// 切到前台，终端持有时由适配器拒绝。子会话 / 浏览线程没有可在桌面版继续的 transcript。
-		if thread.readOnly {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能在 Claude 桌面版打开", method)
 		}
 	case "thread/fork":
 		threadID, ok := gatewayStringParam(params, "threadId")
@@ -254,7 +319,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能执行写操作", method)
+			return gatewayWriteRejectionError(method, thread, "不能执行写操作")
 		}
 		if !scopeOK {
 			return fmt.Errorf("%s.cwd 必须来自已授权工作区", method)
@@ -277,11 +342,15 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayMethodMutatesThread(method) && gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能执行写操作", method)
+			return gatewayWriteRejectionError(method, thread, "不能执行写操作")
 		}
 		if method == "thread/read" {
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
-				method: method, threadID: threadID,
+				method:                 method,
+				threadID:               threadID,
+				requireReadValidation:  thread.readOnly || thread.pushSeededOnly,
+				expectedReadScopeID:    thread.scopeID,
+				expectedReadCWDMissing: thread.cwdMissing,
 			}); err != nil {
 				return err
 			}
@@ -312,10 +381,16 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 					return fmt.Errorf("thread/items/list.sortDirection 只支持 asc/desc")
 				}
 			}
+			turnID, _ := params["turnId"].(string)
+			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+				method: method, threadID: threadID, itemsTurnID: turnID,
+			}); err != nil {
+				return err
+			}
 		}
 		if method == "thread/settings/update" {
 			if gatewayThreadRejectsWrites(thread) {
-				return fmt.Errorf("%s.threadId 是只读子会话，不能修改设置", method)
+				return gatewayWriteRejectionError(method, thread, "不能修改设置")
 			}
 			if validated.hasCWD && (!scopeOK || scope.id != thread.scopeID) {
 				return fmt.Errorf("%s.cwd 必须匹配已授权 thread 的工作区", method)
@@ -346,7 +421,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能执行写操作", method)
+			return gatewayWriteRejectionError(method, thread, "不能执行写操作")
 		}
 	case "turn/start":
 		threadID, ok := gatewayStringParam(params, "threadId")
@@ -358,7 +433,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能接受直接输入", method)
+			return gatewayWriteRejectionError(method, thread, "不能接受直接输入")
 		}
 		// 项目作用域：同项目内目录都可用；browse 作用域：scope id 是 canonical cwd 的
 		// hash，等价于精确目录绑定，不允许切到允许根下的 sibling 目录。
@@ -375,7 +450,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能接受输入", method)
+			return gatewayWriteRejectionError(method, thread, "不能接受输入")
 		}
 		if _, ok := gatewayStringParam(params, "clientUserMessageId"); !ok {
 			return fmt.Errorf("%s.clientUserMessageId 不能为空", method)
@@ -393,7 +468,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能接受直接输入", method)
+			return gatewayWriteRejectionError(method, thread, "不能接受直接输入")
 		}
 		if _, ok := gatewayStringParam(params, "expectedTurnId"); !ok {
 			return fmt.Errorf("%s.expectedTurnId 不能为空", method)
@@ -411,7 +486,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		if gatewayThreadRejectsWrites(thread) {
-			return fmt.Errorf("%s.threadId 是只读子会话，不能执行写操作", method)
+			return gatewayWriteRejectionError(method, thread, "无法从远程中断")
 		}
 	}
 	return nil
@@ -443,7 +518,25 @@ func gatewayMimiTaskProposalParam(runtimeID string, method string, params map[st
 }
 
 func gatewayThreadRejectsWrites(thread appServerGatewayAllowedThread) bool {
-	return thread.readOnly || (thread.directInputKnown && !thread.canAcceptDirectInput)
+	return thread.readOnly || thread.pushSeededOnly || (thread.directInputKnown && !thread.canAcceptDirectInput)
+}
+
+// gatewayWriteRejectionError 区分四类只读/禁写拒绝原因（C11/C14）：
+// 1) 原工作目录已移动或删除（cwdMissing）；
+// 2) 仅由推送定位补种、缺少当前运行时写权限证据（pushSeededOnly）；
+// 3) 结构性只读子会话 / browse 只读（readOnly）；
+// 4) 电脑端其他进程正在持有或运行该会话（!readOnly && directInputKnown && !canAcceptDirectInput）。
+func gatewayWriteRejectionError(method string, thread appServerGatewayAllowedThread, action string) error {
+	if thread.cwdMissing {
+		return fmt.Errorf("%s.threadId 原工作目录已移动或删除，当前仅支持只读查看，%s", method, action)
+	}
+	if thread.pushSeededOnly {
+		return fmt.Errorf("%s.threadId 当前仅由推送定位恢复只读访问，请先通过 thread/read 读取会话后再尝试，%s", method, action)
+	}
+	if thread.readOnly {
+		return fmt.Errorf("%s.threadId 是只读子会话，%s", method, action)
+	}
+	return fmt.Errorf("%s.threadId 当前正由电脑端其他进程持有或运行，%s，请等待结束后刷新", method, action)
 }
 
 func gatewayMethodMutatesThread(method string) bool {
@@ -526,7 +619,7 @@ func (p *appServerGatewayPolicy) validateClientResponse(payload []byte, frame *a
 	}
 	// 只有 response 结构和必要改写全部成功后才消费 pending。
 	// 坏帧或策略拒绝仍可重试，且断线重放仍对应真实 outstanding request。
-	if _, ok := p.consumePendingServerRequest(frame.ID); !ok {
+	if !p.submitPendingRequest(frame.ID, request) {
 		return nil, fmt.Errorf("JSON-RPC response id 已被处理")
 	}
 	if request.method == "item/tool/call" && p.router != nil {
@@ -840,8 +933,6 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayReviewStartParams(params)
 	case "thread/start", "thread/resume", "thread/fork":
 		sanitized = sanitizedGatewayThreadParams(runtimeID, method, params)
-	case "thread/desktop/open":
-		sanitized = copyGatewayParams(params, "threadId")
 	case "thread/takeover":
 		// 历史另走分页接口，接管响应只需要 thread 本体。
 		sanitized = copyGatewayParams(params, "threadId", "cwd")
@@ -1032,12 +1123,21 @@ func sanitizedGatewayThreadTurnsListParams(runtimeID string, params map[string]a
 
 func sanitizedGatewayThreadListParams(runtimeID string, params map[string]any) map[string]any {
 	keys := []string{"cwd", "limit", "cursor", "sortKey", "sortDirection", "sourceKinds", "archived", "useStateDbOnly"}
-	if normalizeAppServerRuntimeID(runtimeID) == "claude" {
-		// Claude bridge 没有独立的 thread/search，搜索走 thread/list 的 searchTerm。
-		// Codex 有 thread/search，这里不放行以免同一能力出现两条语义不同的入口。
-		keys = append(keys, "refreshHistory", "searchTerm")
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	search := agyGlobalThreadListSearchTerm(runtimeID, params) != ""
+	if spec.ThreadListSearch && !search {
+		keys = append(keys, "searchTerm")
 	}
-	return copyGatewayParams(params, keys...)
+	if spec.ID == appServerRuntimeClaudeID {
+		keys = append(keys, "refreshHistory")
+	}
+	safe := copyGatewayParams(params, keys...)
+	if search {
+		// 内部扫描使用固定页长，客户端 limit 只限制最终授权命中。
+		delete(safe, "cwd")
+		safe["limit"] = appServerGatewayThreadListMaxLimit
+	}
+	return safe
 }
 
 func sanitizedGatewayThreadSearchParams(params map[string]any) map[string]any {
@@ -1192,9 +1292,8 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if !ok {
 			return fmt.Errorf("thread/list.sortDirection 必须是字符串")
 		}
-		switch strings.TrimSpace(text) {
-		case "desc":
-		default:
+		direction := strings.TrimSpace(text)
+		if direction != "desc" && direction != "asc" {
 			return fmt.Errorf("thread/list.sortDirection 不支持：%s", text)
 		}
 	}
@@ -1232,16 +1331,6 @@ func validateGatewayThreadListParams(params map[string]any) error {
 			return fmt.Errorf("thread/list.useStateDbOnly 必须是布尔值")
 		}
 	}
-	if value, ok := params["searchTerm"]; ok && value != nil {
-		// 与 thread/search 共用同一套上限，避免两条搜索入口的边界不一致。
-		text, ok := value.(string)
-		if !ok || strings.TrimSpace(text) == "" {
-			return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
-		}
-		if len(strings.TrimSpace(text)) > appServerGatewayThreadSearchTermMaxBytes {
-			return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
-		}
-	}
 	refreshHistory := false
 	if value, ok := params["refreshHistory"]; ok && value != nil {
 		var valid bool
@@ -1258,6 +1347,27 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if useStateDBOnly, ok := params["useStateDbOnly"].(bool); ok && useStateDBOnly {
 			return fmt.Errorf("thread/list.refreshHistory 不能与 useStateDbOnly=true 同时使用")
 		}
+	}
+	return nil
+}
+
+func validateGatewayThreadListSearchTerm(runtimeID string, params map[string]any) error {
+	if params["searchTerm"] == nil {
+		return nil
+	}
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	var term string
+	if spec.ThreadListSearch {
+		term = adapterThreadListSearchTerm(params)
+	} else {
+		term = gatewayOptionalStringParam(params, "searchTerm")
+	}
+	if term == "" {
+		return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
+	}
+	// 与 thread/search 共用上限，在小写转换前按取词后的字节数校验。
+	if len(term) > appServerGatewayThreadSearchTermMaxBytes {
+		return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
 	}
 	return nil
 }
@@ -1461,383 +1571,4 @@ func sanitizedGatewayThreadParams(runtimeID string, method string, params map[st
 		safe["approvalPolicy"], safe["approvalsReviewer"] = sanitizedGatewayApproval(params, workspaceWrite, fullAccess)
 	}
 	return safe
-}
-
-func sanitizedGatewayInitialTurnsPage(page map[string]any) map[string]any {
-	// 空对象也必须补齐受控默认值，不能依赖上游可能变化的默认页大小。
-	safe := map[string]any{
-		"limit":         int64(appServerGatewayInitialTurnsMaxLimit),
-		"sortDirection": "desc",
-		"itemsView":     "full",
-	}
-	if limit := gatewayOptionalInt64Param(page, "limit"); limit > 0 && limit <= appServerGatewayInitialTurnsMaxLimit {
-		safe["limit"] = limit
-	}
-	if direction := gatewayOptionalStringParam(page, "sortDirection"); direction == "desc" {
-		safe["sortDirection"] = direction
-	}
-	if itemsView := gatewayOptionalStringParam(page, "itemsView"); itemsView == "summary" || itemsView == "full" {
-		safe["itemsView"] = itemsView
-	}
-	return safe
-}
-
-func sanitizedGatewayThreadSandbox(runtimeID string, params map[string]any) string {
-	switch normalizeAppServerRuntimeID(runtimeID) {
-	case "claude":
-		// bridge 支持完全访问时原样下发；是否真的可用由 channel 的 SandboxModes
-		// 与 bridge 版本探测表达，压缩层不做版本判断。
-		if sandbox, ok := gatewayStringParam(params, "sandbox"); ok && normalizePolicyValue(sandbox) == "dangerfullaccess" {
-			return "danger-full-access"
-		}
-		if sandbox, ok := gatewayStringParam(params, "sandbox"); ok && normalizePolicyValue(sandbox) == "readonly" {
-			return "read-only"
-		}
-		return "workspace-write"
-	case "deepseek":
-		// Harness 的沙盒由 Harness 自己管理，agentd 不转发也不可能施加沙盒参数
-		// （validateDeepSeekPermissionParams 只放行完全访问）。这里如实回完全访问：
-		// 既不能沿用下面的 Codex 默认值，也不能像先前那样压成 workspace-write——
-		// 那会在改写结果里造出一个没有人执行的约束，与"只读"是同一种谎。
-		return "danger-full-access"
-	}
-	if sandbox, ok := gatewayStringParam(params, "sandbox"); ok && normalizePolicyValue(sandbox) == "readonly" {
-		return "read-only"
-	}
-	if sandbox, ok := gatewayStringParam(params, "sandbox"); ok && normalizePolicyValue(sandbox) == "workspacewrite" {
-		return "workspace-write"
-	}
-	if sandbox, ok := gatewayStringParam(params, "sandbox"); ok && normalizePolicyValue(sandbox) == "dangerfullaccess" {
-		return "danger-full-access"
-	}
-	return "danger-full-access"
-}
-
-func sanitizedGatewayTurnParams(runtimeID string, params map[string]any, cwd string) map[string]any {
-	safe := copyGatewayParams(params, "threadId", "cwd", "input", "clientUserMessageId", "model", "serviceTier", "effort", "summary", "personality")
-	if collaborationMode, ok := sanitizedGatewayCollaborationMode(params["collaborationMode"]); ok {
-		safe["collaborationMode"] = collaborationMode
-	}
-	workspaceWrite := false
-	fullAccess := false
-	preserveSettings := gatewayPreservesThreadPermissionSettings(params)
-	if !preserveSettings {
-		if runtimeID == "codex" {
-			if profileID, ok := gatewayPermissionProfileID(params["permissions"]); ok {
-				safe["permissions"] = profileID
-				fullAccess = strings.EqualFold(strings.TrimSpace(profileID), ":danger-full-access")
-			} else {
-				safe["sandboxPolicy"] = sanitizedGatewaySandboxPolicy(runtimeID, params["sandboxPolicy"], cwd)
-				sandboxPolicy := safe["sandboxPolicy"].(map[string]any)
-				workspaceWrite = normalizePolicyValue(sandboxPolicy["type"].(string)) == "workspacewrite"
-				requestedSandbox, _ := params["sandboxPolicy"].(map[string]any)
-				requestedType, requestedTypeOK := gatewayStringParam(requestedSandbox, "type")
-				fullAccess = requestedTypeOK && normalizePolicyValue(requestedType) == "dangerfullaccess"
-			}
-		} else {
-			safe["sandboxPolicy"] = sanitizedGatewaySandboxPolicy(runtimeID, params["sandboxPolicy"], cwd)
-			sandboxPolicy := safe["sandboxPolicy"].(map[string]any)
-			workspaceWrite = normalizePolicyValue(sandboxPolicy["type"].(string)) == "workspacewrite"
-			fullAccess = normalizePolicyValue(sandboxPolicy["type"].(string)) == "dangerfullaccess"
-		}
-		safe["approvalPolicy"], safe["approvalsReviewer"] = sanitizedGatewayApproval(params, workspaceWrite, fullAccess)
-	}
-	// 默认模型必须交给 app-server 按账号 rollout 决定；gateway 只透传用户显式选择的 model。
-	if effort, ok := gatewayStringParam(safe, "effort"); !ok || strings.TrimSpace(effort) == "" {
-		safe["effort"] = defaultCodexReasoningEffort
-	}
-	return safe
-}
-
-func gatewayPreservesThreadPermissionSettings(params map[string]any) bool {
-	preserve, _ := params[gatewayPreserveThreadPermissionsParam].(bool)
-	return preserve
-}
-
-func sanitizedGatewayTurnSteerParams(params map[string]any) map[string]any {
-	return copyGatewayParams(params, "threadId", "input", "clientUserMessageId", "expectedTurnId")
-}
-
-func sanitizedGatewayThreadSettingsParams(runtimeID string, params map[string]any, cwd string) map[string]any {
-	safe := copyGatewayParams(params, "threadId", "cwd", "model", "serviceTier", "effort", "summary", "personality")
-	if collaborationMode, ok := sanitizedGatewayCollaborationMode(params["collaborationMode"]); ok {
-		safe["collaborationMode"] = collaborationMode
-	}
-	workspaceWrite := false
-	fullAccess := false
-	if profileID, ok := gatewayPermissionProfileID(params["permissions"]); ok {
-		safe["permissions"] = profileID
-		fullAccess = strings.EqualFold(profileID, ":danger-full-access")
-	} else if value, exists := params["sandboxPolicy"]; exists && value != nil {
-		safe["sandboxPolicy"] = sanitizedGatewaySandboxPolicy(runtimeID, value, cwd)
-		policy := safe["sandboxPolicy"].(map[string]any)
-		workspaceWrite = normalizePolicyValue(policy["type"].(string)) == "workspacewrite"
-		fullAccess = normalizePolicyValue(policy["type"].(string)) == "dangerfullaccess"
-	}
-	if _, exists := params["approvalPolicy"]; exists {
-		safe["approvalPolicy"], safe["approvalsReviewer"] = sanitizedGatewayApproval(params, workspaceWrite, fullAccess)
-	}
-	return safe
-}
-
-func logGatewayForwardedClientTurnSummary(method string, payload []byte) {
-	if method == "thread/takeover" {
-		logGatewayForwardedTakeoverSummary(payload)
-		return
-	}
-	if method != "turn/start" && method != "turn/steer" {
-		return
-	}
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
-		log.Printf("app-server gateway forwarded client turn method=%s summary_error=json", method)
-		return
-	}
-	params, err := decodeGatewayParams(frame.Params)
-	if err != nil {
-		log.Printf("app-server gateway forwarded client turn method=%s summary_error=params", method)
-		return
-	}
-	threadID, _ := gatewayStringParam(params, "threadId")
-	expectedTurnID, _ := gatewayStringParam(params, "expectedTurnId")
-	clientUserMessageID, _ := gatewayStringParam(params, "clientUserMessageId")
-	// 这里只记录协议元信息，刻意不记录 input.text、图片 URL 或本地文件路径。
-	log.Printf(
-		"app-server gateway forwarded client turn method=%s threadId=%s cwdBase=%s input=%s collaborationMode=%s expectedTurnId=%s clientUserMessageId=%s",
-		method,
-		gatewayCompactLogToken(threadID),
-		gatewayCWDBaseLabel(params),
-		gatewayInputTypeSummary(params),
-		gatewayCollaborationModeSummary(params),
-		gatewayCompactLogToken(expectedTurnID),
-		gatewayCompactLogToken(clientUserMessageID),
-	)
-}
-
-// 接管会结束用户 Mac 上的一个进程，值得留一条审计线；但只记脱敏 thread token 和
-// 工作区 basename，持有方 pid / entrypoint 由 bridge 侧记录。
-func logGatewayForwardedTakeoverSummary(payload []byte) {
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
-		log.Printf("app-server gateway forwarded takeover method=thread/takeover summary_error=json")
-		return
-	}
-	params, err := decodeGatewayParams(frame.Params)
-	if err != nil {
-		log.Printf("app-server gateway forwarded takeover method=thread/takeover summary_error=params")
-		return
-	}
-	threadID, _ := gatewayStringParam(params, "threadId")
-	log.Printf(
-		"app-server gateway forwarded takeover method=thread/takeover threadId=%s cwdBase=%s",
-		gatewayCompactLogToken(threadID),
-		gatewayCWDBaseLabel(params),
-	)
-}
-
-func gatewayInputTypeSummary(params map[string]any) string {
-	raw, ok := params["input"]
-	if !ok {
-		return "absent"
-	}
-	items, ok := raw.([]any)
-	if !ok {
-		return "invalid"
-	}
-	counts := map[string]int{}
-	for _, item := range items {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			counts["invalid"]++
-			continue
-		}
-		inputType, _ := gatewayStringParam(obj, "type")
-		if inputType == "" {
-			inputType = "unknown"
-		}
-		counts[inputType]++
-	}
-	keys := make([]string, 0, len(counts))
-	for key := range counts {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	parts := []string{fmt.Sprintf("count=%d", len(items))}
-	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%d", gatewayCompactLogToken(key), counts[key]))
-	}
-	return strings.Join(parts, ",")
-}
-
-func gatewayCollaborationModeSummary(params map[string]any) string {
-	raw, ok := params["collaborationMode"]
-	if !ok {
-		return "absent"
-	}
-	mode, ok := raw.(map[string]any)
-	if !ok {
-		return "invalid"
-	}
-	modeValue, ok := gatewayStringParam(mode, "mode")
-	if !ok {
-		modeValue = "missing"
-	}
-	settings, _ := mode["settings"].(map[string]any)
-	model, ok := gatewayStringParam(settings, "model")
-	if !ok {
-		model = "absent"
-	}
-	effort := "absent"
-	if value, exists := settings["reasoning_effort"]; exists {
-		switch typed := value.(type) {
-		case nil:
-			effort = "null"
-		case string:
-			effort = strings.TrimSpace(typed)
-			if effort == "" {
-				effort = "missing"
-			}
-		default:
-			effort = "invalid"
-		}
-	}
-	return fmt.Sprintf(
-		"mode=%s,model=%s,effort=%s",
-		gatewayCompactLogToken(modeValue),
-		gatewayCompactLogToken(model),
-		gatewayCompactLogToken(effort),
-	)
-}
-
-func gatewayCWDBaseLabel(params map[string]any) string {
-	cwd, ok := gatewayStringParam(params, "cwd")
-	if !ok {
-		return "absent"
-	}
-	base := filepath.Base(filepath.Clean(cwd))
-	if base == "" {
-		return "unknown"
-	}
-	return gatewayCompactLogToken(base)
-}
-
-func gatewayCompactLogToken(value string) string {
-	value = strings.Join(strings.Fields(strings.TrimSpace(value)), "_")
-	if value == "" {
-		return "absent"
-	}
-	if len(value) <= 16 {
-		return value
-	}
-	return value[:8] + "..." + value[len(value)-4:]
-}
-
-func sanitizedGatewayCollaborationMode(raw any) (map[string]any, bool) {
-	mode, ok := raw.(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	modeValue, ok := gatewayStringParam(mode, "mode")
-	if !ok {
-		return nil, false
-	}
-	settings, _ := mode["settings"].(map[string]any)
-	safeSettings := map[string]any{
-		"reasoning_effort":       nil,
-		"developer_instructions": nil,
-	}
-	if modeValue == "default" {
-		// Codex 0.146 在同一 thread 从 Plan 切回 Default 时，不会把客户端的 null
-		// 展开成退出规划模式的 developer instruction。由可信 gateway 注入固定指令，
-		// 保证每个 turn 的 mode 独立生效，同时继续拒绝客户端自定义指令。
-		safeSettings["developer_instructions"] = gatewayDefaultCollaborationInstructions
-	}
-	// 默认模型不在 gateway 补齐；只有显式选择时才放进 collaboration settings。
-	if model, ok := gatewayStringParam(settings, "model"); ok {
-		safeSettings["model"] = model
-	}
-	if effort, ok := settings["reasoning_effort"]; ok {
-		safeSettings["reasoning_effort"] = effort
-	}
-	return map[string]any{
-		"mode":     modeValue,
-		"settings": safeSettings,
-	}, true
-}
-
-func sanitizedGatewayApproval(params map[string]any, workspaceWrite bool, fullAccess bool) (string, string) {
-	policy, _ := gatewayStringParam(params, "approvalPolicy")
-	reviewer, _ := gatewayStringParam(params, "approvalsReviewer")
-	// 完全访问本身就是用户的显式无审批选择。旧版 App 仍会同时发送 on-request，
-	// Gateway 在这里归一化为 never；缺省 sandbox 不会被当成显式授权。
-	if fullAccess {
-		return "never", "user"
-	}
-	// 自动审批只允许在归一化后的 workspace-write 沙盒中生效。审批与沙盒在这里强绑定，
-	// 防止已认证客户端拼出 auto_review + danger-full-access 绕过用户确认。
-	// networkAccess 仍由 validateGatewayPolicyParams 统一拦截。
-	if workspaceWrite && normalizePolicyValue(policy) == "onrequest" && reviewer == "auto_review" {
-		return "on-request", reviewer
-	}
-	return "on-request", "user"
-}
-
-func sanitizedGatewaySandboxPolicy(runtimeID string, raw any, cwd string) map[string]any {
-	sandbox, _ := raw.(map[string]any)
-	sandboxType, _ := gatewayStringParam(sandbox, "type")
-	normalizedType := normalizePolicyValue(sandboxType)
-	if normalizeAppServerRuntimeID(runtimeID) == "claude" {
-		if normalizedType == "dangerfullaccess" {
-			return map[string]any{"type": "dangerFullAccess"}
-		}
-		if normalizedType == "readonly" {
-			return map[string]any{
-				"type":          "readOnly",
-				"networkAccess": false,
-			}
-		}
-		return map[string]any{
-			"type":          "workspaceWrite",
-			"writableRoots": []any{cwd},
-			"networkAccess": false,
-		}
-	}
-	if normalizedType == "readonly" {
-		return map[string]any{
-			"type":          "readOnly",
-			"networkAccess": false,
-		}
-	}
-	if normalizedType == "dangerfullaccess" {
-		return map[string]any{
-			"type":          "dangerFullAccess",
-			"networkAccess": false,
-		}
-	}
-	if normalizedType == "workspacewrite" {
-		return map[string]any{
-			"type":          "workspaceWrite",
-			"writableRoots": []any{cwd},
-			"networkAccess": false,
-		}
-	}
-	// 默认权限模式是“用户批准 + 完全访问”；网络仍默认关闭，避免无意放开外连能力。
-	return map[string]any{
-		"type":          "dangerFullAccess",
-		"networkAccess": false,
-	}
-}
-
-func copyGatewayParams(params map[string]any, keys ...string) map[string]any {
-	copied := map[string]any{}
-	for _, key := range keys {
-		copyGatewayParam(copied, params, key)
-	}
-	return copied
-}
-
-func copyGatewayParam(dst map[string]any, src map[string]any, key string) {
-	if value, ok := src[key]; ok {
-		dst[key] = value
-	}
 }

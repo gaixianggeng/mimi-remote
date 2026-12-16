@@ -14,6 +14,7 @@ struct PushStatusResponse: Decodable, Equatable {
     let devices: [PushDeviceSummary]?
     /// 支持 `/api/push/live-activities` 的 agentd 才回报 true（#830）；旧版缺字段。
     let liveActivity: Bool?
+    let supportsTerminalOnly: Bool?
     /// 这台 Mac 的 4 位匿名标签，与 Live Activity 的 attributes.hostTag 一致。
     let hostTag: String?
 
@@ -25,6 +26,7 @@ struct PushStatusResponse: Decodable, Equatable {
         case profileID = "profile_id"
         case actionableKinds = "actionable_kinds"
         case devices
+        case supportsTerminalOnly = "supports_terminal_only"
         case liveActivity = "live_activity"
         case hostTag = "host_tag"
     }
@@ -35,7 +37,7 @@ struct PushDeviceSummary: Decodable, Equatable {
     let platform: String?
     let expiresAt: String?
     let needsRefresh: Bool?
-    let supportsHolderWaiting: Bool?
+    let terminalOnly: Bool?
     let supportsDeepSeekMessages: Bool?
     let liveActivityStart: Bool?
     let liveActivityUpdate: Bool?
@@ -45,7 +47,7 @@ struct PushDeviceSummary: Decodable, Equatable {
         case platform
         case expiresAt = "expires_at"
         case needsRefresh = "needs_refresh"
-        case supportsHolderWaiting = "supports_holder_waiting"
+        case terminalOnly = "terminal_only"
         case supportsDeepSeekMessages = "supports_deepseek_messages"
         case liveActivityStart = "live_activity_start"
         case liveActivityUpdate = "live_activity_update"
@@ -82,14 +84,14 @@ struct PushDeviceRegistrationResponse: Decodable, Equatable {
     let deviceID: String
     let expiresAt: String
     let needsRefresh: Bool
-    let supportsHolderWaiting: Bool?
+    let terminalOnly: Bool?
     let supportsDeepSeekMessages: Bool?
 
     enum CodingKeys: String, CodingKey {
         case deviceID = "device_id"
         case expiresAt = "expires_at"
         case needsRefresh = "needs_refresh"
-        case supportsHolderWaiting = "supports_holder_waiting"
+        case terminalOnly = "terminal_only"
         case supportsDeepSeekMessages = "supports_deepseek_messages"
     }
 }

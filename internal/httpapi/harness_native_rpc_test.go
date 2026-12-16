@@ -241,6 +241,40 @@ func TestHarnessNativeListWithCWDScopesResults(t *testing.T) {
 	}
 }
 
+func TestHarnessNativeListDropsConflictsBeforeFilteringByWorkspace(t *testing.T) {
+	spy := &harnessNativeSpy{}
+	router, authorized, unauthorized := harnessNativeFixture(t, spy)
+	appendRow := func(id, cwd, parent string) {
+		row := harnessNativeSession(id, cwd, 10, false)
+		row.ParentSessionID = parent
+		spy.sessions = append(spy.sessions, row)
+	}
+	appendRow("root", authorized, "")
+	appendRow("outside", authorized, "root")
+	appendRow("outside", unauthorized, "root")
+	appendRow("unknown", "", "root")
+	appendRow("unknown", authorized, "root")
+	appendRow("ambiguous", authorized, "root")
+	appendRow("ambiguous", authorized, "other")
+	appendRow("self", authorized, "self")
+	appendRow(" child ", authorized, "root")
+	appendRow("valid", authorized, "root")
+	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"list","method":"session/list"}`, nil)
+	envelope := decodeHarnessNativeEnvelope(t, recorder)
+	var value harnessNativeListValue
+	if err := json.Unmarshal(envelope.Result.Value, &value); err != nil {
+		t.Fatal(err)
+	}
+	if len(value.Items) != 2 {
+		t.Fatalf("expected exactly parent and authorized child, got %d", len(value.Items))
+	}
+	for _, item := range value.Items {
+		if item.SessionID != "root" && item.SessionID != "valid" {
+			t.Fatal("conflicting entry survived directory filtering")
+		}
+	}
+}
+
 func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	spy := &harnessNativeSpy{}
 	router, authorized, _ := harnessNativeFixture(t, spy)
@@ -248,6 +282,7 @@ func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"sessionId":"child","parentSessionId":"parent","origin":"subagent","cwd":`+strconv.Quote(authorized)+`}`), &child); err != nil {
 		t.Fatal(err)
 	}
+	child.Projections = &harnessclient.SessionProjectionHints{Values: harnessclient.SessionProjectionValue{Title: "private"}}
 	spy.sessions = []harnessclient.SessionSummary{child}
 
 	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"child-list","method":"session/list"}`, nil)
@@ -256,7 +291,7 @@ func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	if err := json.Unmarshal(envelope.Result.Value, &value); err != nil {
 		t.Fatal(err)
 	}
-	if len(value.Items) != 1 || value.Items[0].ParentSessionID != "parent" || value.Items[0].Origin != "subagent" {
+	if len(value.Items) != 1 || value.Items[0].ParentSessionID != "parent" || value.Items[0].Origin != "subagent" || value.Items[0].Projections != nil {
 		t.Fatalf("子会话身份必须经原生列表保留，得到 %+v", value.Items)
 	}
 }
@@ -577,7 +612,7 @@ func TestHarnessNativeRejectsInvalidCursorWithoutTouchingHarness(t *testing.T) {
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"session","sessionId":"s1"},"throughSeq":-1}}}`,
 		// 缺目标会话
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"session"},"throughSeq":1}}}`,
-		// subagent 形态首版不开放
+		// 子地址不能伪装成普通会话
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"subagent","sessionId":"s1"},"throughSeq":1}}}`,
 	} {
 		spy := &harnessNativeSpy{}

@@ -46,10 +46,36 @@ func main() {
 		return
 	}
 
+	// Pairing probes use the selected command's non-billable account report.
+	if len(os.Args) == 3 && os.Args[1] == "auth" && os.Args[2] == "status" ||
+		len(os.Args) == 2 && os.Args[1] == "models" {
+		raw, err := os.ReadFile(executable + ".account")
+		if err != nil {
+			os.Exit(1)
+		}
+		_, _ = os.Stdout.Write(raw)
+		return
+	}
+
 	body := flag.String("body", "", "path to the shell script serving one connection")
 	socket := flag.String("socket", "", "unix socket to listen on")
 	tcpListen := flag.String("tcp-listen", "", "loopback TCP address to listen on")
+	startLog := flag.String("start-log", "", "record each launch in this file")
+	listenDelay := flag.Duration("listen-delay", 0, "delay before opening the listener")
 	flag.Parse()
+	if *startLog != "" {
+		starts, err := os.OpenFile(*startLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if _, err := starts.WriteString("start\n"); err != nil {
+			log.Fatal(err)
+		}
+		if err := starts.Close(); err != nil {
+			log.Fatal(err)
+		}
+	}
+	time.Sleep(*listenDelay)
 
 	if _, err := os.Stat(executable + ".silent"); err == nil {
 		time.Sleep(30 * time.Second)
@@ -72,7 +98,8 @@ func main() {
 	}
 	defer listener.Close()
 
-	discardReadinessProbe := network == "tcp"
+	// 两种传输的首次连接都是就绪探测，业务脚本从下一次连接开始执行。
+	discardReadinessProbe := true
 	for {
 		conn, err := listener.Accept()
 		if err != nil {

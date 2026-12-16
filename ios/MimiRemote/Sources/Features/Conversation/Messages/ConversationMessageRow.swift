@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MessageRow: View, Equatable {
+    @ScaledMetric(relativeTo: .footnote) var captionSize: CGFloat = ConversationMetrics.metadataSize
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let message: ConversationMessage
@@ -12,6 +13,7 @@ struct MessageRow: View, Equatable {
     let retry: (ConversationMessage) -> Void
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
+    var supportsAgyHTML = false
 
     // 只有内容 fingerprint / 状态变化时才重绘；长消息内容本身不参与这里的逐行比较。
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
@@ -31,6 +33,7 @@ struct MessageRow: View, Equatable {
             && lhs.showsActiveDeliveryStatus == rhs.showsActiveDeliveryStatus
             && lhs.showsCrossSessionOrigin == rhs.showsCrossSessionOrigin
             && lhs.skills == rhs.skills
+            && lhs.supportsAgyHTML == rhs.supportsAgyHTML
     }
 
     var body: some View {
@@ -63,14 +66,16 @@ struct MessageRow: View, Equatable {
                     previewFile: previewFile
                 )
                 statusCaption
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private var crossSessionOriginBadge: some View {
         Label(L10n.text("ui.created_from_another_conversation"), systemImage: "arrow.triangle.branch")
-            .font(themeStore.uiFont(.caption2, weight: .semibold))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            .font(themeStore.uiFont(size: captionSize, weight: .semibold))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
@@ -91,10 +96,11 @@ struct MessageRow: View, Equatable {
                     skills: skills,
                     retry: retry,
                     stop: stop,
-                    previewFile: previewFile
+                    previewFile: previewFile,
+                    supportsAgyHTML: supportsAgyHTML
                 )
             }
-            Spacer(minLength: layout.messageSideSpacer)
+            Spacer(minLength: layout.assistantSideSpacer)
         }
     }
 
@@ -125,7 +131,7 @@ struct MessageRow: View, Equatable {
         switch message.sendStatus {
         case .failed:
             Text(L10n.text("ui.sending_failed"))
-                .font(themeStore.uiFont(.caption2))
+                .font(themeStore.uiFont(size: captionSize))
                 .foregroundStyle(.red)
         case .sending:
             deliveryCaption(sendingDeliveryCaption)
@@ -159,8 +165,8 @@ struct MessageRow: View, Equatable {
 
     private func deliveryCaption(_ text: String) -> some View {
         Text(text)
-            .font(themeStore.uiFont(.caption2))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            .font(themeStore.uiFont(size: captionSize))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
     }
 
     private var rowAlignment: Alignment {

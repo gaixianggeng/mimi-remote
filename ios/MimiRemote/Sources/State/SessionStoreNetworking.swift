@@ -99,17 +99,25 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
     func stop() { onStatusChange = nil }
 }
 
-protocol SessionStoreAPIClient {
+protocol SessionStoreAPIClient: FileImageReading {
+    func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
     /// 发送准备只读取目标 Runtime；模型菜单仍使用无参数入口聚合全部目录。
     func modelOptions(runtimeProvider: String) async throws -> [CodexAppServerModelOption]
     func permissionProfiles(cwd: String) async throws -> [CodexAppServerPermissionProfileSummary]
-    /// Claude 会话 `/` 菜单的命令目录；不支持的主机抛出 ClaudeSlashCommandCatalogError.unsupported。
+    /// 常驻适配器会话 `/` 菜单的命令目录；不支持的主机抛出 ClaudeSlashCommandCatalogError.unsupported。
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
+    func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
+    func refreshRuntimeConfiguration() async throws
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool
+    func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic]
     /// 该 Runtime 的通道是否声明了目标任务（thread/goal/*）；决定是否展示目标入口（#791）。
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool
+    /// 该 Runtime 的通道是否声明支持沿用已有会话权限（preserve_thread_permissions，#1177）。
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool
+    /// 该 Runtime 的通道是否声明了当前回合引导（turn/steer）；决定是否开放引导入口（#1172）。
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse
@@ -120,7 +128,6 @@ protocol SessionStoreAPIClient {
     func previewWorktreeCleanup() async throws -> WorktreeCleanupResponse
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse
     func listDirectories(path: String) async throws -> DirectoryListResponse
-    func readFile(path: String) async throws -> FileReadResponse
     func readHistoryMedia(id: String) async throws -> FileReadResponse
     func readHistoryOutput(id: String) async throws -> FileReadResponse
     func commandActions(path: String) async throws -> [AgentCommandAction]
@@ -196,6 +203,8 @@ protocol SessionStoreAPIClient {
 }
 
 extension SessionStoreAPIClient {
+    func prepareForegroundRuntime() async throws -> String? { nil }
+
     /// 默认实现只服务单一 Runtime 的客户端与测试替身：没有路由表可写，也不声称知道 runtime。
     func rememberRuntimeRoute(_ runtimeProvider: String?, forSessionID sessionID: SessionID) {}
 
@@ -247,13 +256,29 @@ extension SessionStoreAPIClient {
         try await controlledGlobalSessionsPage(cursor: cursor, limit: limit)
     }
 
+    func refreshRuntimeConfiguration() async throws {}
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         let value = runtimeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return value.isEmpty || value == "codex" || value == "openai"
     }
 
+    func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic] {
+        [:]
+    }
+
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "codex"
+    }
+
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return normalized == "codex" || normalized == "agy"
+    }
+
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return normalized == "codex" || normalized == "claude"
     }
 
     func refreshRateLimit(sessionID: String?) async throws -> RateLimitSummary? {
@@ -285,6 +310,13 @@ extension SessionStoreAPIClient {
 
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand] {
         throw ClaudeSlashCommandCatalogError.unsupported
+    }
+
+    func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand] {
+        guard CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "claude" else {
+            throw ClaudeSlashCommandCatalogError.unsupported
+        }
+        return try await claudeSlashCommands(cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
     }
 
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
@@ -677,6 +709,7 @@ final class TerminalStreamStore {
             return previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && sameItem(previousMetadata, nextMetadata)
         default:

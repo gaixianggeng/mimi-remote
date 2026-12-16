@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gaixianggeng/mimi-remote/internal/harnessclient"
+
+	"github.com/gaixianggeng/mimi-remote/internal/config/configtest"
 )
 
 // deepSeekTestDependencies 的发现候选固定在这个地址上。
@@ -34,9 +35,7 @@ func writeStaleDeepSeekConnection(t *testing.T, enabled bool, baseURL string, au
 	tokenPath := filepath.Join(dir, managedDeepSeekTokenFilename)
 	writeDeepSeekConfigAtPath(t, configPath, enabled, baseURL, tokenPath)
 	setDeepSeekAutoDiscover(t, configPath, autoDiscover)
-	if err := os.WriteFile(tokenPath, []byte("stale-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	configtest.WritePrivateFile(t, tokenPath, []byte("stale-token\n"))
 	return configPath, tokenPath
 }
 
@@ -190,9 +189,7 @@ func TestRotateDeepSeekCredentialRefusesIneligibleConnections(t *testing.T) {
 				tokenPath = filepath.Join(filepath.Dir(configPath), "external.token")
 				writeDeepSeekConfigAtPath(t, configPath, tc.enabled, tc.baseURL, tokenPath)
 				setDeepSeekAutoDiscover(t, configPath, tc.autoDiscover)
-				if err := os.WriteFile(tokenPath, []byte("stale-token\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				configtest.WritePrivateFile(t, tokenPath, []byte("stale-token\n"))
 			}
 			original := mustReadFile(t, configPath)
 			dependencies := deepSeekTestDependencies()
@@ -220,4 +217,66 @@ func TestRotateDeepSeekCredentialRefusesIneligibleConnections(t *testing.T) {
 			assertDeepSeekFile(t, tokenPath, []byte("stale-token\n"), true)
 		})
 	}
+}
+
+func TestRotateDeepSeekCredentialDoesNotOverwriteNewerCommittedGeneration(t *testing.T) {
+	configPath, tokenPath := writeStaleDeepSeekConnection(t, true, deepSeekDiscoveredBaseURL, true)
+	const (
+		gen2PID   = 702
+		gen3PID   = 703
+		gen2Token = "deepseek-gen2-older-token"
+		gen3Token = "deepseek-gen3-newer-token"
+	)
+
+	currentPID := gen2PID
+	currentToken := gen2Token
+	cliCommitted := false
+
+	// 模拟 Router 先发现并验证了 gen2，在进入提交锁前，Harness 已重启到 gen3 且 CLI 已把 gen3 落盘
+	// （config.json 字节完全相同，只更新了 deepseek.token）。
+	routerDeps := deepSeekRuntimeDependencies{
+		discover: func(context.Context) (deepSeekConnectionCandidate, error) {
+			return deepSeekConnectionCandidate{BaseURL: deepSeekDiscoveredBaseURL, Token: gen2Token, PID: gen2PID}, nil
+		},
+		probe: func(_ context.Context, candidate deepSeekConnectionCandidate) error {
+			if candidate.Token != currentToken {
+				return fmt.Errorf("%w，status=401", harnessclient.ErrCredentialsRejected)
+			}
+			return nil
+		},
+		currentPID: func(context.Context) (int, error) {
+			if !cliCommitted {
+				// 第一次在锁外 probeAndRecheckDeepSeek 时 Harness 仍处于 gen2；
+				// 返回后 Harness 重启为 gen3，且 CLI 抢先提交了 gen3 凭据。
+				cliCommitted = true
+				currentPID = gen3PID
+				currentToken = gen3Token
+				cliDeps := deepSeekRuntimeDependencies{
+					discover: func(context.Context) (deepSeekConnectionCandidate, error) {
+						return deepSeekConnectionCandidate{BaseURL: deepSeekDiscoveredBaseURL, Token: gen3Token, PID: gen3PID}, nil
+					},
+					probe: func(_ context.Context, candidate deepSeekConnectionCandidate) error {
+						if candidate.Token != gen3Token {
+							return fmt.Errorf("%w，status=401", harnessclient.ErrCredentialsRejected)
+						}
+						return nil
+					},
+					currentPID: func(context.Context) (int, error) { return gen3PID, nil },
+				}
+				res, err := configureDeepSeek(t.Context(), configPath, DeepSeekRuntimeRefresh, "", cliDeps)
+				if err != nil || !res.Available {
+					t.Fatalf("CLI 提交 gen3 失败：res=%+v err=%v", res, err)
+				}
+				return gen2PID, nil
+			}
+			// 第二次在提交锁内复核时，Harness 已经是 gen3。
+			return currentPID, nil
+		},
+	}
+
+	err := rotateDeepSeekCredential(t.Context(), configPath, deepSeekDiscoveredBaseURL, routerDeps)
+	if err == nil {
+		t.Fatal("旧代次候选在提交锁内发现 PID 已变化时必须被拒绝，不能覆盖已提交的 gen3 凭据")
+	}
+	assertDeepSeekFile(t, tokenPath, []byte(gen3Token+"\n"), true)
 }

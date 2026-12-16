@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -309,8 +310,12 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertFalse(failure.errorDescription?.contains("节点未就绪") ?? true)
         XCTAssertTrue(failure.errorDescription?.contains("tailcat_pair_failed") ?? false)
         XCTAssertEqual(
-            ManagedPairingLinkAPIError.failed(code: "tailcat_agents_disabled", message: "全部助手已关闭").errorDescription,
-            "全部助手已关闭"
+            ManagedPairingLinkAPIError.failed(code: "tailcat_agents_disabled", message: "private detail").errorDescription,
+            PairingErrorMapper.localizedMessage(code: "no_enabled_assistant")
+        )
+        XCTAssertEqual(
+            ManagedPairingLinkAPIError.failed(code: "private value", message: "private detail").errorDescription,
+            PairingErrorMapper.safeFallbackCopy
         )
         // 鉴权失败与没有 code 的旧响应交回通用处理，凭据失效逻辑不变。
         XCTAssertNil(decode(401, #"{"code":"unauthorized","error":"x"}"#))
@@ -626,11 +631,13 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = await fixture.controller.prepareRoute(appStore: fixture.store)
         let usedFallback = await fixture.controller.useSavedRouteOnce(.tailscale, appStore: fixture.store)
         let recovered = await fixture.controller.recoverRouteFromForeground(appStore: fixture.store)
+        let refresh = await fixture.controller.refreshPathDiagnostic(appStore: fixture.store, reconnectIfNeeded: true)
         let startCallCount = await fixture.runtime.startCallCount()
 
         XCTAssertTrue(prepared)
         XCTAssertTrue(usedFallback)
         XCTAssertTrue(recovered)
+        XCTAssertNil(refresh)
         XCTAssertEqual(startCallCount, 1)
         XCTAssertEqual(fixture.controller.state, .usingTemporaryRoute(.tailscale))
         XCTAssertFalse(fixture.store.isTailcatExperimentModeEnabled)
@@ -729,10 +736,10 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         )
         defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
 
-        let first = Task { await fixture.controller.prepareRoute(appStore: fixture.store) }
+        let first = Task { await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true) }
         await fixture.runtime.waitForBlockedStart()
-        let second = Task { await fixture.controller.prepareRoute(appStore: fixture.store) }
-        await Task.yield()
+        let second = Task { await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true) }
+        await waitForTwoRoutePreparationWaiters(fixture.controller)
         await fixture.runtime.releaseBlockedStart()
 
         let firstResult = await first.value
@@ -740,10 +747,44 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         await fulfillment(of: [reported], timeout: 1)
         for _ in 0..<5 { await Task.yield() }
         let startCallCount = await fixture.runtime.startCallCount()
+        let activeEndpoint = await fixture.runtime.currentEndpoint()
+        XCTAssertEqual(activeEndpoint, "http://127.0.0.1:49152")
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, activeEndpoint)
         XCTAssertTrue(firstResult)
         XCTAssertTrue(secondResult)
         XCTAssertEqual(reporter.events.count, 1)
         XCTAssertEqual(startCallCount, 1)
+    }
+
+    func testCancellingOneStartupWaiterKeepsTheSharedTunnel() async throws {
+        let endpoint = "http://127.0.0.1:49152"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(endpoint)], blockedStartCall: 1, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let first = Task { await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true) }
+        await fixture.runtime.waitForBlockedStart()
+        let second = Task { await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true) }
+        await waitForTwoRoutePreparationWaiters(fixture.controller)
+        first.cancel()
+        await fixture.runtime.releaseBlockedStart()
+        let cancelled = await first.value
+        let connected = await second.value
+        XCTAssertFalse(cancelled)
+        XCTAssertTrue(connected)
+        let activeEndpoint = await fixture.runtime.currentEndpoint()
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(activeEndpoint, endpoint)
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, activeEndpoint)
+    }
+
+    private func waitForTwoRoutePreparationWaiters(_ controller: TailcatExperimentController) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.routePreparationWaiterCountForTesting != 2 {
+            guard ContinuousClock.now < deadline else { return XCTFail("第二个窗口应已加入同一次线路准备") }
+            await Task.yield()
+        }
     }
 
     func testManagedPairingRequiresCurrentManagedQRCodeBeforeStartingRuntime() async throws {
@@ -1003,6 +1044,11 @@ final class TailcatExperimentRoutingTests: XCTestCase {
     }
 
     func testCancelledPairingPreparationDiscardsPairEndpointAndRestoresRoute() async throws {
+        let loggingKey = AppDiagnosticsPolicy.detailedLoggingExpirationKey
+        let previousExpiration = UserDefaults.standard.object(forKey: loggingKey)
+        AppDiagnosticsPolicy.setDetailedLoggingEnabled(true)
+        defer { UserDefaults.standard.set(previousExpiration, forKey: loggingKey) }
+
         let fixture = try makeControllerFixture(
             startResults: [
                 .success("http://127.0.0.1:49152"),
@@ -1037,6 +1083,16 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertFalse(pairEndpointRemains)
         XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49154")
         XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
+
+        let exported = try await AppDiagnostics.exportData()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let events = try exported.split(separator: 0x0A).map {
+            try decoder.decode(AppDiagnosticEvent.self, from: Data($0))
+        }
+        let tunnel = try XCTUnwrap(events.last { $0.stage == .pairingTemporaryTunnel })
+        XCTAssertEqual(tunnel.result, .cancelled)
+        XCTAssertNotNil(tunnel.durationMilliseconds)
     }
 
     func testConnectedPrepareRouteDoesNotRestartProxy() async throws {
@@ -1938,6 +1994,269 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertTrue(fixture.controller.connectionFailures.map(\.stage).contains(.foregroundProbe))
     }
 
+    func testBackgroundDuringStartupDiscardsLateTunnelWithoutReportingFailure() async throws {
+        let endpoint = "http://127.0.0.1:49152"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(endpoint)], blockedStartCall: 1, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let prepare = Task { await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true) }
+        await fixture.runtime.waitForBlockedStart()
+        fixture.store.suspendCredentialsForBackground()
+        await fixture.runtime.releaseBlockedStart()
+        let ready = await prepare.value
+        XCTAssertFalse(ready)
+        XCTAssertNil(fixture.store.tailcatExperimentEndpoint)
+        XCTAssertTrue(fixture.controller.connectionFailures.isEmpty)
+        XCTAssertEqual(fixture.controller.state, .starting)
+    }
+
+    func testStartupRetriesTransientTunnelAndGatewayWithoutChangingRoute() async throws {
+        var probes = 0
+        let endpoint = "http://127.0.0.1:49152"
+        let fixture = try makeControllerFixture(
+            startResults: [.failure(.timedOut), .success(endpoint)], managedProfile: true,
+            routeProbe: { candidate, _, _ in
+                XCTAssertEqual(candidate, endpoint)
+                probes += 1
+                if probes == 1 { throw URLError(.timedOut) }
+            }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let ready = await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true)
+        let connected = await fixture.store.preflightConnection()
+
+        XCTAssertTrue(ready)
+        XCTAssertTrue(connected)
+        XCTAssertEqual(probes, 2)
+        XCTAssertEqual(fixture.store.connectionEndpoint, endpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testAutomaticPreflightWaitsForSavedTailcatWithoutProbingAnotherEndpoint() async throws {
+        var endpoints: [String] = []
+        let fixture = try makeControllerFixture(
+            startResults: [], managedProfile: true, routeProbe: { candidate, _, _ in endpoints.append(candidate) }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let initial = fixture.store.connectionStatus
+        let connected = await fixture.store.preflightConnection()
+        XCTAssertFalse(connected)
+        XCTAssertTrue(endpoints.isEmpty)
+        XCTAssertEqual(fixture.store.connectionStatus, initial)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testNetworkReturnStartsMissingTailcatRouteBeforeLoadingOfflineStartup() async throws {
+        let endpoint = "http://127.0.0.1:49152"
+        let fixture = try makeControllerFixture(startResults: [.success(endpoint)], managedProfile: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let project = makeProject(id: "tailcat-offline-startup")
+        let path = TestNetworkPathStatusSource(initialStatus: .unsatisfied)
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            projectsHandler: {
+                XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, endpoint)
+                return [project]
+            },
+            messagesResult: []
+        )
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client }, networkPathStatusSource: path
+        )
+        XCTAssertNil(fixture.store.tailcatExperimentEndpoint)
+        XCTAssertNil(sessions.loadedWorkspaceCatalogScope)
+
+        path.emit(.satisfied)
+        path.emit(.satisfied)
+        try await waitForNetworkReachability(.satisfied, store: sessions)
+        let recovery = try XCTUnwrap(sessions.networkRecoveryTask)
+        await recovery.value
+
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, endpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertEqual(sessions.loadedWorkspaceCatalogScope, fixture.store.activeHostScope)
+        XCTAssertNotNil(sessions.projectsByID[project.id])
+    }
+
+    func testNetworkReturnDuringFailedForegroundProbeReopensTailcatSession() async throws {
+        let firstEndpoint = "http://127.0.0.1:49152"
+        let restoredEndpoint = "http://127.0.0.1:49153"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(firstEndpoint), .failure(.startFailed), .success(restoredEndpoint)],
+            localEndpointProbe: { _ in false }, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        let project = makeProject(id: "tailcat-foreground")
+        let running = makeSession(id: "tailcat-running", projectID: project.id, title: "Running", status: "running", source: "codex")
+        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+        let path = TestNetworkPathStatusSource(initialStatus: .satisfied)
+        var sockets: [MockWebSocketClient] = []
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client },
+            webSocketFactory: {
+                XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, sockets.isEmpty ? firstEndpoint : restoredEndpoint)
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            },
+            networkPathStatusSource: path
+        )
+        sessions.selectedProjectID = project.id
+        await sessions.refreshAll()
+        sessions.takeOverSession(running)
+        await sessions.selectSession(running)
+        try XCTUnwrap(sockets.first).emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+
+        sessions.suspendForBackground()
+        path.emit(.unsatisfied)
+        try await waitForNetworkReachability(.unsatisfied, store: sessions)
+        let failedPathGeneration = sessions.networkPathGeneration
+        let foregroundReady = await fixture.controller.recoverRouteFromForeground(appStore: fixture.store)
+        XCTAssertFalse(foregroundReady)
+        XCTAssertNil(fixture.store.tailcatExperimentEndpoint)
+
+        // NWPath 已在线，但前台恢复尚未退出后台状态，这一帧不会直接启动重连。
+        path.emit(.satisfied)
+        try await waitForNetworkReachability(.satisfied, store: sessions)
+        XCTAssertNil(sessions.networkRecoveryTask)
+        await sessions.resumeFromForeground(failedTailcatPathGeneration: failedPathGeneration)
+        let recovery = try XCTUnwrap(sessions.networkRecoveryTask)
+        await recovery.value
+
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertEqual(starts, 3)
+        XCTAssertEqual(sockets.count, 2)
+        XCTAssertEqual(sockets.last?.connectedSessionIDs, [running.id])
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, restoredEndpoint)
+    }
+
+    func testRuntimeAvailabilityWaitsForTailcatRouteAfterFailedForegroundRecovery() async throws {
+        let originalEndpoint = "http://127.0.0.1:49152"
+        let restoredEndpoint = "http://127.0.0.1:49153"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(originalEndpoint), .failure(.startFailed), .success(restoredEndpoint)],
+            localEndpointProbe: { _ in false }, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let appStore = fixture.store
+        let ready = await fixture.controller.prepareRoute(appStore: appStore)
+        XCTAssertTrue(ready)
+        let project = makeProject(id: "runtime-foreground")
+        let client = MockSessionStoreClient(projects: [project], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        var configurationReads = 0
+        client.runtimeConfigurationRefreshHandler = { configurationReads += 1 }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        store.sidebarProjects = [project]
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        let failedPathGeneration = store.networkPathGeneration
+        let recoveredDuringResume = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertFalse(recoveredDuringResume)
+        await store.resumeFromForeground(failedTailcatPathGeneration: failedPathGeneration)
+        XCTAssertFalse(store.isAppInBackground)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertNil(appStore.tailcatExperimentEndpoint)
+
+        let waiting = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertFalse(waiting.canCheck)
+        let blocked = await store.checkRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        guard case .cancelledOrStale = blocked else { return XCTFail("Expected the check to wait for the route") }
+        await store.refreshWorkspaceRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        await store.refreshAppServerModelOptions(expectedHostScope: waiting.hostScope, refreshRuntimeCapabilities: false)
+        let blockedRetry = await store.retryRuntimeAvailability("deepseek")
+        XCTAssertFalse(blockedRetry)
+        XCTAssertEqual(configurationReads, 0)
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
+
+        var publishedGenerations: [Int] = []
+        let publication = appStore.$connectionGeneration.sink { publishedGenerations.append($0) }
+        defer { publication.cancel() }
+        let recovered = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(appStore.tailcatExperimentEndpoint, restoredEndpoint)
+        XCTAssertEqual(publishedGenerations.last, appStore.connectionGeneration)
+        XCTAssertGreaterThan(publishedGenerations.count, 1)
+
+        let eligible = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertEqual(eligible.hostScope, waiting.hostScope)
+        XCTAssertNotEqual(eligible, waiting, "Installing the route must restart the sheet task without manual retry")
+        XCTAssertTrue(eligible.canCheck)
+        let checked = await store.checkRuntimeAvailability(expectedHostScope: eligible.hostScope, now: Date())
+        guard case .checked(let observation) = checked else { return XCTFail("Expected a check against the restored route") }
+        XCTAssertEqual(configurationReads, 1)
+        XCTAssertEqual(store.runtimeAvailability(since: observation)["deepseek"], true)
+        await store.refreshAppServerModelOptions(expectedHostScope: eligible.hostScope, refreshRuntimeCapabilities: false)
+        XCTAssertEqual(client.modelOptionsCallCount, 1)
+    }
+
+    func testCredentialTerminationWinsOverLateSuccessfulStartupProbe() async throws {
+        let gate = TailcatLocalProbeGate()
+        let fixture = try makeControllerFixture(
+            startResults: [.success("http://127.0.0.1:49152")], managedProfile: true,
+            routeProbe: { _, _, _ in _ = await gate.probe() }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        _ = await fixture.controller.prepareRoute(appStore: fixture.store)
+        let probe = Task { await fixture.store.preflightConnection() }
+        await gate.waitForProbe()
+        fixture.store.markCredentialsInvalid()
+        await gate.finish(true)
+        let connected = await probe.value
+        XCTAssertFalse(connected)
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed(ConnectionTerminationStatus.credentialsInvalid.message))
+    }
+
+    func testStartupKeepsTerminalTunnelFailureAndDoesNotRetry() async throws {
+        let fixture = try makeControllerFixture(
+            startResults: [.failure(.startFailed), .success("http://127.0.0.1:49152")], managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let ready = await fixture.controller.prepareRoute(appStore: fixture.store, forStartup: true)
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertFalse(ready)
+        XCTAssertEqual(starts, 1)
+        guard case .failed = fixture.store.connectionStatus else { return XCTFail("启动错误须保留") }
+    }
+
+    func testLiveConnectionWinsOverLateTransientTailcatPreflightFailure() async throws {
+        let gate = TailcatLocalProbeGate()
+        var attempts = 0
+        let fixture = try makeControllerFixture(
+            startResults: [.success("http://127.0.0.1:49152")], managedProfile: true,
+            routeProbe: { _, _, _ in
+                attempts += 1
+                _ = await gate.probe()
+                throw URLError(.timedOut)
+            }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        _ = await fixture.controller.prepareRoute(appStore: fixture.store)
+        let probe = Task { await fixture.store.preflightConnection() }
+        await gate.waitForProbe()
+        fixture.store.markLiveConnectionEstablished()
+        await gate.finish(false)
+        let connected = await probe.value
+        XCTAssertTrue(connected)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertNil(fixture.store.lastError)
+        XCTAssertEqual(attempts, 1)
+    }
+
     func testPreflightFailureOnTailcatRouteIsRecorded() async throws {
         let fixture = try makeControllerFixture(
             startResults: [.success("http://127.0.0.1:49152")],
@@ -1993,6 +2312,143 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let noRoute = BridgedError(errorDescription: "connect: no route to host")
         XCTAssertEqual(TailcatConnectionFailure.Reason(error: noRoute), .network)
         XCTAssertEqual(TailcatConnectionFailure.Reason(error: BridgedError(errorDescription: "boom")), .unknown)
+    }
+
+    /// 连续 prepare（如从临时配对节点直接切到稳定节点）不得在中间白白重连旧稳定代理；
+    /// 若后续丢弃仍须能回滚到最初的旧稳定代理（#1190）。
+    func testRuntimeChainedPrepareTransitionsDirectlyWithoutRestoringOldRoute() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+            .success("http://127.0.0.1:49154"),
+            .success("http://127.0.0.1:49155"),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+
+        _ = try await runtime.start(address: "tailcat:old-stable", privateKey: "private-key")
+        _ = try await runtime.prepare(address: "tailcat:pair-node", privateKey: "private-key")
+        let stableEndpoint = try await runtime.prepare(address: "tailcat:new-stable", privateKey: "private-key")
+
+        let beforeDiscard = recorder.snapshot()
+        XCTAssertEqual(beforeDiscard.maximumActiveCount, 1)
+        XCTAssertEqual(
+            beforeDiscard.addresses,
+            ["tailcat:old-stable", "tailcat:pair-node", "tailcat:new-stable"],
+            "从临时配对节点切到稳定节点时不得中途恢复旧稳定代理"
+        )
+
+        let restored = try await runtime.discardPrepared(endpoint: stableEndpoint)
+        let afterDiscard = recorder.snapshot()
+        XCTAssertEqual(restored, "http://127.0.0.1:49155")
+        XCTAssertEqual(afterDiscard.maximumActiveCount, 1)
+        XCTAssertEqual(
+            afterDiscard.addresses,
+            ["tailcat:old-stable", "tailcat:pair-node", "tailcat:new-stable", "tailcat:old-stable"],
+            "整体配对失败丢弃新稳定节点时仍须恢复到最初的旧稳定代理"
+        )
+    }
+
+    func testDiscardingFirstPairingStableRouteLeavesRuntimeDisconnected() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+        _ = try await runtime.prepare(address: "tailcat:pair", privateKey: "private-key")
+        let stable = try await runtime.prepare(address: "tailcat:stable", privateKey: "private-key")
+
+        let restored = try await runtime.discardPrepared(endpoint: stable)
+        let current = await runtime.currentEndpoint()
+        XCTAssertNil(restored)
+        XCTAssertNil(current)
+        XCTAssertEqual(recorder.snapshot().addresses, ["tailcat:pair", "tailcat:stable"])
+    }
+
+    func testFailedFirstPairingStableStartLeavesRuntimeDisconnected() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .failure(.startFailed),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+        _ = try await runtime.prepare(address: "tailcat:pair", privateKey: "private-key")
+
+        await XCTAssertThrowsErrorAsync(
+            try await runtime.prepare(address: "tailcat:stable", privateKey: "private-key")
+        ) { error in
+            XCTAssertEqual(error as? TailcatRuntimeStubError, .startFailed)
+        }
+        let current = await runtime.currentEndpoint()
+        XCTAssertNil(current)
+        XCTAssertEqual(recorder.snapshot().addresses, ["tailcat:pair", "tailcat:stable"])
+    }
+
+    /// 已有 Tailcat 连接时重新扫码配对：领票后直接切到稳定节点，不再多启动一次旧稳定代理（#1190）。
+    func testRepairPairingSkipsRedundantOldRouteRestoreBetweenPairAndStable() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(body: #"{"endpoint":"http://127.0.0.1:8787","token":"repaired-token","tailcat_address":"tailcat:free-stable"}"#)
+        }
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"), // 原先已连接的旧稳定线路
+                .success("http://127.0.0.1:49153"), // 临时配对节点
+                .success("http://127.0.0.1:49154"), // 领票后直接切入的新稳定线路（不再重连旧线路）
+            ]
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        fixture.controller.setAddress("tailcat:old-stable")
+        let enabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(enabled)
+
+        let url = try XCTUnwrap(URL(string: Self.managedTailcatPairingURL + "&tailcat_free_pair_address=tailcat%3Afree-pair"))
+        let prepared = try await fixture.controller.preparePairingURL(
+            url,
+            appStore: fixture.store,
+            profileTarget: .currentOrNew(displayName: nil)
+        )
+
+        XCTAssertEqual(prepared.activeEndpoint, "http://127.0.0.1:49154")
+        let startCount = await fixture.runtime.startCallCount()
+        let addresses = await fixture.runtime.preparedAddresses()
+        XCTAssertEqual(startCount, 3, "原连接 1 次 + 临时配对 1 次 + 新稳定 1 次，不得出现第 4 次多余旧代理重连")
+        XCTAssertEqual(addresses, ["tailcat:free-pair", "tailcat:free-stable"])
+    }
+
+    /// 领票成功但返回缺失稳定地址时，必须关闭临时配对代理并恢复原稳定线路（#1190）。
+    func testPairingFailureAfterClaimRestoresOriginalStableRouteOnce() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(body: #"{"endpoint":"http://127.0.0.1:8787","token":"repaired-token","tailcat_address":""}"#)
+        }
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"), // 原稳定线路
+                .success("http://127.0.0.1:49153"), // 临时配对节点
+                .success("http://127.0.0.1:49154"), // 失败后恢复原稳定线路
+            ]
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        fixture.controller.setAddress("tailcat:old-stable")
+        let enabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(enabled)
+
+        let url = try XCTUnwrap(URL(string: Self.freeTailcatPairingURL))
+        await XCTAssertThrowsErrorAsync(
+            try await fixture.controller.preparePairingURL(
+                url,
+                appStore: fixture.store,
+                profileTarget: .currentOrNew(displayName: nil)
+            )
+        ) { error in
+            XCTAssertEqual(error as? PairingLinkError, .missingTailcatAddress)
+        }
+
+        let currentEndpoint = await fixture.runtime.currentEndpoint()
+        XCTAssertEqual(currentEndpoint, "http://127.0.0.1:49154")
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49154")
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
     }
 
 }

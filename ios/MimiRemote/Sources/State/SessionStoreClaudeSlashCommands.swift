@@ -9,9 +9,14 @@ extension SessionStore {
     func claudeSlashCommandCatalogKey(
         cwd: String?,
         runtimeProvider: String?,
-        sandboxMode: CodexAppServerSandboxMode
+        sandboxMode: CodexAppServerSandboxMode,
+        cwdMissing: Bool = false
     ) -> ClaudeSlashCommandCatalogKey? {
-        guard Self.normalizedRuntimeProvider(runtimeProvider) == "claude",
+        guard !cwdMissing else {
+            return nil
+        }
+        let normalized = Self.normalizedRuntimeProvider(runtimeProvider)
+        guard RuntimeFeatureSupport.supportsRuntimeSlashCommandCatalog(for: normalized),
               let cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines),
               !cwd.isEmpty
         else {
@@ -19,6 +24,7 @@ extension SessionStore {
         }
         return ClaudeSlashCommandCatalogKey(
             hostScope: appStore.activeHostScope,
+            runtimeProvider: normalized,
             cwd: cwd,
             fullAccess: sandboxMode == .dangerFullAccess
         )
@@ -49,7 +55,8 @@ extension SessionStore {
 
         let sandboxMode: CodexAppServerSandboxMode = key.fullAccess ? .dangerFullAccess : .workspaceWrite
         do {
-            let commands = try await clientFactory().claudeSlashCommands(
+            let commands = try await clientFactory().runtimeSlashCommands(
+                runtimeProvider: key.runtimeProvider,
                 cwd: key.cwd,
                 sandboxMode: sandboxMode,
                 forceReload: forceReload

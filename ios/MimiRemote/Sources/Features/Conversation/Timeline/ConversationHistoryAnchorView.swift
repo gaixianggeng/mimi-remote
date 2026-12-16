@@ -19,6 +19,7 @@ struct ConversationHistoryAnchorView: UIViewRepresentable {
 
     final class MarkerView: UIView {
         var bind: ((UIView) -> Void)?
+        var messageIDs: [UUID] = []
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -34,6 +35,10 @@ struct ConversationHistoryAnchorView: UIViewRepresentable {
 }
 
 private struct ConversationMediaLayoutWillChangeKey: EnvironmentKey {
+    static let defaultValue: @MainActor () -> Void = {}
+}
+
+private struct ConversationDeferredMediaKey: EnvironmentKey {
     static let defaultValue: @MainActor () -> Void = {}
 }
 
@@ -63,6 +68,11 @@ extension EnvironmentValues {
     var conversationMediaLayoutWillChange: @MainActor () -> Void {
         get { self[ConversationMediaLayoutWillChangeKey.self] }
         set { self[ConversationMediaLayoutWillChangeKey.self] = newValue }
+    }
+
+    var conversationDeferredMedia: @MainActor () -> Void {
+        get { self[ConversationDeferredMediaKey.self] }
+        set { self[ConversationDeferredMediaKey.self] = newValue }
     }
 
     var conversationTimelineIsScrolling: Bool {

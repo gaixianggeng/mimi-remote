@@ -82,6 +82,67 @@ final class MarkdownRenderingTests: XCTestCase {
         }
     }
 
+    func testAgyHTMLArtifactPresentationOnlyHidesStandaloneTagsWithVisibleCards() {
+        let text = """
+        <agent-embed src="file:///tmp/preview%20one.html"></agent-embed>
+
+        <agent-embed src="https://example.invalid/remote.html"></agent-embed>
+
+        <agent-embed src="file:///tmp/unlisted.html"></agent-embed>
+
+        <div>Ordinary HTML</div>
+
+        `<agent-embed src="file:///tmp/preview%20one.html"></agent-embed>`
+
+        ```html
+        <agent-embed src="file:///tmp/preview%20one.html"></agent-embed>
+        ```
+        """
+        let blocks = MarkdownParser.shared.parse(text).blocks
+        let files = Array(ConversationFileReferenceDetector.references(in: text).prefix(1))
+        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        XCTAssertEqual(artifact.paths, ["/tmp/preview one.html"])
+        XCTAssertEqual(artifact.blocks, Array(blocks.dropFirst()))
+        XCTAssertEqual(AgyHTMLArtifactPresentation(blocks: blocks, references: []).blocks, blocks)
+    }
+
+    func testAgyHTMLArtifactPresentationHidesAdjacentEmbedsButKeepsOtherHTML() {
+        let text = """
+        <agent-embed src="file:///tmp/first.html"></agent-embed>
+        <agent-embed src="file:///tmp/second.html"></agent-embed>
+        <div>Keep this HTML block</div>
+        <agent-embed src="file:///tmp/example.html"></agent-embed>
+        """
+        let blocks = MarkdownParser.shared.parse(text).blocks
+        let files = ConversationFileReferenceDetector.references(in: text)
+        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        XCTAssertEqual(artifact.paths, ["/tmp/first.html", "/tmp/second.html"])
+        guard let block = artifact.blocks.first, case .paragraph(let visible) = block.kind else {
+            return XCTFail("Expected plain HTML text")
+        }
+        XCTAssertTrue(visible.plain.hasPrefix("<div>Keep this HTML block</div>"))
+        XCTAssertTrue(visible.plain.contains("/tmp/example.html"))
+    }
+
+    func testAgyHTMLPreviewOnlyRewritesKnownRuntimeAndPlacesPolicyFirst() throws {
+        let html = """
+        <!doctype html>
+        <script defer src='\(AgyHTMLPreviewSource.scriptURL.absoluteString)'></script>
+        <script src="https://example.invalid/other.js"></script>
+        """
+        let source = try AgyHTMLPreviewSource(data: Data(html.utf8))
+        XCTAssertTrue(source.usesTailwind)
+        let prepared = String(decoding: source.document(themeCSS: ":root { --foreground: black; }"), as: UTF8.self)
+        XCTAssertTrue(prepared.contains("src='mimi-agy-preview://artifact/tailwind.js'"))
+        XCTAssertFalse(prepared.contains(AgyHTMLPreviewSource.scriptURL.absoluteString))
+        XCTAssertTrue(prepared.contains("https://example.invalid/other.js"))
+        XCTAssertTrue(prepared.contains("default-src 'none'"))
+        XCTAssertTrue(try XCTUnwrap(prepared.range(of: "Content-Security-Policy")).lowerBound
+            < XCTUnwrap(prepared.range(of: "<script")).lowerBound)
+        let ordinary = try AgyHTMLPreviewSource(data: Data("<p>Plain artifact</p>".utf8))
+        XCTAssertFalse(ordinary.usesTailwind)
+    }
+
     func testMarkdownParserBuildsGFMBlocks() {
         let result = MarkdownParser.shared.parse("""
         # 标题
@@ -495,6 +556,31 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertEqual(inline.plain, "参考 /tmp/screen.png 继续分析")
     }
 
+    func testFileReferenceGroupsPreserveInterleavedDocumentsAndImages() {
+        let paths = ["one.PNG", "two.jpg", "notes.md", "preview.html", "three.webp", "report.pdf"]
+        let references = paths.map { ConversationFileReference(path: "/project/\($0)", name: $0) }
+        let groups = FileReferenceGroup.ordered(references)
+
+        XCTAssertEqual(groups.map(\.containsImages), [true, false, true, false])
+        XCTAssertEqual(groups.map { $0.references.map(\.name) }, [
+            ["one.PNG", "two.jpg"], ["notes.md", "preview.html"], ["three.webp"], ["report.pdf"]
+        ])
+        XCTAssertEqual(groups.map(\.id), [references[0].id, references[2].id, references[4].id, references[5].id])
+        XCTAssertTrue(FileReferenceGroup.ordered([]).isEmpty)
+    }
+
+    func testDocumentReferenceSymbolsDistinguishFormatsAndPreserveUnknownFiles() {
+        let expected = [
+            "notes.md": "doc.text", "print.PDF": "doc.richtext", "data.csv": "tablecells",
+            "slides.pptx": "rectangle.on.rectangle", "preview.html": "globe",
+            "settings.yaml": "chevron.left.forwardslash.chevron.right", "bundle.zip": "doc.zipper",
+            "unknown.bin": "doc"
+        ]
+        for (name, symbol) in expected {
+            XCTAssertEqual(ConversationFileReference(path: "/project/\(name)", name: name).documentSymbol, symbol, name)
+        }
+    }
+
     func testImageReferenceDetectorOnlyReturnsImagePaths() {
         let references = ConversationFileReferenceDetector.imageReferences(in: """
         看 /repo/screen.png 和 /repo/report.pdf，再对比 file:///repo/nested/photo.webp。
@@ -794,12 +880,11 @@ final class MarkdownRenderingTests: XCTestCase {
     func testMarkdownStyleKeepsConversationTypographyReadableAndScaled() {
         let style = MarkdownStyle.make(role: .assistant, colorScheme: .light, fontScale: 1.2)
 
-        // 正文对齐 iOS .body 的 17pt 阅读档；行距与段间距同步上移，
-        // 段落边界仍要比行间距明显一档，否则长回复会糊成一整块。
-        XCTAssertEqual(style.blockSpacing, 12)
-        XCTAssertEqual(style.textLineSpacing, 5)
+        XCTAssertEqual(style.bodySize, 18)
+        XCTAssertEqual(style.blockSpacing, 16)
+        XCTAssertEqual(style.textLineSpacing, 6)
         XCTAssertGreaterThan(style.blockSpacing, style.textLineSpacing)
-        XCTAssertEqual(style.scaled(17), 20.4, accuracy: 0.001)
+        XCTAssertEqual(style.scaled(style.bodySize), 21.6, accuracy: 0.001)
     }
 
     func testStreamingMarkdownPerformanceStaysBoundedForLargeOpenBlocks() {

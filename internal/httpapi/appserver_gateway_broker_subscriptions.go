@@ -9,136 +9,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type brokerQueuedTurn struct {
-	clientID  string
-	requestID string
-}
-
 type brokerSubscriptionRelease struct {
 	id   string
 	done chan struct{}
 }
 
-// App 可能在任务已开始后才连接。resume 的权威状态补齐 turn/started 的缺席，
-// 请求发出到响应返回之间则复用 startingTurns 保活，防止再次提前关闭连接。
-func (b *codexGatewayBroker) observeResumedThread(frame *appServerGatewayFrame) bool {
-	if frame.ID == nil || frame.Method != "" || len(frame.Error) > 0 {
-		return false
-	}
-	var result struct {
-		Thread struct {
-			ID     string `json:"id"`
-			Status struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		} `json:"thread"`
-	}
-	if json.Unmarshal(frame.Result, &result) != nil || result.Thread.ID == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.startingTurns[result.Thread.ID] != gatewayRequestIDKey(frame.ID) {
-		return false
-	}
-	delete(b.startingTurns, result.Thread.ID)
-	if result.Thread.Status.Type == "active" {
-		b.activeTurns[result.Thread.ID] = struct{}{}
-	}
-	return true
-}
-
-func (b *codexGatewayBroker) trackQueuedTurn(frame *appServerGatewayFrame) func() {
-	var params struct {
-		ThreadID string `json:"threadId"`
-		ClientID string `json:"clientUserMessageId"`
-	}
-	if json.Unmarshal(frame.Params, &params) != nil || params.ThreadID == "" || params.ClientID == "" || frame.ID == nil {
-		return nil
-	}
-	entry := brokerQueuedTurn{clientID: params.ClientID, requestID: gatewayRequestIDKey(frame.ID)}
-	b.mu.Lock()
-	if b.queuedTurns == nil {
-		b.queuedTurns = map[string]brokerQueuedTurn{}
-	}
-	previous, existed := b.queuedTurns[params.ThreadID]
-	b.queuedTurns[params.ThreadID] = entry
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.queuedTurns[params.ThreadID] != entry {
-			return
-		}
-		if existed {
-			b.queuedTurns[params.ThreadID] = previous
-		} else {
-			delete(b.queuedTurns, params.ThreadID)
-		}
-	}
-}
-
-func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if frame.ID != nil {
-		if frame.Method == "" && len(frame.Error) > 0 {
-			for threadID, queued := range b.queuedTurns {
-				if queued.requestID == gatewayRequestIDKey(frame.ID) {
-					delete(b.queuedTurns, threadID)
-				}
-			}
-		}
-		return
-	}
-	var params struct {
-		ThreadID string `json:"threadId"`
-		Item     struct {
-			Type     string `json:"type"`
-			ClientID string `json:"clientId"`
-		} `json:"item"`
-		Turn struct {
-			Items []struct {
-				Type     string `json:"type"`
-				ClientID string `json:"clientId"`
-			} `json:"items"`
-		} `json:"turn"`
-	}
-	if json.Unmarshal(frame.Params, &params) != nil {
-		return
-	}
-	if frame.Method == "thread/closed" {
-		delete(b.queuedTurns, params.ThreadID)
-		return
-	}
-	queued, ok := b.queuedTurns[params.ThreadID]
-	if !ok {
-		return
-	}
-	// 入队 ACK 和上一轮的终态均不代表本条消息已开始；只有对应 userMessage
-	// 进入 turn 才能撤掉保活占位，避免连续两轮之间回收上游。
-	if (frame.Method == "item/started" || frame.Method == "item/completed") && params.Item.Type == "userMessage" && params.Item.ClientID == queued.clientID {
-		delete(b.queuedTurns, params.ThreadID)
-	}
-	if frame.Method == "turn/started" || frame.Method == "turn/completed" {
-		for _, item := range params.Turn.Items {
-			if item.Type == "userMessage" && item.ClientID == queued.clientID {
-				delete(b.queuedTurns, params.ThreadID)
-			}
-		}
-	}
-}
-
 // 调用方持有 b.mu。只读取任务标识，不缓存对话内容。
 func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool {
-	if _, ok := b.activeTurns[threadID]; ok {
+	if b.threadHasActiveTurnLocked(threadID) {
 		return true
 	}
-	if _, ok := b.startingTurns[threadID]; ok {
-		return true
+	for _, attempt := range b.startingTurns {
+		if attempt.threadID == threadID {
+			return true
+		}
 	}
-	if _, ok := b.queuedTurns[threadID]; ok {
-		return true
+	for key := range b.queuedTurns {
+		if key.threadID == threadID {
+			return true
+		}
 	}
 	for _, payload := range b.pending {
 		var frame appServerGatewayFrame
@@ -213,21 +102,32 @@ func (b *codexGatewayBroker) releaseIdleThreadSubscriptions() {
 	}
 	b.mu.Unlock()
 	for _, threadID := range threads {
-		release := &brokerSubscriptionRelease{id: "mimi-broker-unsubscribe-" + uuid.NewString(), done: make(chan struct{})}
-		b.mu.Lock()
-		// clientFrameMu 保证清理不会越过较新的 resume/queue 写入。
-		delete(b.deferredUnsubscribes, threadID)
-		if b.subscriptionReleases == nil {
-			b.subscriptionReleases = map[string]*brokerSubscriptionRelease{}
+		release := b.reserveDeferredSubscriptionRelease(threadID)
+		if release == nil {
+			continue
 		}
-		b.subscriptionReleases[threadID] = release
-		b.mu.Unlock()
 		payload, _ := json.Marshal(map[string]any{"id": release.id, "method": "thread/unsubscribe", "params": map[string]string{"threadId": threadID}})
 		if err := writeWebSocketFrame(b.upstream, &b.upstreamWriteMu, websocket.TextMessage, payload); err != nil {
 			b.close("broker_unsubscribe_write_failed")
 			return
 		}
 	}
+}
+
+func (b *codexGatewayBroker) reserveDeferredSubscriptionRelease(threadID string) *brokerSubscriptionRelease {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// clientFrameMu 串行客户端写入。上游事件和关闭仍可能在候选扫描后到达。
+	if _, deferred := b.deferredUnsubscribes[threadID]; b.closed || !deferred || b.threadNeedsSubscriptionLocked(threadID) {
+		return nil
+	}
+	release := &brokerSubscriptionRelease{id: "mimi-broker-unsubscribe-" + uuid.NewString(), done: make(chan struct{})}
+	delete(b.deferredUnsubscribes, threadID)
+	if b.subscriptionReleases == nil {
+		b.subscriptionReleases = map[string]*brokerSubscriptionRelease{}
+	}
+	b.subscriptionReleases[threadID] = release
+	return release
 }
 
 func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(payload []byte) bool {

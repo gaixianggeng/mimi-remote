@@ -5,7 +5,44 @@ import XCTest
 
 @MainActor
 final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChineseSnapshotTestCase {
+    func testAssistantPortraitThumbnailInDarkConversation() async throws {
+        let dependencies = makeDependencies()
+        let store = dependencies.sessionStore
+        let tokens = dependencies.themeStore.tokens(for: .dark)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 208)).image { context in
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 96, height: 208))
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 8, y: 12, width: 80, height: 184))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        let url = "data:image/png;base64,\(data.base64EncodedString())"
+        let source = ConversationImageSource.markdown(url)
+        let decoded = await DataURLImageDecoder.image(
+            from: url, cacheKey: source.id, profileID: store.mediaProfileScope,
+            maxPixelSize: ConversationImagePreview.thumbnailPixels
+        )
+        XCTAssertNotNil(decoded)
+        let preview = VStack(alignment: .leading, spacing: 10) {
+            ConversationImagePreview(
+                source: source, title: "截图",
+                style: .make(role: .assistant, colorScheme: .dark, tokens: tokens)
+            )
+            Text("下方的正文").foregroundStyle(tokens.conversationPrimaryText)
+        }
+        .padding(16)
+        .background(tokens.conversationCanvasBackground)
+        .environmentObject(store)
+        .environment(\.colorScheme, .dark)
+        assertSnapshot(
+            of: preview,
+            as: .image(precision: 0.995, layout: .fixed(width: 392, height: 300),
+                       traits: UITraitCollection(displayScale: 2))
+        )
+    }
+
     func testThreeLayerConversationAcrossLayouts() async throws {
+        pinSnapshotTimeZoneToShanghai()
         for (name, width, detailed, scheme) in [
             ("phone-default", 390.0, false, ColorScheme.light),
             ("phone-detailed-dark", 390.0, true, ColorScheme.dark),
@@ -13,7 +50,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         ] {
             try await assertStabilizedConversationSnapshot(
                 of: processConversation(width: width, detailed: detailed, scheme: scheme),
-                size: CGSize(width: width, height: 640), named: name
+                size: CGSize(width: width, height: 640), scheme: scheme, named: name
             )
         }
     }
@@ -21,10 +58,11 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     /// #779 / #537：运行中的过程步骤紧凑排列，思考行直接显示内容，成功与进行中不再写成文字；
     /// 实时状态行固定在本轮所有步骤之后，分组头只保留静态标题。
     func testRunningProcessStepsStayCompactAboveLiveStatus() async throws {
+        pinSnapshotTimeZoneToShanghai()
         for (name, scheme) in [("phone-dark", ColorScheme.dark), ("phone-light", ColorScheme.light)] {
             try await assertStabilizedConversationSnapshot(
                 of: runningClaudeConversation(width: 390, scheme: scheme),
-                size: CGSize(width: 390, height: 480), named: name
+                size: CGSize(width: 390, height: 480), scheme: scheme, named: name
             )
         }
     }
@@ -448,7 +486,32 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     }
 }
 
-private extension View {
+extension View {
+    /// 使用紧凑工作台的三段式顶栏和相同的安全区插入方式，包含第一条消息与顶栏的间距。
+    @ViewBuilder
+    func snapshotDetailHeader(width: CGFloat, theme: ThemeStore, floating: Bool, scheme: ColorScheme) -> some View {
+        if floating {
+            let tokens = theme.tokens(for: scheme)
+            let title = SessionNavigationTitleDisplayData(
+                title: "检查会话草稿", subtitle: "", showsStatus: false,
+                subtitleColor: tokens.tertiaryText,
+                subtitleFont: theme.uiFont(.caption2, weight: .medium),
+                accessibilityValue: "Mimi", workspaceIcon: .emoji("🐱")
+            )
+            self.environment(\.workbenchHasCompactTabBar, true)
+                .environment(\.workbenchUsesFloatingCapsuleHeader, true)
+                .toolbar(.hidden, for: .navigationBar)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    PhoneSessionFloatingCapsuleHeader(
+                        data: title, tokens: tokens, availableWidth: width,
+                        isMenuDisabled: false, onBack: {}
+                    ) { Button("刷新") {} }
+                }
+        } else {
+            self.navigationTitle("Mimi").navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
     /// PR Gate 的 iOS 26.2 静止时不画顶部滚动边缘虚化，本机 iOS 27.2 会画；时间线快照只比对
     /// 正文与行距，关掉顶部边缘效果，两个版本录出的基线才能互相通过。
     @ViewBuilder

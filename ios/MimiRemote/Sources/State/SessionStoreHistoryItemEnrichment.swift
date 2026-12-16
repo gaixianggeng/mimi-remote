@@ -45,6 +45,18 @@ struct HistoryItemEnrichmentState {
 
 @MainActor
 extension SessionStore {
+    func ingestMemberHistory(_ context: SessionContextSnapshot?, sessionID: SessionID, earlier: Bool) {
+        let page = contextStore.prepareHistory(context, parent: sessionID, earlier: earlier)
+        ingestHistoryContext(page, fallbackSessionID: sessionID)
+        if !earlier, let page {
+            if let session = sessionsByID[sessionID],
+               page.subagents.contains(where: { $0.parentThreadID == sessionID }) {
+                appStore.memberIndex.didRefreshMembers(in: session)
+            }
+            refreshHarnessMembers(for: page, fallbackSessionID: sessionID)
+        }
+    }
+
     func replaceHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {
         cancelHistoryItemEnrichment(sessionID: sessionID)
         appendHistoryItemEnrichment(page: page, sessionID: sessionID)
@@ -56,7 +68,7 @@ extension SessionStore {
         }
         if var state = historyItemEnrichmentBySessionID[sessionID],
            state.hostScope == appStore.activeHostScope {
-            let historyPageOrdinal = state.oldestHistoryPageOrdinal - 1
+            let historyPageOrdinal = min(state.oldestHistoryPageOrdinal - 1, contextStore.historyOrdinal(sessionID))
             let work = Self.historyItemEnrichmentWork(
                 page: page,
                 historyPageOrdinal: historyPageOrdinal
@@ -76,14 +88,15 @@ extension SessionStore {
             return
         }
 
-        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: 0)
+        let ordinal = contextStore.historyOrdinal(sessionID)
+        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: ordinal)
         historyItemEnrichmentBySessionID[sessionID] = HistoryItemEnrichmentState(
             token: UUID(),
             hostScope: appStore.activeHostScope,
             pending: work,
             inFlight: nil,
             queuedPageKeys: Set(work.map(\.pageKey)),
-            oldestHistoryPageOrdinal: 0,
+            oldestHistoryPageOrdinal: ordinal,
             task: nil
         )
         startHistoryItemEnrichment(sessionID: sessionID)
@@ -110,7 +123,7 @@ extension SessionStore {
     }
 
     private func startHistoryItemEnrichment(sessionID: SessionID) {
-        guard selectedSessionID == sessionID,
+        guard selectedSessionID == sessionID || (relatedSessionSocketID == sessionID && relatedSessionSocket != nil),
               var state = historyItemEnrichmentBySessionID[sessionID],
               state.hostScope == appStore.activeHostScope,
               state.task == nil,
@@ -225,6 +238,22 @@ extension SessionStore {
             historyItemEnrichmentBySessionID[sessionID] = state
             return
         }
+        if !page.subagents.isEmpty || page.plan != nil, state.hostScope == appStore.activeHostScope {
+            let position = MemberHistoryPosition(
+                page: work.historyPageOrdinal, turn: work.continuation.turnIndex, offset: work.continuation.itemOffset
+            )
+            var members = page.subagents
+            for index in members.indices {
+                members[index].historyPosition = position
+                members[index].isHistory = true
+            }
+            var delta = SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: members)
+            delta.progressChanges = [
+                TurnProgressUpdate(turnID: work.continuation.turnID, plan: page.plan, members: members,
+                                   isHistory: true, isSupplementalPlan: true)
+            ]
+            contextStore.upsert(delta, fallbackSessionID: sessionID)
+        }
         let turnID = work.continuation.turnID
         state.loadedItemIDsByTurnID[turnID, default: []].formUnion(page.itemIDs)
         if let continuation = page.continuation {
@@ -277,15 +306,15 @@ extension SessionStore {
         sessionID: SessionID,
         token: UUID
     ) async -> Bool {
-        guard work.retryCount < 3,
-              let failure = historyPolicyFailure(from: error) else {
-            return false
-        }
+        guard isCurrentHistoryItemEnrichment(sessionID: sessionID, token: token),
+              let failure = historyPolicyFailure(from: error) else { return false }
+        let delay = failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
+        recordGlobalHistoryCooldown(error, delay: delay)
+        guard work.retryCount < 3 else { return false }
         var continuation = work.continuation
         if failure.reason == "history_response_too_large", continuation.pageLimit > 1 {
             continuation = continuation.withPageLimit(Self.nextHistoryItemPageLimit(below: continuation.pageLimit))
         } else if failure.reason == "history_budget_limited" {
-            let delay = failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
             try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled else {
                 return false

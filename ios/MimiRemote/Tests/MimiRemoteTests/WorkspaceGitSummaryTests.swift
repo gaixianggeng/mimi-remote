@@ -201,4 +201,116 @@ final class WorkspaceGitSummaryTests: XCTestCase {
         XCTAssertEqual(client.requestedGitStatusPaths, [project.path])
         XCTAssertEqual(store.gitStatusByPath[project.path]?.head, "new-head")
     }
+
+    func testNonGitRepositoryEmptyStateCopyMatchesD5SpecInChineseAndEnglish() {
+        XCTAssertEqual(
+            DiffPanelView.nonGitRepositoryEmptyStateText(language: .simplifiedChinese),
+            "这个目录不是 Git 仓库。"
+        )
+        XCTAssertEqual(
+            DiffPanelView.nonGitRepositoryEmptyStateText(language: .english),
+            "This folder isn’t a Git repository."
+        )
+    }
+
+    func testOnDemandGitInspectionCoversRepositoryNonRepositoryFailureAndHostSwitch() async {
+        let repoPath = "/tmp/d5-git-repo"
+        let nonRepoPath = "/tmp/d5-plain-folder"
+        let failedPath = "/tmp/d5-failed-folder"
+
+        let repoStatus = GitStatusResponse(
+            path: repoPath,
+            isRepository: true,
+            branch: "main",
+            head: "repo-head-a",
+            statusText: " M README.md",
+            diffStat: nil,
+            unstagedDiff: nil,
+            stagedDiff: nil,
+            files: [],
+            truncated: false,
+            truncatedNote: nil
+        )
+        let nonRepoStatus = GitStatusResponse(
+            path: nonRepoPath,
+            isRepository: false,
+            branch: nil,
+            head: nil,
+            statusText: nil,
+            diffStat: nil,
+            unstagedDiff: nil,
+            stagedDiff: nil,
+            files: [],
+            truncated: false,
+            truncatedNote: nil
+        )
+        let hostBRepoStatus = GitStatusResponse(
+            path: repoPath,
+            isRepository: true,
+            branch: "release",
+            head: "repo-head-b",
+            statusText: "",
+            diffStat: nil,
+            unstagedDiff: nil,
+            stagedDiff: nil,
+            files: [],
+            truncated: false,
+            truncatedNote: nil
+        )
+
+        let hostAClient = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            gitStatusResults: [
+                repoPath: .success(repoStatus),
+                nonRepoPath: .success(nonRepoStatus),
+                failedPath: .failure(URLError(.timedOut))
+            ]
+        )
+        let hostBClient = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            gitStatusResults: [
+                repoPath: .success(hostBRepoStatus)
+            ]
+        )
+
+        var activeClient = hostAClient
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { activeClient }
+        )
+
+        // 1. 正常 Git 仓库按需探测
+        await store.refreshGitStatus(path: repoPath)
+        XCTAssertEqual(store.gitStatus(for: repoPath)?.isRepository, true)
+        XCTAssertEqual(store.gitStatus(for: repoPath)?.branch, "main")
+        XCTAssertNil(store.gitStatusError(for: repoPath))
+
+        // 2. 非 Git 目录按需探测返回 isRepository == false，无报错并展示 D5 空态
+        await store.refreshGitStatus(path: nonRepoPath)
+        XCTAssertEqual(store.gitStatus(for: nonRepoPath)?.isRepository, false)
+        XCTAssertNil(store.gitStatusError(for: nonRepoPath))
+
+        // 3. 请求失败展示错误且不污染已有目录状态
+        await store.refreshGitStatus(path: failedPath)
+        XCTAssertNil(store.gitStatus(for: failedPath))
+        XCTAssertNotNil(store.gitStatusError(for: failedPath))
+        XCTAssertEqual(store.gitStatus(for: repoPath)?.head, "repo-head-a")
+
+        // 4. Host 切换清理旧主机状态，并按需拉取新主机同路径状态
+        activeClient = hostBClient
+        store.clearConnectionData()
+        XCTAssertNil(store.gitStatus(for: repoPath))
+        XCTAssertNil(store.gitStatus(for: nonRepoPath))
+        XCTAssertNil(store.gitStatusError(for: failedPath))
+
+        await store.refreshGitStatus(path: repoPath)
+        XCTAssertEqual(store.gitStatus(for: repoPath)?.branch, "release")
+        XCTAssertEqual(store.gitStatus(for: repoPath)?.head, "repo-head-b")
+        XCTAssertEqual(hostBClient.requestedGitStatusPaths, [repoPath])
+    }
 }

@@ -531,6 +531,171 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         XCTAssertNil(storeKitSessions)
     }
 
+    func testRedeemingReplacementDuringManagementSessionCreationDoesNotPoisonCacheOrCrossGrant() async throws {
+        let entitlementAPI = MIM260EntitlementAPIFake(grant: grant)
+        let grantA = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "beta-entitlement-a",
+                productID: ManagedConnectionProductID.betaRedemption,
+                status: .active,
+                expiresAt: now.addingTimeInterval(3_600)
+            ),
+            token: "beta-entitlement-token-a-long-enough",
+            tokenExpiresAt: now.addingTimeInterval(900)
+        )
+        let grantB = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "beta-entitlement-b",
+                productID: ManagedConnectionProductID.betaRedemption,
+                status: .active,
+                expiresAt: now.addingTimeInterval(3_600)
+            ),
+            token: "beta-entitlement-token-b-long-enough",
+            tokenExpiresAt: now.addingTimeInterval(900)
+        )
+        await entitlementAPI.setRedemptionGrant(grantA)
+        let entitlementStore = ManagedConnectionEntitlementStore(
+            storeKit: MIM260StoreKitFake(evidence: Self.evidence),
+            entitlementAPI: entitlementAPI,
+            redemptionCodes: InMemoryManagedConnectionRedemptionCodeStore(),
+            now: { self.now }
+        )
+        await entitlementStore.redeem(code: "MIMI-AAAA-AAAA-AAAA-AAAA")
+        let api = MIM260DeviceAPIFake(now: now)
+        await api.useCodeScopedRedemptionTokens()
+        await api.blockNextRedemptionSession()
+        let store = ManagedConnectionDeviceStore(
+            entitlementStore: entitlementStore,
+            api: api,
+            identityStore: MIM260IdentityFake(
+                identity: ManagedConnectionMobileIdentity(
+                    installationID: "10000000-0000-4000-8000-000000000001",
+                    deviceToken: Self.token(byte: 3),
+                    registeredDeviceID: nil
+                )
+            ),
+            now: { self.now },
+            makeUUID: { UUID(uuidString: "30000000-0000-4000-8000-000000000002")! },
+            makeToken: { Self.token(byte: 4) }
+        )
+
+        let refreshA = Task { await store.refreshDevices() }
+        await api.waitForBlockedRedemptionSession()
+
+        // 在 A 签发管理会话的 await 窗口内，用户兑换了新码 B。
+        await entitlementAPI.setRedemptionGrant(grantB)
+        await entitlementStore.redeem(code: "MIMI-BBBB-BBBB-BBBB-BBBB")
+        await api.releaseBlockedRedemptionSession()
+        await refreshA.value
+
+        // A 的请求应因权益变更中止，不发出跨权益列表请求，也不把 A 的管理 token 写进缓存。
+        let tokensAfterA = await api.listManagementTokens
+        XCTAssertTrue(tokensAfterA.isEmpty, "旧权益签发返回后不得继续发请求，实际：\(tokensAfterA)")
+        XCTAssertNil(store.errorMessage)
+
+        // 新权益 B 发起刷新必须签发并使用 B 自己的管理 token，不能命中被 A 污染的缓存。
+        await store.refreshDevices()
+        let tokensAfterB = await api.listManagementTokens
+        XCTAssertEqual(tokensAfterB, ["redemption-token-MIMI-BBBB-BBBB-BBBB-BBBB"])
+    }
+
+    func testUnauthorizedRetryDoesNotCrossIntoReplacementEntitlement() async throws {
+        let entitlementAPI = MIM260EntitlementAPIFake(grant: grant)
+        let grantA = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "beta-entitlement-a",
+                productID: ManagedConnectionProductID.betaRedemption,
+                status: .active,
+                expiresAt: now.addingTimeInterval(3_600)
+            ),
+            token: "beta-entitlement-token-a-long-enough",
+            tokenExpiresAt: now.addingTimeInterval(900)
+        )
+        let grantB = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "beta-entitlement-b",
+                productID: ManagedConnectionProductID.betaRedemption,
+                status: .active,
+                expiresAt: now.addingTimeInterval(3_600)
+            ),
+            token: "beta-entitlement-token-b-long-enough",
+            tokenExpiresAt: now.addingTimeInterval(900)
+        )
+        await entitlementAPI.setRedemptionGrant(grantA)
+        let entitlementStore = ManagedConnectionEntitlementStore(
+            storeKit: MIM260StoreKitFake(evidence: Self.evidence),
+            entitlementAPI: entitlementAPI,
+            redemptionCodes: InMemoryManagedConnectionRedemptionCodeStore(),
+            now: { self.now }
+        )
+        await entitlementStore.redeem(code: "MIMI-AAAA-AAAA-AAAA-AAAA")
+        let api = MIM260DeviceAPIFake(now: now)
+        await api.useCodeScopedRedemptionTokens()
+        let targetDevice = ManagedConnectionDevice(id: "other-mac", deviceType: .mac, createdAt: now)
+        await api.setDevices([targetDevice])
+        await api.setRemovalFailures([
+            ManagedConnectionDeviceAPIError.rejected(code: "unauthorized", deviceType: nil, limit: nil)
+        ])
+        await api.blockNextRemove()
+        let store = ManagedConnectionDeviceStore(
+            entitlementStore: entitlementStore,
+            api: api,
+            identityStore: MIM260IdentityFake(
+                identity: ManagedConnectionMobileIdentity(
+                    installationID: "10000000-0000-4000-8000-000000000001",
+                    deviceToken: Self.token(byte: 3),
+                    registeredDeviceID: nil
+                )
+            ),
+            now: { self.now },
+            makeUUID: { UUID(uuidString: "30000000-0000-4000-8000-000000000002")! },
+            makeToken: { Self.token(byte: 4) }
+        )
+
+        let removeTask = Task { await store.removeDevice(targetDevice) }
+        await api.waitForBlockedRemove()
+        // 首次 DELETE 尚未返回 401 时，用户已切换到新权益 B。
+        await entitlementAPI.setRedemptionGrant(grantB)
+        await entitlementStore.redeem(code: "MIMI-BBBB-BBBB-BBBB-BBBB")
+        await api.releaseBlockedRemove()
+        await removeTask.value
+
+        let removeTokens = await api.removeManagementTokens
+        let removedIDs = await api.removedDeviceIDs
+        XCTAssertEqual(
+            removeTokens,
+            ["redemption-token-MIMI-AAAA-AAAA-AAAA-AAAA"],
+            "401 重试不得跨到新权益 B 再次发起删除"
+        )
+        XCTAssertTrue(removedIDs.isEmpty)
+    }
+
+    func testInFlightDeviceListDoesNotRevokeDeviceRegisteredDuringRefresh() async throws {
+        let fixture = await makeFixture()
+        // 刷新开始时本机尚未登记，服务端列表为空。
+        await fixture.api.setDevices([])
+        await fixture.api.blockNextDeviceList()
+
+        let refreshTask = Task { await fixture.store.refreshDevices() }
+        await fixture.api.waitForBlockedDeviceList()
+
+        // 列表请求在途期间，本机完成托管配对登记，获得新设备 ID。
+        _ = try await fixture.store.authorizeManagedPairing(
+            macInstallationID: "20000000-0000-4000-8000-000000000001",
+            macTailcatPublicKey: "nodekey:mac",
+            pairingMacTailcatPublicKey: "nodekey:pair-mac",
+            mobileTailcatPublicKey: "nodekey:mobile"
+        )
+        XCTAssertEqual(fixture.identity.registeredDeviceID, "mobile-device-id")
+
+        // 旧列表返回空数组，不能把在途期间刚登记成功的本机凭证轮换撤销。
+        await fixture.api.releaseBlockedDeviceList()
+        await refreshTask.value
+
+        XCTAssertEqual(fixture.identity.registeredDeviceID, "mobile-device-id")
+        XCTAssertTrue(fixture.identity.rotatedDeviceIDs.isEmpty, "旧列表快照不得撤销并发新登记的设备")
+    }
+
     private func makeFixture() async -> (
         store: ManagedConnectionDeviceStore,
         api: MIM260DeviceAPIFake,
@@ -733,6 +898,13 @@ private actor MIM260DeviceAPIFake: ManagedConnectionDeviceAPIClient {
     private var shouldBlockNextList = false
     private var blockedListContinuation: CheckedContinuation<Void, Never>?
     private var blockedListWaiters: [CheckedContinuation<Void, Never>] = []
+    private var distinctRedemptionTokens = false
+    private var shouldBlockNextRedemptionSession = false
+    private var blockedRedemptionContinuation: CheckedContinuation<Void, Never>?
+    private var blockedRedemptionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var shouldBlockNextRemove = false
+    private var blockedRemoveContinuation: CheckedContinuation<Void, Never>?
+    private var blockedRemoveWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(now: Date) {
         self.now = now
@@ -792,6 +964,50 @@ private actor MIM260DeviceAPIFake: ManagedConnectionDeviceAPIClient {
     func releaseBlockedDeviceList() {
         blockedListContinuation?.resume()
         blockedListContinuation = nil
+    }
+
+    func useCodeScopedRedemptionTokens() {
+        distinctRedemptionTokens = true
+    }
+
+    func blockNextRedemptionSession() {
+        shouldBlockNextRedemptionSession = true
+    }
+
+    func waitForBlockedRedemptionSession() async {
+        guard blockedRedemptionContinuation == nil else { return }
+        await withCheckedContinuation { continuation in
+            guard blockedRedemptionContinuation == nil else {
+                continuation.resume()
+                return
+            }
+            blockedRedemptionWaiters.append(continuation)
+        }
+    }
+
+    func releaseBlockedRedemptionSession() {
+        blockedRedemptionContinuation?.resume()
+        blockedRedemptionContinuation = nil
+    }
+
+    func blockNextRemove() {
+        shouldBlockNextRemove = true
+    }
+
+    func waitForBlockedRemove() async {
+        guard blockedRemoveContinuation == nil else { return }
+        await withCheckedContinuation { continuation in
+            guard blockedRemoveContinuation == nil else {
+                continuation.resume()
+                return
+            }
+            blockedRemoveWaiters.append(continuation)
+        }
+    }
+
+    func releaseBlockedRemove() {
+        blockedRemoveContinuation?.resume()
+        blockedRemoveContinuation = nil
     }
 
     func registerMobileDevice(
@@ -859,8 +1075,19 @@ private actor MIM260DeviceAPIFake: ManagedConnectionDeviceAPIClient {
 
     func createManagementSession(redemptionCode: String) async throws -> ManagedConnectionManagementSession {
         redemptionManagementCodes.append(redemptionCode)
+        if shouldBlockNextRedemptionSession {
+            shouldBlockNextRedemptionSession = false
+            blockedRedemptionWaiters.forEach { $0.resume() }
+            blockedRedemptionWaiters.removeAll()
+            await withCheckedContinuation { continuation in
+                blockedRedemptionContinuation = continuation
+            }
+        }
+        let token = distinctRedemptionTokens
+            ? "redemption-token-\(redemptionCode)"
+            : "redemption-management-token-that-is-long-enough"
         return ManagedConnectionManagementSession(
-            token: "redemption-management-token-that-is-long-enough",
+            token: token,
             expiresAt: now.addingTimeInterval(600)
         )
     }
@@ -883,6 +1110,14 @@ private actor MIM260DeviceAPIFake: ManagedConnectionDeviceAPIClient {
 
     func removeDevice(id: String, managementToken: String) async throws {
         removeManagementTokens.append(managementToken)
+        if shouldBlockNextRemove {
+            shouldBlockNextRemove = false
+            blockedRemoveWaiters.forEach { $0.resume() }
+            blockedRemoveWaiters.removeAll()
+            await withCheckedContinuation { continuation in
+                blockedRemoveContinuation = continuation
+            }
+        }
         if !removalFailures.isEmpty, let failure = removalFailures.removeFirst() {
             throw failure
         }

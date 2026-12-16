@@ -17,14 +17,18 @@ final class ConversationTimelineSourceTracker {
         )
     }
 
-    func record(_ reasons: ConversationTimelineChangeReasons, for scope: ScopedSessionID) {
+    func record(
+        _ reasons: ConversationTimelineChangeReasons,
+        for scope: ScopedSessionID,
+        extendsStreamingTail: Bool = false
+    ) {
         guard !reasons.isEmpty else { return }
         revision &+= 1
         var versions = versionsBySessionID[scope] ?? .init()
         if versions.lifetime == 0 {
             versions.lifetime = revision
         }
-        versions.record(reasons, revision: revision)
+        versions.record(reasons, revision: revision, extendsStreamingTail: extendsStreamingTail)
         versionsBySessionID[scope] = versions
     }
 

@@ -15,6 +15,7 @@ enum UserFacingErrorCategory: String, Equatable, Sendable {
     /// 链路断开且已经在自动重连：这是进行中的状态，不是需要用户处理的错误。
     case reconnecting
     case timedOut
+    case sessionListUnavailable
     case authenticationExpired
     case permissionDenied
     /// 电脑端版本过旧或当前通道不支持这项操作。
@@ -90,11 +91,27 @@ struct UserFacingError: Equatable, Sendable {
 extension UserFacingError {
     init(_ error: Error, context: UserFacingErrorContext = .general) {
         let rawDescription = error.localizedDescription
+        if let pairingError = error as? PairingOnboardingAPIError {
+            self.init(
+                category: Self.category(for: pairingError),
+                message: pairingError.userFacingMessage,
+                technicalDetail: nil
+            )
+            return
+        }
         if case AgentAPIError.server(404, _) = error, context != .general {
             let key = context == .historyMedia
                 ? "ui.the_historical_image_cache_has_expired_please_refresh"
                 : "ui.the_historical_output_cache_has_expired_please_refresh"
             self.init(category: .notFound, message: L10n.text(key), technicalDetail: rawDescription)
+            return
+        }
+        if case CodexAppServerSessionRuntimeError.channelUnavailable(let diagnostic) = error {
+            self.init(category: .described, message: diagnostic.localizedMessage, technicalDetail: diagnostic.lastProbeError)
+            return
+        }
+        if let structured = Self.structuredAppServerReason(in: error) {
+            self.init(category: .described, message: structured, technicalDetail: rawDescription)
             return
         }
         if let reason = Self.readableServerReason(in: error) {
@@ -193,6 +210,8 @@ extension UserFacingError {
             return L10n.text("ui.error_reconnecting")
         case .timedOut:
             return L10n.text("ui.error_timed_out")
+        case .sessionListUnavailable:
+            return L10n.text("ui.error_session_list_unavailable")
         case .authenticationExpired:
             return ConnectionTerminationStatus.credentialsInvalid.message
         case .permissionDenied:
@@ -245,11 +264,17 @@ extension UserFacingError {
 
     /// nil 表示该错误自带的描述已经是用户文案（配置错误、业务说明等），交给字符串兜底判断。
     static func category(for error: Error) -> UserFacingErrorCategory? {
+        if let pairingError = error as? PairingOnboardingAPIError {
+            return category(for: pairingError)
+        }
         if let urlError = error as? URLError {
             return category(forURLErrorCode: urlError.code)
         }
         if error is DecodingError {
             return .invalidResponse
+        }
+        if case CodexAppServerSessionRuntimeError.forkResultUnconfirmed = error {
+            return .outcomeUnknown
         }
         if let apiError = error as? AgentAPIError {
             switch apiError {
@@ -269,6 +294,8 @@ extension UserFacingError {
                 return .connectionLost
             case .duplicateRequestID:
                 return .unknown
+            case .timeout("thread/list", _), .outcomeUnknown("thread/list", _, _):
+                return .sessionListUnavailable
             case .timeout:
                 return .timedOut
             case .outcomeUnknown:
@@ -303,6 +330,28 @@ extension UserFacingError {
             return category(forURLErrorCode: URLError.Code(rawValue: nsError.code))
         }
         return nil
+    }
+
+    private static func category(for pairingError: PairingOnboardingAPIError) -> UserFacingErrorCategory {
+        // 401 短票失败与配对协商错误绝不归类为已保存主机凭据失效（.authenticationExpired）。
+        switch pairingError.code {
+        case "pair_ticket_expired", "pair_ticket_invalid", "pair_clock_skew",
+             "workspace_confirmation_required", "pair_managed_grant_conflict",
+             "pair_managed_entitlement_required", "invalid_request":
+            return .rejected
+        case "pair_local_forbidden":
+            return .permissionDenied
+        case "pair_host_unreachable", "tailcat_relay_unreachable":
+            return .hostUnreachable
+        case "probe_timeout", "command_timeout":
+            return .timedOut
+        case "tailcat_busy":
+            return .hostError
+        case "no_enabled_assistant", "pair_token_mismatch", "internal_error", "embedded_binary_missing":
+            return .described
+        default:
+            return .described
+        }
     }
 
     static func category(forHTTPStatus status: Int) -> UserFacingErrorCategory {
@@ -406,6 +455,44 @@ extension UserFacingError {
     }
 
     // MARK: - 电脑端可读原因
+
+    /// 识别 app-server / 适配器结构化认证与通道状态错误（如 B11 未登录），
+    /// 避免落入通用 hostError 并误导用户点击「重新连接」。
+    private static func structuredAppServerReason(in error: Error) -> String? {
+        let appServerError: CodexAppServerError
+        switch error {
+        case CodexAppServerConnectionError.appServer(let err):
+            appServerError = err
+        case let err as CodexAppServerError:
+            appServerError = err
+        default:
+            return nil
+        }
+        let data = appServerError.data?.objectValue
+        let code = data?["code"]?.stringValue?.lowercased()
+        let bridgeStatus = data?["bridgeStatus"]?.stringValue?.lowercased()
+        let loweredMessage = appServerError.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if code == "agy_authentication_required" || bridgeStatus == "agy_signed_out" {
+            return L10n.text("ui.runtime_diagnostic_agy_signed_out_message")
+        }
+        if let bridgeStatus, ["agy_unsupported", "agy_missing", "claude_unsupported"].contains(bridgeStatus) {
+            let cliVersion = data?["cliVersion"]?.stringValue
+            let minimumCLIVersion = data?["minimumCLIVersion"]?.stringValue ?? data?["minimumVersion"]?.stringValue
+            let diagnostic = RuntimeChannelDiagnostic(
+                provider: bridgeStatus.hasPrefix("claude") ? "claude" : "agy",
+                status: bridgeStatus,
+                cliVersion: cliVersion,
+                minimumCLIVersion: minimumCLIVersion,
+                lastProbeError: appServerError.message,
+                fix: data?["fix"]?.stringValue
+            )
+            return diagnostic.localizedMessage
+        }
+        if loweredMessage.contains("authentication required") {
+            return L10n.text("ui.error_runtime_authentication_required")
+        }
+        return nil
+    }
 
     /// 可以直接展示给用户的电脑端原因。只收白名单内的类别（模型账号登录态等需要用户在电脑上
     /// 处理的事），并排除协议细节和 HTTP 通用短语；其余原因仍只进详情。

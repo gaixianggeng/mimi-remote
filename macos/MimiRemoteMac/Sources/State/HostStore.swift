@@ -2,15 +2,39 @@ import AppKit
 import Foundation
 import Observation
 
+enum MacSettingsSection: String, Equatable, Hashable, Sendable {
+    case assistants
+    case connections
+    case fileAccess
+}
+
+enum DiagnosticsFocus: Equatable, Hashable, Sendable {
+    case overview
+    case hostRecovery
+}
+
 @MainActor
 @Observable
 final class HostStore {
-    private(set) var lifecycle: HostLifecycleState = .loading
-    private(set) var owner: ServiceOwner = .none
-    private(set) var status: AgentStatus?
-    private(set) var doctor: AgentDoctorResults?
-    private(set) var pairing: PairingInfo?
-    private(set) var pairingNetwork: PairingNetwork = .tailscale
+    let workspace = WorkspaceState()
+    var lifecycle: HostLifecycleState = .loading {
+        didSet {
+            // 重启期间会暂时没有登记。此前发出的观察不能把这次换代当成服务已停止。
+            if lifecycle == .starting, oldValue != .starting {
+                invalidateInFlightObservations()
+            }
+        }
+    }
+    var owner: ServiceOwner = .none {
+        didSet {
+            guard owner != oldValue else { return }
+            invalidateInFlightObservations()
+        }
+    }
+    var status: AgentStatus?
+    var doctor: AgentDoctorResults?
+    var pairing: PairingInfo?
+    var pairingNetwork: PairingNetwork = .tailscale
     private(set) var recentLogs: [String] = []
     private(set) var diagnosticsStatus: AgentDiagnosticsStatus?
     private(set) var diagnosticsStatusError: String?
@@ -29,35 +53,53 @@ final class HostStore {
     private(set) var isRefreshingStatus = false
     private(set) var homebrewLoaded = false
     private(set) var launchesAtLogin = false
-    private(set) var claudeConfiguration: ClaudeConfigurationResult?
+    var claudeConfiguration: ClaudeConfigurationResult?
     var claudeTurnHintsConfiguration: ClaudeTurnHintsConfigurationResult?
     var isUpdatingClaude = false
     var claudeError: String?
-    private(set) var deepSeekConfiguration: DeepSeekConfigurationResult?
-    private(set) var isUpdatingDeepSeek = false
-    private(set) var deepSeekError: String?
-    private(set) var tailcatStatus: TailcatStatus?
-    private(set) var isUpdatingTailcat = false
-    private(set) var tailcatError: String?
-    private(set) var tailcatNotice: String?
-    private(set) var isUpdatingLAN = false
-    private(set) var lanError: String?
-    private(set) var codexError: String?
+    var agyConfiguration: AgyConfigurationResult?
+    var isUpdatingAgy = false
+    var agyError: String?
+    var deepSeekConfiguration: DeepSeekConfigurationResult?
+    var isUpdatingDeepSeek = false
+    var deepSeekError: String?
+    var tailcatStatus: TailcatStatus?
+    var isUpdatingTailcat = false
+    var tailcatError: String?
+    var tailcatNotice: String?
+    var isUpdatingLAN = false
+    var lanError: String?
+    var codexError: String?
     private(set) var codexSessionRepairNotice: String?
-    private(set) var networkError: String?
-    private(set) var networkErrorModule: HostModuleID?
-    private(set) var updatingModule: HostModuleID?
+    var networkError: String?
+    var networkErrorModule: HostModuleID?
+    var updatingModule: HostModuleID?
     private(set) var photosAccess: PhotosAccessState = .notDetermined
     /// 启动阶段的补充说明，例如覆盖安装后正在重新登记后台服务。只在
     /// `.starting` 期间有值，进入其它生命周期状态时清空。
     private(set) var startingDetail: String?
+    /// 非阻断的主应用登录项提示；与阻断性错误 `lastError` 拆分，避免挡住配对出码。
+    var loginItemWarning: String?
     var lastError: String?
-    @ObservationIgnored private var pairingRefreshGeneration = 0
-    @ObservationIgnored private var tailcatStatusRequestSequence: UInt64 = 0
+    /// 向导未完成期间保持为 true，防止 setup/启动失败提前切出向导把用户困在概览页。
+    private(set) var isOnboardingInProgress = false
+    /// 跨窗口受控路由落点：`open_settings(assistants)`、`open_settings(managed_connection)`、
+    /// `open_settings(host_recovery)` 及菜单栏通道快捷入口。
+    var requestedSettingsSection: MacSettingsSection?
+    var requestedDiagnosticsFocus: DiagnosticsFocus?
+    var preferredPairingTransport: OnboardingTransport?
+    /// 仅在正明确验证宿主支持 BE-3+ 保身份 `doctor --fix` 时才为 `"identity_preserving_doctor_fix"`。
+    var verifiedOnboardingCapability: String? { agent.verifiedOnboardingCapability() }
+    @ObservationIgnored var pairingRefreshGeneration = 0
+    @ObservationIgnored var tailcatStatusRequestSequence: UInt64 = 0
+    /// 在服务启动、owner 变更、进入首次设置向导或发起被动观察时递增，
+    /// 防止挂起恢复的旧监控 tick、readiness 或 recheck 覆盖新状态或误入启动服务的 `refresh()`。
+    @ObservationIgnored var stateGeneration: UInt64 = 0
+    @ObservationIgnored private var runtimeStatusFollowUpGeneration: UInt64 = 0
     /// 启动等待期间的 status 轮询只用来判断是否就绪。未就绪的结果不能把生命周期
     /// 写成 degraded/stopped，否则菜单栏会在"正在启动"阶段先闪出"服务需要处理"，
     /// 让用户误以为启动已经失败。真正的失败由等待结束后的 fail() 给出。
-    @ObservationIgnored private var isAwaitingServiceStart = false
+    @ObservationIgnored var isAwaitingServiceStart = false
 
     var canRestoreHomebrew: Bool {
         owner == .macApp && homebrew.installedAgentBinary() != nil
@@ -65,6 +107,10 @@ final class HostStore {
 
     var claudeEnabled: Bool {
         status?.moduleStatus?.claudeEnabled ?? claudeConfiguration?.enabled ?? claudeRuntime?.enabled ?? false
+    }
+
+    var agyEnabled: Bool {
+        status?.moduleStatus?.agyEnabled ?? agyConfiguration?.enabled ?? runtime(for: .agy)?.enabled ?? false
     }
 
     var lanEnabled: Bool {
@@ -97,7 +143,7 @@ final class HostStore {
     private var lastReadinessCommandSuccessAt: Date?
     private var readinessFailureStartedAt: Date?
     // 每次开始 agent.status() 都先分配单调序号，只允许最新请求落地。
-    private var statusRequestSequence: UInt64 = 0
+    var statusRequestSequence: UInt64 = 0
 
     init(
         agent: AgentCommandClient,
@@ -136,6 +182,233 @@ final class HostStore {
 
     /// 同步判断是否已完成首次设置；App 启动时据此决定是否直接弹出设置窗口（#554）。
     func hasConfiguration() -> Bool { agent.configExists() }
+
+    var agentRegistrationState: ServiceRegistrationState { services.agentStatus() }
+    var mainAppRegistrationState: ServiceRegistrationState { services.mainAppStatus() }
+    var currentPhotosAccessState: PhotosAccessState { systemPrivacySettings.photosAccessState() }
+
+    func openFilesAndFoldersSettings() {
+        systemPrivacySettings.openFilesAndFoldersSettings()
+    }
+
+    func openLocalNetworkSettings() {
+        systemPrivacySettings.openLocalNetworkSettings()
+    }
+
+    func openPhotosPrivacySettings() {
+        systemPrivacySettings.openPhotosPrivacySettings()
+    }
+
+    func openDateTimeSettings() {
+        systemPrivacySettings.openDateTimeSettings()
+    }
+
+    @ObservationIgnored private var wizard: OnboardingStore?
+
+    func onboardingWizard() -> OnboardingStore {
+        if let wizard { return wizard }
+        let wizard = OnboardingStore(dependencies: .live(hostStore: self))
+        self.wizard = wizard
+        return wizard
+    }
+
+    func beginOnboarding() {
+        isOnboardingInProgress = true
+        lifecycle = .notConfigured
+        pairingRefreshGeneration &+= 1
+        pairing = nil
+        invalidateInFlightObservations()
+    }
+
+    func finishOnboarding(owner resolvedOwner: ServiceOwner) async {
+        isOnboardingInProgress = false
+        wizard = nil
+        lastError = nil
+        switch resolvedOwner {
+        case .homebrew:
+            homebrewLoaded = true
+            owner = .homebrew
+            lifecycle = .migrationRequired
+            await refreshHomebrewStatus()
+        case .macApp:
+            owner = .macApp
+            if status?.serviceOK == true {
+                lifecycle = .ready
+            } else if services.agentStatus() == .requiresApproval {
+                lifecycle = .degraded("请在系统设置的登录项中允许 Mimi Remote Mac。")
+            } else {
+                await refreshMacAgentStatus()
+            }
+        case .none:
+            owner = .none
+            if agent.configExists() {
+                await refresh()
+            } else {
+                lifecycle = .notConfigured
+            }
+        }
+    }
+
+    enum OnboardingServiceStartOutcome: Equatable, Sendable {
+        case ready
+        case requiresApproval
+        case homebrewHealthy
+    }
+
+    func registerOrStartServiceForOnboarding(onRegistered: @MainActor () -> Void = {}) async throws -> OnboardingServiceStartOutcome {
+        let brewLoaded = await homebrew.isLoaded()
+        try Task.checkCancellation()
+        if brewLoaded || owner == .homebrew {
+            owner = .homebrew
+            guard let binary = homebrew.installedAgentBinary() else { throw HomebrewServiceError.brewMissing }
+            if !brewLoaded {
+                try await homebrew.start()
+                homebrewLoaded = true
+                onRegistered()
+                try await waitForHomebrewReady(binary: binary)
+                return .homebrewHealthy
+            }
+            homebrewLoaded = true
+            onRegistered()
+            let current = try await agent.statusAt(binary)
+            guard current.serviceOK else {
+                throw AgentClientError.commandFailed("Homebrew 后台服务尚未就绪。")
+            }
+            status = current
+            doctor = current.doctor
+            return .homebrewHealthy
+        }
+        try validateMacAgentConfiguration()
+        await enableLoginLaunchBestEffort()
+        switch services.agentStatus() {
+        case .requiresApproval:
+            owner = .none
+            return .requiresApproval
+        case .enabled:
+            owner = .macApp
+            if services.isAgentRegistrationCurrent(),
+               let current = try? await fetchAndApplyLatestStatus(),
+               current.serviceOK,
+               !current.hasAgentVersionMismatch {
+                return .ready
+            }
+            do {
+                try Task.checkCancellation()
+                try await unregisterMacAgentAndWait(endpoint: status?.endpoint)
+                try await registerMacAgentAndWaitForReady(onRegistered: onRegistered)
+                return .ready
+            } catch {
+                if services.agentStatus() == .requiresApproval {
+                    owner = .none
+                    return .requiresApproval
+                }
+                throw error
+            }
+        case .notRegistered, .notFound:
+            owner = .macApp
+            do {
+                try await registerMacAgentAndWaitForReady(onRegistered: onRegistered)
+                return .ready
+            } catch {
+                if services.agentStatus() == .requiresApproval {
+                    owner = .none
+                    return .requiresApproval
+                }
+                owner = .none
+                throw error
+            }
+        }
+    }
+
+    func restartServiceForOnboarding() async throws {
+        let brewLoaded = await homebrew.isLoaded()
+        if brewLoaded || owner == .homebrew {
+            owner = .homebrew
+            guard let binary = homebrew.installedAgentBinary() else { throw HomebrewServiceError.brewMissing }
+            if brewLoaded {
+                try await homebrew.stop()
+                homebrewLoaded = false
+            }
+            try await homebrew.start()
+            homebrewLoaded = true
+            try await waitForHomebrewReady(binary: binary)
+        } else {
+            try await reloadMacAgentForConfigurationChange()
+        }
+    }
+
+    func takeOverHomebrewForOnboarding() async throws {
+        guard let oldAgent = homebrew.installedAgentBinary() else {
+            throw HomebrewServiceError.commandFailed("找不到 Homebrew 安装的 agentd，无法安全接管。")
+        }
+        try validateMacAgentConfiguration()
+        do {
+            try await homebrew.stop()
+            homebrewLoaded = false
+            owner = .macApp
+            try await registerMacAgentAndWaitForReady()
+        } catch {
+            try? await services.unregisterAgent()
+            if (try? await homebrew.start()) != nil {
+                try? await waitForHomebrewReady(binary: oldAgent)
+                homebrewLoaded = true
+                owner = .homebrew
+            } else {
+                owner = .none
+            }
+            throw error
+        }
+    }
+
+    func enableAssistantForOnboarding(_ runtimeID: String) async throws {
+        let needsReload: Bool
+        switch runtimeID.lowercased() {
+        case "codex":
+            let result = try await agent.configureCodex("enabled")
+            needsReload = result.restartRequired
+        case "claude":
+            let result = try await agent.configureClaude(.enabled, nil)
+            claudeConfiguration = result
+            needsReload = result.restartRequired
+        case "agy":
+            let result = try await agent.configureAgy(.enabled, nil)
+            agyConfiguration = result
+            needsReload = result.restartRequired
+        default:
+            return
+        }
+        if needsReload {
+            try await restartServiceForOnboarding()
+        }
+    }
+
+    func enableTransportForOnboarding(_ transport: OnboardingTransport) async throws {
+        switch transport {
+        case .tailscale:
+            let result = try await agent.configureNetwork(.tailscale, true)
+            if result.restartRequired {
+                try await restartServiceForOnboarding()
+            }
+        case .lan:
+            let result = try await agent.configureNetwork(.localNetwork, true)
+            if result.restartRequired {
+                try await restartServiceForOnboarding()
+            }
+        case .tailcat:
+            tailcatStatus = try await agent.setTailcatEnabled(true)
+            if tailcatStatus?.restartRequired == true {
+                try await restartServiceForOnboarding()
+            }
+        }
+    }
+
+    func connectDeepSeekForOnboarding(startupURL: String?) async throws {
+        let result = try await agent.configureDeepSeek(.connect, startupURL)
+        deepSeekConfiguration = result
+        if result.restartRequired {
+            try await restartServiceForOnboarding()
+        }
+    }
 
     func bootstrap() async {
         guard !didBootstrap else { return }
@@ -183,24 +456,33 @@ final class HostStore {
               (try? workspaceRoot.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         else {
             lastError = "请选择一个存在的代码目录。"
+            lifecycle = .notConfigured
             return
         }
 
         isBusy = true
-        lifecycle = .starting
         lastError = nil
         defer { isBusy = false }
         do {
             try validateMacAgentConfiguration()
             let nextPairing = try await agent.setup(workspaceRoot)
-            pairing = nextPairing
-            pairingNetwork = nextPairing.network
+            if nextPairing.hasTicket {
+                pairing = nextPairing
+                pairingNetwork = nextPairing.network
+            } else {
+                pairing = nil
+            }
             _ = await reconcileClaudeConfigurationAtLaunch()
             await enableLoginLaunchBestEffort()
             owner = .macApp
+            lifecycle = .starting
             try await registerMacAgentAndWaitForReady()
         } catch {
-            fail(error)
+            // 向导未完成前保持 .notConfigured，绝不切入 .failed 把用户困在概览页。
+            owner = .none
+            lifecycle = .notConfigured
+            startingDetail = nil
+            lastError = error.localizedDescription
         }
     }
 
@@ -281,7 +563,8 @@ final class HostStore {
     }
 
     func refresh() async {
-        guard !isBusy, !isRefreshingStatus else { return }
+        guard !isBusy, !isRefreshingStatus, !isOnboardingInProgress else { return }
+        let generation = stateGeneration
         isRefreshingStatus = true
         defer { isRefreshingStatus = false }
         switch owner {
@@ -292,18 +575,122 @@ final class HostStore {
         case .none:
             if !agent.configExists() {
                 lifecycle = .notConfigured
-            } else if await homebrew.isLoaded() {
-                homebrewLoaded = true
-                owner = .homebrew
-                lifecycle = .migrationRequired
-                await refreshHomebrewStatus()
             } else {
-                await startMacAgentIfNeeded()
+                let brewLoaded = await homebrew.isLoaded()
+                guard generation == stateGeneration, !isOnboardingInProgress else { return }
+                if brewLoaded {
+                    homebrewLoaded = true
+                    owner = .homebrew
+                    lifecycle = .migrationRequired
+                    await refreshHomebrewStatus()
+                } else {
+                    await startMacAgentIfNeeded()
+                }
             }
         }
+        guard !isOnboardingInProgress else { return }
         if owner == .macApp, runtimeStatusNeedsFollowUp {
             scheduleRuntimeStatusFollowUp()
         }
+    }
+
+    /// 被动观察并同步后台服务的归属、审批与运行状态。
+    /// 只读取配置存在性、Homebrew 加载状态、SMAppService 登记状态与已运行服务的只读 readiness（不含 `--runtime`），
+    /// 绝不启动、重启、注销、自动修复服务或调度会回退启动的后台任务（区别于会拉起服务的 `refresh()`）。
+    func observeServiceStatePassively() async {
+        guard !isBusy, !isRefreshingStatus, !isOnboardingInProgress else { return }
+        isRefreshingStatus = true
+        defer { isRefreshingStatus = false }
+
+        invalidateInFlightObservations()
+        var generation = stateGeneration
+
+        refreshPermissionsOnReturn()
+
+        guard agent.configExists() else {
+            homebrewLoaded = false
+            resetObservedServiceState(lifecycle: .notConfigured, lastError: nil)
+            return
+        }
+
+        let brewLoaded = await homebrew.isLoaded()
+        guard generation == stateGeneration, !isOnboardingInProgress else { return }
+        homebrewLoaded = brewLoaded
+        if brewLoaded {
+            if owner != .homebrew {
+                owner = .homebrew
+                status = nil
+                doctor = nil
+                lastError = nil
+                generation = stateGeneration
+            }
+            await refreshHomebrewStatusPassively(expectedGeneration: generation)
+            return
+        }
+
+        if let configurationError = services.agentConfigurationError() {
+            resetObservedServiceState(
+                lifecycle: .failed(configurationError),
+                lastError: configurationError
+            )
+            return
+        }
+
+        switch services.agentStatus() {
+        case .enabled:
+            if owner != .macApp {
+                owner = .macApp
+                status = nil
+                doctor = nil
+                lastError = nil
+                generation = stateGeneration
+            }
+            let sequence = nextStatusRequestSequence()
+            do {
+                // 被动观察必须走不含 `--runtime` 的只读 readiness，避免服务端按需拉起已停止的 Claude bridge。
+                let current = try await agent.readiness()
+                guard generation == stateGeneration,
+                      sequence == statusRequestSequence,
+                      !isOnboardingInProgress
+                else { return }
+                lastError = nil
+                apply(current)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == stateGeneration,
+                      sequence == statusRequestSequence,
+                      !isOnboardingInProgress
+                else { return }
+                lastError = error.localizedDescription
+                lifecycle = .degraded(error.localizedDescription)
+            }
+        case .requiresApproval:
+            resetObservedServiceState(
+                lifecycle: .degraded("请在系统设置的登录项中允许 Mimi Remote Mac。"),
+                lastError: nil
+            )
+        case .notRegistered, .notFound:
+            resetObservedServiceState(lifecycle: .stopped, lastError: nil)
+        }
+    }
+
+    private func resetObservedServiceState(
+        lifecycle nextLifecycle: HostLifecycleState,
+        lastError nextError: String?
+    ) {
+        owner = .none
+        status = nil
+        doctor = nil
+        lastError = nextError
+        lifecycle = nextLifecycle
+    }
+
+    private func invalidateInFlightObservations() {
+        stateGeneration &+= 1
+        statusRequestSequence &+= 1
+        runtimeStatusFollowUpTask?.cancel()
+        runtimeStatusFollowUpTask = nil
     }
 
     /// MenuBarExtra 每次展开都会重建内容视图。短时间重复打开直接复用 Store
@@ -378,8 +765,12 @@ final class HostStore {
         guard lanEnabled else {
             throw AgentClientError.commandFailed("局域网已关闭，请先在连接方式中明确启用。")
         }
-        let nextPairing = try await agent.pair(.localNetwork)
-        guard await health.checkDirect(nextPairing.endpoint) else {
+        return try await issueVerifiedPairing(for: .localNetwork)
+    }
+
+    func issueVerifiedPairing(for network: PairingNetwork) async throws -> PairingInfo {
+        let nextPairing = try await agent.pair(network)
+        if network == .localNetwork, !(await health.checkDirect(nextPairing.endpoint)) {
             throw AgentClientError.commandFailed("局域网地址不可访问，请检查本地网络权限、防火墙或重新启动 Mimi 服务。")
         }
         return nextPairing
@@ -531,6 +922,29 @@ final class HostStore {
         photosAccess = systemPrivacySettings.photosAccessState()
     }
 
+    /// 从系统设置返回时只做被动原生权限刷新，绝不触发服务启动。
+    func refreshPermissionsOnReturn() {
+        photosAccess = systemPrivacySettings.photosAccessState()
+        launchesAtLogin = services.mainAppStatus() == .enabled
+        if launchesAtLogin {
+            loginItemWarning = nil
+        }
+    }
+
+    /// 供已验证 BE-3+ 宿主的 `config_permissions_unsafe` 路径调用的保身份修复。
+    func runSafeDoctorFixAndReload() async throws -> [String] {
+        guard verifiedOnboardingCapability == OnboardingSchema.doctorFixCapability else {
+            throw AgentClientError.commandFailed("请更新桌面端后重新检查配置权限。")
+        }
+        let result = try await agent.doctor(true)
+        doctor = result.results
+        appliedFixes = result.fixes
+        if result.restartRequired == true {
+            try await restartServiceForOnboarding()
+        }
+        return result.fixes
+    }
+
     /// 首次请求弹出系统授权框；用户之前拒绝过时系统不会再弹，只能引导到隐私设置里手动开启。
     /// Homebrew 运行的 agentd 不继承 App 的照片授权，只能打开完全磁盘访问设置。
     func requestPhotosAccess() async {
@@ -558,372 +972,10 @@ final class HostStore {
                 try await services.unregisterMainApp()
             }
             launchesAtLogin = services.mainAppStatus() == .enabled
+            loginItemWarning = launchesAtLogin ? nil : (enabled ? "服务可继续使用，但主应用登录时启动需要在“登录项”中允许。" : nil)
         } catch {
-            lastError = error.localizedDescription
+            loginItemWarning = "服务可继续使用，但登录启动设置未生效：\(error.localizedDescription)"
             launchesAtLogin = services.mainAppStatus() == .enabled
-        }
-    }
-
-    func setLANEnabled(_ enabled: Bool) async {
-        await setNetworkModule(.localNetwork, enabled: enabled)
-    }
-
-    func setTailscaleEnabled(_ enabled: Bool) async {
-        await setNetworkModule(.tailscale, enabled: enabled)
-    }
-
-    func setCodexEnabled(_ enabled: Bool) async {
-        guard canChangeModules else { return }
-        isBusy = true
-        updatingModule = .codex
-        codexError = nil
-        invalidateModulePairing()
-        defer { updatingModule = nil; isBusy = false }
-        do {
-            let result = try await agent.configureCodex(enabled ? "enabled" : "disabled")
-            guard result.enabled == enabled, !enabled || result.available else {
-                codexError = result.message
-                return
-            }
-            do {
-                if result.restartRequired || status?.moduleStatus?.codexEnabled != enabled {
-                    try await reloadMacAgentForConfigurationChange()
-                }
-                try await confirmAppliedModules(codexEnabled: enabled)
-            } catch {
-                let cause = error.localizedDescription
-                if result.changed {
-                    do {
-                        let restored = try await agent.restoreCodex(result)
-                        try await reloadMacAgentForConfigurationChange()
-                        try await confirmAppliedModules(codexEnabled: restored.enabled)
-                        codexError = "更新 Codex 失败：\(cause)。已恢复修改前设置。"
-                    } catch {
-                        codexError = "更新 Codex 失败：\(cause)。自动恢复未完成：\(error.localizedDescription)"
-                    }
-                } else { codexError = cause }
-                await settleModuleChangeFailure(codexError ?? cause)
-            }
-        } catch {
-            codexError = error.localizedDescription
-            await settleModuleChangeFailure(error.localizedDescription)
-        }
-    }
-
-    private func setNetworkModule(_ network: PairingNetwork, enabled: Bool) async {
-        let module: HostModuleID = network == .tailscale ? .tailscale : .lan
-        guard canChangeModule(module) else { return }
-        isBusy = true
-        updatingModule = module
-        isUpdatingLAN = network == .localNetwork
-        networkError = nil
-        networkErrorModule = updatingModule
-        lanError = nil
-        invalidateModulePairing()
-        defer { updatingModule = nil; isUpdatingLAN = false; isBusy = false }
-        do {
-            let result = try await agent.configureNetwork(network, enabled)
-            do {
-                if result.restartRequired || status?.moduleStatus?.lanEnabled != result.lanEnabled ||
-                    status?.moduleStatus?.tailscaleEnabled != result.tailscaleEnabled {
-                    try await reloadMacAgentForConfigurationChange()
-                }
-                try await confirmAppliedModules(network: result)
-            } catch {
-                let cause = error.localizedDescription
-                if result.changed {
-                    do {
-                        let restored = try await agent.restoreNetwork(result)
-                        try await reloadMacAgentForConfigurationChange()
-                        try await confirmAppliedModules(network: restored)
-                        networkError = "更新连接失败：\(cause)。已恢复修改前设置。"
-                    } catch {
-                        networkError = "更新连接失败：\(cause)。自动恢复未完成：\(error.localizedDescription)"
-                    }
-                } else { networkError = cause }
-                await settleModuleChangeFailure(networkError ?? cause)
-            }
-        } catch {
-            networkError = error.localizedDescription
-            await settleModuleChangeFailure(error.localizedDescription)
-        }
-        lanError = networkError
-    }
-
-    /// 模块变更失败后的统一收尾。`reloadMacAgentForConfigurationChange()` 会把生命周期
-    /// 置为 `.starting`，而后续服务管理操作可能直接抛错；`defer` 只清 isBusy/updatingModule，
-    /// 于是界面会停在“正在启动”，所有模块 Toggle 继续被禁用。
-    ///
-    /// 这里做一次有界核对：能读到可信的当前状态就交给常规状态落地；读不到就进入明确的
-    /// 失败态并保留恢复入口。不得为了让开关可用而直接写成 `.ready` —— 退出启动中不等于
-    /// 宣称服务健康。
-    func settleModuleChangeFailure(_ detail: String) async {
-        guard lifecycle == .starting else { return }
-        // 能读到可信状态时，apply() 已按真实 serviceOK/processOK 落地；服务明确不可用
-        // 就沿用那份更严重的状态。配置可能已改变且恢复未完成，不能因为进程还活着就把
-        // 这次失败收敛成"服务可用"。
-        let applied: AgentStatus? = (try? await fetchAndApplyLatestStatus()) ?? nil
-        if applied != nil, status?.serviceOK == false { return }
-        // 状态不可确认时同样既不能留在 .starting（界面假装还在启动），也不能写成 .ready。
-        lifecycle = .degraded(detail)
-    }
-
-    private func confirmAppliedModules(codexEnabled: Bool? = nil, network: NetworkConfigurationResult? = nil) async throws {
-        for attempt in 0..<3 {
-            if let current = try await fetchAndApplyLatestStatus(), let modules = current.moduleStatus,
-               current.serviceOK,
-               codexEnabled == nil || modules.codexEnabled == codexEnabled,
-               network == nil || (modules.lanEnabled == network?.lanEnabled &&
-                                  modules.tailscaleEnabled == network?.tailscaleEnabled) {
-                return
-            }
-            if attempt < 2 { try await Task.sleep(for: .milliseconds(300)) }
-        }
-        throw AgentClientError.commandFailed("运行中的 agentd 尚未确认模块设置，请检查版本并重启服务。")
-    }
-
-    func invalidateModulePairing() {
-        pairingRefreshGeneration &+= 1
-        statusRequestSequence &+= 1
-        pairing = nil
-    }
-
-    func setClaudeEnabled(_ enabled: Bool) async {
-        guard !isBusy, owner == .macApp else {
-            claudeError = "请先启动并接管 Mimi Remote Mac 服务。"
-            return
-        }
-        isBusy = true
-        isUpdatingClaude = true
-        claudeError = nil
-        invalidateModulePairing()
-        defer {
-            isUpdatingClaude = false
-            isBusy = false
-        }
-
-        do {
-            let preference: ClaudeActivationPreference = enabled ? .enabled : .disabled
-            let result = try await agent.configureClaude(preference, nil)
-            claudeConfiguration = result
-            guard !enabled || result.enabled else {
-                claudeError = result.message
-                return
-            }
-            do {
-                if result.restartRequired || status?.moduleStatus?.claudeEnabled != result.enabled {
-                    try await reloadMacAgentForConfigurationChange()
-                }
-                try await waitForClaudeRuntime(enabled: result.enabled)
-            } catch {
-                let updateError = error
-                if result.changed {
-                    let rolledBack = await rollbackClaudeConfiguration(result)
-                    let rollbackDetail = rolledBack
-                        ? "已恢复修改前的 Claude 设置。"
-                        : "自动恢复也失败，请打开诊断后重试。"
-                    claudeError = "更新 Claude 设置失败：\(updateError.localizedDescription) \(rollbackDetail)"
-                } else {
-                    claudeError = "更新 Claude 设置失败：\(updateError.localizedDescription)"
-                }
-                await settleModuleChangeFailure(claudeError ?? updateError.localizedDescription)
-            }
-        } catch {
-            claudeError = error.localizedDescription
-            await settleModuleChangeFailure(error.localizedDescription)
-        }
-    }
-
-    func inspectDeepSeek() async {
-        guard owner == .macApp, !isUpdatingDeepSeek, !isBusy else { return }
-        isUpdatingDeepSeek = true
-        defer { isUpdatingDeepSeek = false }
-        do {
-            let result = try await agent.configureDeepSeek(.inspect, nil)
-            deepSeekConfiguration = result
-            deepSeekError = result.enabled && !result.available ? result.message : nil
-        } catch {
-            deepSeekError = error.localizedDescription
-        }
-    }
-
-    func configureDeepSeek(_ action: DeepSeekConfigurationAction, startupURL: String? = nil) async {
-        guard canChangeDeepSeek, !isUpdatingDeepSeek else { return }
-        isBusy = true
-        isUpdatingDeepSeek = true
-        deepSeekError = nil
-        defer {
-            isUpdatingDeepSeek = false
-            isBusy = false
-        }
-        do {
-            let result = try await agent.configureDeepSeek(action, startupURL)
-            deepSeekConfiguration = result
-            // 最新的直接检查失败优先于 runtime-status 的旧缓存，避免仍显示“已连接”。
-            deepSeekError = result.enabled && !result.available ? result.message : nil
-            if result.restartRequired {
-                do {
-                    try await reloadMacAgentForConfigurationChange(fastRestart: true)
-                } catch {
-                    // 配置已提交但服务未加载时必须明确区分，不能把预检成功显示为已连接。
-                    deepSeekError = "配置已保存，但 agentd 重新加载失败。请重试启动服务。\(error.localizedDescription)"
-                    fail(error)
-                    return
-                }
-            }
-            await refreshMacAgentStatus()
-            if runtimeStatusNeedsFollowUp { scheduleRuntimeStatusFollowUp() }
-        } catch {
-            deepSeekError = error.localizedDescription
-        }
-    }
-
-    /// 模块开关的入口：开启走自动发现连接，关闭复用 `.disabled`。
-    /// Harness 的启动与停止不归 Mimi 管，所以这里只改 agentd 侧的一段连接配置。
-    func setDeepSeekEnabled(_ enabled: Bool) async {
-        await configureDeepSeek(enabled ? .connect : .disabled)
-    }
-
-    private func reconcileDeepSeekConfigurationAtLaunch() async -> Bool {
-        do {
-            // 只刷新已启用的托管连接，检测到 Harness 不代表同意启用。开机时它可能还没换好凭据，可用性交给会自愈的 agentd 运行态。
-            let result = try await agent.configureDeepSeek(.refresh, nil)
-            deepSeekConfiguration = result
-            deepSeekError = nil
-            return result.restartRequired
-        } catch {
-            deepSeekError = "DeepSeek 自动检测失败：\(error.localizedDescription)"
-            return false
-        }
-    }
-
-    func refreshTailcatStatus() async {
-        await refreshTailcatStatus(allowDuringUpdate: false)
-    }
-
-    private func refreshTailcatStatus(allowDuringUpdate: Bool) async {
-        guard owner == .macApp, allowDuringUpdate || !isUpdatingTailcat else { return }
-        let generation = pairingRefreshGeneration
-        tailcatStatusRequestSequence &+= 1
-        let requestSequence = tailcatStatusRequestSequence
-        do {
-            let current = try await agent.tailcatStatus()
-            guard generation == pairingRefreshGeneration,
-                  requestSequence == tailcatStatusRequestSequence else { return }
-            tailcatStatus = current
-            if !isUpdatingTailcat { tailcatError = nil }
-            if current.error != nil || !current.running { tailcatNotice = nil }
-        } catch {
-            guard generation == pairingRefreshGeneration,
-                  requestSequence == tailcatStatusRequestSequence else { return }
-            tailcatError = error.localizedDescription
-        }
-    }
-
-    func setTailcatEnabled(_ enabled: Bool) async {
-        guard !isBusy, owner == .macApp else {
-            tailcatError = "请先启动并接管 Mimi Remote Mac 服务。"
-            return
-        }
-        isBusy = true
-        isUpdatingTailcat = true
-        tailcatStatusRequestSequence &+= 1
-        tailcatError = nil
-        invalidateModulePairing()
-        tailcatNotice = nil
-        defer {
-            isUpdatingTailcat = false
-            isBusy = false
-        }
-        do {
-            tailcatStatus = try await agent.setTailcatEnabled(enabled)
-            if !enabled, pairingNetwork == .tailcat {
-                pairing = nil
-                pairingNetwork = .tailscale
-            }
-        } catch {
-            let updateError = error.localizedDescription
-            await refreshTailcatStatus(allowDuringUpdate: true)
-            tailcatError = updateError
-        }
-    }
-
-    func configureTailcatDERPMap(_ derpMapURL: String) async {
-        await applyTailcatConfiguration(notice: tailcatEnabled
-            ? "中转已更新，请在手机上重新扫码。" : "中转配置已保存，开启内置连接后生效。") {
-            try await agent.configureTailcatDERPMap(derpMapURL)
-        }
-    }
-
-    func setTailcatManagedMode(_ managed: Bool) async {
-        let notice = managed
-            ? (tailcatEnabled
-                ? "本机已启用 Mimi 中转。已开通的手机可使用中转，免费连接继续可用。"
-                : "本机已准备好 Mimi 中转，开启内置连接后生效。")
-            : "本机已停用 Mimi 中转。手机会尝试免费备用线路；旧设备可能需要重新扫码。"
-        await applyTailcatConfiguration(notice: notice) {
-            try await agent.setTailcatManagedMode(managed)
-        }
-    }
-
-    func setTailcatRelay(_ choice: String, url: String) async {
-        await applyTailcatConfiguration(notice: !tailcatEnabled
-            ? "中转配置已保存，开启内置连接后生效。"
-            : choice == "mimi" ? "本机已启用 Mimi 中转。已开通的手机自动跟随，免费连接继续可用。"
-            : "中转已更新，请在手机上重新扫码。") {
-            try await agent.setTailcatRelay(choice, url)
-        }
-    }
-
-    // 共用 UI 更新边界；模式、身份与中继的事务由 agentd 一次完成。
-    private func applyTailcatConfiguration(
-        notice: String, operation: () async throws -> TailcatStatus
-    ) async {
-        guard !isBusy, owner == .macApp else {
-            tailcatError = "请先启动并接管 Mimi Remote Mac 服务。"
-            return
-        }
-        isBusy = true
-        isUpdatingTailcat = true
-        tailcatStatusRequestSequence &+= 1
-        tailcatError = nil
-        invalidateModulePairing()
-        tailcatNotice = nil
-        defer {
-            isUpdatingTailcat = false
-            isBusy = false
-        }
-        do {
-            tailcatStatus = try await operation()
-            if pairingNetwork == .tailcat {
-                pairing = nil
-                pairingNetwork = .tailscale
-            }
-            tailcatNotice = notice
-        } catch {
-            tailcatError = error.localizedDescription
-        }
-    }
-
-    func resetTailcat() async {
-        guard !isBusy, owner == .macApp, tailcatEnabled else { return }
-        isBusy = true
-        isUpdatingTailcat = true
-        tailcatStatusRequestSequence &+= 1
-        tailcatError = nil
-        invalidateModulePairing()
-        tailcatNotice = nil
-        defer {
-            isUpdatingTailcat = false
-            isBusy = false
-        }
-        do {
-            tailcatStatus = try await agent.resetTailcat()
-            if pairingNetwork == .tailcat {
-                pairing = nil
-            }
-        } catch {
-            tailcatError = error.localizedDescription
         }
     }
 
@@ -1039,13 +1091,15 @@ final class HostStore {
 
     /// 菜单栏弹窗关闭后对应 View 可能立即销毁，因此停止任务必须由长生命周期的 Store 持有。
     /// 这个同步入口还会立即更新 UI，让用户明确知道点击已经生效。
-    func requestStopServiceAndQuit() {
+    func requestStopServiceAndQuit(onFailure: @escaping @MainActor () -> Void = {}) {
         guard !isBusy, stopServiceAndQuitTask == nil else { return }
         isBusy = true
         isStoppingForQuit = true
         lastError = nil
         stopServiceAndQuitTask = Task { [weak self] in
-            await self?.performStopServiceAndQuit()
+            guard let self else { return }
+            await self.performStopServiceAndQuit()
+            if !self.isStoppingForQuit { onFailure() }
         }
     }
 
@@ -1207,25 +1261,11 @@ final class HostStore {
         }
     }
 
-    /// 启动检测只在 Mac App owner 上执行；auto 会尊重配置中已经记录的显式开关。
-    private func reconcileClaudeConfigurationAtLaunch() async -> Bool {
-        do {
-            let result = try await agent.configureClaude(.automatic, nil)
-            claudeConfiguration = result
-            claudeError = result.available || result.preference == .disabled
-                ? nil
-                : result.message
-            return result.restartRequired
-        } catch {
-            // Claude 预检失败不能阻止 Mac 控制面启动。
-            claudeError = "Claude 自动检测失败：\(error.localizedDescription)"
-            return false
-        }
-    }
-
     func reloadMacAgentForConfigurationChange(fastRestart: Bool = false) async throws {
         try validateMacAgentConfiguration()
-        lifecycle = .starting
+        if !isOnboardingInProgress {
+            lifecycle = .starting
+        }
         let endpoint: String?
         if let currentEndpoint = status?.endpoint {
             endpoint = currentEndpoint
@@ -1251,53 +1291,6 @@ final class HostStore {
         }
         owner = .macApp
         try await registerMacAgentAndWaitForReady()
-    }
-
-    func waitForClaudeRuntime(enabled: Bool) async throws {
-        isAwaitingServiceStart = true
-        defer { isAwaitingServiceStart = false }
-        for attempt in 0..<12 {
-            try Task.checkCancellation()
-            if let current = try? await fetchAndApplyLatestStatus() {
-                if let runtime = current.runtimeStatus?.runtimes.first(where: {
-                    $0.id.caseInsensitiveCompare("claude") == .orderedSame
-                }) {
-                    if !enabled, !runtime.enabled || runtime.state == .disabled {
-                        return
-                    }
-                    if enabled {
-                        switch runtime.state {
-                        case .connected, .available:
-                            return
-                        case .signedOut:
-                            throw ClaudeRuntimeControlError.signedOut
-                        case .unavailable where runtime.reason != "refresh_in_progress":
-                            throw ClaudeRuntimeControlError.unavailable
-                        case .disabled:
-                            throw ClaudeRuntimeControlError.disabled
-                        case .unavailable:
-                            break
-                        }
-                    }
-                }
-            }
-            if attempt < 11 {
-                try await Task.sleep(for: .seconds(1))
-            }
-        }
-        throw ClaudeRuntimeControlError.timedOut(enabled: enabled)
-    }
-
-    private func rollbackClaudeConfiguration(_ changed: ClaudeConfigurationResult) async -> Bool {
-        do {
-            let restored = try await agent.restoreClaude(changed)
-            claudeConfiguration = restored
-            try await reloadMacAgentForConfigurationChange()
-            try await waitForClaudeRuntime(enabled: restored.enabled)
-            return true
-        } catch {
-            return false
-        }
     }
 
     private func waitForMacAgentReady() async throws {
@@ -1341,15 +1334,22 @@ final class HostStore {
     }
 
     private func registerMacAgentAndWaitForReady(
-        allowAutomaticRepair: Bool = true
+        allowAutomaticRepair: Bool = true,
+        onRegistered: @MainActor () -> Void = {}
     ) async throws {
+        try Task.checkCancellation()
         try validateMacAgentConfiguration()
         do {
             try services.registerAgent()
+            if services.agentStatus() == .requiresApproval { throw ServiceLifecycleError.requiresApproval }
+            onRegistered()
             try await waitForMacAgentReady()
             // 只有新登记的进程真正通过就绪检查后才记账；失败时下次启动仍会重试迁移。
             services.markAgentRegistrationCurrent()
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             // 配置在当前安装包下不可用：注销再登记只会重复同一个失败，直接报真实原因。
             if let lifecycleError = error as? ServiceLifecycleError, lifecycleError.isConfigurationFailure {
                 throw lifecycleError
@@ -1361,14 +1361,16 @@ final class HostStore {
             let initialError = error
             // 换代期间仍属于启动阶段：保持 starting 并给出说明，
             // 避免菜单栏在自动修复时显示"服务已停止"。
-            lifecycle = .starting
+            if !isOnboardingInProgress {
+                lifecycle = .starting
+            }
             startingDetail = "覆盖安装后正在重新登记后台服务…"
             defer { startingDetail = nil }
             do {
                 // register 已落入 enabled 但进程未就绪时，完整换代一次以刷新 BTM
                 // 的 Launch Constraint；递归调用关闭修复开关，保证最多只重试一次。
                 try await unregisterMacAgentAndWait(endpoint: status?.endpoint)
-                try await registerMacAgentAndWaitForReady(allowAutomaticRepair: false)
+                try await registerMacAgentAndWaitForReady(allowAutomaticRepair: false, onRegistered: onRegistered)
             } catch {
                 throw ServiceLifecycleError.automaticRepairFailed(
                     initial: initialError.localizedDescription,
@@ -1450,7 +1452,8 @@ final class HostStore {
         )
     }
 
-    private func refreshMacAgentStatus(preserveStateOnCommandFailure: Bool = false, now: Date = Date()) async {
+    func refreshMacAgentStatus(preserveStateOnCommandFailure: Bool = false, now: Date = Date()) async {
+        let generation = stateGeneration
         switch services.agentStatus() {
         case .enabled:
             do {
@@ -1458,6 +1461,7 @@ final class HostStore {
             } catch is CancellationError {
                 return
             } catch {
+                guard generation == stateGeneration, !isOnboardingInProgress else { return }
                 if preserveStateOnCommandFailure {
                     applyReadinessStalenessIfNeeded(now: now)
                 } else {
@@ -1475,12 +1479,18 @@ final class HostStore {
     }
 
     private func refreshHomebrewStatus() async {
+        let generation = stateGeneration
         guard let binary = homebrew.installedAgentBinary() else {
             lifecycle = .failed("Homebrew 服务仍在运行，但找不到对应 agentd。")
             return
         }
+        let sequence = nextStatusRequestSequence()
         do {
             let current = try await agent.statusAt(binary)
+            guard generation == stateGeneration,
+                  sequence == statusRequestSequence,
+                  !isOnboardingInProgress
+            else { return }
             status = current
             doctor = current.doctor
             lastStatusRefreshAt = Date()
@@ -1492,7 +1502,47 @@ final class HostStore {
         } catch is CancellationError {
             return
         } catch {
+            guard generation == stateGeneration,
+                  sequence == statusRequestSequence,
+                  !isOnboardingInProgress
+            else { return }
             fail(error)
+        }
+    }
+
+    private func refreshHomebrewStatusPassively(expectedGeneration: UInt64) async {
+        guard let binary = homebrew.installedAgentBinary() else {
+            status = nil
+            doctor = nil
+            lastError = nil
+            lifecycle = .degraded("Homebrew 服务仍在运行，但找不到对应 agentd。")
+            return
+        }
+        let sequence = nextStatusRequestSequence()
+        do {
+            let current = try await agent.statusAt(binary)
+            guard expectedGeneration == stateGeneration,
+                  sequence == statusRequestSequence,
+                  !isOnboardingInProgress
+            else { return }
+            status = current
+            doctor = current.doctor
+            lastStatusRefreshAt = Date()
+            lastError = nil
+            if !current.serviceOK {
+                lifecycle = .degraded(current.serviceError ?? "Homebrew 服务尚未就绪。")
+            } else {
+                lifecycle = .migrationRequired
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard expectedGeneration == stateGeneration,
+                  sequence == statusRequestSequence,
+                  !isOnboardingInProgress
+            else { return }
+            lastError = error.localizedDescription
+            lifecycle = .degraded(error.localizedDescription)
         }
     }
 
@@ -1536,6 +1586,7 @@ final class HostStore {
         lastStatusRefreshAt = Date()
         lastReadinessCommandSuccessAt = Date()
         readinessFailureStartedAt = nil
+        guard !isOnboardingInProgress else { return }
         if resolved.serviceOK {
             lifecycle = .ready
         } else if isAwaitingServiceStart {
@@ -1562,9 +1613,12 @@ final class HostStore {
         return true
     }
 
-    private func fetchAndApplyLatestStatus() async throws -> AgentStatus? {
+    func fetchAndApplyLatestStatus(refreshRuntimes: Bool = false) async throws -> AgentStatus? {
+        let generation = stateGeneration
         let sequence = nextStatusRequestSequence()
-        let current = try await agent.status()
+        let request = refreshRuntimes ? agent.refreshRuntimeStatus ?? agent.status : agent.status
+        let current = try await request()
+        guard generation == stateGeneration else { return nil }
         return applyStatusResponse(current, sequence: sequence) ? current : nil
     }
 
@@ -1595,7 +1649,8 @@ final class HostStore {
             runtimeStatus: current.runtimeStatus,
             networkStatus: current.networkStatus,
             moduleStatus: previousModules,
-            moduleStatusState: .unavailable
+            moduleStatusState: .unavailable,
+            workspaceConfirmed: current.workspaceConfirmed
         )
     }
 
@@ -1638,7 +1693,8 @@ final class HostStore {
             runtimeStatus: staleSnapshot,
             networkStatus: current.networkStatus,
             moduleStatus: current.moduleStatus,
-            moduleStatusState: current.moduleStatusState
+            moduleStatusState: current.moduleStatusState,
+            workspaceConfirmed: current.workspaceConfirmed
         )
     }
 
@@ -1649,14 +1705,21 @@ final class HostStore {
     private func enableLoginLaunchBestEffort() async {
         guard services.mainAppStatus() != .enabled else {
             launchesAtLogin = true
+            loginItemWarning = nil
             return
         }
         do {
             try services.registerMainApp()
-            launchesAtLogin = services.mainAppStatus() == .enabled
+            let current = services.mainAppStatus()
+            launchesAtLogin = current == .enabled
+            if current == .enabled {
+                loginItemWarning = nil
+            } else if current == .requiresApproval {
+                loginItemWarning = "服务可继续使用，但主应用登录时启动需要在“登录项”中允许。"
+            }
         } catch {
             launchesAtLogin = false
-            lastError = "服务可继续使用，但登录启动未启用：\(error.localizedDescription)"
+            loginItemWarning = "服务可继续使用，但登录启动未启用：\(error.localizedDescription)"
         }
     }
 
@@ -1676,10 +1739,20 @@ final class HostStore {
     /// 常驻监控始终以 healthz 作为进程探针；readiness 和完整 runtime 状态按不同频率读取。
     /// 保持该入口为 internal，测试可以直接推进 tick，无需真实等待五分钟。
     func performMonitoringTick(_ tick: Int, now: Date) async {
-        // 启动闭环自己在轮询 status；监控此时不得把未就绪写成 degraded。
-        guard !isAwaitingServiceStart else { return }
+        // 启动闭环或向导未完成期间不让常驻监控改写生命周期或自动拉起服务。
+        guard !isRefreshingStatus, !isBusy, !isAwaitingServiceStart, !isOnboardingInProgress else { return }
         guard owner != .none, let endpoint = status?.endpoint else { return }
-        guard await health.check(endpoint) else {
+        let observedOwner = owner
+        let generation = stateGeneration
+        let healthy = await health.check(endpoint)
+        guard generation == stateGeneration,
+              owner == observedOwner,
+              !isRefreshingStatus,
+              !isBusy,
+              !isAwaitingServiceStart,
+              !isOnboardingInProgress
+        else { return }
+        guard healthy else {
             await refresh()
             return
         }
@@ -1691,26 +1764,41 @@ final class HostStore {
         }
         if tick.isMultiple(of: 30) {
             // 完整 status 已包含 readyz，本轮不再重复执行轻量 readiness。
+            // 这条路径也可能重新登记服务，需要与仪表板的被动检查互斥。
+            isRefreshingStatus = true
+            defer { isRefreshingStatus = false }
             await refreshMacAgentStatus(preserveStateOnCommandFailure: true, now: now)
+            guard generation == stateGeneration,
+                  owner == .macApp,
+                  !isAwaitingServiceStart,
+                  !isOnboardingInProgress
+            else { return }
             // healthz 已在本轮确认进程存活；status 中的 process_ok 即使瞬时为 false，
             // 也不能把一个明确的 readiness 故障误报为进程停止。
             if let current = status, !current.serviceOK {
                 lifecycle = .degraded(current.serviceError ?? "Codex 服务尚未就绪。")
             }
         } else if tick.isMultiple(of: 6) {
-            await refreshReadinessStatus(now: now)
+            await refreshReadinessStatus(now: now, expectedGeneration: generation)
         } else {
             applyReadinessStalenessIfNeeded(now: now)
         }
     }
 
-    private func refreshReadinessStatus(now: Date) async {
+    private func refreshReadinessStatus(now: Date, expectedGeneration: UInt64? = nil) async {
+        let generation = expectedGeneration ?? stateGeneration
+        let observedOwner = owner
         // 轻量 readiness 与完整 status 写入同一份状态。二者必须共享请求序号，
         // 否则先发出的慢 readiness 会在较新的完整状态之后回写旧结果。
         let sequence = nextStatusRequestSequence()
         do {
             let current = try await agent.readiness()
-            guard sequence == statusRequestSequence else { return }
+            guard generation == stateGeneration,
+                  sequence == statusRequestSequence,
+                  owner == observedOwner,
+                  !isAwaitingServiceStart,
+                  !isOnboardingInProgress
+            else { return }
             lastReadinessCommandSuccessAt = now
             readinessFailureStartedAt = nil
             let resolved = preservingTransientStatusSnapshotsIfNeeded(in: current)
@@ -1723,6 +1811,12 @@ final class HostStore {
         } catch is CancellationError {
             return
         } catch {
+            guard generation == stateGeneration,
+                  sequence == statusRequestSequence,
+                  owner == observedOwner,
+                  !isAwaitingServiceStart,
+                  !isOnboardingInProgress
+            else { return }
             applyReadinessStalenessIfNeeded(now: now)
         }
     }
@@ -1736,11 +1830,22 @@ final class HostStore {
         lifecycle = .degraded("进程存活，但 Codex 服务状态暂时无法确认")
     }
 
-    private func scheduleRuntimeStatusFollowUp() {
+    var hasScheduledRuntimeStatusFollowUp: Bool {
+        runtimeStatusFollowUpTask != nil
+    }
+
+    func scheduleRuntimeStatusFollowUp() {
         guard runtimeStatusFollowUpTask == nil else { return }
+        runtimeStatusFollowUpGeneration &+= 1
+        let followUpGeneration = runtimeStatusFollowUpGeneration
+        let expectedStateGeneration = stateGeneration
         runtimeStatusFollowUpTask = Task { [weak self] in
             guard let self else { return }
-            defer { runtimeStatusFollowUpTask = nil }
+            defer {
+                if self.runtimeStatusFollowUpGeneration == followUpGeneration {
+                    self.runtimeStatusFollowUpTask = nil
+                }
+            }
             // Provider 冷启动可能涉及 bridge 启动、OAuth 刷新和网络查询。
             // 菜单先展示缓存/refreshing，再在后台有界轮询，不能重新阻塞 readiness。
             // 首次 unavailable/额度刷新等 15 秒；凭据被拒等 30 秒轮换冷却后重试；
@@ -1760,7 +1865,12 @@ final class HostStore {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, owner == .macApp, !isBusy else { return }
+                guard !Task.isCancelled,
+                      owner == .macApp,
+                      !isBusy,
+                      !isOnboardingInProgress,
+                      stateGeneration == expectedStateGeneration
+                else { return }
                 guard !isRefreshingStatus else { continue }
 
                 guard retryState.delay(for: status?.runtimeStatus) == delay else { continue }
@@ -1776,12 +1886,12 @@ final class HostStore {
         }
     }
 
-    private var runtimeStatusNeedsFollowUp: Bool {
+    var runtimeStatusNeedsFollowUp: Bool {
         status?.runtimeStatus?.refreshing == true
             || status?.runtimeStatus?.hasRetryableFailure == true
     }
 
-    private func fail(_ error: Error) {
+    func fail(_ error: Error) {
         lastError = error.localizedDescription
         lifecycle = .failed(error.localizedDescription)
         startingDetail = nil
@@ -1793,198 +1903,4 @@ final class HostStore {
         }
     }
 
-#if DEBUG
-    static func preview(_ lifecycle: HostLifecycleState) -> HostStore {
-        let check = AgentCheck(name: "codex", ok: true, level: "", message: "Codex CLI 可执行", fix: nil)
-        let doctor = AgentDoctorResults(ok: true, version: "0.1.0", listen: "mimi-demo.local:8787", checks: [check])
-        let status = AgentStatus(
-            processOK: true,
-            serviceOK: true,
-            processError: nil,
-            serviceError: nil,
-            version: "0.1.0+mac.240",
-            serverVersion: "0.1.0+mac.240",
-            endpoint: "http://mimi-demo.local:8787",
-            configPath: "~/Library/Application Support/mimi-remote/config.json",
-            projects: 12,
-            doctorOK: true,
-            doctor: doctor,
-            pairExpires: nil,
-            runtimeStatus: AgentRuntimeStatusSnapshot(
-                checkedAt: ISO8601DateFormatter().string(from: Date()),
-                runtimes: [
-                    AgentRuntimeStatus(
-                        id: "codex",
-                        title: "Codex",
-                        enabled: true,
-                        state: .connected,
-                        version: "0.146.0-alpha.3.1",
-                        startedAt: ISO8601DateFormatter().string(
-                            from: Date().addingTimeInterval(-49 * 60 * 60)
-                        ),
-                        authMode: "chatgpt",
-                        planType: "plus",
-                        reason: nil,
-                        rateLimits: AgentRuntimeRateLimits(
-                            limitID: "codex",
-                            limitName: "Codex",
-                            planType: "plus",
-                            reachedType: nil,
-                            availability: "available",
-                            unavailableReason: nil,
-                            primary: AgentRuntimeRateLimitWindow(
-                                usedPercent: 62,
-                                windowDurationMins: 300,
-                                resetsAt: Int64(Date().addingTimeInterval(80 * 60).timeIntervalSince1970)
-                            ),
-                            secondary: AgentRuntimeRateLimitWindow(
-                                usedPercent: 31,
-                                windowDurationMins: 10_080,
-                                resetsAt: Int64(Date().addingTimeInterval(4 * 24 * 60 * 60).timeIntervalSince1970)
-                            ),
-                            hasCredits: true,
-                            creditsUnlimited: false,
-                            creditBalance: "12.34"
-                        )
-                    ),
-                    AgentRuntimeStatus(
-                        id: "claude",
-                        title: "Claude",
-                        enabled: true,
-                        state: .connected,
-                        version: "0.2.6",
-                        startedAt: ISO8601DateFormatter().string(
-                            from: Date().addingTimeInterval(-7.5 * 60 * 60)
-                        ),
-                        authMode: "oauth",
-                        planType: "pro",
-                        reason: nil,
-                        rateLimits: AgentRuntimeRateLimits(
-                            limitID: "claude",
-                            limitName: "Claude",
-                            planType: "pro",
-                            reachedType: nil,
-                            availability: "available",
-                            unavailableReason: nil,
-                            primary: AgentRuntimeRateLimitWindow(
-                                usedPercent: 24,
-                                windowDurationMins: 300,
-                                resetsAt: Int64(Date().addingTimeInterval(3 * 60 * 60).timeIntervalSince1970)
-                            ),
-                            secondary: AgentRuntimeRateLimitWindow(
-                                usedPercent: 48,
-                                windowDurationMins: 10_080,
-                                resetsAt: Int64(Date().addingTimeInterval(5 * 24 * 60 * 60).timeIntervalSince1970)
-                            ),
-                            hasCredits: nil,
-                            creditsUnlimited: nil,
-                            creditBalance: nil
-                        )
-                    ),
-                ]
-            )
-        )
-        let agent = AgentCommandClient(
-            configExists: { lifecycle != .notConfigured },
-            setup: { _ in PairingInfo(endpoint: status.endpoint, pairURL: "mimiremote://pair?pair_sig=preview", expiresAt: "10 分钟后", warnings: []) },
-            status: { status },
-            readiness: { status },
-            statusAt: { _ in status },
-            doctor: { _ in DoctorFixResults(fixes: [], results: doctor) },
-            configureClaude: { preference, restoreEnabled in
-                let enabled = restoreEnabled ?? (preference != .disabled)
-                return ClaudeConfigurationResult(
-                    enabled: enabled,
-                    available: enabled,
-                    preference: preference,
-                    previousEnabled: true,
-                    previousPreference: .enabled,
-                    changed: false,
-                    restartRequired: false,
-                    reason: enabled ? "ready" : "disabled_by_user",
-                    message: enabled
-                        ? "已检测到 Claude Code 和兼容的 Claude bridge。"
-                        : "Claude Code 模块已关闭。"
-                )
-            },
-            setLANAccess: { enabled in
-                NetworkConfigurationResult(
-                    lanEnabled: enabled,
-                    changed: false,
-                    restartRequired: false
-                )
-            },
-            pair: { network in
-                let endpoint = network == .localNetwork ? "http://192.168.31.20:8787" : status.endpoint
-                return PairingInfo(
-                    endpoint: endpoint,
-                    pairURL: "mimiremote://pair?pair_sig=preview-\(network.rawValue)",
-                    expiresAt: "10 分钟后",
-                    warnings: network == .localNetwork ? ["局域网配对仅适用于与这台 Mac 位于同一局域网的设备"] : []
-                )
-            },
-            version: { status.version },
-            diagnosticsStatus: {
-                AgentDiagnosticsStatus(
-                    enabled: true,
-                    expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(12 * 60)),
-                    currentBytes: 18_432,
-                    previousBytes: 64_128,
-                    totalBytes: 82_560,
-                    maxTotalBytes: 10 * 1_048_576,
-                    retentionDays: 7
-                )
-            },
-            setDetailedDiagnostics: { enabled in
-                AgentDiagnosticsStatus(
-                    enabled: enabled,
-                    expiresAt: enabled
-                        ? ISO8601DateFormatter().string(from: Date().addingTimeInterval(15 * 60))
-                        : nil,
-                    currentBytes: 18_432,
-                    previousBytes: 64_128, totalBytes: 82_560,
-                    maxTotalBytes: 10 * 1_048_576, retentionDays: 7
-                )
-            },
-            clearDiagnostics: {
-                AgentDiagnosticsStatus(
-                    enabled: false, expiresAt: nil, currentBytes: 0, previousBytes: 0,
-                    totalBytes: 0, maxTotalBytes: 10 * 1_048_576, retentionDays: 7
-                )
-            }
-        )
-        let services = ServiceManagementClient(
-            agentStatus: { .enabled },
-            agentConfigurationError: { nil },
-            isAgentRegistrationCurrent: { true },
-            markAgentRegistrationCurrent: {},
-            registerAgent: {},
-            unregisterAgent: {},
-            agentLaunchFailure: { nil },
-            mainAppStatus: { .enabled }, registerMainApp: {}, unregisterMainApp: {},
-            openLoginItemsSettings: {}
-        )
-        let homebrew = HomebrewServiceClient(
-            isLoaded: { lifecycle == .migrationRequired }, installedAgentBinary: { nil },
-            start: {}, stop: {}
-        )
-        let store = HostStore(
-            agent: agent,
-            services: services,
-            homebrew: homebrew,
-            health: HealthClient(check: { _ in true }, checkDirect: { _ in true }),
-            logs: AgentLogClient(
-                recentLines: { _ in [#"{"stage":"request","outcome":"failed","operation":"status"}"#] },
-                exportLines: { [#"{"stage":"request","outcome":"failed","operation":"status"}"#] }
-            )
-        )
-        store.lifecycle = lifecycle
-        if lifecycle != .notConfigured {
-            store.status = status
-            store.doctor = doctor
-            store.owner = lifecycle == .migrationRequired ? .homebrew : .macApp
-        }
-        return store
-    }
-#endif
 }

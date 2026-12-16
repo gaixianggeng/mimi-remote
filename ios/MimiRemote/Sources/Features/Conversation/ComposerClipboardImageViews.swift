@@ -1,16 +1,7 @@
-import Combine
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
-/// 剪贴板里有图片时，输入框上方出现一行提示和系统「粘贴」按钮（#829）。
-///
-/// 探测只读 `hasImages` 和 `changeCount`，不读取内容，不会弹出系统的「允许粘贴」提示；
-/// 真正读取用 `PasteButton`，这是系统认可的用户操作，同样不弹授权。
-/// 用过或关闭后记住当时的 `changeCount`，剪贴板换了新内容才会再次出现。
 struct ComposerClipboardImageState: Equatable {
-    var availableChangeCount: Int?
-    var dismissedChangeCount: Int?
     /// 粘贴图片编码、标注替换还没写回草稿时按草稿计数；不为零就禁止发送，
     /// 避免先发出不带图（或带原图）的消息，再把结果串到下一条（#845 评审）。
     var preparingCountByScope: [ComposerDraftScopeKey: Int] = [:]
@@ -29,113 +20,16 @@ struct ComposerClipboardImageState: Equatable {
         let next = (preparingCountByScope[scope] ?? 0) - 1
         preparingCountByScope[scope] = next > 0 ? next : nil
     }
-
-    var isVisible: Bool { availableChangeCount != nil }
-
-    mutating func refresh(hasImages: Bool, changeCount: Int, acceptsImages: Bool) {
-        guard acceptsImages, hasImages, changeCount != dismissedChangeCount else {
-            availableChangeCount = nil
-            return
-        }
-        availableChangeCount = changeCount
-    }
-
-    mutating func dismissCurrent() {
-        dismissedChangeCount = availableChangeCount
-        availableChangeCount = nil
-    }
 }
 
 extension ComposerView {
-    static var clipboardRefreshPublisher: AnyPublisher<Void, Never> {
-        Publishers.Merge(
-            NotificationCenter.default.publisher(for: UIPasteboard.changedNotification),
-            NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
-        )
-        .map { _ in () }
-        .eraseToAnyPublisher()
-    }
-
-    var acceptsPastedImages: Bool {
-        activeComposerDraftScope != .none
-            && RuntimeFeatureSupport.supportsAttachments(for: composerRuntimeProvider)
-    }
-
-    func refreshClipboardImageAvailability() {
-        let pasteboard = UIPasteboard.general
-        clipboardImageState.refresh(
-            hasImages: pasteboard.hasImages,
-            changeCount: pasteboard.changeCount,
-            acceptsImages: acceptsPastedImages
-        )
-    }
-
-    /// 输入框 ⌘V / 长按粘贴图片时的回调；当前通道不收附件时返回 nil，粘贴回落为普通文字粘贴。
+    /// 仅在当前草稿支持附件时接管输入框的图片粘贴。
     var composerPasteImagesHandler: (([Data]) -> Void)? {
-        guard acceptsPastedImages else { return nil }
-        return { images in
-            // 用过的剪贴板内容不再提示，避免同一张图被重复加入。
-            clipboardImageState.dismissCurrent()
-            addPastedImageData(images)
+        guard activeComposerDraftScope != .none,
+              RuntimeFeatureSupport.supportsAttachments(for: composerRuntimeProvider) else {
+            return nil
         }
-    }
-
-    @ViewBuilder
-    var clipboardImageNotice: some View {
-        if clipboardImageState.isVisible, acceptsPastedImages {
-            let tokens = themeStore.tokens(for: colorScheme)
-            HStack(spacing: 8) {
-                Image(systemName: "photo.on.rectangle")
-                    .foregroundStyle(tokens.secondaryText)
-                    .accessibilityHidden(true)
-                Text(L10n.text("ui.clipboard_has_image"))
-                    .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Spacer(minLength: 0)
-                PasteButton(supportedContentTypes: [.image]) { providers in
-                    Task { @MainActor in
-                        await addPastedImageProviders(providers)
-                    }
-                }
-                .labelStyle(.titleAndIcon)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-                .tint(tokens.accent)
-                .accessibilityIdentifier("composer.clipboardImage.paste")
-                Button {
-                    clipboardImageState.dismissCurrent()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(themeStore.uiFont(size: 12, weight: .semibold))
-                        .foregroundStyle(tokens.secondaryText)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.text("ui.close"))
-                .accessibilityIdentifier("composer.clipboardImage.dismiss")
-            }
-            .font(themeStore.uiFont(.caption))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .contain)
-        }
-    }
-
-    @MainActor
-    func addPastedImageProviders(_ providers: [NSItemProvider]) async {
-        var images: [Data] = []
-        for provider in providers {
-            if let data = try? await Self.loadImageData(from: provider) {
-                images.append(data)
-            }
-        }
-        clipboardImageState.dismissCurrent()
-        if images.isEmpty {
-            attachmentErrorMessage = L10n.text("ui.clipboard_image_unreadable")
-        } else {
-            addPastedImageData(images)
-        }
+        return addPastedImageData
     }
 
     func addPastedImageData(_ images: [Data]) {

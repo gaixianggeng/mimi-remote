@@ -13,6 +13,7 @@ require (
 	github.com/google/uuid v1.6.0
 	golang.org/x/image v0.41.0
 	golang.org/x/sys v0.46.0
+	golang.org/x/text v0.37.0
 	modernc.org/sqlite v1.55.0
 )
 

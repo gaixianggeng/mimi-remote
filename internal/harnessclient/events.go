@@ -117,7 +117,7 @@ func (c *Client) OpenStream(ctx context.Context, endpoint string, args any) (*St
 
 	frame := openFrame{Type: "open", StreamID: stream.streamID, Endpoint: endpoint}
 	frame.Payload.Args = args
-	if err := writeJSON(conn, frame); err != nil {
+	if err := writeJSON(ctx, conn, frame); err != nil {
 		stream.Close()
 		return nil, fmt.Errorf("harnessclient: 声明订阅失败：%w", err)
 	}
@@ -146,6 +146,10 @@ func (s *Stream) readLoop() {
 			// 单帧无法解析不终止订阅：Harness 的帧类型会演进，丢掉不认识的帧
 			// 比整条订阅失效更安全。上层直接消费 Frames 并决定需要哪些帧。
 			continue
+		}
+		// A physical upstream connection carries just this subscription.
+		if frame.StreamID != "" && frame.StreamID != s.streamID {
+			return
 		}
 		value, deliver := decodeMuxFrame(frame)
 		if !deliver {
@@ -254,12 +258,16 @@ func (c *Client) RespondOutcome(ctx context.Context, clientID, eventID string, o
 	return c.Call(ctx, EndpointEventsResult, args, nil)
 }
 
-func writeJSON(conn *websocket.Conn, value any) error {
+func writeJSON(ctx context.Context, conn *websocket.Conn, value any) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	if err := conn.SetWriteDeadline(time.Now().Add(eventsWriteWait)); err != nil {
+	deadline := time.Now().Add(eventsWriteWait)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return conn.WriteMessage(websocket.TextMessage, payload)

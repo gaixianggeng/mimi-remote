@@ -2,31 +2,61 @@ import SwiftUI
 
 struct MessageMarkdownBody: View {
     @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.conversationImageGalleryContext) private var inheritedGalleryContext
     let blocks: [MarkdownBlock]
     let style: MarkdownStyle
     var fillsWidth = true
+    var blockPathPrefix: [Int] = []
+    // 因 diff 折叠拆段时，图库仍按整条消息中的块位置查找图片。
+    var blockIndexOffset = 0
+    var galleryContext: ConversationImageGalleryContext?
+    var isProvisionalPlainStreaming = false
 
     var body: some View {
         let textStyle = MessageTextStyle(markdown: style, fontPreset: themeStore.uiFontPreset, codeFontPreset: themeStore.codeFontPreset)
+        let context = galleryContext ?? inheritedGalleryContext ?? ConversationImageGalleryCollector.context(from: blocks)
         VStack(alignment: .leading, spacing: style.blockSpacing) {
             ForEach(segments) { segment in
                 if segment.isText {
-                    MessageSelectableText(content: .markdown(segment.blocks), style: textStyle, fillsWidth: fillsWidth)
+                    MessageSelectableText(content: textContent(for: segment), style: textStyle, fillsWidth: fillsWidth)
                 } else if let block = segment.blocks.first {
-                    MarkdownBlockView(block: block, style: style, selectable: true)
+                    MarkdownBlockView(
+                        block: block,
+                        style: style,
+                        selectable: true,
+                        blockPath: blockPath(at: segment.startIndex)
+                    )
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .environment(\.conversationImageGalleryContext, context)
+    }
+
+    func blockPath(at index: Int) -> [Int] {
+        blockPathPrefix + [blockIndexOffset + index]
+    }
+
+    private func textContent(for segment: Segment) -> MessageTextContent {
+        if isProvisionalPlainStreaming, segment.blocks.count == 1,
+           case .paragraph(let inline) = segment.blocks.first?.kind, !inline.hasFormatting {
+            return .provisionalStreamingParagraph(inline.plain)
+        }
+        return .markdown(segment.blocks)
     }
 
     private var segments: [Segment] {
         var result: [Segment] = []
-        for block in blocks {
+        for (index, block) in blocks.enumerated() {
             if block.supportsContinuousTextSelection, result.last?.isText == true {
                 result[result.count - 1].blocks.append(block)
             } else {
-                result.append(Segment(id: block.id, blocks: [block], isText: block.supportsContinuousTextSelection))
+                result.append(Segment(
+                    id: block.id,
+                    startIndex: index,
+                    blocks: [block],
+                    isText: block.supportsContinuousTextSelection
+                ))
             }
         }
         return result
@@ -34,6 +64,7 @@ struct MessageMarkdownBody: View {
 
     private struct Segment: Identifiable {
         let id: Int
+        let startIndex: Int
         var blocks: [MarkdownBlock]
         let isText: Bool
     }

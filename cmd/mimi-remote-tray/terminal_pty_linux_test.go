@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,15 @@ func TestLinuxTerminalPTYNavigation(t *testing.T) {
 		}
 		return
 	}
+	for _, lang := range []string{"en", "zh"} {
+		t.Run(lang, func(t *testing.T) {
+			t.Setenv("MIMI_TRAY_LANG", lang)
+			testLinuxTerminalPTYNavigation(t)
+		})
+	}
+}
+
+func testLinuxTerminalPTYNavigation(t *testing.T) {
 	dir := t.TempDir()
 	agent := filepath.Join(dir, "agentd")
 	script := `#!/bin/sh
@@ -74,11 +84,11 @@ fi
 			}
 		}
 	}
-	readUntil("选择后按 Enter")
+	readUntil(linuxText("选择后按 Enter", "Choose an option and press Enter"))
 	_, _ = terminal.Write([]byte("1\n"))
-	readUntil("输入 enable 确认")
+	readUntil(linuxText("输入 enable 确认", "Type enable to confirm"))
 	_, _ = terminal.Write([]byte("no\n"))
-	readUntil("已取消")
+	readUntil(linuxText("已取消", "Cancelled"))
 	_, _ = terminal.Write([]byte("q\n"))
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -89,5 +99,30 @@ fi
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("terminal did not quit")
+	}
+}
+
+func TestLinuxTerminalRejectsRedirectedPairingOutput(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
+	if os.Getenv("MIMI_TRAY_TEST_REDIRECT") != "" {
+		err := runLinuxTerminal("", "pair-lan")
+		if err == nil || !strings.Contains(err.Error(), "请在交互终端运行") {
+			t.Fatal("terminal did not reject redirected output before starting pairing")
+		}
+		return
+	}
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLinuxTerminalRejectsRedirectedPairingOutput$")
+	cmd.Env = append(os.Environ(), "MIMI_TRAY_TEST_REDIRECT=1")
+	cmd.Stdin = slave
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
 	}
 }

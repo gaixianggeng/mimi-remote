@@ -90,6 +90,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     let source: String
     let runtimeProvider: String?
     let resumeID: String?
+    // Harness 目录的下一轮模型投影，只在内存中用于展示。
+    var harnessModelSelection: HarnessModelSelection?
     var createdAt: Date?
     var updatedAt: Date?
     var recencyAt: Date?
@@ -115,10 +117,31 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// Codex 会话的 writer 被电脑上另一个 Codex 进程占着（通常是普通 Desktop “This Mac”）。只说明
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
+    /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
+    var externalSyncState: ExternalSessionSyncState? = nil
     /// Claude 桌面版"主会话派生会话"的父会话线程 ID，只用于列表分组展示。
     /// 派生会话是完整会话，和 `parentThreadID`（子 Agent，只读）无关，不参与授权。
     var spawnedFromThreadID: String?
+    /// Antigravity 会话来源标识（`"cli"` 或 `"other"`），用于列表轻量胶囊区分 CLI 与桌面端会话。
+    var sessionOrigin: String? = nil
+    /// 会话原工作目录在电脑上已移动或删除时为 true，保留只读历史并提示路径缺失（C14/C15）。
+    var cwdMissing: Bool? = nil
     let context: SessionContextSnapshot?
+
+    /// Antigravity 会话来源小标签（仅 Antigravity 展示 `CLI` / `Other`）。
+    var antigravityOriginBadgeTitle: String? {
+        guard CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider ?? source) == "agy" else {
+            return nil
+        }
+        switch sessionOrigin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cli":
+            return "CLI"
+        case "other":
+            return "Other"
+        default:
+            return nil
+        }
+    }
 
     /// 会话列表只认有名称的分支；空白值和 detached HEAD 不应伪装成可读分支。
     var gitBranchName: String? {
@@ -156,9 +179,12 @@ struct AgentSession: Identifiable, Codable, Hashable {
     }
 
     /// 旧 App Server 的普通顶层 thread 没有 capability 字段，继续沿用既有可写行为；
-    /// 子会话缺字段则 fail-closed，避免把协议未知误当成可直接输入。
+    /// 子会话缺字段或原目录已缺失则 fail-closed，避免把协议未知或目录失效误当成可直接输入。
     var allowsDirectInput: Bool {
-        canAcceptDirectInput ?? !isSubagentThread
+        if cwdMissing == true {
+            return false
+        }
+        return canAcceptDirectInput ?? !isSubagentThread
     }
 
     /// 父子关系或明确的 subAgent source 任一成立，都按结构子任务处理。
@@ -183,6 +209,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         status: String,
         source: String,
         runtimeProvider: String? = nil,
+        harnessModelSelection: HarnessModelSelection? = nil,
         resumeID: String?,
         createdAt: Date?,
         updatedAt: Date?,
@@ -204,7 +231,10 @@ struct AgentSession: Identifiable, Codable, Hashable {
         canAcceptDirectInput: Bool? = nil,
         claudeOwner: ClaudeSessionOwner? = nil,
         writerHeldElsewhere: Bool? = nil,
+        externalSyncState: ExternalSessionSyncState? = nil,
         spawnedFromThreadID: String? = nil,
+        sessionOrigin: String? = nil,
+        cwdMissing: Bool? = nil,
         context: SessionContextSnapshot? = nil
     ) {
         self.id = id
@@ -216,6 +246,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         self.source = source
         let normalizedRuntimeProvider = runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.runtimeProvider = normalizedRuntimeProvider?.isEmpty == false ? normalizedRuntimeProvider : nil
+        self.harnessModelSelection = harnessModelSelection
         self.resumeID = resumeID
         self.createdAt = createdAt ?? context?.createdAt
         self.updatedAt = updatedAt
@@ -249,10 +280,14 @@ struct AgentSession: Identifiable, Codable, Hashable {
         self.canAcceptDirectInput = canAcceptDirectInput
         self.claudeOwner = claudeOwner
         self.writerHeldElsewhere = writerHeldElsewhere
+        self.externalSyncState = externalSyncState
         let normalizedSpawnedFrom = spawnedFromThreadID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.spawnedFromThreadID = normalizedSpawnedFrom?.isEmpty == false && normalizedSpawnedFrom != id
             ? normalizedSpawnedFrom
             : nil
+        let normalizedOrigin = sessionOrigin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.sessionOrigin = normalizedOrigin?.isEmpty == false ? normalizedOrigin : nil
+        self.cwdMissing = cwdMissing
         self.context = context
     }
 
@@ -314,6 +349,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
         case canAcceptDirectInput = "can_accept_direct_input"
         case claudeOwner = "claude_owner"
         case spawnedFromThreadID = "spawned_from_thread_id"
+        case sessionOrigin = "session_origin"
+        case cwdMissing = "cwd_missing"
         case context
     }
 }
@@ -375,12 +412,17 @@ struct ClaudeSessionOwner: Codable, Hashable, Sendable {
         status == "busy" || status == "shell"
     }
 
+    /// 桌面版配置第三方模型网关时登记为 `claude-desktop-3p`（#991），按前缀识别。
+    var isDesktop: Bool {
+        entrypoint?.hasPrefix("claude-desktop") == true
+    }
+
     /// 给用户看的持有方名称。`entrypoint` 是 Claude Code 写进登记文件的固定值。
     var displayName: String {
         switch entrypoint {
         case "cli":
             return L10n.text("ui.claude_owner_terminal")
-        case "claude-desktop":
+        case let value? where value.hasPrefix("claude-desktop"):
             return L10n.text("ui.claude_owner_desktop")
         case "claude-vscode":
             return L10n.text("ui.claude_owner_vscode")
@@ -581,9 +623,27 @@ extension AgentSession {
             break
         }
 
-        // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。这里也不说“运行中”，
-        // 共享 App Server 看不到另一个实例里的回合。
+        // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。
+        // 服务端确认 rollout 正在写入（busy）或等待确认（waiting）时分层展示；静态占锁仍只说“已在电脑打开”，绝不假转圈。
         if writerHeldElsewhere == true {
+            if let reason = externalWaitingReason {
+                return AgentSessionDisplayStatus(
+                    title: reason.title,
+                    systemImage: "desktopcomputer",
+                    tone: .warning,
+                    showsSpinner: false,
+                    staysVisibleInList: true
+                )
+            }
+            if isExternallyRunningOnComputer {
+                return AgentSessionDisplayStatus(
+                    title: L10n.text("ui.running_on_computer"),
+                    systemImage: "desktopcomputer",
+                    tone: .active,
+                    showsSpinner: true,
+                    staysVisibleInList: true
+                )
+            }
             return AgentSessionDisplayStatus(
                 title: L10n.text("ui.session_open_on_computer"),
                 systemImage: "desktopcomputer",
@@ -1107,7 +1167,14 @@ enum ConversationImageItemProjection {
             source = result.flatMap(supportedImageSource) ?? firstNonEmptyPath(in: item, keys: ["savedPath", "saved_path"])
         case "imageView":
             title = L10n.text("ui.screenshot")
-            source = firstNonEmptyPath(in: item, keys: ["path"])
+            let path = firstNonEmptyPath(in: item, keys: ["path"])
+            if let media = item["historyMediaUrl"]?.stringValue, media.hasPrefix("agentd-history-media://") {
+                // 片段仅供客户端在短期缓存失效时回退，不能拼进历史媒体的请求 ID。
+                let fallback = path?.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+                source = media + (fallback.map { "#path=" + $0 } ?? "")
+            } else {
+                source = path
+            }
         default:
             return nil
         }
@@ -1401,7 +1468,7 @@ final class MessageRenderPlanCache {
 
     private func renumber(_ blocks: [MarkdownBlock]) -> [MarkdownBlock] {
         blocks.enumerated().map { index, block in
-            MarkdownBlock(id: index, sourceByteRange: block.sourceByteRange, kind: block.kind)
+            block.renumbered(to: index)
         }
     }
 
@@ -1452,6 +1519,11 @@ enum ConversationFileReferenceDetector {
 
     static func imageReferences(in text: String, limit: Int = 5) -> [ConversationFileReference] {
         references(in: text, limit: limit, allowedExtensions: imageExtensions)
+    }
+
+    static func isImagePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
     }
 
     private static func references(

@@ -16,6 +16,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var connectionGeneration = 0
     @Published private(set) var activeHostState: ActiveHostState
     @Published private(set) var isCredentialMemorySuspended = false
+    @Published private(set) var hasLoadedLocalHostState = false
+    @Published private(set) var hasPendingKeychainRecovery = false
     @Published var token: String
     // 每次写入都递增，被取消的探测据此判断期间是否有更新的结论（见 AppStoreConnectionTesting）。
     @Published var connectionStatus: ConnectionStatus = .idle { didSet { connectionStatusRevision &+= 1 } }
@@ -54,7 +56,7 @@ final class AppStore: ObservableObject {
     private let hostSwitchPreparationTimeout: TimeInterval
     private let usesDefaultRouteProbe: Bool
     var ephemeralLocalProfileID: String?
-    private var isConnectionPreflightRunning = false
+    private var runningPreflight: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
     var onTailcatPreflightFailure: ((Error) -> Void)?
     private var automaticSettingsConnectionTestState: AutomaticSettingsConnectionTestState = .pending
@@ -62,14 +64,19 @@ final class AppStore: ObservableObject {
     var activeRouteEndpoint: String?
     var isTailcatExperimentModeEnabled = false
     var tailcatExperimentEndpoint: String?
+    var verifiedTailcatRoute: (generation: Int, credential: String)?
+    let memberIndex = MemberAttentionIndex()
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
+            if oldValue !== activeRuntimeBundle { memberIndex.clear() }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
+                installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
             }
         }
     }
     private var activeRuntimeIdentity: String?
+    let nativeHarnessFactory: HarnessSessionClientFactory
     /// 会话 → Runtime 路由按连接档案（Profile + Mac 安装身份）保留，同一档案的 bundle 重建沿用：
     /// 回后台清凭据也会丢弃 bundle，表若随之清空，回前台后 Claude 会话的请求会默认落到 Codex（#784）。
     /// 换档案就换一份新表，旧 bundle 的迟到写入只落在旧表里。
@@ -85,7 +92,7 @@ final class AppStore: ObservableObject {
         }
     }
     private var credentialSuspensionTask: Task<Void, Never>?
-    private var credentialLifecycleGeneration: UInt64 = 0
+    private(set) var credentialLifecycleGeneration: UInt64 = 0
     // 仅由 AppStoreCapabilities extension 使用，用 generation 拒绝迟到的协商响应。
     var capabilityNegotiationGeneration: UInt64 = 0
 #if DEBUG
@@ -106,7 +113,8 @@ final class AppStore: ObservableObject {
         gatewayProbeTransportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
         gatewayTransportFactory: (() -> CodexAppServerTransport)? = nil,
         hostSwitchPreparationTimeout: TimeInterval = 8,
-        allowsEphemeralLocalCredentialFallback: Bool? = nil
+        allowsEphemeralLocalCredentialFallback: Bool? = nil,
+        nativeHarnessFactory: @escaping HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
     ) {
         self.defaults = defaults
         self.tokenStore = tokenStore
@@ -122,6 +130,7 @@ final class AppStore: ObservableObject {
         self.agentAPISession = agentAPISession
         self.gatewayProbeTransportFactory = gatewayProbeTransportFactory
         self.gatewayTransportFactory = gatewayTransportFactory
+        self.nativeHarnessFactory = nativeHarnessFactory
         self.hostSwitchPreparationTimeout = hostSwitchPreparationTimeout
         self.routeProbe = routeProbe ?? { endpoint, token, timeout in
             try await Self.defaultConnectionRouteProbe(
@@ -144,59 +153,20 @@ final class AppStore: ObservableObject {
             })
             : routeVersionProbe
 
-        var initialProfiles = Self.loadConnectionProfiles(from: defaults)
-        if defaults.data(forKey: Self.profilesKey) == nil,
-           !initialProfiles.isEmpty,
-           let migratedProfiles = try? JSONEncoder().encode(initialProfiles) {
-            defaults.set(migratedProfiles, forKey: Self.profilesKey)
-        }
-        var initialActiveProfileID = defaults.string(forKey: Self.activeProfileIDKey)
-        var initialEndpoint = defaults.string(forKey: endpointKey) ?? defaultEndpoint
-        var initialToken = ""
-
-        if let activeProfileID = initialActiveProfileID,
-           let activeProfile = initialProfiles.first(where: { $0.id == activeProfileID }),
-           let profileToken = try? tokenStore.load(profileID: activeProfileID),
-           !profileToken.isEmpty {
-            initialEndpoint = activeProfile.endpoint
-            initialToken = profileToken
-        } else if initialProfiles.isEmpty {
-            // 稳定 V2 冷启动只读 active profile account；只有确实没有 Profile 时才读一次 legacy，
-            // 避免保存 5 台 Mac 后把 Keychain 读取次数带进首屏关键路径。
-            initialToken = tokenStore.load()
-            if initialToken.isEmpty {
-                initialActiveProfileID = nil
-            } else {
-                // 旧版本只有一个 endpoint + `agentd-token`。先把 Token 写入新的独立 account，
-                // 成功后才发布档案元数据；任一步失败都继续使用旧内存态和旧 Keychain 项。
-                let normalizedEndpoint = (try? Self.validatedEndpoint(initialEndpoint)) ?? defaultEndpoint
-                let migratedProfile = ConnectionProfile(
-                    id: UUID().uuidString,
-                    displayName: Self.defaultProfileDisplayName(endpoint: normalizedEndpoint),
-                    endpoint: normalizedEndpoint,
-                    lastSuccessfulAt: nil
-                )
-                do {
-                    let encodedProfiles = try JSONEncoder().encode([migratedProfile])
-                    try tokenStore.save(initialToken, profileID: migratedProfile.id)
-                    defaults.set(encodedProfiles, forKey: Self.profilesKey)
-                    defaults.set(encodedProfiles, forKey: Self.legacyProfilesKey)
-                    defaults.set(migratedProfile.id, forKey: Self.activeProfileIDKey)
-                    initialProfiles = [migratedProfile]
-                    initialActiveProfileID = migratedProfile.id
-                    // 新档案已完整可恢复后再清理 legacy；删除失败只会留下冗余 Keychain 项，
-                    // 不会让当前连接或新档案失效。
-                    try? tokenStore.delete(allowMissing: true)
-                } catch {
-                    initialProfiles = []
-                    initialActiveProfileID = nil
-                }
-            }
-        } else {
-            // 已存在档案时，即使 legacy item 因旧迁移清理失败而残留，也绝不能重新迁移并覆盖档案列表。
-            // 当前档案 Token 不可读时先退出 active 状态，让用户显式重试或重新配对。
-            initialActiveProfileID = nil
-        }
+        let resolvedInitial = Self.resolveInitialHostCredentials(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            endpointKey: endpointKey,
+            profilesKey: Self.profilesKey,
+            legacyProfilesKey: Self.legacyProfilesKey,
+            activeProfileIDKey: Self.activeProfileIDKey,
+            defaultEndpoint: defaultEndpoint
+        )
+        var initialProfiles = resolvedInitial.profiles
+        var initialActiveProfileID = resolvedInitial.activeProfileID
+        var initialEndpoint = resolvedInitial.endpoint
+        var initialToken = resolvedInitial.token
+        let initialPendingKeychainRecovery = resolvedInitial.hasPendingKeychainRecovery
 #if DEBUG
         // Debug 启动参数只影响本次内存态，避免把本地调试 token 写进 Keychain 或带进 Release 流程。
         if let debugEndpoint = debugLaunchConfiguration.endpoint,
@@ -264,6 +234,8 @@ final class AppStore: ObservableObject {
         // 启动即清理旧公网备用地址，避免升级后继续保留已下线入口或敏感公网配置。
         defaults.removeObject(forKey: retiredFallbackEndpointKey)
         defaults.removeObject(forKey: retiredConnectionModeKey)
+        hasPendingKeychainRecovery = initialPendingKeychainRecovery
+        hasLoadedLocalHostState = true
     }
 
     var isConfigured: Bool {
@@ -366,12 +338,19 @@ final class AppStore: ObservableObject {
 #if DEBUG
         guard !debugLaunchConfiguration.seedsStoreScreenshotUI else { return }
 #endif
-        if activeConnectionProfileID == ephemeralLocalProfileID {
+        guard !hasNoConfiguredHost else { return }
+        if let activeConnectionProfileID,
+           activeConnectionProfileID == ephemeralLocalProfileID {
             // 开发包没有可恢复的 Keychain 项；后台保留本进程短期凭据，
             // 进程退出后自然清空，下一次启动必须重新向 agentd 领取。
             return
         }
         credentialLifecycleGeneration &+= 1
+        if connectionProfiles.isEmpty,
+           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 旧单连接在退后台清空内存 Token 后，仍保留 Keychain 恢复路径，避免误跳无主机空态。
+            hasPendingKeychainRecovery = true
+        }
         // 先标记“临时挂起”再清空 Token，让根视图继续保留当前会话；
         // 否则 SwiftUI 会把短暂的空 Token 误判成从未配对并切到初始设置页。
         isCredentialMemorySuspended = true
@@ -388,20 +367,44 @@ final class AppStore: ObservableObject {
 
     /// SessionStore 恢复任何 REST/WS 之前先取回当前 Profile Token，避免后台清理后
     /// 使用空凭据触发一次无意义的 401 或创建半初始化 Runtime。
-    func restoreCredentialsForForeground() async throws {
+    func restoreCredentialsForForeground(expectedLifecycleGeneration: UInt64? = nil) async throws {
 #if DEBUG
         if debugLaunchConfiguration.restoreStoreScreenshotCredentials(token: &token, isCredentialMemorySuspended: &isCredentialMemorySuspended, connectionStatus: &connectionStatus, lastError: &lastError) { return }
 #endif
-        let lifecycleGeneration = credentialLifecycleGeneration
+        try Task.checkCancellation()
+        let scope = ForegroundCredentialRestoreScope(self, expectedLifecycleGeneration: expectedLifecycleGeneration)
+        guard scope.isCurrent(self) else { throw CancellationError() }
         let suspensionTask = credentialSuspensionTask
         await suspensionTask?.value
-        guard credentialLifecycleGeneration == lifecycleGeneration else {
-            throw CancellationError()
-        }
+        guard !Task.isCancelled, scope.isCurrent(self) else { throw CancellationError() }
         credentialSuspensionTask = nil
         guard let profileID = activeConnectionProfileID,
               connectionProfiles.contains(where: { $0.id == profileID }) else {
-            isCredentialMemorySuspended = false
+            guard connectionProfiles.isEmpty, hasPendingKeychainRecovery else {
+                isCredentialMemorySuspended = false
+                return
+            }
+            do {
+                let restoredLegacyToken = try await credentialVault.legacyToken()
+                guard !Task.isCancelled, scope.isCurrent(self), connectionProfiles.isEmpty else {
+                    throw CancellationError()
+                }
+                let trimmedLegacy = restoredLegacyToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedLegacy.isEmpty {
+                    token = restoredLegacyToken
+                }
+                // Keychain 已可读（无论恢复出旧凭据还是确认无旧凭据），结束本次待恢复标记。
+                hasPendingKeychainRecovery = false
+                isCredentialMemorySuspended = false
+            } catch {
+                let disposition = scope.failureDisposition(error, for: self)
+                guard disposition != .cancelled else { throw CancellationError() }
+                isCredentialMemorySuspended = false
+                if disposition == .deferred || (error as? TokenStoreError)?.isMissingEntitlement == true {
+                    hasPendingKeychainRecovery = disposition == .deferred
+                }
+                throw error
+            }
             return
         }
         do {
@@ -409,17 +412,19 @@ final class AppStore: ObservableObject {
             guard !restoredToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw ConnectionProfileError.missingToken
             }
-            // await 期间若再次进入后台或切换连接，旧 Token 不得重新出现在内存中。
-            guard credentialLifecycleGeneration == lifecycleGeneration,
-                  activeConnectionProfileID == profileID else {
+            // await 期间若再次进入后台、取消恢复或切换连接，旧 Token 不得重新出现在内存中。
+            guard !Task.isCancelled, scope.isCurrent(self) else {
                 throw CancellationError()
             }
             token = restoredToken
+            hasPendingKeychainRecovery = false
             isCredentialMemorySuspended = false
         } catch {
-            // 真正的凭据读取失败仍应退出工作台；新的后台代次则继续保留挂起状态。
-            if credentialLifecycleGeneration == lifecycleGeneration {
-                isCredentialMemorySuspended = false
+            // 已退役的恢复保留挂起状态。仍在前台的读取取消保留重试入口，让用户可以换电脑。
+            guard scope.failureDisposition(error, for: self) != .cancelled else { throw CancellationError() }
+            isCredentialMemorySuspended = false
+            if (error as? TokenStoreError)?.isMissingEntitlement != true {
+                hasPendingKeychainRecovery = true
             }
             throw error
         }
@@ -443,7 +448,7 @@ final class AppStore: ObservableObject {
         // 后台主动清空的只是敏感内存，不代表配对关系失效。保留根工作台可让
         // App 切换器继续显示离开前的会话，同时不把 Token 留在内存或继续联网。
         if isCredentialMemorySuspended,
-           activeConnectionProfile != nil,
+           (activeConnectionProfile != nil || hasPendingKeychainRecovery),
            !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return true
         }
@@ -523,7 +528,8 @@ final class AppStore: ObservableObject {
         tailscaleDNSName: String? = nil,
         tailscaleDeviceName: String? = nil,
         hostDeviceName: String? = nil,
-        adoptsHostDeviceName: Bool = true
+        adoptsHostDeviceName: Bool = true,
+        preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
         let normalizedEndpoint = try Self.validatedEndpoint(endpoint)
         let normalizedDNSName = ConnectionProfile.normalizedTailscaleDNSName(tailscaleDNSName)
@@ -547,7 +553,8 @@ final class AppStore: ObservableObject {
                         tailscaleDNSName: normalizedDNSName,
                         tailscaleDeviceName: normalizedDeviceName,
                         hostDeviceName: hostDeviceName,
-                        adoptsHostDeviceName: adoptsHostDeviceName
+                        adoptsHostDeviceName: adoptsHostDeviceName,
+                        preparationTimeout: preparationTimeout
                     )
                 }
 
@@ -857,6 +864,7 @@ final class AppStore: ObservableObject {
         token = prepared.token
         connectionProfiles = nextProfiles
         activeConnectionProfileID = targetProfile.id
+        hasPendingKeychainRecovery = false
         if let previousEphemeralProfileID,
            previousEphemeralProfileID != targetProfile.id {
             // 旧临时档案没有 Keychain 项，只清理进程内 Token，避免 entitlement 错误扩大失败面。
@@ -900,6 +908,7 @@ final class AppStore: ObservableObject {
         }
         // prepare 已对这组凭据验证过 version、config 和 gateway 初始化，提交成功就是「已连接」。
         // 不在这里改写的话，上一轮配对失败留下的 .failed 会被新连接继承，会话页整页报旧错误（#730）。
+        rememberVerifiedTailcatRoute()
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
         HostSwitchSignpost.event("host_commit")
@@ -943,6 +952,7 @@ final class AppStore: ObservableObject {
         connectionProfiles = nextProfiles
         activeConnectionProfileID = nil
         ephemeralLocalProfileID = nil
+        hasPendingKeychainRecovery = false
         connectionGeneration += 1
         token = ""
         let legacyProfileID = "legacy"
@@ -978,6 +988,7 @@ final class AppStore: ObservableObject {
         try await credentialVault.delete(profileID: id)
         persistProfiles(encodedProfiles)
         connectionProfiles = nextProfiles
+        if nextProfiles.isEmpty { hasPendingKeychainRecovery = false }
         // 档案删了，它的预览副本也不会再被用到（#918）。
         await MediaWorker.shared.discardPreviews(profileID: id)
     }
@@ -1033,8 +1044,11 @@ final class AppStore: ObservableObject {
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
-        affectsConnectionStatus: Bool = true
+        affectsConnectionStatus: Bool = true,
+        onReport: ((ConnectionTestReport) -> Void)? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
+        let scope = ConnectionProbeScope(self)
         let startedAt = Date()
         var stages: [ConnectionTestStageTiming] = []
         var gatewayDiagnosticsBaseline: RelayDiagnosticsResponse?
@@ -1045,9 +1059,7 @@ final class AppStore: ObservableObject {
             connectionStatus = .testing
             lastError = nil
         }
-        lastConnectionTestDurationMillis = nil
-        lastConnectionTestReport = nil
-
+        let statusRevision = connectionStatusRevision
         func appendStage(_ kind: ConnectionTestStageTiming.Kind, since stageStartedAt: Date, status: ConnectionTestStageTiming.Status) {
             stages.append(ConnectionTestStageTiming(
                 kind: kind,
@@ -1056,7 +1068,9 @@ final class AppStore: ObservableObject {
             ))
         }
 
-        func publishReport() {
+        func publishReport() throws {
+            guard scope.canVerify(self),
+                  !affectsConnectionStatus || statusRevision == connectionStatusRevision else { throw CancellationError() }
             // 诊断快照是为了定位瓶颈，不属于真实业务链路；总耗时只汇总上面几个测试阶段。
             let totalMillis = stages.reduce(0) { $0 + $1.durationMillis }
             let report = ConnectionTestReport(
@@ -1071,6 +1085,14 @@ final class AppStore: ObservableObject {
             lastConnectionTestDurationMillis = totalMillis
             lastConnectionTestReport = report
             rememberConnectionTestReport(report)
+            onReport?(report)
+        }
+
+        func recordFailure(_ kind: ConnectionTestStageTiming.Kind, since startedAt: Date, error: Error) throws -> Never {
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
+            appendStage(kind, since: startedAt, status: .failed(error.localizedDescription))
+            try publishReport()
+            throw error
         }
 
         func captureGatewayDiagnostics(client: AgentAPIClient, gatewayStartedAt: Date) async {
@@ -1084,7 +1106,7 @@ final class AppStore: ObservableObject {
                 gatewayDiagnosticsError = nil
             } catch {
                 gatewayDiagnostics = nil
-                gatewayDiagnosticsError = error.localizedDescription
+                gatewayDiagnosticsError = CodexAppServerConnection.isExplicitCancellation(error) ? nil : error.localizedDescription
             }
         }
 
@@ -1101,9 +1123,7 @@ final class AppStore: ObservableObject {
             _ = try await client.health()
             appendStage(.health, since: healthStartedAt, status: .succeeded)
         } catch {
-            appendStage(.health, since: healthStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.health, since: healthStartedAt, error: error)
         }
 
         let versionStartedAt = Date()
@@ -1112,9 +1132,7 @@ final class AppStore: ObservableObject {
             version = try await client.version()
             appendStage(.version, since: versionStartedAt, status: .succeeded)
         } catch {
-            appendStage(.version, since: versionStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.version, since: versionStartedAt, error: error)
         }
 
         let configStartedAt = Date()
@@ -1123,30 +1141,31 @@ final class AppStore: ObservableObject {
             config = try await client.appServerConfig()
             appendStage(.appServerConfig, since: configStartedAt, status: .succeeded)
         } catch {
-            appendStage(.appServerConfig, since: configStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.appServerConfig, since: configStartedAt, error: error)
         }
 
         gatewayDiagnosticsBaseline = try? await client.relayDiagnostics()
 
         let gatewayStartedAt = Date()
         do {
+            try Task.checkCancellation()
             try await Self.validateAvailableGateway(
                 endpoint: normalized,
                 token: token,
                 timeout: routeProbeTimeout,
                 config: config,
-                transportFactory: gatewayProbeTransportFactory
+                transportFactory: gatewayProbeTransportFactory,
+                preservesInitializeCancellation: true
             )
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .succeeded)
         } catch {
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .failed(error.localizedDescription))
             await captureGatewayDiagnostics(client: client, gatewayStartedAt: gatewayStartedAt)
             if route == .tailscale {
                 await captureTailscaleNetworkPath(client: client)
             }
-            publishReport()
+            try publishReport()
             throw error
         }
 
@@ -1154,7 +1173,8 @@ final class AppStore: ObservableObject {
         if route == .tailscale {
             await captureTailscaleNetworkPath(client: client)
         }
-        publishReport()
+        try Task.checkCancellation()
+        try publishReport()
         if affectsConnectionStatus {
             connectionStatus = .connected(version.version)
         }
@@ -1213,12 +1233,12 @@ final class AppStore: ObservableObject {
             return false
         }
 
-        await testConnection(
+        let outcome = await testConnection(
             endpoint: connectionEndpoint,
             token: token,
             route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale
         )
-        if Task.isCancelled {
+        if case .cancelled = outcome {
             shouldRetryAfterCancellation = true
         }
         return true
@@ -1233,8 +1253,12 @@ final class AppStore: ObservableObject {
 #if DEBUG
         if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return true }
 #endif
+        let scope = ConnectionProbeScope(self)
+        guard scope.canVerify(self) else { return false }
         let usesTailcatExperiment = isTailcatExperimentModeEnabled
         if usesTailcatExperiment, tailcatExperimentEndpoint == nil {
+            // 启动准备拥有这段窗口，后台自动探测不能把尚未建立的本地端口当成故障。
+            guard force else { return false }
             let error = URLError(.notConnectedToInternet)
             connectionStatus = .failed(error.localizedDescription)
             lastError = error.localizedDescription
@@ -1244,15 +1268,14 @@ final class AppStore: ObservableObject {
         let localAvailable = usesTailcatExperiment || !shouldProbeLocal
             ? false
             : await detectLocalAgent(force: force)
+        guard scope.canVerify(self) else { return false }
         if !force, case .connected = connectionStatus {
             return true
         }
         // RootView 和设置页可能同时触发；只保留一次探测，避免重复建立 WebSocket。
-        guard !isConnectionPreflightRunning else {
-            return false
-        }
-        isConnectionPreflightRunning = true
-        defer { isConnectionPreflightRunning = false }
+        guard runningPreflight != scope else { return false }
+        runningPreflight = scope
+        defer { if runningPreflight == scope { runningPreflight = nil } }
 
         guard isConfigured else {
             guard localAvailable else {
@@ -1263,14 +1286,20 @@ final class AppStore: ObservableObject {
             connectionStatus = .testing
             lastError = nil
             do {
-                try await connectToLocalAgentWithAutomaticPairing()
+                try await connectToLocalAgentWithAutomaticPairing(scope: scope)
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                if Self.isConnectionProbeCancellation(error) {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
-                let message = L10n.text("ui.the_native_assistant_was_detected_but_the_automatic")
+                let message: String
+                if let pairingError = error as? PairingOnboardingAPIError, pairingError.status != 404 {
+                    message = pairingError.userFacingMessage
+                } else {
+                    message = L10n.text("ui.the_native_assistant_was_detected_but_the_automatic")
+                }
                 connectionStatus = .failed(message)
                 lastError = message
                 return false
@@ -1320,47 +1349,57 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                try await routeProbe(candidate.endpoint, token, candidate.timeout)
-                if candidate.route == .configured || candidate.route == .tailcat,
-                   let profile = activeConnectionProfile {
-                    try await validateConnectionCandidateIdentityAndRefreshHostMetadata(
-                        from: candidate.endpoint,
-                        profileID: profile.id,
-                        expectedRevision: profile.revision,
-                        expectedInstallationID: profile.installationID,
-                        profileName: profile.displayName,
-                        token: token,
-                        timeout: routeProbeTimeout,
-                        versionProbe: routeVersionProbe
-                    )
-                }
+                try await verifyPreflightCandidate(
+                    endpoint: candidate.endpoint, route: candidate.route, token: token,
+                    timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
+                    retryTransient: usesTailcatExperiment && !force,
+                    scope: scope, snapshot: probeSnapshot, probe: routeProbe, versionProbe: routeVersionProbe
+                )
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
+                rememberVerifiedTailcatRoute()
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
                 lastError = nil
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                let isSavedCandidate = candidate.route == .configured ||
+                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
+                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint)
+                let cancelledByProbe = isSavedCandidate
+                    ? CodexAppServerConnection.isExplicitCancellation(error)
+                    : Self.isConnectionProbeCancellation(error)
+                if cancelledByProbe || Task.isCancelled {
+                    if let confirmedFailure = retainedConfiguredPreflightFailure(
+                        current: isSavedCandidate && !cancelledByProbe ? error : nil,
+                        previous: configuredRouteError, snapshot: probeSnapshot
+                    ) {
+                        return finishConnectionPreflight(with: confirmedFailure, usesTailcatExperiment: usesTailcatExperiment)
+                    }
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
                 // loopback 可能运行着另一个用户配置；本机 Token 不匹配时继续尝试档案地址，
                 // 不能提前把仍有效的 Tailscale 凭据标记为失效。
-                if candidate.route == .configured ||
-                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
-                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
-                    configuredRouteError = error
+                if isSavedCandidate {
+                    // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
+                    if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
+                        || !Self.isTransientGatewayProbeFailure(error) {
+                        configuredRouteError = error
+                    }
                 }
             }
         }
 
         if !usesTailcatExperiment, localAvailable {
             do {
-                try await connectToLocalAgentWithAutomaticPairing()
+                try await connectToLocalAgentWithAutomaticPairing(scope: scope)
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                if Self.isConnectionProbeCancellation(error) {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
@@ -1369,20 +1408,9 @@ final class AppStore: ObservableObject {
             }
         }
 
-        if !usesTailcatExperiment {
-            resetConnectionRoute()
-        }
+        guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
-        if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
-            markCredentialsInvalid()
-            return false
-        }
-        if usesTailcatExperiment {
-            onTailcatPreflightFailure?(finalError)
-        }
-        connectionStatus = .failed(finalError.localizedDescription)
-        lastError = finalError.localizedDescription
-        return false
+        return finishConnectionPreflight(with: finalError, usesTailcatExperiment: usesTailcatExperiment)
     }
 
     /// Catalyst 只探测固定 loopback 健康端点，不扫描局域网，也不读取服务端配置文件。
@@ -1466,7 +1494,10 @@ final class AppStore: ObservableObject {
     }
 
     private func claimPairing(_ ticket: PairingTicket) async throws -> PairingCredentials {
-        let response = try await AgentAPIClient(endpoint: ticket.endpoint, token: "").claimPairing(ticket.claimRequest)
+        let client = AgentAPIClient(endpoint: ticket.endpoint, token: "", session: agentAPISession)
+        let response = try await Self.claimPairingWithRetry {
+            try await client.claimPairing(ticket.claimRequest)
+        }
         return PairingCredentials(
             endpoint: try Self.validatedEndpoint(response.endpoint.isEmpty ? ticket.endpoint : response.endpoint),
             token: response.token,
@@ -1571,7 +1602,7 @@ final class AppStore: ObservableObject {
         try EndpointTransportPolicy.validatedEndpoint(raw)
     }
 
-    private static func loadConnectionProfiles(from defaults: UserDefaults) -> [ConnectionProfile] {
+    static func loadConnectionProfiles(from defaults: UserDefaults) -> [ConnectionProfile] {
         guard let data = defaults.data(forKey: profilesKey) ?? defaults.data(forKey: legacyProfilesKey),
               let decoded = try? JSONDecoder().decode([ConnectionProfile].self, from: data)
         else {
@@ -1618,7 +1649,7 @@ final class AppStore: ObservableObject {
         return trimmed.isEmpty ? defaultProfileDisplayName(endpoint: endpoint) : trimmed
     }
 
-    private static func defaultProfileDisplayName(endpoint: String) -> String {
+    static func defaultProfileDisplayName(endpoint: String) -> String {
         ConnectionProfile.fallbackDisplayName(endpoint: endpoint)
     }
 
@@ -1630,20 +1661,23 @@ final class AppStore: ObservableObject {
         tailscaleDNSName: String?,
         tailscaleDeviceName: String?,
         hostDeviceName: String?,
-        adoptsHostDeviceName: Bool
+        adoptsHostDeviceName: Bool,
+        preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
-        let deadline = Date().addingTimeInterval(hostSwitchPreparationTimeout)
+        let effectiveTimeout = preparationTimeout ?? hostSwitchPreparationTimeout
+        let attemptTimeout = effectiveTimeout > hostSwitchPreparationTimeout ? min(8, effectiveTimeout / 2) : 4
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
         let client = AgentAPIClient(endpoint: activeEndpoint, token: token, session: agentAPISession)
         HostSwitchSignpost.begin("switch_prepare")
         defer { HostSwitchSignpost.end("switch_prepare") }
 
         async let versionResponse: VersionResponse = Self.retryingIdempotentTransportRequest(
-            deadline: deadline
+            deadline: deadline, attemptTimeout: attemptTimeout
         ) { timeout in
             try await client.version(timeout: timeout)
         }
         async let configResponse: CodexAppServerConfigResponse = Self.retryingIdempotentTransportRequest(
-            deadline: deadline
+            deadline: deadline, attemptTimeout: attemptTimeout
         ) { timeout in
             try await client.appServerConfig(timeout: timeout)
         }
@@ -1761,6 +1795,7 @@ final class AppStore: ObservableObject {
 
     private static func retryingIdempotentTransportRequest<T>(
         deadline: Date,
+        attemptTimeout: TimeInterval = 4,
         operation: @escaping (_ timeout: TimeInterval) async throws -> T
     ) async throws -> T {
         var attempt = 0
@@ -1771,7 +1806,7 @@ final class AppStore: ObservableObject {
                 throw URLError(.timedOut)
             }
             do {
-                return try await operation(min(4, remaining))
+                return try await operation(min(attemptTimeout, remaining))
             } catch {
                 guard attempt == 0,
                       isRetryableTransportError(error),
@@ -1854,22 +1889,11 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
-        _ = try await AgentAPIClient(endpoint: endpoint, token: "").health(timeout: timeout)
-    }
-
-    private static func defaultLocalAgentPairingClaim(endpoint: String, timeout: TimeInterval) async throws -> String {
-        let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimLocalPairing(timeout: timeout)
-        let claimedToken = response.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !claimedToken.isEmpty else {
-            throw PairingLinkError.missingToken
-        }
-        return claimedToken
-    }
-
-    private func connectToLocalAgentWithAutomaticPairing() async throws {
+    private func connectToLocalAgentWithAutomaticPairing(scope: ConnectionProbeScope) async throws {
         let timeout = min(routeProbeTimeout, 2)
         let rawClaimedToken = try await localAgentPairingClaim(localAgentEndpoint, timeout)
+        try Task.checkCancellation()
+        guard scope.canVerify(self) else { throw CancellationError() }
         let claimedToken = rawClaimedToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !claimedToken.isEmpty else {
             throw PairingLinkError.missingToken
@@ -1885,6 +1909,8 @@ final class AppStore: ObservableObject {
             // 本机直连指向的就是当前设备，「这台电脑」比读到的设备名更准确。
             adoptsHostDeviceName: false
         )
+        try Task.checkCancellation()
+        guard scope.canVerify(self) else { throw CancellationError() }
         _ = try await commitConnectionSettings(prepared)
         activateConnectionRoute(.local, endpoint: localAgentEndpoint)
         connectionTermination = nil
@@ -1901,7 +1927,7 @@ final class AppStore: ObservableObject {
         activeConnectionRoute = route
     }
 
-    private func resetConnectionRoute() {
+    func resetConnectionRoute() {
         activeRouteEndpoint = isTailcatExperimentModeEnabled ? tailcatExperimentEndpoint : nil
         activeConnectionRoute = isTailcatExperimentModeEnabled ? .tailcat : .configured
         resetDirectRuntime()

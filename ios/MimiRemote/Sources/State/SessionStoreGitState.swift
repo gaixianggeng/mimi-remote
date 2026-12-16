@@ -1,7 +1,7 @@
 import Foundation
 
-/// R1 迁移接缝：旧页面、测试和主机快照仍使用原属性名，但所有读写都落在同一个 Git Store。
-/// 不要在这里增加业务状态或请求；后续页面可直接观察 workspaceGitStore 后删除相应转发。
+/// R1 迁移接缝：测试和主机快照仍使用原属性名，但所有读写都落在同一个 Git Store。
+/// `SessionStore` 不再转发 `workspaceGitStore.objectWillChange`，视图须直接观察 `workspaceGitStore`。
 extension SessionStore {
     static func makeWorkspaceGitStore(
         appStore: AppStore,

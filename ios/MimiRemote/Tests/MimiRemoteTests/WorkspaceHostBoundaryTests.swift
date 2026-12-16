@@ -4,7 +4,452 @@ import XCTest
 
 @MainActor
 final class WorkspaceHostBoundaryTests: XCTestCase {
+    func testOpenWorkspaceSheetHidesRequestDetailsButKeepsAuthorizationHint() async {
+        let requestPath = "/tmp/request-failure"
+        let authorizationPath = "/tmp/outside-scope"
+        let client = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            resolveResults: [
+                requestPath: .failure(AgentAPIError.server(status: 500, message: "Synthetic backend detail")),
+                authorizationPath: .failure(AgentAPIError.server(status: 403, message: "outside allowlist")),
+            ]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        let requestResult = await model.open(path: requestPath)
+        XCTAssertNil(requestResult)
+        XCTAssertEqual(model.localError, L10n.text("ui.error_host_error"))
+
+        let authorizationResult = await model.open(path: authorizationPath)
+        XCTAssertNil(authorizationResult)
+        XCTAssertEqual(
+            model.localError,
+            L10n.format("ui.value_is_not_yet_within_the_authorized_scope", authorizationPath)
+        )
+    }
+
+    func testExplicitCancelRevokesWorkspaceOpenBeforeViewTaskIsCancelled() async {
+        for lateError in [nil, URLError(.timedOut)] {
+            let workspace = AgentWorkspace(project: makeProject(id: "cancelled-workspace"))
+            let resolver = InitialLibrarySleepGate()
+            let client = MockSessionStoreClient(projects: [], sessions: [], resolveWorkspaceHandler: { _ in
+                await resolver.wait(0)
+                XCTAssertFalse(Task.isCancelled, "The resolver still owns a live task when its result arrives")
+                if let lateError { throw lateError }
+                return workspace
+            })
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }
+            )
+            let model = OpenWorkspaceSheetModel()
+            model.attach(sessionStore: store)
+            let opening = Task { await model.open(path: workspace.path) }
+            await resolver.waitUntilStarted()
+            XCTAssertTrue(model.isOpening)
+            XCTAssertTrue(model.cancelOpenBeforeCommit())
+            XCTAssertFalse(model.isOpening)
+            await resolver.release()
+
+            let result = await opening.value
+            XCTAssertNil(result)
+            XCTAssertFalse(model.isOpenCommitted)
+            XCTAssertNil(model.localError)
+            XCTAssertNil(store.errorMessage)
+            XCTAssertNil(store.selectedProjectID)
+            XCTAssertTrue(store.recentWorkspaces.isEmpty)
+        }
+    }
+
+    func testOpenWorkspaceSheetRetriesCancelledInitialBrowseOnReappearance() async {
+        let response = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        for error in [CancellationError(), URLError(.cancelled)] as [Error] {
+            let cancelledClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .failure(error)])
+            let readyClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .success(response)])
+            var client = cancelledClient
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }
+            )
+            let model = OpenWorkspaceSheetModel()
+            model.attach(sessionStore: store)
+            model.updateManualPath("/tmp/draft")
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(cancelledClient.requestedDirectoryPaths, [""])
+            XCTAssertNil(model.browsePath)
+            XCTAssertNil(model.browseFailure)
+
+            client = readyClient
+            await model.retryBrowse()
+            XCTAssertTrue(readyClient.requestedDirectoryPaths.isEmpty)
+            await model.startInitialBrowseIfNeeded()
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(readyClient.requestedDirectoryPaths, [""])
+            XCTAssertEqual(model.browsePath, response.path)
+            XCTAssertEqual(model.path, "/tmp/draft")
+        }
+    }
+
+    func testOpenWorkspaceSheetPresentsReadableDirectoryBrowseFailures() async {
+        let decodingError = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Synthetic decoding detail"))
+        let cases: [(path: String, error: Error, messageKey: String)] = [
+            ("/offline", URLError(.notConnectedToInternet), "ui.connection_diagnosis_no_network"),
+            ("/timeout", URLError(.timedOut), "ui.error_timed_out"),
+            ("/server", AgentAPIError.server(status: 500, message: "Synthetic HTTP response"), "ui.error_host_error"),
+            ("/decoding", AgentAPIError.decoding(decodingError), "ui.error_invalid_response"),
+            ("/forbidden", AgentAPIError.server(status: 403, message: "path outside scope"),
+             "ui.the_directory_is_not_within_authorization_scope_or"),
+            ("/missing-endpoint", AgentAPIError.server(status: 404, message: "not found"),
+             "ui.the_current_agentd_version_does_not_support_directory"),
+            ("/unsupported-method", AgentAPIError.server(status: 405, message: "method not allowed"),
+             "ui.the_current_agentd_version_does_not_support_directory"),
+        ]
+        let results: [String: Result<DirectoryListResponse, Error>] = Dictionary(
+            uniqueKeysWithValues: cases.map { ($0.path, .failure($0.error)) }
+        )
+        let client = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: results)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        for (path, _, messageKey) in cases {
+            await model.browse(to: path)
+            XCTAssertEqual(model.browseFailure?.target, path)
+            XCTAssertEqual(model.browseFailure?.message, L10n.text(messageKey), messageKey)
+        }
+    }
+
+    func testOpenWorkspaceSheetRetriesTheChildDirectoryThatFailed() async {
+        let parent = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        let child = DirectoryListResponse(path: "/tmp/workspaces/child", parentPath: parent.path, entries: [], truncated: false)
+        let timedOut = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .success(parent),
+            child.path: .failure(URLError(.timedOut)),
+        ])
+        let ready = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            parent.path: .success(parent),
+            child.path: .success(child),
+        ])
+        var client = timedOut
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        model.updateManualPath("/tmp/draft")
+
+        await model.startInitialBrowseIfNeeded()
+        await model.browse(to: child.path)
+        XCTAssertEqual(timedOut.requestedDirectoryPaths, ["", child.path])
+        XCTAssertEqual(model.browsePath, parent.path)
+        XCTAssertNotNil(model.browseFailure)
+
+        client = ready
+        await model.retryBrowse()
+        await model.retryBrowse()
+        XCTAssertEqual(ready.requestedDirectoryPaths, [child.path])
+        XCTAssertEqual(model.browsePath, child.path)
+        XCTAssertEqual(model.path, "/tmp/draft")
+        XCTAssertNil(model.browseFailure)
+    }
+
+    func testOpenWorkspaceSheetRetriesFailedInitialBrowseAtDefaultRoot() async {
+        let response = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        let timedOut = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .failure(URLError(.timedOut)),
+        ])
+        let ready = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .success(response)])
+        var client = timedOut
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertNil(model.browsePath)
+        XCTAssertNotNil(model.browseFailure)
+
+        client = ready
+        await model.retryBrowse()
+        XCTAssertEqual(ready.requestedDirectoryPaths, [""])
+        XCTAssertEqual(model.browsePath, response.path)
+        XCTAssertNil(model.browseFailure)
+    }
+
     private let root = AgentProject(id: "root", name: "Root", path: "/tmp/root")
+
+    func testCommittedConnectionCatalogCancellationDoesNotRetryOrPublishFailure() async throws {
+        let appStore = makeIsolatedAppStore()
+        try await switchHost(appStore)
+        let committedScope = appStore.activeHostScope
+        let committedStatus = appStore.connectionStatus
+        let host = WorkspaceHostProbe(projects: [])
+        host.projectHandler = { [weak host] in
+            XCTAssertFalse(Task.isCancelled)
+            if host?.projectRequests == 1 { throw URLError(.cancelled) }
+            return []
+        }
+        var retryDelays: [UInt64] = []
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            workspaceHostClientFactory: { host },
+            sessionListSleep: { delay in
+                if delay < 3_000_000_000 { retryDelays.append(delay) }
+            }
+        )
+        var errors: [String] = []
+        let observation = store.$errorMessage.compactMap { $0 }.sink { errors.append($0) }
+        defer { observation.cancel() }
+
+        let didLoad = await store.refreshAfterConnectionCommit(maxWait: 10)
+
+        XCTAssertFalse(didLoad)
+        XCTAssertEqual(host.projectRequests, 1)
+        XCTAssertTrue(retryDelays.isEmpty)
+        XCTAssertTrue(errors.isEmpty)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.activeHostScope, committedScope)
+        XCTAssertEqual(appStore.connectionStatus, committedStatus)
+        XCTAssertTrue(appStore.isConfigured)
+    }
+
+    func testCommittedConnectionFirstSessionPageCancellationDoesNotReportLoaded() async throws {
+        let appStore = makeIsolatedAppStore()
+        try await switchHost(appStore)
+        let committedScope = appStore.activeHostScope
+        let committedStatus = appStore.connectionStatus
+        let libraryRequest = expectation(description: "取消首屏后不会启动全局会话库遍历")
+        libraryRequest.isInverted = true
+        libraryRequest.assertForOverFulfill = false
+        let client = MockSessionStoreClient(
+            projects: [root],
+            sessions: [],
+            workspaceSessionsError: [root.id: URLError(.cancelled)],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in
+                libraryRequest.fulfill()
+                return SessionsPage(sessions: [])
+            }
+        )
+        let host = WorkspaceHostProbe(projects: [root])
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            workspaceHostClientFactory: { host },
+            sessionListSleep: { _ in }
+        )
+        _ = store.rememberWorkspace(AgentWorkspace(project: root))
+
+        let didLoad = await store.refreshAfterConnectionCommit(maxWait: 10)
+
+        XCTAssertFalse(didLoad)
+        XCTAssertEqual(host.projectRequests, 1)
+        XCTAssertTrue(client.requestedWorkspaceIDs.contains(root.id))
+        XCTAssertNil(store.errorMessage)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.activeHostScope, committedScope)
+        XCTAssertEqual(appStore.connectionStatus, committedStatus)
+        XCTAssertTrue(appStore.isConfigured)
+        await fulfillment(of: [libraryRequest], timeout: 0.75)
+        XCTAssertEqual(client.requestedWorkspaceIDs, [root.id])
+    }
+
+    func testCommittedConnectionRefreshDoesNotReportLoadedAfterHostReplacement() async throws {
+        let appStore = makeIsolatedAppStore()
+        let oldScope = appStore.activeHostScope
+        let oldHost = WorkspaceHostProbe(projects: [])
+        let newHost = WorkspaceHostProbe(projects: [])
+        let oldCatalog = PreparedConnectionGate()
+        let newCatalog = PreparedConnectionGate()
+        oldHost.projectHandler = {
+            await oldCatalog.wait()
+            throw URLError(.timedOut)
+        }
+        newHost.projectHandler = {
+            await newCatalog.wait()
+            return []
+        }
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            workspaceHostClientFactory: { appStore.activeHostScope == oldScope ? oldHost : newHost },
+            sessionListSleep: { _ in }
+        )
+        defer {
+            Task {
+                await oldCatalog.release()
+                await newCatalog.release()
+            }
+        }
+
+        let oldRefresh = Task { await store.refreshAfterConnectionCommitOutcome(maxWait: 0) }
+        await oldCatalog.waitUntilStarted()
+        try await switchHost(appStore)
+        store.clearConnectionData()
+
+        let newRefresh = Task { await store.refreshAfterConnectionCommitOutcome(maxWait: 0) }
+        await newCatalog.waitUntilStarted()
+        XCTAssertTrue(store.isLoading)
+        await oldCatalog.release()
+        let oldOutcome = await oldRefresh.value
+
+        XCTAssertEqual(oldOutcome, .cancelled)
+        XCTAssertTrue(store.isLoading, "迟到的旧刷新不能隐藏新电脑的加载状态")
+        XCTAssertEqual(oldHost.projectRequests, 1)
+        XCTAssertNotEqual(appStore.activeHostScope, oldScope)
+        XCTAssertTrue(appStore.connectionStatus.isConnected)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertNil(store.errorMessage)
+
+        await newCatalog.release()
+        let newOutcome = await newRefresh.value
+        XCTAssertEqual(newOutcome, .loaded)
+        XCTAssertEqual(newHost.projectRequests, 1)
+        XCTAssertFalse(store.isLoading)
+    }
+
+    func testCommittedConnectionRefreshReportsCurrentCredentialRejection() async throws {
+        let appStore = makeIsolatedAppStore()
+        try await switchHost(appStore)
+        let scope = ConnectionProbeScope(appStore)
+        let host = WorkspaceHostProbe(projects: [])
+        host.projectHandler = { throw AgentAPIError.credentialsInvalid(status: 401) }
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            workspaceHostClientFactory: { host },
+            sessionListSleep: { _ in XCTFail("当前凭据被拒时不应重试") }
+        )
+
+        let outcome = await store.refreshAfterConnectionCommitOutcome(maxWait: 10)
+
+        let message = ConnectionTerminationStatus.credentialsInvalid.message
+        XCTAssertEqual(outcome, .failed)
+        XCTAssertEqual(ConnectionProbeScope(appStore), scope)
+        XCTAssertEqual(host.projectRequests, 1)
+        XCTAssertEqual(store.connectionTermination, .credentialsInvalid)
+        XCTAssertEqual(appStore.lastError, message)
+        XCTAssertEqual(store.errorMessage, message)
+    }
+
+    func testCommittedConnectionRefreshDropsOldFailureAfterAvailabilityRecheck() async throws {
+        let appStore = makeIsolatedAppStore()
+        let oldScope = appStore.activeHostScope
+        let workspace = AgentWorkspace(project: root)
+        var availabilityChecks = 0
+        let client = MockSessionStoreClient(
+            projects: [root],
+            sessions: [],
+            workspaceSessionsError: [root.id: URLError(.timedOut)],
+            resolveWorkspaceHandler: { _ in
+                availabilityChecks += 1
+                try await self.switchHost(appStore)
+                return workspace
+            }
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            sessionListSleep: { _ in }
+        )
+        _ = store.rememberWorkspace(workspace)
+
+        let outcome = await store.refreshAfterConnectionCommitOutcome(maxWait: 0)
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(availabilityChecks, 1)
+        XCTAssertNotEqual(appStore.activeHostScope, oldScope)
+        XCTAssertTrue(appStore.connectionStatus.isConnected)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    func testCommittedConnectionCancellationDuringAvailabilityRecheckDoesNotPublishFailure() async throws {
+        let appStore = makeIsolatedAppStore()
+        try await switchHost(appStore)
+        let status = appStore.connectionStatus
+        let workspace = AgentWorkspace(project: root)
+        let availability = PreparedConnectionGate()
+        let client = MockSessionStoreClient(
+            projects: [root],
+            sessions: [],
+            workspaceSessionsError: [root.id: URLError(.timedOut)],
+            resolveWorkspaceHandler: { _ in
+                await availability.wait()
+                return workspace
+            }
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            sessionListSleep: { _ in }
+        )
+        _ = store.rememberWorkspace(workspace)
+        let refresh = Task { await store.refreshAfterConnectionCommitOutcome(maxWait: 0) }
+        await availability.waitUntilStarted()
+        refresh.cancel()
+        await availability.release()
+        let outcome = await refresh.value
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.connectionStatus, status)
+    }
+
+    func testCompletedFirstLoadKeepsLibraryRefreshAfterSuccessOrNetworkFailure() async throws {
+        for pageError in [nil, URLError(.timedOut)] {
+            let appStore = makeIsolatedAppStore()
+            try await switchHost(appStore)
+            let workspace = AgentWorkspace(project: root)
+            let libraryRequest = expectation(description: "目录已加载时仍会启动全局会话库遍历")
+            libraryRequest.assertForOverFulfill = false
+            let client = MockSessionStoreClient(
+                projects: [root],
+                sessions: [],
+                workspaceSessionsError: pageError.map { [root.id: $0] } ?? [:],
+                resolveWorkspaceHandler: { _ in workspace },
+                controlledGlobalSessionsByRuntimeHandler: { _, _, _ in
+                    libraryRequest.fulfill()
+                    return SessionsPage(sessions: [])
+                }
+            )
+            let store = SessionStore(
+                appStore: appStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { client },
+                sessionListSleep: { _ in }
+            )
+            _ = store.rememberWorkspace(workspace)
+
+            let outcome = await store.refreshAfterConnectionCommitOutcome(maxWait: 0)
+
+            XCTAssertEqual(outcome, pageError == nil ? .loaded : .failed)
+            await fulfillment(of: [libraryRequest], timeout: 3)
+        }
+    }
 
     func testHostBoundaryClearsUnmountedComposerDeliveryOverride() {
         let (store, session, _) = paginationFixture()
@@ -34,6 +479,119 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         store.hideHistoryLoading(sessionID: session.id)
 
         XCTAssertEqual(changes, [Set([session.id]), Set<SessionID>()], "重复 waiter 只发布一次开始和一次结束")
+    }
+
+    func testImageCopiesRevalidatePermissionVariantAndMissingFiles() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/\(UUID().uuidString).png"
+        let bytes = Data("preview".utf8)
+        let payload = FileReadResponse(path: path, name: URL(fileURLWithPath: path).lastPathComponent,
+                                       contentType: "image/png", size: Int64(bytes.count), contentBase64: bytes.base64EncodedString())
+        var versions: [String?] = []
+        host.imageHandler = { requestedPath, variant, version in
+            XCTAssertEqual(requestedPath, path)
+            versions.append(version)
+            var response = payload
+            response.originalByteCount = variant == .preview ? 100 : nil
+            return version.map { .unchanged(version: $0) } ?? .content(response, version: "v1")
+        }
+        let first = try await store.previewImageFile(path: path, variant: .preview)
+        let again = try await store.previewImageFile(path: path, variant: .preview)
+        XCTAssertEqual(first, again)
+        XCTAssertFalse(first.isOriginal)
+        XCTAssertEqual(versions, [nil, "v1"])
+
+        let original = try await store.previewImageFile(path: path, variant: .original)
+        XCTAssertTrue(original.isOriginal)
+        XCTAssertEqual(versions, [nil, "v1", nil])
+        try FileManager.default.removeItem(at: first.url)
+        let recovered = try await store.previewImageFile(path: path, variant: .preview)
+        XCTAssertEqual(try Data(contentsOf: recovered.url), bytes)
+        XCTAssertEqual(versions, [nil, "v1", nil, "v1", nil])
+        host.imageHandler = { _, _, version in
+            XCTAssertEqual(version, "v1")
+            throw AgentAPIError.server(status: 403, message: "denied")
+        }
+        do {
+            _ = try await store.previewImageFile(path: path, variant: .preview)
+            XCTFail("A cached copy cannot replace fresh authorization")
+        } catch AgentAPIError.server(let status, _) {
+            XCTAssertEqual(status, 403)
+        }
+    }
+
+    func testOriginalReturnedForPreviewCanBeAuthorizedForSharingWithoutAnotherBody() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/unchanged.png"
+        let payload = FileReadResponse(path: path, name: "unchanged.png", contentType: "image/png", size: 1, contentBase64: "YQ==")
+        var requests: [FileImageVariant] = []
+        host.imageHandler = { _, variant, version in
+            requests.append(variant)
+            switch variant {
+            case .preview:
+                XCTAssertNil(version)
+                return .content(payload, version: "identical")
+            case .original:
+                XCTAssertEqual(version, "identical")
+                return .unchanged(version: "identical")
+            }
+        }
+        let preview = try await store.previewImageFile(path: path, variant: .preview)
+        let original = try await store.previewImageFile(path: path, variant: .original)
+        XCTAssertEqual(requests, [.preview, .original])
+        XCTAssertTrue(preview.isOriginal)
+        XCTAssertEqual(original, preview)
+    }
+
+    func testOverlappingImageReadsWaitForBodyThenRevalidateTheirOwnAccess() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/overlap.png"
+        let firstEntered = expectation(description: "File body is in flight")
+        let secondEntered = expectation(description: "Another consumer asks for the same image")
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        var versions: [String?] = []
+        host.imageHandler = { _, _, version in
+            versions.append(version)
+            if versions.count == 1 {
+                await withCheckedContinuation {
+                    releaseFirst = $0
+                    firstEntered.fulfill()
+                }
+                return .content(FileReadResponse(path: path, name: "overlap.png", contentType: "image/png",
+                                                 size: 1, contentBase64: "YQ=="), version: "v1")
+            }
+            throw AgentAPIError.server(status: 403, message: "access changed")
+        }
+        let first = Task { try await store.previewImageFile(path: path, variant: .preview) }
+        await fulfillment(of: [firstEntered], timeout: 3)
+        let release = try XCTUnwrap(releaseFirst)
+        let second = Task {
+            secondEntered.fulfill()
+            return try await store.previewImageFile(path: path, variant: .preview)
+        }
+        await fulfillment(of: [secondEntered], timeout: 3)
+        release.resume()
+        let copy = try await first.value
+        XCTAssertTrue(copy.isOriginal)
+        do {
+            _ = try await second.value
+            XCTFail("The second request must revalidate its own access")
+        } catch AgentAPIError.server(let status, _) {
+            XCTAssertEqual(status, 403)
+        }
+        XCTAssertEqual(versions, [nil, "v1"])
     }
 
     func testWorkspaceBootstrapCatalogAndWorktreeListDoNotCreateSessionRuntime() async throws {
@@ -761,11 +1319,12 @@ private final class WorkspaceCreateResponseGate {
 
 /// 未使用的主机能力显式失败，确保测试不会误把会话请求当作成功。
 @MainActor
-private final class WorkspaceHostProbe: WorkspaceHostAPIClient {
+final class WorkspaceHostProbe: WorkspaceHostAPIClient {
     let catalog: [AgentProject]
     var projectRequests = 0
     var projectHandler: (@MainActor () async throws -> [AgentProject])?
     var worktreeListRequests = 0
+    var imageHandler: (@MainActor (String, FileImageVariant, String?) async throws -> FileImageReadResponse)?
     var listHandler: (@MainActor () async throws -> [WorktreeListItem])?
     var createHandler: (@MainActor () async -> WorktreeCreateResponse)?
 
@@ -793,6 +1352,10 @@ private final class WorkspaceHostProbe: WorkspaceHostAPIClient {
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse { throw AgentAPIError.invalidResponse }
     func listDirectories(path: String) async throws -> DirectoryListResponse { throw AgentAPIError.invalidResponse }
     func readFile(path: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        guard let imageHandler else { throw AgentAPIError.invalidResponse }
+        return try await imageHandler(path, variant, ifVersion)
+    }
     func readHistoryMedia(id: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
     func readHistoryOutput(id: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
     func commandActions(path: String) async throws -> [AgentCommandAction] { throw AgentAPIError.invalidResponse }

@@ -4,6 +4,7 @@ import SwiftUI
 enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
     case codex
     case claude
+    case agy
     case deepseek
 
     static let preferenceKey = "workspace.preferredRuntime"
@@ -88,6 +89,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return L10n.text("ui.runtime_default")
         case .claude:
             return L10n.text("ui.runtime_claude_short")
+        case .agy:
+            return "Antigravity"
         case .deepseek:
             return "DeepSeek"
         }
@@ -99,6 +102,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return L10n.text("ui.create_a_new_codex_session")
         case .claude:
             return L10n.text("ui.create_a_new_claude_code_session")
+        case .agy:
+            return L10n.text("ui.create_a_new_antigravity_session")
         case .deepseek:
             return "Create a new DeepSeek Harness session"
         }
@@ -110,6 +115,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return .openAI
         case .claude:
             return .claude
+        case .agy:
+            return .antigravity
         case .deepseek:
             return .deepSeek
         }
@@ -119,6 +126,7 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         switch self {
         case .codex: "plus.circle"
         case .claude: "sparkles"
+        case .agy: "wand.and.stars"
         case .deepseek: "terminal.fill"
         }
     }
@@ -131,6 +139,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return L10n.text("ui.runtime_subtitle_codex")
         case .claude:
             return L10n.text("ui.runtime_subtitle_claude")
+        case .agy:
+            return L10n.text("ui.runtime_subtitle_antigravity")
         case .deepseek:
             return "DeepSeek Harness"
         }
@@ -151,6 +161,13 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         return candidates.filter {
             isAvailable($0, in: runtimeProviders, enabledCandidates: candidates)
         }
+    }
+
+    static func confirmedAvailable(
+        runtimeProviders: Set<String>,
+        enabledRuntimes: Set<Self>
+    ) -> [Self] {
+        allCases.filter { enabledRuntimes.contains($0) && runtimeProviders.contains($0.runtimeProvider) }
     }
 
     func isAvailable(
@@ -195,15 +212,43 @@ struct WorkspaceRuntimePicker: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @Namespace private var selectionNamespace
     @State private var retryingRuntime: WorkspaceSessionRuntimeChoice?
 
-    @Binding var selection: WorkspaceSessionRuntimeChoice
+    @Binding var browseScope: WorkspaceSessionBrowseScope
     let availableRuntimeProviders: Set<String>
     let onRetryUnavailable: (WorkspaceSessionRuntimeChoice) async -> Bool
+
+    init(
+        browseScope: Binding<WorkspaceSessionBrowseScope>,
+        availableRuntimeProviders: Set<String>,
+        onRetryUnavailable: @escaping (WorkspaceSessionRuntimeChoice) async -> Bool
+    ) {
+        _browseScope = browseScope
+        self.availableRuntimeProviders = availableRuntimeProviders
+        self.onRetryUnavailable = onRetryUnavailable
+    }
+
+    init(
+        selection: Binding<WorkspaceSessionRuntimeChoice>,
+        availableRuntimeProviders: Set<String>,
+        onRetryUnavailable: @escaping (WorkspaceSessionRuntimeChoice) async -> Bool
+    ) {
+        _browseScope = Binding(
+            get: { .single(selection.wrappedValue) },
+            set: {
+                if case let .single(choice) = $0 {
+                    selection.wrappedValue = choice
+                }
+            }
+        )
+        self.availableRuntimeProviders = availableRuntimeProviders
+        self.onRetryUnavailable = onRetryUnavailable
+    }
 
     private var enabledChoices: [WorkspaceSessionRuntimeChoice] {
         WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
@@ -212,19 +257,16 @@ struct WorkspaceRuntimePicker: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let choices = enabledChoices
-        let enabledSet = Set(choices)
 
         Group {
             if choices.count == 1, let onlyChoice = choices.first {
                 singleChoiceBadge(
                     choice: onlyChoice,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             } else {
                 multiChoiceStrip(
                     choices: choices,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             }
@@ -233,25 +275,14 @@ struct WorkspaceRuntimePicker: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("ui.runtime_provider"))
         .accessibilityIdentifier("workspace.sessions.runtimePicker")
-        .task(id: enabledRuntimesRawValue) {
-            await WorkspaceSessionRuntimeChoice.recheckUnavailable(
-                in: availableRuntimeProviders,
-                enabledRuntimes: enabledSet,
-                using: onRetryUnavailable
-            )
-        }
     }
 
     @ViewBuilder
     private func singleChoiceBadge(
         choice: WorkspaceSessionRuntimeChoice,
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAvailable = choice.isAvailable(
-            in: availableRuntimeProviders,
-            enabledRuntimes: enabledSet
-        )
+        let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
         let label = HStack(spacing: 6) {
             if retryingRuntime == choice {
                 ProgressView().controlSize(.mini).frame(width: 14, height: 14)
@@ -286,7 +317,7 @@ struct WorkspaceRuntimePicker: View {
                 retryingRuntime = choice
                 Task {
                     let recovered = await onRetryUnavailable(choice)
-                    if recovered { select(choice) }
+                    if recovered { select(.single(choice)) }
                     retryingRuntime = nil
                 }
             } label: {
@@ -302,27 +333,59 @@ struct WorkspaceRuntimePicker: View {
 
     private func multiChoiceStrip(
         choices: [WorkspaceSessionRuntimeChoice],
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        HStack(spacing: 0) {
-            ForEach(choices) { choice in
-                let isSelected = selection == choice
-                let isAvailable = choice.isAvailable(
-                    in: availableRuntimeProviders,
-                    enabledRuntimes: enabledSet
+        let isAllSelected = browseScope.isAll
+
+        return HStack(spacing: 0) {
+            Button {
+                select(.all)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 14, height: 14)
+
+                    Text(L10n.text("ui.workspace_runtime_all"))
+                        .font(themeStore.uiFont(.footnote, weight: isAllSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isAllSelected ? tokens.accentText : tokens.secondaryText)
+                .opacity(isAllSelected ? 1 : 0.78)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 32)
+                .background {
+                    if isAllSelected {
+                        selectionCapsule(tokens: tokens)
+                    }
+                }
+                .frame(
+                    minWidth: WorkbenchChromeIconMetrics.minimumHitTarget,
+                    minHeight: WorkbenchChromeIconMetrics.minimumHitTarget
                 )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .disabled(retryingRuntime != nil)
+            .accessibilityLabel(L10n.text("ui.workspace_runtime_all"))
+            .accessibilityAddTraits(isAllSelected ? .isSelected : [])
+            .accessibilityHint(L10n.text("ui.show_all_runtime_sessions_hint"))
+            .accessibilityIdentifier("workspace.sessions.runtime.all")
+
+            ForEach(choices) { choice in
+                let isSelected = browseScope == .single(choice)
+                let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
 
                 Button {
                     if isAvailable {
-                        select(choice)
+                        select(.single(choice))
                     } else {
                         guard retryingRuntime == nil else { return }
-                        let previousSelection = selection
+                        let previousScope = browseScope
                         retryingRuntime = choice
                         Task {
                             let recovered = await onRetryUnavailable(choice)
-                            if recovered, selection == previousSelection { select(choice) }
+                            if recovered, browseScope == previousScope { select(.single(choice)) }
                             retryingRuntime = nil
                         }
                     }
@@ -353,28 +416,7 @@ struct WorkspaceRuntimePicker: View {
                     .frame(minHeight: 32)
                     .background {
                         if isSelected {
-                            // 保留统一的胶囊语言，但用更小的可见高度明确 Runtime 只是次级筛选器。
-                            let shape = Capsule()
-                            shape
-                                .fill(tokens.contentPanelBackground)
-                                .overlay {
-                                    // 常规模式不描边，避免选中态像获得焦点的输入框；
-                                    // 增强对比度仅补中性轮廓，不重新引入紫色边框。
-                                    if colorSchemeContrast == .increased {
-                                        shape.stroke(tokens.border, lineWidth: 1)
-                                    }
-                                }
-                                .shadow(
-                                    color: tokens.primaryAction.opacity(
-                                        colorScheme == .dark ? 0.18 : 0.10
-                                    ),
-                                    radius: 2,
-                                    y: 1
-                                )
-                                .matchedGeometryEffect(
-                                    id: "workspace-runtime-selection",
-                                    in: selectionNamespace
-                                )
+                            selectionCapsule(tokens: tokens)
                         }
                     }
                     // 视觉表面缩小，透明命中层仍至少 44pt，兼顾层级与实体机触控。
@@ -398,28 +440,41 @@ struct WorkspaceRuntimePicker: View {
         }
         .padding(.horizontal, 2)
         .background {
-            // 外轨只负责把两个选项映射为同一控件，保持中性并让内容层级更安静。
-            Capsule()
-                .fill(tokens.surface.opacity(colorScheme == .dark ? 0.82 : 0.72))
-                .padding(.vertical, 4)
-        }
-        .overlay {
-            Capsule()
-                .stroke(
-                    tokens.border.opacity(colorSchemeContrast == .increased ? 1 : 0.64),
-                    lineWidth: colorSchemeContrast == .increased ? 1 : 0.5
-                )
+            // 与同排工作区项目胶囊共用同一套透明玻璃外轨，保持 36pt 视觉高度与 44pt 命中区。
+            WorkbenchChromeMaterial(shape: Capsule(), tokens: tokens)
                 .padding(.vertical, 4)
         }
     }
 
-    private func select(_ choice: WorkspaceSessionRuntimeChoice) {
+    private func selectionCapsule(tokens: ThemeTokens) -> some View {
+        // 选中项只画一层中性玻璃提亮，与外轨透明玻璃胶囊配合，不叠加第二层玻璃或实色块。
+        let shape = Capsule()
+        return shape
+            .fill(
+                WorkbenchChromeMaterial<Capsule>.selectionTint(
+                    tokens: tokens,
+                    reduceTransparency: reduceTransparency || colorSchemeContrast == .increased
+                )
+            )
+            .overlay {
+                // 增强对比度仅补中性轮廓，不重新引入紫色边框。
+                if colorSchemeContrast == .increased {
+                    shape.stroke(tokens.border, lineWidth: 1)
+                }
+            }
+            .matchedGeometryEffect(
+                id: "workspace-runtime-selection",
+                in: selectionNamespace
+            )
+    }
+
+    private func select(_ scope: WorkspaceSessionBrowseScope) {
         if reduceMotion {
-            selection = choice
+            browseScope = scope
         } else {
             // 选中内胶囊从当前显示位置继续运动，避免两个独立色块交叉闪烁。
             withAnimation(.spring(response: 0.28, dampingFraction: 1)) {
-                selection = choice
+                browseScope = scope
             }
         }
     }
@@ -434,9 +489,36 @@ struct WorkspaceRuntimePopoverPicker: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
 
-    @Binding var selection: WorkspaceSessionRuntimeChoice
+    @Binding var browseScope: WorkspaceSessionBrowseScope
     let availableRuntimeProviders: Set<String>
     let onRetryUnavailable: (WorkspaceSessionRuntimeChoice) async -> Bool
+
+    init(
+        browseScope: Binding<WorkspaceSessionBrowseScope>,
+        availableRuntimeProviders: Set<String>,
+        onRetryUnavailable: @escaping (WorkspaceSessionRuntimeChoice) async -> Bool
+    ) {
+        _browseScope = browseScope
+        self.availableRuntimeProviders = availableRuntimeProviders
+        self.onRetryUnavailable = onRetryUnavailable
+    }
+
+    init(
+        selection: Binding<WorkspaceSessionRuntimeChoice>,
+        availableRuntimeProviders: Set<String>,
+        onRetryUnavailable: @escaping (WorkspaceSessionRuntimeChoice) async -> Bool
+    ) {
+        _browseScope = Binding(
+            get: { .single(selection.wrappedValue) },
+            set: {
+                if case let .single(choice) = $0 {
+                    selection.wrappedValue = choice
+                }
+            }
+        )
+        self.availableRuntimeProviders = availableRuntimeProviders
+        self.onRetryUnavailable = onRetryUnavailable
+    }
 
     @State private var isPresented = false
     @State private var retryingRuntime: WorkspaceSessionRuntimeChoice?
@@ -454,7 +536,6 @@ struct WorkspaceRuntimePopoverPicker: View {
             if choices.count == 1, let onlyChoice = choices.first {
                 singleChoiceHeader(
                     choice: onlyChoice,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             } else {
@@ -462,9 +543,17 @@ struct WorkspaceRuntimePopoverPicker: View {
                     isPresented = true
                 } label: {
                     HStack(spacing: 6) {
-                        RuntimeBrandMarkIcon(mark: selection.brandMark, size: 14)
+                        switch browseScope {
+                        case .all:
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(tokens.primaryText)
+                                .frame(width: 14, height: 14)
+                        case let .single(choice):
+                            RuntimeBrandMarkIcon(mark: choice.brandMark, size: 14)
+                        }
 
-                        Text(selection.listTitle)
+                        Text(browseScope.listTitle)
                             .font(themeStore.uiFont(.footnote, weight: .medium))
                             .foregroundStyle(tokens.primaryText)
                             .lineLimit(1)
@@ -482,12 +571,13 @@ struct WorkspaceRuntimePopoverPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.runtime_provider"))
-                .accessibilityValue(selection.listTitle)
+                .accessibilityValue(browseScope.listTitle)
                 .accessibilityIdentifier("workspace.sessions.runtimePicker")
                 .popover(isPresented: $isPresented, arrowEdge: .top) {
-                    popoverContent(tokens: tokens, choices: choices, enabledSet: enabledSet)
+                    popoverContent(tokens: tokens, choices: choices)
                         .presentationCompactAdaptation(.popover)
                         .task {
+                            guard !availableRuntimeProviders.isEmpty else { return }
                             await WorkspaceSessionRuntimeChoice.recheckUnavailable(
                                 in: availableRuntimeProviders,
                                 enabledRuntimes: enabledSet,
@@ -502,25 +592,14 @@ struct WorkspaceRuntimePopoverPicker: View {
                 isPresented = false
             }
         }
-        .task(id: enabledRuntimesRawValue) {
-            await WorkspaceSessionRuntimeChoice.recheckUnavailable(
-                in: availableRuntimeProviders,
-                enabledRuntimes: enabledSet,
-                using: onRetryUnavailable
-            )
-        }
     }
 
     @ViewBuilder
     private func singleChoiceHeader(
         choice: WorkspaceSessionRuntimeChoice,
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAvailable = choice.isAvailable(
-            in: availableRuntimeProviders,
-            enabledRuntimes: enabledSet
-        )
+        let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
 
         // 用户只开启了 1 个模型时不再弹出单条目气泡：可用时作为静态标题对齐展示，
         // 暂不可用时直接行内点按重新检查。
@@ -546,7 +625,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                 Task {
                     let recovered = await onRetryUnavailable(choice)
                     if recovered {
-                        selection = choice
+                        browseScope = .single(choice)
                     }
                     retryingRuntime = nil
                 }
@@ -584,42 +663,55 @@ struct WorkspaceRuntimePopoverPicker: View {
 
     private func popoverContent(
         tokens: ThemeTokens,
-        choices: [WorkspaceSessionRuntimeChoice],
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>
+        choices: [WorkspaceSessionRuntimeChoice]
     ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            Button {
+                browseScope = .all
+                isPresented = false
+            } label: {
+                allRuntimesRow(tokens: tokens)
+            }
+            .buttonStyle(.plain)
+            .disabled(retryingRuntime != nil)
+            .accessibilityLabel(L10n.text("ui.workspace_runtime_all"))
+            .accessibilityAddTraits(browseScope.isAll ? .isSelected : [])
+            .accessibilityHint(L10n.text("ui.show_all_runtime_sessions_hint"))
+            .accessibilityIdentifier("workspace.sessions.runtime.all")
+
+            Divider()
+                .padding(.leading, 42)
+
             // 只展示用户已开启的 Runtime；暂不可用的那个允许点击重探，
             // 不能让首次网络失败把筛选器锁死到 App 重启。
             ForEach(choices) { choice in
-                let isAvailable = choice.isAvailable(
-                    in: availableRuntimeProviders,
-                    enabledRuntimes: enabledSet
-                )
+                let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
+                let isSelected = browseScope == .single(choice)
 
                 Button {
                     if isAvailable {
-                        selection = choice
+                        browseScope = .single(choice)
                         isPresented = false
                     } else {
                         guard retryingRuntime == nil else { return }
-                        let previousSelection = selection
+                        let previousScope = browseScope
                         retryingRuntime = choice
                         Task {
                             let recovered = await onRetryUnavailable(choice)
-                            if recovered, selection == previousSelection {
-                                selection = choice
+                            if recovered, browseScope == previousScope {
+                                browseScope = .single(choice)
                                 isPresented = false
                             }
                             retryingRuntime = nil
                         }
                     }
                 } label: {
-                    row(choice: choice, isAvailable: isAvailable, tokens: tokens)
+                    row(choice: choice, isSelected: isSelected, isAvailable: isAvailable, tokens: tokens)
                 }
                 .buttonStyle(.plain)
                 .disabled(retryingRuntime != nil)
                 .accessibilityLabel(choice.listTitle)
-                .accessibilityAddTraits(choice == selection ? .isSelected : [])
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .accessibilityHint(
                     isAvailable
                         ? L10n.text("ui.show_runtime_sessions_hint")
@@ -638,8 +730,42 @@ struct WorkspaceRuntimePopoverPicker: View {
         .frame(minWidth: 260, alignment: .leading)
     }
 
+    private func allRuntimesRow(tokens: ThemeTokens) -> some View {
+        let isSelected = browseScope.isAll
+        return HStack(spacing: 10) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isSelected ? tokens.accentText : tokens.primaryText)
+                .frame(width: 20, height: 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.text("ui.workspace_runtime_all"))
+                    .font(themeStore.uiFont(.subheadline, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(tokens.primaryText)
+
+                Text(L10n.text("ui.runtime_subtitle_all"))
+                    .font(themeStore.uiFont(.caption))
+                    .foregroundStyle(tokens.tertiaryText)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 12)
+
+            if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tokens.accentText)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+    }
+
     private func row(
         choice: WorkspaceSessionRuntimeChoice,
+        isSelected: Bool,
         isAvailable: Bool,
         tokens: ThemeTokens
     ) -> some View {
@@ -655,7 +781,7 @@ struct WorkspaceRuntimePopoverPicker: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(choice.listTitle)
-                    .font(themeStore.uiFont(.subheadline, weight: choice == selection ? .semibold : .regular))
+                    .font(themeStore.uiFont(.subheadline, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isAvailable ? tokens.primaryText : tokens.tertiaryText)
 
                 // 两行都带副标题，行高才是齐的；不可用时提示可点击重试。
@@ -671,7 +797,7 @@ struct WorkspaceRuntimePopoverPicker: View {
 
             Spacer(minLength: 12)
 
-            if choice == selection {
+            if isSelected {
                 Image(systemName: "checkmark")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(tokens.accentText)

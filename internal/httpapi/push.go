@@ -105,6 +105,7 @@ type pushDeviceRegisterRequest struct {
 	Ticket                string `json:"ticket"`
 	ExpiresAt             string `json:"expires_at"`
 	Platform              string `json:"platform,omitempty"`
+	TerminalOnly          bool   `json:"terminal_only,omitempty"`
 	SupportsHolderWaiting bool   `json:"supports_holder_waiting,omitempty"`
 	// 能解码 runtime=deepseek 回复提醒的 App 才声明；旧版 App 不会收到 DeepSeek 推送。
 	SupportsDeepSeekMessages bool `json:"supports_deepseek_messages,omitempty"`
@@ -136,10 +137,11 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "expires_at 必须是 RFC3339")
 		return
 	}
-	device, err := r.push.Devices().Register(pushbridge.Device{
+	device, err := r.push.RegisterDevice(pushbridge.Device{
 		ID:                       strings.TrimSpace(body.DeviceID),
 		Ticket:                   strings.TrimSpace(body.Ticket),
 		Platform:                 strings.TrimSpace(body.Platform),
+		TerminalOnly:             body.TerminalOnly,
 		SupportsHolderWaiting:    body.SupportsHolderWaiting,
 		SupportsDeepSeekMessages: body.SupportsDeepSeekMessages,
 		ExpiresAt:                expiry,
@@ -152,6 +154,7 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		"device_id":                  device.ID,
 		"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
 		"needs_refresh":              device.NeedsRefresh(time.Now()),
+		"terminal_only":              device.TerminalOnly,
 		"supports_holder_waiting":    device.SupportsHolderWaiting,
 		"supports_deepseek_messages": device.SupportsDeepSeekMessages,
 	})
@@ -167,15 +170,11 @@ func (r *Router) pushUnregisterDevice(w http.ResponseWriter, req *http.Request) 
 		writeError(w, http.StatusBadRequest, "device_id 必填")
 		return
 	}
-	if _, removed, err := r.push.Devices().Remove(deviceID); err != nil {
+	// 关闭提醒或删除档案时，句柄与活动票据随设备一起注销，不再启动或更新 Live Activity。
+	if err := r.push.RetireDevice(deviceID); err != nil {
 		writeError(w, http.StatusInternalServerError, "删除设备失败")
 		return
-	} else if removed {
-		r.push.Actions().RevokeDevice(deviceID)
 	}
-	// 关闭提醒或删除档案时，活动票据随设备一起注销，不再启动或更新 Live Activity。
-	r.push.LiveActivities().RemoveDevice(deviceID)
-	// 句柄绑定的设备已经消失，剩余待审批动作对它不再有效。
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true})
 }
 
@@ -196,6 +195,7 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 			"platform":                   device.Platform,
 			"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
 			"needs_refresh":              device.NeedsRefresh(time.Now()),
+			"terminal_only":              device.TerminalOnly,
 			"supports_holder_waiting":    device.SupportsHolderWaiting,
 			"supports_deepseek_messages": device.SupportsDeepSeekMessages,
 			"live_activity_start":        liveActivityStart,
@@ -203,13 +203,14 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":             r.push.Enabled(),
-		"provider_configured": r.push.Client().Configured(),
-		"provider_url":        r.cfg.Push.ProviderURL,
-		"environment":         r.push.Environment(),
-		"profile_id":          r.push.ProfileID(),
-		"actionable_kinds":    []string{pushbridge.KindCommand, pushbridge.KindPatch},
-		"devices":             devices,
+		"enabled":                r.push.Enabled(),
+		"provider_configured":    r.push.Client().Configured(),
+		"provider_url":           r.cfg.Push.ProviderURL,
+		"environment":            r.push.Environment(),
+		"profile_id":             r.push.ProfileID(),
+		"supports_terminal_only": true,
+		"actionable_kinds":       []string{pushbridge.KindCommand, pushbridge.KindPatch},
+		"devices":                devices,
 		// 支持 /api/push/live-activities 的 agentd 才回报；旧版缺字段时 App 不登记活动票据。
 		"live_activity": true,
 		// host_tag 与活动 attributes.hostTag 一致，App 据此把活动归到正确的 Mac。
@@ -329,11 +330,12 @@ func (r *Router) restoreGatewayThreadAuthorization(record pushbridge.LocateRecor
 		return true
 	}
 	r.allowGatewayThread(appServerGatewayAllowedThread{
-		id:        threadID,
-		runtimeID: record.Runtime,
-		cwd:       cwd,
-		scopeID:   scope.id,
-		readOnly:  record.ReadOnly,
+		id:             threadID,
+		runtimeID:      record.Runtime,
+		cwd:            cwd,
+		scopeID:        scope.id,
+		readOnly:       record.ReadOnly,
+		pushSeededOnly: true,
 	})
 	return true
 }
@@ -410,9 +412,10 @@ func (r *Router) submitApprovalDecision(ctx context.Context, action pushbridge.A
 	switch action.Runtime {
 	case "codex":
 		return r.submitCodexApprovalDecision(ctx, action, payload)
-	case "claude":
-		return r.submitClaudeApprovalDecision(ctx, action, payload)
 	default:
+		if appServerRuntimeUsesAdapterSandbox(action.Runtime) {
+			return r.submitResidentApprovalDecision(ctx, action.Runtime, action, payload)
+		}
 		return fmt.Errorf("未知 runtime")
 	}
 }
@@ -444,6 +447,10 @@ func (r *Router) submitCodexApprovalDecision(ctx context.Context, action pushbri
 		// 会话已经回收：runtime 侧的请求要么已被处理，要么已随 turn 结束作废。
 		return fmt.Errorf("会话已结束，请打开 App 查看最新状态")
 	}
+	// 先取得 broker，再复核句柄。替代 broker 发布前会撤销旧句柄，即使它重用了请求 ID。
+	if current, ok := r.push.Actions().Get(action.ID); !ok || current.State != pushbridge.StateExecuting {
+		return fmt.Errorf("审批已失效，请打开 App 查看最新状态")
+	}
 	forwarded, rollback, policyErr := broker.policy.validatePushApprovalFrame(ctx, payload)
 	if policyErr != nil {
 		return fmt.Errorf("%s", policyErr.message)
@@ -456,7 +463,11 @@ func (r *Router) submitCodexApprovalDecision(ctx context.Context, action pushbri
 }
 
 func (r *Router) submitClaudeApprovalDecision(ctx context.Context, action pushbridge.Action, payload []byte) error {
-	observer := r.claudeApprovalObserverFor(action.SessionKey)
+	return r.submitResidentApprovalDecision(ctx, appServerRuntimeClaudeID, action, payload)
+}
+
+func (r *Router) submitResidentApprovalDecision(ctx context.Context, runtimeID string, action pushbridge.Action, payload []byte) error {
+	observer := r.residentApprovalObserverFor(runtimeID, action.SessionKey)
 	if observer == nil {
 		return fmt.Errorf("会话已结束，请打开 App 查看最新状态")
 	}

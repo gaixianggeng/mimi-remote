@@ -22,6 +22,67 @@ struct WorkbenchCommandActions {
     var goForward: (() -> Void)?
 }
 
+/// iPad 窄窗仍注册数字命令。Tab 切换时复用上一份顺序，只在列表输入或分组时间边界变化后重排。
+@MainActor
+final class WorkbenchSidebarShortcutCache {
+    private struct Key: Equatable {
+        let storeID: ObjectIdentifier
+        let library: SessionLibraryProjectionRevisionSnapshot
+        let searchLanguage: AppLanguage?
+        let completions: [SessionID: Date]
+    }
+
+    private struct Entry {
+        let key: Key
+        let computedAt: Date
+        let nextTransition: Date
+        let shortcuts: [WorkbenchCommandActions.SidebarShortcut]
+    }
+
+    private var entry: Entry?
+
+    func shortcuts(
+        layout: WorkbenchLayout,
+        hasConfiguredHost: Bool,
+        sessionStore: SessionStore,
+        now: Date,
+        monitorSections: () -> [SessionSidebarSection]
+    ) -> [WorkbenchCommandActions.SidebarShortcut] {
+        guard !layout.usesPhoneIntegratedBottomChrome, hasConfiguredHost else { return [] }
+        let library = sessionStore.sessionLibraryProjectionRevisionSnapshot()
+        let key = Key(
+            storeID: ObjectIdentifier(sessionStore),
+            library: library,
+            searchLanguage: library.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
+            completions: sessionStore.historyCompletionObservedAtBySessionID
+        )
+        if let entry, entry.key == key, entry.computedAt <= now, now < entry.nextTransition {
+            return entry.shortcuts
+        }
+        let shortcuts = monitorSections().lazy.flatMap(\.sessions).prefix(9).map { session in
+            WorkbenchCommandActions.SidebarShortcut(id: session.id, title: session.title)
+        }
+        let result = Array(shortcuts)
+        let nextAttentionExpiry = SessionAttentionPolicy.nextExpiry(
+            in: sessionStore.openedWorkspaceSessionLibrarySessions,
+            // 失败会话在到期时刻仍可见，下一次读取才能移到「最近」。
+            now: Date(timeIntervalSinceReferenceDate: now.timeIntervalSinceReferenceDate.nextDown)
+        )
+        let nextCompletionTransition = key.completions.values.lazy.compactMap { date -> Date? in
+            if date > now { return date }
+            let expiry = date.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow)
+            return expiry >= now ? expiry : nil
+        }.min()
+        entry = Entry(
+            key: key,
+            computedAt: now,
+            nextTransition: min(nextAttentionExpiry ?? .distantFuture, nextCompletionTransition ?? .distantFuture),
+            shortcuts: result
+        )
+        return result
+    }
+}
+
 private struct WorkbenchCommandActionsKey: FocusedValueKey {
     typealias Value = WorkbenchCommandActions
 }

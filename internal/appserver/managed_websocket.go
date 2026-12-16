@@ -13,9 +13,12 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/gaixianggeng/mimi-remote/internal/cliinspect"
 )
 
 type ManagedWebSocketOptions struct {
@@ -30,31 +33,46 @@ type ManagedWebSocketOptions struct {
 // It owns exactly one loopback Codex App Server and exposes the same gateway
 // contract without reintroducing the removed macOS Desktop IPC lifecycle.
 type ManagedWebSocketProcess struct {
-	cmd          *exec.Cmd
-	listen       string
-	wsTokenFile  string
-	startedAt    time.Time
-	waitCh       chan error
-	doneCh       chan struct{}
-	waitErrMu    sync.Mutex
-	waitErr      error
-	tailMu       sync.Mutex
-	stderrTail   []string
-	shutdownOnce sync.Once
+	cmd            *exec.Cmd
+	listen         string
+	wsTokenFile    string
+	startedAt      time.Time
+	doneCh         chan struct{}
+	waitErrMu      sync.Mutex
+	waitErr        error
+	tailMu         sync.Mutex
+	stderrTail     []string
+	shutdownOnce   sync.Once
+	forcedShutdown atomic.Bool
 }
 
 const defaultManagedWebSocketEarlyExitGrace = 2 * time.Second
 
-func CheckLocalCodex(ctx context.Context, configuredBin string) (string, error) {
+// ParseCodexBanner validates the product name before interpreting its version.
+func ParseCodexBanner(output string) (string, bool) {
+	for line := range strings.Lines(output) {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (strings.EqualFold(fields[0], "codex-cli") || strings.EqualFold(fields[0], "codex")) {
+			if version, ok := ParseCodexVersion(fields[1]); ok {
+				return version, true
+			}
+		}
+	}
+	return "", false
+}
+
+func CheckLocalCodex(ctx context.Context, configuredBin string, env map[string]string) (string, error) {
 	bin := strings.TrimSpace(configuredBin)
 	if bin == "" {
 		bin = "codex"
 	}
-	output, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	output, err := cliinspect.Run(ctx, bin, ManagedEnvironment(env), "--version")
 	if err != nil {
 		return "", fmt.Errorf("Codex CLI 版本检查失败：%w", err)
 	}
-	version, ok := ParseCodexVersion(string(output))
+	version, ok := ParseCodexBanner(output)
 	if !ok {
 		return "", errors.New("Codex CLI 版本输出无法解析")
 	}
@@ -73,7 +91,7 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := CheckLocalCodex(ctx, bin); err != nil {
+	if _, err := CheckLocalCodex(ctx, bin, options.Env); err != nil {
 		return nil, fmt.Errorf("拒绝启动不兼容的 Codex app-server：%w", err)
 	}
 	tokenFile := strings.TrimSpace(options.WSTokenFile)
@@ -88,7 +106,7 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 		"--ws-auth", "capability-token", "--ws-token-file", tokenFile,
 	)
 	configureManagedCommand(cmd)
-	cmd.Env = buildManagedEnv(options.Env)
+	cmd.Env = ManagedEnvironment(options.Env)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, fmt.Errorf("创建 app-server stderr 失败：%w", err)
@@ -98,7 +116,7 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 	}
 	process := &ManagedWebSocketProcess{
 		cmd: cmd, listen: listen, wsTokenFile: tokenFile, startedAt: time.Now().UTC(),
-		waitCh: make(chan error, 1), doneCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 	}
 	go process.captureStderr(stderr)
 	go func() {
@@ -106,7 +124,6 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 		process.waitErrMu.Lock()
 		process.waitErr = err
 		process.waitErrMu.Unlock()
-		process.waitCh <- err
 		close(process.doneCh)
 	}()
 	grace := options.EarlyExitGrace
@@ -114,7 +131,8 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 		grace = defaultManagedWebSocketEarlyExitGrace
 	}
 	select {
-	case err := <-process.waitCh:
+	case <-process.Done():
+		err := process.ExitError()
 		if err == nil {
 			return nil, errors.New("codex app-server WebSocket 启动后立即正常退出")
 		}
@@ -240,26 +258,54 @@ func (p *ManagedWebSocketProcess) Shutdown(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	var shutdownErr error
-	p.shutdownOnce.Do(func() {
-		select {
-		case err := <-p.waitCh:
-			shutdownErr = ignoreKilledProcessError(err)
-			return
-		case <-ctx.Done():
-		case <-time.After(300 * time.Millisecond):
-		}
-		terminateManagedProcess(p.cmd)
-		select {
-		case err := <-p.waitCh:
-			shutdownErr = ignoreStoppedProcessError(err)
-		case <-ctx.Done():
-			shutdownErr = ctx.Err()
-		case <-time.After(2 * time.Second):
-			shutdownErr = errors.New("等待 app-server WebSocket 退出超时")
-		}
-	})
-	return shutdownErr
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	default:
+	}
+	p.shutdownOnce.Do(func() { p.requestStop(ctx) })
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	default:
+	}
+	wait := time.NewTimer(2 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-wait.C:
+		return errors.New("等待 app-server WebSocket 退出超时")
+	}
+}
+
+// requestStop 只共享终止动作。每个调用者独立等待进程真正退出。
+func (p *ManagedWebSocketProcess) requestStop(ctx context.Context) {
+	grace := time.NewTimer(300 * time.Millisecond)
+	defer grace.Stop()
+	select {
+	case <-p.Done():
+		return
+	case <-ctx.Done():
+	case <-grace.C:
+	}
+	select {
+	case <-p.Done():
+		return
+	default:
+	}
+	p.forcedShutdown.Store(true)
+	terminateManagedProcess(p.cmd)
+}
+
+func (p *ManagedWebSocketProcess) shutdownExitError() error {
+	err := p.ExitError()
+	if p.forcedShutdown.Load() {
+		return ignoreStoppedProcessError(err)
+	}
+	return ignoreKilledProcessError(err)
 }
 
 func (p *ManagedWebSocketProcess) captureStderr(stderr io.Reader) {

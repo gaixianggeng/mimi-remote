@@ -2,118 +2,6 @@ import Foundation
 
 // WebSocket 生命周期、事件投影与通知保持在同一 MainActor 隔离域。
 extension SessionStore {
-    func prepareRelatedSession(
-        _ relation: SessionContextSubagent,
-        parentSessionID: SessionID
-    ) async -> AgentSession? {
-        let hostScope = appStore.activeHostScope
-        guard !relation.id.isEmpty else { return nil }
-
-        // gateway 重启后连接级 receiver 授权会丢失。先刷新父历史，现代
-        // thread/turns/list 与旧版 thread/read 都会重新登记 receiverThreadIds。
-        if let parent = sessionsByID[parentSessionID] {
-            _ = await loadHistory(for: parent, quiet: true, force: true)
-        }
-        guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return nil }
-
-        do {
-            let response = try await clientFactory().session(
-                id: relation.id,
-                afterSeq: replayWatermark(for: relation.id)
-            )
-            guard appStore.activeHostScope == hostScope else { return nil }
-            var child = response.session
-            if let parent = sessionsByID[parentSessionID],
-               projectsByID[child.projectID] == nil,
-               sidebarProjectsByID[child.projectID] == nil {
-                child = session(child, in: workspaceForSession(parent))
-            }
-            child.parentThreadID = child.parentThreadID ?? relation.parentThreadID ?? parentSessionID
-            child.appServerSessionID = child.appServerSessionID ?? relation.sessionID
-            child.agentNickname = child.agentNickname ?? relation.nickname
-            child.agentRole = child.agentRole ?? relation.role
-            // 父事件与 child read 任一来源明确只读时都取更严格值；两边都明确
-            // 可写才允许普通会话控制链路重新开放写入，未知则 fail-closed。
-            child.canAcceptDirectInput = child.canAcceptDirectInput == true
-                && relation.canAcceptDirectInput == true
-            upsert(child)
-            _ = await loadHistory(for: child, quiet: true, force: true)
-            guard appStore.activeHostScope == hostScope else { return nil }
-            let current = sessionsByID[child.id] ?? child
-            observeRelatedSession(current)
-            return current
-        } catch {
-            guard appStore.activeHostScope == hostScope else { return nil }
-            setErrorMessage(for: error)
-            return nil
-        }
-    }
-
-    func observeRelatedSession(_ session: AgentSession) {
-        guard !session.isLocalDraft,
-              !isAppInBackground,
-              !isNetworkUnavailable,
-              connectionTermination == nil,
-              !appStore.requiresRePairing
-        else {
-            return
-        }
-        if relatedSessionSocketID == session.id, relatedSessionSocket != nil {
-            return
-        }
-        stopRelatedSessionObservation()
-        relatedSessionSocketGeneration &+= 1
-        let generation = relatedSessionSocketGeneration
-        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
-        let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
-        socket.onStatus = { [weak self] status in
-            guard case .terminated(let reason) = status else { return }
-            Task { @MainActor in
-                guard let self,
-                      self.relatedSessionSocketGeneration == generation,
-                      self.relatedSessionSocketID == session.id else { return }
-                if reason == .credentialsInvalid {
-                    self.terminateConnection(reason)
-                }
-            }
-        }
-        socket.onEvent = { [weak self] event in
-            Task { @MainActor in
-                guard let self,
-                      self.relatedSessionSocketGeneration == generation,
-                      self.relatedSessionSocketID == session.id else { return }
-                await self.applyRuntimeEvent(event, lease: lease)
-            }
-        }
-        // 次级阅读区绝不发送 turn/control；失败回调只需保持 no-op。
-        socket.onSendAccepted = { _ in }
-        socket.onSendFailure = { _, _ in }
-        socket.onTurnSendOutcome = { _, _ in }
-        socket.onGuidanceFallbackToTurnStart = { _ in }
-        socket.onApprovalDecisionFailure = { _, _ in }
-        socket.onUserInputResponseFailure = { _, _, _ in }
-        socket.onControlFailure = { _ in }
-        relatedSessionSocket = socket
-        relatedSessionSocketID = session.id
-        socket.connect(
-            sessionID: session.id,
-            replayBufferedEvents: false,
-            afterSequence: historySnapshotSeqBySessionID[session.id],
-            historyReplayBoundary: historyReplayBoundaryBySessionID[session.id]
-        )
-    }
-
-    func stopRelatedSessionObservation(sessionID: SessionID? = nil) {
-        if let sessionID, relatedSessionSocketID != sessionID {
-            return
-        }
-        relatedSessionSocketGeneration &+= 1
-        relatedSessionSocketID = nil
-        let socket = relatedSessionSocket
-        relatedSessionSocket = nil
-        socket?.disconnect()
-    }
-
     func connectWebSocket(
         _ session: AgentSession,
         isReconnectAttempt: Bool = false,
@@ -123,6 +11,11 @@ extension SessionStore {
         // 本地草稿尚无远端 thread id，任何 history/resume/WebSocket 请求都会把 local: id
         // 误送给 app-server。首条消息创建真实 thread 后再按正常路径连接。
         guard !session.isLocalDraft else {
+            disconnectWebSocket()
+            return
+        }
+        // 原工作目录已移动或删除的会话只允许通过历史接口只读查看，绝不发起写端 thread/resume（C14/C15）。
+        guard session.cwdMissing != true else {
             disconnectWebSocket()
             return
         }
@@ -160,13 +53,15 @@ extension SessionStore {
            case .connected = webSocketStatus {
             return
         }
+        contextStore.clearLiveApprovals(parent: session.id)
+        let prepared = preparedRecoverySocket.flatMap { $0.sessionID == session.id ? $0.socket : nil }
         disconnectWebSocket(cancelReconnect: !isReconnectAttempt)
 
         let hostScope = appStore.activeHostScope
         let eventLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
         webSocketConnectionGeneration += 1
         let connectionGeneration = webSocketConnectionGeneration
-        let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
+        let socket: any SessionWebSocketClient = prepared ?? sessionWebSocketFactory?(session) ?? webSocketFactory()
         socket.onStatus = { [weak self] status in
             Task { @MainActor in
                 guard self?.isCurrentWebSocketConnection(
@@ -179,13 +74,26 @@ extension SessionStore {
                 switch status {
                 case .failed, .disconnected, .terminated:
                     await self?.flushRuntimeEvents(lease: eventLease)
+                    // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
+                    guard self?.isCurrentWebSocketConnection(
+                        sessionID: session.id,
+                        generation: connectionGeneration,
+                        hostScope: hostScope
+                    ) == true else {
+                        return
+                    }
                 default:
                     break
                 }
-                self?.applyWebSocketStatus(status, sessionID: session.id)
+                self?.applyWebSocketStatus(
+                    status,
+                    sessionID: session.id,
+                    credentialFingerprint: credentialFingerprint
+                )
             }
         }
         let terminalStreamStore = terminalStreamStore
+        observeOpeningEvents(on: socket, lease: eventLease, generation: connectionGeneration)
         socket.onEvent = { [weak self, terminalStreamStore] event in
             guard let self,
                   self.isCurrentWebSocketConnection(
@@ -410,6 +318,10 @@ extension SessionStore {
                     )
                     return
                 }
+                if let expectedTurnID = failure.expectedTurnID,
+                   self.sessionsByID[session.id]?.activeTurnID != expectedTurnID {
+                    return
+                }
                 if self.statusMessage == L10n.text("ui.stopping_current_reply") {
                     self.setStatusMessage(nil)
                 }
@@ -495,7 +407,11 @@ extension SessionStore {
         return webSocket
     }
 
-    func applyWebSocketStatus(_ status: WebSocketStatus, sessionID: String) {
+    func applyWebSocketStatus(
+        _ status: WebSocketStatus,
+        sessionID: String,
+        credentialFingerprint: String? = nil
+    ) {
         let correlation = diagnosticCorrelation(sessionID: sessionID)
         switch status {
         case .connected:
@@ -507,6 +423,11 @@ extension SessionStore {
             cancelWebSocketReconnect(resetAttempts: false)
             webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
             setActiveWriterConflict(false, sessionID: sessionID)
+            if sessionsByID[sessionID]?.isHeldOnComputer == true {
+                reconcileExternalLiveSyncForSelectedSession()
+            } else {
+                stopExternalLiveSync(sessionID: sessionID)
+            }
             setWebSocketStatus(.connected)
             if selectedSessionID == sessionID {
                 HostSwitchSignpost.event("conversation_realtime_ready")
@@ -564,6 +485,7 @@ extension SessionStore {
                 setWebSocketStatus(.failed(message))
                 if activeWriterConflict {
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"))
+                    reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
                     setErrorMessage(
@@ -587,7 +509,7 @@ extension SessionStore {
             )
             setActiveWriterConflict(false, sessionID: sessionID)
             if reason == .credentialsInvalid,
-               !appStore.isCurrentCredentialFingerprint(connectedCredentialFingerprint) {
+               !appStore.isCurrentCredentialFingerprint(credentialFingerprint ?? connectedCredentialFingerprint) {
                 // 旧 Runtime/空 Token 的迟到拒绝不是当前凭据结论；按普通断线交给现有恢复链路。
                 if connectedSessionID == sessionID {
                     connectedSessionID = nil
@@ -683,16 +605,14 @@ extension SessionStore {
         hostScope: HostScope,
         expectedTurnID: TurnID? = nil
     ) async {
-        let activeTurnID = sessionsByID[sessionID]?.activeTurnID
-        let stillTargetsActiveTurn = activeTurnID != nil
-            && (expectedTurnID == nil || expectedTurnID == activeTurnID)
-        guard stillTargetsActiveTurn, let turnID = activeTurnID else {
-            // 已经没有需要收敛的活跃轮次（或活跃轮次已经换成别的），只剩可能残留的停止提示要收掉。
+        guard let turnID = sessionsByID[sessionID]?.activeTurnID else {
+            // 没有活跃轮次时，只清理可能残留的停止提示。
             if statusMessage == L10n.text("ui.stopping_current_reply") {
                 setStatusMessage(nil)
             }
             return
         }
+        guard expectedTurnID == nil || expectedTurnID == turnID else { return }
         await applyRuntimeEvent(
             .turnCompleted(AgentEventMetadata(
                 seq: nil,
@@ -737,6 +657,7 @@ extension SessionStore {
             )
         }
         stopAllQueuedSessionMonitoring()
+        stopAllExternalLiveSync()
         let socket = webSocket
         webSocket = nil
         connectedSessionID = nil
@@ -784,6 +705,7 @@ extension SessionStore {
         connectedCredentialFingerprint = nil
         socket?.disconnect()
         if let previousSessionID {
+            contextStore.clearLiveApprovals(parent: previousSessionID)
             markDispatchingQueuedTurnsNeedsConfirmation(
                 sessionID: previousSessionID,
                 message: L10n.text("ui.the_connection_has_been_interrupted_sending_results_requires")
@@ -791,6 +713,7 @@ extension SessionStore {
             conversationStore.markSendingUserMessagesUncertain(sessionID: previousSessionID)
         }
         pendingApprovalDecisionIDsBySessionID.removeAll()
+        pendingSubagentDecisions.removeAll()
         pendingUserInputResponseIDsBySessionID.removeAll()
         pendingUserInputRequestsBySessionID.removeAll()
         setWebSocketStatus(.disconnected)
@@ -1075,17 +998,19 @@ extension SessionStore {
                 return
             }
             HostSwitchSignpost.event("runtime_event_mailbox_drained")
-            for event in events {
-                guard appStore.activeHostScope == lease.hostScope else { return }
-                await applyRuntimeEvent(event, lease: lease)
-            }
+            await applyRuntimeEventBatch(events, lease: lease)
             // applyRuntimeEvent 的 await 窗口里到达的新事件不会另起消费者；
             // 回到这里继续 drain，保持同一 lease 的网络到达顺序与 Store 提交顺序一致。
         }
     }
 
-    func applyRuntimeEvent(_ event: AgentEvent, lease: HostSessionLease, sendsNotification: Bool = true) async {
-        guard appStore.activeHostScope == lease.hostScope else { return }
+    func applyRuntimeEvent(
+        _ event: AgentEvent,
+        lease: HostSessionLease,
+        sendsNotification: Bool = true,
+        isCurrentTransport: @MainActor () -> Bool = { true }
+    ) async {
+        guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
         if case .promptSuggestion = event {
             observeNativePromptSuggestion(event, lease: lease)
             return
@@ -1139,15 +1064,18 @@ extension SessionStore {
         }
         let runtimeNotification = runtimeNotification(for: event, fallbackSessionID: sessionID)
         // 电脑端持有方的状态变化先以会话快照落地（随后才是 sessionStatus），这里在快照落地前
-        // 记下它是否还在执行或等确认，落地后据此判断是否刚停下（#706）。
-        let computerHolderWorkingSessionID: SessionID? = {
-            guard case .session(let session) = event,
-                  let current = sessionsByID[session.id],
-                  current.isRunningOnComputer || current.isWaitingOnComputer
-            else {
+        // 记下变化前的会话，落地后统一交由旁观态增量同步协调器处理（开始、增长、空闲与释放）。
+        let previousSessionBeforeEvent: AgentSession? = {
+            guard case .session(let session) = event else {
                 return nil
             }
-            return session.id
+            return sessionsByID[session.id]
+        }()
+        let incomingSessionSyncState: (SessionID, ExternalSessionSyncState?)? = {
+            guard case .session(let session) = event else {
+                return nil
+            }
+            return (session.id, session.externalSyncState)
         }()
         HostSwitchSignpost.event("runtime_event_reducer_started")
         let output = await eventReducer.reduce(
@@ -1156,7 +1084,7 @@ extension SessionStore {
             outputIdleClearDelay: foregroundOutputIdleClearDelay
         )
         HostSwitchSignpost.event("runtime_event_reducer_finished")
-        guard appStore.activeHostScope == lease.hostScope else { return }
+        guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
         // reducer 的 actor 跳转期间可能已收到新轮次。落地前重新校验，确保旧完成
         // 既不会清新 activeTurnID，也不会单独把新轮次的状态覆写为 completed。
         if case .turnCompleted(let metadata) = event,
@@ -1171,12 +1099,14 @@ extension SessionStore {
         applyEventReducerOutput(output)
         HostSwitchSignpost.event("runtime_event_store_committed")
         noteAppReviewSignals(for: event, fallbackSessionID: sessionID)
-        if let id = computerHolderWorkingSessionID,
-           let updated = sessionsByID[id],
-           !updated.isRunningOnComputer,
-           !updated.isWaitingOnComputer,
-           !updated.isRunning {
-            scheduleHistoryReconcileAfterComputerHolderStopped(sessionID: id)
+        if let (eventSessionID, syncState) = incomingSessionSyncState,
+           let updated = sessionsByID[eventSessionID] {
+            handleExternalSessionStatusUpdate(
+                sessionID: eventSessionID,
+                previous: previousSessionBeforeEvent,
+                updated: updated,
+                syncState: syncState
+            )
         }
         if case .turnCompleted(let metadata) = event {
             scheduleMissingAssistantReplyBackfillIfNeeded(
@@ -1394,7 +1324,7 @@ extension SessionStore {
         guard let notification else {
             return
         }
-        guard notification.kind == .approval || runtimeCompletionNotificationsEnabled else {
+        guard notification.kind != .approval && runtimeCompletionNotificationsEnabled else {
             return
         }
         let profileID = hostScope.profileID
@@ -1458,8 +1388,34 @@ extension SessionStore {
             if approval == nil {
                 clearPendingApprovalDecisions(sessionID: id)
             }
+            let previousID = sessionsByID[id]?.pendingApproval?.id
+            var attributedApproval = approval
             updateSession(id) { item in
-                item.pendingApproval = approval
+                if let approval {
+                    attributedApproval = approval.attributed(
+                        owningSessionID: approval.owningSessionID ?? id,
+                        parentSessionID: approval.parentSessionID ?? item.parentThreadID,
+                        nickname: approval.sourceSubagentNickname ?? item.agentNickname,
+                        role: approval.sourceSubagentRole ?? item.agentRole
+                    )
+                    item.pendingApproval = attributedApproval
+                } else {
+                    item.pendingApproval = nil
+                }
+            }
+            let session = sessionsByID[id]
+            let parentID = attributedApproval?.parentSessionID
+                ?? session?.parentThreadID
+                ?? contextStore.context(for: id)?.parentThreadID
+            if let parentID, !parentID.isEmpty, parentID != id {
+                contextStore.setSubagentPendingApproval(
+                    parentSessionID: parentID,
+                    childSessionID: id,
+                    approval: attributedApproval,
+                    nickname: attributedApproval?.sourceSubagentNickname ?? session?.agentNickname,
+                    role: attributedApproval?.sourceSubagentRole ?? session?.agentRole,
+                    resolvedApprovalID: previousID
+                )
             }
         }
         for (id, userInput) in output.pendingUserInputUpdates {
@@ -1471,7 +1427,8 @@ extension SessionStore {
             }
         }
         for (context, fallbackSessionID) in output.contextUpdates {
-            contextStore.upsert(context, fallbackSessionID: fallbackSessionID)
+            reconcileSubagentDecisions(context.subagents)
+            applyLiveContext(context, fallbackSessionID: fallbackSessionID)
         }
         for (id, goal) in output.goalUpdates {
             if let goal {
@@ -1643,24 +1600,9 @@ extension SessionStore {
 
     func runtimeNotification(for event: AgentEvent, fallbackSessionID: SessionID) -> SessionRuntimeNotification? {
         switch event {
-        case .approvalRequest(let request, let metadata):
-            let sessionID = metadata.sessionID ?? fallbackSessionID
-            return SessionRuntimeNotification(
-                id: "approval:\(sessionID):\(request.id)",
-                sessionID: sessionID,
-                title: L10n.text("ui.waiting_for_approval"),
-                body: L10n.format("ui.labeled_value", sessionDisplayTitle(sessionID: sessionID), request.title),
-                kind: .approval
-            )
-        case .userInputRequest(let request, let metadata):
-            let sessionID = metadata.sessionID ?? request.threadID
-            return SessionRuntimeNotification(
-                id: "user-input:\(sessionID):\(request.id)",
-                sessionID: sessionID,
-                title: L10n.text("ui.waiting_for_additional_information"),
-                body: L10n.format("ui.labeled_value", sessionDisplayTitle(sessionID: sessionID), request.title),
-                kind: .approval
-            )
+        case .approvalRequest, .userInputRequest:
+            // 待办只留在会话内，不能再排入本地通知队列。
+            return nil
         case .turnCompleted(let metadata):
             let sessionID = metadata.sessionID ?? fallbackSessionID
             // 还有下一轮待发送时，这只是队列中的中间完成点，不应通知用户“会话已完成”。
@@ -2018,6 +1960,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            replacements[$0.key.workspaceID] == nil
+        }
 
         let workspacesByID = Dictionary(
             uniqueKeysWithValues: reconciliation.workspaces.map { ($0.id, $0) }
@@ -2080,7 +2025,7 @@ extension SessionStore {
         if loadedSessionWorkspaceIDs != preferences.sessionWorkspaceIDs {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "preferences_reload")
     }
 
     func saveSessionListPreferences() {
@@ -2125,6 +2070,9 @@ extension SessionStore {
     /// 把会话快照归并到本机已读水位。初次见到的旧历史直接建立已读基线，避免升级后
     /// 所有旧会话一起亮点；只有观察到运行结束或稳定完成版本前进时才产生未读。
     func synchronizeHistoryReadStates() {
+        #if DEBUG
+        historyReadSyncCountForTesting += 1
+        #endif
         var next = historyReadStateBySessionID
         var didChange = false
         // 同一份 sessions 快照里的完成共享观察时间，避免循环顺序制造虚假的先后关系。
@@ -2218,8 +2166,7 @@ extension SessionStore {
                 profileID: appStore.notificationRoutingProfileID
             )
         }
-        publishUnreadHistorySessionIDs(from: next)
-        publishHistoryCompletionObservedAtBySessionID(from: next)
+        publishHistoryIndicators(from: next)
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
@@ -2253,7 +2200,7 @@ extension SessionStore {
             historyReadStateBySessionID,
             profileID: appStore.notificationRoutingProfileID
         )
-        publishUnreadHistorySessionIDs(from: historyReadStateBySessionID)
+        publishHistoryIndicators(from: historyReadStateBySessionID)
     }
 
     /// “标为未读”回退的是持久化 completion 已读水位，而不是直接修改派生 Set。
@@ -2277,38 +2224,20 @@ extension SessionStore {
             historyReadStateBySessionID,
             profileID: appStore.notificationRoutingProfileID
         )
-        publishUnreadHistorySessionIDs(from: historyReadStateBySessionID)
+        publishHistoryIndicators(from: historyReadStateBySessionID)
     }
 
-    private func publishUnreadHistorySessionIDs(
-        from states: [SessionID: SessionHistoryReadState]
-    ) {
-        let visibleUnreadIDs = Set(sessions.lazy.compactMap { session -> SessionID? in
-            guard !session.isRunning,
-                  !session.isLocalDraft,
-                  states[session.id]?.isUnread == true else {
-                return nil
-            }
-            return session.id
-        })
-        setUnreadHistorySessionIDs(visibleUnreadIDs)
-    }
-
-    private func publishHistoryCompletionObservedAtBySessionID(
-        from states: [SessionID: SessionHistoryReadState]
-    ) {
-        var visibleCompletionDates: [SessionID: Date] = [:]
-        visibleCompletionDates.reserveCapacity(sessions.count)
-        for session in sessions {
-            guard !session.isRunning,
-                  !session.isLocalDraft,
-                  let observedAt = states[session.id]?.completionObservedAt else {
-                continue
-            }
-            // 数据合并层理论上已按 ID 去重；这里仍使用下标覆盖，避免异常重复快照触发字典构造崩溃。
-            visibleCompletionDates[session.id] = observedAt
+    private func publishHistoryIndicators(from states: [SessionID: SessionHistoryReadState]) {
+        // 用归并完成后的同一份水位生成两种标记，重复 ID 也以最终状态为准。
+        var unread = Set<SessionID>()
+        var completed: [SessionID: Date] = [:]
+        for session in sessions where !session.isRunning && !session.isLocalDraft {
+            guard let state = states[session.id] else { continue }
+            if state.isUnread { unread.insert(session.id) }
+            if let date = state.completionObservedAt { completed[session.id] = date }
         }
-        setHistoryCompletionObservedAtBySessionID(visibleCompletionDates)
+        setUnreadHistorySessionIDs(unread)
+        setHistoryCompletionObservedAtBySessionID(completed)
     }
 
     private func normalizedCompletionTurnID(_ value: TurnID?) -> TurnID? {
@@ -2519,6 +2448,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.workspaceID != project.id
+        }
         clearSessionReminders(forProjectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
@@ -2578,7 +2510,10 @@ extension SessionStore {
     func handleWorkspaceLoadFailure(
         workspace: AgentWorkspace,
         error: Error,
-        reportForeground: Bool = true
+        runtime: String? = nil,
+        consistency: SessionListConsistency = .fastIndexed,
+        reportForeground: Bool = true,
+        canApplyAfterAvailabilityCheck: () -> Bool = { true }
     ) async {
         // 页面生命周期、凭据后台挂起和旧 host waiter 的取消都不是工作区故障；
         // 这里必须先静默收口，不能二次 resolve 后把 Swift.CancellationError 写入全局错误。
@@ -2589,7 +2524,7 @@ extension SessionStore {
             return
         }
         if let policyFailure = sessionListPolicyFailure(from: error) {
-            registerSessionListCooldown(policyFailure, for: workspace)
+            // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(
                 "ui.session_list_retry_seconds_count",
                 count: policyFailure.retryAfterSeconds
@@ -2604,9 +2539,17 @@ extension SessionStore {
                 setStatusMessage(message)
                 setErrorMessage(nil)
             }
+            if let runtime, !isConnectionWarmUpActive || !sessions(forProjectID: workspace.id).isEmpty {
+                scheduleSessionListRecovery(
+                    workspace: workspace, runtime: runtime, consistency: consistency,
+                    message: message, failure: policyFailure
+                )
+            }
             return
         }
-        switch await evaluateWorkspaceAvailability(workspace) {
+        let availability = await evaluateWorkspaceAvailability(workspace)
+        guard canApplyAfterAvailabilityCheck() else { return }
+        switch availability {
         case .unavailable(let message):
             markWorkspaceUnavailable(workspace.id)
             // 明确的不可用态：清掉全局错误，bootstrap 的退避重试不再死磕一个已失效的目录。
@@ -2764,6 +2707,7 @@ extension SessionStore {
             reason: reason
         )
         resumeMissingAssistantReplyBackfillIfNeeded()
+        reconcileExternalLiveSyncForSelectedSession()
         return committedLease
     }
 
@@ -2804,6 +2748,7 @@ extension SessionStore {
         }
         selectionGeneration &+= 1
         selectedSessionID = value
+        stopExternalLiveSync(exceptSessionID: value)
     }
 
     func setStatusMessage(_ value: String?, presentation: StatusFeedbackPresentation = .toast) {
@@ -2902,6 +2847,7 @@ extension SessionStore {
         stopAllQueuedSessionMonitoring()
         cancelAllTurnCompletionReconciliations()
         cancelAllMissingAssistantReplyBackfills()
+        stopAllExternalLiveSync()
         queuedRunningTurnsBySessionID.removeAll()
         pendingPermissionTurnBoundariesBySessionID.removeAll()
         permissionTurnRetryRequirementsByClientMessageID.removeAll()
@@ -2987,12 +2933,18 @@ extension SessionStore {
         if !workspaceSessionFirstPageCompletionByKey.isEmpty {
             workspaceSessionFirstPageCompletionByKey = [:]
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = [:]
         workspaceDirectorySessionIDsByKey = [:]
         workspaceCreatedSessionIDsByKey = [:]
+        sessionListRecovery?.task.cancel()
+        sessionListRecovery = nil
         sessionListCooldownUntilByBudgetKey = [:]
         sessionLibraryIndexRefreshJob?.task.cancel()
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
+        deferredSessionLibraryCommits.removeAll()
+        scrollingConversationOwners.removeAll()
+        isWorkspaceHorizontalScrollActive = false
         sessionListReconciliationTasksByProjectID.values.forEach { $0.cancel() }
         sessionListReconciliationTasksByProjectID = [:]
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }
@@ -3024,12 +2976,12 @@ extension SessionStore {
         listProjectionBySessionID = [:]
         recentActivityProjectionBySessionID = [:]
         pendingApprovalDecisionIDsBySessionID = [:]
+        pendingSubagentDecisions = [:]
         pendingUserInputResponseIDsBySessionID = [:]
         pendingUserInputRequestsBySessionID = [:]
         pendingUserInputFormStateCache.resetForSessionChange()
         deliveredRuntimeNotificationIDs = []
-        threadGoalErrorMessage = nil
-        isUpdatingThreadGoal = false
+        resetThreadGoalOperations()
         appServerModelOptions = []
         appServerModelOptionsLastRefresh = nil
         turnModelTasksByRuntime.values.forEach { $0.task.cancel() }
@@ -3043,15 +2995,22 @@ extension SessionStore {
         permissionProfilesRefreshGeneration += 1
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
+        cancelNativeHarnessRecovery()
+        runtimeCapabilityProbeHistory.retire()
+        interruptedNativeHarnessProbeScope = nil
+        nativeHarnessAvailabilityObservation = nil
         availableRuntimeProviders = ["codex"]
+        runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
+        preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
+        turnSteerRuntimeProviders = ["codex", "claude"]
         accountRateLimitsByRuntime = [:]
         accountTokenUsage = nil
         accountTokenActivity = .idle
         isRefreshingAccountTokenActivity = false
         accountTokenUsageRefreshHostScope = nil
         refreshingUsageRuntimeProviders = []
-        isRefreshingAppServerModels = false
+        appServerModelRefreshLease = nil
         capabilityList = nil
         capabilityErrorMessage = nil
         isRefreshingCapabilities = false
@@ -3090,7 +3049,8 @@ extension SessionStore {
                 // 插入头部会改变所有后续位置；这是批内唯一需要 O(n) 的 lookup 更新，
                 // 与既有 upsert 的数组语义保持一致。
                 sessionIndexByID = Dictionary(
-                    uniqueKeysWithValues: batch.sessions.enumerated().map { ($0.element.id, $0.offset) }
+                    batch.sessions.enumerated().map { ($0.element.id, $0.offset) },
+                    uniquingKeysWith: { _, latest in latest }
                 )
             }
             return
@@ -3139,13 +3099,15 @@ extension SessionStore {
         guard let index = sessionIndexByID[id] else {
             return
         }
-        var next = sessions
-        let oldValue = next[index]
-        mutate(&next[index])
-        guard next[index] != oldValue else {
+        // 先在单条会话上合并。对数组元素取 inout 会在判等前复制整个共享数组。
+        var snapshot = sessions
+        var updated = snapshot[index]
+        mutate(&updated)
+        guard updated != snapshot[index] else {
             return
         }
-        sessions = next
+        snapshot[index] = updated
+        sessions = snapshot
     }
 
     func applyThreadGoal(
@@ -3333,6 +3295,8 @@ extension SessionStore {
     /// 与 `acceptUserInputResponseLocally` 的区别只有一个：答案从没送达 Agent，
     /// 所以时间线要标成「已失效」，不能让用户以为自己答过了。
     func discardExpiredUserInputRequest(_ request: AgentUserInputRequest, sessionID: SessionID) {
+        if let newer = sessionsByID[sessionID]?.pendingUserInput,
+           newer != request, newer.itemID == request.itemID { return }
         conversationStore.markUserInputExpired(itemID: request.itemID, sessionID: sessionID)
         // 乐观提交已经撤卡。只有同一请求被再次投影时才需要清理状态，不能影响新的阻塞点。
         guard sessionsByID[sessionID]?.pendingUserInput?.id == request.id else {
@@ -3349,6 +3313,7 @@ extension SessionStore {
     }
 
     func restoreUserInputRequestAfterFailure(_ request: AgentUserInputRequest, sessionID: SessionID) {
+        if let newer = sessionsByID[sessionID]?.pendingUserInput, newer != request { return }
         updateSession(sessionID) { item in
             item.status = "waiting_for_input"
             item.pendingUserInput = request

@@ -70,6 +70,16 @@ final class LockScreenApprovalInbox: ObservableObject {
 		return true
     }
 
+    /// 仅用户明确点按重试才重新排入查看操作。不能抢走后续点击或重放审批。
+    func retryOpen(_ delivery: LockScreenApprovalDelivery) -> Bool {
+        guard delivery.decision == nil, delivery.notification.event != .resolved,
+              navigationOwnership.isCurrent(delivery.navigationIntent),
+              pending == nil || pending == delivery else { return false }
+        _ = navigationOwnership.accept(delivery.navigationIntent)
+        pending = delivery
+        return true
+    }
+
     func consume(_ delivery: LockScreenApprovalDelivery) {
         guard pending == delivery else { return }
         pending = nil

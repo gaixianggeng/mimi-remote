@@ -77,6 +77,7 @@ func TestLinuxTerminalTailcatRequiresEnableThenUsesTailcatPairing(t *testing.T) 
 }
 
 func TestLinuxTerminalServiceConfirmationIsExplicitAndCancelable(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	s, calls := linuxTerminalFixture(t)
 	s.selectAction("stop")
 	if len(*calls) != 0 || !strings.Contains(s.content(), "断开当前连接") {
@@ -94,6 +95,7 @@ func TestLinuxTerminalServiceConfirmationIsExplicitAndCancelable(t *testing.T) {
 }
 
 func TestLinuxTerminalTicketExpiryAndViewport(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	s, _ := linuxTerminalFixture(t)
 	s.selectAction("pair-tailscale")
 	var output bytes.Buffer

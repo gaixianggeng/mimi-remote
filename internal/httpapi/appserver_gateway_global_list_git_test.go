@@ -26,17 +26,6 @@ func stubGatewayGitCommonDirectory(t *testing.T, stub func(ctx context.Context, 
 	t.Cleanup(func() { gatewayGitCommonDirectory = original })
 }
 
-func slowGitCommonDirectory(delay time.Duration) func(ctx context.Context, path string) (string, error) {
-	return func(ctx context.Context, path string) (string, error) {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-		return resolveGatewayGitCommonDirectory(ctx, path)
-	}
-}
-
 func hungGitCommonDirectory(ctx context.Context, _ string) (string, error) {
 	<-ctx.Done()
 	return "", ctx.Err()
@@ -58,6 +47,39 @@ func globalListResponseCursor(t *testing.T, payload []byte) (string, bool) {
 	return *response.Result.NextCursor, true
 }
 
+func observeGlobalListGitTest(t *testing.T, policy *appServerGatewayPolicy, payload []byte, upstreamCursor string) ([]byte, int, error) {
+	t.Helper()
+	var frame struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(payload, &frame); err != nil || len(frame.ID) == 0 {
+		t.Fatalf("invalid test list payload: %v %s", err, payload)
+	}
+	if err := policy.rememberPendingThreadRequest(&frame.ID, appServerGatewayPendingThreadRequest{
+		method:          "thread/list",
+		globalDiscovery: true,
+		upstreamCursor:  upstreamCursor,
+	}); err != nil {
+		t.Fatalf("rememberPendingThreadRequest: %v", err)
+	}
+	out, forward, policyErr := policy.observeUpstreamFrame(websocket.TextMessage, payload)
+	if policyErr != nil {
+		return nil, 0, errors.New(policyErr.message)
+	}
+	if !forward {
+		return nil, 0, errors.New("thread/list response dropped")
+	}
+	var decoded struct {
+		Result struct {
+			Data []json.RawMessage `json:"data"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		return out, 0, err
+	}
+	return out, len(decoded.Result.Data), nil
+}
+
 func TestGlobalThreadListReusesGitOwnershipAcrossResponses(t *testing.T) {
 	projectDir := newCommittedGitRepo(t)
 	browseRoot := t.TempDir()
@@ -68,9 +90,9 @@ func TestGlobalThreadListReusesGitOwnershipAcrossResponses(t *testing.T) {
 	payload := globalListLatencyPayload(t, worktreeDir, 30)
 
 	for round := 0; round < 3; round++ {
-		_, allowed, err := policy.sanitizeGlobalThreadListResponse(payload, appServerGatewayPendingThreadRequest{})
-		if err != nil || len(allowed) != 30 {
-			t.Fatalf("第 %d 轮同仓外部 Worktree 的任务应完整保留：allowed=%d err=%v", round, len(allowed), err)
+		_, count, err := observeGlobalListGitTest(t, policy, payload, "")
+		if err != nil || count != 30 {
+			t.Fatalf("第 %d 轮同仓外部 Worktree 的任务应完整保留：count=%d err=%v", round, count, err)
 		}
 	}
 	if got := gitCalls(); got != 2 {
@@ -83,15 +105,27 @@ func TestGlobalThreadListReusesGitOwnershipAcrossResponses(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy.router.projects = registry
-	_, allowed, err := policy.sanitizeGlobalThreadListResponse(payload, appServerGatewayPendingThreadRequest{})
-	if err != nil || len(allowed) != 0 {
-		t.Fatalf("项目被移除后外部 Worktree 不能沿用缓存获得授权：allowed=%d err=%v", len(allowed), err)
+	_, count, err := observeGlobalListGitTest(t, policy, payload, "")
+	if err != nil || count != 0 {
+		t.Fatalf("项目被移除后外部 Worktree 不能沿用缓存获得授权：count=%d err=%v", count, err)
 	}
 }
 
 func TestGlobalThreadListSlowGitDoesNotHoldOtherResponses(t *testing.T) {
-	const gitDelay = 1500 * time.Millisecond
-	stubGatewayGitCommonDirectory(t, slowGitCommonDirectory(gitDelay))
+	// Hold Git until both responses arrive, regardless of runner or subprocess speed.
+	blocked, releaseGit := context.WithCancel(t.Context())
+	defer releaseGit()
+	resolved := make(chan error, 2)
+	stubGatewayGitCommonDirectory(t, func(ctx context.Context, path string) (string, error) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-blocked.Done():
+		}
+		dir, err := resolveGatewayGitCommonDirectory(ctx, path)
+		resolved <- err
+		return dir, err
+	})
 	browseRoot := t.TempDir()
 	var listPayload []byte
 	upstreamURL, received, _ := fakeAppServerUpstream(t, func(conn *websocket.Conn, _ int, payload []byte) {
@@ -125,31 +159,27 @@ func TestGlobalThreadListSlowGitDoesNotHoldOtherResponses(t *testing.T) {
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"id":1,"method":"thread/list","params":{"limit":50}}`)); err != nil {
 		t.Fatal(err)
 	}
-	<-received
+	readUpstreamFrame(t, received)
 	scoped, err := json.Marshal(map[string]any{"id": 2, "method": "thread/list", "params": map[string]any{"cwd": projectDir, "limit": 20}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sentScoped := time.Now()
 	if err := conn.WriteMessage(websocket.TextMessage, scoped); err != nil {
 		t.Fatal(err)
 	}
-	<-received
+	readUpstreamFrame(t, received)
 	var list []byte
-	var scopedElapsed time.Duration
-	for list == nil || scopedElapsed == 0 {
+	var gotScoped bool
+	for list == nil || !gotScoped {
 		frame := readGatewayRaw(t, conn)
 		switch {
 		case bytes.Contains(frame, []byte(`"id":2`)):
-			scopedElapsed = time.Since(sentScoped)
+			gotScoped = true
 		case bytes.Contains(frame, []byte(`"id":1`)):
 			list = frame
 		default:
 			t.Fatalf("意外的帧：%s", frame)
 		}
-	}
-	if scopedElapsed >= gitDelay {
-		t.Fatalf("Git 判定慢时同连接的作用域列表不能跟着等完：elapsed=%s git=%s", scopedElapsed, gitDelay)
 	}
 	if bytes.Contains(list, []byte(`"thread-0"`)) {
 		t.Fatalf("归属未判定的外部 Worktree 会话不能放行：%s", list)
@@ -159,38 +189,35 @@ func TestGlobalThreadListSlowGitDoesNotHoldOtherResponses(t *testing.T) {
 		t.Fatalf("未判定完的页必须给出重取本页的 cursor，不能让客户端当作遍历结束：%s", list)
 	}
 
-	// 注入延迟结束不等于后台 Git 已退出并写入缓存（Windows 启动进程尤其慢）。
-	// 按客户端协议重取未判定页，直到确实完成，而不是把固定 sleep 当完成信号。
-	deadline := time.Now().Add(10 * time.Second)
-	for requestID := 3; ; requestID++ {
-		retry, err := json.Marshal(map[string]any{"id": requestID, "method": "thread/list", "params": map[string]any{"limit": 50, "cursor": retryCursor}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := conn.WriteMessage(websocket.TextMessage, retry); err != nil {
-			t.Fatal(err)
-		}
-		if upstreamRetry := <-received; bytes.Contains(upstreamRetry, []byte(`"cursor"`)) {
-			t.Fatalf("重取首页不能带 cursor 发给上游：%s", upstreamRetry)
-		}
-		complete := readGatewayRaw(t, conn)
-		cursor, unsettled := globalListResponseCursor(t, complete)
-		if !unsettled {
-			if !bytes.Contains(complete, []byte(`"thread-29"`)) {
-				t.Fatalf("判定完成后重取本页应完整返回：%s", complete)
+	// Wait for the worktree and registered project's actual ownership lookups.
+	// A retry before they finish consumes the same first-page request budget.
+	releaseGit()
+	wait, cancel := context.WithTimeout(t.Context(), gatewayGitOwnershipResolveTimeout)
+	defer cancel()
+	for range 2 {
+		select {
+		case err := <-resolved:
+			if err != nil {
+				t.Fatal(err)
 			}
-			break
+		case <-wait.Done():
+			t.Fatal("Git ownership lookups did not finish")
 		}
-		if cursor == "" || bytes.Contains(complete, []byte(`"thread-0"`)) {
-			t.Fatalf("未完成的页必须保留有效重试 cursor，且不能放行未判定会话：%s", complete)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("等待后台 Git 判定完成超时：%s", complete)
-		}
-		retryCursor = cursor
-		time.Sleep(10 * time.Millisecond)
 	}
-
+	retry, err := json.Marshal(map[string]any{"id": 3, "method": "thread/list", "params": map[string]any{"limit": 50, "cursor": retryCursor}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, retry); err != nil {
+		t.Fatal(err)
+	}
+	complete := readGatewayRaw(t, conn)
+	if _, unsettled := globalListResponseCursor(t, complete); unsettled || !bytes.Contains(complete, []byte(`"thread-29"`)) {
+		t.Fatalf("判定完成后重取本页应完整返回：%s", complete)
+	}
+	if upstreamRetry := readUpstreamFrame(t, received); bytes.Contains(upstreamRetry, []byte(`"cursor"`)) {
+		t.Fatalf("重取首页不能带 cursor 发给上游：%s", upstreamRetry)
+	}
 }
 
 func TestGlobalThreadListGitTimeoutKeepsPageUnsettled(t *testing.T) {
@@ -205,12 +232,11 @@ func TestGlobalThreadListGitTimeoutKeepsPageUnsettled(t *testing.T) {
 	runGitTestCommand(t, projectDir, "worktree", "add", "--detach", worktreeDir)
 	policy := globalListLatencyPolicy(t, projectDir, browseRoot)
 	payload := globalListLatencyPayload(t, worktreeDir, 30)
-	pending := appServerGatewayPendingThreadRequest{upstreamCursor: "upstream-page-2"}
 
 	for round := 0; round < 2; round++ {
-		rewritten, allowed, err := policy.sanitizeGlobalThreadListResponse(payload, pending)
-		if err != nil || len(allowed) != 0 {
-			t.Fatalf("Git 超时时不能放行未判定的会话：allowed=%d err=%v", len(allowed), err)
+		rewritten, count, err := observeGlobalListGitTest(t, policy, payload, "upstream-page-2")
+		if err != nil || count != 0 {
+			t.Fatalf("Git 超时时不能放行未判定的会话：count=%d err=%v", count, err)
 		}
 		// 上游这页本来是末页（nextCursor=null）；未判定完时仍要让客户端重取本页。
 		token, ok := globalListResponseCursor(t, rewritten)
@@ -226,9 +252,9 @@ func TestGlobalThreadListGitTimeoutKeepsPageUnsettled(t *testing.T) {
 	// 超时不能被缓存成“不在仓库”：Git 恢复后同一目录重新判定并放行。
 	gatewayGitCommonDirectory = resolveGatewayGitCommonDirectory
 	gatewayGitOwnershipResolveTimeout = originalTimeout
-	_, allowed, err := policy.sanitizeGlobalThreadListResponse(payload, pending)
-	if err != nil || len(allowed) != 30 {
-		t.Fatalf("Git 恢复后应重新判定并完整放行：allowed=%d err=%v", len(allowed), err)
+	_, count, err := observeGlobalListGitTest(t, policy, payload, "upstream-page-2")
+	if err != nil || count != 30 {
+		t.Fatalf("Git 恢复后应重新判定并完整放行：count=%d err=%v", count, err)
 	}
 }
 
@@ -244,9 +270,9 @@ func TestGlobalThreadListTransientGitFailureIsNotCachedAsNonRepository(t *testin
 	stubGatewayGitCommonDirectory(t, func(context.Context, string) (string, error) {
 		return "", errors.New("fork/exec git: resource temporarily unavailable")
 	})
-	rewritten, allowed, err := policy.sanitizeGlobalThreadListResponse(payload, appServerGatewayPendingThreadRequest{})
-	if err != nil || len(allowed) != 0 {
-		t.Fatalf("Git 临时失败时不能放行未判定的会话：allowed=%d err=%v", len(allowed), err)
+	rewritten, count, err := observeGlobalListGitTest(t, policy, payload, "")
+	if err != nil || count != 0 {
+		t.Fatalf("Git 临时失败时不能放行未判定的会话：count=%d err=%v", count, err)
 	}
 	if token, ok := globalListResponseCursor(t, rewritten); !ok || token == "" {
 		t.Fatalf("Git 临时失败不能被当作完整遍历：%s", rewritten)
@@ -254,9 +280,9 @@ func TestGlobalThreadListTransientGitFailureIsNotCachedAsNonRepository(t *testin
 
 	// 失败没有被缓存成“不在仓库”：Git 恢复后立即重新判定并放行。
 	gatewayGitCommonDirectory = resolveGatewayGitCommonDirectory
-	_, allowed, err = policy.sanitizeGlobalThreadListResponse(payload, appServerGatewayPendingThreadRequest{})
-	if err != nil || len(allowed) != 30 {
-		t.Fatalf("Git 恢复后应重新判定并完整放行：allowed=%d err=%v", len(allowed), err)
+	_, count, err = observeGlobalListGitTest(t, policy, payload, "")
+	if err != nil || count != 30 {
+		t.Fatalf("Git 恢复后应重新判定并完整放行：count=%d err=%v", count, err)
 	}
 }
 
@@ -273,11 +299,9 @@ func TestGlobalThreadListBrokenWorktreeIsSettledAsNonRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := globalListLatencyPolicy(t, projectDir, browseRoot)
-	rewritten, allowed, err := policy.sanitizeGlobalThreadListResponse(
-		globalListLatencyPayload(t, brokenDir, 3), appServerGatewayPendingThreadRequest{},
-	)
-	if err != nil || len(allowed) != 0 {
-		t.Fatalf("失效 Worktree 的会话不能放行：allowed=%d err=%v", len(allowed), err)
+	rewritten, count, err := observeGlobalListGitTest(t, policy, globalListLatencyPayload(t, brokenDir, 3), "")
+	if err != nil || count != 0 {
+		t.Fatalf("失效 Worktree 的会话不能放行：count=%d err=%v", count, err)
 	}
 	if cursor, ok := globalListResponseCursor(t, rewritten); ok {
 		t.Fatalf("Git 已明确回答不是仓库，本页应判定完、遍历照常结束：cursor=%q", cursor)

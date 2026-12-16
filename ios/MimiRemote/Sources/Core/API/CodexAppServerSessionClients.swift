@@ -28,6 +28,14 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         try await runtime.threadGoalsSupported(runtimeProvider: runtimeProvider)
     }
 
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {
+        try await runtime.preserveThreadPermissionsSupported(runtimeProvider: runtimeProvider)
+    }
+
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
+        try await runtime.turnSteerSupported(runtimeProvider: runtimeProvider)
+    }
+
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         try await runtime.capabilities(path: path, forceReload: forceReload)
     }
@@ -70,6 +78,11 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
 
     func readFile(path: String) async throws -> FileReadResponse {
         try await runtime.readFile(path: path)
+    }
+
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        let client = AgentAPIClient(endpoint: runtime.endpoint, token: runtime.token)
+        return try await client.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
@@ -288,408 +301,6 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
     }
 }
 
-/// 会话属于哪个 Runtime 与连接、端点和 Token 无关。AppStore 按连接档案各持有一份，
-/// 跨 bundle 重建（回后台清凭据、Tailcat 换端口、切路由）沿用；只用锁保护，可跨 actor 读。
-final class AppServerRuntimeRouteStore: @unchecked Sendable {
-    private var lock = NSLock()
-    private var runtimeBySessionID: [SessionID: String] = [:]
-
-    /// 同一档案换用候选 bundle 时，把旧表已知的路由带进新表（只补缺）。
-    func rememberMissing(from other: AppServerRuntimeRouteStore) {
-        guard other !== self else { return }
-        other.lock.lock()
-        let known = other.runtimeBySessionID
-        other.lock.unlock()
-        lock.lock()
-        defer { lock.unlock() }
-        for (sessionID, runtime) in known where runtimeBySessionID[sessionID] == nil {
-            runtimeBySessionID[sessionID] = runtime
-        }
-    }
-
-    func removeAll() {
-        lock.lock()
-        runtimeBySessionID.removeAll()
-        lock.unlock()
-    }
-
-    /// 用本地已知会话（列表缓存、恢复快照）补齐缺失的路由（#784）。网络学到的路由优先，
-    /// 这里不覆盖；provider 与 source 都认不出 Runtime 时跳过，不替未知会话写成 Codex。
-    func rememberMissing(_ sessions: [AgentSession]) {
-        let knownRuntimes: Set<String> = ["codex", "claude", "deepseek"]
-        lock.lock()
-        defer { lock.unlock() }
-        for session in sessions where runtimeBySessionID[session.id] == nil {
-            if let explicit = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !explicit.isEmpty {
-                runtimeBySessionID[session.id] = CodexAppServerSessionRuntime.normalizedRuntimeProvider(explicit)
-                continue
-            }
-            let source = session.source.trimmingCharacters(in: .whitespacesAndNewlines)
-            let sourceRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(source)
-            if !source.isEmpty, knownRuntimes.contains(sourceRuntime) {
-                runtimeBySessionID[session.id] = sourceRuntime
-            }
-        }
-    }
-
-    func remember(_ session: AgentSession) {
-        remember(runtimeProvider: session.runtimeProvider, source: session.source, for: session.id)
-    }
-
-    func remember(_ sessions: [AgentSession]) {
-        for session in sessions {
-            remember(session)
-        }
-    }
-
-    func remember(_ runtimeProvider: String?, for sessionID: SessionID) {
-        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
-        lock.lock()
-        runtimeBySessionID[sessionID] = runtime.isEmpty ? "codex" : runtime
-        lock.unlock()
-    }
-
-    func remember(runtimeProvider: String?, source: String?, for sessionID: SessionID) {
-        if let explicit = runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            // 显式 provider 即使未知也要保留，让后续请求安全失败，不能误投到 Codex。
-            remember(explicit, for: sessionID)
-            return
-        }
-        let sourceRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(source)
-        let knownRuntimes: Set<String> = ["codex", "claude", "deepseek"]
-        remember(knownRuntimes.contains(sourceRuntime) ? sourceRuntime : "codex", for: sessionID)
-    }
-
-    func runtimeProvider(for sessionID: SessionID) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return runtimeBySessionID[sessionID]
-    }
-
-    func remove(sessionID: SessionID) {
-        lock.lock()
-        runtimeBySessionID.removeValue(forKey: sessionID)
-        lock.unlock()
-    }
-}
-
-final class AppServerRuntimeBundle {
-    /// 原生通道承接的 runtime ID。沿用既有 `deepseek`，不新建 `deepseek-native`，
-    /// 以免切断既有路由、收藏与通知身份。
-    static let nativeRuntimeProvider = "deepseek"
-    static let nativeHarnessProtocol = "harness_native_v1"
-
-    let codex: CodexAppServerSessionRuntime
-    let claude: CodexAppServerSessionRuntime
-    /// 原生 Harness 接缝。正式 App 总是注入；测试可留空，此时 `deepseek` 显式失败，
-    /// 不会回退到任何 actor。
-    let harness: HarnessSessionClient?
-    /// 默认每个 bundle 一份；App 内由 AppStore 传入跨 bundle 沿用的那份（#784）。
-    let routes: AppServerRuntimeRouteStore
-
-    init(
-        endpoint: String,
-        token: String,
-        harnessFactory: HarnessSessionClientFactory? = nil,
-        routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
-    ) {
-        codex = CodexAppServerSessionRuntime(endpoint: endpoint, token: token, runtimeProvider: "codex")
-        claude = CodexAppServerSessionRuntime(endpoint: endpoint, token: token, runtimeProvider: "claude")
-        let native = harnessFactory?(endpoint, token)
-        harness = native
-        self.routes = routes
-        installThreadRuntimeOwnerLookup()
-    }
-
-    /// 快速切换已经拿到 config，候选 Runtime 必须复用它，不能在提交后再次请求
-    /// `/api/app-server/config`。Codex 连接在 prepare 阶段初始化；Claude 按实际使用延迟建连。
-    /// `requestTimeout` 是提交后长期使用的请求超时，默认与普通 Runtime 一致；预热时限
-    /// 只交给 `prepareForHostActivation(handshakeTimeout:)`（#801）。
-    init(
-        endpoint: String,
-        token: String,
-        requestTimeout: TimeInterval = 20,
-        preparedConfig: CodexAppServerConfigResponse,
-        harnessFactory: HarnessSessionClientFactory? = nil,
-        // 两个入参解决的是不同问题，都要留：preparedConfig 是「已经拿到的那份快照」，
-        // configProvider 是「快照失效后去哪再取」。默认 provider 只回 preparedConfig，
-        // 因此快速切换链路仍然不会重新打一次 /api/app-server/config。
-        configProvider suppliedConfigProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
-        routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore(),
-        transportFactory: (() -> CodexAppServerTransport)? = nil
-    ) {
-        let configProvider = suppliedConfigProvider ?? { preparedConfig }
-        let transportFactory = transportFactory ?? { URLSessionCodexAppServerTransport() }
-        codex = CodexAppServerSessionRuntime(
-            endpoint: endpoint,
-            token: token,
-            runtimeProvider: "codex",
-            transportFactory: transportFactory,
-            requestTimeout: requestTimeout,
-            initialConfig: preparedConfig,
-            configProvider: configProvider
-        )
-        claude = CodexAppServerSessionRuntime(
-            endpoint: endpoint,
-            token: token,
-            runtimeProvider: "claude",
-            transportFactory: transportFactory,
-            requestTimeout: requestTimeout,
-            initialConfig: preparedConfig,
-            configProvider: configProvider
-        )
-        let native = harnessFactory?(endpoint, token)
-        harness = native
-        self.routes = routes
-        installThreadRuntimeOwnerLookup()
-    }
-
-    init(
-        codexRuntime: CodexAppServerSessionRuntime,
-        claudeRuntime: CodexAppServerSessionRuntime,
-        harness: HarnessSessionClient? = nil,
-        routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
-    ) {
-        codex = codexRuntime
-        claude = claudeRuntime
-        self.harness = harness
-        self.routes = routes
-        installThreadRuntimeOwnerLookup()
-    }
-
-    /// 重新授权翻列表前先问路由表：已知属于另一个 Runtime 的会话不会出现在本通道的列表里（#784）。
-    private func installThreadRuntimeOwnerLookup() {
-        let routes = routes
-        let lookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
-        Task { [codex, claude] in
-            await codex.setThreadRuntimeOwnerLookup(lookup)
-            await claude.setThreadRuntimeOwnerLookup(lookup)
-        }
-    }
-
-    /// 列表级实时更新：两个 Runtime 对没有被页面订阅的会话收到权威快照时交给同一个观察者（#683）。
-    func setSessionIndexObserver(_ observer: (@Sendable (AgentSession) -> Void)?) {
-        Task { [codex, claude] in
-            await codex.setSessionIndexObserver(observer)
-            await claude.setSessionIndexObserver(observer)
-        }
-    }
-
-    /// 该 provider 是否由原生客户端承接；不是则返回 `nil`。
-    func nativeClient(for provider: String?) -> HarnessSessionClient? {
-        guard let harness else { return nil }
-        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider)
-        return normalized == Self.nativeRuntimeProvider ? harness : nil
-    }
-
-    func nativeClient(forSessionID sessionID: SessionID) -> HarnessSessionClient? {
-        nativeClient(for: routes.runtimeProvider(for: sessionID))
-    }
-
-    func runtime(for provider: String?) throws -> CodexAppServerSessionRuntime {
-        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider)
-        switch normalized {
-        case "codex":
-            return codex
-        case "claude":
-            return claude
-        case "deepseek":
-            // agentd 的 `/api/app-server` 已删除 deepseek 翻译层，`runtime=deepseek` 不再存在；
-            // deepseek 只能由原生通道承接。调用方必须改走 `nativeClient(for:)`；这里无论原生
-            // 是否注入都显式失败，绝不回退到任何 actor 假装 native，也不静默走错协议。
-            throw HarnessNativeUnavailableError.routedNatively(runtimeProvider: normalized)
-        default:
-            throw CodexAppServerSessionRuntimeError.gatewayUnavailable
-        }
-    }
-
-    func runtime(forSessionID sessionID: SessionID) throws -> CodexAppServerSessionRuntime {
-        try runtime(for: routes.runtimeProvider(for: sessionID))
-    }
-
-    static func preferredAvailableRuntimeProvider(in config: CodexAppServerConfigResponse) -> String? {
-        let codexChannel = config.channels.first {
-            CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
-        }
-        if codexChannel?.gatewayAvailable == true
-            || (config.channels.isEmpty && config.runtime.gatewayAvailable) {
-            // `runtime` 是旧 agentd 只有单一 Codex 通道时的兼容字段。现代配置只要
-            // 给了 channels，就以显式列表为准；否则“仅启用 Harness”仍会误选 Codex。
-            return "codex"
-        }
-        return config.channels.lazy
-            .filter(\.gatewayAvailable)
-            .map { CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.provider) }
-            .first { !$0.isEmpty }
-    }
-
-    static func nativeHarnessChannel(
-        in config: CodexAppServerConfigResponse
-    ) -> CodexAppServerChannelMetadata? {
-        config.channels.first {
-            CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id)
-                == nativeRuntimeProvider
-        }
-    }
-
-    static func nativeHarnessIsConfigured(
-        in config: CodexAppServerConfigResponse
-    ) throws -> Bool {
-        guard let channel = nativeHarnessChannel(in: config),
-              channel.enabled != false else { return false }
-        guard channel.type == "harness_native",
-              channel.protocolName == nativeHarnessProtocol else {
-            throw HarnessNativeUnavailableError.agentdUpgradeRequired
-        }
-        return channel.gatewayAvailable
-    }
-
-    /// 两个 Runtime 共享同一份 channels 快照。记录安装快照时各自丢弃配置的次数，
-    /// 任一 Runtime 后来丢过配置（断线、换代、daemon 重载）就说明这份快照不再可信。
-    private struct ConfigGeneration: Equatable {
-        var codex: UInt64
-        var claude: UInt64
-    }
-
-    private let configLock = NSLock()
-    private var sharedConfig: CodexAppServerConfigResponse?
-    private var installedGeneration: ConfigGeneration?
-    private var configRefreshTask: Task<CodexAppServerConfigResponse, Error>?
-
-    private func currentConfigGeneration() async -> ConfigGeneration {
-        let codexSequence = await codex.configInvalidationSequence
-        let claudeSequence = await claude.configInvalidationSequence
-        return ConfigGeneration(codex: codexSequence, claude: claudeSequence)
-    }
-
-    private func cachedConfigIfStillValid() async -> CodexAppServerConfigResponse? {
-        let generation = await currentConfigGeneration()
-        let snapshot = await codex.configSnapshot()
-        return configLock.withLock {
-            guard let installedGeneration else {
-                // 首次查询直接复用 preparedConfig / initialConfig 带来的快照，快速切换链路
-                // 不能为了建立基线再发一次 /api/app-server/config。但只有两个 Runtime 都还
-                // 没丢过配置时才允许这样做：否则这份快照可能来自另一个 Runtime 的旧缓存，
-                // 正是本类要修的情况。这类现场强制真读一次。
-                guard generation == ConfigGeneration(codex: 0, claude: 0), let snapshot else {
-                    return nil
-                }
-                self.installedGeneration = generation
-                sharedConfig = snapshot
-                return snapshot
-            }
-            guard installedGeneration == generation, let sharedConfig else { return nil }
-            return sharedConfig
-        }
-    }
-
-    /// 能力判断的唯一入口。先确认共享快照仍然有效，失效时通过一次有界、可合并的
-    /// 配置请求重建，避免「只有 Claude 连接过」时 Codex 缓存的旧 channels 一直生效。
-    func currentConfiguration() async throws -> CodexAppServerConfigResponse {
-        if let cached = await cachedConfigIfStillValid() { return cached }
-        return try await readConfiguration()
-    }
-
-    /// 显式能力刷新（Mac 端切换 Agent、用户强制刷新）必须读到新的服务端配置，
-    /// 不能因为共享快照还有效就复用旧 channels。
-    func refreshConfiguration() async throws {
-        _ = try await readConfiguration()
-    }
-
-    func channelAvailable(runtimeProvider: String) async throws -> Bool {
-        Self.channelAvailable(runtimeProvider: runtimeProvider, in: try await currentConfiguration())
-    }
-
-    /// 把“用户启用 + agentd 原生能力”与后续 Harness 健康探测分开。
-    func nativeHarnessConfigured() async throws -> Bool {
-        try Self.nativeHarnessIsConfigured(in: try await currentConfiguration())
-    }
-
-    static func channelAvailable(
-        runtimeProvider raw: String,
-        in config: CodexAppServerConfigResponse
-    ) -> Bool {
-        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(raw)
-        if runtime == "codex" {
-            let channel = config.channels.first {
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                    CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
-            }
-            return channel?.gatewayAvailable
-                ?? (config.channels.isEmpty && config.runtime.gatewayAvailable)
-        }
-        return config.channels.contains { channel in
-            (CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime) &&
-                channel.gatewayAvailable
-        }
-    }
-
-    /// 读取一次配置并把同一份快照同步给两个 Runtime。并发调用合并到同一次请求，
-    /// 不给每个布尔查询各发一次 `/api/app-server/config`。
-    ///
-    /// 快照的有效代次取自**读取完成之后**的失效计数：请求进行期间任一端丢过配置，
-    /// 就说明这份响应可能与 daemon 当前的渠道状态不一致，不能当成有效快照。
-    @discardableResult
-    func readConfiguration() async throws -> CodexAppServerConfigResponse {
-        if let inFlight = configLock.withLock({ configRefreshTask }) {
-            return try await inFlight.value
-        }
-        let basis = await currentConfigGeneration()
-        let task = Task { try await codex.ensureConfig(forceRefresh: true) }
-        configLock.withLock { configRefreshTask = task }
-        let refreshed: CodexAppServerConfigResponse
-        do {
-            refreshed = try await task.value
-        } catch {
-            configLock.withLock {
-                if configRefreshTask == task { configRefreshTask = nil }
-            }
-            throw error
-        }
-        await claude.installConfigSnapshot(refreshed)
-        // 只有全程没有发生配置失效时，这份响应才可以被当成有效快照缓存。
-        // 读取期间任一端断开过，就要等下一次查询重新读取 daemon 的当前渠道。
-        let settled = await currentConfigGeneration() == basis ? basis : nil
-        configLock.withLock {
-            installedGeneration = settled
-            sharedConfig = refreshed
-            if configRefreshTask == task { configRefreshTask = nil }
-        }
-        return refreshed
-    }
-
-    func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws {
-        let config = try await currentConfiguration()
-        guard let preferred = Self.preferredAvailableRuntimeProvider(in: config) else {
-            throw CodexAppServerSessionRuntimeError.gatewayUnavailable
-        }
-        if preferred == Self.nativeRuntimeProvider {
-            guard harness != nil else {
-                throw HarnessNativeUnavailableError.agentdUpgradeRequired
-            }
-            guard try Self.nativeHarnessIsConfigured(in: config) else {
-                throw HarnessNativeUnavailableError.agentdUpgradeRequired
-            }
-            // 原生客户端按需建连。这里只确认“用户已启用 + agentd 支持 native-v1”；
-            // Harness 当前健康状态由 channelAvailable 的真实 RPC 决定。离线不阻止连接
-            // agentd，也不把协议改回 app-server。
-            return
-        }
-        try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
-    }
-
-    func shutdownForHostSwitch() async {
-        await harness?.shutdownForHostSwitch()
-        await codex.shutdownForHostSwitch()
-        await claude.shutdownForHostSwitch()
-    }
-}
-
-/// 各 Runtime 共用一个路由 facade，但列表请求始终显式落到单一 Runtime。
-/// 不在客户端合并多条 opaque cursor 流，避免重新引入跨 Runtime 排序状态机。
 final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient {
     private let bundle: AppServerRuntimeBundle
     private let codexClient: CodexAppServerSessionAPIClient
@@ -701,6 +312,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
     convenience init(codexRuntime: CodexAppServerSessionRuntime, claudeRuntime: CodexAppServerSessionRuntime) {
         self.init(bundle: AppServerRuntimeBundle(codexRuntime: codexRuntime, claudeRuntime: claudeRuntime))
+    }
+
+    func prepareForegroundRuntime() async throws -> String? {
+        try await bundle.prepareForegroundRuntime()
     }
 
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }
@@ -717,6 +332,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse { try await codexClient.executeWorktreeCleanup(paths: paths, planID: planID) }
     func listDirectories(path: String) async throws -> DirectoryListResponse { try await codexClient.listDirectories(path: path) }
     func readFile(path: String) async throws -> FileReadResponse { try await codexClient.readFile(path: path) }
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        try await codexClient.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
+    }
     func readHistoryMedia(id: String) async throws -> FileReadResponse { try await codexClient.readHistoryMedia(id: id) }
     func readHistoryOutput(id: String) async throws -> FileReadResponse { try await codexClient.readHistoryOutput(id: id) }
     func commandActions(path: String) async throws -> [AgentCommandAction] { try await codexClient.commandActions(path: path) }
@@ -764,18 +382,13 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 firstError = error
             }
         }
-        let secondaryRuntimes: [(provider: String, runtime: CodexAppServerSessionRuntime?)] = [
-            ("claude", bundle.claude),
-            // deepseek 没有 Codex actor：只由原生通道承接，上面走 nativeClient(for:) 分支。
-            ("deepseek", nil)
-        ]
+        let secondaryRuntimes = bundle.secondaryRuntimeEntries
         for secondary in secondaryRuntimes {
             do {
                 let secondaryOptions: [CodexAppServerModelOption]
                 if let native = bundle.nativeClient(for: secondary.provider) {
                     // 原生通道：Codex 上游不可用时依然能独立进入准备流程并给出模型目录。
                     guard try await bundle.nativeHarnessConfigured() else { continue }
-                    guard try await native.channelAvailable() else { continue }
                     secondaryOptions = try await native.modelOptions()
                 } else {
                     guard let runtime = secondary.runtime else { continue }
@@ -816,10 +429,20 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
     }
 
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand] {
-        guard try await bundle.channelAvailable(runtimeProvider: "claude") else {
+        try await runtimeSlashCommands(runtimeProvider: "claude", cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
+    }
+
+    func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand] {
+        guard bundle.nativeClient(for: runtimeProvider) == nil,
+              try await bundle.channelAvailable(runtimeProvider: runtimeProvider) else {
             throw ClaudeSlashCommandCatalogError.unsupported
         }
-        return try await bundle.claude.slashCommands(cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
+        return try await bundle.runtime(for: runtimeProvider)
+            .slashCommands(cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
+    }
+
+    func refreshRuntimeConfiguration() async throws {
+        try await bundle.refreshConfiguration()
     }
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
@@ -835,10 +458,31 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         return try await bundle.channelAvailable(runtimeProvider: runtimeProvider)
     }
 
+    func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic] {
+        await bundle.channelDiagnostics()
+    }
+
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool {
         // 原生 Harness 不消费 goal 参数；app-server 通道读共享快照里的声明。
         guard bundle.nativeClient(for: runtimeProvider) == nil else { return false }
         return CodexAppServerSessionRuntime.supportsThreadGoals(
+            runtimeProvider: runtimeProvider,
+            in: try await bundle.currentConfiguration()
+        )
+    }
+
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {
+        guard bundle.nativeClient(for: runtimeProvider) == nil else { return false }
+        return CodexAppServerSessionRuntime.supportsPreserveThreadPermissions(
+            runtimeProvider: runtimeProvider,
+            in: try await bundle.currentConfiguration()
+        )
+    }
+
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
+        // 原生 Harness 不支持 turn/steer；app-server 通道读共享快照里的声明（#1172）。
+        guard bundle.nativeClient(for: runtimeProvider) == nil else { return false }
+        return CodexAppServerSessionRuntime.supportsTurnSteer(
             runtimeProvider: runtimeProvider,
             in: try await bundle.currentConfiguration()
         )
@@ -924,6 +568,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         consistency: SessionListConsistency
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.sessionsPage(
                 workspace: workspace,
                 cursor: cursor,
@@ -956,6 +603,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         limit: Int?
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.controlledGlobalSessionsPage(cursor: cursor, limit: limit)
             bundle.routes.remember(page.sessions)
             return page
@@ -996,22 +646,19 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
             firstError = error
             unavailable.append("codex")
         }
-        let secondaryRuntimes: [(String, CodexAppServerSessionRuntime?)] = [
-            // deepseek 没有 Codex actor：只由原生通道承接，循环里走 nativeClient(for:) 分支。
-            ("claude", bundle.claude), ("deepseek", nil)
-        ]
+        let secondaryRuntimes = bundle.secondaryRuntimeEntries
         for (provider, runtime) in secondaryRuntimes {
             try Task.checkCancellation()
             do {
                 let page: ThreadSearchPage
                 if let native = bundle.nativeClient(for: provider) {
                     // 原生通道与 Codex wire 完全无关：它失败只把自己记成 unavailable。
-                    guard try await native.channelAvailable() else { continue }
+                    guard try await runtimeChannelAvailable(runtimeProvider: provider) else { continue }
                     page = try await native.searchSessions(query: query, cursor: nil, limit: limit)
                 } else {
                     guard let runtime else { continue }
                     guard try await runtime.channelAvailable(runtimeProvider: provider) else { continue }
-                    page = provider == "claude"
+                    page = RuntimeFeatureSupport.usesGlobalThreadListSearch(for: provider)
                         ? try await runtime.globalThreadListSearchPage(query: query, limit: limit)
                         : try await runtime.searchSessions(query: query, cursor: nil, limit: limit)
                 }
@@ -1025,9 +672,11 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         if pages.isEmpty, let firstError { throw firstError }
         var merged: [ThreadSearchResult] = []
         var existingIDs: Set<SessionID> = []
+        var unavailableProviders = Set(unavailable)
         for page in pages {
             bundle.routes.remember(page.sessions)
             merged.append(contentsOf: page.results.filter { existingIDs.insert($0.session.id).inserted })
+            unavailable.append(contentsOf: page.unavailableRuntimeProviders.filter { unavailableProviders.insert($0).inserted })
         }
         return ThreadSearchPage(
             results: merged,
@@ -1124,15 +773,13 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 // Harness 会话本身可继续使用；历史“继续”不能再创建一个同内容的新会话。
                 created = HarnessCreatedSession(sessionID: resumedID, agentPreset: nil)
             }
-            if let provider = payload.turnOptions.modelProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !provider.isEmpty,
-               let model = payload.turnOptions.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !model.isEmpty {
+            let selection = payload.turnOptions.harnessModelSelection
+            if let selection {
                 try await native.selectModel(
                     sessionID: created.sessionID,
-                    provider: provider,
-                    model: model,
-                    reasoningEffort: payload.turnOptions.reasoningEffort?.rawValue
+                    provider: selection.provider,
+                    model: selection.model,
+                    reasoningEffort: selection.reasoningEffort?.rawValue
                 )
             }
             let session = AgentSession(
@@ -1144,6 +791,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 status: "running",
                 source: AppServerRuntimeBundle.nativeRuntimeProvider,
                 runtimeProvider: AppServerRuntimeBundle.nativeRuntimeProvider,
+                harnessModelSelection: selection,
                 // 刚创建或续聊后的会话也必须保留原生 ID，下一轮历史输入才能继续同一个会话。
                 resumeID: created.sessionID,
                 createdAt: nil,
@@ -1284,7 +932,30 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
 }
 
-final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
+/// 已经离开页面的 Codex thread 会退订。在读取恢复首屏前先重新监听，
+/// 读取期间的事件暂存到同一订阅，等页面采用快照后再确定回放边界。
+protocol HistoryRecoverySocket: SessionWebSocketClient {
+    func prepareForRecovery(sessionID: SessionID) async throws
+}
+
+protocol SubagentApprovalSocket: SessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool
+}
+
+final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
+    private var preparedClient: (sessionID: SessionID, client: CodexAppServerSessionWebSocketClient)?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        guard bundle.nativeClient(forSessionID: sessionID) == nil else { return }
+        let client = try CodexAppServerSessionWebSocketClient(runtime: bundle.runtime(forSessionID: sessionID))
+        try await client.prepareForRecovery(sessionID: sessionID)
+        preparedClient = (sessionID, client)
+    }
+
+    var onWillReplayEvents: (@MainActor () -> Void)?
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
     var onSendAccepted: ((ClientMessageID?) -> Void)?
@@ -1322,7 +993,9 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
         observationGeneration &+= 1
         let generation = observationGeneration
         let client: any SessionWebSocketClient
-        if let native = bundle.nativeClient(forSessionID: sessionID) {
+        if let preparedClient, preparedClient.sessionID == sessionID {
+            client = preparedClient.client
+        } else if let native = bundle.nativeClient(forSessionID: sessionID) {
             client = native.makeEventClient(sessionID: sessionID)
         } else {
             let runtime: CodexAppServerSessionRuntime
@@ -1336,6 +1009,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
         }
+        preparedClient = nil
         // “单活”边界是当前 Mac，而不是 Runtime provider。同一台 Mac 上当前会话与后台
         // 排队会话可能分别属于 Codex/Claude；两者各复用一条共享连接，不能互相退役。
         // 切换 Mac、进入后台或凭据失效时仍由 AppServerRuntimeBundle 整体关闭。
@@ -1351,6 +1025,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedClient = nil
         observationGeneration &+= 1
         let previous = activeClient
         activeClient = nil
@@ -1415,6 +1090,10 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     private func wireHandlers(to client: any SessionWebSocketClient, generation: UInt64) {
+        client.onWillReplayEvents = { [weak self] in
+            guard let self, self.observationGeneration == generation else { return }
+            self.onWillReplayEvents?()
+        }
         client.onStatus = { [weak self] status in
             guard let self, self.observationGeneration == generation else { return }
             self.onStatus?(status)
@@ -1460,7 +1139,18 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 }
 
-final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
+final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
+    private var preparedAttachment: CodexAppServerDeferredEventAttachment?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: sessionID)
+        try await runtime.connectForEvents(sessionID: sessionID)
+        try Task.checkCancellation()
+        self.sessionID = sessionID
+        preparedAttachment = attachment
+    }
+
+    var onWillReplayEvents: (@MainActor () -> Void)?
     private(set) var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -1489,21 +1179,31 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func connect(sessionID threadID: SessionID, replayBufferedEvents: Bool, afterSequence: EventSequence?, historyReplayBoundary: HistoryReplayBoundary?) {
+        let prepared = sessionID == threadID ? preparedAttachment : nil
+        preparedAttachment = nil
         sessionID = threadID
         onStatus?(.connecting)
         eventPumpTask?.cancel()
         let statusHandler = onStatus
+        let willReplay = onWillReplayEvents
         let eventHandler = onEvent
         let replayPolicy: CodexAppServerBufferedEventReplayPolicy = replayBufferedEvents ? .all : .stateOnly
         eventPumpTask = Task { [runtime] in
             guard !Task.isCancelled else { return }
             let deferredAttachment: CodexAppServerDeferredEventAttachment?
             let events: CodexAppServerEventStream
-            if replayPolicy == .stateOnly {
+            let needsConnection: Bool
+            if let prepared, await runtime.isDeferredStateReplay(sessionID: threadID, token: prepared.token) {
+                needsConnection = false
+                deferredAttachment = prepared
+                events = prepared.events
+            } else if replayPolicy == .stateOnly {
+                needsConnection = true
                 let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: threadID, historyReplayBoundary: historyReplayBoundary)
                 deferredAttachment = attachment
                 events = attachment.events
             } else {
+                needsConnection = true
                 deferredAttachment = nil
                 events = await runtime.attachEvents(sessionID: threadID, replayPolicy: replayPolicy)
             }
@@ -1513,21 +1213,33 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
             }
             do {
                 try Task.checkCancellation()
-                try await runtime.connectForEvents(sessionID: threadID)
+                if needsConnection {
+                    try await runtime.connectForEvents(sessionID: threadID)
+                }
                 guard !Task.isCancelled else {
                     return
                 }
                 if let deferredAttachment {
                     await runtime.completeDeferredStateReplay(
                         sessionID: threadID,
-                        token: deferredAttachment.token
+                        token: deferredAttachment.token,
+                        replayPolicy: replayPolicy,
+                        historyReplayBoundary: needsConnection ? nil : historyReplayBoundary
                     )
                 }
                 guard !Task.isCancelled else {
                     return
                 }
+                // 切回会话时，把积压和 resume 期间的事件放入同一批。逐条跨 MainActor
+                // 会让一次恢复跨过多个 UI 刷新周期，已结束的中间步骤会被当成实时进展。
+                let openingEvents = events.takeOpeningEvents()
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     statusHandler?(.connected)
+                    if openingEvents.count > 1 { willReplay?() }
+                    for event in openingEvents {
+                        eventHandler?(event)
+                    }
                 }
                 for await event in events {
                     guard !Task.isCancelled else {
@@ -1559,6 +1271,7 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedAttachment = nil
         eventPumpTask?.cancel()
         eventPumpTask = nil
         onStatus?(.disconnected)
@@ -1660,9 +1373,10 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
                 )
             }
             let wasExplicitlyRejected = appError.data?.objectValue?["accepted"]?.boolValue == false
-            // -32602 表示请求参数在执行前即被拒绝；-32603 等内部错误可能发生在
+            // -32602 表示请求参数在执行前即被拒绝；-32080 表示本机 gateway 策略在转发到上游前即阻断
+            // （如方法未放行、工作区未授权或会话只读），确定未到达上游；-32603 等内部错误可能发生在
             // bridge 已接受并启动 turn 之后，不能允许自动重试制造重复消息。
-            if wasExplicitlyRejected || appError.code == -32602 {
+            if wasExplicitlyRejected || appError.code == -32602 || appError.code == -32080 {
                 return .rejected(message: error.localizedDescription)
             }
             return .uncertain(message: error.localizedDescription)
@@ -1975,6 +1689,33 @@ extension CodexAppServerSessionRuntime {
                 metadata(threadID: sessionID, turnID: expectedTurnID)
                     .withTurnLifecycle(.interrupted)
             ))
+        }
+        return true
+    }
+}
+
+extension MultiRuntimeSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard let socket = activeClient as? any SubagentApprovalSocket else { return false }
+        return socket.sendSubagentApproval(parent: parent, ticket: ticket, decision: decision, onFailure: onFailure)
+    }
+}
+
+extension CodexAppServerSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard sessionID == parent, ticket.approval.parentSessionID == parent else { return false }
+        Task { [runtime] in
+            do {
+                try await runtime.respondToSubagentApproval(parent: parent, ticket: ticket, decision: decision)
+            } catch {
+                await onFailure(error.localizedDescription)
+            }
         }
         return true
     }

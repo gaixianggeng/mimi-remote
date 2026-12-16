@@ -216,41 +216,83 @@ struct SessionLifecycleTransitionResult {
     let failedSessionIDs: [SessionID]
 }
 
-/// 侧边栏只需要一个短暂完成高亮；跟踪器复用列表已经验证过的生命周期信号，
-/// Profile 切换时重新建基线，避免同 ID 在另一台主机上产生伪高亮。
+struct SessionSidebarLifecycleInput: Equatable {
+    let usesCompactNavigation: Bool
+    let hostScope: HostScope
+    let observations: [SessionLifecycleObservation]
+}
+
+/// 侧栏复用会话列表的完成信号。换主机代次或恢复宽屏时，先用当前会话状态建立基线。
 @MainActor
 final class SessionSidebarHighlightCoordinator: ObservableObject {
+    typealias ExpiryScheduler = (@escaping @MainActor () -> Void) -> (() -> Void)
+
     @Published private(set) var highlightedSessionID: SessionID?
 
-    private var profileID: String?
+    private let scheduleExpiry: ExpiryScheduler
+    private var hostScope: HostScope?
     private var tracker = SessionLifecycleFeedbackTracker()
     private var highlightRevision: UInt = 0
+    private var cancelHighlightExpiry: (() -> Void)?
 
-    func observe(profileID: String, observations: [SessionLifecycleObservation]) {
-        guard self.profileID == profileID else {
-            self.profileID = profileID
-            tracker.reset(with: observations)
+    init(scheduleExpiry: @escaping ExpiryScheduler = { expire in
+        let task = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(1400))
+            } catch {
+                return
+            }
+            expire()
+        }
+        return { task.cancel() }
+    }) {
+        self.scheduleExpiry = scheduleExpiry
+    }
+
+    func isHighlighted(_ sessionID: SessionID, in hostScope: HostScope) -> Bool {
+        self.hostScope == hostScope && highlightedSessionID == sessionID
+    }
+
+    func synchronize(_ input: SessionSidebarLifecycleInput) {
+        if input.usesCompactNavigation {
+            guard hostScope != nil else { return }
+            hostScope = nil
+            tracker = SessionLifecycleFeedbackTracker()
             clearHighlight()
             return
         }
 
-        let result = tracker.observeTransitions(observations)
+        guard hostScope == input.hostScope else {
+            hostScope = input.hostScope
+            tracker.reset(with: input.observations)
+            clearHighlight()
+            return
+        }
+
+        let result = tracker.observeTransitions(input.observations)
         guard let sessionID = result.completedSessionIDs.last else { return }
 
-        highlightRevision &+= 1
+        invalidateExpiry()
         let revision = highlightRevision
         highlightedSessionID = sessionID
-
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            guard revision == highlightRevision else { return }
-            highlightedSessionID = nil
+        cancelHighlightExpiry = scheduleExpiry { [weak self] in
+            guard let self, revision == self.highlightRevision else { return }
+            self.cancelHighlightExpiry = nil
+            self.highlightedSessionID = nil
         }
     }
 
     private func clearHighlight() {
+        invalidateExpiry()
+        if highlightedSessionID != nil {
+            highlightedSessionID = nil
+        }
+    }
+
+    private func invalidateExpiry() {
         highlightRevision &+= 1
-        highlightedSessionID = nil
+        cancelHighlightExpiry?()
+        cancelHighlightExpiry = nil
     }
 }
 

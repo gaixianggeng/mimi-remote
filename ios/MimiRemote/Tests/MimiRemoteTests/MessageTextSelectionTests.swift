@@ -24,6 +24,28 @@ final class MessageTextSelectionTests: XCTestCase {
         }
     }
 
+    func testRepeatedTextMeasurementReusesOnlyCurrentWidthAndDocument() {
+        let view = MessageTextView()
+        let body = String(repeating: "文字和表格同时进入屏幕。", count: 15)
+        view.apply(content: .provisionalStreamingParagraph(body), style: style)
+        let initial = view.measuredSize(width: 300, fillsWidth: true)
+        for _ in 0..<12 {
+            XCTAssertEqual(view.measuredSize(width: 300, fillsWidth: true), initial)
+        }
+        XCTAssertEqual(view.measurementCountForTesting, 1)
+        let narrow = view.measuredSize(width: 140, fillsWidth: true)
+        XCTAssertGreaterThan(narrow.height, initial.height)
+        view.apply(content: .provisionalStreamingParagraph(body + body), style: style)
+        XCTAssertGreaterThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        view.apply(content: .plain("短"), style: style)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: false).width, 140)
+        XCTAssertEqual(view.measurementCountForTesting, 5)
+        view.textContainer.size.width = 90
+        _ = view.measuredSize(width: 140, fillsWidth: false)
+        XCTAssertEqual(view.measurementCountForTesting, 6)
+    }
+
     func testRepeatedContentKeepsSelectionAndStyleChangesStillRebuildText() throws {
         let view = MessageTextView()
         let content = MessageTextContent.markdown(MarkdownParser.shared.parse("正文 **重点** 与[链接](https://example.com)。").blocks)
@@ -84,14 +106,357 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertFalse(MessageTextSelectionPolicy.copyText(document.text.string).contains("\u{fffc}"))
     }
 
+    func testOrderedListMarkersUseSecondaryColorAndHeadingsAddTopSpacing() throws {
+        let document = markdown("""
+        # 每日摘要
+
+        这是一段导语说明。
+
+        ## AI 资讯
+
+        1. **首个重点结论。** 后接常规字重正文。
+        2. **第二条结论。** 序号应当使用次级灰，突出加粗导语。
+        """)
+        let source = document.text.string as NSString
+
+        let firstHeadingRange = source.range(of: "每日摘要")
+        let firstHeadingParagraph = try XCTUnwrap(
+            document.text.attribute(.paragraphStyle, at: firstHeadingRange.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        let firstHeadingFont = try XCTUnwrap(
+            document.text.attribute(.font, at: firstHeadingRange.location, effectiveRange: nil) as? UIFont
+        )
+        XCTAssertEqual(firstHeadingParagraph.paragraphSpacingBefore, 0, "首行标题不应增加多余顶部留白")
+        XCTAssertLessThan(firstHeadingParagraph.paragraphSpacing, style.markdown.blockSpacing)
+        XCTAssertEqual(firstHeadingFont.pointSize, 25)
+        XCTAssertTrue(firstHeadingFont.fontDescriptor.symbolicTraits.contains(.traitBold))
+
+        let sectionHeadingRange = source.range(of: "AI 资讯")
+        let sectionHeadingParagraph = try XCTUnwrap(
+            document.text.attribute(.paragraphStyle, at: sectionHeadingRange.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        XCTAssertEqual(sectionHeadingParagraph.paragraphSpacingBefore, 10, "章节二级标题应与上文拉开呼吸间距")
+
+        let markerRange = source.range(of: "1.")
+        let markerColor = try XCTUnwrap(
+            document.text.attribute(.foregroundColor, at: markerRange.location, effectiveRange: nil) as? UIColor
+        )
+        let leadRange = source.range(of: "首个重点结论。")
+        let leadColor = try XCTUnwrap(
+            document.text.attribute(.foregroundColor, at: leadRange.location, effectiveRange: nil) as? UIColor
+        )
+        let leadFont = try XCTUnwrap(
+            document.text.attribute(.font, at: leadRange.location, effectiveRange: nil) as? UIFont
+        )
+        let markerFont = try XCTUnwrap(
+            document.text.attribute(.font, at: markerRange.location, effectiveRange: nil) as? UIFont
+        )
+        XCTAssertEqual(markerFont.pointSize, 18)
+        XCTAssertEqual(leadFont.pointSize, markerFont.pointSize)
+        XCTAssertEqual(markerColor, style.secondaryForeground)
+        XCTAssertEqual(leadColor, style.foreground)
+        XCTAssertTrue(leadFont.fontDescriptor.symbolicTraits.contains(.traitBold))
+    }
+
+    func testMultiDigitOrderedListMarkersKeepBodyOnSameLineAndAlignHangingIndent() throws {
+        let sourceMarkdown = """
+        98. 检查序号与正文的间距，正文应该保持一致的悬挂缩进。
+        99. 第二项验证下一行正文，尤其是文字较多时如何换行。
+        100. 三位数字开头的项目需要与上一行正文对齐，并且在折行之后继续维持同一条悬挂缩进基准线。
+        """
+        let view = MessageTextView()
+        let content = MessageTextContent.markdown(MarkdownParser.shared.parse(sourceMarkdown).blocks)
+        view.apply(content: content, style: style)
+        let size = view.measuredSize(width: 320, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        view.layoutIfNeeded()
+
+        let text = view.textStorage.string as NSString
+        let range98 = text.range(of: "98.")
+        let range99 = text.range(of: "99.")
+        let range100 = text.range(of: "100.")
+        let range100Body = text.range(of: "三位数字")
+        XCTAssertNotEqual(range100.location, NSNotFound)
+        XCTAssertNotEqual(range100Body.location, NSNotFound)
+
+        let paragraph98 = try XCTUnwrap(
+            view.textStorage.attribute(.paragraphStyle, at: range98.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        let paragraph99 = try XCTUnwrap(
+            view.textStorage.attribute(.paragraphStyle, at: range99.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        let paragraph100 = try XCTUnwrap(
+            view.textStorage.attribute(.paragraphStyle, at: range100.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        // 同列表内的 98.、99.、100. 必须共享按最大序号宽度计算出的同一悬挂缩进。
+        XCTAssertGreaterThan(paragraph100.headIndent, 30, "三位序号列宽必须超过旧固定 30pt")
+        XCTAssertEqual(paragraph98.headIndent, paragraph100.headIndent, accuracy: 0.1)
+        XCTAssertEqual(paragraph99.headIndent, paragraph100.headIndent, accuracy: 0.1)
+
+        // 真实排版验证：100. 与其正文首字「三位数字」必须位于同一行，不得被挤到下一行。
+        let layoutManager = view.layoutManager
+        let glyph100 = layoutManager.glyphIndexForCharacter(at: range100.location)
+        let glyph100Body = layoutManager.glyphIndexForCharacter(at: range100Body.location)
+        let line100 = layoutManager.lineFragmentRect(forGlyphAt: glyph100, effectiveRange: nil)
+        let line100Body = layoutManager.lineFragmentRect(forGlyphAt: glyph100Body, effectiveRange: nil)
+        XCTAssertEqual(line100.minY, line100Body.minY, accuracy: 0.5, "三位序号 100. 必须与正文保持同行")
+
+        // 折行续行的首个字形应严格对齐悬挂缩进位置。
+        let bodyStartLocation = layoutManager.location(forGlyphAt: glyph100Body)
+        XCTAssertEqual(bodyStartLocation.x, paragraph100.headIndent, accuracy: 1.5, "正文起点应对齐列表 tabStop 悬挂缩进")
+    }
+
+    func testOrderedAndBulletListMarkersAdaptWidthAtLargeFontScale() throws {
+        let largeStyle = MessageTextStyle(
+            markdown: .make(role: .assistant, colorScheme: .light, fontScale: 1.6)
+        )
+        let sourceMarkdown = """
+        99. 大字号下两位序号不能把正文挤到下一行。
+        100. 大字号下三位序号同样应保持与正文同行并正确对齐。
+
+        - 大字号下无序列表项目符号同样保持同行悬挂缩进。
+        """
+        let view = MessageTextView()
+        let content = MessageTextContent.markdown(MarkdownParser.shared.parse(sourceMarkdown).blocks)
+        view.apply(content: content, style: largeStyle)
+        let size = view.measuredSize(width: 340, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        view.layoutIfNeeded()
+
+        let text = view.textStorage.string as NSString
+        let range99 = text.range(of: "99.")
+        let range99Body = text.range(of: "大字号下两位")
+        let range100 = text.range(of: "100.")
+        let range100Body = text.range(of: "大字号下三位")
+        let rangeBullet = text.range(of: "•")
+        let rangeBulletBody = text.range(of: "大字号下无序")
+        XCTAssertNotEqual(range99.location, NSNotFound)
+        XCTAssertNotEqual(range100.location, NSNotFound)
+        XCTAssertNotEqual(rangeBullet.location, NSNotFound)
+
+        let paragraph100 = try XCTUnwrap(
+            view.textStorage.attribute(.paragraphStyle, at: range100.location, effectiveRange: nil) as? NSParagraphStyle
+        )
+        XCTAssertGreaterThan(paragraph100.headIndent, 50, "1.6x 大字号三位序号列宽应随字形宽度自适应扩大")
+
+        let lm = view.layoutManager
+        XCTAssertEqual(
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: range99.location), effectiveRange: nil).minY,
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: range99Body.location), effectiveRange: nil).minY,
+            accuracy: 0.5,
+            "大字号下 99. 与正文必须同行"
+        )
+        XCTAssertEqual(
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: range100.location), effectiveRange: nil).minY,
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: range100Body.location), effectiveRange: nil).minY,
+            accuracy: 0.5,
+            "大字号下 100. 与正文必须同行"
+        )
+        XCTAssertEqual(
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: rangeBullet.location), effectiveRange: nil).minY,
+            lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: rangeBulletBody.location), effectiveRange: nil).minY,
+            accuracy: 0.5,
+            "大字号下无序项目符号与正文必须同行"
+        )
+    }
+
+    func testLongMarkdownAndCompactReturnToTailRenderInPhoneWidth() throws {
+        let suiteName = "MessageTextSelectionTests.grokbot.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+        let markdownStyle = MarkdownStyle.make(role: .assistant, colorScheme: .light, tokens: tokens)
+        let longReply = """
+        **AI 热门资讯和工具日报 · 2026年11月22日**
+
+        这份整理的是过去大约 24 到 36 小时里社区互动比较高的讨论，数字都来自原帖，没经官方确认的传言单独标出来了。
+
+        ## AI 资讯
+
+        1. **模型推理与缓存优化获得开发者积极反馈。** 官方表示新版本主打编程、科学与知识工作，在同类任务上成本降低约 50% 到 80%，[发布说明](https://example.com/release) · [社区点评](https://example.com/discussion)。
+        2. **IDE 同步扩大缓存并重置使用额度。** 工程团队表示缓存改进以后，同样的额度能多完成约 22% 的任务，[缓存说明](https://example.com/cache) · [额度重置](https://example.com/quota)。
+        3. **多模型对比评测引发持续热议。** 开发者重点关注长上下文代码重构与端侧响应速度。
+        """
+        let blocks = MarkdownParser.shared.parse(longReply).blocks
+        let metrics = ConversationReturnToTailButtonMetrics.resolve(isCompactPhone: true)
+
+        let preview = ZStack(alignment: .bottom) {
+            tokens.conversationCanvasBackground.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text("\(L10n.text("ui.today")) 10:55")
+                    .font(themeStore.uiFont(.caption2, weight: .medium))
+                    .foregroundStyle(tokens.tertiaryText)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+                MessageMarkdownBody(blocks: blocks, style: markdownStyle, fillsWidth: true)
+                    .environmentObject(themeStore)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 96)
+
+            VStack(spacing: 6) {
+                Image(systemName: metrics.symbolName)
+                    .font(.system(size: metrics.symbolSize, weight: metrics.symbolWeight))
+                    .foregroundStyle(tokens.primaryText)
+                    .frame(width: metrics.visualDiameter, height: metrics.visualDiameter)
+                    .background { WorkbenchChromeMaterial(shape: Circle(), tokens: tokens) }
+                    .overlay { Circle().stroke(Color.black.opacity(0.10), lineWidth: 0.75) }
+                    .shadow(color: Color.black.opacity(0.07), radius: 5, y: 2)
+                    .frame(width: metrics.hitDiameter, height: metrics.hitDiameter)
+
+                HStack(spacing: 8) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .frame(width: 34, height: 34)
+                        .background(Color.black.opacity(0.055), in: Circle())
+                    Text(L10n.format("ui.ask_context_value", "mimi-remote"))
+                        .font(themeStore.uiFont(.body))
+                        .foregroundStyle(tokens.conversationTertiaryText)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "mic")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .frame(width: 36, height: 36)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(tokens.inputBackground, in: Capsule(style: .continuous))
+                .overlay { Capsule(style: .continuous).strokeBorder(Color.black.opacity(0.09), lineWidth: 0.75) }
+                .shadow(color: Color.black.opacity(0.06), radius: 6, y: 2)
+                .padding(.horizontal, 8)
+            }
+            .padding(.bottom, 16)
+        }
+        .frame(width: 402, height: 760)
+        .environment(\.colorScheme, .light)
+
+        let controller = UIHostingController(rootView: preview)
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 760)
+        controller.view.frame = bounds
+        let window = UIWindow(frame: bounds)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        let textView = try XCTUnwrap(messageTextView(in: controller.view))
+        XCTAssertTrue(textView.textStorage.string.contains("AI 资讯"))
+        XCTAssertTrue(textView.textStorage.string.contains("1.\t"))
+        attachImage(of: controller.view, name: "grokbot-long-markdown-and-return-to-tail")
+    }
+
     func testPlainAndMarkdownParagraphsHaveSameTypography() throws {
         let content = "同样的正文，保持相同的行距。\n第二行继续阅读。"
         let plain = MessageTextDocument.plain(content, style: style)
         let rich = markdown(content)
         let plainParagraph = try XCTUnwrap(plain.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
         let richParagraph = try XCTUnwrap(rich.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let bodyFont = try XCTUnwrap(plain.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        XCTAssertEqual(bodyFont.pointSize, 18)
+        XCTAssertEqual(plainParagraph.lineSpacing, 6)
+        XCTAssertEqual(plainParagraph.paragraphSpacing, 16)
+        XCTAssertEqual(plainParagraph.paragraphSpacing, richParagraph.paragraphSpacing)
         XCTAssertEqual(plainParagraph.lineSpacing, richParagraph.lineSpacing)
         XCTAssertEqual(plain.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, rich.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+    }
+
+    func testNestedListKeepsTightSiblingsAndRestoresParagraphSpacingAfterFinalItem() throws {
+        let document = markdown("""
+        - 第一组
+          - 子项甲
+          - 子项乙
+        - 第二组
+          - 子项丙
+
+        列表之后
+        """)
+        // 含多块内容的外层分组为宽松列表，内层相邻项才是紧凑列表。
+        for (item, expected) in [("第一组", 16.0), ("子项甲", 6.0), ("子项乙", 16.0), ("子项丙", 16.0)] {
+            let range = (document.text.string as NSString).range(of: item)
+            let paragraph = try XCTUnwrap(
+                document.text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            )
+            XCTAssertEqual(paragraph.paragraphSpacing, CGFloat(expected), item)
+        }
+    }
+
+    func testReadingWidthAndTurnGapsIncludeExistingRowInsets() {
+        let layout = ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
+        XCTAssertEqual(layout.horizontalInset, 20)
+        XCTAssertEqual(layout.assistantBubbleMaxWidth, 350)
+        XCTAssertEqual(layout.assistantSideSpacer, 0)
+        let narrow = ConversationLayout(containerWidth: 344, horizontalSizeClass: .compact)
+        XCTAssertEqual(narrow.horizontalInset, 12)
+        XCTAssertEqual(narrow.assistantBubbleMaxWidth, 308)
+
+        let first = ConversationMessage(turnID: "a", role: .user, content: "提问")
+        let reply = ConversationMessage(turnID: "a", role: .assistant, content: "答复")
+        let next = ConversationMessage(turnID: "b", role: .user, content: "新问题")
+        let rows: [ConversationTimelineItem] = [.message(first), .message(reply), .message(next)]
+        let firstInsets = layout.timelineRowInsets(at: 0, in: rows, hasTimestamp: false)
+        let replyInsets = layout.timelineRowInsets(at: 1, in: rows, hasTimestamp: false)
+        let nextInsets = layout.timelineRowInsets(at: 2, in: rows, hasTimestamp: false)
+        XCTAssertEqual(firstInsets.bottom + replyInsets.top, 16)
+        XCTAssertEqual(replyInsets.bottom + nextInsets.top, 24)
+        let separated = layout.timelineRowInsets(at: 2, in: rows, hasTimestamp: true)
+        XCTAssertEqual(replyInsets.bottom + separated.top, 12)
+        let expanded: [ConversationTimelineItem] = [.activity(reply), .message(next)]
+        XCTAssertEqual(layout.timelineRowInsets(at: 0, in: expanded, hasTimestamp: false).bottom, 0)
+        XCTAssertEqual(layout.timelineRowInsets(at: 1, in: expanded, hasTimestamp: false).top, 24)
+    }
+
+    func testCommentaryAndFinalStreamingUseTheirOwnScaledTypography() throws {
+        let view = MessageTextView()
+        for (isCommentary, pointSize) in [(true, 20.0), (false, 22.5)] {
+            let markdown = MarkdownStyle.make(
+                role: .assistant, colorScheme: .light, fontScale: 1.25, isCommentary: isCommentary
+            )
+            let textStyle = MessageTextStyle(markdown: markdown)
+            view.apply(content: .provisionalStreamingParagraph("第一段"), style: textStyle)
+            view.apply(content: .provisionalStreamingParagraph("第一段追加"), style: textStyle)
+            let attributes = view.textStorage.attributes(at: 3, effectiveRange: nil)
+            let font = try XCTUnwrap(attributes[.font] as? UIFont)
+            let paragraph = try XCTUnwrap(attributes[.paragraphStyle] as? NSParagraphStyle)
+            XCTAssertEqual(font.pointSize, CGFloat(pointSize), accuracy: 0.01)
+            XCTAssertEqual(attributes[.foregroundColor] as? UIColor, isCommentary ? style.secondaryForeground : style.foreground)
+            XCTAssertEqual(paragraph.lineSpacing, 6)
+            XCTAssertEqual(paragraph.paragraphSpacing, 16)
+            XCTAssertEqual(textStyle.listMarkerFont(ordered: false).pointSize, font.pointSize)
+        }
+    }
+
+    func testWrappedInlineCodeInBulletListDoesNotBleedIntoIndentGutter() throws {
+        let sample = """
+        - 实测 `agy 1.5.11` 的 `Other` 对话（Antigravity Desktop 产生、落盘在 `~/.gemini/antigravity/conversations/<id>.db`）通过 `--app-data-dir antigravity` 可以完整回放历史。
+          - 放行 `~/.gemini/antigravity-cli/conversations/<id>.db`（标记 `source: "cli"`）与 `~/.gemini/antigravity/conversations/<id>.db`（标记 `source: { custom: "other" }`）。
+        """
+        let view = MessageTextView()
+        let content = MessageTextContent.markdown(MarkdownParser.shared.parse(sample).blocks)
+        view.apply(content: content, style: style)
+        let size = view.measuredSize(width: 300, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        view.layoutIfNeeded()
+
+        let layout = try XCTUnwrap(view.layoutManager as? InlineCodeLayoutManager)
+        let fullGlyphs = layout.glyphRange(for: view.textContainer)
+        let rects = layout.inlineCodeBackgroundRects(forGlyphRange: fullGlyphs, at: .zero)
+        XCTAssertGreaterThanOrEqual(rects.count, 8, "折行后的行内代码应按行拆成多个紧贴字形的背景胶囊")
+        for entry in rects {
+            // 第一级列表 headIndent = 22，嵌套列表 headIndent = 44；任何胶囊左缘都不能越过缩进槽贴到 0。
+            XCTAssertGreaterThanOrEqual(entry.rect.minX, 19, "行内代码背景不应向左溢出到列表项目符号缩进槽：\(entry.rect)")
+            XCTAssertLessThanOrEqual(entry.rect.maxX, 300.5)
+        }
+        // 验证不存在原始 .backgroundColor（避免 TextKit 默认整行铺底回归）。
+        var hasLegacyBackground = false
+        view.textStorage.enumerateAttribute(.backgroundColor, in: NSRange(location: 0, length: view.textStorage.length), options: []) { value, _, _ in
+            if value != nil { hasLegacyBackground = true }
+        }
+        XCTAssertFalse(hasLegacyBackground)
     }
 
     func testCopyUsesVisibleBodyWithoutInternalDirectivesOrMarkdownSyntax() {
@@ -185,6 +550,195 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(UIPasteboard.general.string, "需要复制的片段")
     }
 
+    func testProvisionalStreamingParagraphMatchesFullAttributedTextAndWrapping() {
+        let optimized = MessageTextView()
+        let full = MessageTextView()
+        var text = String(repeating: "Long answer with 中文, accents and emoji 🌿. ", count: 90)
+        optimized.apply(content: .provisionalStreamingParagraph(text), style: style)
+        full.apply(content: provisionalMarkdown(text), style: style)
+        assertSameTextLayout(optimized, full)
+
+        let updates: [(suffix: String, appendSeparately: Bool)] = [
+            ("换行边界 near the edge ", true),
+            ("👩", true), ("\u{200D}💻", false),
+            (" café", true), ("\u{301}", false),
+            (" العربية", true),
+            (" 🇨", true), ("🇳", false),
+            (" \r", true), ("\n", false),
+        ]
+        for (suffix, appendSeparately) in updates {
+            let previousAppends = optimized.provisionalAppendCountForTesting
+            text += suffix
+            optimized.apply(content: .provisionalStreamingParagraph(text), style: style)
+            full.apply(content: provisionalMarkdown(text), style: style)
+            XCTAssertEqual(optimized.provisionalAppendCountForTesting, previousAppends + (appendSeparately ? 1 : 0))
+            assertSameTextLayout(optimized, full, context: suffix.debugDescription)
+        }
+    }
+
+    func testProvisionalStreamingParagraphRebuildsOnRewriteStyleAndMarkdown() throws {
+        let view = MessageTextView()
+        let full = MessageTextView()
+        view.apply(content: .provisionalStreamingParagraph("Café 🌿"), style: style)
+        // A canonically equivalent prefix may have different byte offsets.
+        let rewritten = "Cafe\u{301} 🌿 tail"
+        view.apply(content: .provisionalStreamingParagraph(rewritten), style: style)
+        full.apply(content: provisionalMarkdown(rewritten), style: style)
+        assertSameTextLayout(view, full)
+
+        let enlarged = MessageTextStyle(markdown: .make(role: .assistant, colorScheme: .dark, fontScale: 1.25))
+        let enlargedText = rewritten + " continued"
+        view.apply(content: .provisionalStreamingParagraph(enlargedText), style: enlarged)
+        full.apply(content: provisionalMarkdown(enlargedText), style: enlarged)
+        assertSameTextLayout(view, full)
+
+        let markdownContent = MessageTextContent.markdown(MarkdownParser.shared.parse(
+            enlargedText + " with [a link](https://example.com).\n\n```swift\nlet value = 1\n```"
+        ).blocks)
+        view.apply(content: markdownContent, style: enlarged)
+        full.apply(content: markdownContent, style: enlarged)
+        assertSameTextLayout(view, full, comparesCodeHeader: true)
+        let linkRange = (view.textStorage.string as NSString).range(of: "a link")
+        XCTAssertNotEqual(linkRange.location, NSNotFound)
+        if linkRange.location != NSNotFound {
+            let previewURL = try XCTUnwrap(view.textStorage.attribute(.link, at: linkRange.location, effectiveRange: nil) as? URL)
+            XCTAssertEqual(previewURL, URL(string: "https://example.com"))
+        }
+        XCTAssertEqual(view.provisionalAppendCountForTesting, 0)
+    }
+
+    func testProvisionalStreamingParagraphUsesFullUpdateDuringMenuAndSelection() {
+        let view = MessageTextView()
+        let initial = "正文里有 🌿 和需要复制的片段。"
+        view.apply(content: .provisionalStreamingParagraph(initial), style: style)
+        view.frame = CGRect(x: 0, y: 0, width: 360, height: 200)
+        let window = host(view)
+        defer {
+            view.resignFirstResponder()
+            window.isHidden = true
+        }
+
+        let interaction = UIEditMenuInteraction(delegate: view)
+        let configuration = UIEditMenuConfiguration(identifier: nil, sourcePoint: .zero)
+        view.editMenuInteraction(interaction, willPresentMenuFor: configuration, animator: ImmediateMenuAnimator())
+        let whileMenu = initial + " 菜单显示时追加。"
+        view.apply(content: .provisionalStreamingParagraph(whileMenu), style: style)
+        view.editMenuInteraction(interaction, willDismissMenuFor: configuration, animator: ImmediateMenuAnimator())
+
+        view.beginSelection()
+        let selection = (initial as NSString).range(of: "需要复制的片段")
+        view.selectedRange = selection
+        let whileSelecting = whileMenu + " 选中文本时继续追加。"
+        view.apply(content: .provisionalStreamingParagraph(whileSelecting), style: style)
+        XCTAssertEqual(view.provisionalAppendCountForTesting, 0)
+        XCTAssertTrue(view.isSelectingMessageText)
+        XCTAssertEqual(view.selectedRange, selection)
+        XCTAssertEqual(view.textStorage.string, whileSelecting)
+        view.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, "需要复制的片段")
+    }
+
+    func testProvisionalStreamingParagraphReportsNativeRenderingCost() {
+        let paragraph = "A long paragraph about measuring rendering cost, with ordinary text and 中文. "
+        for targetBytes in [4_096, 32_768, 131_072] {
+            let initial = String(repeating: paragraph, count: targetBytes / paragraph.utf8.count + 1)
+            let updates = (0...18).map { index in
+                initial + String(repeating: " Another few words.", count: index)
+            }
+            let baseline = updates.map(provisionalMarkdown)
+            let candidate = updates.map(MessageTextContent.provisionalStreamingParagraph)
+            _ = streamingParagraphTimings(baseline, expectedAppends: 0)
+            _ = streamingParagraphTimings(candidate, expectedAppends: updates.count - 1)
+            var fullSamples: [StreamingParagraphTiming] = []
+            var appendSamples: [StreamingParagraphTiming] = []
+            for round in 0..<4 {
+                for useAppend in [round.isMultiple(of: 2), !round.isMultiple(of: 2)] {
+                    if useAppend {
+                        appendSamples += streamingParagraphTimings(candidate, expectedAppends: updates.count - 1)
+                    } else {
+                        fullSamples += streamingParagraphTimings(baseline, expectedAppends: 0)
+                    }
+                }
+            }
+            print("TextKit streaming bytes=\(initial.utf8.count) samples=\(fullSamples.count) full=\(summarize(fullSamples)) append=\(summarize(appendSamples))")
+        }
+    }
+
+    private func provisionalMarkdown(_ text: String) -> MessageTextContent {
+        let inline = MarkdownInlineText(attributed: AttributedString(text), plain: text, hasFormatting: false)
+        return .markdown([MarkdownBlock(id: 0, sourceByteRange: 0..<text.utf8.count, kind: .paragraph(inline))])
+    }
+
+    private func assertSameTextLayout(
+        _ optimized: MessageTextView, _ full: MessageTextView,
+        comparesCodeHeader: Bool = false, context: String = "",
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertTrue(optimized.textStorage.string.utf8.elementsEqual(full.textStorage.string.utf8), context, file: file, line: line)
+        if comparesCodeHeader {
+            let range = (full.textStorage.string as NSString).range(of: "\u{FFFC}")
+            XCTAssertNotEqual(range.location, NSNotFound, file: file, line: line)
+            if range.location != NSNotFound {
+                let actual = NSMutableAttributedString(attributedString: optimized.textStorage)
+                let expected = NSMutableAttributedString(attributedString: full.textStorage)
+                let actualHeader = actual.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment
+                let expectedHeader = expected.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment
+                XCTAssertNotNil(actualHeader, file: file, line: line)
+                XCTAssertNotNil(expectedHeader, file: file, line: line)
+                XCTAssertEqual(actualHeader?.bounds, expectedHeader?.bounds, file: file, line: line)
+                actual.removeAttribute(.attachment, range: range)
+                expected.removeAttribute(.attachment, range: range)
+                XCTAssertTrue(actual.isEqual(to: expected), file: file, line: line)
+            }
+        } else {
+            XCTAssertTrue(optimized.textStorage.isEqual(to: full.textStorage), context, file: file, line: line)
+        }
+        let widths: [CGFloat] = [580, 180, 360, 580]
+        for width in widths {
+            XCTAssertEqual(optimized.measuredSize(width: width, fillsWidth: true), full.measuredSize(width: width, fillsWidth: true), file: file, line: line)
+            XCTAssertEqual(
+                optimized.layoutManager.usedRect(for: optimized.textContainer),
+                full.layoutManager.usedRect(for: full.textContainer), file: file, line: line
+            )
+        }
+    }
+
+    private struct StreamingParagraphTiming {
+        let apply: TimeInterval
+        let layout: TimeInterval
+    }
+
+    private func streamingParagraphTimings(
+        _ inputs: [MessageTextContent], expectedAppends: Int
+    ) -> [StreamingParagraphTiming] {
+        let view = MessageTextView()
+        view.apply(content: inputs[0], style: style)
+        _ = view.measuredSize(width: 360, fillsWidth: true)
+        let textStyle = style
+        let timings = inputs.dropFirst().map { input in
+            let start = ProcessInfo.processInfo.systemUptime
+            view.apply(content: input, style: textStyle)
+            let applied = ProcessInfo.processInfo.systemUptime
+            _ = view.measuredSize(width: 360, fillsWidth: true)
+            return StreamingParagraphTiming(apply: applied - start, layout: ProcessInfo.processInfo.systemUptime - applied)
+        }
+        XCTAssertEqual(view.provisionalAppendCountForTesting, expectedAppends)
+        return timings
+    }
+
+    private func summarize(_ timings: [StreamingParagraphTiming]) -> String {
+        func percentile(_ fraction: Double, _ values: [TimeInterval]) -> Double {
+            let sorted = values.sorted()
+            return sorted[max(0, Int(ceil(fraction * Double(sorted.count))) - 1)] * 1_000
+        }
+        let totals = timings.map { $0.apply + $0.layout }
+        return String(
+            format: "applyP50=%.3fms layoutP50=%.3fms totalP50=%.3fms totalP95=%.3fms",
+            percentile(0.5, timings.map(\.apply)), percentile(0.5, timings.map(\.layout)),
+            percentile(0.5, totals), percentile(0.95, totals)
+        )
+    }
+
     func testReplacingSelectedContentDismissesSelectionInsteadOfCopyingWrongRange() {
         let view = MessageTextView()
         view.apply(.plain("原本选中的文字", style: style), style: style)
@@ -211,6 +765,131 @@ final class MessageTextSelectionTests: XCTestCase {
         view.selectedRange = NSRange(location: 0, length: view.textStorage.length)
         view.copy(nil)
         XCTAssertEqual(UIPasteboard.general.string, "开头正文。\n•\t列表内容\nlet value = 1")
+    }
+
+    func testTwoLineUserPromptAvoidsOrphanAndRespectsExplicitBreak() throws {
+        let user = MessageTextStyle(markdown: .make(role: .user, colorScheme: .light))
+        let prompt = String(repeating: "山", count: 18)
+        let firstLine = String(prompt.prefix(16))
+        let width = ceil((firstLine as NSString).size(withAttributes: [.font: user.font()]).width) + 1
+        let view = MessageTextView()
+
+        func lineWidths() -> [CGFloat] {
+            var widths: [CGFloat] = []
+            let glyphs = view.layoutManager.glyphRange(for: view.textContainer)
+            view.layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+                widths.append(used.width)
+            }
+            return widths
+        }
+
+        view.apply(content: .plain(prompt), style: user)
+        let original = view.measuredSize(width: width, fillsWidth: true)
+        let size = view.measuredSize(width: width, fillsWidth: false)
+        let lines = lineWidths()
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(size.height, original.height, accuracy: 1)
+        XCTAssertLessThan(size.width, width)
+        let first = try XCTUnwrap(lines.first)
+        let last = try XCTUnwrap(lines.last)
+        XCTAssertGreaterThan(last, first / 2, "自动折行不应把最后两个字单独留在下一行")
+        XCTAssertEqual(view.textStorage.string, prompt)
+        XCTAssertEqual(view.measuredSize(width: width, fillsWidth: false), size)
+
+        let explicit = firstLine + "\n" + String(prompt.suffix(2))
+        view.apply(content: .plain(explicit), style: user)
+        let manual = view.measuredSize(width: width, fillsWidth: false)
+        XCTAssertEqual(lineWidths().count, 2)
+        XCTAssertGreaterThan(manual.width, size.width)
+        XCTAssertEqual(view.textStorage.string, explicit)
+    }
+
+    func testSelectableTableHonorsMarkdownColumnAlignment() throws {
+        let blocks = MarkdownParser.shared.parse("""
+        | 名称 | 数值 | 状态 |
+        | :--- | ---: | :---: |
+        | A | 42 | ok |
+        | B | 1280 | warn |
+        """).blocks
+        let suite = "MessageTableTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = MessageMarkdownBody(blocks: blocks, style: style.markdown)
+            .environmentObject(ThemeStore(defaults: defaults))
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(width: 308)
+        let controller = UIHostingController(rootView: root)
+        controller.safeAreaRegions = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 344, height: 480))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        // 从真实表格取单元格，不能只验证解析器或外层 SwiftUI 的对齐方式。
+        func cell(_ value: String, in view: UIView) -> MessageTextView? {
+            if let text = view as? MessageTextView, text.textStorage.string == value { return text }
+            for child in view.subviews {
+                if let found = cell(value, in: child) { return found }
+            }
+            return nil
+        }
+        let expectedColumns: [(String, NSTextAlignment)] = [
+            ("名称", .left), ("数值", .right), ("状态", .center),
+            ("A", .left), ("42", .right), ("ok", .center)
+        ]
+        for (value, expected) in expectedColumns {
+            let text = try XCTUnwrap(cell(value, in: controller.view), value)
+            let paragraph = try XCTUnwrap(text.textStorage.attribute(
+                .paragraphStyle, at: 0, effectiveRange: nil
+            ) as? NSParagraphStyle)
+            XCTAssertEqual(paragraph.alignment, expected, value)
+        }
+        let number = try XCTUnwrap(cell("1280", in: controller.view))
+        number.beginSelection()
+        defer { _ = number.resignFirstResponder() }
+        number.selectedRange = NSRange(location: 0, length: 2)
+        XCTAssertTrue(number.isSelectingMessageText)
+        XCTAssertEqual(number.selectedRange, NSRange(location: 0, length: 2))
+    }
+
+    func testNestedCodeHeaderTracksListIndentAndPreservesSource() throws {
+        let document = markdown("""
+        - 示例
+
+          ```swift
+          let answer = 42
+          ```
+        """)
+        let view = MessageTextView()
+        view.apply(document, style: style)
+        let size = view.measuredSize(width: 320, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        let window = host(view)
+        defer { window.isHidden = true }
+        view.layoutIfNeeded()
+
+        let block = try XCTUnwrap(document.codeBlocks.first)
+        let list = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: 0, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let code = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: block.range.location, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let label = try XCTUnwrap(view.subviews.compactMap { $0 as? UILabel }.first { $0.text == "swift" })
+        let copy = try XCTUnwrap(view.subviews.compactMap { $0 as? UIButton }.first {
+            $0.accessibilityLabel == L10n.text("ui.copy_code")
+        })
+        XCTAssertGreaterThan(list.headIndent, 0)
+        XCTAssertEqual(block.indent, list.headIndent, accuracy: 1)
+        XCTAssertGreaterThan(code.headIndent, list.headIndent)
+        XCTAssertEqual(label.frame.minX, code.headIndent, accuracy: 1)
+        XCTAssertEqual(label.frame.midY, copy.frame.midY, accuracy: 1)
+        XCTAssertLessThanOrEqual(label.frame.maxX, copy.frame.minX + 1)
+        XCTAssertGreaterThanOrEqual(copy.bounds.height, ConversationMetrics.hitTarget)
+        XCTAssertEqual(block.text.trimmingCharacters(in: .newlines), "let answer = 42")
+        let selected = (document.text.string as NSString).substring(with: block.range)
+        XCTAssertEqual(MessageTextSelectionPolicy.copyText(selected), "let answer = 42")
     }
 
     func testShortUserTextKeepsContentSizedBubble() {

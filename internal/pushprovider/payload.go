@@ -197,7 +197,10 @@ func BuildAPNsPayload(n ApprovalNotification) ([]byte, error) {
 	case completedPushEvent, failedPushEvent, interruptedPushEvent:
 		aps["thread-id"] = n.SessionTag
 		aps["category"] = ApprovalDetailsCategory
-		aps["sound"] = "default"
+		// 普通结果静音，失败仍只提示一次。
+		if n.Event == failedPushEvent {
+			aps["sound"] = "default"
+		}
 		aps["alert"] = map[string]any{
 			"title-loc-key": "push.message.title." + n.Runtime,
 			"loc-key":       "push.message.body." + strings.TrimPrefix(n.Event, "turn."),

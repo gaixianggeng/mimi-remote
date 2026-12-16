@@ -1,5 +1,40 @@
 import Foundation
+import Network
 import os
+import Security
+
+struct ForegroundCredentialRestoreScope {
+    enum FailureDisposition: Equatable {
+        case cancelled
+        case deferred
+        case failed
+    }
+
+    let credentialLifecycleGeneration: UInt64
+    private let host: HostScope
+    private let profileID: String?
+
+    @MainActor init(_ store: AppStore, expectedLifecycleGeneration: UInt64? = nil) {
+        credentialLifecycleGeneration = expectedLifecycleGeneration ?? store.credentialLifecycleGeneration
+        host = store.activeHostScope
+        profileID = store.activeConnectionProfileID
+    }
+
+    @MainActor func isCurrent(_ store: AppStore) -> Bool {
+        credentialLifecycleGeneration == store.credentialLifecycleGeneration
+            && host == store.activeHostScope
+            && profileID == store.activeConnectionProfileID
+    }
+
+    @MainActor func failureDisposition(_ error: Error, for store: AppStore) -> FailureDisposition {
+        guard isCurrent(store), !isCancellationError(error) else { return .cancelled }
+        if case TokenStoreError.loadFailed(errSecUserCanceled) = error {
+            return Task.isCancelled ? .cancelled : .deferred
+        }
+        // 同一恢复周期内已经收到的真实读取失败仍需反馈，不用任务的取消标记推断错误类型。
+        return .failed
+    }
+}
 
 enum PairingLinkError: LocalizedError, Equatable {
     case unsupportedURL
@@ -390,33 +425,16 @@ extension AppStore {
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
-        from routeEndpoint: String,
-        profileID: String,
-        expectedRevision: UInt64,
-        expectedInstallationID: String?,
-        profileName: String,
-        token: String,
-        timeout: TimeInterval,
-        versionProbe: ConnectionRouteVersionProbe?
-    ) async throws {
-        let expectedID = expectedInstallationID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard let expectedID, !expectedID.isEmpty, let versionProbe else { return }
-        let version = try await versionProbe(routeEndpoint, token, timeout)
-        let actualID = version.installationID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard let actualID, !actualID.isEmpty else {
+        version: VersionResponse, profile: ConnectionProfile
+    ) throws {
+        guard let actualID = Self.normalizedInstallationID(version.installationID) else {
             throw ConnectionProfileError.installationIdentityRequired
         }
-        guard actualID == expectedID else {
-            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName)
-        }
+        try Self.validateInstallationIdentity(
+            actual: actualID, expected: profile.installationID, profileName: profile.displayName
+        )
         _ = refreshConnectionProfileHostMetadata(
-            profileID: profileID,
-            expectedRevision: expectedRevision,
-            version: version
+            profileID: profile.id, expectedRevision: profile.revision, version: version
         )
     }
 }
@@ -520,6 +538,10 @@ actor HostCredentialVault {
         let token = try tokenStore.load(profileID: profileID)
         memoryTokens[profileID] = token
         return token
+    }
+
+    func legacyToken() throws -> String {
+        try tokenStore.loadLegacy()
     }
 
     /// Keychain 写入与内存缓存必须由同一个 actor 串行提交，避免切换成功后
@@ -700,5 +722,658 @@ enum HostSwitchSignpost {
 
     static func end(_ name: StaticString, metadata: String) {
         os_signpost(.end, log: log, name: name, "%{public}@", metadata as NSString)
+    }
+}
+
+/// 按连接类型给出失败原因与下一步操作（#349）。
+///
+/// 底层 `URLError` 或网关握手失败只表达可达性事实；这里结合本次连接尝试或当前档案的
+/// `ConnectionProfileRoute` 给出对应连接方式的排查提示，避免局域网或中转连接失败时
+/// 误导用户去检查 Tailscale，同时在连接类型未知时给出条件式提示。
+@MainActor
+enum ConnectionFailureGuidance {
+    private static let reachabilityURLErrorCodes: [URLError.Code] = [
+        .timedOut,
+        .cannotConnectToHost,
+        .cannotFindHost,
+        .dnsLookupFailed,
+        .networkConnectionLost,
+        .notConnectedToInternet,
+        .internationalRoamingOff,
+        .callIsActive,
+        .dataNotAllowed,
+        .resourceUnavailable,
+        .cannotLoadFromNetwork,
+    ]
+
+    static func reachabilityGuidance(
+        for route: ConnectionProfileRoute?,
+        tailcatExperimentEnabled: Bool = false,
+        hasActiveMimiEntitlement: Bool = false
+    ) -> String {
+        switch route {
+        case .lan:
+            return hasActiveMimiEntitlement
+                ? L10n.text("ui.connection_failure_guidance_lan_with_mimi")
+                : L10n.text("ui.connection_failure_guidance_lan")
+        case .tailscale:
+            return L10n.text("ui.the_current_device_cannot_find_this_mac_at")
+        case .managedTailcat:
+            return L10n.text("ui.connection_failure_guidance_managed_tailcat")
+        case .customTailcat:
+            return L10n.text("ui.connection_failure_guidance_custom_tailcat")
+        case .https:
+            return L10n.text("ui.connection_failure_guidance_https")
+        case nil:
+            if tailcatExperimentEnabled {
+                return L10n.text("ui.please_check_mac_assistant_and_network_connections")
+            }
+            return L10n.text("ui.connection_conditional_tailscale_guidance")
+        }
+    }
+
+    /// 切换电脑失败时的可达性指引：方式未记录时给通用提示，不回落到同时列局域网和 Tailscale 的条件指引。
+    static func hostSwitchReachabilityGuidance(
+        for route: ConnectionProfileRoute?,
+        hasActiveMimiEntitlement: Bool = false
+    ) -> String {
+        guard let route else {
+            return L10n.text("ui.please_check_mac_assistant_and_network_connections")
+        }
+        return reachabilityGuidance(
+            for: route,
+            tailcatExperimentEnabled: false,
+            hasActiveMimiEntitlement: hasActiveMimiEntitlement
+        )
+    }
+
+    static func savedCredentialsLoadFailureGuidance(
+        for route: ConnectionProfileRoute?,
+        tailcatExperimentEnabled: Bool = false
+    ) -> String {
+        switch route {
+        case .lan:
+            return L10n.text("ui.connection_credentials_saved_load_failed_lan")
+        case .managedTailcat, .customTailcat:
+            return L10n.text("ui.connection_credentials_saved_load_failed_tailcat")
+        case .https:
+            return L10n.text("ui.connection_credentials_saved_load_failed_https")
+        case .tailscale:
+            return L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
+        case nil:
+            if tailcatExperimentEnabled {
+                return L10n.text("ui.connection_credentials_saved_load_failed_tailcat")
+            }
+            return L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
+        }
+    }
+
+    static func isReachabilityFailure(_ error: Error) -> Bool {
+        if isCancellationError(error) || isCredentialInvalidatingError(error) {
+            return false
+        }
+        if let connectionError = error as? CodexAppServerConnectionError {
+            switch connectionError {
+            case .disconnected, .timeout:
+                return true
+            case .transport(let underlying):
+                return isReachabilityFailure(underlying)
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else {
+            return false
+        }
+        return reachabilityURLErrorCodes.contains(URLError.Code(rawValue: nsError.code))
+    }
+
+    static func isReachabilityFailureMessage(_ raw: String) -> Bool {
+        let reachabilityGuidanceKeys = [
+            "ui.connection_failure_guidance_lan",
+            "ui.connection_failure_guidance_lan_with_mimi",
+            "ui.the_current_device_cannot_find_this_mac_at",
+            "ui.connection_failure_guidance_managed_tailcat",
+            "ui.connection_failure_guidance_custom_tailcat",
+            "ui.connection_failure_guidance_https",
+            "ui.connection_conditional_tailscale_guidance",
+            "ui.please_check_mac_assistant_and_network_connections",
+        ]
+        if reachabilityGuidanceKeys.contains(where: { raw == L10n.text($0) }) {
+            return true
+        }
+        if reachabilityURLErrorCodes.contains(where: {
+            let localized = URLError($0).localizedDescription
+            return !localized.isEmpty && (raw == localized || raw.contains(localized))
+        }) {
+            return true
+        }
+        let lowercased = raw.lowercased()
+        let englishMarkers = [
+            "timed out",
+            "cannot connect",
+            "could not connect",
+            "could not be found",
+            "cannot find host",
+            "dns lookup",
+            "network connection was lost",
+            "appears to be offline",
+            "not connected to the internet",
+            "no route to host",
+            "connection refused",
+            "network is unreachable",
+        ]
+        if englishMarkers.contains(where: lowercased.contains) {
+            return true
+        }
+        return raw.contains("无法连接") || raw.contains("超时")
+    }
+
+    static func isSavedCredentialsLoadFailureMessage(_ raw: String) -> Bool {
+        let keys = [
+            "ui.the_connection_credentials_have_been_saved_safely_but",
+            "ui.connection_credentials_saved_load_failed_lan",
+            "ui.connection_credentials_saved_load_failed_tailcat",
+            "ui.connection_credentials_saved_load_failed_https",
+        ]
+        return keys.contains(where: { raw == L10n.text($0) }) || raw.contains("连接凭据已安全保存")
+    }
+
+    static func message(
+        for error: Error,
+        route: ConnectionProfileRoute?,
+        repairPlatform: HostPlatform? = nil,
+        tailcatExperimentEnabled: Bool = false,
+        hasActiveMimiEntitlement: Bool = false
+    ) -> String {
+        if let pairingError = error as? PairingOnboardingAPIError {
+            if pairingError.code == "pair_ticket_expired", let repairPlatform {
+                return repairPlatform.pairingQRCodeExpiredGuidance
+            }
+            return pairingError.userFacingMessage
+        }
+        if (error as? PairingLinkError) == .expired {
+            return (repairPlatform ?? .unknown).pairingQRCodeExpiredGuidance
+        }
+        if error is PairingLinkError ||
+            error is TailcatPairingError ||
+            error is ConnectionProfileError ||
+            error is ManagedConnectionDeviceStoreError ||
+            error is ManagedConnectionDeviceAPIError {
+            return error.localizedDescription
+        }
+        if isCredentialInvalidatingError(error) {
+            return L10n.text("ui.this_device_has_not_been_verified_by_mac")
+        }
+        if isReachabilityFailure(error) {
+            return reachabilityGuidance(
+                for: route,
+                tailcatExperimentEnabled: tailcatExperimentEnabled,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+        }
+        return friendlyMessage(
+            from: error.localizedDescription,
+            route: route,
+            activeTermination: nil,
+            tailcatExperimentEnabled: tailcatExperimentEnabled,
+            hasActiveMimiEntitlement: hasActiveMimiEntitlement
+        )
+    }
+
+    static func friendlyMessage(
+        from raw: String,
+        route: ConnectionProfileRoute?,
+        activeTermination: ConnectionTerminationStatus? = nil,
+        tailcatExperimentEnabled: Bool = false,
+        hasActiveMimiEntitlement: Bool = false
+    ) -> String {
+        if let activeTermination {
+            return activeTermination.message
+        }
+        if isSavedCredentialsLoadFailureMessage(raw) {
+            return savedCredentialsLoadFailureGuidance(
+                for: route,
+                tailcatExperimentEnabled: tailcatExperimentEnabled
+            )
+        }
+        if isPreservedUserFacingMessage(raw) {
+            return raw
+        }
+        let lowercased = raw.lowercased()
+        if lowercased.contains("expired") || raw.contains("过期") {
+            return HostPlatform.unknown.pairingQRCodeExpiredGuidance
+        }
+        if InitialConnectionErrorClassifier.isCredentialRejection(raw) {
+            return L10n.text("ui.this_device_has_not_been_verified_by_mac")
+        }
+        if isReachabilityFailureMessage(raw) {
+            return reachabilityGuidance(
+                for: route,
+                tailcatExperimentEnabled: tailcatExperimentEnabled,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+        }
+        if raw.contains("连接链接缺少访问码") {
+            return L10n.text("ui.the_connection_link_is_missing_the_access_code")
+        }
+        if raw.contains("连接链接缺少地址") {
+            return L10n.text("ui.the_link_is_missing_an_address")
+        }
+        if raw.contains("连接地址格式无效") {
+            return L10n.text("ui.the_connection_address_format_is_invalid")
+        }
+        if raw.contains("连接地址") || raw.contains("连接链接") {
+            return L10n.text("ui.invalid_connection_link")
+        }
+        return L10n.text("ui.the_connection_was_not_completed_please_confirm_that")
+    }
+
+    /// 面向设备卡片的分阶段归因：区分本机无网/代理干扰、中转不可达、电脑无响应与电脑端服务异常，
+    /// 避免把所有失败都折叠成笼统的“连接凭据已安全保存”或通用网络错误。
+    static func diagnosis(
+        from raw: String,
+        route: ConnectionProfileRoute?,
+        activeTermination: ConnectionTerminationStatus? = nil,
+        tailcatExperimentEnabled: Bool = false,
+        hasActiveMimiEntitlement: Bool = false,
+        latestTailcatFailure: TailcatConnectionFailure? = nil,
+        networkEnvironment: TailcatNetworkEnvironment? = nil
+    ) -> ConnectionFailureDiagnosis {
+        let fallbackMessage = friendlyMessage(
+            from: raw,
+            route: route,
+            activeTermination: activeTermination,
+            tailcatExperimentEnabled: tailcatExperimentEnabled,
+            hasActiveMimiEntitlement: hasActiveMimiEntitlement
+        )
+        guard activeTermination == nil else {
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+        let lowercased = raw.lowercased()
+        if isPreservedUserFacingMessage(raw)
+            || lowercased.contains("expired")
+            || raw.contains("过期")
+            || InitialConnectionErrorClassifier.isCredentialRejection(raw) {
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+
+        let isTailcatRoute = route?.usesTailcat == true || tailcatExperimentEnabled
+        let vpnOrProxy = latestTailcatFailure?.vpnOrProxyActive
+            ?? networkEnvironment?.vpnOrProxyActive
+            ?? false
+        let cause = resolvedDiagnosisCause(
+            raw: raw,
+            isTailcatRoute: isTailcatRoute,
+            latestTailcatFailure: latestTailcatFailure,
+            networkEnvironment: networkEnvironment
+        )
+
+        switch cause {
+        case .noNetwork:
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_no_network"),
+                steps: isTailcatRoute
+                    ? makeTailcatCheckSteps(
+                        device: (L10n.text("ui.connection_check_detail_offline"), .failed),
+                        relay: (L10n.text("ui.connection_check_detail_not_reached"), .unknown),
+                        computer: (L10n.text("ui.connection_check_detail_not_reached"), .unknown)
+                    )
+                    : []
+            )
+        case .relayUnreachable where isTailcatRoute:
+            let summary = vpnOrProxy
+                ? L10n.text("ui.connection_diagnosis_relay_unreachable_vpn_proxy")
+                : L10n.text("ui.connection_diagnosis_relay_unreachable")
+            let deviceStep: (String, ConnectionFailureCheckStep.Status) = vpnOrProxy
+                ? (L10n.text("ui.connection_check_detail_vpn_proxy"), .warning)
+                : (L10n.text("ui.connection_check_detail_online"), .ok)
+            return ConnectionFailureDiagnosis(
+                summary: summary,
+                steps: makeTailcatCheckSteps(
+                    device: deviceStep,
+                    relay: (L10n.text("ui.connection_check_detail_unreachable"), .failed),
+                    computer: (L10n.text("ui.connection_check_detail_not_reached"), .unknown)
+                )
+            )
+        case .peerUnreachable where isTailcatRoute:
+            let deviceStep: (String, ConnectionFailureCheckStep.Status) = vpnOrProxy
+                ? (L10n.text("ui.connection_check_detail_vpn_proxy"), .ok)
+                : (L10n.text("ui.connection_check_detail_online"), .ok)
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_peer_unreachable"),
+                steps: makeTailcatCheckSteps(
+                    device: deviceStep,
+                    relay: (L10n.text("ui.connection_check_detail_connected"), .ok),
+                    computer: (L10n.text("ui.connection_check_detail_unresponsive"), .failed)
+                )
+            )
+        case .hostServiceUnavailable where isTailcatRoute:
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_host_service_unavailable"),
+                steps: makeTailcatCheckSteps(
+                    device: (L10n.text("ui.connection_check_detail_online"), .ok),
+                    relay: (L10n.text("ui.connection_check_detail_connected"), .ok),
+                    computer: (L10n.text("ui.connection_check_detail_service_error"), .failed)
+                )
+            )
+        default:
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+    }
+
+    private static func resolvedDiagnosisCause(
+        raw: String,
+        isTailcatRoute: Bool,
+        latestTailcatFailure: TailcatConnectionFailure?,
+        networkEnvironment: TailcatNetworkEnvironment?
+    ) -> TailcatConnectionFailure.Cause {
+        if let networkEnvironment, networkEnvironment.kind == .none {
+            return .noNetwork
+        }
+        if let failure = latestTailcatFailure {
+            let failureCause = failure.resolvedCause
+            if failureCause != .unknown {
+                return failureCause
+            }
+        }
+        guard isTailcatRoute else { return .unknown }
+        let lowercased = raw.lowercased()
+        if lowercased.contains("relay_unreachable") {
+            return .relayUnreachable
+        }
+        if lowercased.contains("peer_unreachable") {
+            return .peerUnreachable
+        }
+        return .unknown
+    }
+
+    private static func makeTailcatCheckSteps(
+        device: (String, ConnectionFailureCheckStep.Status),
+        relay: (String, ConnectionFailureCheckStep.Status),
+        computer: (String, ConnectionFailureCheckStep.Status)
+    ) -> [ConnectionFailureCheckStep] {
+        [
+            ConnectionFailureCheckStep(
+                id: "device",
+                label: L10n.text("ui.connection_check_step_device_network"),
+                detail: device.0,
+                status: device.1
+            ),
+            ConnectionFailureCheckStep(
+                id: "relay",
+                label: L10n.text("ui.connection_check_step_relay_service"),
+                detail: relay.0,
+                status: relay.1
+            ),
+            ConnectionFailureCheckStep(
+                id: "computer",
+                label: L10n.text("ui.connection_check_step_computer"),
+                detail: computer.0,
+                status: computer.1
+            ),
+        ]
+    }
+
+    private static func isPreservedUserFacingMessage(_ raw: String) -> Bool {
+        if PairingErrorMapper.isUserFacingMessage(raw) ||
+            HostPlatform.isPairingQRCodeExpiredGuidance(raw) ||
+            TailcatPairingError.isUserFacingMessage(raw) ||
+            ConnectionProfileError.isUserFacingMessage(raw) {
+            return true
+        }
+        let localizedKeys = [
+            "ui.clipboard_does_not_contain_connection_info",
+            "ui.invalid_connection_link",
+            "ui.the_connection_link_is_missing_the_access_code",
+            "ui.the_link_is_missing_an_address",
+            "ui.the_connection_address_format_is_invalid",
+            "ui.the_connection_address_is_invalid_please_enter_the",
+            "ui.tailcat_pairing_address_missing",
+            "ui.the_current_mac_has_changed_please_try_again",
+            "ui.the_native_assistant_was_detected_but_the_automatic",
+            "ui.the_code_scan_has_been_cancelled_please_scan",
+            "ui.this_device_has_not_been_verified_by_mac",
+        ]
+        return localizedKeys.contains(where: { raw == L10n.text($0) }) || raw.contains("Endpoint")
+    }
+}
+
+/// 切换电脑及设备连接方式展示的统一方式分类与唯一命名入口。
+/// Tailcat 只有在使用 Mimi 自己的中转服务时才叫 Mimi 中转，其余 Tailcat 一律叫内置连接。
+enum InitialConnectionErrorClassifier {
+    static func isCredentialRejection(_ raw: String) -> Bool {
+        let lowercased = raw.lowercased()
+        if lowercased.contains("unauthorized") {
+            return true
+        }
+        // 401 必须是独立状态码；Keychain 的 -34018 等 OSStatus 不能被子串误判为鉴权失败。
+        return raw.range(
+            of: #"(^|\D)401(\D|$)"#,
+            options: .regularExpression
+        ) != nil
+    }
+}
+
+enum ConnectionQRCodeScanIntent: Equatable, Identifiable {
+    case initialConnection
+    case addConnectionProfile
+    case repairCurrentProfile(expectedProfileID: String)
+
+    var id: String {
+        switch self {
+        case .initialConnection:
+            return "initialConnection"
+        case .addConnectionProfile:
+            return "addConnectionProfile"
+        case .repairCurrentProfile(let expectedProfileID):
+            return "repairCurrentProfile:\(expectedProfileID)"
+        }
+    }
+
+    var addsConnectionProfile: Bool {
+        self == .addConnectionProfile
+    }
+
+    var isRepair: Bool {
+        if case .repairCurrentProfile = self { return true }
+        return false
+    }
+
+    func isValid(activeProfileID: String?) -> Bool {
+        switch self {
+        case .initialConnection:
+            return activeProfileID == nil
+        case .addConnectionProfile:
+            return true
+        case .repairCurrentProfile(let expectedProfileID):
+            return activeProfileID == expectedProfileID
+        }
+    }
+}
+
+enum HostSwitchConnectionMethod: Equatable, Hashable {
+    case lan
+    case tailscale
+    case mimiRelay
+    case builtIn
+    case https
+    case local
+    case unknown
+
+    var displayTitle: String {
+        switch self {
+        case .lan:
+            return L10n.text("ui.local_network")
+        case .tailscale:
+            return "Tailscale"
+        case .mimiRelay:
+            return L10n.text("ui.managed_subscription_title")
+        case .builtIn:
+            return L10n.text("ui.relay_builtin")
+        case .https:
+            return "HTTPS"
+        case .local:
+            return L10n.text("ui.direct_connection_to_this_machine")
+        case .unknown:
+            return L10n.text("ui.host_switch_method_not_recorded")
+        }
+    }
+
+    init(route: ConnectionProfileRoute?) {
+        switch route {
+        case .lan:
+            self = .lan
+        case .tailscale:
+            self = .tailscale
+        case .managedTailcat:
+            self = .mimiRelay
+        case .customTailcat:
+            self = .builtIn
+        case .https:
+            self = .https
+        case nil:
+            self = .unknown
+        }
+    }
+
+    init(preparedRoute: PreparedConnectionRoute, activeEndpoint: String? = nil) {
+        if !preparedRoute.usesTailcat,
+           let activeEndpoint,
+           Self.isDirectLoopbackEndpoint(activeEndpoint) {
+            self = .local
+            return
+        }
+        self.init(route: preparedRoute.profileRoute)
+    }
+
+    static func forHostSwitch(profile: ConnectionProfile?) -> HostSwitchConnectionMethod {
+        guard let profile else { return .unknown }
+        if !profile.connectionRoute.usesTailcat,
+           isDirectLoopbackEndpoint(profile.preferredEndpoint) {
+            return .local
+        }
+        return HostSwitchConnectionMethod(route: profile.routeForHostSwitch)
+    }
+
+    /// 仅用于切换提示的直连分类。调用方先根据路由排除 Tailcat 的本机代理。
+    static func isDirectLoopbackEndpoint(_ endpoint: String) -> Bool {
+        let assessment = EndpointTransportPolicy.assess(endpoint)
+        guard assessment.isAllowed, let host = assessment.host else { return false }
+        return host == "localhost"
+            || IPv4Address(host)?.rawValue.first == 127
+            || IPv6Address(host)?.isLoopback == true
+    }
+}
+
+/// 切换前正在使用的上一台电脑及其生效连接方式。
+struct HostSwitchPreviousHost: Equatable {
+    let profileID: String
+    let displayName: String
+    let method: HostSwitchConnectionMethod
+}
+
+/// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
+struct HostSwitchConnectionSummary: Equatable {
+    let thisTimeMethod: HostSwitchConnectionMethod
+    let thisTimeFailedToConnect: Bool
+    let previous: HostSwitchPreviousHost?
+    let previousStillConnected: Bool
+
+    var thisTimeLine: String {
+        let methodTitle = thisTimeMethod.displayTitle
+        if thisTimeFailedToConnect && thisTimeMethod != .unknown {
+            return L10n.format("ui.host_switch_attempt_failed", methodTitle)
+        }
+        return L10n.format("ui.host_switch_this_time", methodTitle)
+    }
+
+    var previousLine: String? {
+        guard let previous else { return nil }
+        if previousStillConnected {
+            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.method.displayTitle)
+        } else {
+            return L10n.format("ui.host_switch_before", previous.displayName, previous.method.displayTitle)
+        }
+    }
+
+    var lines: [String] {
+        [thisTimeLine, previousLine].compactMap { $0 }
+    }
+
+    var twoLineText: String {
+        lines.joined(separator: "\n")
+    }
+
+    /// 合并的 VoiceOver 朗读文案，避免把视觉分隔符「·」念出来。
+    var accessibilityText: String {
+        let methodTitle = thisTimeMethod.displayTitle
+        let thisTimeSpoken: String
+        if thisTimeFailedToConnect && thisTimeMethod != .unknown {
+            thisTimeSpoken = L10n.format("ui.host_switch_a11y_this_time_failed", methodTitle)
+        } else {
+            thisTimeSpoken = L10n.format("ui.host_switch_a11y_this_time", methodTitle)
+        }
+        guard let previous else { return thisTimeSpoken }
+        let beforeSpoken: String
+        if previousStillConnected {
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.displayName, previous.method.displayTitle)
+        } else {
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.displayName, previous.method.displayTitle)
+        }
+        return L10n.format("ui.host_switch_a11y_pair", thisTimeSpoken, beforeSpoken)
+    }
+}
+
+/// 切换电脑失败的结构化展示模型，菜单 Alert 与设备设置页内联错误共用同一套内容。
+struct HostSwitchFailure: Equatable {
+    let targetProfileID: String
+    let targetName: String
+    let summary: HostSwitchConnectionSummary
+    let guidance: String
+
+    var title: String {
+        L10n.format("ui.host_switch_failed_title", targetName)
+    }
+
+    var alertMessage: String {
+        [summary.twoLineText, guidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    @MainActor
+    static func make(
+        targetProfileID: String,
+        targetName: String,
+        targetRoute: ConnectionProfileRoute?,
+        targetMethod: HostSwitchConnectionMethod,
+        error: Error,
+        previous: HostSwitchPreviousHost?,
+        previousStillConnected: Bool,
+        hasActiveMimiEntitlement: Bool
+    ) -> HostSwitchFailure {
+        let isReachability = ConnectionFailureGuidance.isReachabilityFailure(error)
+        let guidance = isReachability
+            ? ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
+                for: targetRoute,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+            : ConnectionFailureGuidance.message(
+                for: error,
+                route: targetRoute,
+                tailcatExperimentEnabled: targetRoute?.usesTailcat == true,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+        return HostSwitchFailure(
+            targetProfileID: targetProfileID,
+            targetName: targetName,
+            summary: HostSwitchConnectionSummary(
+                thisTimeMethod: targetMethod,
+                thisTimeFailedToConnect: isReachability,
+                previous: previous,
+                previousStillConnected: previousStillConnected
+            ),
+            guidance: guidance
+        )
     }
 }

@@ -6,6 +6,8 @@ import XCTest
 /// 派生会话用真实的会话行渲染：子行缩进、连接线停在图标前，父行尾部是展开按钮。
 @MainActor
 final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
+    private let sessionDate = Date(timeIntervalSince1970: 1_792_200_000)
+
     func testExpandedHierarchyOnPhoneWidth() throws {
         try snapshot(width: 393, collapsed: false)
     }
@@ -35,6 +37,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
         let expansion = SessionHierarchyExpansionStore()
         if collapsed { expansion.toggle("root") }
         let density = SessionIndexRowDensity.compact
+        let snapshotDate = sessionDate.addingTimeInterval(86_400)
         let sessions = [
             session("root", title: "测试用例覆盖检查", status: "history"),
             session("child-ci", title: "#741 全量 iOS XCTest 跑绿与 selector 归属", status: "running", spawnedFrom: "root"),
@@ -54,7 +57,8 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
                     isObserving: false,
                     isUnread: row.session.id == "child-ui",
                     density: density,
-                    leadingSlot: .runtimeIcon
+                    leadingSlot: .runtimeIcon,
+                    currentDate: { snapshotDate }
                 )
                 .sessionHierarchyRow(
                     row,
@@ -66,7 +70,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 12)
-        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 560 : 240)
+        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 660 : (collapsed ? 240 : 300))
         .background(tokens.background)
         .environmentObject(theme)
         .environment(\.colorScheme, colorScheme)
@@ -90,8 +94,8 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             source: "claude",
             runtimeProvider: "claude",
             resumeID: id,
-            createdAt: Date(timeIntervalSince1970: 1_792_200_000),
-            updatedAt: Date(timeIntervalSince1970: 1_792_200_000),
+            createdAt: sessionDate,
+            updatedAt: sessionDate,
             activeTurnID: status == "running" ? "\(id)-turn" : nil,
             spawnedFromThreadID: spawnedFrom
         )

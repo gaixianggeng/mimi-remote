@@ -339,7 +339,7 @@ struct ManagedConnectionDevicesView: View {
 
     static func connectionMethodTitle(route: ConnectionProfileRoute?) -> String {
         guard let route else { return L10n.text("ui.not_connected") }
-        return route.usesTailcat ? L10n.text("ui.relay_builtin_tailcat") : route.title
+        return HostSwitchConnectionMethod(route: route).displayTitle
     }
 
     /// 选择 Mimi 不等于开通成功：启用完成前实际还在走免费线路，所以显示那一条。
@@ -406,6 +406,9 @@ struct ManagedConnectionDevicesView: View {
     }
 
     static func pairingErrorMessage(_ error: Error) -> String {
+        if let pairingError = error as? PairingOnboardingAPIError {
+            return pairingError.userFacingMessage
+        }
         // 系统的「网络连接已中断」无法告诉用户下一步，两种接入入口统一给出恢复办法。
         if error is URLError {
             return L10n.text("ui.managed_devices_pairing_network_error")
