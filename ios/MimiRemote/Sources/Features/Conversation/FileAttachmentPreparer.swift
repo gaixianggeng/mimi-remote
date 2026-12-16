@@ -10,6 +10,7 @@ struct PreparedFileUpload: Sendable {
     let size: Int64
     let extractedText: String
     let pageImageDataURLs: [String]
+    let needsHostPreview: Bool
 
     func removeStagingFiles() {
         try? FileManager.default.removeItem(at: stagingDirectoryURL)
@@ -33,7 +34,7 @@ enum FileAttachmentPreparationError: LocalizedError {
         case .tooLarge:
             return L10n.text("ui.file_cannot_exceed_20_mib")
         case .unsupported:
-            return L10n.text("ui.only_pdf_text_and_source_files_are_supported")
+            return L10n.text("ui.file_attachment_unsupported")
         case .invalidUTF8:
             return L10n.text("ui.text_file_must_be_utf8")
         case .invalidPDF:
@@ -50,11 +51,19 @@ enum FileAttachmentPreparer {
     static let maximumPDFPageDimension: CGFloat = 1_200
     static let maximumPDFPageImageBytes = 750 << 10
 
-    private static let supportedTextExtensions: Set<String> = [
-        "c", "cc", "cpp", "css", "csv", "go", "h", "hpp", "html", "java",
-        "js", "json", "jsx", "kt", "kts", "md", "markdown", "php", "py",
-        "rb", "rs", "sh", "sql", "swift", "toml", "ts", "tsx", "txt",
-        "xml", "yaml", "yml", "zsh"
+    private static let archiveTypes = [
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt": "application/vnd.oasis.opendocument.text",
+        "ods": "application/vnd.oasis.opendocument.spreadsheet",
+        "odp": "application/vnd.oasis.opendocument.presentation",
+        "zip": "application/zip"
+    ]
+
+    private static let imageTypes = [
+        "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+        "gif": "image/gif", "webp": "image/webp", "heic": "image/heic", "heif": "image/heif"
     ]
 
     nonisolated static func prepare(selectedURL: URL) async throws -> PreparedFileUpload {
@@ -65,7 +74,13 @@ enum FileAttachmentPreparer {
 
     nonisolated static func isSupportedFilename(_ name: String) -> Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
-        return ext == "pdf" || supportedTextExtensions.contains(ext)
+        // 未知后缀和无后缀的文件按内容判断，涵盖日志、源码和配置文件。
+        switch ext {
+        case "exe", "dll", "com", "msi", "dylib", "so", "dmg", "pkg", "apk", "ipa", "bin":
+            return false
+        default:
+            return !name.isEmpty
+        }
     }
 
     private nonisolated static func prepareSynchronously(selectedURL: URL) throws -> PreparedFileUpload {
@@ -82,7 +97,7 @@ enum FileAttachmentPreparer {
         }
         let name = (values?.name ?? selectedURL.lastPathComponent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, isSupportedFilename(name) else {
+        guard isSupportedFilename(name) else {
             throw FileAttachmentPreparationError.unsupported
         }
         if let fileSize = values?.fileSize {
@@ -115,31 +130,42 @@ enum FileAttachmentPreparer {
             }
 
             let fileExtension = URL(fileURLWithPath: name).pathExtension.lowercased()
+            let contentType: String
+            let preview: (text: String, pageImageDataURLs: [String])
             if fileExtension == "pdf" {
-                let preparedPDF = try preparePDF(at: stagedFileURL)
-                return PreparedFileUpload(
-                    stagingDirectoryURL: stagingDirectoryURL,
-                    fileURL: stagedFileURL,
-                    name: name,
-                    contentType: "application/pdf",
-                    size: size,
-                    extractedText: preparedPDF.text,
-                    pageImageDataURLs: preparedPDF.pageImageDataURLs
-                )
-            }
-
-            let data = try Data(contentsOf: stagedFileURL, options: [.mappedIfSafe])
-            guard let text = String(data: data, encoding: .utf8) else {
-                throw FileAttachmentPreparationError.invalidUTF8
+                contentType = "application/pdf"
+                preview = try preparePDF(at: stagedFileURL)
+            } else if let archiveType = archiveTypes[fileExtension] {
+                // 宿主校验 ZIP 结构并生成限长预览。这里仅快速排除明显伪装的文件。
+                let handle = try FileHandle(forReadingFrom: stagedFileURL)
+                defer { try? handle.close() }
+                guard try handle.read(upToCount: 4) == Data([0x50, 0x4b, 0x03, 0x04]) else {
+                    throw FileAttachmentPreparationError.unsupported
+                }
+                contentType = archiveType
+                preview = ("", [])
+            } else {
+                let data = try Data(contentsOf: stagedFileURL, options: [.mappedIfSafe])
+                if let imageType = imageTypes[fileExtension] {
+                    contentType = imageType
+                    preview = ("", [try ImageAttachmentEncoder.prepare(data).dataURL])
+                } else {
+                    guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+                        throw FileAttachmentPreparationError.invalidUTF8
+                    }
+                    contentType = textContentType(for: fileExtension)
+                    preview = (truncatedUTF8(text, maximumBytes: maximumExtractedTextBytes), [])
+                }
             }
             return PreparedFileUpload(
                 stagingDirectoryURL: stagingDirectoryURL,
                 fileURL: stagedFileURL,
                 name: name,
-                contentType: contentType(for: fileExtension),
+                contentType: contentType,
                 size: size,
-                extractedText: truncatedUTF8(text, maximumBytes: maximumExtractedTextBytes),
-                pageImageDataURLs: []
+                extractedText: preview.text,
+                pageImageDataURLs: preview.pageImageDataURLs,
+                needsHostPreview: archiveTypes[fileExtension] != nil
             )
         } catch {
             try? FileManager.default.removeItem(at: stagingDirectoryURL)
@@ -220,13 +246,15 @@ enum FileAttachmentPreparer {
         return ""
     }
 
-    private nonisolated static func contentType(for fileExtension: String) -> String {
+    private nonisolated static func textContentType(for fileExtension: String) -> String {
         switch fileExtension {
         case "json":
             return "application/json"
         case "csv":
             return "text/csv"
-        case "html":
+        case "tsv":
+            return "text/tab-separated-values"
+        case "html", "htm":
             return "text/html"
         case "css":
             return "text/css"

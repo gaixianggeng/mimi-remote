@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -109,6 +110,37 @@ final class FileUploadStoreTests: XCTestCase {
         XCTAssertTrue(offline.canRetry, "网络失败仍可原地重试")
     }
 
+    func testOlderHostRejectionShowsRecoveryOnCompactWidth() async throws {
+        let store = FileUploadStore { _, _, _, _, _ in
+            throw AgentAPIError.server(status: 415, message: "unsupported")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            store.cancelAll()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let source = directory.appendingPathComponent("build.log")
+        try Data("Build finished".utf8).write(to: source)
+        let scope = ComposerDraftScopeKey.session("compact")
+        store.start(selectedURL: source, targetScope: scope, endpoint: "", token: "") { _, _ in
+            XCTFail("An upload rejected by the host must not enter the draft")
+        }
+        let failed = await waitUntil { store.jobs.first?.phase == .failed }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(store.jobs.first?.errorMessage, L10n.text("ui.file_upload_unsupported"))
+        XCTAssertEqual(store.jobs.first?.canRetry, false)
+
+        let view = FileUploadJobsStrip(store: store, scope: scope)
+            .environmentObject(ThemeStore())
+            .frame(width: 320)
+        let image = try XCTUnwrap(ImageRenderer(content: view).uiImage)
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "file-upload-compact"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     func testLateProgressCallbackDoesNotResurrectFailedJobOrCorruptRetry() async throws {
         let controller = ControlledUploadExecutor()
         let uploadStore = FileUploadStore(uploadExecutor: { file, endpoint, token, idempotencyKey, progress in
@@ -191,7 +223,8 @@ final class FileUploadStoreTests: XCTestCase {
             sha256: String(repeating: "b", count: 64),
             createdAt: Date(timeIntervalSince1970: 10),
             expiresAt: Date(timeIntervalSince1970: 20),
-            downloadPath: "/api/file-uploads/upload-2"
+            downloadPath: "/api/file-uploads/upload-2",
+            previewText: nil
         )))
         let finished = await waitUntil {
             uploadStore.jobs.isEmpty
