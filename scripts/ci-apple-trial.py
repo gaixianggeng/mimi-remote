@@ -87,7 +87,11 @@ def plan(base, head):
         ])
     if scope["macos"] == "true":
         jobs.append(("mac", 900, "bash scripts/test-macos-app.sh"))
-    if match_full(paths, trigger["pull_request"]["paths"]):
+    hosted_full = match_full(paths, [
+        "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
+        "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
+    ])
+    if not hosted_full and match_full(paths, trigger["pull_request"]["paths"]):
         jobs.append(("full", 4500, 'bash scripts/test-ios-full-suite.sh --result-dir "$RUNNER_TEMP/ios-full-suite"'))
     if not jobs:
         raise ValueError("No Apple jobs apply")

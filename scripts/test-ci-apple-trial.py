@@ -53,6 +53,9 @@ class AppleTrialTests(unittest.TestCase):
         self.assertEqual(simulate("true", "true", "false", "ios/MimiRemote/test.swift"), ios + ["mac"])
         self.assertEqual(simulate("true", "false", "true", "config/ios-tests/nightly-classes.txt"),
                          ["darwin"] + ios + ["full"])
+        for path in ("ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
+                     "scripts/ios-test-inventory.py", "scripts/test-ios-full-suite.sh"):
+            self.assertEqual(simulate("true", "false", "false", path), ios)
         self.assertEqual(simulate("false", "true", "false", "macos/MimiRemoteMac/file"), ["mac"])
         self.assertFalse(trial.match_full(["config/ios-tests-extra/more"], ["config/ios-tests/**"]))
         with self.assertRaises(ValueError):

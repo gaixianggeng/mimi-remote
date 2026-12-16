@@ -1568,6 +1568,7 @@ final class MutableSessionPageClient: SessionStoreAPIClient {
     }
 }
 
+@MainActor
 final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
     let projectsResult: [AgentProject]
     let page: SessionsPage

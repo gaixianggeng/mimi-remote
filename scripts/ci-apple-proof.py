@@ -39,12 +39,18 @@ def api(commit, resource):
     return data
 
 
-def changes_policy(base, head, commit):
+def changes_policy(base, head, commit, lane=None):
     # Check both the proposed delta and the actual merge, including removed paths.
     for revision in (f"{base}...{head}", f"{base}..{commit}"):
         paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                     "--ignore-submodules=none", "--name-only", "-z", revision, "--")
         for path in paths.lower().split(b"\0"):
+            if lane == "full" and (
+                path in (b"scripts/test-ios-full-suite.sh", b"scripts/ios-test-inventory.py")
+                or path.startswith(b"ios/mimiremote/tests/mimiremotetests/__snapshots__/")
+            ):
+                # Baseline changes require the hosted renderer and its archived results.
+                return True
             if (path in (b".github", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
                          b"scripts/ios-device-gui-handoff-macos.sh")
                     or path.startswith((b".github/", b"scripts/ci-apple", b"scripts/test-ci-apple", b"scripts/studio"))):
@@ -69,8 +75,10 @@ def eligible(event, name, base, head, commit):
         return False
     if name == "pull_request":
         pr = event["pull_request"]
+        # The event may predate creation of the test merge. GITHUB_SHA and both
+        # parents were already checked against the actual checkout.
         return (owner_pr(pr, repo, head) and pr["base"]["sha"] == base
-                and pr.get("merge_commit_sha", commit) == commit)
+                and pr.get("merge_commit_sha") in (None, commit))
     if (name != "push" or event["ref"] != "refs/heads/main"
             or event["before"] != base or event["after"] != commit
             or any(event.get(flag) for flag in ("forced", "created", "deleted"))):
@@ -106,7 +114,7 @@ def can_reuse(lane):
         return False
     tree = git("rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
     expected = description(base, head, tree, lane)
-    if changes_policy(base, head, commit) or not eligible(event, name, base, head, commit):
+    if changes_policy(base, head, commit, lane) or not eligible(event, name, base, head, commit):
         return False
     return current_success(api(head, "statuses"), event["repository"]["owner"]["id"],
                            lane, expected, datetime.now(timezone.utc))

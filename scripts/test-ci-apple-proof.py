@@ -124,6 +124,22 @@ class AppleProofTests(unittest.TestCase):
         self.env["GITHUB_REPOSITORY"] = "other/repo"
         self.expect()
 
+    def test_pending_merge_metadata_requires_verified_checkout(self):
+        self.pr["merge_commit_sha"] = None
+        self.expect("studio")
+        self.parents = [MERGE, BASE, TREE]
+        self.expect()
+
+    def test_snapshot_baselines_and_full_harness_need_hosted_full_only(self):
+        self.statuses.append(dict(self.status, context="Studio Apple / full",
+                                  description=proof.description(BASE, HEAD, TREE, "full")))
+        for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
+            for path in (b"ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
+                         b"scripts/ios-test-inventory.py", b"scripts/test-ios-full-suite.sh"):
+                self.deltas = {revision: path + b"\0"}
+                self.expect(lane="full")
+                self.expect("studio", "ios")
+
     def test_non_merge_reversed_parents_and_tree_mismatch(self):
         for parents in ([MERGE, BASE], [MERGE, BASE, HEAD, TREE], [MERGE, HEAD, BASE], [TREE, BASE, HEAD]):
             self.parents = parents
