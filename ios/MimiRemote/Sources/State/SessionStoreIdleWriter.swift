@@ -8,21 +8,29 @@ struct IdleWriterObservation: Equatable {
 extension SessionStore {
     var idleWriterObservation: IdleWriterObservation? {
         guard let session = selectedSession, supportsCodexThreadManagement(session),
-              session.canYieldIdleWriter, session.cwdMissing != true,
+              session.allowsDirectInput, !session.isSubagentThread,
               !isAppInBackground, !isNetworkUnavailable, appStore.isConfigured, !appStore.requiresRePairing,
               webSocketStatus == .connected, connectionTermination == nil,
               let hostScope = connectedHostScope, hostScope == appStore.activeHostScope,
               connectedSessionID == session.id, !hasActiveWriterConflict(sessionID: session.id),
-              !isLoading, !isRefreshingSelectedSession, !isUpdatingThreadGoal, selectedThreadGoal?.status != .active,
+              !isLoading, !isRefreshingSelectedSession else { return nil }
+        // 列表先报告 running / waiting 时保持同一观察任务。只有已让权的 runtime 会继续读取，
+        // 正常运行中的线程不能退订，也不需要再次 resume。
+        guard session.isRunning || mayYieldIdleWriter(session) else { return nil }
+        let lease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
+        guard desktopQueues[lease]?.pendingID == nil else { return nil }
+        return IdleWriterObservation(lease: lease, connectionGeneration: webSocketConnectionGeneration)
+    }
+
+    private func mayYieldIdleWriter(_ session: AgentSession) -> Bool {
+        guard session.canYieldIdleWriter, !isUpdatingThreadGoal, selectedThreadGoal?.status != .active,
               !selectedSessionRequiresFreshPermissionTurn,
               pendingGuidanceBySessionID[session.id]?.isEmpty != false,
               pendingApprovalDecisionIDsBySessionID[session.id]?.isEmpty != false,
               pendingUserInputResponseIDsBySessionID[session.id]?.isEmpty != false,
               pendingUserInputRequestsBySessionID[session.id]?.isEmpty != false,
-              !pendingSubagentDecisions.values.contains(session.id) else { return nil }
-        let lease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
-        guard desktopQueues[lease]?.pendingID == nil else { return nil }
-        return IdleWriterObservation(lease: lease, connectionGeneration: webSocketConnectionGeneration)
+              !pendingSubagentDecisions.values.contains(session.id) else { return false }
+        return true
     }
 
     private func hasActiveIdleComposerActivity(for sessionID: SessionID) -> Bool {
@@ -68,7 +76,8 @@ extension SessionStore {
             sessionID: lease.sessionID,
             hasPersistedHistory: hasPersistedHistory,
             mayRelease: { [weak self] in
-                guard let self, self.idleWriterObservation == observation else { return false }
+                guard let self, self.idleWriterObservation == observation,
+                      let session = self.selectedSession, self.mayYieldIdleWriter(session) else { return false }
                 return !self.hasActiveIdleComposerActivity(for: lease.sessionID)
             }
         )

@@ -221,6 +221,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRapidSendWaitsForUnsubscribeThenResumesOnce \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRetriesFailedReleaseAndResumesBeforeCompaction \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRebindsWhenSharedBackendBecomesActive \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRecoversWhenListUpdatesBeforeObservation \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedSSHOpeningIdleThreadResumesToValidateWriter \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testThreadResumeRestoresPlanModeWithoutWritingSharedMode \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedThreadResumeDoesNotPublishCollaborationMode \

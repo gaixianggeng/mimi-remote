@@ -307,7 +307,17 @@ extension ConversationDataFlowTests {
         try await exerciseIdleRelease(.lostResponse)
     }
 
-    private enum AfterIdleRelease { case desktop, send, compact, rebound, lostResponse }
+    func testIdleWriterRecoversWhenListUpdatesBeforeObservation() async throws {
+        try await exerciseIdleRelease(.listRunning)
+        try await exerciseIdleRelease(.listWaiting)
+        try await exerciseIdleRelease(.retryResume)
+        try await exerciseIdleRelease(.leaveWhileReading)
+    }
+
+    private enum AfterIdleRelease {
+        case desktop, send, compact, rebound, lostResponse
+        case listRunning, listWaiting, retryResume, leaveWhileReading
+    }
 
     private func exerciseIdleRelease(_ action: AfterIdleRelease) async throws {
         let rapidSend = action == .send
@@ -322,11 +332,32 @@ extension ConversationDataFlowTests {
         let transport = try await prepareEmptySharedThread(runtime: runtime, pool: pool, project: project)
         let start = try await waitForFakeAppServerRequest(transport, method: "thread/start")
         XCTAssertEqual(start.params?["mimiReleaseWriterWhenIdle"]?.boolValue, rapidSend ? nil : true)
+        let originalStream = action == .listWaiting ? await runtime.attachEvents(sessionID: id) : nil
+        var observer: Task<Void, Never>?
+        defer { observer?.cancel() }
         let connected = Task { try await runtime.connectForEvents(sessionID: id) }
         let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
         XCTAssertEqual(resume.params?["mimiReleaseWriterWhenIdle"]?.boolValue, rapidSend ? nil : true)
         transportResponse(transport, id: resume.id, result: idle)
         try await connected.value
+
+        func refreshList(_ response: String, expecting status: String) async throws {
+            let index = await transport.sentMessages().count
+            let pageTask = Task {
+                try await runtime.sessionsPage(workspace: AgentWorkspace(project: project), cursor: nil, limit: 20)
+            }
+            let list = try await waitForFakeAppServerRequest(transport, method: "thread/list", after: index)
+            let thread = try XCTUnwrap(
+                AgentAPIClient.decoder.decode(CodexAppServerJSONValue.self, from: Data(response.utf8))["thread"]
+            )
+            let result = CodexAppServerJSONValue.object(["data": .array([thread]), "nextCursor": .null])
+            transportResponse(transport, id: list.id, result: String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
+            let page = try await pageTask.value
+            XCTAssertEqual(page.sessions.first?.id, id)
+            XCTAssertEqual(page.sessions.first?.status, status)
+            let cached = await runtime.contextsBySessionID[id]?.session.status
+            XCTAssertEqual(cached, status)
+        }
 
         func step(
             read result: String,
@@ -409,21 +440,79 @@ extension ConversationDataFlowTests {
             transportResponse(transport, id: rebind.id, result: active)
             let outcome = try await check.value
             XCTAssertEqual(outcome, .rebound)
-        } else if action == .rebound {
+        } else if action != .desktop {
             transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
             let released = try await release.value
             XCTAssertEqual(released, .observing)
             // 同共享后台另一客户端（如终端 / Desktop SSH）完成一轮后回到 idle，时间推进须触发历史对齐。
             let newerIdle = idle.replacingOccurrences(of: #""updatedAt":2"#, with: #""updatedAt":4102444800"#)
+            if action == .listRunning {
+                try await refreshList(newerIdle, expecting: "history")
+            }
             let advanced = try await step(read: newerIdle).value
             XCTAssertEqual(advanced, .historyAdvanced)
+            if action == .listRunning {
+                let unchanged = try await step(read: newerIdle).value
+                XCTAssertEqual(unchanged, .observing)
+            }
             // 随后另一客户端再次激活同一会话，Mimi 必须立刻恢复订阅（thread/resume）避免失聪。
-            let active = newerIdle.replacingOccurrences(of: #""type":"idle""#, with: #""type":"active""#)
+            let status = action == .listWaiting ? "waiting_for_approval" : "running"
+            let activeType = action == .listWaiting
+                ? #""type":"active","activeFlags":["waitingOnApproval"]"# : #""type":"active""#
+            let active = newerIdle.replacingOccurrences(of: #""type":"idle""#, with: activeType)
+            if action != .rebound {
+                try await refreshList(active, expecting: status)
+            }
+            if action == .leaveWhileReading {
+                let index = await transport.sentMessages().count
+                let check = Task { try await runtime.idleWriterStep(sessionID: id) }
+                let read = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: index)
+                _ = try await runtime.unsubscribeThread(threadID: id)
+                transportResponse(transport, id: read.id, result: active)
+                let stale = try await check.value
+                XCTAssertEqual(stale, .busy)
+                let requests = await appServerRequests(transport)
+                XCTAssertEqual(requests.filter { $0.method == "thread/resume" }.count, 1)
+                await runtime.shutdownForHostSwitch()
+                return
+            }
+            if action == .retryResume {
+                let first = try await step(read: active)
+                let attempted = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+                transportErrorResponse(transport, id: attempted.id, code: -32000, message: "temporarily busy")
+                if case .success = await first.result { XCTFail("failed resume was accepted") }
+            }
+            let beforeResume = await transport.sentMessages().count
             let checkActive = try await step(read: active)
-            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: beforeResume)
+            if action != .rebound {
+                let inFlight = try await runtime.idleWriterStep(sessionID: id)
+                XCTAssertEqual(inFlight, .busy)
+            }
             transportResponse(transport, id: rebind.id, result: active)
             let rebound = try await checkActive.value
             XCTAssertEqual(rebound, .rebound)
+            if action != .rebound {
+                try await refreshList(active, expecting: status)
+                let attached = try await runtime.idleWriterStep(sessionID: id)
+                XCTAssertEqual(attached, .busy)
+            }
+            if let originalStream {
+                // 本地事件泵不能随上游退订一起丢失。恢复后原观察者应直接收到正文和待处理审批。
+                let message = expectation(description: "收到恢复后的正文")
+                let approval = expectation(description: "收到恢复后的审批")
+                observer = Task {
+                    for await event in originalStream {
+                        if case .assistantDelta(let delta, let metadata) = event,
+                           metadata.sessionID == id, delta.text == "continued" { message.fulfill() }
+                        if case .approvalRequest(let request, let metadata) = event,
+                           metadata.sessionID == id, request.id == "approval" { approval.fulfill() }
+                    }
+                }
+                transport.enqueue(#"{"method":"item/agentMessage/delta","params":{"threadId":"\#(id)","turnId":"next","itemId":"answer","delta":"continued"}}"#)
+                transport.enqueue(#"{"id":71,"method":"item/commandExecution/requestApproval","params":{"threadId":"\#(id)","turnId":"next","itemId":"approval","command":"pwd"}}"#)
+                await fulfillment(of: [message, approval], timeout: 3)
+            }
         } else {
             transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
             let released = try await release.value
@@ -440,7 +529,7 @@ extension ConversationDataFlowTests {
         }
         let requests = await appServerRequests(transport)
         XCTAssertEqual(requests.filter { $0.method == "thread/unsubscribe" }.count, action == .compact ? 2 : 1)
-        XCTAssertEqual(requests.filter { $0.method == "thread/resume" }.count, 2)
+        XCTAssertEqual(requests.filter { $0.method == "thread/resume" }.count, action == .retryResume ? 3 : 2)
         XCTAssertEqual(requests.filter { $0.method == "turn/start" }.count, rapidSend ? 1 : 0)
         XCTAssertFalse(requests.contains { $0.method == "thread/queue/add" })
         await runtime.shutdownForHostSwitch()

@@ -173,6 +173,47 @@ final class DesktopQueueStoreTests: XCTestCase {
         store.stopAllExternalLiveSync()
     }
 
+    func testIdleWriterKeepsObservationThroughActiveListAndAlignsAfterResume() async throws {
+        var calls = 0
+        var source = makeSession(id: "watched", projectID: "project", title: "Watch", status: "history", source: "codex")
+        let fixture = makeFixture(source: source, latest: { _ in
+            calls += 1
+            return HistoryMessagesPage(messages: [
+                CodexHistoryMessage(role: "assistant", content: "recovered", createdAt: Date(), turnID: "t1")
+            ])
+        })
+        let store = fixture.store
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "test"
+        store.connectedHostScope = fixture.sourceLease.hostScope
+        store.connectedSessionID = source.id
+        store.setWebSocketStatus(.connected)
+        let observation = try XCTUnwrap(store.idleWriterObservation)
+        queue.step = .observing
+        let released = try await store.checkIdleWriter(observation)
+        XCTAssertEqual(released, .observing)
+
+        for status in ["running", "waiting_for_approval", "waiting_for_input"] {
+            source.status = status
+            store.sessions = [source]
+            XCTAssertEqual(store.selectedSession?.status, status)
+            XCTAssertEqual(store.idleWriterObservation, observation)
+            // 即使 runtime 仍看到旧 idle，页面已有活跃证据时也不能批准退订。
+            let blocked = try await store.checkIdleWriter(observation)
+            XCTAssertEqual(blocked, .busy)
+        }
+        queue.alreadyReleased = true
+        queue.step = .rebound
+        let resumed = try await store.checkIdleWriter(observation)
+        XCTAssertEqual(resumed, .rebound)
+        for _ in 0..<100 where store.idleHistoryAlignmentTask != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(store.conversationStore.messages(for: source.id).last?.content, "recovered")
+    }
+
     func testIdleAlignmentRetriesWithoutAnotherRemoteChangeAndStopsOnReconnect() async throws {
         var calls = 0
         let source = makeSession(id: "retry", projectID: "project", title: "Retry", status: "history", source: "codex")

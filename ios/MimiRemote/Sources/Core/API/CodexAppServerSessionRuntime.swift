@@ -236,6 +236,8 @@ actor CodexAppServerSessionRuntime {
     var threadsResumedOnConnection: Set<SessionID> = []
     var idleWriterReleases: [SessionID: Task<Void, Error>] = [:]
     var pendingIdleUnsubscribes: Set<SessionID> = []
+    // 已让权线程的观察水位独立于列表元数据。thread/list 更新 updatedAt 不代表消息已补齐。
+    var idleWriterObservedAt: [SessionID: Date] = [:]
     var desktopQueueAuthorizedThreads: Set<SessionID> = []
     var writerOperationCounts: [SessionID: Int] = [:]
     // thread/resume 等待响应时 actor 会继续处理 settings/updated。每次权威模式更新都换代，
@@ -1111,6 +1113,7 @@ actor CodexAppServerSessionRuntime {
             // thread/start 后立刻 turn/start 仍沿用当前连接；但空会话没有立即 turn，
             // 后续监听/发送前必须补 thread/resume，否则真实 app-server 可能不回推事件。
             pendingIdleUnsubscribes.remove(session.id)
+            idleWriterObservedAt.removeValue(forKey: session.id)
             threadsResumedOnConnection.insert(session.id)
         }
 
@@ -1186,6 +1189,7 @@ actor CodexAppServerSessionRuntime {
             collaborationModeGenerationBySessionID.removeValue(forKey: id)
             pendingTurnStartObservationsBySessionID.removeValue(forKey: id)
             pendingIdleUnsubscribes.remove(id)
+            idleWriterObservedAt.removeValue(forKey: id)
             desktopQueueAuthorizedThreads.remove(id)
             threadSubscriptionLeaseBySessionID.removeValue(forKey: id)
             cancelThreadUnsubscribeRetryTask(sessionID: id)
@@ -1268,6 +1272,7 @@ actor CodexAppServerSessionRuntime {
             || threadUnsubscribeRetryTasksBySessionID[threadID] != nil
         let existingConnection = connection
         let lease = replaceThreadSubscriptionLease(sessionID: threadID, wantsEvents: false)
+        idleWriterObservedAt.removeValue(forKey: threadID)
         // 页面离开只撤销观察意图，不能取消已经提交的发送。发送可能仍在等待权限更新、
         // thread/resume、turn/start、turn/steer 或共享队列 ACK；结束后按 false lease 补做退订。
         guard !hasTurnSubmissionInFlight(sessionID: threadID) else {
@@ -3199,6 +3204,7 @@ actor CodexAppServerSessionRuntime {
                 // 标记为已 resume 并放行，等首个 turn/start 落盘 rollout 后事件自然回流。否则空会话开屏即
                 // 因 connectForEvents 抛错进入“WebSocket 断开，正在自动重连”的死循环。
                 try Task.checkCancellation()
+                idleWriterObservedAt.removeValue(forKey: sessionID)
                 threadsResumedOnConnection.insert(sessionID)
                 return
             } else {
@@ -3232,6 +3238,7 @@ actor CodexAppServerSessionRuntime {
         }
         try Task.checkCancellation()
         pendingIdleUnsubscribes.remove(sessionID)
+        idleWriterObservedAt.removeValue(forKey: sessionID)
         threadsResumedOnConnection.insert(sessionID)
     }
 
@@ -3814,6 +3821,7 @@ actor CodexAppServerSessionRuntime {
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
         desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
         for sessionID in affected.approvalSessionIDs {

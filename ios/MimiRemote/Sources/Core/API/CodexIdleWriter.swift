@@ -57,9 +57,8 @@ extension CodexAppServerSessionRuntime {
         try Task.checkCancellation()
     }
 
-    private func canYieldWriter(_ id: SessionID) -> Bool {
-        guard let context = contextsBySessionID[id], context.activeTurnID == nil,
-              context.session.canYieldIdleWriter, !hasTurnSubmissionInFlight(sessionID: id),
+    private func canCheckIdleWriter(_ id: SessionID, observingOnly: Bool) -> Bool {
+        guard let context = contextsBySessionID[id], !hasTurnSubmissionInFlight(sessionID: id),
               threadResumeTasksBySessionID[id] == nil,
               idleWriterReleases[id] == nil, threadPermissionUpdateTasks[id] == nil,
               turnInterruptRecoveryTasksBySessionID[id] == nil, mimiTaskExpectedDeliveries[id] == nil,
@@ -67,7 +66,13 @@ extension CodexAppServerSessionRuntime {
               !pendingApprovalRequestsByID.values.contains(where: { approvalSessionID(for: $0) == id }),
               !pendingUserInputRequestsByID.values.contains(where: { approvalSessionID(for: $0) == id })
         else { return false }
-        return true
+        // 列表可能先于 thread/read 报告运行或等待审批。只允许已让权的线程继续确认上游状态，
+        // 不能用这条例外退订，也不能把已恢复的订阅再次当成让权状态。
+        if observingOnly {
+            return idleWriterObservedAt[id] != nil && !threadsResumedOnConnection.contains(id)
+                && context.session.allowsDirectInput && !context.session.isSubagentThread
+        }
+        return context.activeTurnID == nil && context.session.canYieldIdleWriter
     }
 
     // 只撤销当前线程的上游订阅，保留本地事件通道和页面租约。观察期间不重连、不抢 writer；
@@ -78,26 +83,36 @@ extension CodexAppServerSessionRuntime {
         mayRelease: @escaping @MainActor @Sendable () -> Bool = { true }
     ) async throws -> IdleWriterStep {
         guard let config, supportsIdleRelease(config) else { return .unsupported }
+        let observingOnly = idleWriterObservedAt[id] != nil
         guard let connection, let lease = threadSubscriptionLeaseBySessionID[id], lease.wantsEvents,
-              let context = contextsBySessionID[id], canYieldWriter(id) else { return .busy }
-        func stillIdle() -> Bool {
+              let context = contextsBySessionID[id], !Task.isCancelled,
+              canCheckIdleWriter(id, observingOnly: observingOnly) else { return .busy }
+        func stillWatching() -> Bool {
             !Task.isCancelled && self.connection === connection
-                && threadSubscriptionLeaseBySessionID[id] == lease && canYieldWriter(id)
+                && threadSubscriptionLeaseBySessionID[id] == lease
+                && canCheckIdleWriter(id, observingOnly: observingOnly)
+        }
+        func stillIdle() -> Bool {
+            stillWatching() && canCheckIdleWriter(id, observingOnly: false)
         }
         let builder = CodexAppServerRequestBuilder(
             allowlistedProjects: projectsIncludingSessionContext(config.projects, context: context)
         )
         let read = try await connection.send(builder.threadRead(threadID: id))
-        guard stillIdle(), let thread = threadObject(from: read), thread["id"]?.stringValue == id,
+        guard stillWatching(), let thread = threadObject(from: read), thread["id"]?.stringValue == id,
               let status = thread["status"]?["type"]?.stringValue else { return .busy }
         if context.session.allowsDirectInput, !context.session.isSubagentThread {
             desktopQueueAuthorizedThreads.insert(id)
         }
         let remoteUpdatedAt = date(from: thread["updatedAt"])
-        let remoteAdvanced = remoteUpdatedAt.map { $0 > (context.session.updatedAt ?? .distantPast) } ?? false
+        let observedAt = idleWriterObservedAt[id] ?? context.session.updatedAt ?? .distantPast
+        let remoteAdvanced = remoteUpdatedAt.map { $0 > observedAt } ?? false
         func recordUpdatedAt() {
-            guard let remoteUpdatedAt,
-                  var current = contextsBySessionID[id],
+            guard let remoteUpdatedAt else { return }
+            if let previous = idleWriterObservedAt[id], remoteUpdatedAt > previous {
+                idleWriterObservedAt[id] = remoteUpdatedAt
+            }
+            guard var current = contextsBySessionID[id],
                   remoteUpdatedAt > (current.session.updatedAt ?? .distantPast) else { return }
             current.session.updatedAt = remoteUpdatedAt
             contextsBySessionID[id] = current
@@ -106,6 +121,7 @@ extension CodexAppServerSessionRuntime {
         if status == "notLoaded" {
             pendingIdleUnsubscribes.remove(id)
             threadsResumedOnConnection.remove(id)
+            idleWriterObservedAt[id] = observedAt
             // 占用提示只是线索。必须由服务端明确拒绝 resume 才切到桌面队列。
             guard thread["writerHeldElsewhere"]?.boolValue == true else {
                 if remoteAdvanced {
@@ -121,7 +137,7 @@ extension CodexAppServerSessionRuntime {
                 recordUpdatedAt()
                 return remoteAdvanced ? .rebound : .busy
             } catch {
-                guard stillIdle(), case CodexAppServerConnectionError.appServer(let response) = error,
+                guard stillWatching(), case CodexAppServerConnectionError.appServer(let response) = error,
                       response.code == -32600,
                       SessionStore.isCodexActiveWriterConflict(error.localizedDescription) else { throw error }
                 return .desktop
@@ -141,7 +157,7 @@ extension CodexAppServerSessionRuntime {
                     recordUpdatedAt()
                     return .rebound
                 } catch {
-                    guard stillIdle(), case CodexAppServerConnectionError.appServer(let response) = error,
+                    guard stillWatching(), case CodexAppServerConnectionError.appServer(let response) = error,
                           response.code == -32600,
                           SessionStore.isCodexActiveWriterConflict(error.localizedDescription) else { throw error }
                     return .desktop
@@ -167,6 +183,7 @@ extension CodexAppServerSessionRuntime {
               threadsResumedOnConnection.contains(id) || pendingIdleUnsubscribes.contains(id) else { return .busy }
 
         // 从这里开始，页面取消也应让退订走完，避免迟到的 unsubscribe 覆盖下一次发送的 resume。
+        idleWriterObservedAt[id] = observedAt
         threadsResumedOnConnection.remove(id)
         let task = Task {
             defer { idleWriterReleases[id] = nil }
