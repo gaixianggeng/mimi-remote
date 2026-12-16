@@ -280,6 +280,9 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		if !scopeOK || scope.id != thread.scopeID {
 			return fmt.Errorf("%s.cwd 必须匹配已授权 thread 的工作区", method)
 		}
+		if validated.releaseWriterWhenIdle && gatewayThreadRejectsWrites(thread) {
+			return fmt.Errorf("%s 不能用于只读会话", gatewayReleaseWriterWhenIdleParam)
+		}
 		if err := p.rememberPendingThreadResponseWithManagedUse(frame.ID, method, cwd, scope.id, validated.pendingManagedWorktreePath); err != nil {
 			return err
 		}
@@ -933,6 +936,11 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayReviewStartParams(params)
 	case "thread/start", "thread/resume", "thread/fork":
 		sanitized = sanitizedGatewayThreadParams(runtimeID, method, params)
+		if validated.releaseWriterWhenIdle {
+			// Only shorten the final subscriber's idle grace period for this load.
+			// Never forward client-supplied Codex configuration.
+			sanitized["config"] = map[string]any{"thread_unload_delay_secs": 0}
+		}
 	case "thread/takeover":
 		// 历史另走分页接口，接管响应只需要 thread 本体。
 		sanitized = copyGatewayParams(params, "threadId", "cwd")

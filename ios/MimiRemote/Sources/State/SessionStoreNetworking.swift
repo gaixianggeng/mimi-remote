@@ -100,6 +100,7 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
 }
 
 protocol SessionStoreAPIClient: FileImageReading {
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)?
     func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
@@ -203,6 +204,8 @@ protocol SessionStoreAPIClient: FileImageReading {
 }
 
 extension SessionStoreAPIClient {
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? { nil }
+
     func prepareForegroundRuntime() async throws -> String? { nil }
 
     /// 默认实现只服务单一 Runtime 的客户端与测试替身：没有路由表可写，也不声称知道 runtime。

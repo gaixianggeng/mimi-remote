@@ -134,7 +134,11 @@ extension SessionStore {
         networkSuspendedSessionID = nil
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
-        clearAllWriterConflictForkState()
+        let queues = desktopQueues
+        desktopQueues.removeAll()
+        if !clearData {
+            restoreDesktopQueues(queues, from: appStore.activeHostScope)
+        }
         if clearData {
             stopNativeHarnessHostEvents()
             stopNativeHarnessDirectory()
@@ -791,6 +795,7 @@ extension SessionStore {
         networkSuspendedSessionID = nil
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中
         // 未确认的本地发送标记为失败，不能误写到新主机的同名 session。
+        let previousQueues = desktopQueues
         disconnectWebSocket()
         if didChange {
             let activeProfileID = appStore.activeHostScope.profileID
@@ -822,6 +827,10 @@ extension SessionStore {
             if appServerModelRefreshLease?.hostScope == previousHostScope {
                 appServerModelRefreshLease = nil
             }
+        }
+        if didChange || appStore.activeHostScope != previousHostScope {
+            desktopQueues.removeAll()
+            restoreDesktopQueues(previousQueues, from: previousHostScope)
         }
         setErrorMessage(nil)
         setStatusMessage(nil)
