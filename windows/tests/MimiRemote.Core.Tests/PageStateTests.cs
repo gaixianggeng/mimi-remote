@@ -71,5 +71,5 @@ public sealed class PageStateTests
     [InlineData(false, true, true)]
     [InlineData(false, false, true)]
     public void 登录后台启动只适用于已安装客户端(bool background, bool installed, bool expected) =>
-        Assert.Equal(expected, ClientStartup.ShouldLaunch(background, installed));
+        Assert.Equal(expected, new ClientStartup(background, false).ShouldLaunch(installed, legacyTrayExists: false));
 }

@@ -56,7 +56,7 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
             if (!channel.TryGetProperty("enabled", out var enabled) || enabled.ValueKind != JsonValueKind.True) { continue; }
             var runtime = DesktopSessionParsing.ReadText(channel, "runtime_id");
             if (runtime.Length == 0) { runtime = DesktopSessionParsing.ReadText(channel, "id"); }
-            if (runtime is "codex" or "claude" || runtime == "deepseek" && DesktopSessionParsing.ReadText(channel, "protocol") == "harness_native_v1")
+            if (runtime is "codex" or "claude" or "agy" || runtime == "deepseek" && DesktopSessionParsing.ReadText(channel, "protocol") == "harness_native_v1")
             {
                 runtimes.Add(runtime);
             }
@@ -92,7 +92,7 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
             if (!result.TryGetProperty("value", out var value)) { throw new InvalidDataException("DeepSeek 会话目录缺失。"); }
             return DesktopSessionParsing.HarnessPage(value);
         }
-        if (runtime is not ("codex" or "claude")) { throw new ArgumentException("未知的会话渠道。", nameof(runtime)); }
+        if (runtime is not ("codex" or "claude" or "agy")) { throw new ArgumentException("未知的会话渠道。", nameof(runtime)); }
         var credential = await ClaimAsync(token).ConfigureAwait(false);
         var address = new UriBuilder(endpoint) { Scheme = "ws", Path = "/api/app-server/ws", Query = "runtime=" + runtime }.Uri;
         await using var channel = await connect(address, credential, token).ConfigureAwait(false);
@@ -105,6 +105,8 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
         var sessions = new Dictionary<string, DesktopSession>(StringComparer.Ordinal);
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
+        string? warning = null;
+        var retried = false;
         for (var index = 0; index < Math.Max(1, pageBudget); index++)
         {
             var parameters = new Dictionary<string, object>
@@ -123,10 +125,33 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
             var page = DesktopSessionParsing.ThreadPage(result, runtime);
             foreach (var row in page.Sessions) { sessions.TryAdd(row.Key, row); }
             cursor = DesktopSessionParsing.ReadText(result, "nextCursor");
-            if (cursor.Length == 0) { return new DesktopSessionPage(sessions.Values.ToArray(), false); }
+            if (runtime == "agy")
+            {
+                var hasMeta = result.TryGetProperty("listMeta", out var meta) && meta.ValueKind == JsonValueKind.Object;
+                var disposition = DesktopSessionParsing.ReadText(meta, "pageDisposition");
+                if (disposition == "same_page_retry")
+                {
+                    // 归属待确认时，仅在原连接重试当前页一次，不消耗下一页预算。
+                    if (cursor.Length == 0 || retried)
+                    {
+                        return new DesktopSessionPage(sessions.Values.ToArray(), false, "部分会话仍在确认项目归属，请稍后刷新。");
+                    }
+                    retried = true;
+                    index--;
+                    continue;
+                }
+                retried = false;
+                if (!hasMeta || !meta.TryGetProperty("schemaVersion", out var schema) || schema.ValueKind != JsonValueKind.Number
+                    || !schema.TryGetInt32(out var version) || version != 1 || !meta.TryGetProperty("complete", out var complete)
+                    || complete.ValueKind != JsonValueKind.True || disposition != "advance")
+                {
+                    warning = "列表可能不完整，请稍后刷新。";
+                }
+            }
+            if (cursor.Length == 0) { return new DesktopSessionPage(sessions.Values.ToArray(), false, warning); }
             if (!cursors.Add(cursor)) { throw new InvalidDataException("会话目录返回重复游标，请稍后刷新。"); }
         }
-        return new DesktopSessionPage(sessions.Values.ToArray(), true);
+        return new DesktopSessionPage(sessions.Values.ToArray(), true, warning);
     }
 
     public void Dispose()

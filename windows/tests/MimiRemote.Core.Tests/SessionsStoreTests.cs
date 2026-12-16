@@ -162,6 +162,44 @@ public sealed class SessionsStoreTests
         Assert.Equal(movedEarlierRow ? 1 : 2, store.Sessions.Count);
     }
 
+    [Fact]
+    public async Task 先展示快渠道且收窄后迟到的会话无法回填()
+    {
+        var slow = new TaskCompletionSource<DesktopSessionPage>();
+        var calls = new List<string>();
+        using var store = new SessionsStore(new Source(["codex", "claude", "agy"], (id, _, _, _) =>
+        {
+            calls.Add(id);
+            return id == "claude" ? slow.Task : Task.FromResult(new DesktopSessionPage([Row(id, "1")], false));
+        }));
+        store.SetAllowed(new HashSet<string> { "codex", "claude" });
+        var previous = store.RefreshAsync();
+        Assert.Equal("codex", Assert.Single(store.Sessions).Runtime);
+        Assert.Equal(["codex", "claude"], calls);
+        store.SetAllowed(new HashSet<string> { "agy" });
+        Assert.Empty(store.Sessions);
+        await store.RefreshAsync();
+        slow.SetResult(new([Row("claude", "old")], false));
+        await previous;
+        Assert.Equal("agy", Assert.Single(store.Sessions).Runtime);
+        Assert.Equal(["agy"], store.Catalog!.Runtimes);
+        store.SetAllowed(null);
+        await store.RefreshAsync();
+        Assert.Equal(3, store.Sessions.Count);
+    }
+
+    [Fact]
+    public async Task 不完整的目录保留历史记录并提示()
+    {
+        var page = new DesktopSessionPage([Row("agy", "first")], false);
+        using var store = new SessionsStore(new Source(["agy"], (_, _, _, _) => Task.FromResult(page)));
+        await store.RefreshAsync();
+        page = new([Row("agy", "second")], false, "列表暂不完整");
+        await store.RefreshAsync();
+        Assert.Equal(2, store.Sessions.Count);
+        Assert.Equal("列表暂不完整", store.RuntimeFailures["agy"]);
+    }
+
     private static DesktopSession Row(string runtime, string id) =>
         new(runtime, id, id, "repo", @"C:\repo", DateTimeOffset.UnixEpoch, SessionActivity.Idle);
 

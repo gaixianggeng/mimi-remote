@@ -40,11 +40,6 @@ public class PageState : ObservableObject
     }
 }
 
-public static class ClientStartup
-{
-    public static bool ShouldLaunch(bool background, bool installed) => !background || installed;
-}
-
 public sealed record ClientBuild(string Display, Version? Release)
 {
     public bool CanCheckUpdates => Release is not null;

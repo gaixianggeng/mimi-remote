@@ -50,7 +50,14 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             var scale = Root.XamlRoot.RasterizationScale;
             var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-            AppWindow.Resize(new Windows.Graphics.SizeInt32(Math.Min((int)(1040 * scale), area.Width - 48), Math.Min((int)(760 * scale), area.Height - 48)));
+            var size = (Width: 1040, Height: 760);
+#if DEBUG
+            if (context.Preview && Environment.GetCommandLineArgs().Contains("--debug-compact", StringComparer.Ordinal))
+            {
+                size = (640, 560);
+            }
+#endif
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(Math.Min((int)(size.Width * scale), area.Width - 48), Math.Min((int)(size.Height * scale), area.Height - 48)));
             SetMinimumSize(scale);
         };
         Root.SizeChanged += (_, _) =>
@@ -68,6 +75,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 : args.Contains("--debug-light", StringComparer.Ordinal) ? ElementTheme.Light : ElementTheme.Default;
         }
 #endif
+        InitializeWorkspace();
         context.Confirm = ConfirmAsync;
         context.Navigate = ShowPage;
         context.NavigateRoute = ShowPage;
@@ -147,7 +155,9 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void ApplyGateToNavigation(OnboardingGateState state)
     {
-        foreach (var item in Navigation.MenuItems.OfType<NavigationViewItem>())
+        SetupItem.Visibility = state == OnboardingGateState.Confirmed ? Visibility.Collapsed : Visibility.Visible;
+        ServiceItem.IsEnabled = state == OnboardingGateState.Confirmed;
+        foreach (var item in NavigationItems)
         {
             if (item.Tag is string tag)
             {
@@ -159,6 +169,9 @@ public sealed partial class MainWindow : Window, IDisposable
             GateBanner.IsOpen = false;
             return;
         }
+        ClosePair();
+        PairReturn.IsOpen = false;
+        context.Workspace.Reset();
         GateBanner.Severity = state == OnboardingGateState.RecoveryLocked
             ? InfoBarSeverity.Error
             : InfoBarSeverity.Warning;
@@ -216,6 +229,12 @@ public sealed partial class MainWindow : Window, IDisposable
         var state = await context.RefreshGateAsync(gateRefreshCts.Token);
         if (!disposed && request == activationRequest)
         {
+            if (!pairRequested && state == OnboardingGateState.Confirmed && ContentFrame.Content is not null)
+            {
+                AppWindow.Show();
+                Activate();
+                return;
+            }
             ShowPage(OnboardingNavigationGate.ResolveActivationRoute(state, pairRequested), show: true);
         }
     }
@@ -226,7 +245,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public void ShowPage(Type type)
     {
-        var route = RouteByPageType.GetValueOrDefault(type, OnboardingNavigationGate.RouteSessions);
+        var route = RouteByPageType.GetValueOrDefault(type, OnboardingNavigationGate.RouteOverview);
         ShowPage(route, show: true);
     }
 
@@ -239,14 +258,26 @@ public sealed partial class MainWindow : Window, IDisposable
             AppWindow.Show();
             Activate();
         }
-        var item = Navigation.MenuItems.OfType<NavigationViewItem>().First(entry => string.Equals((string)entry.Tag, allowedRoute, StringComparison.Ordinal));
-        if (!ReferenceEquals(Navigation.SelectedItem, item))
+        if (type == typeof(PairingPage))
         {
-            Navigation.SelectedItem = item;
+            if (ContentFrame.Content is null) { ContentFrame.Navigate(typeof(OverviewPage)); }
+            OpenPair();
+            return;
         }
-        else if (ContentFrame.CurrentSourcePageType != type)
+        if (PairOpen)
         {
-            ContentFrame.Navigate(type);
+            var transport = pairing!.ViewModel.Session.SelectedTransport;
+            ClosePair();
+            if (allowedRoute is OnboardingNavigationGate.RouteConnection or OnboardingNavigationGate.RouteAssistants)
+            {
+                returnTransport = transport;
+                PairReturn.IsOpen = true;
+            }
+        }
+        if (ContentFrame.CurrentSourcePageType != type) { ContentFrame.Navigate(type); }
+        if (PairReturn.IsOpen && ContentFrame.Content is ConnectionPage connection && returnTransport is not null)
+        {
+            connection.ShowDetails(returnTransport);
         }
     }
 
@@ -290,16 +321,18 @@ public sealed partial class MainWindow : Window, IDisposable
             pages.Add(page);
         }
         var route = RouteByPageType[args.SourcePageType];
-        var item = Navigation.MenuItems.OfType<NavigationViewItem>().First(entry => string.Equals((string)entry.Tag, route, StringComparison.Ordinal));
+        var item = NavigationItems.First(entry => string.Equals((string)entry.Tag, route, StringComparison.Ordinal));
+        if (route is not (OnboardingNavigationGate.RouteConnection or OnboardingNavigationGate.RouteAssistants)) { PairReturn.IsOpen = false; }
         Navigation.SelectedItem = item;
-        PageTitle.Text = (string)item.Content;
-        ContentColumn.MaxWidth = args.SourcePageType == typeof(SessionsPage) ? 1120 : 906;
+        PageTitle.Text = route == "diagnostics" ? "诊断与日志" : (string)item.Content;
+        ContentColumn.MaxWidth = route is "sessions" or "assistants" or "connection" ? 1120 : 960;
         WindowTitleBar.IsBackButtonEnabled = ContentFrame.CanGoBack;
         UpdateActivity();
     }
 
     private void BackRequested(TitleBar sender, object args)
     {
+        if (DismissPanel()) { return; }
         if (!ContentFrame.CanGoBack)
         {
             return;
@@ -320,10 +353,16 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void UpdateActivity()
     {
-        if (ContentFrame.Content is ClientPage page)
-        {
-            _ = page.Model.SetActiveAsync(active && AppWindow.IsVisible);
-        }
+        if (disposed) { return; }
+        var visible = active && AppWindow.IsVisible;
+        if (!AppWindow.IsVisible && PairOpen && Root.IsLoaded) { ClosePair(); }
+        var page = ContentFrame.Content as ClientPage;
+        var showPage = visible && !PairOpen && page is not null;
+        context.Workspace.SetActivity(showPage && context.GateState == OnboardingGateState.Confirmed
+            ? RouteByPageType.GetValueOrDefault(page!.GetType()) : null);
+        if (page is not null) { _ = page.Model.SetActiveAsync(showPage); }
+        if (pairing is not null) { _ = pairing.Model.SetActiveAsync(visible && PairOpen); }
+        WindowTitleBar.IsBackButtonEnabled = PairOpen || ContentFrame.CanGoBack;
     }
 
     private async Task<bool> ConfirmAsync(string title, string message) => await new ContentDialog
@@ -448,6 +487,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             page.Model.Dispose();
         }
+        pairing?.Model.Dispose();
         tray?.Dispose();
         DisposeNotifications();
         context.Dispose();

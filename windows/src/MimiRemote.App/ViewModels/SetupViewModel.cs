@@ -99,7 +99,7 @@ public sealed class SetupViewModel : ClientPageViewModel
         {
             if (Context.GateState == OnboardingGateState.Confirmed && wizard.CompleteWizard())
             {
-                Context.NavigateRoute(OnboardingNavigationGate.RouteSessions);
+                Context.NavigateRoute(OnboardingNavigationGate.RouteOverview);
             }
         }, () => Context.GateState == OnboardingGateState.Confirmed && wizard.CanCompleteWizard);
         context.GateStateChanged += OnGateStateChanged;

@@ -94,7 +94,7 @@ public static class OnboardingNavigationGate
         state == OnboardingGateState.Confirmed;
 
     public static string HomeRoute(OnboardingGateState state) =>
-        state == OnboardingGateState.Confirmed ? RouteSessions : RouteSetup;
+        state == OnboardingGateState.Confirmed ? RouteOverview : RouteSetup;
 
     public static string ResolveRoute(OnboardingGateState state, string? requestedRoute)
     {
