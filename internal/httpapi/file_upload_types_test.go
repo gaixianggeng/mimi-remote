@@ -124,6 +124,24 @@ func TestFileUploadOfficeResponseMatchesSharedPreviewAndRetry(t *testing.T) {
 	}
 }
 
+const uploadTestWorkbook = `<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+	<sheets><sheet name="本月 &amp; 汇总" sheetId="2" r:id="new"/><sheet name="上月" sheetId="1" r:id="old"/></sheets>
+</workbook>`
+
+const uploadTestSheetLinks = `<Relationships>
+	<Relationship Id="old" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+	<Relationship Id="new" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/>
+</Relationships>`
+
+const uploadTestPresentation = `<p:presentation xmlns:p="urn:presentation" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+	<p:sldIdLst><p:sldId id="257" r:id="second"/><p:sldId id="256" r:id="first"/></p:sldIdLst>
+</p:presentation>`
+
+const uploadTestSlideLinks = `<Relationships>
+	<Relationship Id="first" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+	<Relationship Id="second" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide10.xml"/>
+</Relationships>`
+
 func TestFileUploadArchivePreviews(t *testing.T) {
 	store := newFileUploadStore(t.TempDir())
 	for _, tc := range []struct {
@@ -132,13 +150,19 @@ func TestFileUploadArchivePreviews(t *testing.T) {
 		want  string
 	}{
 		{".xlsx", map[string]string{
-			"xl/sharedStrings.xml":     `<sst><si><r><t>销售</t></r><r><t>额</t></r></si></sst>`,
-			"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c><c r="C1" t="inlineStr"><is><t>元</t></is></c></row></sheetData></worksheet>`,
-		}, "[Sheet 1]\nA1=销售额\tB1=42\tC1=元"},
+			"xl/workbook.xml":            uploadTestWorkbook,
+			"xl/_rels/workbook.xml.rels": uploadTestSheetLinks,
+			"xl/worksheets/sheet2.xml":   `<worksheet><row><c r="A1"><v>78</v></c></row></worksheet>`,
+			"xl/sharedStrings.xml":       `<sst><si><r><t>销售</t></r><r><t>额</t></r></si></sst>`,
+			"xl/worksheets/sheet1.xml":   `<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c><c r="C1" t="inlineStr"><is><t>元</t></is></c></row></sheetData></worksheet>`,
+		}, "[Sheet 1 · 本月 & 汇总]\nA1=78\n[Sheet 2 · 上月]\nA1=销售额\tB1=42\tC1=元"},
 		{".pptx", map[string]string{
-			"ppt/slides/slide10.xml": `<sld><p><t>十</t></p></sld>`,
-			"ppt/slides/slide2.xml":  `<sld><p><t>二</t></p></sld>`,
-		}, "[Slide 2]\n二\n[Slide 10]\n十"},
+			"ppt/presentation.xml":            uploadTestPresentation,
+			"ppt/_rels/presentation.xml.rels": uploadTestSlideLinks,
+			"ppt/slides/slide1.xml":           `<sld><p><t>未引用</t></p></sld>`,
+			"ppt/slides/slide10.xml":          `<sld><p><t>十</t></p></sld>`,
+			"ppt/slides/slide2.xml":           `<sld><p><t>二</t></p></sld>`,
+		}, "[Slide 1]\n十\n[Slide 2]\n二"},
 		{".odt", map[string]string{
 			"mimetype":    uploadArchiveTypes[".odt"],
 			"content.xml": `<office:document-content><text:p>第一<text:span>段</text:span></text:p><text:p>第二段</text:p></office:document-content>`,
@@ -171,12 +195,39 @@ func TestFileUploadDocumentLimitsAndCorruption(t *testing.T) {
 		{"empty.docx", document("")},
 		{"other.docx", uploadTestArchive(t, map[string]string{"readme.md": "hello"})},
 		{"bad.docx", uploadTestArchive(t, map[string]string{"word/document.xml": "<document><p><t>bad</t>"})},
-		{"bad.xlsx", uploadTestArchive(t, map[string]string{"xl/worksheets/sheet1.xml": `<worksheet><c t="s"><v>9</v></c></worksheet>`})},
+		{"bad.xlsx", uploadTestArchive(t, map[string]string{
+			"xl/workbook.xml":            uploadTestWorkbook,
+			"xl/_rels/workbook.xml.rels": uploadTestSheetLinks,
+			"xl/worksheets/sheet2.xml":   `<worksheet><c t="s"><v>9</v></c></worksheet>`})},
 		{"wrong.ods", uploadTestArchive(t, map[string]string{"mimetype": uploadArchiveTypes[".odt"], "content.xml": "<document-content/>"})},
 		{"oversize.docx", document(strings.Repeat("x", maxUploadXMLBytes))},
 	} {
 		if _, _, err := store.put(tc.name, tc.name, bytes.NewReader(tc.data)); !errors.Is(err, errUnsupportedFileUpload) {
 			t.Errorf("expected to reject %s, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestFileUploadPresentationOrderPrecedesTruncation(t *testing.T) {
+	parts := map[string]string{
+		"ppt/presentation.xml":            uploadTestPresentation,
+		"ppt/_rels/presentation.xml.rels": uploadTestSlideLinks,
+		"ppt/slides/slide2.xml":           "<sld><t>" + strings.Repeat("x", fileUploadPreviewBytes) + "</t></sld>",
+		"ppt/slides/slide10.xml":          "<sld><t>开场</t></sld>",
+	}
+	store := newFileUploadStore(t.TempDir())
+	file, _, err := store.put("slides.pptx", "ordered", bytes.NewReader(uploadTestArchive(t, parts)))
+	if err != nil || !strings.HasPrefix(file.PreviewText, "[Slide 1]\n开场\n[Slide 2]\n") || len(file.PreviewText) != fileUploadPreviewBytes {
+		t.Fatalf("opening slide was not preserved: bytes=%d err=%v", len(file.PreviewText), err)
+	}
+	for _, tc := range []struct{ name, links string }{
+		{"external", strings.Replace(uploadTestSlideLinks, `Id="second"`, `Id="second" TargetMode="External"`, 1)},
+		{"missing", strings.Replace(uploadTestSlideLinks, "slide10.xml", "missing.xml", 1)},
+		{"duplicate", strings.Replace(uploadTestSlideLinks, `Id="first"`, `Id="second"`, 1)},
+	} {
+		parts["ppt/_rels/presentation.xml.rels"] = tc.links
+		if _, _, err := store.put("bad.pptx", tc.name, bytes.NewReader(uploadTestArchive(t, parts))); !errors.Is(err, errUnsupportedFileUpload) {
+			t.Fatalf("%s relationship should fail: %v", tc.name, err)
 		}
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -62,28 +61,7 @@ func uploadedArchivePreview(path, ext string) (string, error) {
 		}
 		err = doc.readXML(parts["content.xml"], "document-content", &preview)
 	case ".xlsx", ".pptx":
-		prefix, root, label := "ppt/slides/slide", "sld", "Slide"
-		if ext == ".xlsx" {
-			prefix, root, label = "xl/worksheets/sheet", "worksheet", "Sheet"
-			if shared := parts["xl/sharedStrings.xml"]; shared != nil {
-				if err := doc.readXML(shared, "sst", &preview); err != nil {
-					return "", err
-				}
-			}
-		}
-		for _, number := range uploadPartNumbers(parts, prefix) {
-			part := parts[prefix+strconv.Itoa(number)+".xml"]
-			var page uploadPreview
-			if err := doc.readXML(part, root, &page); err != nil {
-				return "", err
-			}
-			if content := page.text(); content != "" {
-				preview.append(fmt.Sprintf("[%s %d]\n%s\n", label, number, content))
-			}
-			if preview.full {
-				break
-			}
-		}
+		err = doc.readOfficePages(parts, ext, &preview)
 	}
 	return preview.text(), err
 }
@@ -99,22 +77,6 @@ func readUploadMIME(f *zip.File) (string, error) {
 	defer r.Close()
 	data, err := io.ReadAll(io.LimitReader(r, 129))
 	return string(data), err
-}
-
-func uploadPartNumbers(parts map[string]*zip.File, prefix string) []int {
-	var result []int
-	for name := range parts {
-		suffix, ok := strings.CutPrefix(name, prefix)
-		if !ok {
-			continue
-		}
-		number, err := strconv.Atoi(strings.TrimSuffix(suffix, ".xml"))
-		if err == nil && number > 0 && suffix == strconv.Itoa(number)+".xml" {
-			result = append(result, number)
-		}
-	}
-	slices.Sort(result)
-	return result
 }
 
 type uploadPreview struct {
@@ -144,7 +106,8 @@ type uploadDocument struct {
 	shared    []string
 }
 
-func (doc *uploadDocument) readXML(f *zip.File, root string, out *uploadPreview) error {
+// 目录、关系、共享字符串和正文共用同一份解压预算。起止标签的 depth 相同。
+func (doc *uploadDocument) walkXML(f *zip.File, root string, visit func(xml.Token, int) error) error {
 	if f == nil || f.Flags&1 != 0 || f.UncompressedSize64 > uint64(doc.remaining) {
 		return errUnsupportedFileUpload
 	}
@@ -155,9 +118,8 @@ func (doc *uploadDocument) readXML(f *zip.File, root string, out *uploadPreview)
 	defer r.Close()
 	reader := &io.LimitedReader{R: r, N: doc.remaining + 1}
 	decoder := xml.NewDecoder(reader)
-	var depth, paragraphDepth int
-	var seenRoot, sharedCell bool
-	var value strings.Builder
+	var depth int
+	var seenRoot bool
 	for {
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) && seenRoot && depth == 0 && reader.N > 0 {
@@ -179,71 +141,85 @@ func (doc *uploadDocument) readXML(f *zip.File, root string, out *uploadPreview)
 			if depth > 128 {
 				return errUnsupportedFileUpload
 			}
-			// 满额后继续检查本部件的 XML 结构和 CRC，但不再创建额外文本。
-			if out.full {
-				continue
-			}
+		}
+		if err := visit(token, depth); err != nil {
+			return err
+		}
+		if _, ok := token.(xml.EndElement); ok {
+			depth--
+		}
+	}
+}
+
+func (doc *uploadDocument) readXML(f *zip.File, root string, out *uploadPreview) error {
+	var textDepth int
+	var sharedCell bool
+	var value strings.Builder
+	return doc.walkXML(f, root, func(token xml.Token, depth int) error {
+		// 满额后继续检查本部件的 XML 结构和 CRC，但不再创建额外文本。
+		if out.full {
+			return nil
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
 			switch t.Name.Local {
 			case "p", "h":
 				if root == "document-content" {
-					paragraphDepth = depth
+					textDepth = depth
 				}
 			case "tab":
 				out.append("\t")
 			case "br", "line-break":
 				out.append("\n")
 			case "c":
-				sharedCell = false
-				for _, attr := range t.Attr {
-					switch attr.Name.Local {
-					case "t":
-						sharedCell = attr.Value == "s"
-					case "r":
-						out.append(attr.Value + "=")
+				if root == "worksheet" {
+					sharedCell = uploadXMLAttr(t, "t") == "s"
+					if ref := uploadXMLAttr(t, "r"); ref != "" {
+						out.append(ref + "=")
 					}
 				}
 			case "t", "v":
-				var text string
-				if err := decoder.DecodeElement(&text, &t); err != nil {
-					return err
+				if root != "document-content" {
+					textDepth = depth
 				}
-				depth--
+			}
+		case xml.CharData:
+			if textDepth > 0 {
+				if root == "sst" || sharedCell {
+					value.Write(t)
+				} else {
+					out.append(string(t))
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "si":
 				if root == "sst" {
-					value.WriteString(text)
-				} else if sharedCell && t.Name.Local == "v" {
-					index, err := strconv.Atoi(strings.TrimSpace(text))
+					if len(doc.shared) >= maxUploadSharedStrings {
+						return errUnsupportedFileUpload
+					}
+					doc.shared = append(doc.shared, value.String())
+					value.Reset()
+				}
+			case "v":
+				if sharedCell {
+					index, err := strconv.Atoi(strings.TrimSpace(value.String()))
 					if err != nil || index < 0 || index >= len(doc.shared) {
 						return errUnsupportedFileUpload
 					}
 					out.append(doc.shared[index])
-				} else {
-					out.append(text)
+					value.Reset()
 				}
-			}
-		case xml.CharData:
-			if paragraphDepth > 0 && !out.full {
-				out.append(string(t))
-			}
-		case xml.EndElement:
-			depth--
-			if out.full {
-				continue
-			}
-			switch t.Name.Local {
-			case "si":
-				if len(doc.shared) >= maxUploadSharedStrings {
-					return errUnsupportedFileUpload
-				}
-				doc.shared = append(doc.shared, value.String())
-				value.Reset()
 			case "p", "h", "row":
 				out.append("\n")
 			case "c", "tc":
+				sharedCell = false
 				out.append("\t")
 			}
-			if paragraphDepth > depth {
-				paragraphDepth = 0
+			if textDepth == depth {
+				textDepth = 0
 			}
 		}
-	}
+		return nil
+	})
 }
