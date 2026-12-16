@@ -443,11 +443,11 @@ func TestClaudeGatewayForcesBypassPermissionsOff(t *testing.T) {
 			foundSafeValue = true
 		}
 		if value == "CLAUDE_BRIDGE_BYPASS_PERMISSIONS=true" {
-			t.Fatalf("危险 bypass 配置不应进入 bridge：%v", env)
+			t.Fatal("危险 bypass 配置不应进入 bridge")
 		}
 	}
 	if !foundSafeValue {
-		t.Fatalf("Claude bridge 环境必须强制关闭 bypass permissions：%v", env)
+		t.Fatal("Claude bridge 环境必须强制关闭 bypass permissions")
 	}
 }
 
@@ -564,9 +564,7 @@ func TestResolveClaudeBridgeFallsBackToTheBundledCopy(t *testing.T) {
 }
 
 // A bridge that starts but never binds its socket must fail the start and
-// leave the supervisor usable. ensure() holds the supervisor lock across
-// start(), so anything in there that waits on the reaper — which takes the
-// same lock — wedges every later connection, not just this one.
+// leave the supervisor usable for the next connection.
 func TestClaudeBridgeStartTimeoutDoesNotWedgeSupervisor(t *testing.T) {
 	previous := claudeBridgeStartTimeout
 	claudeBridgeStartTimeout = 200 * time.Millisecond
@@ -588,8 +586,8 @@ func TestClaudeBridgeStartTimeoutDoesNotWedgeSupervisor(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("bridge 从未监听 socket，ensure 应当失败")
+		if err == nil || !strings.Contains(err.Error(), "未监听本地端点") {
+			t.Fatalf("silent bridge error = %v, want listener timeout", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("ensure 在启动超时后卡死，supervisor 锁没有释放")
@@ -941,7 +939,7 @@ while IFS= read -r line; do
   printf '%%s\n' "$line" >> %q
   case "$line" in
   *'"method":"thread/list"'*)
-    printf '{"jsonrpc":"2.0","id":81,"result":{"data":[{"id":"thr-danger"}]}}\n'
+    printf '{"jsonrpc":"2.0","id":81,"result":{"data":[{"id":"thr-danger"}],"nextCursor":null}}\n'
     ;;
   esac
 done
@@ -1058,6 +1056,7 @@ func TestClaudeBridgeProbeRefreshesCheapResultWhenStale(t *testing.T) {
 		Enabled:   true,
 		BridgeBin: bridgePath,
 	}}}
+	configureTestClaudeCLI(t, &router.cfg.Claude)
 	first := router.refreshClaudeBridgeProbe(false)
 	if first.Healthy || first.Status != "missing_command" {
 		t.Fatalf("缺失 bridge 应标记为不可用：%+v", first)
@@ -1660,7 +1659,7 @@ func TestAppServerGatewayAuthorizesThreadIDsFromThreadListResponse(t *testing.T)
 			return
 		}
 		response := fmt.Sprintf(
-			`{"id":%s,"result":{"data":[{"id":"thread-authorized","cwd":%q}]}}`,
+			`{"id":%s,"result":{"data":[{"id":"thread-authorized","cwd":%q}],"nextCursor":null}}`,
 			string(*frame.ID),
 			projectDir,
 		)
@@ -2826,7 +2825,7 @@ func TestAppServerGatewayObservesThreadResponseOnlyWithPendingRequest(t *testing
 		allowedThreads:        map[string]appServerGatewayAllowedThread{},
 	}
 	payload := []byte(fmt.Sprintf(
-		`{"id":42,"result":{"data":[{"id":"thread-pending","cwd":%q}]}}`,
+		`{"id":42,"result":{"data":[{"id":"thread-pending","cwd":%q}],"nextCursor":null}}`,
 		projectDir,
 	))
 
@@ -2883,7 +2882,7 @@ func respondToThreadListAuthorization(t *testing.T, conn *websocket.Conn, payloa
 		return
 	}
 	response := fmt.Sprintf(
-		`{"id":%s,"result":{"data":[{"id":%q,"cwd":%q}]}}`,
+		`{"id":%s,"result":{"data":[{"id":%q,"cwd":%q}],"nextCursor":null}}`,
 		string(*frame.ID),
 		threadID,
 		projectDir,
@@ -2931,6 +2930,7 @@ func buildAppServerGatewayFixture(t *testing.T, upstreamURL string, customize fu
 	if customize != nil {
 		customize(&cfg)
 	}
+	configureTestClaudeCLI(t, &cfg.Claude)
 	handler, router := NewRouterWithInstallationIDAndOptions(cfg, registry, checker, "test", "", RouterOptions{
 		AppServerSSH: directWSTestTransport{upstreamURL: upstreamURL},
 	})

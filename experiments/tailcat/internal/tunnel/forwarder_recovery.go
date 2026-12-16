@@ -75,25 +75,62 @@ func (f *Forwarder) checkActiveClient() {
 	}
 	// 服务端重启可能让已建立的 WebSocket 永久等待。探测隧道本身，
 	// 不把业务响应慢当成故障；没有活动连接时也不产生后台流量。
-	ctx, cancel := context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-	_, err := client.transport.DiscoPing(ctx)
-	cancel()
-	if err != nil && f.ctx.Err() == nil {
-		// 单次 DISCO 丢包不能销毁仍承载业务流的引擎。第二次限时探测也失败，
-		// 才把错误视为引擎失效并关闭属于这一代的活动连接。
-		ctx, cancel = context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-		_, err = client.transport.DiscoPing(ctx)
-		cancel()
-		if err != nil && f.ctx.Err() == nil {
-			_, _ = f.recoverClient(f.ctx, client)
-		}
+	if _, err := probeClientWithRetry(f.ctx, client, forwarderAttemptTimeout); err != nil && f.ctx.Err() == nil {
+		_, _ = f.recoverClient(f.ctx, client)
 	}
 }
 
-func (f *Forwarder) confirmClientAlive(ctx context.Context, client *forwarderClient) error {
-	probeContext, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
+func probeClientWithRetry(ctx context.Context, client *forwarderClient, timeout time.Duration) (*ipnstate.PingResult, error) {
+	// 一次 DISCO 丢包不能证明引擎失效。复用同一引擎确认，两个探测都受调用方总预算限制。
+	probe := func() (*ipnstate.PingResult, error) {
+		probeContext, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return client.transport.DiscoPing(probeContext)
+	}
+	result, err := probe()
+	if err != nil && ctx.Err() == nil {
+		return probe()
+	}
+	return result, err
+}
+
+// 首个探测在整个拨号探测窗口内都能接收慢响应。若它提前失败或半程仍未响应，
+// 在同一窗口补发一次；任一探测成功即可保留现有连接。
+func confirmClientAlive(ctx context.Context, client *forwarderClient) error {
+	ctx, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
 	defer cancel()
-	_, err := client.transport.DiscoPing(probeContext)
+	results := make(chan error, 2)
+	probe := func() {
+		_, err := client.transport.DiscoPing(ctx)
+		results <- err
+	}
+	go probe()
+	retryTimer := time.NewTimer(forwarderAttemptTimeout / 2)
+	defer retryTimer.Stop()
+	remaining := 2
+	select {
+	case err := <-results:
+		if err == nil {
+			return nil
+		}
+		remaining--
+	case <-retryTimer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	go probe()
+	var err error
+	for range remaining {
+		select {
+		case err = <-results:
+			if err == nil {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return err
 }
 

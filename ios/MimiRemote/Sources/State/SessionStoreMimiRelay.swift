@@ -214,29 +214,39 @@ extension SessionStore {
             controller.selectRelayService(.mimi, profileID: context.profile.id)
             mimiRelay.profileID = context.profile.id
             let operationID = UUID()
+            // 同步分配并持久化 requestID：即使任务尚未调度就被 cancelMimiRelay() 取消，
+            // 清理也能立刻移除旧 ID，防止旧任务在取消后写入 ID 被新任务复用并互相回滚（#1200）。
+            let requestID = controller.relayActivationRequestID(profileID: context.profile.id)
             mimiRelay.operationID = operationID
             isActivatingMimiRelay = true
             mimiRelayNotice = L10n.text("ui.relay_activating")
             mimiRelay.task = Task { @MainActor in
                 defer { finishMimiRelay(operationID) }
-                let requestID = controller.relayActivationRequestID(profileID: context.profile.id)
                 // 回滚也会终止操作，包括传输失败；迟到的清理只能移除自己的编号。
                 defer { controller.clearRelayActivationRequest(profileID: context.profile.id, matching: requestID) }
+                guard !Task.isCancelled else { return }
+                var didRequestActivation = false
                 do {
                     if context.profile.connectionRoute == .customTailcat {
                         try await controller.preserveFreeRoute(appStore: appStore)
                     }
-                    let link = try await context.requestRelayActivation(requestID: requestID, appStore: appStore)
+                    let link = try await context.requestRelayActivation(requestID: requestID, appStore: appStore) {
+                        didRequestActivation = true
+                    }
                     guard let url = URL(string: link.pairURL) else { throw AgentAPIError.invalidResponse }
                     _ = try await applyManagedPairingURL(url, upgrading: context)
                     guard appStore.activeConnectionProfileID == context.profile.id, !Task.isCancelled else { return }
                     mimiRelayNotice = L10n.text("ui.relay_enabled")
                     _ = await refreshAfterConnectionCommit(maxWait: 10)
                 } catch is CancellationError {
-                    await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    if didRequestActivation {
+                        await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    }
                     return
                 } catch {
-                    await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    if didRequestActivation {
+                        await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    }
                     guard context.isCurrent(in: appStore), !Task.isCancelled else { return }
                     if appStore.acceptsCredentialInvalidation(error) {
                         appStore.markCredentialsInvalid()
@@ -247,7 +257,9 @@ extension SessionStore {
                         // 留着选择，每次回前台都会再失败并再切一次；用户可以随时点启用重试。
                         abandonMimiSelection(profileID: context.profile.id, controller: controller)
                     }
-                    mimiRelayNotice = L10n.format("ui.relay_activation_failed", error.localizedDescription)
+                    // 接口回执异常使用可操作的提示，配对和中转的业务拒绝保留具体原因。
+                    let reason = Self.mimiRelayActivationFailureReason(error)
+                    mimiRelayNotice = L10n.format("ui.relay_activation_failed", reason)
                     // 免费节点身份没有改变；启用失败时重新验证原连接，不要求用户重新扫码。
                     if context.profile.connectionRoute == .customTailcat {
                         _ = await controller.recoverRouteFromForeground(appStore: appStore)
@@ -256,6 +268,19 @@ extension SessionStore {
                 }
             }
         } catch { mimiRelayNotice = error.localizedDescription }
+    }
+
+    static func mimiRelayActivationFailureReason(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            guard urlError.code != .cancelled else {
+                return L10n.text("ui.managed_devices_pairing_network_error")
+            }
+            return UserFacingError(urlError).message
+        }
+        if error is AgentAPIError {
+            return UserFacingError(error).message
+        }
+        return error.localizedDescription
     }
 
     private func useFreeConnectionAfterRelayFailure() {

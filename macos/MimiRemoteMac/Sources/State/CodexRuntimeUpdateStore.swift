@@ -19,6 +19,12 @@ struct CodexRuntimeVersions: Decodable, Equatable, Sendable {
 
     // 旧版 agentd 不返回 feature_mismatch；nil 表示没有已知的连接设置冲突。
     var needsRecovery: Bool { updateAvailable || featureMismatch == true }
+    var versionsMatch: Bool { installedVersion == runningVersion }
+
+    var recoveryAction: String? {
+        if updateAvailable { return "切换到 \(installedVersion)" }
+        return featureMismatch == true ? "修复连接" : nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case installedVersion = "installed_version"
@@ -63,6 +69,8 @@ final class CodexRuntimeUpdateStore {
             notice = nil
             updateFailed = false
         } catch {
+            versions = nil
+            notice = nil
             self.error = error.localizedDescription
         }
     }
@@ -79,7 +87,7 @@ final class CodexRuntimeUpdateStore {
         do {
             let result = try await agent.updateCodexRuntime(restart)
             // 修复结果必须同时清除版本和连接设置异常，不能把命令退出或旧快照当成成功。
-            guard result.installedVersion == result.runningVersion, !result.updateAvailable else {
+            guard result.versionsMatch, !result.updateAvailable else {
                 throw AgentClientError.commandFailed("Codex 尚未完成版本切换，请刷新状态后重试。")
             }
             // 已确认的连接设置冲突必须由新版后台显式报告为 false；旧响应缺字段不能证明修复成功。

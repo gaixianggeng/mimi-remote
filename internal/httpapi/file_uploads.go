@@ -30,47 +30,11 @@ const (
 	fileUploadPartialPrefix            = ".partial-"
 	fileUploadIDBytes                  = 16
 	fileUploadMaxFilenameBytes         = 255
-	fileUploadSampleBytes              = 8 << 10
 	fileUploadMaxEntries               = 128
 	fileUploadPartialMaxAge            = time.Hour
 	fileUploadTTL                      = 7 * 24 * time.Hour
 	fileUploadStoreMaxBytes      int64 = 512 << 20
 )
-
-var fileUploadTextExtensions = map[string]struct{}{
-	".c":        {},
-	".cc":       {},
-	".cpp":      {},
-	".css":      {},
-	".csv":      {},
-	".go":       {},
-	".h":        {},
-	".hpp":      {},
-	".html":     {},
-	".java":     {},
-	".js":       {},
-	".json":     {},
-	".jsx":      {},
-	".kt":       {},
-	".kts":      {},
-	".md":       {},
-	".markdown": {},
-	".php":      {},
-	".py":       {},
-	".rb":       {},
-	".rs":       {},
-	".sh":       {},
-	".sql":      {},
-	".swift":    {},
-	".toml":     {},
-	".ts":       {},
-	".tsx":      {},
-	".txt":      {},
-	".xml":      {},
-	".yaml":     {},
-	".yml":      {},
-	".zsh":      {},
-}
 
 type fileUploadStore struct {
 	root string
@@ -101,9 +65,10 @@ type fileUploadResponse struct {
 	CreatedAt    time.Time `json:"created_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
 	DownloadPath string    `json:"download_path"`
+	PreviewText  string    `json:"preview_text,omitempty"`
 }
 
-func (m fileUploadMetadata) response() fileUploadResponse {
+func (m fileUploadMetadata) response(preview string) fileUploadResponse {
 	return fileUploadResponse{
 		ID:           m.ID,
 		Name:         m.Name,
@@ -113,6 +78,7 @@ func (m fileUploadMetadata) response() fileUploadResponse {
 		CreatedAt:    m.CreatedAt,
 		ExpiresAt:    m.ExpiresAt,
 		DownloadPath: m.DownloadPath,
+		PreviewText:  preview,
 	}
 }
 
@@ -210,7 +176,7 @@ func (r *Router) createFileUpload(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	metadata, existing, err := r.fileUploads.put(name, idempotencyKey, req.Body)
+	response, existing, err := r.fileUploads.put(name, idempotencyKey, req.Body)
 	if err != nil {
 		var maxBytesError *http.MaxBytesError
 		switch {
@@ -229,7 +195,7 @@ func (r *Router) createFileUpload(w http.ResponseWriter, req *http.Request) {
 	if existing {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, metadata.response())
+	writeJSON(w, status, response)
 }
 
 func (r *Router) downloadFileUpload(w http.ResponseWriter, id string) {
@@ -264,36 +230,36 @@ var (
 	errFileUploadConflict    = errors.New("idempotency key conflict")
 )
 
-func (s *fileUploadStore) put(name string, idempotencyKey string, body io.Reader) (fileUploadMetadata, bool, error) {
+func (s *fileUploadStore) put(name string, idempotencyKey string, body io.Reader) (fileUploadResponse, bool, error) {
 	staged, err := s.stage(body)
 	if err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 	defer os.RemoveAll(staged.partialDir)
 
-	contentType, err := validateUploadedFile(name, staged.content)
+	contentType, preview, err := inspectUploadedFile(name, staged.content)
 	if err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UTC()
 	if err := s.ensureRootLocked(); err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 	s.pruneLocked(now)
 
 	if existing, ok := s.findByIdempotencyKeyLocked(idempotencyKey); ok {
-		if existing.SHA256 != staged.sha256 {
-			return fileUploadMetadata{}, false, errFileUploadConflict
+		if existing.SHA256 != staged.sha256 || (preview != "" && existing.ContentType != contentType) {
+			return fileUploadResponse{}, false, errFileUploadConflict
 		}
-		return existing, true, nil
+		return existing.response(preview), true, nil
 	}
 
 	id, err := randomFileUploadID()
 	if err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 	createdAt := now
 	metadata := fileUploadMetadata{
@@ -308,14 +274,14 @@ func (s *fileUploadStore) put(name string, idempotencyKey string, body io.Reader
 		DownloadPath:   fileUploadDownloadPathPrefix + id,
 	}
 	if err := writeFileUploadMetadata(staged.partialDir, metadata); err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 	finalDir := filepath.Join(s.root, id)
 	if err := os.Rename(staged.partialDir, finalDir); err != nil {
-		return fileUploadMetadata{}, false, err
+		return fileUploadResponse{}, false, err
 	}
 	s.enforceLimitsLocked(now)
-	return metadata, false, nil
+	return metadata.response(preview), false, nil
 }
 
 func (s *fileUploadStore) stage(body io.Reader) (stagedFileUpload, error) {
@@ -514,48 +480,6 @@ func readFileUploadMetadata(dir string) (fileUploadMetadata, error) {
 		return fileUploadMetadata{}, errors.New("file upload directory mismatch")
 	}
 	return metadata, nil
-}
-
-func validateUploadedFile(name string, path string) (string, error) {
-	extension := strings.ToLower(filepath.Ext(name))
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	sample := make([]byte, fileUploadSampleBytes)
-	n, readErr := io.ReadFull(file, sample)
-	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		return "", readErr
-	}
-	sample = sample[:n]
-
-	if extension == ".pdf" {
-		if len(sample) < 5 || string(sample[:5]) != "%PDF-" {
-			return "", fmt.Errorf("%w：PDF 文件头无效", errUnsupportedFileUpload)
-		}
-		return "application/pdf", nil
-	}
-	if _, ok := fileUploadTextExtensions[extension]; !ok {
-		return "", fmt.Errorf("%w：仅支持 PDF、文本和常见源码文件", errUnsupportedFileUpload)
-	}
-	if strings.IndexByte(string(sample), 0) >= 0 || !utf8.Valid(sample) {
-		return "", fmt.Errorf("%w：文本文件包含二进制内容或不是 UTF-8", errUnsupportedFileUpload)
-	}
-	switch extension {
-	case ".json":
-		return "application/json", nil
-	case ".csv":
-		return "text/csv", nil
-	case ".html":
-		return "text/html", nil
-	case ".css":
-		return "text/css", nil
-	case ".xml":
-		return "application/xml", nil
-	default:
-		return "text/plain; charset=utf-8", nil
-	}
 }
 
 func decodeFileUploadName(encoded string) (string, error) {

@@ -29,7 +29,9 @@ macOS 的 `~/Library/Application Support/mimi-remote/config.json` 与 Linux 的�
 }
 ```
 
-agentd 直接连接标准 control socket。Mac App 安装版启动服务前自动登记登录用户的 launchd 前门；由它持有标准 socket，并在 Aqua 环境启动独立的 Codex backend。前门未就绪时 agentd 只报告 Codex 不可用，不自行争夺标准 socket。Linux 的 socket 缺失时仍由 agentd 优先通过独立 user-systemd scope 启动 resident；macOS Homebrew 版沿用已登录用户的 Aqua 启动方式。三种方式都把 open-file soft limit 提到至少 8192；agentd 重启不终止 resident。本机终端通过 `codex --remote unix://` 接入同一个后端；普通 `codex` 仍会启动自己的本地运行时。
+agentd 直接连接标准 control socket。Mac App 安装版启动服务前自动登记登录用户的 launchd 前门；由它持有标准 socket，并在 Aqua 环境启动独立的 Codex backend。前门未就绪时 agentd 只报告 Codex 不可用，不自行争夺标准 socket。Linux 的 socket 缺失时仍由 agentd 优先通过独立 user-systemd scope 启动 resident；macOS Homebrew 版沿用已登录用户的 Aqua 启动方式。三种方式都把 open-file soft limit 提到至少 8192；agentd 重启不终止 resident。在共享同一公共 `CODEX_HOME`（默认 `~/.codex`）的前提下，Codex `0.157+` 的终端接入分为三种情况：显式执行 `codex --remote unix://` 会直接按指定端点连接；普通终端 `codex` 符合隐式复用条件时（例如未传 `--no-daemon`、`--profile`，且未设置 `CODEX_EXEC_SERVER_URL`），会尝试连接已运行的标准 control socket，即使关闭 `daemon_auto_start` 也会优先复用已有服务；默认开启的 `daemon_auto_start` 控制的是标准 socket 尚未运行且满足隐式自动启动条件时，普通 `codex` 是否主动启动后台服务（传入 `--no-daemon` 等不满足隐式复用条件时既不复用也不自动启动）。
+
+Linux 上新版 Codex `app-server --listen unix://` 会把 `$CODEX_HOME/app-server-control/app-server-control.sock` 创建为指向真实 `/tmp/codex-daemon-<uid>/<hash>` 的符号链接（不受 `TMPDIR` 影响）。由于 resident 与本机终端都运行在真实 `/tmp` 命名空间内，为避免 `mimi-remote.service` 的 `PrivateTmp=true` 让该符号链接在 agentd 沙箱中悬空，unit 模板在保留 `PrivateTmp=true` 的同时声明了服务专属 `RuntimeDirectory=mimi-remote`（`0700`、`RuntimeDirectoryPreserve=no`）与 `Environment=MIMI_SHARED_CODEX_UNSAFE_MARKER=%t/mimi-remote/codex-daemon.unsafe`，并配合 `ExecStartPre=-+`（先清理暂存路径与旧标记，再校验 `/tmp/codex-daemon-%U` 不是符号链接、确为当前用户所有的 `0700` 目录，缺失时创建；仅校验通过才创建 `%t/mimi-remote/codex-daemon` 暂存链接，异常时清除暂存路径、记录告警并写服务专属 `.unsafe` 标记而不阻断核心服务启动）与 `BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U`（暂存链接缺失时跳过挂载）。`agentd` 自身在连接本机共享 socket 与处理 `/api/local/preflight` 时还会只读校验该服务专属标记（仅 systemd unit 注入，不影响前台进程）、`/tmp/codex-daemon-<uid>` 与符号链接目标目录，发现异常时仅标记本机共享 Codex 不可用并记录日志，不影响 Claude Code 或远端 SSH Codex。已安装用户执行 `bash ./scripts/install-linux.sh upgrade` 即可自动替换 unit 并生效。
 
 ### macOS Mac App 前门
 
@@ -194,9 +196,9 @@ Mac App 安装版的 Codex backend 由前门启动。launchd 先启动 Mimi Remo
 
 ### Codex CLI 升级后切换共享后台
 
-更新 CLI 只替换已安装程序，运行中的共享后台会继续使用旧版。Mac 菜单栏和概览页会分别检查已安装版本与后台实际握手版本；发现已安装版本较新时显示“Codex 已更新，正在使用旧版”。版本不同不会直接把可用服务标记为故障。
+更新 CLI 后，已启动的共享后台会继续使用原来的版本。在 Mac 的「代理 → Codex → 共享后台」中可以看到「当前运行」的版本。磁盘上的版本不同时，界面另列「已安装」的版本。版本不同不影响当前的可用状态。
 
-界面按 Mimi、Codex 和其他客户端显示共享连接数量。点击“切换到新版”会先询问确认；选择“取消”不执行操作，选择“断开并切换”后自动断开共享连接。运行中的任务可能中断，切换后需检查任务状态；已保存的会话记录会保留。连接数量仅为只读快照，不会阻止用户确认切换。
+有可用更新时，切换按钮会标出目标版本。将指针停在共享连接数量上可以查看各类客户端的数量。请先等待正在运行的任务完成，再点击切换按钮。选择「取消」不会更改后台，选择「断开并切换」后共享连接会短暂断开。正在执行的任务可能中断，已保存的会话记录会保留。
 
 Mimi 保持网关和公共连接入口运行，通过 Codex 的退出信号先停止旧后台。切换期间持有启动锁，确认旧进程退出后才允许启动新版；不使用 SIGKILL，不删除会话目录或 writer 锁。无法确认旧后台身份或退出时停止切换。成功以新后台握手和版本一致为准。
 
@@ -213,7 +215,7 @@ Mimi 保持网关和公共连接入口运行，通过 Codex 的退出信号先�
 "/Applications/Mimi Remote Mac.app/Contents/Resources/agentd" codex-front update --restart
 ```
 
-`update` 不下载或安装 CLI，不降级后台，也不停止 Mimi 网关。配置与已登记的共享目录不一致、旧二进制已不可确认或新版连接失败时会明确报错；先刷新状态或运行诊断，不用强杀或删除 socket 来绕过检查。
+`update` 不下载或安装 CLI，不降级后台，也不停止 Mimi 网关。原可执行文件被替换后，Mimi 通过同一条私有连接核对后台身份、运行版本和共享目录。若无法确认身份、版本或退出状态，请重新检查或运行诊断。不要强杀进程或删除 socket。
 
 ### 一次性修复旧的 Background resident
 

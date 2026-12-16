@@ -16,13 +16,12 @@ func startManagedTestProcess(t *testing.T, name string, args ...string) *Managed
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	process := &ManagedWebSocketProcess{cmd: cmd, waitCh: make(chan error, 1), doneCh: make(chan struct{})}
+	process := &ManagedWebSocketProcess{cmd: cmd, doneCh: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		process.waitErrMu.Lock()
 		process.waitErr = err
 		process.waitErrMu.Unlock()
-		process.waitCh <- err
 		close(process.doneCh)
 	}()
 	t.Cleanup(func() { _ = cmd.Process.Kill() })

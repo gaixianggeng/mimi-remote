@@ -27,6 +27,7 @@ const (
 	claudeRuntimeProbeTimeout   = 4 * time.Second
 	claudeRuntimeQuotaTimeout   = 2 * time.Second
 	claudeRuntimeQuotaHardLimit = 7 * time.Second
+	agyRuntimeProbeTimeout      = runtimebudget.ProbeGenerationTimeout
 )
 
 type runtimeConnectionState string
@@ -40,10 +41,21 @@ const (
 )
 
 type runtimeStatusResponse struct {
-	CheckedAt  *time.Time             `json:"checked_at,omitempty"`
-	Refreshing bool                   `json:"refreshing"`
-	Stale      bool                   `json:"stale"`
-	Runtimes   []runtimeAccountStatus `json:"runtimes"`
+	timelyRows    bool                   // Partial generations contain only observations completed before the deadline.
+	agyGeneration uint64                 // 配对快照生成时的 agy 账户代次，用于感知换代恢复或停用失效。
+	CheckedAt     *time.Time             `json:"checked_at,omitempty"`
+	Refreshing    bool                   `json:"refreshing"`
+	Stale         bool                   `json:"stale"`
+	Runtimes      []runtimeAccountStatus `json:"runtimes"`
+}
+
+type runtimeStatusManualRefreshKey struct{}
+
+func agyRuntimeProbeMode(ctx context.Context) agyProbeMode {
+	if ctx.Value(runtimeStatusManualRefreshKey{}) == true {
+		return agyProbeManual
+	}
+	return agyProbeCached
 }
 
 type runtimeStatusSnapshotCache struct {
@@ -56,16 +68,21 @@ type runtimeStatusSnapshotCache struct {
 	successTTL  time.Duration
 	failureTTL  time.Duration
 
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	hasResult   bool
-	snapshot    runtimeStatusResponse
-	refreshing  bool
-	refreshGen  uint64
-	refreshDone map[uint64]chan struct{}
-	forceNext   bool
-	closed      bool
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	hasResult         bool
+	snapshot          runtimeStatusResponse
+	refreshing        bool
+	pairingGeneration string // Guarded by mu; identifies both the running probe and its published result.
+	refreshGen        uint64
+	publishedGen      uint64
+	refreshDone       map[uint64]chan struct{}
+	forceNext         bool
+	closed            bool
+
+	pairingMode         pairingProbeMode
+	passivePairingProbe func(context.Context) runtimeStatusResponse
 }
 
 func newRuntimeStatusSnapshotCache(
@@ -133,7 +150,7 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 		target = c.refreshGen + 1
 		c.forceNext = true
 	} else {
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 		target = c.refreshGen
 	}
 	done := c.refreshDoneLocked(target)
@@ -153,7 +170,7 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 	if c.hasResult {
 		response := c.snapshot
 		response.Refreshing = c.refreshing
-		response.Stale = c.refreshing && !completed
+		response.Stale = !completed || c.publishedGen < target
 		return response
 	}
 	response := c.placeholder()
@@ -162,6 +179,16 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 }
 
 func (c *runtimeStatusSnapshotCache) startRefreshLocked() {
+	c.startProbeLocked(c.probe)
+}
+
+func (c *runtimeStatusSnapshotCache) startManualRefreshLocked() {
+	c.startProbeLocked(func(ctx context.Context) runtimeStatusResponse {
+		return c.probe(context.WithValue(ctx, runtimeStatusManualRefreshKey{}, true))
+	})
+}
+
+func (c *runtimeStatusSnapshotCache) startProbeLocked(probe func(context.Context) runtimeStatusResponse) {
 	if c.refreshing || c.closed {
 		return
 	}
@@ -170,26 +197,28 @@ func (c *runtimeStatusSnapshotCache) startRefreshLocked() {
 	generation := c.refreshGen
 	c.refreshDoneLocked(generation)
 	c.wg.Add(1)
-	go c.refresh(generation)
+	go c.refresh(generation, probe)
 }
 
-func (c *runtimeStatusSnapshotCache) refresh(generation uint64) {
+func (c *runtimeStatusSnapshotCache) refresh(generation uint64, probe func(context.Context) runtimeStatusResponse) {
 	defer c.wg.Done()
 	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
-	response := c.probe(ctx)
+	response := probe(ctx)
+	finishedInBudget := ctx.Err() == nil
 	cancel()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.closed && c.ctx.Err() == nil {
+	if !c.closed && c.ctx.Err() == nil && (finishedInBudget || response.timelyRows) {
 		c.snapshot = response
+		c.publishedGen = generation
 		c.hasResult = true
 	}
 	c.closeRefreshDoneLocked(generation)
 	c.refreshing = false
 	if !c.closed && c.forceNext {
 		c.forceNext = false
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 	} else if c.closed {
 		for pendingGeneration := range c.refreshDone {
 			c.closeRefreshDoneLocked(pendingGeneration)
@@ -307,6 +336,8 @@ type runtimeAccountStatus struct {
 	Reason       string                 `json:"reason,omitempty"`
 	LoginCommand string                 `json:"login_command,omitempty"`
 	RateLimits   *runtimeRateLimits     `json:"rate_limits,omitempty"`
+
+	agyGeneration uint64
 }
 
 type runtimeRateLimits struct {
@@ -378,7 +409,9 @@ func (r *Router) runtimeStatusHandler(w http.ResponseWriter, req *http.Request) 
 	case "":
 		response = r.runtimeStatus.Snapshot()
 	case "wait":
-		response = r.runtimeStatus.Refresh(req.Context())
+		ctx, cancel := context.WithTimeout(req.Context(), runtimebudget.ForcedRefreshHTTPTimeout)
+		defer cancel()
+		response = r.runtimeStatus.Refresh(ctx)
 	default:
 		http.Error(w, "invalid refresh mode", http.StatusBadRequest)
 		return
@@ -407,41 +440,76 @@ func (r *Router) codexRuntimeStartTime() *time.Time {
 	return &startedAt
 }
 
-func (r *Router) refreshRuntimeStatus(ctx context.Context) runtimeStatusResponse {
-	codexResult := make(chan runtimeAccountStatus, 1)
-	claudeResult := make(chan runtimeAccountStatus, 1)
-	deepSeekResult := make(chan runtimeAccountStatus, 1)
-	if r.cfg.DeepSeek.Enabled {
-		go func() {
-			probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			defer cancel()
-			deepSeekResult <- r.probeDeepSeekRuntime(probeCtx)
-		}()
-	}
-	go func() {
-		probeCtx, cancel := context.WithTimeout(ctx, codexRuntimeProbeTimeout)
-		defer cancel()
-		codexResult <- r.probeCodexRuntime(probeCtx)
-	}()
-	go func() {
-		probeCtx, cancel := context.WithTimeout(ctx, claudeRuntimeProbeTimeout)
-		defer cancel()
-		claudeResult <- r.probeClaudeRuntime(probeCtx)
-	}()
+type runtimeMemberProbe struct {
+	timeout time.Duration
+	probe   func(context.Context) runtimeAccountStatus
+}
 
-	codex := <-codexResult
-	claude := <-claudeResult
-	checkedAt := time.Now().UTC()
-	response := runtimeStatusResponse{
-		CheckedAt: &checkedAt,
-		Runtimes: []runtimeAccountStatus{
-			codex,
-			claude,
-		},
+type runtimeProbeWorkers struct {
+	slots [4]sync.Mutex
+	wg    sync.WaitGroup
+}
+
+func (r *Router) refreshRuntimeStatus(ctx context.Context) runtimeStatusResponse {
+	probes := map[string]runtimeMemberProbe{
+		"codex":    {codexRuntimeProbeTimeout, r.probeCodexRuntime},
+		"claude":   {claudeRuntimeProbeTimeout, r.probeClaudeRuntime},
+		"agy":      {agyRuntimeProbeTimeout, r.probeAgyRuntime},
+		"deepseek": {4 * time.Second, r.probeDeepSeekRuntime},
 	}
-	if r.cfg.DeepSeek.Enabled {
-		response.Runtimes = append(response.Runtimes, <-deepSeekResult)
+	return r.runtimeWorkers.collect(ctx, r.runtimeStatusPlaceholder(), probes)
+}
+
+func (w *runtimeProbeWorkers) collect(ctx context.Context, response runtimeStatusResponse, probes map[string]runtimeMemberProbe) runtimeStatusResponse {
+	type observation struct {
+		index  int
+		status runtimeAccountStatus
+		timely bool
 	}
+	results := make(chan observation, len(response.Runtimes))
+	pending := 0
+	for i, row := range response.Runtimes {
+		if !row.Enabled {
+			continue
+		}
+		response.Runtimes[i].Reason = "probe_timeout"
+		// Older work owns its slot until it exits, even if its caller timed out.
+		slot := &w.slots[i]
+		if !slot.TryLock() {
+			continue
+		}
+		member := probes[row.ID]
+		pending++
+		w.wg.Go(func() {
+			defer slot.Unlock()
+			probeCtx, cancel := context.WithTimeout(ctx, member.timeout)
+			defer cancel()
+			status := member.probe(probeCtx)
+			deadline, _ := probeCtx.Deadline()
+			results <- observation{i, status, probeCtx.Err() == nil && time.Now().Before(deadline)}
+		})
+	}
+	apply := func(o observation) {
+		if o.timely {
+			response.Runtimes[o.index] = o.status
+			response.timelyRows = true
+		}
+	}
+	for pending > 0 {
+		select {
+		case o := <-results:
+			apply(o)
+			pending--
+		case <-ctx.Done():
+			// Keep timely observations already queued when cancellation won the select.
+			for len(results) > 0 {
+				apply(<-results)
+			}
+			pending = 0
+		}
+	}
+	now := time.Now().UTC()
+	response.CheckedAt = &now
 	return response
 }
 
@@ -472,6 +540,16 @@ func (r *Router) runtimeStatusPlaceholder() runtimeStatusResponse {
 			codex,
 			claude,
 		},
+	}
+	if r.cfg.Agy.Enabled {
+		response.Runtimes = append(response.Runtimes, runtimeAccountStatus{
+			ID:           "agy",
+			Title:        "Antigravity",
+			Enabled:      true,
+			State:        runtimeStateUnavailable,
+			Reason:       "refresh_in_progress",
+			LoginCommand: "agy",
+		})
 	}
 	if r.cfg.DeepSeek.Enabled {
 		response.Runtimes = append(response.Runtimes, runtimeAccountStatus{
@@ -509,7 +587,11 @@ func runtimeStatusLoopbackRequest(req *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func (r *Router) probeCodexRuntime(ctx context.Context) (status runtimeAccountStatus) {
+func (r *Router) probeCodexRuntime(ctx context.Context) runtimeAccountStatus {
+	return r.readCodexRuntime(ctx, true)
+}
+
+func (r *Router) readCodexRuntime(ctx context.Context, includeQuota bool) (status runtimeAccountStatus) {
 	// 登录指引只依赖已加载配置，未登录或后端不可用时也必须指向同一目录。
 	defer func() { status.LoginCommand = r.codexRuntimeLoginCommand() }()
 	if !r.cfg.Codex.IsEnabled() {
@@ -535,6 +617,11 @@ func (r *Router) probeCodexRuntime(ctx context.Context) (status runtimeAccountSt
 	dialer, err := r.appServerUpstreamDialer(codexRuntimeProbeTimeout)
 	if err != nil {
 		return status
+	}
+	var observationGeneration string
+	if includeQuota && r.pairingGeneration != nil {
+		// A live Tailcat change can advance the pairing generation while Codex replies.
+		observationGeneration = r.currentPairingGeneration(ctx)
 	}
 	conn, response, err := dialer.DialContext(ctx, upstreamURL, headers)
 	if response != nil && response.Body != nil {
@@ -565,6 +652,11 @@ func (r *Router) probeCodexRuntime(ctx context.Context) (status runtimeAccountSt
 		applyCodexAccount(&status, account)
 	}
 
+	if !includeQuota {
+		return status
+	}
+
+	r.pairingStatus.observeCodexAccount(observationGeneration, status)
 	var limits runtimeRateLimitsEnvelope
 	if err := rpc.call(ctx, "account/rateLimits/read", map[string]any{}, &limits); err == nil {
 		status.RateLimits = normalizeRuntimeRateLimits(limits, "codex")
@@ -639,7 +731,7 @@ func (r *Router) probeClaudeRuntime(ctx context.Context) runtimeAccountStatus {
 		_, err := r.claudeBridge.ensure(
 			bin,
 			r.cfg.Claude.Args,
-			claudeBridgeRuntimeEnv(r.cfg.Claude, probe.Adapter != nil),
+			probe.launchEnv(r.cfg.Claude),
 		)
 		ensureResult <- err
 	}()
@@ -648,6 +740,9 @@ func (r *Router) probeClaudeRuntime(ctx context.Context) runtimeAccountStatus {
 		return status
 	case err := <-ensureResult:
 		if err != nil {
+			if errors.Is(err, errAdapterRestartRequired) {
+				status.Reason = "adapter_restart_required"
+			}
 			return status
 		}
 	}

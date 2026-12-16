@@ -20,8 +20,11 @@ type CodexRuntimeVersions struct {
 func (v CodexRuntimeVersions) needsRecovery() bool { return v.UpdateAvailable || v.FeatureMismatch }
 
 func (f *FrontDoor) RuntimeVersions(ctx context.Context) (CodexRuntimeVersions, error) {
-	bin := FrontDoorCodexBin(f.options.CodexBin, f.options.Env)
-	installed, err := CheckLocalCodex(ctx, bin)
+	bin, err := f.resolveCodex(ctx)
+	if err != nil {
+		return CodexRuntimeVersions{}, err
+	}
+	installed, err := CheckLocalCodex(ctx, bin, f.options.Env)
 	if err != nil {
 		return CodexRuntimeVersions{}, errors.New("无法检查已安装的 Codex，请运行诊断后重试。")
 	}
@@ -78,30 +81,38 @@ func frontDoorRuntimeState(ctx context.Context, socket, expectedHome string, req
 	if err := validateExpectedBackendCodexHome(expectedHome, result.CodexHome, requireHome); err != nil {
 		return "", false, err
 	}
-	// Desktop 连接后名称可能变为带空格的 Codex Desktop，不能按首个空白截断。
-	// 只在 OS 描述前的产品段读取版本，避免把 Mac OS 版本误认作 Codex 版本。
-	product, _, _ := strings.Cut(result.UserAgent, " (")
-	product = strings.TrimSpace(product)
-	if product == "" {
-		return "", false, errors.New("Codex initialize 未返回版本")
-	}
-	slash := strings.LastIndex(product, "/")
-	if slash < 1 {
-		return "", false, errors.New("Codex userAgent 版本格式无效")
-	}
-	fields := strings.Fields(product[slash+1:])
-	if len(fields) == 0 {
-		return "", false, errors.New("Codex userAgent 版本无法识别")
-	}
-	version, ok := ParseCodexVersion(fields[0])
-	if !ok {
-		return "", false, errors.New("Codex userAgent 版本无法识别")
+	version, err := frontDoorProductVersion(result.UserAgent)
+	if err != nil {
+		return "", false, err
 	}
 	if inspectFeatures {
 		enabled, err := runningModelDiscovery(conn)
 		return version, enabled, err
 	}
 	return version, false, nil
+}
+
+func frontDoorProductVersion(userAgent string) (string, error) {
+	// Desktop 连接后名称可能变为带空格的 Codex Desktop，不能按首个空白截断。
+	// 只在 OS 描述前的产品段读取版本，避免把 Mac OS 版本误认作 Codex 版本。
+	product, _, _ := strings.Cut(userAgent, " (")
+	product = strings.TrimSpace(product)
+	if product == "" {
+		return "", errors.New("Codex initialize 未返回版本")
+	}
+	slash := strings.LastIndex(product, "/")
+	if slash < 1 {
+		return "", errors.New("Codex userAgent 版本格式无效")
+	}
+	fields := strings.Fields(product[slash+1:])
+	if len(fields) == 0 {
+		return "", errors.New("Codex userAgent 版本无法识别")
+	}
+	version, ok := ParseCodexVersion(fields[0])
+	if !ok {
+		return "", errors.New("Codex userAgent 版本无法识别")
+	}
+	return version, nil
 }
 
 type frontDoorUpdateOps struct {

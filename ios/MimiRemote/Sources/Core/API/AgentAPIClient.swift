@@ -95,6 +95,10 @@ enum AgentAPIError: LocalizedError, CredentialInvalidatingError {
         guard status == 403 else {
             return false
         }
+        return hasCredentialRejectionEvidence(message: message, authenticationChallenge: authenticationChallenge)
+    }
+
+    static func hasCredentialRejectionEvidence(message: String, authenticationChallenge: String?) -> Bool {
         if authenticationChallenge?.lowercased().contains("bearer") == true {
             return true
         }
@@ -150,6 +154,34 @@ struct ManagedPairingOperationResponse: Decodable {
     let message: String?
 }
 
+/// 5 个首次配对 / 中继协商端点的结构化 HTTP 错误（`application/vnd.mimi.onboarding.v1+json` 与旧宿主回退）。
+/// 票据 401/403/409/503 绝不触发已保存主机的凭据失效或档案删除。
+struct PairingOnboardingAPIError: LocalizedError, Equatable, CredentialInvalidatingError {
+    let status: Int
+    let mapped: MappedPairingError
+    let contentType: String?
+    let varyHeader: String?
+
+    var invalidatesCredentials: Bool { false }
+    var rejectedCredentialFingerprint: String? { nil }
+
+    var hasExpectedVaryAccept: Bool {
+        PairingErrorMapper.hasVaryAccept(varyHeader)
+    }
+
+    var code: String? { mapped.isTrusted ? mapped.code : nil }
+    var step: PairingOnboardingStep? { mapped.step }
+    var action: PairingErrorAction { mapped.action }
+    var isTrusted: Bool { mapped.isTrusted }
+    var preservesSavedProfiles: Bool { mapped.preservesSavedProfiles }
+    var isLegacyFallback: Bool { mapped.isLegacyFallback }
+    var userFacingMessage: String { mapped.userFacingMessage }
+
+    var errorDescription: String? {
+        userFacingMessage
+    }
+}
+
 /// 已连接电脑一键接入托管连接的稳定错误（#897）。只解析带 code 的业务错误，
 /// 鉴权失败仍走 AgentAPIError，保证凭据失效的处理不变。
 enum ManagedPairingLinkAPIError: LocalizedError, Equatable {
@@ -167,11 +199,19 @@ enum ManagedPairingLinkAPIError: LocalizedError, Equatable {
             return L10n.text("ui.managed_devices_upgrade_busy")
         case .hostTooOld:
             return L10n.text("ui.managed_devices_host_too_old")
-        case .failed(let code, let message):
-            // 全部助手都关着时用户能自己处理；其余是电脑端内部原因，只给下一步和错误代码。
-            return code == "tailcat_agents_disabled"
-                ? message
-                : L10n.format("ui.managed_devices_upgrade_failed", code)
+        case .failed(let code, _):
+            // 旧版异步操作的成功 HTTP 回执也可能带失败原因，只呈现已知业务码。
+            switch code {
+            case "tailcat_agents_disabled":
+                return PairingErrorMapper.localizedMessage(code: "no_enabled_assistant")
+            case "tailcat_activation_rollback_failed", "tailcat_activation_rolled_back",
+                 "tailcat_enable_failed", "tailcat_enable_rollback_failed", "tailcat_managed_mode_failed",
+                 "tailcat_managed_pairing_unavailable", "tailcat_operation_expired", "tailcat_pair_failed",
+                 "tailcat_pair_link_failed", "tailcat_status_unavailable", "tailcat_activation_failed":
+                return L10n.format("ui.managed_devices_upgrade_failed", code)
+            default:
+                return PairingErrorMapper.safeFallbackCopy
+            }
         }
     }
 
@@ -260,7 +300,12 @@ enum FilePreviewErrorPresentation {
         if case AgentAPIError.server(let status, _) = error, status == 413 {
             return L10n.text("ui.the_file_is_too_large_and_preview_is")
         }
-        return error.localizedDescription
+        let failure = UserFacingError(error)
+        if failure.category == .offline {
+            // 预览失败后用户可以重新打开文件，离线提示对应主动重试。
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        return failure.message
     }
 
     private static func message(for error: FileAccessAPIError) -> String {
@@ -490,6 +535,17 @@ struct AgentAPIClient {
         )
     }
 
+    /// 仅同步当前客户端的会话展示范围。旧服务缺少此接口时不阻断工作台。
+    func sendSessionScope(_ scope: MimiClientPresence.SessionScope) async throws {
+        struct Response: Decodable { let ok: Bool }
+        guard let client = MimiClientPresence.snapshot(token: token), client.scope == scope else { return }
+        try Task.checkCancellation()
+        let _: Response = try await request(
+            path: "/api/client/session-scope", method: "POST", headers: client.headers,
+            body: scope.encoded(), timeout: 4
+        )
+    }
+
     func health(timeout: TimeInterval = 20) async throws -> HealthResponse {
         try await request(
             path: "/healthz",
@@ -500,12 +556,21 @@ struct AgentAPIClient {
         )
     }
 
-    func claimPairing(_ claim: PairingClaimRequest) async throws -> PairingClaimResponse {
+    func claimPairing(
+        _ claim: PairingClaimRequest,
+        timeout: TimeInterval = PairingErrorMapper.explicitClaimTimeoutSeconds
+    ) async throws -> PairingClaimResponse {
         let body = try JSONEncoder().encode(claim)
-        return try await request(path: "/api/pair/claim", method: "POST", requiresAuth: false, body: body)
+        return try await request(
+            path: "/api/pair/claim",
+            method: "POST",
+            requiresAuth: false,
+            body: body,
+            timeout: timeout
+        )
     }
 
-    func claimLocalPairing(timeout: TimeInterval = 2) async throws -> PairingClaimResponse {
+    func claimLocalPairing(timeout: TimeInterval = PairingErrorMapper.localDiscoveryTimeoutSeconds) async throws -> PairingClaimResponse {
         try await request(
             path: "/api/pair/local",
             method: "POST",
@@ -527,9 +592,12 @@ struct AgentAPIClient {
         return response
     }
 
-    func appServerConfig(timeout: TimeInterval = 20) async throws -> CodexAppServerConfigResponse {
+    func appServerConfig(
+        timeout: TimeInterval = 20,
+        preferCodex: Bool = false
+    ) async throws -> CodexAppServerConfigResponse {
         try await request(
-            path: "/api/app-server/config",
+            path: preferCodex ? "/api/app-server/config?runtime=codex" : "/api/app-server/config",
             method: "GET",
             body: Optional<Data>.none,
             timeout: timeout
@@ -557,7 +625,9 @@ struct AgentAPIClient {
     }
 
     /// 免费 Tailcat 启用中转时电脑会短暂重连；同一 request_id 重发只取回原操作，不重复配对。
-    func activateManagedRelay(requestID: UUID) async throws -> ManagedPairingLinkResponse {
+    func activateManagedRelay(
+        requestID: UUID, onRequestStart: (@MainActor () throws -> Void)? = nil
+    ) async throws -> ManagedPairingLinkResponse {
         let path = "/api/tailcat/managed-pairing-operations"
         let body = try JSONSerialization.data(withJSONObject: ["request_id": requestID.uuidString])
         let deadline = Date().addingTimeInterval(90)
@@ -569,7 +639,8 @@ struct AgentAPIClient {
                     path: accepted ? path + "/" + requestID.uuidString : path,
                     method: accepted ? "GET" : "POST",
                     body: accepted ? nil : body,
-                    timeout: min(10, max(1, deadline.timeIntervalSinceNow))
+                    timeout: min(10, max(1, deadline.timeIntervalSinceNow)),
+                    onRequestStart: accepted ? nil : onRequestStart
                 )
                 guard operation.id.lowercased() == requestID.uuidString.lowercased() else {
                     throw AgentAPIError.invalidResponse
@@ -614,10 +685,18 @@ struct AgentAPIClient {
         return ComputerRelayChoice(relay: relay, free: RelayServiceChoice(rawValue: result.free_relay_service))
     }
 
-    func freeTailcatRoute(clientKey: String) async throws -> String {
+    func freeTailcatRoute(
+        clientKey: String,
+        timeout: TimeInterval = PairingErrorMapper.explicitClaimTimeoutSeconds
+    ) async throws -> String {
         struct Response: Decodable { let tailcat_address: String }
         let body = try JSONSerialization.data(withJSONObject: ["client_key": clientKey])
-        let result: Response = try await request(path: "/api/tailcat/free-route", method: "POST", body: body)
+        let result: Response = try await request(
+            path: "/api/tailcat/free-route",
+            method: "POST",
+            body: body,
+            timeout: timeout
+        )
         guard !result.tailcat_address.isEmpty else { throw PairingLinkError.missingTailcatAddress }
         return result.tailcat_address
     }
@@ -681,6 +760,14 @@ struct AgentAPIClient {
     func readFile(path: String) async throws -> FileReadResponse {
         let body = try JSONEncoder().encode(FileReadRequest(path: path))
         return try await request(path: "/api/files/read", method: "POST", body: body)
+    }
+
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        let headers = ifVersion.map { ["X-Mimi-If-Content-Version": $0] } ?? [:]
+        return try await request(
+            path: "/api/files/read?variant=\(variant.rawValue)", method: "POST", headers: headers,
+            body: try JSONEncoder().encode(FileReadRequest(path: path))
+        )
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
@@ -799,7 +886,7 @@ struct AgentAPIClient {
             let ticket: String
             let expiresAt: String
             let platform: String
-            let supportsHolderWaiting = true
+            let terminalOnly = true
             let supportsDeepSeekMessages = true
 
             enum CodingKeys: String, CodingKey {
@@ -807,7 +894,7 @@ struct AgentAPIClient {
                 case ticket
                 case expiresAt = "expires_at"
                 case platform
-                case supportsHolderWaiting = "supports_holder_waiting"
+                case terminalOnly = "terminal_only"
                 case supportsDeepSeekMessages = "supports_deepseek_messages"
             }
         }
@@ -819,7 +906,15 @@ struct AgentAPIClient {
             expiresAt: formatter.string(from: expiresAt),
             platform: platform
         ))
-        return try await request(path: "/api/push/devices", method: "POST", body: body)
+        let response: PushDeviceRegistrationResponse = try await request(
+            path: "/api/push/devices", method: "POST", body: body
+        )
+        guard response.terminalOnly == true else {
+            // 旧版主机可能忽略新字段。不能把仍会推送审批的登记报告为成功。
+            try await unregisterPushDevice(deviceID: deviceID)
+            throw AgentAPIError.invalidResponse
+        }
+        return response
     }
 
     func unregisterPushDevice(deviceID: String) async throws {
@@ -940,7 +1035,8 @@ struct AgentAPIClient {
         headers: [String: String] = [:],
         body: Data?,
         timeout: TimeInterval = 20,
-        rejectedSuccessStatuses: Set<Int> = []
+        rejectedSuccessStatuses: Set<Int> = [],
+        onRequestStart: (@MainActor () throws -> Void)? = nil
     ) async throws -> T {
         // ATS 为兼容 Tailscale 裸 IP 需要允许 HTTP；每次真正发请求前仍由应用层策略重新校验，避免未来调用点绕过设置页。
         let baseURL = try EndpointTransportPolicy.validatedURL(endpoint)
@@ -954,6 +1050,9 @@ struct AgentAPIClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             MimiProtocolContract.applyClientHeaders(to: &request)
         }
+        if PairingErrorMapper.isNegotiatedPath(path) {
+            request.setValue(PairingErrorMapper.acceptMediaType, forHTTPHeaderField: "Accept")
+        }
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
@@ -962,14 +1061,27 @@ struct AgentAPIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
+        if let onRequestStart { try await onRequestStart() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AgentAPIError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
+            if PairingErrorMapper.isNegotiatedPath(path),
+               let onboardingError = decodeNegotiatedOnboardingError(
+                   path: path,
+                   requiresAuth: requiresAuth,
+                   status: http.statusCode,
+                   contentType: http.value(forHTTPHeaderField: "Content-Type"),
+                   varyHeader: http.value(forHTTPHeaderField: "Vary"),
+                   authenticationChallenge: http.value(forHTTPHeaderField: "WWW-Authenticate"),
+                   data: data
+               ) {
+                throw onboardingError
+            }
             let message = decodeError(data)
             // 新版 agentd 会给文件读取失败附带稳定 code；先保留结构化信息，避免 403 被鉴权逻辑吞掉。
-            if path == "/api/files/read",
+            if path.split(separator: "?", maxSplits: 1).first == "/api/files/read",
                let fileError = FileAccessAPIError.decode(status: http.statusCode, data: data) {
                 throw fileError
             }
@@ -977,7 +1089,8 @@ struct AgentAPIClient {
                let linkError = ManagedPairingLinkAPIError.decode(status: http.statusCode, data: data) {
                 throw linkError
             }
-            if AgentAPIError.isCredentialRejection(
+            if requiresAuth,
+               AgentAPIError.isCredentialRejection(
                 status: http.statusCode,
                 message: message,
                 authenticationChallenge: http.value(forHTTPHeaderField: "WWW-Authenticate")
@@ -1002,6 +1115,49 @@ struct AgentAPIClient {
         } catch {
             throw AgentAPIError.decoding(error)
         }
+    }
+
+    private func decodeNegotiatedOnboardingError(
+        path: String,
+        requiresAuth: Bool,
+        status: Int,
+        contentType: String?,
+        varyHeader: String?,
+        authenticationChallenge: String?,
+        data: Data
+    ) -> Error? {
+        let mapped = PairingErrorMapper.mapHTTPResponse(
+            data: data,
+            statusCode: status,
+            contentType: contentType,
+            varyHeader: varyHeader,
+            configured: requiresAuth ? true : nil
+        )
+        // Legacy managed responses include bearer challenges, missing endpoints and device-count conflicts.
+        // Preserve those handlers after trying the onboarding contract and its recognized legacy codes.
+        if requiresAuth, !mapped.isTrusted,
+           !PairingErrorMapper.isOnboardingMediaType(contentType),
+           !PairingErrorMapper.isOnboardingErrorEnvelope(data) {
+            if status == 401 || status == 403 {
+                let legacy = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let code = legacy?["code"] as? String
+                if code == nil || code == "unauthorized" || code == "forbidden",
+                   AgentAPIError.hasCredentialRejectionEvidence(
+                       message: legacy?["error"] as? String ?? "",
+                       authenticationChallenge: authenticationChallenge
+                   ) { return nil }
+            }
+            if path.hasPrefix("/api/tailcat/managed-pairing-"),
+               let legacyError = ManagedPairingLinkAPIError.decode(status: status, data: data) {
+                return legacyError
+            }
+        }
+        return PairingOnboardingAPIError(
+            status: status,
+            mapped: mapped,
+            contentType: contentType,
+            varyHeader: varyHeader
+        )
     }
 
     private func decodeError(_ data: Data) -> String {

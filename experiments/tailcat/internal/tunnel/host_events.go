@@ -91,7 +91,7 @@ func classifyHostLog(format string, args []any) (HostEvent, bool) {
 	switch {
 	case format == "got meow from %v":
 		return HostEvent{Name: HostEventPeerContact, Peer: shortPeerArg(args, 0)}, true
-	case format == "ignoring meow from %v: not in allowedClients":
+	case format == "ignoring meow from %v: rejected by AllowClient":
 		return HostEvent{Name: HostEventPeerRejected, Peer: shortPeerArg(args, 0)}, true
 	case strings.HasPrefix(format, "magicsock: disco: node %v %v now using %v mtu=%v"):
 		return HostEvent{Name: HostEventPathDirect, Peer: shortPeerArg(args, 0)}, true

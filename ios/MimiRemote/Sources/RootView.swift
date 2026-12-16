@@ -20,6 +20,85 @@ enum ForegroundResumeLifecycleAction: Equatable {
             return .ignore
         }
     }
+
+    @MainActor
+    static func restoreForegroundCredentials(
+        appStore: AppStore,
+        scope: ForegroundCredentialRestoreScope,
+        reconcileNotifications: @MainActor () async -> Void
+    ) async throws {
+        await reconcileNotifications()
+        guard !Task.isCancelled, scope.isCurrent(appStore) else {
+            throw CancellationError()
+        }
+        try await appStore.restoreCredentialsForForeground(
+            expectedLifecycleGeneration: scope.credentialLifecycleGeneration
+        )
+    }
+
+    @MainActor
+    static func settleCredentialRestoreFailure(
+        _ error: Error,
+        appStore: AppStore,
+        sessionStore: SessionStore,
+        scope: ForegroundCredentialRestoreScope
+    ) async -> ForegroundResumeOutcome {
+        let disposition = scope.failureDisposition(error, for: appStore)
+        guard disposition != .cancelled else { return .cancelled }
+        if disposition == .failed {
+            appStore.connectionStatus = .failed(error.localizedDescription)
+            appStore.lastError = error.localizedDescription
+        } else if appStore.connectionStatus.isConnected {
+            appStore.connectionStatus = .idle
+        }
+        // 用户取消凭据读取时先恢复本地操作，下次可以重试或换电脑；通知继续等待凭据。
+        await sessionStore.resumeFromForeground(resumesRemoteWork: disposition == .failed)
+        return scope.isCurrent(appStore) ? .credentialsUnavailable : .cancelled
+    }
+}
+
+/// 根页面在「首次连接引导」与「完整工作台（含底部 Tab 栏）」之间的切换策略。
+///
+/// 1. 首次启动、从未连接过电脑且本地无已保存档案时，直接显示「连接电脑」引导页作为根页面（无上一层，不硬加返回键）。
+/// 2. 一旦用户进入过工作台，即使之后忘记当前电脑或删空最后一台电脑，仍留在工作台与底部 Tab 栏中，
+///    避免在「设备」Tab 忘记电脑后被踢出 TabView、既没有返回键又切不到其他 Tab。
+/// 3. 本地已有已保存电脑档案（例如当前档案凭据缺失待切换/重连）时，同样进入工作台并在「设备」Tab 承接恢复。
+/// 4. 首次连接页正在通过全屏扫码 Cover 展示完成反馈时，等扫码页正常收起后再切换进工作台，
+///    避免在活跃 `.fullScreenCover` 尚未关闭时直接替换宿主视图。
+struct RootWorkbenchPresentation: Equatable {
+    private(set) var hasEnteredWorkbench = false
+
+    func showsWorkbench(
+        canEnterWorkbench: Bool,
+        hasSavedProfiles: Bool,
+        isInitialSetupScannerPresented: Bool
+    ) -> Bool {
+        if hasEnteredWorkbench {
+            return true
+        }
+        guard canEnterWorkbench || hasSavedProfiles else {
+            return false
+        }
+        return !isInitialSetupScannerPresented
+    }
+
+    mutating func enterWorkbench() {
+        hasEnteredWorkbench = true
+    }
+
+    mutating func synchronize(
+        canEnterWorkbench: Bool,
+        hasSavedProfiles: Bool,
+        isInitialSetupScannerPresented: Bool
+    ) {
+        if showsWorkbench(
+            canEnterWorkbench: canEnterWorkbench,
+            hasSavedProfiles: hasSavedProfiles,
+            isInitialSetupScannerPresented: isInitialSetupScannerPresented
+        ) {
+            hasEnteredWorkbench = true
+        }
+    }
 }
 
 struct RootView: View {
@@ -41,26 +120,66 @@ struct RootView: View {
     @SceneStorage("root.workbenchRoute.v1") private var workbenchRouteStorage = WorkbenchRestorationRoute.defaultStorageValue
     @SceneStorage("root.hostRestoration.v2") private var hostRestorationStorage = ""
     @State private var notificationRouteAlertMessage: String?
+    @State private var retryNotificationOpen: LockScreenApprovalDelivery?
     @State private var hasCompletedInitialBootstrap = false
     @State private var workbenchRouteRevision: UInt64 = 0
+    @State private var deferredStartupSelectionRevision: UInt64?
     @State private var activeRestorationProfileID: String?
     /// 严格表示“后台之后还欠一次 Tailcat 健康恢复”；它不再是通知闸门的条件，
     /// 只保证下一次进入前台仍会重试恢复。
     @State private var needsTailcatRecoveryAfterBackground = false
     @State private var foregroundResumeTask: Task<Void, Never>?
     @State private var foregroundResume = ForegroundResumeTracker()
+    @State private var unlockDuringRecovery = false
     /// 恢复失败的提示每条通知只弹一次；用户反复切前后台不该被同一条通知反复打断。
     @State private var lastResumeFailureAlertDeliveryID: String?
+    @State private var workbenchPresentation = RootWorkbenchPresentation()
+    @StateObject private var initialSetupQRScannerPresentation = ConnectionQRCodeScannerPresentation()
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let hasSavedProfiles = !appStore.connectionProfiles.isEmpty
+        // 观察真实 Cover 生命周期（直至 onDismiss 完成）而非 intent != nil，
+        // 避免 dismiss() 刚发起动画时就拆毁首次连接宿主视图。
+        let isInitialSetupScannerPresented = initialSetupQRScannerPresentation.isCoverPresented
+        let showsWorkbench = workbenchPresentation.showsWorkbench(
+            canEnterWorkbench: appStore.canEnterWorkbench,
+            hasSavedProfiles: hasSavedProfiles,
+            isInitialSetupScannerPresented: isInitialSetupScannerPresented
+        )
 
         Group {
-            if appStore.canEnterWorkbench {
+            if showsWorkbench {
                 appShell
+            } else if appStore.needsStartupCredentialRecovery && !isInitialSetupScannerPresented &&
+                        (foregroundResume.isInFlight || foregroundResume.lastOutcome == nil) {
+                // 旧单机凭据还没读完，先不要提示首次配对。
+                ProgressView(L10n.text("ui.connecting"))
             } else {
-                SettingsView(isInitialSetup: true)
+                SettingsView(
+                    isInitialSetup: true,
+                    qrScannerPresentation: initialSetupQRScannerPresentation
+                )
                     .environment(\.themeSystemColorScheme, colorScheme)
+                    .environment(\.enterWorkbenchFromInitialSetup) {
+                        workbenchPresentation.enterWorkbench()
+                    }
+            }
+        }
+        .onAppear {
+            workbenchPresentation.synchronize(
+                canEnterWorkbench: appStore.canEnterWorkbench,
+                hasSavedProfiles: hasSavedProfiles,
+                isInitialSetupScannerPresented: isInitialSetupScannerPresented
+            )
+        }
+        .onChange(of: showsWorkbench) { _, isVisible in
+            if isVisible {
+                workbenchPresentation.synchronize(
+                    canEnterWorkbench: appStore.canEnterWorkbench,
+                    hasSavedProfiles: hasSavedProfiles,
+                    isInitialSetupScannerPresented: isInitialSetupScannerPresented
+                )
             }
         }
         .task(id: appStore.activeHostScope) {
@@ -99,71 +218,72 @@ struct RootView: View {
             AppDiagnostics.record(stage: .lifecycle, result: .started, reason: .startup)
             AppDiagnostics.maintain()
             restoreActiveHostNavigationIfNeeded()
+            let startupRouteRevision = workbenchRouteRevision
             // 冷启动时场景可能已经激活而 onChange 不再触发；先把当前前台状态登记进闸门镜像。
             foregroundResume.observeScene(active: scenePhase == .active)
             defer { hasCompletedInitialBootstrap = true }
+#if !targetEnvironment(macCatalyst)
+            guard !appStore.hasNoConfiguredHost else { return }
+#endif
+            // 已有配对但启动时钥匙串不可用。沿用前台恢复流程，避免用空凭据探测，
+            // 同时保留上次会话，等原电脑的列表可用后再恢复选择。
+            if needsStartupRecovery {
+                deferredStartupSelectionRevision = startupRouteRevision
+                resumeAfterUnlockIfNeeded()
+                return
+            }
             // 预热窗口必须早于 Tailcat 选路和第一次 preflight：冷启动的首个探测在隧道
             // 建好之前几乎必然失败，而那只是过程，不能让首屏先渲染成运行时不可用。
             // bootstrap 和它内部的退避重试各自再持有一份，窗口一直开到这条启动链路走完。
             let warmUpToken = sessionStore.beginConnectionWarmUp()
             defer { sessionStore.endConnectionWarmUp(warmUpToken) }
-            // Tailcat 本地转发必须先于首批 REST/WebSocket client 建立；关闭实验时此调用立即返回。
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
-            guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
+#if targetEnvironment(macCatalyst)
+            if appStore.hasNoConfiguredHost {
+                // Catalyst 允许在未配对时自动发现本机同机 agentd；未发现时立即止步，不触发会话拉取。
+                await appStore.preflightConnection()
+                guard !appStore.hasNoConfiguredHost else { return }
+            }
+#endif
+            // 已知离线时由网络恢复事件启动 Tailcat；本地转发就绪后才发业务请求。
+            if tailcatExperimentController.isEnabled, sessionStore.isNetworkUnavailable {
+                deferredStartupSelectionRevision = startupRouteRevision
+                return
+            }
+            let startupHost = appStore.activeHostScope
+            let startupPathGeneration = sessionStore.networkPathGeneration
+            var tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
+            if !tailcatReady, sessionStore.needsTailcatRouteForNetworkRecovery,
+               startupHost == appStore.activeHostScope, startupPathGeneration != sessionStore.networkPathGeneration,
+               sessionStore.networkReachabilityStatus == .satisfied, !Task.isCancelled {
+                // 联网事件与冷启动可能共用一次失败的准备。新路径可用时补一次。
+                tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
+            }
+            guard !tailcatExperimentController.isEnabled || tailcatReady else {
+                deferredStartupSelectionRevision = startupRouteRevision
+                return
+            }
 #if targetEnvironment(macCatalyst)
             // Catalyst 先完成本机选路，再创建首批 REST/WebSocket client；否则并行 bootstrap
             // 可能已经拿 Tailscale 地址建好 runtime，导致本次启动无法真正切到 loopback。
             await appStore.preflightConnection()
-#endif
-            let requestedRoute = workbenchRoute
-            let requestedRouteRevision = workbenchRouteRevision
-            let requestedSnapshot = decodedSessionRestoreSnapshot
-            await sessionStore.bootstrap()
-
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision else {
-                return
-            }
-            guard requestedRoute.detailSessionID != nil else {
-                return
-            }
-            guard let requestedSnapshot else {
-                // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
-                setWorkbenchRoute(.sessions)
-                return
-            }
-
-            let restoreLease = sessionStore.currentSelectionLease()
-            let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision,
-                  sessionStore.isSelectionLeaseCurrent(restoreLease) else {
-                return
-            }
-            guard let restoredSession else {
-                setWorkbenchRoute(.sessions)
-                return
-            }
-            _ = await sessionStore.selectSession(
-                restoredSession,
-                reason: .restoration,
-                ifCurrent: restoreLease
-            )
-        }
-        .task {
-            // SwiftUI 不保证兄弟 .task 的执行顺序，所以这条 preflight 必须自己持有一份预热窗口，
-            // 不能依赖上面的启动任务先抢到令牌；否则它的首次失败仍会抢先发布 .failed。
-            // 预热是引用计数的，两条链路各持有一份不会互相提前关窗。
-            let warmUpToken = sessionStore.beginConnectionWarmUp()
-            defer { sessionStore.endConnectionWarmUp(warmUpToken) }
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
-            guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
-#if targetEnvironment(macCatalyst)
-            // 已在上面的有序启动任务中完成。
+            await bootstrapAndRestoreSelection()
 #else
-            // 冷启动先并行探测真实控制面和 WebSocket，设置页无需用户手动测试即可看到连接状态。
-            await appStore.preflightConnection()
+            async let verified = appStore.preflightConnection()
+            await bootstrapAndRestoreSelection()
+            hasCompletedInitialBootstrap = true
+            _ = await verified
 #endif
+        }
+        .task(id: deferredStartupSelectionIsReady) {
+            guard deferredStartupSelectionIsReady, let revision = deferredStartupSelectionRevision else { return }
+            defer {
+                if !Task.isCancelled { deferredStartupSelectionRevision = nil }
+            }
+            await restoreStartupSelection(
+                requestedRoute: workbenchRoute,
+                requestedRouteRevision: revision,
+                requestedSnapshot: decodedSessionRestoreSnapshot
+            )
         }
         .task(id: lockScreenApprovalRoutingTaskID) {
             guard let delivery = notificationResponseAdapter.approvalInbox.pending else { return }
@@ -202,16 +322,23 @@ struct RootView: View {
             }
         }
         .task(id: lockScreenApprovalLifecycleTaskID) {
-            guard scenePhase == .active else { return }
+            guard scenePhase == .active, !appStore.hasNoConfiguredHost else { return }
             // 冷启动不要求用户先打开设置页；失败只保留为可重试状态，
             // 下一次前台恢复仍会再次尝试。
             await refreshLockScreenApprovalLifecycle(markFailure: true)
         }
-        .task(id: scenePhase == .active ? sessionStore.selectedProjectID : nil) {
-            guard scenePhase == .active else {
+        .task(id: sessionListPollingTaskID) {
+            guard scenePhase == .active, !appStore.hasNoConfiguredHost else {
                 return
             }
             await sessionStore.pollSelectedProjectSessionsWhileVisible()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if needsStartupRecovery && foregroundResume.isInFlight {
+                unlockDuringRecovery = true
+                return
+            }
+            resumeAfterUnlockIfNeeded()
         }
         .onChange(of: scenePhase) { _, phase in
             // 先登记前台状态再决定是否恢复：闸门读的是这份镜像，保证“场景已激活”和
@@ -224,6 +351,7 @@ struct RootView: View {
             case .ignore:
                 return
             case .cancel:
+                unlockDuringRecovery = false
                 sessionStore.cancelMimiRelay()
                 foregroundResumeTask?.cancel()
                 foregroundResumeTask = nil
@@ -246,29 +374,17 @@ struct RootView: View {
             }
             AppDiagnostics.record(stage: .lifecycle, result: .received, reason: .foreground)
             AppDiagnosticsSettingsController.shared.refreshForForeground()
-            let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground
-            let generation = foregroundResume.begin()
-            foregroundResumeTask = Task {
-                var outcome = ForegroundResumeOutcome.cancelled
-                // 无论怎么结束都要清掉进行中标记，否则通知闸门永远不开；
-                // 但被更新任务顶掉的旧任务不能清掉新任务的标记，代次在 tracker 里把关。
-                let profileID = appStore.activeConnectionProfileID
-                defer {
-                    if foregroundResume.finish(
-                        generation: generation,
-                        outcome: outcome,
-                        profileID: profileID
-                    ) {
-                        foregroundResumeTask = nil
-                    }
-                }
-                outcome = await performForegroundResume(recoverTailcat: shouldRecoverTailcat)
+            if needsStartupRecovery {
+                resumeAfterUnlockIfNeeded()
+            } else {
+                beginForegroundRecovery()
             }
         }
         .onChange(of: sessionStore.selectedSession) { _, session in
             persistSessionRestoreSnapshotIfNeeded(session)
         }
         .onChange(of: appStore.activeConnectionProfileID) { _, profileID in
+            unlockDuringRecovery = false
             foregroundResumeTask?.cancel()
             foregroundResumeTask = nil
             if let generation = foregroundResume.inFlightGeneration {
@@ -285,6 +401,14 @@ struct RootView: View {
                 hostStatusStore.cancel()
             }
         }
+        .onChange(of: appStore.hasNoConfiguredHost) { _, hasNoHost in
+            guard hasNoHost else { return }
+            foregroundResumeTask?.cancel()
+            foregroundResumeTask = nil
+            hostStatusStore.cancel()
+            sessionStore.cancelMimiRelay()
+        }
+        .environment(\.deviceConnectionPhase, deviceConnectionPhase)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)
         .tint(tokens.accent)
@@ -297,6 +421,15 @@ struct RootView: View {
         }
         .background(tokens.background.ignoresSafeArea())
         .alert(L10n.text("ui.can_t_open_notifications"), isPresented: notificationRouteAlertBinding) {
+            if let delivery = retryNotificationOpen, delivery.decision == nil,
+               sessionStore.notificationNavigation.isCurrent(delivery.navigationIntent) {
+                Button(L10n.text("ui.push_retry_open")) {
+                    guard !foregroundResume.isInFlight,
+                          notificationResponseAdapter.approvalInbox.retryOpen(delivery) else { return }
+                    lastResumeFailureAlertDeliveryID = nil
+                    beginForegroundRecovery()
+                }
+            }
             Button(L10n.text("ui.got_it"), role: .cancel) {}
         } message: {
             Text(notificationRouteAlertMessage ?? L10n.text("ui.please_try_again_later"))
@@ -311,12 +444,53 @@ struct RootView: View {
         )
     }
 
+    private var needsStartupRecovery: Bool {
+        appStore.needsStartupCredentialRecovery ||
+            (appStore.isConfigured && tailcatExperimentController.hasDeferredStartupRoute)
+    }
+
+    private func resumeAfterUnlockIfNeeded() {
+        guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
+              needsStartupRecovery, !foregroundResume.isInFlight else { return }
+        beginForegroundRecovery()
+    }
+
+    private func beginForegroundRecovery() {
+        let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground || needsStartupRecovery
+        let generation = foregroundResume.begin()
+        let credentialScope = ForegroundCredentialRestoreScope(appStore)
+        foregroundResumeTask = Task {
+            var outcome = ForegroundResumeOutcome.cancelled
+            // 无论怎么结束都要清掉进行中标记，否则通知闸门永远不开；
+            // 但被更新任务顶掉的旧任务不能清掉新任务的标记，代次在 tracker 里把关。
+            let profileID = appStore.activeConnectionProfileID
+            defer {
+                if foregroundResume.finish(
+                    generation: generation,
+                    outcome: outcome,
+                    profileID: profileID
+                ) {
+                    foregroundResumeTask = nil
+                    if unlockDuringRecovery {
+                        unlockDuringRecovery = false
+                        resumeAfterUnlockIfNeeded()
+                    }
+                }
+            }
+            outcome = await performForegroundResume(
+                recoverTailcat: shouldRecoverTailcat,
+                credentialScope: credentialScope
+            )
+        }
+    }
+
     private var notificationRouteAlertBinding: Binding<Bool> {
         Binding(
             get: { notificationRouteAlertMessage != nil },
             set: { isPresented in
                 if !isPresented {
                     notificationRouteAlertMessage = nil
+                    retryNotificationOpen = nil
                 }
             }
         )
@@ -343,48 +517,164 @@ struct RootView: View {
     private var lockScreenApprovalRoutingTaskID: LockScreenApprovalRoutingTaskID {
         LockScreenApprovalRoutingTaskID(
             closedReason: notificationRoutingGate.closedReason,
-            pending: notificationResponseAdapter.approvalInbox.pending
+            pending: notificationResponseAdapter.approvalInbox.pending,
+            tailcatRouteMissing: sessionStore.needsTailcatRouteForNetworkRecovery
+        )
+    }
+
+    private var deviceConnectionPhase: DeviceConnectionPhase {
+        if needsTailcatRecoveryAfterBackground && (sessionStore.isAppInBackground || foregroundResume.isInFlight) {
+            return .restoringRoute
+        }
+        return hasCompletedInitialBootstrap ? .settled : .startup
+    }
+
+    private var deferredStartupSelectionIsReady: Bool {
+        deferredStartupSelectionRevision == workbenchRouteRevision
+            && workbenchRoute.detailSessionID != nil && scenePhase == .active && !sessionStore.isLoading
+            && sessionStore.loadedWorkspaceCatalogScope == appStore.activeHostScope
+    }
+
+    private func bootstrapAndRestoreSelection() async {
+        let requestedRoute = workbenchRoute
+        let requestedRouteRevision = workbenchRouteRevision
+        let requestedSnapshot = decodedSessionRestoreSnapshot
+        await sessionStore.bootstrap()
+        await restoreStartupSelection(
+            requestedRoute: requestedRoute,
+            requestedRouteRevision: requestedRouteRevision,
+            requestedSnapshot: requestedSnapshot
+        )
+    }
+
+    private func restoreStartupSelection(
+        requestedRoute: WorkbenchRestorationRoute,
+        requestedRouteRevision: UInt64,
+        requestedSnapshot: SessionRestoreSnapshot?
+    ) async {
+        guard !Task.isCancelled, workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision else {
+            return
+        }
+        guard requestedRoute.detailSessionID != nil else {
+            return
+        }
+        guard let requestedSnapshot else {
+            // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
+            setWorkbenchRoute(.sessions)
+            return
+        }
+
+        let restoreLease = sessionStore.currentSelectionLease()
+        let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
+        guard !Task.isCancelled, workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision,
+              sessionStore.isSelectionLeaseCurrent(restoreLease) else {
+            return
+        }
+        guard let restoredSession else {
+            setWorkbenchRoute(.sessions)
+            return
+        }
+        _ = await sessionStore.selectSession(
+            restoredSession,
+            reason: .restoration,
+            ifCurrent: restoreLease
         )
     }
 
     /// 前台恢复链路本体。每一步失败都要返回明确结论，而不是提前 return 让调用方猜。
-    private func performForegroundResume(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
-        await lockScreenApprovalStore.reconcileDeliveredNotifications()
+    private func performForegroundResume(
+        recoverTailcat: Bool,
+        credentialScope: ForegroundCredentialRestoreScope
+    ) async -> ForegroundResumeOutcome {
         do {
-            try await appStore.restoreCredentialsForForeground()
-        } catch is CancellationError {
-            // 真取消，或凭据代次/活动档案在等待期间已变：由最新的生命周期操作接管。
-            return .cancelled
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                scope: credentialScope
+            ) {
+                await lockScreenApprovalStore.reconcileDeliveredNotifications()
+            }
         } catch {
-            appStore.connectionStatus = .failed(error.localizedDescription)
-            appStore.lastError = error.localizedDescription
-            // Store 仍要离开后台态，否则提醒清理和后续重连会一直停在挂起状态；
-            // 它内部会因为没有凭据而不发任何请求。
-            await sessionStore.resumeFromForeground()
-            return .credentialsUnavailable
+            return await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+                error, appStore: appStore, sessionStore: sessionStore, scope: credentialScope
+            )
         }
-        guard !Task.isCancelled else { return .cancelled }
+        guard !Task.isCancelled, credentialScope.isCurrent(appStore) else { return .cancelled }
+        if appStore.hasNoConfiguredHost {
+            await sessionStore.resumeFromForeground()
+            return .completed
+        }
+        let outcome = await restoreForegroundConnection(recoverTailcat: recoverTailcat)
+        if outcome == .completed {
+            await refreshLockScreenApprovalLifecycle(markFailure: true)
+        }
+        return outcome
+    }
+
+    private func restoreForegroundConnection(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
+        let warmUp = recoverTailcat ? sessionStore.beginConnectionWarmUp() : SessionStore.invalidConnectionWarmUpToken
+        defer { sessionStore.endConnectionWarmUp(warmUp) }
         if recoverTailcat {
+            let scope = appStore.activeHostScope
+            let credentials = appStore.credentialLifecycleGeneration
+            let pathGeneration = sessionStore.networkPathGeneration
+            if sessionStore.needsTailcatRouteForNetworkRecovery, sessionStore.isNetworkUnavailable {
+                await sessionStore.resumeFromForeground(failedTailcatPathGeneration: pathGeneration)
+                return .tailcatUnavailable
+            }
             let tailcatReady = await tailcatExperimentController
                 .recoverRouteFromForeground(appStore: appStore)
             guard !Task.isCancelled else { return .cancelled }
             guard tailcatReady else {
-                // 保留 needsTailcatRecoveryAfterBackground，下一次 .active 继续重试。
-                // Tailcat 未就绪时 endpoint 被锁到不可用的 loopback，恢复只会本机失败。
-                await sessionStore.resumeFromForeground()
+                if appStore.activeHostScope == scope, appStore.credentialLifecycleGeneration == credentials,
+                   appStore.connectionTermination == nil,
+                   sessionStore.connectionTermination == nil, !sessionStore.isNetworkUnavailable {
+                    let message: String?
+                    switch tailcatExperimentController.state {
+                    case .failed(let failure): message = failure
+                    case .unavailable, .needsAddress: message = tailcatExperimentController.state.connectionMethodSummary
+                    default: message = nil
+                    }
+                    if let message {
+                        appStore.connectionStatus = .failed(message)
+                        appStore.lastError = message
+                    }
+                }
+                // 网络恢复事件会重建代理，下一次回前台也会检查线路。
+                await sessionStore.resumeFromForeground(failedTailcatPathGeneration: pathGeneration)
                 return .tailcatUnavailable
             }
             needsTailcatRecoveryAfterBackground = false
         }
         guard !Task.isCancelled else { return .cancelled }
-        await sessionStore.resumeFromForeground()
-        await refreshLockScreenApprovalLifecycle(markFailure: true)
+        let preparesRuntime = recoverTailcat && sessionStore.canPrepareTailcatForegroundRuntime
+        if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
+           sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
+            // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
+            async let verified = appStore.preflightConnection()
+            await sessionStore.resumeFromForeground()
+            _ = await verified
+        } else {
+            await sessionStore.resumeFromForeground(preparesForegroundRuntime: preparesRuntime)
+        }
         return .completed
+    }
+
+    private var sessionListPollingTaskID: SessionListPollingTaskID {
+        SessionListPollingTaskID(
+            isSceneActive: scenePhase == .active,
+            hasNoConfiguredHost: appStore.hasNoConfiguredHost,
+            selectedProjectID: scenePhase == .active && !appStore.hasNoConfiguredHost
+                ? sessionStore.selectedProjectID
+                : nil
+        )
     }
 
     private var lockScreenApprovalLifecycleTaskID: String {
         [
             scenePhase == .active ? "active" : "inactive",
+            appStore.hasNoConfiguredHost ? "no-host" : "host",
             appStore.activeConnectionProfileID ?? "",
             lockScreenApprovalStore.registeredProfileID ?? "",
 			lockScreenApprovalStore.notificationsEnabled ? "on" : "off",
@@ -395,6 +685,7 @@ struct RootView: View {
 
     private func refreshLockScreenApprovalLifecycle(markFailure: Bool) async {
         guard scenePhase == .active, hasCompletedInitialBootstrap,
+			  !appStore.hasNoConfiguredHost,
 			  appStore.canEnterWorkbench,
 			  let profileID = lockScreenApprovalStore.registeredProfileID ?? appStore.activeConnectionProfileID else {
             return
@@ -491,7 +782,8 @@ struct RootView: View {
         guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
         // 恢复失败只对发生失败的那台 Mac 生效；用户切到别的 Mac 后不再用旧结论拦通知。
         if let resumeOutcome = foregroundResume.outcome(forActiveProfileID: appStore.activeConnectionProfileID),
-           resumeOutcome.blocksNotificationRouting {
+           resumeOutcome.blocksNotificationRouting,
+           resumeOutcome != .tailcatUnavailable || sessionStore.needsTailcatRouteForNetworkRecovery {
             NotificationRouteDiagnostics.record(
                 stage: NotificationRouteDiagnostics.Stage.sessionOpen,
                 outcome: "deferred",
@@ -500,6 +792,7 @@ struct RootView: View {
             )
             if lastResumeFailureAlertDeliveryID != delivery.id {
                 lastResumeFailureAlertDeliveryID = delivery.id
+                retryNotificationOpen = delivery
                 notificationRouteAlertMessage = L10n.text("ui.push_route_connection_not_restored")
             }
             return .retryLater
@@ -520,8 +813,7 @@ struct RootView: View {
             return notificationDeliveryOutcome(intent)
         }
         return await openLockScreenApprovalDetailsFromServer(
-            notification,
-            intent: intent,
+            delivery,
             reference: reference
         )
     }
@@ -559,10 +851,11 @@ struct RootView: View {
     }
 
     private func openLockScreenApprovalDetailsFromServer(
-        _ notification: LockScreenApprovalNotification,
-        intent: UUID,
+        _ delivery: LockScreenApprovalDelivery,
         reference: String?
     ) async -> NotificationDeliveryOutcome {
+        let notification = delivery.notification
+        let intent = delivery.navigationIntent
         do {
             let source = try await resolveSourceClient(for: notification, intent: intent, reference: reference)
             guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
@@ -605,6 +898,14 @@ struct RootView: View {
             // 真取消（切后台、新通知顶替）静默保留；合成的 CancellationError（凭据代次
             // 或活动档案变了）任务并未被取消，必须如实提示，否则用户点了没反应。
             guard !Task.isCancelled else { return .retryLater }
+            switch error {
+            case is URLError, is CancellationError, LockScreenApprovalRoutingError.sourceCredentialUnavailable:
+                retryNotificationOpen = delivery
+            case AgentAPIError.server(let status, _) where status >= 500:
+                retryNotificationOpen = delivery
+            default:
+                break
+            }
             notificationRouteAlertMessage = LockScreenApprovalRouting.detailsErrorMessage(
                 error,
                 for: notification
@@ -724,6 +1025,10 @@ struct RootView: View {
                 correlation: reference,
                 elapsedMilliseconds: elapsed
             )
+            if let delivery = notificationResponseAdapter.approvalInbox.pending,
+               delivery.navigationIntent == navigationIntent, delivery.decision == nil {
+                retryNotificationOpen = delivery
+            }
             notificationRouteAlertMessage = message
         }
         return outcome
@@ -872,12 +1177,39 @@ struct RootView: View {
         return decoded
     }
 
+    private var notificationOffer: TaskNotificationOffer? {
+        guard scenePhase == .active,
+              lockScreenApprovalStore.notificationsEnabled,
+              lockScreenApprovalStore.status == .permissionRequired,
+              let id = appStore.activeConnectionProfileID,
+              lockScreenApprovalStore.hostSupportsPush(for: id),
+              lockScreenApprovalStore.hasConsented(for: id),
+              lockScreenApprovalStore.registeredProfileID == nil || lockScreenApprovalStore.registeredProfileID == id
+        else { return nil }
+        return TaskNotificationOffer {
+            Task {
+                await lockScreenApprovalStore.requestPermissionIfNeeded()
+                guard appStore.activeConnectionProfileID == id else { return }
+                await refreshLockScreenApprovalLifecycle(markFailure: true)
+                guard lockScreenApprovalStore.notificationsEnabled else { return }
+                if case .active = lockScreenApprovalStore.status {
+                    sessionStore.setStatusMessage(L10n.text("ui.push_enabled_feedback"))
+                } else if case .notificationsDenied = lockScreenApprovalStore.status {
+                    sessionStore.setStatusMessage(L10n.text("ui.push_denied_feedback"))
+                } else if scenePhase == .active {
+                    sessionStore.setStatusMessage(L10n.text("ui.push_setup_incomplete"))
+                }
+            }
+        }
+    }
+
     private var appShell: some View {
         UnifiedWorkbenchShell(
             showingInspector: $showingLogInspector,
             restorationRoute: workbenchRouteBinding
         )
         // 工作台挂载后才接管前台回复提醒；首次配置页仍走系统横幅（#510）。
+        .environment(\.taskNotificationOffer, notificationOffer)
         .foregroundSessionNoticeToasts()
         // 操作反馈和回复提醒都落在当前页导航栏与会话页状态卡片之下（#738）。
         .inAppNoticePlacementScope()
@@ -903,6 +1235,13 @@ private struct NotificationRouteTaskID: Equatable {
 private struct LockScreenApprovalRoutingTaskID: Equatable {
     let closedReason: NotificationRoutingGate.ClosedReason?
     let pending: LockScreenApprovalDelivery?
+    let tailcatRouteMissing: Bool
+}
+
+private struct SessionListPollingTaskID: Equatable {
+    let isSceneActive: Bool
+    let hasNoConfiguredHost: Bool
+    let selectedProjectID: String?
 }
 
 /// SwiftUI 的容器宽度会随 Split View 改变；通过实际 Window Scene 读取物理屏幕，
@@ -973,7 +1312,8 @@ private struct MimiRelayConnectionLifecycle: ViewModifier {
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore)
         }
         .onChange(of: appStore.activeConnectionProfileID) { _, _ in
-            sessionStore.cancelMimiRelay()
+            // reconcileMimiRelay 内部已按 mimiRelay.profileID != profile.id 取消旧电脑任务；
+            // 这里不能无条件 cancelMimiRelay()，否则前面其他 onChange 刚为新电脑启动的启用会被立即打断并触发自回滚（#1200）。
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore)
         }
     }

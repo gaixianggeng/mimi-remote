@@ -72,8 +72,8 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 两个直接上游均为 BSD-3-Clause：
 
-- `github.com/tailscale/tailcat` v0.7.0：<https://github.com/tailscale/tailcat/blob/v0.7.0/LICENSE>
-- `tailscale.com`（提交 `a2263542f260`）：<https://github.com/tailscale/tailscale/blob/a2263542f260/LICENSE>
+- `github.com/tailscale/tailcat` v0.8.0：<https://github.com/tailscale/tailcat/blob/v0.8.0/LICENSE>
+- `tailscale.com`（提交 `6a92f86aceb2`）：<https://github.com/tailscale/tailscale/blob/6a92f86aceb2/LICENSE>
 
 许可证正文逐字取自 Go 模块代理分发、经 `experiments/tailcat/go.sum` 校验的模块源码；上述两个上游的正文已与 GitHub 对应版本的 LICENSE 文件核对一致。`golang.org/x/*` 与 `tailscale.com` 另附 PATENTS 专利授权文件，它不是再分发条件，未在此复制，见各模块源码。
 
@@ -81,56 +81,57 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 | 依赖 | 版本 | 许可证 | 编入的发布产物 |
 | --- | --- | --- | --- |
-| `Go standard library/runtime` | `go1.27.1` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `Go standard library/runtime` | `go1.27.4` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `filippo.io/edwards25519` | `v1.2.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/alexbrainman/sspi` | `v0.0.0-20250919150558-7d374ff0d59e` | BSD-3-Clause | Windows 安装包 sidecar |
 | `github.com/anmitsu/go-shlex` | `v0.0.0-20200514113438-38f4b401e2be` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/coder/websocket` | `v1.8.14` | ISC | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
-| `github.com/creachadair/msync` | `v0.8.1` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/coder/websocket` | `v1.8.15` | ISC | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/creachadair/msync` | `v0.10.1` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/creack/pty` | `v1.1.24` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架；正文见上文同版本条目 |
-| `github.com/dblohm7/wingoes` | `v0.0.0-20240119213807-a09d6be7affa` | BSD-3-Clause | Windows 安装包 sidecar |
-| `github.com/fxamacker/cbor/v2` | `v2.9.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/gaissmai/bart` | `v0.26.1` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/go-json-experiment/json` | `v0.0.0-20260623181947-01eb4420fa68` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/dblohm7/wingoes` | `v0.0.0-20260526185140-fb298caac7ca` | BSD-3-Clause | Windows 安装包 sidecar |
+| `github.com/fxamacker/cbor/v2` | `v2.9.3` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/gaissmai/bart` | `v0.29.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/go-json-experiment/json` | `v0.0.0-20260820222146-c27c302e5fc3` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/godbus/dbus/v5` | `v5.2.2` | BSD-2-Clause | Linux 归档 sidecar；正文见上文同版本条目 |
 | `github.com/golang/groupcache` | `v0.0.0-20241129210726-2c02b8208cf8` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/google/btree` | `v1.1.3` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/hdevalence/ed25519consensus` | `v0.2.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/jsimonetti/rtnetlink` | `v1.4.1` | MIT | Linux 归档 sidecar |
-| `github.com/klauspost/compress` | `v1.19.1` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/jsimonetti/rtnetlink` | `v1.4.2` | MIT | Linux 归档 sidecar |
+| `github.com/klauspost/compress` | `v1.20.2` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/kr/fs` | `v0.1.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/mdlayher/netlink` | `v1.7.3-0.20250113171957-fbb4dce95f42` | MIT | Linux 归档 sidecar |
-| `github.com/mdlayher/socket` | `v0.5.1` | MIT | Linux 归档 sidecar |
+| `github.com/mdlayher/netlink` | `v1.11.2` | MIT | Linux 归档 sidecar |
+| `github.com/mdlayher/socket` | `v0.7.0` | MIT | Linux 归档 sidecar |
 | `github.com/mitchellh/go-ps` | `v1.0.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
-| `github.com/pires/go-proxyproto` | `v0.8.1` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/pkg/sftp` | `v1.13.6` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/safchain/ethtool` | `v0.3.0` | Apache-2.0 | Linux 归档 sidecar |
+| `github.com/pires/go-proxyproto` | `v0.15.0` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/pkg/sftp` | `v1.13.11` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/safchain/ethtool` | `v0.7.0` | Apache-2.0 | Linux 归档 sidecar |
 | `github.com/tailscale/certstore` | `v0.1.1-0.20260409135935-3638fb84b77d` | MIT | Windows 安装包 sidecar |
-| `github.com/tailscale/gliderssh` | `v0.3.4-0.20260716005906-1a0f895faf28` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/gliderssh` | `v0.3.4-0.20261026144310-31f7cf365d3a` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/tailscale/go-winio` | `v0.0.0-20231025203758-c4f33415bf55` | MIT | Windows 安装包 sidecar |
-| `github.com/tailscale/hujson` | `v0.0.0-20260302212456-ecc657c15afd` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
+| `github.com/tailscale/hujson` | `v0.0.0-20260727124030-b80ff77dac4f` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
 | `github.com/tailscale/peercred` | `v0.0.0-20250107143737-35a0c7bd7edc` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
-| `github.com/tailscale/tailcat` | `v0.7.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/tailscale/web-client-prebuilt` | `v0.0.0-20250124233751-d4cd19a26976` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/tailscale/wireguard-go` | `v0.0.0-20260911194433-e3222a3340cd` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/u-root/u-root` | `v0.14.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
+| `github.com/tailscale/tailcat` | `v0.8.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/web-client-prebuilt` | `v0.0.0-20260917222731-e0ed2d0d0fea` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/wireguard-go` | `v0.0.0-20261117232807-a1800e9c5305` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/u-root/u-root` | `v0.16.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
 | `github.com/x448/float16` | `v0.8.4` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `go4.org/mem` | `v0.0.0-20240501181205-ae6ca9944745` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `go4.org/netipx` | `v0.0.0-20260823151212-3075585bcbeb` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/crypto` | `v0.57.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/exp` | `v0.0.0-20260410095643-746e56fc9e2f` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/crypto` | `v0.59.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/exp` | `v0.0.0-20260908205506-85c1c2202aba` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `golang.org/x/mobile` | `v0.0.0-20260821190718-4776eadac327` | BSD-3-Clause | iOS App 框架 |
-| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/sync` | `v0.23.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/sys` | `v0.48.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/term` | `v0.46.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/text` | `v0.42.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/time` | `v0.15.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/net` | `v0.62.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/sync` | `v0.25.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/sys` | `v0.50.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/term` | `v0.48.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/text` | `v0.44.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/time` | `v0.16.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `golang.zx2c4.com/wintun` | `v0.0.0-20230126152724-0fa3db229ce2` | MIT | Windows 安装包 sidecar |
-| `golang.zx2c4.com/wireguard/windows` | `v0.5.3` | MIT | Windows 安装包 sidecar |
-| `gvisor.dev/gvisor` | `v0.0.0-20260915211658-a6f909f08a72` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `tailscale.com` | `v1.103.0-pre.0.20260916030321-a2263542f260` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/klauspost/compress/internal/snapref/LICENSE` | `v1.19.1` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
-| `github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt` | `v1.19.1` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
+| `golang.zx2c4.com/wireguard/windows` | `v1.0.1` | MIT | Windows 安装包 sidecar |
+| `gvisor.dev/gvisor` | `v0.0.0-20261117040555-0303b2605d5e` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `tailscale.com` | `v1.105.0-pre.0.20261118173401-6a92f86aceb2` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/klauspost/compress/internal/snapref/LICENSE` | `v1.20.2` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
+| `github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt` | `v1.20.2` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
 
 ## 公共领域视觉素材
 
@@ -2607,7 +2608,7 @@ SOFTWARE.
 
 ## Tailcat 连接组件许可证正文
 
-### Go standard library/runtime go1.27.1
+### Go standard library/runtime go1.27.4
 
 使用范围：Tailcat 组件的 Go 运行时（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2675,6 +2676,40 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+### github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e
+
+使用范围：Tailcat（Windows 安装包 sidecar）
+
+```text
+Copyright (c) 2012 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
@@ -2702,9 +2737,9 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/coder/websocket v1.8.14
+### github.com/coder/websocket v1.8.15
 
-使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar）
+使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
 ```text
 Copyright (c) 2025 Coder
@@ -2722,7 +2757,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-### github.com/creachadair/msync v0.8.1
+### github.com/creachadair/msync v0.10.1
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2755,7 +2790,7 @@ IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
 OF SUCH DAMAGE.
 ```
 
-### github.com/dblohm7/wingoes v0.0.0-20240119213807-a09d6be7affa
+### github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca
 
 使用范围：Tailcat（Windows 安装包 sidecar）
 
@@ -2791,7 +2826,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/fxamacker/cbor/v2 v2.9.0
+### github.com/fxamacker/cbor/v2 v2.9.3
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2819,14 +2854,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/gaissmai/bart v0.26.1
+### github.com/gaissmai/bart v0.29.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
 ```text
 MIT License
 
-Copyright (c) 2024 Karl Gaissmaier
+Copyright (c) 2026 Karl Gaissmaier
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2847,7 +2882,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/go-json-experiment/json v0.0.0-20260623181947-01eb4420fa68
+### github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3323,7 +3358,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/jsimonetti/rtnetlink v1.4.1
+### github.com/jsimonetti/rtnetlink v1.4.2
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -3340,7 +3375,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/klauspost/compress v1.19.1
+### github.com/klauspost/compress v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3685,14 +3720,14 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42
+### github.com/mdlayher/netlink v1.11.2
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
 ```text
 # MIT License
 
-Copyright (C) 2016-2022 Matt Layher
+Copyright (C) 2016-2026 Matt Layher
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -3701,7 +3736,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/mdlayher/socket v0.5.1
+### github.com/mdlayher/socket v0.7.0
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -3745,7 +3780,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### github.com/pires/go-proxyproto v0.8.1
+### github.com/pires/go-proxyproto v0.15.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3953,7 +3988,7 @@ THE SOFTWARE.
    limitations under the License.
 ```
 
-### github.com/pkg/sftp v1.13.6
+### github.com/pkg/sftp v1.13.11
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3969,7 +4004,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/safchain/ethtool v0.3.0
+### github.com/safchain/ethtool v0.7.0
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -4162,7 +4197,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
       same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright {yyyy} {name of copyright owner}
+   Copyright (c) 2015 The Ethtool Authors
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -4205,7 +4240,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/tailscale/gliderssh v0.3.4-0.20260716005906-1a0f895faf28
+### github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4267,7 +4302,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/tailscale/hujson v0.0.0-20260302212456-ecc657c15afd
+### github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar）
 
@@ -4337,7 +4372,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/tailcat v0.7.0
+### github.com/tailscale/tailcat v0.8.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4372,7 +4407,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976
+### github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4407,7 +4442,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/wireguard-go v0.0.0-20260911194433-e3222a3340cd
+### github.com/tailscale/wireguard-go v0.0.0-20261117232807-a1800e9c5305
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4431,7 +4466,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/u-root/u-root v0.14.0
+### github.com/u-root/u-root v0.16.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架）
 
@@ -4737,7 +4772,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/crypto v0.57.0
+### golang.org/x/crypto v0.59.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4771,7 +4806,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
+### golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4839,7 +4874,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/net v0.59.0
+### golang.org/x/net v0.62.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4873,7 +4908,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/sync v0.23.0
+### golang.org/x/sync v0.25.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4907,7 +4942,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/sys v0.48.0
+### golang.org/x/sys v0.50.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4941,7 +4976,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/term v0.46.0
+### golang.org/x/term v0.48.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4975,7 +5010,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/text v0.42.0
+### golang.org/x/text v0.44.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5009,7 +5044,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/time v0.15.0
+### golang.org/x/time v0.16.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5067,12 +5102,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### golang.zx2c4.com/wireguard/windows v0.5.3
+### golang.zx2c4.com/wireguard/windows v1.0.1
 
 使用范围：Tailcat（Windows 安装包 sidecar）
 
 ```text
-Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+Copyright (C) 2018-2026 WireGuard LLC. All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the "Software"),
@@ -5093,7 +5128,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### gvisor.dev/gvisor v0.0.0-20260915211658-a6f909f08a72
+### gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5354,7 +5389,7 @@ Some files carry the "BSD" license, noted at the top of each file:
    POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### tailscale.com v1.103.0-pre.0.20260916030321-a2263542f260
+### tailscale.com v1.105.0-pre.0.20261118173401-6a92f86aceb2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5389,7 +5424,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/klauspost/compress/internal/snapref/LICENSE v1.19.1
+### github.com/klauspost/compress/internal/snapref/LICENSE v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架），模块内被编入的子目录自带的许可证
 
@@ -5423,7 +5458,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt v1.19.1
+### github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架），模块内被编入的子目录自带的许可证
 

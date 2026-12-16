@@ -22,8 +22,10 @@ import (
 
 	"github.com/gaixianggeng/mimi-remote/internal/claudebridge"
 	"github.com/gaixianggeng/mimi-remote/internal/claudeenv"
+	"github.com/gaixianggeng/mimi-remote/internal/cliinspect"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/debuglog"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
 const claudeBridgePolicyErrorCode = -32081
@@ -58,6 +60,7 @@ func claudeBridgeFrameSeq(payload []byte) (uint64, bool) {
 }
 
 type appServerBridgeProbe struct {
+	cliPath   string
 	Status    string
 	Path      string
 	Version   string
@@ -137,6 +140,7 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 		r.setClaudeBridgeProbe(probe)
 		return probe
 	}
+	minimum := ""
 	if isAdapter {
 		capabilities, err := probeClaudeAdapterCapabilities(path, r.cfg.Claude.Args, r.cfg.Claude.Env)
 		if err != nil {
@@ -146,15 +150,19 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 			return probe
 		}
 		probe.Adapter = &capabilities
-		// 适配器声明了 Claude Code 下限：已知过旧时整条通道标为不可用，客户端连接时就能看到
-		// 升级提示，而不是等发出第一条消息才失败。找不到或无法确认版本时不在这里拦。
-		if version, ok := r.claudeCode.version(r.cfg.Claude.Env); ok && !capabilities.ClaudeCodeSupported(version) {
-			probe.Status = "claude_unsupported"
-			probe.Error = claudebridge.ClaudeCodeUpgradeMessage(version, capabilities.ClaudeCode.MinimumVersion)
-			r.setClaudeBridgeProbe(probe)
-			return probe
-		}
+		minimum = capabilities.ClaudeCode.MinimumVersion
 	}
+	cli, err := r.claudeCode.resolve(setup.ClaudeRuntime(r.cfg.Claude, minimum, buildClaudeBridgeEnv(r.cfg.Claude.Env)))
+	if err != nil {
+		probe.Status, probe.Error = "claude_missing", "请检查 Claude Code 安装或配置的路径"
+		if errors.Is(err, setup.ErrRuntimeIncompatible) {
+			probe.Status = "claude_unsupported"
+			probe.Error = claudebridge.ClaudeCodeUpgradeMessage(cli.Version, minimum)
+		}
+		r.setClaudeBridgeProbe(probe)
+		return probe
+	}
+	probe.cliPath = cli.Path
 	probe.Status = "ready"
 	probe.Healthy = true
 	r.setClaudeBridgeProbe(probe)
@@ -178,6 +186,9 @@ func (r *Router) setClaudeBridgeProbe(probe appServerBridgeProbe) {
 func (r *Router) claudeBridgeProbe() appServerBridgeProbe {
 	r.claudeMu.Lock()
 	defer r.claudeMu.Unlock()
+	if !r.cfg.Claude.Enabled {
+		return appServerBridgeProbe{Status: "disabled"}
+	}
 	if r.claudeProbe.CheckedAt.IsZero() {
 		return appServerBridgeProbe{Status: "unknown"}
 	}
@@ -221,9 +232,7 @@ func resolveClaudeBridgePath(command string, legacy bool) (string, bool) {
 func probeClaudeBridgeVersion(path string, args []string, env map[string]string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, append(append([]string{}, args...), "--version")...)
-	cmd.Env = buildClaudeBridgeEnv(env)
-	output, err := cmd.Output()
+	output, err := cliinspect.Stdout(ctx, path, buildClaudeBridgeEnv(env), append(append([]string{}, args...), "--version")...)
 	if err != nil {
 		return "", false
 	}
@@ -251,6 +260,17 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		writeGatewayRuntimeError(client, "CLAUDE_DISABLED", "Claude Code runtime 未启用")
 		return
 	}
+	// The bridge outlives this connection, so a client that names a session
+	// resumes the one it had; an unnamed client gets an isolated session and
+	// today's semantics.
+	sessionKey := claudeGatewaySessionKey(req)
+	lease, ok := r.claimClaudeForeground(sessionKey, client)
+	if !ok {
+		writeGatewayRuntimeError(client, "CLAUDE_BRIDGE_LIMIT_EXCEEDED", "Claude bridge 并发数已达上限，请稍后重试")
+		return
+	}
+	defer r.releaseClaudeForeground(lease)
+
 	// 直连 WS 可能不经过 config 接口；握手前按 TTL 重探，避免复用启动时的旧 probe 状态。
 	r.refreshClaudeBridgeProbeIfStale()
 	probe := r.claudeBridgeProbe()
@@ -272,16 +292,6 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		})
 		return
 	}
-	// The bridge outlives this connection, so a client that names a session
-	// resumes the one it had; an unnamed client gets an isolated session and
-	// today's semantics.
-	sessionKey := claudeGatewaySessionKey(req)
-	lease, ok := r.claimClaudeForeground(sessionKey, client)
-	if !ok {
-		writeGatewayRuntimeError(client, "CLAUDE_BRIDGE_LIMIT_EXCEEDED", "Claude bridge 并发数已达上限，请稍后重试")
-		return
-	}
-	defer r.releaseClaudeForeground(lease)
 
 	ctx, cancel := context.WithCancel(req.Context())
 	defer cancel()
@@ -290,10 +300,14 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 	if _, err := r.claudeBridge.ensure(
 		bin,
 		r.cfg.Claude.Args,
-		claudeBridgeRuntimeEnv(r.cfg.Claude, probe.Adapter != nil),
+		probe.launchEnv(r.cfg.Claude),
 	); err != nil {
 		log.Printf("claude bridge ensure failed err=%v", err)
-		writeGatewayRuntimeError(client, "CLAUDE_BRIDGE_START_FAILED", "启动 Claude bridge 失败")
+		if errors.Is(err, errAdapterRestartRequired) {
+			writeGatewayRuntimeError(client, "CLAUDE_BRIDGE_START_FAILED", errAdapterRestartRequired.Error())
+		} else {
+			writeGatewayRuntimeError(client, "CLAUDE_BRIDGE_START_FAILED", "启动 Claude bridge 失败")
+		}
 		return
 	}
 	upstream, bridgeCursorEpoch, err := r.claudeBridge.dial()
@@ -356,18 +370,12 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		}
 	}
 
+	defer r.trackConnectedClient(req, appServerRuntimeClaudeID)()
 	monitor := r.monitor.startGatewayConnection(requestRemoteHost(req), req.Host, "claude:"+filepath.Base(bin), time.Since(start))
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex
 	configureGatewayReadConn(client)
-	policy := &appServerGatewayPolicy{
-		router:                r,
-		runtimeID:             "claude",
-		pendingThreads:        map[string]appServerGatewayPendingThreadRequest{},
-		pendingServerRequests: map[string]appServerGatewayPendingServerRequest{},
-		activeServerTurns:     map[string]struct{}{},
-		allowedThreads:        map[string]appServerGatewayAllowedThread{},
-	}
+	policy := lease.policy
 	defer func() {
 		if !upstreamOwnedByObserver {
 			policy.close()
@@ -389,6 +397,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 			r.claudeBridge,
 			sessionKey,
 			bridgeCursorEpoch,
+			nil,
 		)
 		upstreamReaderDone <- readerReason
 		done <- readerReason
@@ -620,7 +629,7 @@ func copyClientFramesToClaudeBridge(client *websocket.Conn, stdin io.Writer, cli
 	}
 }
 
-func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, supervisor *claudeBridgeSupervisor, sessionKey string, bridgeCursorEpoch uint64) string {
+func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, supervisor *claudeBridgeSupervisor, sessionKey string, bridgeCursorEpoch uint64, writeInternalRequest func([]byte) error) string {
 	// bufio.Scanner 在单行超过 buffer 上限时会以 ErrTooLong 终止扫描，等于让一条超大
 	// 帧（例如一次超大文件 Read 的 base64 输出）撕掉整条 WS 连接、触发客户端重连循环。
 	// 改用有界逐行读取：超过上限的单帧只丢弃并记诊断，连接继续存活。上限沿用客户端
@@ -639,7 +648,7 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 				monitor.recordDropped("upstream_to_client", maxLine, 0)
 			}
 		} else if payload := bytes.TrimSpace(line); len(payload) > 0 {
-			if reason, ok := forwardClaudeBridgeFrame(payload, client, clientWriteMu, policy, monitor); ok {
+			if reason, ok := forwardClaudeBridgeFrame(payload, client, clientWriteMu, policy, monitor, writeInternalRequest); ok {
 				return reason
 			}
 			// Only frames we finished handling advance the cursor, so whatever
@@ -664,31 +673,53 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 
 // forwardClaudeBridgeFrame runs one upstream frame through the policy layer and
 // forwards it to the client. It returns a non-empty close reason + true only
-// when the caller must tear the connection down (client write failed).
-func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor) (string, bool) {
+// when the caller must tear the connection down (client or internal write failed).
+func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
 	policyStart := time.Now()
-	forwardPayload, forward, policyErr := policy.observeUpstreamFrame(websocket.TextMessage, payload)
-	policyDuration := time.Since(policyStart)
-	if policyErr != nil {
-		if monitor != nil {
-			monitor.recordPolicyError("upstream_to_client", policy.runtimeID, payload, policyErr, policyDuration)
+	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
+	if len(decision.upstreamRequest) > 0 {
+		if !policy.canSendAgyGlobalListContinuation() {
+			decision.abortUpstreamRequest()
+			return "", false
 		}
-		if !writeGatewayPolicyError(client, clientWriteMu, policyErr) {
+		if writeInternalRequest == nil {
+			decision.abortUpstreamRequest()
+			return "bridge_internal_request_unavailable", true
+		}
+		if err := writeInternalRequest(decision.upstreamRequest); err != nil {
+			decision.abortUpstreamRequest()
+			return gatewayCloseReason("bridge_stdin_write", err), true
+		}
+		return "", false
+	}
+	policyDuration := time.Since(policyStart)
+	pinGrace := time.Duration(0)
+	defer func() {
+		if decision.releasePins != nil {
+			decision.releasePins(pinGrace)
+		}
+	}()
+	if decision.policyErr != nil {
+		if monitor != nil {
+			monitor.recordPolicyError("upstream_to_client", policy.runtimeID, payload, decision.policyErr, policyDuration)
+		}
+		if !writeGatewayPolicyError(client, clientWriteMu, decision.policyErr) {
 			return "upstream_policy_error_write_failed", true
 		}
 		return "", false
 	}
-	if !forward {
+	if !decision.forward {
 		if monitor != nil {
 			monitor.recordDropped("upstream_to_client", len(payload), policyDuration)
 		}
 		return "", false
 	}
-	frame := append([]byte(nil), forwardPayload...)
+	frame := append([]byte(nil), decision.forwardPayload...)
 	writeStart := time.Now()
 	if err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, frame); err != nil {
 		return gatewayCloseReason("client_write", err), true
 	}
+	pinGrace = appServerHistoryMediaReadGrace
 	if monitor != nil {
 		monitor.recordForward("upstream_to_client", len(payload), len(frame), policyDuration, time.Since(writeStart), frame)
 	}
@@ -772,6 +803,14 @@ func pingClientGateway(ctx context.Context, client *websocket.Conn, clientWriteM
 const claudeAdapterLogLevelEnv = "MIMI_CLAUDE_ADAPTER_LOG"
 const claudeAdapterTurnHintsEnv = "MIMI_CLAUDE_TURN_HINTS_ENABLED"
 
+func (p appServerBridgeProbe) launchEnv(cfg config.ClaudeConfig) map[string]string {
+	env := claudeBridgeRuntimeEnv(cfg, p.Adapter != nil)
+	if p.cliPath != "" {
+		env["CLAUDE_BRIDGE_CLAUDE_BIN"] = p.cliPath
+	}
+	return env
+}
+
 func claudeBridgeRuntimeEnv(cfg config.ClaudeConfig, isAdapter bool) map[string]string {
 	env := make(map[string]string, len(cfg.Env)+1)
 	for key, value := range cfg.Env {
@@ -802,20 +841,27 @@ func claudeBridgeDebugLine(line string) bool {
 // captureClaudeBridgeStderr 把 bridge 的 stderr 分流：详细记录窗口内全部写进本机调试日志；
 // debug / trace 行只进调试日志，其余照旧进标准日志。
 func captureClaudeBridgeStderr(stderr io.Reader, sensitiveValues []string) {
+	captureResidentAdapterStderr("claude-bridge", "claude bridge", stderr, sensitiveValues, nil)
+}
+
+func captureResidentAdapterStderr(debugComponent string, label string, stderr io.Reader, sensitiveValues []string, consume func(string) bool) {
 	scanner := bufio.NewScanner(stderr)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for scanner.Scan() {
+		if consume != nil && consume(scanner.Text()) {
+			continue
+		}
 		line := sanitizeClaudeBridgeDiagnostic(scanner.Text(), sensitiveValues)
 		if line == "" {
 			continue
 		}
-		debuglog.Printf("claude-bridge", "%s", line)
+		debuglog.Printf(debugComponent, "%s", line)
 		if !claudeBridgeDebugLine(line) {
-			log.Printf("claude bridge stderr: %s", line)
+			log.Printf("%s stderr: %s", strings.ToLower(label), line)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		log.Printf("claude bridge stderr scanner error err=%v", err)
+		log.Printf("%s stderr scanner error err=%v", strings.ToLower(label), err)
 		// 超长行让 Scanner 停下后也要继续排空管道，否则 bridge 写 stderr 会被阻塞。
 		_, _ = io.Copy(io.Discard, stderr)
 	}
@@ -836,6 +882,9 @@ func sanitizeClaudeBridgeDiagnostic(value string, sensitiveValues []string) stri
 
 func sanitizeGatewayDiagnostic(value string) string {
 	line := strings.TrimSpace(value)
+	if isClientSessionName(line) {
+		return "<redacted client>"
+	}
 	if line == "" {
 		return ""
 	}

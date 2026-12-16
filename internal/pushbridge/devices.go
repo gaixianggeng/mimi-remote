@@ -29,6 +29,7 @@ type Device struct {
 	ID                    string    `json:"id"`
 	Ticket                string    `json:"ticket"`
 	Platform              string    `json:"platform,omitempty"`
+	TerminalOnly          bool      `json:"terminal_only,omitempty"`
 	SupportsHolderWaiting bool      `json:"supports_holder_waiting,omitempty"`
 	ExpiresAt             time.Time `json:"expires_at"`
 	RegisteredAt          time.Time `json:"registered_at"`
@@ -40,6 +41,9 @@ type Device struct {
 
 // acceptsMessage 按设备声明的能力过滤回复提醒；Codex/Claude 终态对所有设备开放。
 func (d Device) acceptsMessage(message Message) bool {
+	if d.TerminalOnly && (message.Intermediate || !isTerminalEvent(message.Event)) {
+		return false
+	}
 	if message.Event == EventHolderWaiting && !d.SupportsHolderWaiting {
 		return false
 	}

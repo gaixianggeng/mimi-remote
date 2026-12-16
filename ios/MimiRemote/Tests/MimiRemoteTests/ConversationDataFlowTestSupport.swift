@@ -63,7 +63,17 @@ actor ReconnectDelayRecorder {
     }
 }
 
-final class MockWebSocketClient: SessionWebSocketClient {
+final class MockWebSocketClient: SessionWebSocketClient, SubagentApprovalSocket {
+    private(set) var childDecisions: [(SessionID, UUID, String, @MainActor (String) -> Void)] = []
+
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        childDecisions.append((parent, ticket.id, decision, onFailure))
+        return true
+    }
+
     var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -463,46 +473,6 @@ final class ThreadSearchResponseGate {
     }
 }
 
-final class SessionResponseGate {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<SessionResponse, Error>?
-    private var requestWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func response() async throws -> SessionResponse {
-        try await withCheckedThrowingContinuation { continuation in
-            let waiters = lock.withLock {
-                self.continuation = continuation
-                let waiters = requestWaiters
-                requestWaiters.removeAll()
-                return waiters
-            }
-            waiters.forEach { $0.resume() }
-        }
-    }
-
-    func waitUntilRequested() async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = lock.withLock {
-                guard self.continuation == nil else { return true }
-                requestWaiters.append(continuation)
-                return false
-            }
-            if shouldResume {
-                continuation.resume()
-            }
-        }
-    }
-
-    func resolve(_ response: SessionResponse) {
-        let continuation = lock.withLock {
-            let continuation = self.continuation
-            self.continuation = nil
-            return continuation
-        }
-        continuation?.resume(returning: response)
-    }
-}
-
 final class MockSessionStoreClient: SessionStoreAPIClient {
     private let requestLogLock = NSLock()
     private var requestedProjectIDsStorage: [String?] = []
@@ -518,15 +488,21 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let workspaceSessions: [String: [AgentSession]]
     let projectPages: [String: SessionsPage]
     let workspacePages: [String: SessionsPage]
+    var workspacePageHandler: ((AgentWorkspace, String?) async throws -> SessionsPage)?
     let cursorPages: [String: SessionsPage]
     let createSessionResponse: CreateSessionResponse?
     var createSessionResults: [Result<CreateSessionResponse, Error>]
     /// 结束会话的结果；nil 时保持历史行为（抛 unimplemented），只有显式设置时才返回成功或指定错误。
     var stopSessionResult: Result<Void, Error>?
+    var stopSessionHandler: ((String) async throws -> Void)?
+    var runtimeChannelDiagnosticsHandler: (() async -> [String: RuntimeChannelDiagnostic])?
     let sessionArchiveResults: [String: Result<Void, Error>]
     let sessionArchiveHandler: ((String, Bool) async throws -> Void)?
     let sessionForkResults: [String: Result<AgentSession, Error>]
     let threadGoalSetResults: [String: Result<ThreadGoal, Error>]
+    var threadGoalSetHandler: ((String) async throws -> ThreadGoal)?
+    var threadGoalHandler: ((String) async throws -> ThreadGoal?)?
+    var clearThreadGoalHandler: ((String) async throws -> Void)?
     let sessionResponses: [String: SessionResponse]
     let messagesResult: [CodexHistoryMessage]
     let historyPages: [String: HistoryMessagesPage]
@@ -559,17 +535,34 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let messagesError: Error?
     var modelOptionsResult: [CodexAppServerModelOption]
     var modelOptionsError: Error?
+    var runtimeConfigurationRefreshHandler: (() async throws -> Void)?
     var runtimeChannelAvailability: [String: Bool]
     /// 各 Runtime 通道是否声明 thread/goal/*；默认与真实 agentd 一致，只有 Codex 声明（#791）。
     var runtimeThreadGoalSupport: [String: Bool] = ["codex": true]
+    var runtimeThreadGoalSupportHandler: ((String) async throws -> Bool)?
+    /// 各 Runtime 通道是否声明 preserve_thread_permissions；默认与新版 agentd 一致（#1177）。
+    var runtimePreserveThreadPermissionSupport: [String: Bool] = ["codex": true, "agy": true]
+    /// 各 Runtime 通道是否声明 turn/steer；默认与真实 agentd 一致，Codex 与 Claude 声明（#1172）。
+    var runtimeTurnSteerSupport: [String: Bool] = ["codex": true, "claude": true]
     /// 探测抛错（不是返回 false）的 Runtime，模拟回前台换代窗口里没探成。
     var runtimeChannelErrors: Set<String> = []
     /// 按 Runtime 定向查询的目录；未设置的 Runtime 沿用聚合目录。
     var modelOptionsByRuntime: [String: [CodexAppServerModelOption]] = [:]
-    private(set) var targetedModelOptionsRequests: [String] = []
+    var targetedModelOptionsRequests: [String] {
+        requestLogLock.withLock { targetedModelOptionsRequestsStorage }
+    }
+    private var targetedModelOptionsRequestsStorage: [String] = []
     /// 各自只拦下一次请求，用来排出聚合与定向目录请求的先后。
-    var modelOptionsGate: PreparedConnectionGate?
-    var targetedModelOptionsGate: PreparedConnectionGate?
+    var modelOptionsGate: PreparedConnectionGate? {
+        get { requestLogLock.withLock { modelOptionsGateStorage } }
+        set { requestLogLock.withLock { modelOptionsGateStorage = newValue } }
+    }
+    private var modelOptionsGateStorage: PreparedConnectionGate?
+    var targetedModelOptionsGate: PreparedConnectionGate? {
+        get { requestLogLock.withLock { targetedModelOptionsGateStorage } }
+        set { requestLogLock.withLock { targetedModelOptionsGateStorage = newValue } }
+    }
+    private var targetedModelOptionsGateStorage: PreparedConnectionGate?
     let rateLimitsByRuntime: [String: RateLimitSummary]
     let rateLimitHandler: ((String) async throws -> RateLimitSummary?)?
     let controlledGlobalSessionsHandler: ((String?, Int?) async throws -> SessionsPage)?
@@ -626,13 +619,21 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     private(set) var worktreeCleanupPreviewCallCount = 0
     private(set) var requestedWorktreeCleanupPaths: [[String]] = []
     private(set) var requestedWorktreeCleanupPlanIDs: [String] = []
-    var requestedDirectoryPaths: [String] = []
+    var requestedDirectoryPaths: [String] {
+        requestLogLock.withLock { requestedDirectoryPathsStorage }
+    }
+    private var requestedDirectoryPathsStorage: [String] = []
     var requestedFileReadPaths: [String] = []
     var requestedHistoryMediaIDs: [String] = []
     var requestedHistoryOutputIDs: [String] = []
     var requestedCommandActionPaths: [String] = []
     var requestedCommandActionRuns: [RequestedCommandActionRun] = []
-    var requestedGitStatusPaths: [String] = []
+    /// WorkspaceGitStore.refreshWorkspaceGitSummaries 会在 TaskGroup 中并发调用 gitStatus(path:)，
+    /// 必须加锁避免协作线程池并发追加导致堆破坏。
+    var requestedGitStatusPaths: [String] {
+        requestLogLock.withLock { requestedGitStatusPathsStorage }
+    }
+    private var requestedGitStatusPathsStorage: [String] = []
     var requestedGitActions: [RequestedGitAction] = []
     var requestedGitPatchActions: [RequestedGitPatchAction] = []
     var requestedGitCommits: [RequestedGitCommit] = []
@@ -646,9 +647,11 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
     private var requestedSessionArchivesStorage: [RequestedSessionArchive] = []
     var requestedSessionForks: [RequestedSessionFork] = []
+    var sessionForkHandler: (() async throws -> AgentSession)?
     var requestedThreadNames: [RequestedThreadName] = []
     /// 非 nil 时 `setThreadName` 在记录请求后抛出该错误，用于验证重命名失败的反馈。
     var setThreadNameError: Error?
+    var messagesPageHandler: ((SessionID) async -> HistoryMessagesPage)?
     var requestedThreadGoalSets: [RequestedThreadGoalSet] = []
     var requestedSessionReviews: [RequestedSessionReview] = []
     /// 历史请求会并发发出：回前台时当前会话的恢复历史与回合完成对账并行（#790），
@@ -667,7 +670,10 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     private var requestedMessageLimitsStorage: [Int?] = []
     var createPayloads: [CreateSessionRequest] = []
     private(set) var worktreeListCallCount = 0
-    private(set) var modelOptionsCallCount = 0
+    var modelOptionsCallCount: Int {
+        requestLogLock.withLock { modelOptionsCallCountStorage }
+    }
+    private var modelOptionsCallCountStorage = 0
     private(set) var requestedRateLimitProviders: [String] = []
 
     init(
@@ -799,9 +805,13 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func modelOptions() async throws -> [CodexAppServerModelOption] {
-        modelOptionsCallCount += 1
-        if let gate = modelOptionsGate {
-            modelOptionsGate = nil
+        let gate = requestLogLock.withLock { () -> PreparedConnectionGate? in
+            modelOptionsCallCountStorage += 1
+            let gate = modelOptionsGateStorage
+            modelOptionsGateStorage = nil
+            return gate
+        }
+        if let gate {
             await gate.wait()
         }
         if let modelOptionsError {
@@ -811,15 +821,23 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func modelOptions(runtimeProvider: String) async throws -> [CodexAppServerModelOption] {
-        targetedModelOptionsRequests.append(runtimeProvider)
-        if let gate = targetedModelOptionsGate {
-            targetedModelOptionsGate = nil
+        let gate = requestLogLock.withLock { () -> PreparedConnectionGate? in
+            targetedModelOptionsRequestsStorage.append(runtimeProvider)
+            let gate = targetedModelOptionsGateStorage
+            targetedModelOptionsGateStorage = nil
+            return gate
+        }
+        if let gate {
             await gate.wait()
         }
         if let options = modelOptionsByRuntime[runtimeProvider] {
             return options
         }
         return try await modelOptions()
+    }
+
+    func refreshRuntimeConfiguration() async throws {
+        try await runtimeConfigurationRefreshHandler?()
     }
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
@@ -829,8 +847,26 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         return runtimeChannelAvailability[runtimeProvider] ?? false
     }
 
+    func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic] {
+        if let runtimeChannelDiagnosticsHandler {
+            return await runtimeChannelDiagnosticsHandler()
+        }
+        return [:]
+    }
+
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool {
-        runtimeThreadGoalSupport[runtimeProvider] ?? false
+        if let runtimeThreadGoalSupportHandler {
+            return try await runtimeThreadGoalSupportHandler(runtimeProvider)
+        }
+        return runtimeThreadGoalSupport[runtimeProvider] ?? false
+    }
+
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {
+        runtimePreserveThreadPermissionSupport[runtimeProvider] ?? false
+    }
+
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
+        runtimeTurnSteerSupport[runtimeProvider] ?? false
     }
 
     func refreshRateLimit(runtimeProvider: String) async throws -> RateLimitSummary? {
@@ -965,7 +1001,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func listDirectories(path: String) async throws -> DirectoryListResponse {
-        requestedDirectoryPaths.append(path)
+        requestLogLock.withLock { requestedDirectoryPathsStorage.append(path) }
         switch directoryListResults[path] {
         case .success(let response):
             return response
@@ -1038,7 +1074,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func gitStatus(path: String) async throws -> GitStatusResponse {
-        requestedGitStatusPaths.append(path)
+        requestLogLock.withLock { requestedGitStatusPathsStorage.append(path) }
         if let gitStatusHandler {
             return try await gitStatusHandler(path)
         }
@@ -1125,12 +1161,21 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func sessionsPage(workspace: AgentWorkspace, cursor: String?, limit: Int?) async throws -> SessionsPage {
+        try await loadWorkspacePage(workspace: workspace, runtimeProvider: nil, cursor: cursor, limit: limit)
+    }
+
+    private func loadWorkspacePage(
+        workspace: AgentWorkspace, runtimeProvider: String?, cursor: String?, limit: Int?
+    ) async throws -> SessionsPage {
         // 最近会话会并发读取多个工作区；测试请求日志也必须保证线程安全，
         // 否则并发 append 会让 Array 内存损坏并掩盖真实业务结果。
         requestLogLock.withLock {
             requestedWorkspaceIDsStorage.append(workspace.id)
             requestedWorkspaceCursorsStorage.append(cursor)
             requestedWorkspaceLimitsStorage.append(limit)
+        }
+        if let workspacePageHandler {
+            return try await workspacePageHandler(workspace, runtimeProvider)
         }
         if let error = workspaceSessionsError[workspace.id] {
             throw error
@@ -1158,7 +1203,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock {
             requestedWorkspaceRuntimesStorage.append(runtimeProvider)
         }
-        return try await sessionsPage(workspace: workspace, cursor: cursor, limit: limit)
+        return try await loadWorkspacePage(
+            workspace: workspace, runtimeProvider: runtimeProvider, cursor: cursor, limit: limit
+        )
     }
 
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {
@@ -1237,6 +1284,16 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         return response
     }
 
+    func threadGoal(threadID: String) async throws -> ThreadGoal? {
+        guard let threadGoalHandler else { throw AgentAPIError.invalidResponse }
+        return try await threadGoalHandler(threadID)
+    }
+
+    func clearThreadGoal(threadID: String) async throws {
+        guard let clearThreadGoalHandler else { throw AgentAPIError.invalidResponse }
+        try await clearThreadGoalHandler(threadID)
+    }
+
     func setThreadGoal(
         threadID: String,
         objective: String?,
@@ -1249,6 +1306,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
             status: status,
             tokenBudget: tokenBudget
         ))
+        if let threadGoalSetHandler { return try await threadGoalSetHandler(threadID) }
         switch threadGoalSetResults[threadID] {
         case .success(let goal):
             return goal
@@ -1276,6 +1334,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func stopSession(id: String) async throws {
+        if let stopSessionHandler {
+            return try await stopSessionHandler(id)
+        }
         guard let stopSessionResult else {
             throw MockError.unimplemented
         }
@@ -1334,6 +1395,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
                 lastTurnID: lastTurnID
             )
         )
+        if let sessionForkHandler {
+            return try await sessionForkHandler()
+        }
         switch sessionForkResults[threadID] {
         case .success(let session):
             return session
@@ -1368,6 +1432,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
 
     func messagesPage(sessionID: String, before: String?, limit: Int?) async throws -> HistoryMessagesPage {
         recordMessageRequest(sessionID: sessionID, cursor: before, limit: limit)
+        if let messagesPageHandler {
+            return await messagesPageHandler(sessionID)
+        }
         if let before, let page = historyCursorPages[before] {
             return page
         }
@@ -1616,7 +1683,8 @@ final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
 final class SequencedSessionListClient: SessionStoreAPIClient {
     private let projectsResult: [AgentProject]
     private let results: [Result<SessionsPage, Error>]
-    private(set) var sessionsPageCallCount = 0
+    private(set) var pageCallTimes: [ContinuousClock.Instant] = []
+    var sessionsPageCallCount: Int { pageCallTimes.count }
 
     init(projects: [AgentProject], results: [Result<SessionsPage, Error>]) {
         self.projectsResult = projects
@@ -1633,7 +1701,7 @@ final class SequencedSessionListClient: SessionStoreAPIClient {
 
     func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
         let index = min(sessionsPageCallCount, max(0, results.count - 1))
-        sessionsPageCallCount += 1
+        pageCallTimes.append(ContinuousClock.now)
         guard !results.isEmpty else {
             return SessionsPage(sessions: [])
         }
@@ -2026,16 +2094,6 @@ final class OrderedHistoryPageClient: SessionStoreAPIClient {
         itemRequestCountWaiters = pending
         return ready
     }
-}
-
-func queryValue(_ name: String, in url: URL?) -> String? {
-    guard let url else {
-        return nil
-    }
-    return URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?
-        .first { $0.name == name }?
-        .value
 }
 
 func payloadContainsInlineImage(_ payload: CodexAppServerTurnPayload?) -> Bool {

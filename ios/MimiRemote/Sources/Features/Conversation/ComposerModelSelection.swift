@@ -13,7 +13,10 @@ extension ComposerView {
         var options = developerModeEnabled
             ? composerState.turnOptions
             : composerState.turnOptions.sanitizedForStandardComposer()
+        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
+        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         options.modelSelectionPolicy = developerModeEnabled ? .allowUnlisted : .catalogOnly
+        if options.prepareHarnessComposerModelForSubmit() { return options }
         if developerModeEnabled,
            let effort = options.reasoningEffort,
            !supportsReasoningEffort(effort, modelID: options.model ?? effectiveModelID) {
@@ -26,8 +29,6 @@ extension ComposerView {
             &options,
             allowsUnlistedCodexTier: developerModeEnabled
         )
-        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
-        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         return options
     }
 
@@ -85,9 +86,10 @@ extension ComposerView {
             }
         } label: {
             composerToolbarControlLabel(
-                title: nil,
-                systemImage: "cpu",
+                title: usesIntegratedPhoneComposer || !usesNarrowComposerLayout ? L10n.text("ui.model") : nil,
+                systemImage: usesNarrowComposerLayout && !usesIntegratedPhoneComposer ? "cpu" : nil,
                 trailingSystemImage: "lock.fill",
+                usesCondensedTitle: usesIntegratedPhoneComposer,
                 accessibilityLabel: L10n.text("ui.model")
             )
         }
@@ -109,64 +111,111 @@ extension ComposerView {
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            composerToolbarControlLabel(
-                // iPhone 用短标签外显模型与推理档位；完整名称仍通过 accessibilityValue 提供。
-                title: showsTitle ? visibleTitle : nil,
-                // 窄档短标签不带图标；名称放不下时至少保留图标（#835）。
-                systemImage: usesCompactTitle && showsTitle ? nil : "cpu",
-                trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
-                    usesCompactMetrics: usesCompactComposerMetrics,
-                    isFastModeSelected: hasAcceleratedServiceTierSelected
-                ) ? "bolt.fill" : nil,
-                titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
-                    tier: composerTier,
-                    availableWidth: availableWidth,
-                    showsInlineDelivery: compactToolbarShowsInlineDeliveryControl
-                ),
-                usesCondensedTitle: usesCompactTitle,
-                accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
-            )
-            .contentTransition(.opacity)
+            if usesIntegratedPhoneComposer || (usesCompactTitle && showsTitle) {
+                compactModelLabel
+            } else {
+                composerToolbarControlLabel(
+                    // 分屏使用紧凑标题，完整名称通过 accessibilityValue 提供。
+                    title: showsTitle ? visibleTitle : nil,
+                    // 有名称时用展开箭头提示可选，只在名称放不下时退回图标。
+                    systemImage: showsTitle ? nil : "cpu",
+                    trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
+                        usesCompactMetrics: usesCompactComposerMetrics,
+                        isFastModeSelected: hasAcceleratedServiceTierSelected
+                    ) ? "bolt.fill" : (showsTitle && !usesCompactTitle ? "chevron.down" : nil),
+                    titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
+                        tier: composerTier,
+                        availableWidth: availableWidth,
+                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
+                        fontScale: themeStore.fontScale
+                    ),
+                    usesCondensedTitle: usesCompactTitle,
+                    fallbackTitle: showsTitle ? compactModelPickerTitle : nil,
+                    accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
+                )
+                .contentTransition(.opacity)
+            }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
         .accessibilityValue(modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
         .accessibilityHint(L10n.text("ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
+        #if DEBUG
+        .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
+        #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            ModelReasoningGridPicker(
-                options: modelOptionsForMenu,
-                layout: modelReasoningGridLayout,
-                selection: selectedModelGridSelection,
-                selectedModelID: composerState.turnOptions.model,
-                isRefreshing: sessionStore.isRefreshingAppServerModels,
-                selectedServiceTier: composerState.turnOptions.serviceTier,
-                onSelectModel: { option, effort in
-                    selectModel(option, effort: effort)
-                },
-                onSelectDefaultModel: { option, effort in
-                    selectDefaultModel(option, effort: effort)
-                },
-                onServiceTierChange: { serviceTier in
-                    composerState.updateTurnOptions {
-                        $0.serviceTier = serviceTier
-                    }
-                },
-                onRefresh: {
-                    Task { await refreshModelOptionsForComposerRuntime(force: true) }
-                }
-            )
-            // 两个打开入口（按钮与布局交接）都经过这里；目录缺当前 Runtime 时打开即补齐。
-            .task { await ensureModelOptionsForComposerRuntime() }
-            .environmentObject(themeStore)
-            .presentationCompactAdaptation(horizontal: .sheet, vertical: .sheet)
-            // compact popover 转成 sheet 后，iOS 26 不会稳定采用 fitted 内容高度。
-            // 标准字号只保留与实际模型行数一致的 detent；辅助功能字号则使用
-            // large detent，并继续由 Picker 内部滚动，避免放大文字被裁切。
-            .presentationDetents(modelPickerPresentationDetents)
-            .presentationDragIndicator(.visible)
-            .presentationBackground(themeStore.tokens(for: colorScheme).surface)
+            modelGridPickerPopoverContent
         }
+    }
+
+    /// 手机优先完整名称，窄分屏优先带推理档位的短名。两者都按实测空间退到短名或图标，
+    /// 保留同一个入口、完整的辅助功能值和独立的操作命中区。
+    private var compactModelLabel: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let title = usesIntegratedPhoneComposer
+            ? (selectedModelOption?.title ?? selectedModelSummaryTitle)
+            : compactModelPickerTitle
+        let shortName = effectiveModelID.flatMap {
+            ModelReasoningGridCatalog.compactTriggerTitle(for: $0, layout: modelReasoningGridLayout)
+        } ?? selectedModelSummaryTitle
+        return HStack(spacing: 5) {
+            ViewThatFits(in: .horizontal) {
+                Text(title).fixedSize()
+                Text(shortName).fixedSize()
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 17, weight: .medium))
+            }
+            .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+            if hasAcceleratedServiceTierSelected {
+                Image(systemName: "bolt.fill")
+                    .foregroundStyle(tokens.accent)
+            }
+            Image(systemName: "chevron.down")
+        }
+        .font(themeStore.uiFont(size: 11, weight: .semibold))
+        .foregroundStyle(tokens.conversationSecondaryText)
+        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+        .contentShape(Rectangle())
+    }
+
+    /// 会话输入卡、待发送预览、模型九宫格和「+」面板请求同一套悬浮玻璃。
+    /// iPhone 与 iPad、窄档与宽档都不在这里分叉；经典模式、降低透明度、增强对比度
+    /// 和 iOS 26 以下的回退由 `ComposerCardResolvedSurface` 统一决定。
+    var composerUsesFloatingGlassSurface: Bool {
+        true
+    }
+
+    private var modelGridPickerPopoverContent: some View {
+        ModelReasoningGridPopoverHost(
+            options: modelOptionsForMenu,
+            layout: modelReasoningGridLayout,
+            selection: selectedModelGridSelection,
+            selectedModelID: composerState.turnOptions.model,
+            isRefreshing: sessionStore.isRefreshingAppServerModels,
+            selectedServiceTier: composerState.turnOptions.serviceTier,
+            presentingHorizontalSizeClass: horizontalSizeClass,
+            usesFloatingGlass: composerUsesFloatingGlassSurface,
+            onSelectModel: { option, effort in
+                selectModel(option, effort: effort)
+            },
+            onSelectDefaultModel: { option, effort in
+                selectDefaultModel(option, effort: effort)
+            },
+            onServiceTierChange: { serviceTier in
+                composerState.updateTurnOptions {
+                    $0.serviceTier = serviceTier
+                }
+            },
+            onRefresh: {
+                Task { await refreshModelOptionsForComposerRuntime(force: true) }
+            },
+            onAppearEnsureCatalog: {
+                await ensureModelOptionsForComposerRuntime()
+            }
+        )
+        .environmentObject(themeStore)
+        .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
     }
 
     /// 聚合刷新之后按当前会话的 Runtime 补齐目录：次要通道这次没进聚合目录（#778），或启动时
@@ -180,14 +229,17 @@ extension ComposerView {
     }
 
     var modelPickerPresentationDetents: Set<PresentationDetent> {
-        if dynamicTypeSize.isAccessibilitySize {
-            return [.large]
-        }
-        return [.height(modelReasoningGridLayout.standardContentHeight)]
+        ModelReasoningGridPresentationChrome.presentationDetents(
+            layout: modelReasoningGridLayout,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
     }
 
     var effectiveModelID: String? {
-        ModelReasoningGridCatalog.effectiveModelID(
+        if composerState.turnOptions.harnessComposerModelSource == .session {
+            return composerState.turnOptions.model
+        }
+        return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
         )
@@ -222,9 +274,14 @@ extension ComposerView {
 
     var selectedModelGridSelection: ModelReasoningGridSelection {
         let layout = modelReasoningGridLayout
-        let selectedOption = effectiveModelID.flatMap { modelID in
-            modelOptionsForMenu.first { $0.model.caseInsensitiveCompare(modelID) == .orderedSame }
+        if composerState.turnOptions.harnessComposerModelSource == .session {
+            return ModelReasoningGridSelection(
+                modelID: composerState.turnOptions.model ?? "",
+                effort: composerState.turnOptions.reasoningEffort,
+                provider: composerState.turnOptions.modelProvider
+            )
         }
+        let selectedOption = modelOption(matching: effectiveModelID)
         let option = selectedOption
             ?? layout.model(matching: effectiveModelID)
             ?? layout.models.first(where: \.isDefault)
@@ -236,11 +293,16 @@ extension ComposerView {
         )
         return ModelReasoningGridSelection(
             modelID: option?.model ?? "gpt-6-astra",
-            effort: effort
+            effort: effort,
+            provider: layout.kind == .deepSeek ? option?.provider : nil
         )
     }
 
     var modelPickerTriggerTitle: String {
+        if modelReasoningGridLayout.kind == .deepSeek,
+           let effort = selectedModelGridSelection.effort {
+            return "\(selectedModelSummaryTitle) · \(ModelReasoningGridCatalog.effortTitle(effort, kind: .deepSeek))"
+        }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -257,6 +319,7 @@ extension ComposerView {
     }
 
     var compactModelPickerTitle: String {
+        if modelReasoningGridLayout.kind == .deepSeek { return selectedModelSummaryTitle }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -291,6 +354,10 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
+        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) {
+            selectModel(option, effort: effort)
+            return
+        }
         composerState.updateTurnOptions { options in
             // Default Model 只借用服务端默认模型的强度菜单，协议层继续提交 model = nil。
             ModelReasoningGridCatalog.applySelection(
@@ -352,6 +419,7 @@ extension ComposerView {
     }
 
     var defaultModelSummaryTitle: String {
+        if composerState.turnOptions.harnessComposerModelSource == .session { return L10n.text("ui.default_model") }
         guard let option = modelOptionsForMenu.first(where: \.isDefault)
             ?? modelOptionsForMenu.first
         else {
@@ -379,9 +447,19 @@ extension ComposerView {
         }
         let runtimeChanged =
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
+        if !runtimeChanged, composerState.turnOptions.harnessComposerModelSource == .session {
+            composerState.updateTurnOptions { $0.useHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection) }
+            return
+        }
         let explicitModelID = composerState.turnOptions.model?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .appServerNilIfEmpty
+        // 目录刷新淘汰并不等于用户撤回了路由选择，发送时由模型校验给出提示。
+        if !runtimeChanged, RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
+           composerState.turnOptions.harnessComposerModelSource == nil,
+           composerState.turnOptions.harnessModelSelection != nil, modelOption(matching: explicitModelID) == nil {
+            return
+        }
         let unsupportedModel = !developerModeEnabled
             && !isUsingBuiltInModelFallback
             && explicitModelID != nil
@@ -448,6 +526,7 @@ extension ComposerView {
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
             allOptions: modelOptionsForMenu,
+            session: sessionStore.selectedSession,
             to: &options
         )
     }
@@ -471,6 +550,7 @@ extension ComposerView {
     func normalizeModelControlsForStandardComposer(
         _ options: inout CodexAppServerTurnOptions
     ) {
+        guard options.harnessComposerModelSource != .session else { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,
@@ -521,6 +601,11 @@ extension ComposerView {
 
     func modelOption(matching modelID: String?) -> CodexAppServerModelOption? {
         guard let modelID else { return nil }
+        if modelReasoningGridLayout.kind == .deepSeek, let provider = composerState.turnOptions.modelProvider {
+            return modelOptionsForMenu.first { option in
+                option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+            }
+        }
         return modelOptionsForMenu.first {
             $0.model.caseInsensitiveCompare(modelID) == .orderedSame
         } ?? modelReasoningGridLayout.model(matching: modelID)
@@ -537,3 +622,234 @@ extension ComposerView {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(rawValue)
     }
 }
+
+extension ModelReasoningGridSelection {
+    init(option: CodexAppServerModelOption, effort: CodexAppServerReasoningEffort?) {
+        self.init(modelID: option.model, effort: effort,
+                  provider: RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) ? option.provider : nil)
+    }
+
+    func matches(_ option: CodexAppServerModelOption) -> Bool {
+        modelID.caseInsensitiveCompare(option.model) == .orderedSame
+            && (!RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) || provider == option.provider)
+    }
+}
+
+/// 模型切换面板的展示容器形态：
+/// - iPhone 标准字号竖屏与常规宽档保持悬浮 Popover（无全屏压暗遮罩，与输入框和「+」面板视觉统一）；
+/// - 横屏、辅助功能大字号与 iPad 分屏窄档退化为 Sheet。
+enum ModelReasoningGridPresentationContainer: Equatable {
+    case compactSheet
+    case compactPopover
+    case regularPopover
+
+    static func resolve(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        usesFloatingGlass: Bool = false,
+        isAccessibilitySize: Bool = false
+    ) -> Self {
+        if verticalSizeClass == .compact {
+            return .compactSheet
+        }
+        if horizontalSizeClass == .compact {
+            if usesFloatingGlass && !isAccessibilitySize {
+                return .compactPopover
+            }
+            return .compactSheet
+        }
+        return .regularPopover
+    }
+
+    var isSheet: Bool {
+        self == .compactSheet
+    }
+}
+
+/// 模型切换面板的表面呈现模式。
+enum ModelReasoningGridSurfaceMode: Equatable {
+    /// 独立嵌入或既有快照基线使用的实色底板（`tokens.surface`）。
+    case standaloneOpaque
+    /// 展示态：按实际输入卡形态（悬浮玻璃或实色输入卡）与容器形态（Popover 或 Sheet）选择表面与承载路径。
+    case presentation(
+        container: ModelReasoningGridPresentationContainer,
+        usesFloatingGlass: Bool
+    )
+
+    /// 紧凑玻璃 Popover 简写。
+    static var presentationChrome: Self {
+        .presentation(container: .compactPopover, usesFloatingGlass: true)
+    }
+}
+
+/// 模型切换面板的展示容器：按呈现时的尺寸档位和当前输入卡形态，分别为紧凑 Sheet 和常规 iPad Popover
+/// 配置共享表面与背景承载路径，避免常规 Popover 清除自身底色后依赖宿主决定材质。
+struct ModelReasoningGridPopoverHost: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
+
+    let options: [CodexAppServerModelOption]
+    let layout: ModelReasoningGridLayout
+    let selection: ModelReasoningGridSelection
+    let selectedModelID: String?
+    let isRefreshing: Bool
+    let selectedServiceTier: String?
+    let presentingHorizontalSizeClass: UserInterfaceSizeClass?
+    let usesFloatingGlass: Bool
+    let onSelectModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
+    let onSelectDefaultModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
+    let onServiceTierChange: (String?) -> Void
+    let onRefresh: () -> Void
+    let onAppearEnsureCatalog: () async -> Void
+
+    private var pickerDetents: Set<PresentationDetent> {
+        ModelReasoningGridPresentationChrome.presentationDetents(
+            layout: layout,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+    }
+
+    private var presentationContainer: ModelReasoningGridPresentationContainer {
+        ModelReasoningGridPresentationContainer.resolve(
+            horizontalSizeClass: presentingHorizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
+            usesFloatingGlass: usesFloatingGlass,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+    }
+
+    private var surfaceMode: ModelReasoningGridSurfaceMode {
+        .presentation(
+            container: presentationContainer,
+            usesFloatingGlass: usesFloatingGlass
+        )
+    }
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let increasedContrast = colorSchemeContrast == .increased
+        let policy = ModelReasoningGridPresentationChrome.resolvePolicy(
+            surfaceMode: surfaceMode,
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+        let usesCompactPopover = presentationContainer == .compactPopover
+        let picker = ModelReasoningGridPicker(
+            options: options,
+            layout: layout,
+            selection: selection,
+            selectedModelID: selectedModelID,
+            isRefreshing: isRefreshing,
+            selectedServiceTier: selectedServiceTier,
+            surfaceMode: surfaceMode,
+            onSelectModel: onSelectModel,
+            onSelectDefaultModel: onSelectDefaultModel,
+            onServiceTierChange: onServiceTierChange,
+            onRefresh: onRefresh
+        )
+        // 两个打开入口（按钮与布局交接）都经过这里；目录缺当前 Runtime 时打开即补齐。
+        .task { await onAppearEnsureCatalog() }
+        .presentationCompactAdaptation(
+            horizontal: usesCompactPopover ? .popover : .sheet,
+            vertical: .sheet
+        )
+        .presentationDetents(pickerDetents)
+        .presentationDragIndicator(usesCompactPopover ? .hidden : .visible)
+
+        picker.modifier(
+            ComposerPopupPresentationBackgroundModifier(
+                resolvedSurface: policy.surfaceStyle.composerCardSurface,
+                tokens: tokens,
+                colorScheme: colorScheme,
+                cornerRadius: policy.surfaceStyle == .liquidGlass && !presentationContainer.isSheet
+                    ? nil
+                    : policy.cornerRadius
+            )
+        )
+    }
+}
+
+#if DEBUG
+/// 仅用于 Debug 测试中直接驱动真实 `ComposerView` 内的 `composer.model` 按钮，
+/// 避免单元测试无 VoiceOver 时无法定位 SwiftUI Button 节点而退回到假按钮。
+@MainActor
+final class ComposerModelEntryTriggerBridge {
+    private(set) var triggerFrameInGlobal: CGRect = .zero
+    private var toggleAction: (() -> Void)?
+
+    var isRegistered: Bool {
+        toggleAction != nil && triggerFrameInGlobal.width > 0 && triggerFrameInGlobal.height > 0
+    }
+
+    func register(frame: CGRect, action: @escaping () -> Void) {
+        triggerFrameInGlobal = frame
+        toggleAction = action
+    }
+
+    func activate() -> Bool {
+        guard let toggleAction else { return false }
+        toggleAction()
+        return true
+    }
+}
+
+private struct ComposerModelEntryTriggerBridgeKey: EnvironmentKey {
+    static let defaultValue: ComposerModelEntryTriggerBridge? = nil
+}
+
+private struct ComposerAddContentEntryTriggerBridgeKey: EnvironmentKey {
+    static let defaultValue: ComposerModelEntryTriggerBridge? = nil
+}
+
+extension EnvironmentValues {
+    var composerModelEntryTriggerBridge: ComposerModelEntryTriggerBridge? {
+        get { self[ComposerModelEntryTriggerBridgeKey.self] }
+        set { self[ComposerModelEntryTriggerBridgeKey.self] = newValue }
+    }
+
+    var composerAddContentEntryTriggerBridge: ComposerModelEntryTriggerBridge? {
+        get { self[ComposerAddContentEntryTriggerBridgeKey.self] }
+        set { self[ComposerAddContentEntryTriggerBridgeKey.self] = newValue }
+    }
+}
+
+struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
+    @Environment(\.composerAddContentEntryTriggerBridge) private var bridge
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if let bridge {
+            content.onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                bridge.register(frame: frame, action: action)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct ComposerModelEntryTriggerRegistration: ViewModifier {
+    @Environment(\.composerModelEntryTriggerBridge) private var bridge
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if let bridge {
+            content.onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                bridge.register(frame: frame, action: action)
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif

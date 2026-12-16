@@ -52,6 +52,183 @@ private final class CredentialRejectingTransport: CodexAppServerTransport {
 }
 
 final class CodexAppServerConnectionReliabilityTests: XCTestCase {
+    func testFullConfigurationRetriesAfterJoiningFailedForegroundDiscovery() async throws {
+        let errors: [Error] = [
+            AgentAPIError.server(status: 404, message: "unknown query"),
+            URLError(.timedOut)
+        ]
+        for error in errors {
+            let full = foregroundConfig(full: true)
+            let fullProvider = SequencedDirectConfigProvider([full])
+            let preferredGate = PreparedConnectionGate()
+            let codex = CodexAppServerSessionRuntime(
+                endpoint: "http://127.0.0.1:7777", token: "token", configProvider: { try await fullProvider.next() }
+            )
+            let claude = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:7777", token: "token")
+            let bundle = AppServerRuntimeBundle(
+                codexRuntime: codex,
+                claudeRuntime: claude,
+                foregroundConfigProvider: {
+                    await preferredGate.wait()
+                    throw error
+                }
+            )
+            let prepared = Task { try await bundle.prepareForegroundRuntime() }
+            await preferredGate.waitUntilStarted()
+            let fullRead = Task { try await bundle.readConfiguration() }
+
+            // Give the full caller a chance to join the in-flight preferred query while it is gated.
+            try await Task.sleep(nanoseconds: 20_000_000)
+            XCTAssertEqual(fullProvider.callCount, 0)
+            await preferredGate.release()
+
+            if case .success = await prepared.result { XCTFail("Preferred preparation unexpectedly succeeded") }
+            let snapshot = try await fullRead.value
+            XCTAssertNil(snapshot.configScope)
+            XCTAssertEqual(snapshot.channels.map(\.id), ["codex", "claude"])
+            XCTAssertEqual(fullProvider.callCount, 1)
+        }
+    }
+
+    func testInvalidatedRuntimeDoesNotReceiveLateFullSnapshot() async {
+        let full = foregroundConfig(full: true)
+        let gate = PreparedConnectionGate()
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:7777",
+            token: "token",
+            configProvider: {
+                await gate.wait()
+                return full
+            }
+        )
+        let claude = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:7777", token: "token")
+        let bundle = AppServerRuntimeBundle(codexRuntime: codex, claudeRuntime: claude)
+        let read = Task { try await bundle.readConfiguration() }
+        await gate.waitUntilStarted()
+        await claude.invalidateConfigSnapshot()
+        await gate.release()
+
+        guard case .failure(let error) = await read.result else {
+            return XCTFail("An invalidated response must not be published")
+        }
+        XCTAssertTrue(error is CancellationError)
+        let codexSnapshot = await codex.configSnapshot()
+        let claudeSnapshot = await claude.configSnapshot()
+        XCTAssertNil(codexSnapshot)
+        XCTAssertNil(claudeSnapshot)
+    }
+
+    func testForegroundPreferredScopeDoesNotReplaceFullConfigAndAcceptsLegacyFullResponse() async throws {
+        let full = foregroundConfig(full: true)
+        for preferredResponseIsFull in [false, true] {
+            let preferred = foregroundConfig(full: preferredResponseIsFull)
+            let fullProvider = SequencedDirectConfigProvider([full])
+            let pool = FakeCodexAppServerTransportPool()
+            let codex = CodexAppServerSessionRuntime(
+                endpoint: "http://127.0.0.1:7777", token: "token",
+                transportFactory: { pool.make() }, configProvider: { try await fullProvider.next() }
+            )
+            let claude = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:7777", token: "token")
+            let bundle = AppServerRuntimeBundle(
+                codexRuntime: codex, claudeRuntime: claude, foregroundConfigProvider: { preferred }
+            )
+            let provider = try await bundle.prepareForegroundRuntime()
+            XCTAssertEqual(provider, "codex")
+            XCTAssertNil(pool.transport(at: 0), "Config discovery must not start a WebSocket")
+            let connection = Task { try await codex.ensureConnection() }
+            let transport = try await waitForFakeAppServerTransport(in: pool, index: 0)
+            let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake"}"#)
+            _ = try await connection.value
+            XCTAssertNil(pool.transport(at: 1))
+            XCTAssertEqual(fullProvider.callCount, 0)
+            let claudeBeforeFullRead = await claude.configSnapshot()
+            XCTAssertEqual(claudeBeforeFullRead != nil, preferredResponseIsFull)
+
+            let snapshot = try await bundle.currentConfiguration()
+            XCTAssertNil(snapshot.configScope)
+            XCTAssertEqual(snapshot.channels.map(\.id), ["codex", "claude"])
+            XCTAssertEqual(fullProvider.callCount, preferredResponseIsFull ? 0 : 1)
+            await bundle.shutdownForHostSwitch()
+        }
+    }
+
+    func testLateForegroundScopeDoesNotOverwriteFullConfigurationFromRuntime() async throws {
+        let full = foregroundConfig(full: true)
+        let preferred = foregroundConfig(full: false)
+        let preferredGate = PreparedConnectionGate()
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:7777", token: "token", configProvider: { full }
+        )
+        let claude = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:7777", token: "token")
+        let bundle = AppServerRuntimeBundle(
+            codexRuntime: codex,
+            claudeRuntime: claude,
+            foregroundConfigProvider: {
+                await preferredGate.wait()
+                return preferred
+            }
+        )
+        let prepared = Task { try await bundle.prepareForegroundRuntime() }
+        await preferredGate.waitUntilStarted()
+        _ = try await codex.ensureConfig()
+        await preferredGate.release()
+        _ = try await prepared.value
+
+        let snapshot = await codex.configSnapshot()
+        XCTAssertNil(snapshot?.configScope)
+        XCTAssertEqual(snapshot?.channels.map(\.id), ["codex", "claude"])
+        await bundle.shutdownForHostSwitch()
+    }
+
+    func testRetiredBundleRejectsPendingAndLateForegroundConfiguration() async throws {
+        let preferred = foregroundConfig(full: false)
+        let preferredGate = PreparedConnectionGate()
+        let pool = FakeCodexAppServerTransportPool()
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:7777", token: "token",
+            transportFactory: { pool.make() }, configProvider: { preferred }
+        )
+        let claude = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:7777", token: "token")
+        let bundle = AppServerRuntimeBundle(
+            codexRuntime: codex,
+            claudeRuntime: claude,
+            foregroundConfigProvider: {
+                await preferredGate.wait()
+                return preferred
+            }
+        )
+        let prepared = Task { try await bundle.prepareForegroundRuntime() }
+        await preferredGate.waitUntilStarted()
+        await bundle.shutdownForHostSwitch()
+        await preferredGate.release()
+
+        guard case .failure(let error) = await prepared.result else {
+            return XCTFail("Late config must not survive retirement")
+        }
+        XCTAssertTrue(error is CancellationError)
+        let snapshot = await codex.configSnapshot()
+        XCTAssertNil(snapshot)
+        do {
+            _ = try await codex.ensureConnection()
+            XCTFail("A retired runtime must not open a new connection")
+        } catch is CancellationError {}
+        XCTAssertNil(pool.transport(at: 0))
+    }
+
+    private func foregroundConfig(full: Bool) -> CodexAppServerConfigResponse {
+        let project = AgentProject(id: "foreground", name: "Foreground", path: "/tmp/foreground")
+        let baseline = makeDirectAppServerConfig(project: project)
+        return CodexAppServerConfigResponse(
+            gatewayWSURL: baseline.gatewayWSURL,
+            runtime: baseline.runtime,
+            channels: full ? [makeCodexChannelMetadata(), makeClaudeChannelMetadata()] : [makeCodexChannelMetadata()],
+            projects: baseline.projects,
+            policy: baseline.policy,
+            configScope: full ? nil : "codex"
+        )
+    }
+
     func testCancellingOneConnectionWaiterDoesNotCancelSharedCandidate() async throws {
         let project = AgentProject(id: "reliability", name: "Reliability", path: "/tmp/reliability")
         let pool = FakeCodexAppServerTransportPool()

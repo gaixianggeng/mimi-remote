@@ -4,11 +4,13 @@ import UIKit
 struct ModelReasoningGridSelection: Equatable {
     let modelID: String
     let effort: CodexAppServerReasoningEffort?
+    var provider: String? = nil
 }
 
 enum ModelReasoningGridKind: Equatable {
     case codex
     case claude
+    case antigravity
     case deepSeek
 }
 
@@ -22,12 +24,381 @@ enum ModelReasoningGridMetrics {
     static let gridSpacing: CGFloat = 8
     static let fastModeHitTarget: CGFloat = 44
     static let fastModeVisualDiameter: CGFloat = 36
+    static let selectionLensDiameter: CGFloat = 26
+    static let selectionLensHaloDiameter: CGFloat = 38
+    /// 选中带内联档位标签（如 Luna `max`）的格子时，选中圆点收紧并上移，彻底避开底部标签文字。
+    static let inlineLabelSelectionLensDiameter: CGFloat = 14
+    static let inlineLabelSelectionLensHaloDiameter: CGFloat = 20
+    static let inlineLabelSelectionLensTopInset: CGFloat = 8
+    static let inlineLabelSelectedBottomPadding: CGFloat = 6
+    static let inlineLabelEstimatedHeight: CGFloat = 14
+    static let dragCancellationMargin: CGFloat = 12
+    /// 与手机底部展开态输入卡保持一致的连续圆角半径。
+    static let panelCornerRadius: CGFloat = 26
+    /// 与 iPad 宽档输入卡保持一致的连续圆角半径。
+    static let regularPopoverCornerRadius: CGFloat = 20
 
     static func standardContentHeight(modelRowCount: Int) -> CGFloat {
         let visibleRowCount = max(modelRowCount, 0)
         return contentPadding * 2
             + effortHeaderHeight
             + CGFloat(visibleRowCount) * modelRowHeight
+    }
+}
+
+/// 生产渲染直接消费的表面材质结果，与 `ComposerCardResolvedSurface` 一一对应。
+enum ModelReasoningGridSurfaceStyle: Equatable {
+    /// 独立嵌入默认实色（`tokens.surface`）。
+    case standaloneSurface
+    /// 与输入卡一致的实色底板（浅色 `tokens.inputBackground`，深色 `tokens.elevatedSurface`）。
+    case solidComposerCard
+    /// iOS 26+ 玻璃模式下与悬浮输入卡一致的单层原生 Liquid Glass。
+    case liquidGlass
+    /// iOS 26 以下玻璃模式下与悬浮输入卡一致的 `.ultraThinMaterial`。
+    case ultraThinMaterial
+
+    var composerCardSurface: ComposerCardResolvedSurface {
+        switch self {
+        case .liquidGlass:
+            return .liquidGlass
+        case .ultraThinMaterial:
+            return .ultraThinMaterial
+        case .solidComposerCard, .standaloneSurface:
+            return .solidCard
+        }
+    }
+}
+
+/// 共享背景的实际承载者：避免在 iOS 26 原生 Liquid Glass 容器上叠加双层玻璃，
+/// 同时确保实色 Popover 与箭头底色严丝合缝。
+enum ModelReasoningGridBackgroundOwner: Equatable {
+    /// 独立嵌入，由内容层铺 `tokens.surface`。
+    case standaloneContent
+    /// 紧凑 Sheet 或单层原生玻璃 Popover 由 presentation 容器承载，内容层透明。
+    case sheetPresentationBackground
+    /// 实色 Popover 由内容根背景绘制共享表面，并同步 `.presentationBackground` 对齐箭头底色。
+    case popoverContentSurface
+}
+
+/// 生产路径直接消费的完整表面策略。
+struct ModelReasoningGridSurfacePolicy: Equatable {
+    let surfaceStyle: ModelReasoningGridSurfaceStyle
+    let backgroundOwner: ModelReasoningGridBackgroundOwner
+    let usesFloatingGlass: Bool
+    let usesTranslucentInnerChrome: Bool
+    let cornerRadius: CGFloat
+    let borderWidth: CGFloat
+}
+
+/// 模型切换面板与底部输入框共用的表面策略决策，生产视图与测试消费同一套解析结果。
+enum ModelReasoningGridPresentationChrome {
+    static func resolvePolicy(
+        surfaceMode: ModelReasoningGridSurfaceMode,
+        interfaceStyle: ThemeInterfaceStyle = .glass,
+        reduceTransparency: Bool,
+        increasedContrast: Bool = false,
+        supportsLiquidGlass: Bool = WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
+    ) -> ModelReasoningGridSurfacePolicy {
+        let borderWidth = Self.borderWidth(increasedContrast: increasedContrast)
+        switch surfaceMode {
+        case .standaloneOpaque:
+            return ModelReasoningGridSurfacePolicy(
+                surfaceStyle: .standaloneSurface,
+                backgroundOwner: .standaloneContent,
+                usesFloatingGlass: false,
+                usesTranslucentInnerChrome: false,
+                cornerRadius: ModelReasoningGridMetrics.regularPopoverCornerRadius,
+                borderWidth: borderWidth
+            )
+        case let .presentation(container, usesFloatingGlass):
+            let resolvedCardSurface = ComposerCardResolvedSurface.resolve(
+                usesFloatingGlass: usesFloatingGlass,
+                interfaceStyle: interfaceStyle,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: increasedContrast,
+                supportsLiquidGlass: supportsLiquidGlass
+            )
+            let surfaceStyle: ModelReasoningGridSurfaceStyle = switch resolvedCardSurface {
+            case .liquidGlass: .liquidGlass
+            case .ultraThinMaterial: .ultraThinMaterial
+            case .solidCard: .solidComposerCard
+            }
+            let usesActiveGlass = resolvedCardSurface != .solidCard
+            let backgroundOwner: ModelReasoningGridBackgroundOwner =
+                (container == .compactSheet || usesActiveGlass)
+                ? .sheetPresentationBackground
+                : .popoverContentSurface
+            let cornerRadius = (container == .regularPopover)
+                ? ModelReasoningGridMetrics.regularPopoverCornerRadius
+                : ModelReasoningGridMetrics.panelCornerRadius
+            return ModelReasoningGridSurfacePolicy(
+                surfaceStyle: surfaceStyle,
+                backgroundOwner: backgroundOwner,
+                usesFloatingGlass: usesFloatingGlass,
+                usesTranslucentInnerChrome: usesActiveGlass,
+                cornerRadius: cornerRadius,
+                borderWidth: borderWidth
+            )
+        }
+    }
+
+    static func solidFillColor(
+        tokens: ThemeTokens,
+        colorScheme: ColorScheme
+    ) -> Color {
+        ComposerPopupPresentationSurface.solidFillColor(
+            tokens: tokens,
+            colorScheme: colorScheme
+        )
+    }
+
+    static func solidBorderColor(
+        tokens: ThemeTokens,
+        colorScheme: ColorScheme,
+        increasedContrast: Bool
+    ) -> Color {
+        ComposerPopupPresentationSurface.solidBorderColor(
+            tokens: tokens,
+            colorScheme: colorScheme,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    static func borderWidth(increasedContrast: Bool) -> CGFloat {
+        increasedContrast ? 1.25 : 0.75
+    }
+
+    static func presentationDetents(
+        layout: ModelReasoningGridLayout,
+        isAccessibilitySize: Bool
+    ) -> Set<PresentationDetent> {
+        if isAccessibilitySize {
+            return [.large]
+        }
+        return [.height(layout.standardContentHeight)]
+    }
+}
+
+/// 模型切换面板各文本与内层控件的对比度校准色板。
+/// 深色强调小字使用 `tokens.accentText`，浅色在 `elevatedSurface` 上对比度不足的主题
+///（Xcode 浅色、Gruvbox 浅色）提供同色相加深档，保证实色回退与全主题下小字均 ≥ 4.5:1。
+struct ModelReasoningGridPalette {
+    let panelBackground: Color
+    let controlFill: Color
+    let controlBorder: Color
+    let controlBorderWidth: CGFloat
+    let gridFill: Color
+    let gridBorder: Color
+    let gridBorderWidth: CGFloat
+    let gridLine: Color
+    let selectedCellFill: Color
+    let primaryForeground: Color
+    let rowLabelForeground: Color
+    let accentForeground: Color
+    let inlineEffortForeground: Color
+    let disabledInlineEffortForeground: Color
+    let dotForeground: Color
+    let disabledDotForeground: Color
+    let selectedDotForeground: Color
+    let accessibleMenuFill: Color
+    let accessibleEffortFill: Color
+    let accessibleRowBorder: Color?
+    let accessibleRowBorderWidth: CGFloat
+
+    static func accentSmallTextColor(tokens: ThemeTokens) -> Color {
+        if tokens.resolvedScheme == .dark {
+            return tokens.accentText
+        }
+        switch tokens.preset {
+        case .xcode:
+            // Xcode 系统蓝 #007AFF 压在浅灰 elevatedSurface 上仅 3.41:1，
+            // 同色相压暗到 #0057CC，保证面板/胶囊/选中格均 ≥ 5.5:1。
+            return Color(red: 0.00, green: 0.34, blue: 0.80)
+        case .gruvbox:
+            // Gruvbox 暖琥珀压在暖灰 elevatedSurface 上仅 3.21:1，
+            // 同色相压暗到 #80400A，保证面板/胶囊/选中格均 ≥ 5.5:1。
+            return Color(red: 0.50, green: 0.25, blue: 0.04)
+        case .codex, .github, .meadow:
+            return tokens.accentText
+        }
+    }
+
+    static func resolve(
+        tokens: ThemeTokens,
+        colorScheme: ColorScheme,
+        policy: ModelReasoningGridSurfacePolicy,
+        reduceTransparency: Bool,
+        increasedContrast: Bool
+    ) -> Self {
+        let accentForeground = accentSmallTextColor(tokens: tokens)
+        if policy.usesTranslucentInnerChrome {
+            let pillFill = ComposerEmbeddedPillPalette.fill(
+                tokens: tokens,
+                reduceTransparency: false,
+                increasedContrast: false
+            )
+            let pillBorder = ComposerEmbeddedPillPalette.border(
+                tokens: tokens,
+                reduceTransparency: false,
+                increasedContrast: false
+            )
+            let panelBackground = ModelReasoningGridPresentationChrome.solidFillColor(
+                tokens: tokens,
+                colorScheme: colorScheme
+            )
+            // 九宫格大面板面积远大于输入卡顶部小药丸，改用更轻透的微弱层次，
+            // 避免在单层 Liquid Glass 上蒙出一整块灰白雾板而破坏与输入框的通透一致性。
+            let gridFill = (colorScheme == .light ? Color.black : Color.white)
+                .opacity(colorScheme == .light ? 0.025 : 0.035)
+            return Self(
+                panelBackground: panelBackground,
+                controlFill: pillFill,
+                controlBorder: pillBorder,
+                controlBorderWidth: 0.75,
+                gridFill: gridFill,
+                gridBorder: pillBorder,
+                gridBorderWidth: 0.75,
+                gridLine: (colorScheme == .light ? Color.black : Color.white)
+                    .opacity(colorScheme == .light ? 0.08 : 0.12),
+                selectedCellFill: tokens.accent.opacity(colorScheme == .light ? 0.10 : 0.12),
+                primaryForeground: tokens.primaryText,
+                rowLabelForeground: tokens.primaryText.opacity(colorScheme == .light ? 0.78 : 0.80),
+                accentForeground: accentForeground,
+                inlineEffortForeground: tokens.primaryText.opacity(0.78),
+                disabledInlineEffortForeground: tokens.primaryText.opacity(0.26),
+                dotForeground: (colorScheme == .light ? Color.black : Color.white)
+                    .opacity(colorScheme == .light ? 0.34 : 0.42),
+                disabledDotForeground: (colorScheme == .light ? Color.black : Color.white).opacity(0.14),
+                selectedDotForeground: tokens.accent.opacity(0.36),
+                accessibleMenuFill: pillFill,
+                accessibleEffortFill: pillFill,
+                accessibleRowBorder: pillBorder,
+                accessibleRowBorderWidth: 0.75
+            )
+        }
+
+        if policy.surfaceStyle == .standaloneSurface {
+            let border = increasedContrast
+                ? ModelReasoningGridPresentationChrome.solidBorderColor(
+                    tokens: tokens,
+                    colorScheme: colorScheme,
+                    increasedContrast: true
+                )
+                : tokens.border.opacity(0.58)
+            let gridBorder = increasedContrast
+                ? border
+                : tokens.border.opacity(0.72)
+            return Self(
+                panelBackground: tokens.surface,
+                controlFill: tokens.elevatedSurface.opacity(0.72),
+                controlBorder: border,
+                controlBorderWidth: increasedContrast ? 1.0 : 0.75,
+                gridFill: tokens.elevatedSurface.opacity(reduceTransparency ? 1 : 0.56),
+                gridBorder: gridBorder,
+                gridBorderWidth: increasedContrast ? 1.0 : 0.75,
+                gridLine: tokens.border.opacity(0.46),
+                selectedCellFill: tokens.accent.opacity(0.055),
+                primaryForeground: tokens.primaryText,
+                rowLabelForeground: increasedContrast ? tokens.primaryText : tokens.secondaryText,
+                accentForeground: accentForeground,
+                inlineEffortForeground: increasedContrast
+                    ? tokens.primaryText
+                    : tokens.tertiaryText.opacity(0.72),
+                disabledInlineEffortForeground: tokens.tertiaryText.opacity(0.24),
+                dotForeground: tokens.tertiaryText.opacity(0.34),
+                disabledDotForeground: tokens.tertiaryText.opacity(0.12),
+                selectedDotForeground: tokens.accent.opacity(0.3),
+                accessibleMenuFill: tokens.elevatedSurface,
+                accessibleEffortFill: tokens.elevatedSurface.opacity(0.72),
+                accessibleRowBorder: increasedContrast ? border : nil,
+                accessibleRowBorderWidth: increasedContrast ? 1.0 : 0.75
+            )
+        }
+
+        // `.solidComposerCard`：常规 iPad Popover、iPad 分屏 Sheet、经典模式或辅助功能实色回退。
+        // 面板底与输入卡一致（浅色 `inputBackground`，深色 `elevatedSurface`）；
+        // 当面板已落到 `elevatedSurface` 时，内层网格与胶囊切回 `tokens.surface` 建立清晰层级并提高对比度。
+        let panelBackground = ModelReasoningGridPresentationChrome.solidFillColor(
+            tokens: tokens,
+            colorScheme: colorScheme
+        )
+        let innerControlFill: Color = (tokens.preset == .codex && colorScheme == .light)
+            ? tokens.elevatedSurface
+            : tokens.surface
+        let controlBorder = increasedContrast
+            ? ModelReasoningGridPresentationChrome.solidBorderColor(
+                tokens: tokens,
+                colorScheme: colorScheme,
+                increasedContrast: true
+            )
+            : tokens.border.opacity(colorScheme == .light ? 0.75 : 0.72)
+        let strokeWidth: CGFloat = increasedContrast ? 1.0 : 0.75
+        let readableSecondary = increasedContrast
+            ? tokens.primaryText
+            : tokens.primaryText.opacity(0.78)
+        return Self(
+            panelBackground: panelBackground,
+            controlFill: innerControlFill,
+            controlBorder: controlBorder,
+            controlBorderWidth: strokeWidth,
+            gridFill: innerControlFill,
+            gridBorder: controlBorder,
+            gridBorderWidth: strokeWidth,
+            gridLine: tokens.border.opacity(increasedContrast ? 0.78 : 0.54),
+            selectedCellFill: tokens.accent.opacity(0.08),
+            primaryForeground: tokens.primaryText,
+            rowLabelForeground: readableSecondary,
+            accentForeground: accentForeground,
+            inlineEffortForeground: readableSecondary,
+            disabledInlineEffortForeground: tokens.primaryText.opacity(0.30),
+            dotForeground: tokens.primaryText.opacity(increasedContrast ? 0.56 : 0.36),
+            disabledDotForeground: tokens.primaryText.opacity(0.16),
+            selectedDotForeground: tokens.accent.opacity(0.36),
+            accessibleMenuFill: innerControlFill,
+            accessibleEffortFill: innerControlFill,
+            accessibleRowBorder: controlBorder,
+            accessibleRowBorderWidth: strokeWidth
+        )
+    }
+}
+
+/// 模型切换面板的展示层背景：复用输入框同源的 `ComposerCardSurfaceModifier` 与实色底板策略。
+struct ModelReasoningGridPresentationBackground: View {
+    let policy: ModelReasoningGridSurfacePolicy
+    let tokens: ThemeTokens
+    let colorScheme: ColorScheme
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+    var usesPopoverSurfaceChrome: Bool = false
+
+    var body: some View {
+        let resolvedSurface = policy.surfaceStyle.composerCardSurface
+        let shape = RoundedRectangle(cornerRadius: policy.cornerRadius, style: .continuous)
+        if usesPopoverSurfaceChrome && resolvedSurface == .solidCard {
+            shape.fill(ModelReasoningGridPresentationChrome.solidFillColor(tokens: tokens, colorScheme: colorScheme))
+        } else {
+            let borderColor: Color = usesPopoverSurfaceChrome
+                ? .clear
+                : ModelReasoningGridPresentationChrome.solidBorderColor(
+                    tokens: tokens,
+                    colorScheme: colorScheme,
+                    increasedContrast: increasedContrast
+                )
+            Color.clear.modifier(
+                ComposerCardSurfaceModifier(
+                    shape: shape,
+                    tokens: tokens,
+                    colorScheme: colorScheme,
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: increasedContrast,
+                    usesFloatingGlass: policy.usesFloatingGlass,
+                    voiceAccentBorderColor: nil,
+                    solidBorderColor: borderColor,
+                    borderWidth: usesPopoverSurfaceChrome ? 0 : policy.borderWidth,
+                    explicitResolvedSurface: resolvedSurface
+                )
+            )
+        }
     }
 }
 
@@ -47,6 +418,20 @@ struct ModelReasoningGridLayout: Equatable {
 
     var standardContentHeight: CGFloat {
         ModelReasoningGridMetrics.standardContentHeight(modelRowCount: modelRowCount)
+    }
+
+    // 四列在 320pt 内各占 44pt。更窄或档位更多时允许横向滚动，保留每格的点击区。
+    var minimumGridWidth: CGFloat {
+        return ModelReasoningGridMetrics.contentPadding * 2 + ModelReasoningGridMetrics.modelLabelWidth
+            + ModelReasoningGridMetrics.gridSpacing + CGFloat(effortColumnCount) * ConversationMetrics.hitTarget
+    }
+
+    func listModel(
+        for selection: ModelReasoningGridSelection,
+        options: [CodexAppServerModelOption]
+    ) -> CodexAppServerModelOption? {
+        // 「全部模型」可选到矩阵以外的项。调整强度时绝不能隐式改回首个模型。
+        options.first { !$0.hidden && selection.matches($0) } ?? models.first(where: selection.matches)
     }
 
     /// 返回某个模型在标准网格各列实际对应的推理档位。
@@ -110,9 +495,147 @@ struct ModelReasoningGridLayout: Equatable {
         guard let effort = effort(for: models[modelRow], column: effortColumn) else {
             return nil
         }
-        return ModelReasoningGridSelection(
-            modelID: models[modelRow].model,
-            effort: effort
+        return ModelReasoningGridSelection(option: models[modelRow], effort: effort)
+    }
+
+    /// 选中圆点（及外环光晕）的几何位置：普通格居中 26pt；带内联档位标签（如 Luna `max`）的格子
+    /// 收紧至 14pt 并上移到格顶，与格底标签彻底错开，避免不透明圆点遮挡内联文字。
+    func selectionLensGeometry(
+        for selection: ModelReasoningGridSelection,
+        size: CGSize
+    ) -> ModelReasoningGridLensGeometry? {
+        guard let effort = selection.effort,
+              effortColumnCount > 0,
+              modelRowCount > 0,
+              size.width > 0,
+              size.height > 0,
+              let row = models.firstIndex(where: selection.matches),
+              let column = effortColumn(for: effort, option: models[row]),
+              ModelReasoningGridCatalog.isStandardEffortAvailable(
+                  effort,
+                  option: models[row],
+                  layout: self
+              )
+        else {
+            return nil
+        }
+        let cellWidth = size.width / CGFloat(effortColumnCount)
+        let cellHeight = size.height / CGFloat(modelRowCount)
+        let cellMinX = CGFloat(column) * cellWidth
+        let cellMinY = CGFloat(row) * cellHeight
+        let avoidsInlineLabel = inlineEffortLabel(for: models[row], column: column) != nil
+        let lensDiameter = avoidsInlineLabel
+            ? ModelReasoningGridMetrics.inlineLabelSelectionLensDiameter
+            : ModelReasoningGridMetrics.selectionLensDiameter
+        let haloDiameter = avoidsInlineLabel
+            ? ModelReasoningGridMetrics.inlineLabelSelectionLensHaloDiameter
+            : ModelReasoningGridMetrics.selectionLensHaloDiameter
+        let centerY = avoidsInlineLabel
+            ? cellMinY + ModelReasoningGridMetrics.inlineLabelSelectionLensTopInset + lensDiameter / 2
+            : cellMinY + cellHeight / 2
+        return ModelReasoningGridLensGeometry(
+            center: CGPoint(x: cellMinX + cellWidth / 2, y: centerY),
+            lensDiameter: lensDiameter,
+            haloDiameter: haloDiameter,
+            avoidsInlineLabel: avoidsInlineLabel
+        )
+    }
+
+    /// 带内联档位标签的格子中文字占据区域，供生产布局校验与无遮挡测试复用。
+    func inlineEffortLabelFrame(
+        for selection: ModelReasoningGridSelection,
+        isSelected: Bool,
+        size: CGSize
+    ) -> CGRect? {
+        guard let effort = selection.effort,
+              effortColumnCount > 0,
+              modelRowCount > 0,
+              size.width > 0,
+              size.height > 0,
+              let row = models.firstIndex(where: selection.matches),
+              let column = effortColumn(for: effort, option: models[row]),
+              inlineEffortLabel(for: models[row], column: column) != nil
+        else {
+            return nil
+        }
+        let cellWidth = size.width / CGFloat(effortColumnCount)
+        let cellHeight = size.height / CGFloat(modelRowCount)
+        let cellMinX = CGFloat(column) * cellWidth
+        let cellMinY = CGFloat(row) * cellHeight
+        let labelHeight = ModelReasoningGridMetrics.inlineLabelEstimatedHeight
+        let labelMinY = isSelected
+            ? cellMinY + cellHeight - ModelReasoningGridMetrics.inlineLabelSelectedBottomPadding - labelHeight
+            : cellMinY + (cellHeight - labelHeight) / 2
+        return CGRect(
+            x: cellMinX + 4,
+            y: labelMinY,
+            width: max(cellWidth - 8, 1),
+            height: labelHeight
+        )
+    }
+
+    func dragCandidate(
+        at point: CGPoint,
+        size: CGSize,
+        cancellationMargin: CGFloat = ModelReasoningGridMetrics.dragCancellationMargin
+    ) -> ModelReasoningGridSelection? {
+        guard !models.isEmpty,
+              !efforts.isEmpty,
+              size.width > 0,
+              size.height > 0,
+              point.x >= -cancellationMargin,
+              point.x <= size.width + cancellationMargin,
+              point.y >= -cancellationMargin,
+              point.y <= size.height + cancellationMargin
+        else {
+            return nil
+        }
+
+        let x = min(max(point.x, 0), size.width - 0.001)
+        let y = min(max(point.y, 0), size.height - 0.001)
+        let column = min(
+            effortColumnCount - 1,
+            max(0, Int(x / (size.width / CGFloat(effortColumnCount))))
+        )
+        let row = min(
+            modelRowCount - 1,
+            max(0, Int(y / (size.height / CGFloat(modelRowCount))))
+        )
+        guard let candidate = selection(modelRow: row, effortColumn: column),
+              let effort = candidate.effort,
+              ModelReasoningGridCatalog.isStandardEffortAvailable(
+                  effort,
+                  option: models[row],
+                  layout: self
+              )
+        else {
+            return nil
+        }
+        return candidate
+    }
+}
+
+struct ModelReasoningGridLensGeometry: Equatable {
+    let center: CGPoint
+    let lensDiameter: CGFloat
+    let haloDiameter: CGFloat
+    let avoidsInlineLabel: Bool
+
+    var lensFrame: CGRect {
+        CGRect(
+            x: center.x - lensDiameter / 2,
+            y: center.y - lensDiameter / 2,
+            width: lensDiameter,
+            height: lensDiameter
+        )
+    }
+
+    var haloFrame: CGRect {
+        CGRect(
+            x: center.x - haloDiameter / 2,
+            y: center.y - haloDiameter / 2,
+            width: haloDiameter,
+            height: haloDiameter
         )
     }
 }
@@ -144,7 +667,7 @@ enum ModelReasoningGridCatalog {
         let fallbackOptions: [CodexAppServerModelOption]
         switch normalizedRuntime {
         case "claude": fallbackOptions = CodexAppServerModelOption.builtInClaudeFallback
-        case "deepseek": fallbackOptions = []
+        case "agy", "deepseek": fallbackOptions = []
         default: fallbackOptions = CodexAppServerModelOption.builtInFallback
         }
         let candidates = runtimeOptions.isEmpty ? fallbackOptions : runtimeOptions
@@ -168,6 +691,7 @@ enum ModelReasoningGridCatalog {
         let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         let preferred: CodexAppServerReasoningEffort? = switch normalizedRuntime {
         case "claude": .high
+        case "agy": .medium
         case "deepseek": nil
         default: .medium
         }
@@ -199,15 +723,16 @@ enum ModelReasoningGridCatalog {
         options: [CodexAppServerModelOption]
     ) -> ModelReasoningGridLayout {
         let visible = options.filter { !$0.hidden }
-        let runtime = runtimeProvider?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         let kind: ModelReasoningGridKind
         let fallbackOptions: [CodexAppServerModelOption]
         switch runtime {
         case "claude":
             kind = .claude
             fallbackOptions = CodexAppServerModelOption.builtInClaudeFallback
+        case "agy":
+            kind = .antigravity
+            fallbackOptions = []
         case "deepseek":
             kind = .deepSeek
             fallbackOptions = []
@@ -235,7 +760,7 @@ enum ModelReasoningGridCatalog {
         switch kind {
         case .codex: codexStandardEfforts
         case .claude: claudeStandardEfforts
-        case .deepSeek: []
+        case .antigravity, .deepSeek: []
         }
     }
 
@@ -243,7 +768,7 @@ enum ModelReasoningGridCatalog {
         for kind: ModelReasoningGridKind,
         options: [CodexAppServerModelOption]
     ) -> [CodexAppServerReasoningEffort] {
-        guard kind == .deepSeek else { return standardEfforts(for: kind) }
+        guard kind == .deepSeek || kind == .antigravity else { return standardEfforts(for: kind) }
         let declared = Set(options.flatMap(\.supportedReasoningEfforts))
         return CodexAppServerReasoningEffort.allCases.filter { declared.contains($0.rawValue) }
     }
@@ -352,15 +877,16 @@ enum ModelReasoningGridCatalog {
         _ effort: CodexAppServerReasoningEffort,
         kind: ModelReasoningGridKind
     ) -> String {
-        // Codex 沿用产品名 Light；DeepSeek 的原生档位名必须显示为 Low。
-        kind == .deepSeek && effort == .low ? "Low" : effortTitle(effort)
+        // Codex 沿用产品名 Light；Antigravity 与 DeepSeek 的原生档位名显示为 Low。
+        (kind == .deepSeek || kind == .antigravity) && effort == .low ? "Low" : effortTitle(effort)
     }
 
     static func effortTitle(
         _ effort: CodexAppServerReasoningEffort,
         runtimeProvider: String?
     ) -> String {
-        CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "deepseek"
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return (normalized == "deepseek" || normalized == "agy")
             && effort == .low ? "Low" : effortTitle(effort)
     }
 
@@ -374,8 +900,8 @@ enum ModelReasoningGridCatalog {
             return false
         }
         let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(option.runtimeProvider)
-        let requiresDeclaredEfforts = kind == .claude || kind == .deepSeek
-            || normalizedRuntime == "claude" || normalizedRuntime == "deepseek"
+        let requiresDeclaredEfforts = kind == .claude || kind == .deepSeek || kind == .antigravity
+            || normalizedRuntime == "claude" || normalizedRuntime == "deepseek" || normalizedRuntime == "agy"
         if requiresDeclaredEfforts {
             // 非 Codex runtime 的空数组明确表示该模型不支持原生 reasoning effort。
             return option.supportedReasoningEfforts.contains(effort.rawValue)
@@ -441,6 +967,7 @@ enum ModelReasoningGridCatalog {
         fallbackRuntimeProvider: String?,
         to turnOptions: inout CodexAppServerTurnOptions
     ) {
+        turnOptions.harnessComposerModelSource = nil
         turnOptions.runtimeProvider = option.runtimeProvider ?? fallbackRuntimeProvider
         turnOptions.model = preservesServerDefault ? nil : option.model
         turnOptions.modelProvider = preservesServerDefault ? nil : option.provider
@@ -538,9 +1065,12 @@ enum ModelReasoningGridCatalog {
 struct ModelReasoningGridPicker: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
 
     let options: [CodexAppServerModelOption]
     let layout: ModelReasoningGridLayout
@@ -548,6 +1078,7 @@ struct ModelReasoningGridPicker: View {
     let selectedModelID: String?
     let isRefreshing: Bool
     let selectedServiceTier: String?
+    let surfaceMode: ModelReasoningGridSurfaceMode
     let onSelectModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
     let onSelectDefaultModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
     let onServiceTierChange: (String?) -> Void
@@ -560,6 +1091,7 @@ struct ModelReasoningGridPicker: View {
         selectedModelID: String?,
         isRefreshing: Bool,
         selectedServiceTier: String?,
+        surfaceMode: ModelReasoningGridSurfaceMode = .standaloneOpaque,
         onSelectModel: @escaping (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void,
         onSelectDefaultModel: @escaping (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void,
         onServiceTierChange: @escaping (String?) -> Void,
@@ -571,47 +1103,92 @@ struct ModelReasoningGridPicker: View {
         self.selectedModelID = selectedModelID
         self.isRefreshing = isRefreshing
         self.selectedServiceTier = selectedServiceTier
+        self.surfaceMode = surfaceMode
         self.onSelectModel = onSelectModel
         self.onSelectDefaultModel = onSelectDefaultModel
         self.onServiceTierChange = onServiceTierChange
         self.onRefresh = onRefresh
     }
 
+    private var surfacePolicy: ModelReasoningGridSurfacePolicy {
+        ModelReasoningGridPresentationChrome.resolvePolicy(
+            surfaceMode: surfaceMode,
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased
+        )
+    }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: ModelReasoningGridMetrics.sectionSpacing) {
-                if dynamicTypeSize.isAccessibilitySize {
-                    pickerHeader(isInGridCorner: false)
-
-                    ModelReasoningAccessiblePicker(
-                        layout: layout,
-                        selection: selection,
-                        onSelectModel: onSelectModel
-                    )
-                } else {
-                    ModelReasoningStandardGrid(
-                        layout: layout,
-                        selection: selection,
-                        onSelect: { option, effort in
-                            onSelectModel(option, effort)
-                        },
-                        cornerContent: pickerHeader(isInGridCorner: true)
-                    )
+        let increasedContrast = colorSchemeContrast == .increased
+        let policy = surfacePolicy
+        let palette = ModelReasoningGridPalette.resolve(
+            tokens: tokens,
+            colorScheme: colorScheme,
+            policy: policy,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: ModelReasoningGridMetrics.sectionSpacing) {
+                        pickerHeader(isInGridCorner: false, palette: palette)
+                        ModelReasoningListPicker(
+                            options: visibleOptions.isEmpty ? layout.models : visibleOptions,
+                            layout: layout,
+                            selection: selection,
+                            palette: palette,
+                            onSelectModel: onSelectModel
+                        )
+                    }
+                    .padding(ModelReasoningGridMetrics.contentPadding)
                 }
+            } else {
+                GeometryReader { proxy in
+                    let scrollsHorizontally = proxy.size.width < layout.minimumGridWidth
+                    let needsScrolling = scrollsHorizontally || proxy.size.height < layout.standardContentHeight
+                    ScrollView(scrollsHorizontally ? [.horizontal, .vertical] : .vertical) {
+                        ModelReasoningStandardGrid(
+                            layout: layout,
+                            selection: selection,
+                            palette: palette,
+                            allowsDragSelection: !needsScrolling,
+                            onSelect: { option, effort in onSelectModel(option, effort) },
+                            cornerContent: pickerHeader(isInGridCorner: true, palette: palette)
+                        )
+                        .padding(ModelReasoningGridMetrics.contentPadding)
+                        .frame(width: max(proxy.size.width, layout.minimumGridWidth))
+                    }
+                    .scrollDisabled(!needsScrolling)
+                }
+                .frame(idealHeight: layout.standardContentHeight, maxHeight: layout.standardContentHeight)
             }
-            .padding(ModelReasoningGridMetrics.contentPadding)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
         .frame(
-            minWidth: 320,
             idealWidth: 400,
             maxWidth: horizontalSizeClass == .compact ? .infinity : 420
         )
-        // 标准字号用实际模型行数决定内容高度，避免两行 Claude 仍占用三行 Codex 的空间。
-        // 辅助功能字号不锁定高度，由外层 presentation 在可用空间内增长并保留滚动。
-        .frame(height: dynamicTypeSize.isAccessibilitySize ? nil : layout.standardContentHeight)
-        .background(tokens.surface)
+        .background {
+            switch policy.backgroundOwner {
+            case .standaloneContent:
+                palette.panelBackground
+            case .sheetPresentationBackground:
+                Color.clear
+            case .popoverContentSurface:
+                ModelReasoningGridPresentationBackground(
+                    policy: policy,
+                    tokens: tokens,
+                    colorScheme: colorScheme,
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: increasedContrast,
+                    usesPopoverSurfaceChrome: true
+                )
+                .ignoresSafeArea()
+            }
+        }
         .accessibilityIdentifier("composer.modelPicker")
     }
 
@@ -619,7 +1196,10 @@ struct ModelReasoningGridPicker: View {
         options.filter { !$0.hidden }
     }
 
-    private func pickerHeader(isInGridCorner: Bool) -> some View {
+    private func pickerHeader(
+        isInGridCorner: Bool,
+        palette: ModelReasoningGridPalette
+    ) -> some View {
         ModelReasoningPickerHeader(
             options: visibleOptions,
             layout: layout,
@@ -628,6 +1208,7 @@ struct ModelReasoningGridPicker: View {
             isRefreshing: isRefreshing,
             selectedServiceTier: selectedServiceTier,
             isInGridCorner: isInGridCorner,
+            palette: palette,
             onSelectModel: onSelectModel,
             onSelectDefaultModel: onSelectDefaultModel,
             onServiceTierChange: onServiceTierChange,
@@ -648,6 +1229,7 @@ private struct ModelReasoningPickerHeader: View {
     let isRefreshing: Bool
     let selectedServiceTier: String?
     let isInGridCorner: Bool
+    let palette: ModelReasoningGridPalette
     let onSelectModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
     let onSelectDefaultModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
     let onServiceTierChange: (String?) -> Void
@@ -678,8 +1260,7 @@ private struct ModelReasoningPickerHeader: View {
     }
 
     private func allModelsMenu(isCompact: Bool) -> some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        return Menu {
+        Menu {
             if let defaultOption {
                 modelMenu(option: defaultOption, preservesServerDefault: true)
             }
@@ -698,12 +1279,15 @@ private struct ModelReasoningPickerHeader: View {
             Group {
                 if isCompact {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Text(L10n.text("ui.all_models"))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(themeStore.uiFont(size: 8, weight: .bold))
+                            Image(systemName: "chevron.down")
+                                .font(themeStore.uiFont(size: 10, weight: .semibold))
                         }
+                        .fixedSize()
+                        Text(L10n.text("ui.all_models")).fixedSize()
                         Image(systemName: "square.grid.2x2")
+                            .font(themeStore.uiFont(size: 17, weight: .medium))
                     }
                 } else {
                     HStack(spacing: 4) {
@@ -714,16 +1298,20 @@ private struct ModelReasoningPickerHeader: View {
                 }
             }
             .lineLimit(1)
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .foregroundStyle(tokens.accent)
-            .padding(.horizontal, isCompact ? 0 : 10)
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+            .foregroundStyle(palette.accentForeground)
+            .padding(.horizontal, isCompact ? 0 : 12)
             .frame(width: isCompact ? (showsServiceTierControl ? 64 : 96) : nil)
-            .frame(minHeight: 44)
-            .background(tokens.elevatedSurface.opacity(0.72), in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(tokens.border.opacity(0.58), lineWidth: 0.75)
+            .frame(minHeight: ModelReasoningGridMetrics.fastModeVisualDiameter)
+            .background {
+                // 网格交点留出空间给文字，独立菜单才有胶囊底色。
+                if !isCompact {
+                    Capsule()
+                        .fill(palette.controlFill)
+                        .strokeBorder(palette.controlBorder, lineWidth: palette.controlBorderWidth)
+                }
             }
+            .frame(minHeight: ConversationMetrics.hitTarget)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -733,10 +1321,8 @@ private struct ModelReasoningPickerHeader: View {
 
     private var activeOption: CodexAppServerModelOption? {
         // All Models 可以选中网格前三项之外的模型；速度能力必须从完整目录读取。
-        ModelReasoningGridCatalog.selectedOption(
-            modelID: selection.modelID,
-            options: options
-        )
+        if layout.kind == .deepSeek { return options.first(where: selection.matches) }
+        return ModelReasoningGridCatalog.selectedOption(modelID: selection.modelID, options: options)
     }
 
     private var serviceTiers: [CodexAppServerModelServiceTier] {
@@ -776,11 +1362,15 @@ private struct ModelReasoningPickerHeader: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isAccelerated ? tokens.accent : tokens.elevatedSurface.opacity(0.72))
+                    .fill(isAccelerated ? tokens.accent : palette.controlFill)
 
                 Image(systemName: isAccelerated ? "bolt.fill" : "bolt")
                     .font(themeStore.uiFont(size: 14, weight: .semibold))
-                    .foregroundStyle(isAccelerated ? tokens.primaryActionForeground : tokens.accent)
+                    .foregroundStyle(
+                        isAccelerated
+                            ? tokens.primaryActionForeground
+                            : palette.accentForeground
+                    )
             }
             .frame(
                 width: ModelReasoningGridMetrics.fastModeVisualDiameter,
@@ -789,8 +1379,8 @@ private struct ModelReasoningPickerHeader: View {
             .overlay {
                 Circle()
                     .strokeBorder(
-                        isAccelerated ? tokens.accent.opacity(0.88) : tokens.border.opacity(0.58),
-                        lineWidth: 0.75
+                        isAccelerated ? tokens.accent.opacity(0.88) : palette.controlBorder,
+                        lineWidth: palette.controlBorderWidth
                     )
             }
             // 可见控制面收敛为 36pt 圆形，但外层仍保留完整 44pt 触控区域。
@@ -841,7 +1431,8 @@ private struct ModelReasoningPickerHeader: View {
             } label: {
                 Label(
                     preservesServerDefault ? L10n.text("ui.default_model") : option.menuTitle,
-                    systemImage: preservesServerDefault && selectedModelID == nil ? "checkmark" : "cpu"
+                    systemImage: preservesServerDefault && selectedModelID == nil
+                        && (layout.kind != .deepSeek || selection.matches(option)) ? "checkmark" : "cpu"
                 )
             }
         }
@@ -877,6 +1468,7 @@ private struct ModelReasoningPickerHeader: View {
         let modelMatches = preservesServerDefault
             ? selectedModelID == nil
             : selectedModelID?.caseInsensitiveCompare(option.model) == .orderedSame
+        if layout.kind == .deepSeek, !selection.matches(option) { return false }
         if effort == nil {
             return modelMatches && selection.modelID.caseInsensitiveCompare(option.model) == .orderedSame
         }
@@ -888,20 +1480,23 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     let layout: ModelReasoningGridLayout
     let selection: ModelReasoningGridSelection
+    let palette: ModelReasoningGridPalette
+    let allowsDragSelection: Bool
     let onSelect: (CodexAppServerModelOption, CodexAppServerReasoningEffort) -> Void
     let cornerContent: CornerContent
 
-    @State private var dragPoint: CGPoint?
-    @State private var previewSelection: ModelReasoningGridSelection?
-    @State private var lastHapticSelection: ModelReasoningGridSelection?
-    @State private var isDragging = false
-    @State private var gestureRevision = 0
+    private struct DragPreview {
+        let point: CGPoint
+        let selection: ModelReasoningGridSelection?
+    }
 
-    private let dragCancellationMargin: CGFloat = 12
+    @GestureState private var drag: DragPreview?
+
+    private var isDragging: Bool { drag != nil }
+    private var activeSelection: ModelReasoningGridSelection { drag?.selection ?? selection }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -912,9 +1507,10 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 grid(tokens: tokens)
             }
         }
-        .onChange(of: selection) { _, _ in
-            guard dragPoint == nil else { return }
-            previewSelection = nil
+        .onChange(of: drag?.selection) { _, candidate in
+            if candidate != nil {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
         }
     }
 
@@ -932,11 +1528,11 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                         .flatMap { layout.effort(for: $0, column: column) }
                         ?? effort
                     Text(ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind))
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
+                        .font(themeStore.uiFont(size: 13, weight: activeSelection.effort == selectedColumnEffort ? .semibold : .medium))
                         .foregroundStyle(
                             activeSelection.effort == selectedColumnEffort
-                                ? tokens.accent
-                                : tokens.primaryText
+                                ? palette.accentForeground
+                                : palette.primaryForeground
                         )
                         .lineLimit(effort == .xhigh ? 2 : 1)
                         .minimumScaleFactor(0.8)
@@ -955,8 +1551,12 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         VStack(spacing: 0) {
             ForEach(layout.models) { option in
                 Text(ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind))
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .foregroundStyle(activeSelection.modelID == option.model ? tokens.accent : tokens.secondaryText)
+                    .font(themeStore.uiFont(size: 13, weight: activeSelection.modelID == option.model ? .semibold : .medium))
+                    .foregroundStyle(
+                        activeSelection.modelID == option.model
+                            ? palette.accentForeground
+                            : palette.rowLabelForeground
+                    )
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)
                     .frame(width: ModelReasoningGridMetrics.modelLabelWidth, alignment: .trailing)
@@ -975,7 +1575,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(tokens.elevatedSurface.opacity(reduceTransparency ? 1 : 0.56))
+                    .fill(palette.gridFill)
 
                 gridLines(size: size, tokens: tokens)
 
@@ -998,19 +1598,23 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                     }
                 }
 
-                if let lensPosition = dragPoint ?? center(for: activeSelection, size: size) {
-                    selectionLens(tokens: tokens)
+                let settledLens = layout.selectionLensGeometry(for: activeSelection, size: size)
+                if let lensPosition = drag?.point ?? settledLens?.center {
+                    let avoidsInlineLabel = !isDragging && (settledLens?.avoidsInlineLabel == true)
+                    selectionLens(tokens: tokens, avoidsInlineLabel: avoidsInlineLabel)
                         .position(lensPosition)
+                        .animation(isDragging ? nil : dragSettleAnimation, value: lensPosition)
                         .allowsHitTesting(false)
                 }
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(tokens.border.opacity(0.72), lineWidth: 0.75)
+                    .strokeBorder(palette.gridBorder, lineWidth: palette.gridBorderWidth)
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .simultaneousGesture(dragGesture(size: size))
+            // 拖动一旦识别就接管本次触摸，避免松手时起点按钮再次提交。需要滚动时只点按选格。
+            .highPriorityGesture(dragGesture(size: size), isEnabled: allowsDragSelection)
         }
         .frame(height: CGFloat(layout.modelRowCount) * ModelReasoningGridMetrics.modelRowHeight)
     }
@@ -1028,16 +1632,18 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 layout: layout
             )
         } ?? false
-        let candidate = ModelReasoningGridSelection(modelID: option.model, effort: effort)
+        let candidate = ModelReasoningGridSelection(option: option, effort: effort)
         let selected = isAvailable && activeSelection == candidate
 
         return Button {
-            commit(candidate, option: option)
+            guard let effort else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            onSelect(option, effort)
         } label: {
             ZStack {
                 if selected {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(tokens.accent.opacity(0.055))
+                        .fill(palette.selectedCellFill)
                         .padding(4)
                 }
                 if let inlineEffortLabel {
@@ -1045,17 +1651,28 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                         .font(themeStore.uiFont(.caption2, weight: selected ? .bold : .semibold))
                         .foregroundStyle(
                             selected
-                                ? tokens.accent
-                                : tokens.tertiaryText.opacity(isAvailable ? 0.72 : 0.24)
+                                ? palette.accentForeground
+                                : (isAvailable
+                                    ? palette.inlineEffortForeground
+                                    : palette.disabledInlineEffortForeground)
                         )
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity,
+                            alignment: selected ? .bottom : .center
+                        )
+                        .padding(
+                            .bottom,
+                            selected ? ModelReasoningGridMetrics.inlineLabelSelectedBottomPadding : 0
+                        )
                 } else {
                     Circle()
                         .fill(
                             selected
-                                ? tokens.accent.opacity(0.3)
-                                : tokens.tertiaryText.opacity(isAvailable ? 0.34 : 0.12)
+                                ? palette.selectedDotForeground
+                                : (isAvailable ? palette.dotForeground : palette.disabledDotForeground)
                         )
                         .frame(width: selected ? 8 : 6, height: selected ? 8 : 6)
                 }
@@ -1065,6 +1682,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!isAvailable)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .hoverEffect(.highlight)
         .accessibilityLabel(
             "\(ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind)), "
@@ -1095,27 +1713,31 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 }
             }
         }
-        .stroke(tokens.border.opacity(0.46), lineWidth: 0.75)
+        .stroke(palette.gridLine, lineWidth: 0.75)
     }
 
-    private func selectionLens(tokens: ThemeTokens) -> some View {
-        ZStack {
+    private func selectionLens(tokens: ThemeTokens, avoidsInlineLabel: Bool) -> some View {
+        let lensDiameter = avoidsInlineLabel
+            ? ModelReasoningGridMetrics.inlineLabelSelectionLensDiameter
+            : ModelReasoningGridMetrics.selectionLensDiameter
+        let haloDiameter = avoidsInlineLabel
+            ? ModelReasoningGridMetrics.inlineLabelSelectionLensHaloDiameter
+            : ModelReasoningGridMetrics.selectionLensHaloDiameter
+        // 静止时勾选直接表意。拖动时加大光圈便于跟随，保留原来的吸附和触觉反馈。
+        return ZStack {
+            if isDragging {
+                Circle()
+                    .fill(tokens.accent.opacity(0.14))
+                    .frame(width: haloDiameter, height: haloDiameter)
+            }
             Circle()
-                .fill(tokens.accent.opacity(0.13))
-                .frame(width: 38, height: 38)
-                .blur(radius: 4)
-            Circle()
-                .fill(tokens.accent.gradient)
-                .frame(width: 26, height: 26)
-                .overlay {
-                    Circle().strokeBorder(Color.white.opacity(0.58), lineWidth: 1)
-                }
-                .shadow(color: tokens.accent.opacity(0.28), radius: 5, y: 2)
-            Circle()
-                .fill(Color.white.opacity(0.48))
-                .frame(width: 4, height: 4)
-                .offset(x: -5, y: -5)
+                .fill(tokens.accent)
+                .frame(width: lensDiameter, height: lensDiameter)
+            Image(systemName: "checkmark")
+                .font(.system(size: lensDiameter * 0.51, weight: .bold))
+                .foregroundStyle(tokens.primaryActionForeground)
         }
+        .accessibilityHidden(true)
         .scaleEffect(!isDragging || reduceMotion ? 1 : 1.06)
         .animation(
             reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 1),
@@ -1125,152 +1747,25 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
 
     private func dragGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 8)
-            .onChanged { value in
-                if !isDragging {
-                    isDragging = true
-                    gestureRevision += 1
-                }
-                dragPoint = rubberBanded(value.location, size: size)
-                guard let candidate = candidate(at: value.location, size: size) else {
-                    previewSelection = nil
-                    lastHapticSelection = nil
-                    return
-                }
-                guard candidate != previewSelection else { return }
-                previewSelection = candidate
-                if candidate != lastHapticSelection {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    lastHapticSelection = candidate
-                }
+            .updating($drag) { value, preview, _ in
+                preview = DragPreview(
+                    point: rubberBanded(value.location, size: size),
+                    selection: layout.dragCandidate(at: value.location, size: size)
+                )
             }
             .onEnded { value in
-                isDragging = false
-                guard let candidate = candidate(at: value.location, size: size),
-                      let option = layout.model(matching: candidate.modelID)
-                else {
-                    withAnimation(dragSettleAnimation) {
-                        dragPoint = nil
-                        previewSelection = nil
-                    }
-                    lastHapticSelection = nil
-                    return
-                }
-                withAnimation(dragSettleAnimation) {
-                    previewSelection = candidate
-                    dragPoint = center(for: candidate, size: size)
-                }
-                guard let effort = candidate.effort else { return }
+                guard let candidate = layout.dragCandidate(at: value.location, size: size),
+                      let effort = candidate.effort,
+                      let option = layout.models.first(where: candidate.matches)
+                else { return }
                 onSelect(option, effort)
-                let completedRevision = gestureRevision
-                DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.13 : 0.32)) {
-                    guard completedRevision == gestureRevision, !isDragging else { return }
-                    dragPoint = nil
-                    previewSelection = nil
-                    lastHapticSelection = nil
-                }
             }
-    }
-
-    private var activeSelection: ModelReasoningGridSelection {
-        previewSelection ?? selection
-    }
-
-    private var tapSelectionAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.1)
-            : .spring(response: 0.24, dampingFraction: 1)
     }
 
     private var dragSettleAnimation: Animation {
         reduceMotion
             ? .easeOut(duration: 0.12)
             : .spring(response: 0.3, dampingFraction: 1)
-    }
-
-    private func candidate(
-        at point: CGPoint,
-        size: CGSize
-    ) -> ModelReasoningGridSelection? {
-        guard !layout.models.isEmpty,
-              !layout.efforts.isEmpty,
-              size.width > 0,
-              size.height > 0
-        else {
-            return nil
-        }
-        guard point.x >= -dragCancellationMargin,
-              point.x <= size.width + dragCancellationMargin,
-              point.y >= -dragCancellationMargin,
-              point.y <= size.height + dragCancellationMargin
-        else {
-            return nil
-        }
-
-        let x = min(max(point.x, 0), size.width - 0.001)
-        let y = min(max(point.y, 0), size.height - 0.001)
-        let column = min(
-            layout.effortColumnCount - 1,
-            max(0, Int(x / (size.width / CGFloat(layout.effortColumnCount))))
-        )
-        let row = min(
-            layout.modelRowCount - 1,
-            max(0, Int(y / (size.height / CGFloat(layout.modelRowCount))))
-        )
-        guard let candidate = layout.selection(modelRow: row, effortColumn: column),
-              let effort = candidate.effort
-        else {
-            return nil
-        }
-        let option = layout.models[row]
-        guard ModelReasoningGridCatalog.isStandardEffortAvailable(
-            effort,
-            option: option,
-            layout: layout
-        ) else {
-            return nil
-        }
-        return candidate
-    }
-
-    private func center(
-        for selection: ModelReasoningGridSelection,
-        size: CGSize
-    ) -> CGPoint? {
-        guard let effort = selection.effort,
-              let row = layout.models.firstIndex(where: { $0.model == selection.modelID }),
-              let column = layout.effortColumn(for: effort, option: layout.models[row]),
-              ModelReasoningGridCatalog.isStandardEffortAvailable(
-                  effort,
-                  option: layout.models[row],
-                  layout: layout
-              )
-        else {
-            return nil
-        }
-        return CGPoint(
-            x: (CGFloat(column) + 0.5) * size.width / CGFloat(layout.effortColumnCount),
-            y: (CGFloat(row) + 0.5) * size.height / CGFloat(layout.modelRowCount)
-        )
-    }
-
-    private func commit(
-        _ candidate: ModelReasoningGridSelection,
-        option: CodexAppServerModelOption
-    ) {
-        gestureRevision += 1
-        UISelectionFeedbackGenerator().selectionChanged()
-        withAnimation(tapSelectionAnimation) {
-            previewSelection = candidate
-            dragPoint = nil
-        }
-        guard let effort = candidate.effort else { return }
-        onSelect(option, effort)
-        let completedRevision = gestureRevision
-        DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.11 : 0.24)) {
-            guard completedRevision == gestureRevision, !isDragging else { return }
-            previewSelection = nil
-            lastHapticSelection = nil
-        }
     }
 
     private func rubberBanded(_ point: CGPoint, size: CGSize) -> CGPoint {
@@ -1295,20 +1790,21 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
     }
 }
 
-private struct ModelReasoningAccessiblePicker: View {
+private struct ModelReasoningListPicker: View {
     @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    let options: [CodexAppServerModelOption]
     let layout: ModelReasoningGridLayout
     let selection: ModelReasoningGridSelection
+    let palette: ModelReasoningGridPalette
     let onSelectModel: (CodexAppServerModelOption, CodexAppServerReasoningEffort?) -> Void
 
     var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
+        let rowShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             Menu {
-                ForEach(layout.models) { option in
+                ForEach(options) { option in
                     Button {
                         onSelectModel(
                             option,
@@ -1321,7 +1817,7 @@ private struct ModelReasoningAccessiblePicker: View {
                     } label: {
                         Label(
                             ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind),
-                            systemImage: option.model == activeOption?.model ? "checkmark" : "cpu"
+                            systemImage: option.id == activeOption?.id ? "checkmark" : "cpu"
                         )
                     }
                 }
@@ -1334,53 +1830,71 @@ private struct ModelReasoningAccessiblePicker: View {
                     Image(systemName: "chevron.up.chevron.down")
                 }
                 .font(themeStore.uiFont(.body, weight: .semibold))
-                .foregroundStyle(tokens.primaryText)
+                .foregroundStyle(palette.primaryForeground)
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
-                .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(palette.accessibleMenuFill, in: rowShape)
+                .overlay {
+                    if let border = palette.accessibleRowBorder {
+                        rowShape.strokeBorder(border, lineWidth: palette.accessibleRowBorderWidth)
+                    }
+                }
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
 
             let efforts = ModelReasoningGridCatalog.visibleEfforts(for: activeOption, layout: layout)
-            ForEach(efforts) { effort in
-                let isAvailable = activeOption.map {
-                    ModelReasoningGridCatalog.isStandardEffortAvailable(effort, option: $0, layout: layout)
-                } ?? false
-                Button {
-                    guard let activeOption else { return }
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    onSelectModel(activeOption, effort)
-                } label: {
-                    HStack {
-                        Text(ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind))
-                        Spacer()
-                        if isAvailable && selection.effort == effort {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(tokens.accent)
+            VStack(spacing: 0) {
+                ForEach(efforts) { effort in
+                    let isAvailable = activeOption.map {
+                        ModelReasoningGridCatalog.isStandardEffortAvailable(effort, option: $0, layout: layout)
+                    } ?? false
+                    Button {
+                        guard let activeOption else { return }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        onSelectModel(activeOption, effort)
+                    } label: {
+                        HStack {
+                            Text(ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind))
+                            Spacer()
+                            if isAvailable && selection.effort == effort {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(palette.accentForeground)
+                            }
+                        }
+                        .font(themeStore.uiFont(.body, weight: selection.effort == effort ? .semibold : .regular))
+                        .foregroundStyle(isAvailable ? palette.primaryForeground : palette.disabledInlineEffortForeground)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .bottom) {
+                            if effort != efforts.last {
+                                Divider().padding(.leading, 12)
+                            }
                         }
                     }
-                    .font(themeStore.uiFont(.body, weight: .medium))
-                    .foregroundStyle(isAvailable ? tokens.primaryText : tokens.tertiaryText)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .background(tokens.elevatedSurface.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .disabled(!isAvailable)
+                    .accessibilityLabel(
+                        "\(activeOption.map { ModelReasoningGridCatalog.shortTitle(for: $0, kind: layout.kind) } ?? ""), "
+                            + ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind)
+                    )
+                    .accessibilityValue(
+                        isAvailable
+                            ? (selection.effort == effort ? L10n.text("ui.selected") : L10n.text("ui.not_selected"))
+                            : L10n.text("ui.not_available")
+                    )
                 }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .disabled(!isAvailable)
-                .accessibilityLabel(
-                    "\(activeOption.map { ModelReasoningGridCatalog.shortTitle(for: $0, kind: layout.kind) } ?? ""), "
-                        + ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind)
-                )
-                .accessibilityValue(
-                    isAvailable
-                        ? (selection.effort == effort ? L10n.text("ui.selected") : L10n.text("ui.not_selected"))
-                        : L10n.text("ui.not_available")
-                )
+            }
+            .background(palette.accessibleEffortFill, in: rowShape)
+            .overlay {
+                if let border = palette.accessibleRowBorder {
+                    rowShape.strokeBorder(border, lineWidth: palette.accessibleRowBorderWidth)
+                }
             }
         }
     }
 
     private var activeOption: CodexAppServerModelOption? {
-        layout.model(matching: selection.modelID) ?? layout.models.first
+        layout.listModel(for: selection, options: options)
     }
 }

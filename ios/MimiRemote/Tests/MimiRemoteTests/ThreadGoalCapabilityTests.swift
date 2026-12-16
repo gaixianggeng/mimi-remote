@@ -295,4 +295,467 @@ final class ThreadGoalCapabilityTests: XCTestCase {
         await store.refreshAppServerModelOptions()
         XCTAssertFalse(store.supportsThreadGoals(runtimeProvider: "claude"))
     }
+
+    func testGoalRefreshTimeoutShowsReadableFeedbackAndKeepsCurrentGoal() async {
+        let error = CodexAppServerConnectionError.timeout(method: "thread/goal/get", id: .int(21))
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+        client.threadGoalHandler = { _ in throw error }
+
+        await store.refreshSelectedThreadGoal()
+
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .timedOut))
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertNil(store.errorPresentation)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testGoalUpdateWithUnconfirmedOutcomeShowsReadableFeedbackAndKeepsDiagnostics() async {
+        let error = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/goal/set", id: .int(22), cause: "WebSocket connection closed"
+        )
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], threadGoalSetResults: ["shared-thread": .failure(error)]
+        )
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+
+        let updated = await store.setThreadGoal(
+            threadID: goal.threadID, objective: "Updated goal", status: nil, tokenBudget: nil
+        )
+
+        XCTAssertFalse(updated)
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .outcomeUnknown))
+        XCTAssertEqual(store.errorPresentation?.category, .outcomeUnknown)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, error.localizedDescription)
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testGoalClearRejectionShowsReadableFeedbackAndKeepsDiagnostics() async {
+        let error = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32602, message: "JSON-RPC rejected thread/goal/clear parameters", data: nil
+        ))
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+        client.clearThreadGoalHandler = { _ in throw error }
+
+        await store.clearSelectedThreadGoal()
+
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .rejected))
+        XCTAssertEqual(store.errorPresentation?.category, .rejected)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, error.localizedDescription)
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testLateGoalClearFailureDoesNotFollowSameHostSelection() async {
+        let clearGate = PreparedConnectionGate()
+        let refreshGate = PreparedConnectionGate()
+        defer {
+            Task { await clearGate.release() }
+            Task { await refreshGate.release() }
+        }
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: appStore, client: client)
+        let (firstGoal, secondGoal) = seedSameHostGoalSessions(in: store)
+        let hostScope = appStore.activeHostScope
+        client.clearThreadGoalHandler = { threadID in
+            XCTAssertEqual(threadID, firstGoal.threadID)
+            await clearGate.wait()
+            throw AgentAPIError.server(status: 403, message: "Goal A clear rejected")
+        }
+        client.threadGoalHandler = { threadID in
+            XCTAssertEqual(threadID, secondGoal.threadID)
+            await refreshGate.wait()
+            throw URLError(.timedOut)
+        }
+
+        let clearingFirst = Task { await store.clearSelectedThreadGoal() }
+        await clearGate.waitUntilStarted()
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+        XCTAssertEqual(appStore.activeHostScope, hostScope)
+        XCTAssertEqual(store.selectedThreadGoal, secondGoal)
+        XCTAssertFalse(store.isUpdatingThreadGoal, "The first session's pending clear must not disable the second session")
+        let refreshingSecond = Task { await store.refreshSelectedThreadGoal() }
+        await refreshGate.waitUntilStarted()
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+        store.setErrorMessage(for: URLError(.notConnectedToInternet), sessionID: secondGoal.threadID)
+        let secondSessionError = store.errorPresentation
+        XCTAssertNotNil(secondSessionError)
+
+        await clearGate.release()
+        await clearingFirst.value
+        XCTAssertNil(store.threadGoalErrorMessage)
+        XCTAssertEqual(store.errorPresentation, secondSessionError)
+        XCTAssertTrue(store.isUpdatingThreadGoal, "The second session owns its pending refresh")
+        XCTAssertEqual(store.sessionsByID[firstGoal.threadID]?.goal, firstGoal)
+
+        await refreshGate.release()
+        await refreshingSecond.value
+        let secondInlineError = store.threadGoalErrorMessage
+        XCTAssertNotNil(secondInlineError, "The selected session still receives its own refresh error")
+        XCTAssertEqual(store.errorPresentation, secondSessionError)
+        XCTAssertEqual(store.selectedThreadGoal, secondGoal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+
+        store.commitSelection(projectID: "goal-project", sessionID: firstGoal.threadID, reason: .userOpen)
+        XCTAssertNotNil(store.threadGoalErrorMessage, "The first session must retain its own late failure")
+        XCTAssertNotEqual(store.threadGoalErrorMessage, secondInlineError)
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+        XCTAssertEqual(store.threadGoalErrorMessage, secondInlineError)
+    }
+
+    func testReturningToPendingGoalShowsLoadingAndLateSuccessStillAppliesToOriginalSession() async {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let (firstGoal, secondGoal) = seedSameHostGoalSessions(in: store)
+        let refreshedFirstGoal = ThreadGoal(
+            threadID: firstGoal.threadID, objective: "Refreshed goal A", status: .active, tokenBudget: nil
+        )
+        client.threadGoalHandler = { threadID in
+            XCTAssertEqual(threadID, firstGoal.threadID)
+            await gate.wait()
+            return refreshedFirstGoal
+        }
+
+        let refreshingFirst = Task { await store.refreshSelectedThreadGoal() }
+        await gate.waitUntilStarted()
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+        store.commitSelection(projectID: "goal-project", sessionID: firstGoal.threadID, reason: .userOpen)
+        XCTAssertTrue(store.isUpdatingThreadGoal, "Returning to the first session must reveal its unfinished operation")
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+
+        await gate.release()
+        await refreshingFirst.value
+        XCTAssertEqual(store.sessionsByID[firstGoal.threadID]?.goal, refreshedFirstGoal)
+        XCTAssertEqual(store.contextStore.context(for: firstGoal.threadID)?.goal, refreshedFirstGoal)
+        XCTAssertEqual(store.selectedSessionID, secondGoal.threadID)
+        XCTAssertEqual(store.selectedThreadGoal, secondGoal)
+        XCTAssertNil(store.threadGoalErrorMessage)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testVisibleGoalFailureStaysWithOriginalSessionOnReturn() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let (firstGoal, secondGoal) = seedSameHostGoalSessions(in: store)
+        client.threadGoalHandler = { _ in throw URLError(.timedOut) }
+
+        await store.refreshSelectedThreadGoal()
+        let firstInlineError = try XCTUnwrap(store.threadGoalErrorMessage)
+
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+        XCTAssertNil(store.threadGoalErrorMessage)
+        store.commitSelection(projectID: "goal-project", sessionID: firstGoal.threadID, reason: .userOpen)
+        XCTAssertEqual(store.threadGoalErrorMessage, firstInlineError)
+    }
+
+    func testGoalEditorDraftOwnsAliasedThreadUpdateAcrossSelection() async throws {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let threadID = "goal-a-resume"
+        let (firstGoal, secondGoal) = seedSameHostGoalSessions(in: store, firstResumeID: threadID)
+        let original = ThreadGoal(threadID: threadID, objective: "Original alias goal", status: .active, tokenBudget: nil)
+        store.applyThreadGoal(original, fallbackSessionID: firstGoal.threadID)
+        let draft = ThreadGoalEditorDraft(
+            sessionID: firstGoal.threadID, hostScope: store.appStore.activeHostScope,
+            existing: try XCTUnwrap(store.selectedThreadGoal)
+        )
+        let updated = ThreadGoal(threadID: threadID, objective: "Updated alias goal", status: .active, tokenBudget: nil)
+        client.threadGoalSetHandler = { requestedThreadID in
+            XCTAssertEqual(requestedThreadID, threadID)
+            await gate.wait()
+            return updated
+        }
+
+        let updating = Task {
+            await draft.save(to: store, objective: updated.objective, tokenBudget: nil)
+        }
+        await gate.waitUntilStarted()
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+        store.commitSelection(projectID: "goal-project", sessionID: secondGoal.threadID, reason: .userOpen)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+        XCTAssertTrue(store.isUpdatingThreadGoal(for: draft.sessionID), "The open draft still waits for its own update")
+
+        await gate.release()
+        let succeeded = await updating.value
+        XCTAssertTrue(succeeded)
+        XCTAssertEqual(client.requestedThreadGoalSets.map(\.threadID), [threadID])
+        XCTAssertFalse(store.isUpdatingThreadGoal(for: draft.sessionID))
+        XCTAssertEqual(store.sessionsByID[draft.sessionID]?.goal, updated)
+        XCTAssertEqual(store.contextStore.context(for: draft.sessionID)?.goal, updated)
+        XCTAssertEqual(store.selectedThreadGoal, secondGoal)
+
+        client.threadGoalSetHandler = nil
+        store.updateSession(draft.sessionID) { $0.canAcceptDirectInput = false }
+        let readOnlyUpdate = await draft.save(to: store, objective: "Rejected alias update", tokenBudget: nil)
+        XCTAssertFalse(readOnlyUpdate)
+        XCTAssertEqual(client.requestedThreadGoalSets.count, 1)
+        XCTAssertNil(store.threadGoalErrorMessage)
+        store.commitSelection(projectID: "goal-project", sessionID: draft.sessionID, reason: .userOpen)
+        XCTAssertEqual(store.threadGoalErrorMessage, L10n.text("ui.read_only"))
+    }
+
+    func testGoalEditorDraftCannotSaveToAnotherHostWithTheSameSessionID() async throws {
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: appStore, client: client)
+        try await switchGoalTestHost(store, profile: "mac-a", address: "127.0.0.10")
+        let originalGoal = seedGoalTestSession("Original host goal", in: store)
+        let draft = ThreadGoalEditorDraft(
+            sessionID: originalGoal.threadID, hostScope: appStore.activeHostScope, existing: originalGoal
+        )
+
+        try await switchGoalTestHost(store, profile: "mac-b", address: "127.0.0.20")
+        let currentGoal = seedGoalTestSession("Current host goal", in: store)
+        XCTAssertEqual(currentGoal.threadID, originalGoal.threadID)
+        XCTAssertNotEqual(appStore.activeHostScope, draft.hostScope)
+
+        let succeeded = await draft.save(to: store, objective: "Old draft edit", tokenBudget: nil)
+
+        XCTAssertFalse(succeeded)
+        XCTAssertTrue(client.requestedThreadGoalSets.isEmpty)
+        XCTAssertEqual(store.selectedThreadGoal, currentGoal)
+        XCTAssertNil(store.threadGoalErrorMessage)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testLateGoalRefreshAfterSwitchingBackPreservesNewGeneration() async throws {
+        let firstGate = PreparedConnectionGate()
+        let currentGate = PreparedConnectionGate()
+        defer {
+            Task { await firstGate.release() }
+            Task { await currentGate.release() }
+        }
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: appStore, client: client)
+        try await switchGoalTestHost(store, profile: "mac-a", address: "127.0.0.10")
+        let firstScope = appStore.activeHostScope
+        let oldGoal = seedGoalTestSession("旧代次目标", in: store)
+        client.threadGoalHandler = { _ in
+            await firstGate.wait()
+            return oldGoal
+        }
+
+        let first = Task { await store.refreshSelectedThreadGoal() }
+        await firstGate.waitUntilStarted()
+        try await switchGoalTestHost(store, profile: "mac-b", address: "127.0.0.20")
+        try await switchGoalTestHost(store, profile: "mac-a", address: "127.0.0.10", existing: true)
+        XCTAssertEqual(appStore.activeHostScope.profileID, firstScope.profileID)
+        XCTAssertNotEqual(appStore.activeHostScope.generation, firstScope.generation)
+
+        let currentGoal = seedGoalTestSession("当前目标", in: store)
+        client.threadGoalHandler = { _ in
+            await currentGate.wait()
+            return currentGoal
+        }
+        let current = Task { await store.refreshSelectedThreadGoal() }
+        await currentGate.waitUntilStarted()
+
+        await firstGate.release()
+        await first.value
+        XCTAssertEqual(store.selectedThreadGoal, currentGoal)
+        XCTAssertEqual(store.contextStore.context(for: currentGoal.threadID)?.goal, currentGoal)
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+
+        await currentGate.release()
+        await current.value
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testLateGoalClearCannotEraseCurrentHostGoalOrFeedback() async throws {
+        try await assertLateGoalClearIsIgnored(error: nil)
+    }
+
+    func testLateGoalClearFailureCannotReplaceCurrentHostFeedback() async throws {
+        try await assertLateGoalClearIsIgnored(error: URLError(.timedOut))
+    }
+
+    private func assertLateGoalClearIsIgnored(error: Error?) async throws {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        try await switchGoalTestHost(store, profile: "mac-a", address: "127.0.0.10")
+        _ = seedGoalTestSession("旧电脑目标", in: store)
+        client.clearThreadGoalHandler = { _ in
+            await gate.wait()
+            if let error { throw error }
+        }
+        let oldClear = Task { await store.clearSelectedThreadGoal() }
+        await gate.waitUntilStarted()
+
+        try await switchGoalTestHost(store, profile: "mac-b", address: "127.0.0.20")
+        let currentGoal = seedGoalTestSession("当前电脑目标", in: store)
+        store.setStatusMessage("当前电脑反馈")
+        let currentFeedback = store.operationFeedback
+        await gate.release()
+        await oldClear.value
+
+        XCTAssertEqual(store.selectedThreadGoal, currentGoal)
+        XCTAssertEqual(store.contextStore.context(for: currentGoal.threadID)?.goal, currentGoal)
+        XCTAssertEqual(store.operationFeedback, currentFeedback)
+        XCTAssertNil(store.threadGoalErrorMessage)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    private func makeGoalTestStore(appStore: AppStore, client: MockSessionStoreClient) -> SessionStore {
+        SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+    }
+
+    private func switchGoalTestHost(
+        _ store: SessionStore,
+        profile: String,
+        address: String,
+        existing: Bool = false
+    ) async throws {
+        let target: PreparedConnectionProfileTarget = existing
+            ? .existingProfile(id: profile)
+            : .newProfile(id: profile, displayName: profile)
+        let changed = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://\(address):8787",
+            token: "test-token-\(profile)",
+            profileTarget: target,
+            installationID: "installation-\(profile)"
+        ))
+        XCTAssertTrue(changed)
+    }
+
+    private func seedGoalTestSession(_ objective: String, in store: SessionStore) -> ThreadGoal {
+        let session = makeSession(
+            id: "shared-thread", projectID: "goal-project", title: "Goal thread",
+            status: "running", source: "codex"
+        )
+        let goal = ThreadGoal(threadID: session.id, objective: objective, status: .active, tokenBudget: nil)
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.applyThreadGoal(goal)
+        return goal
+    }
+
+    private func seedSameHostGoalSessions(in store: SessionStore, firstResumeID: String? = nil) -> (ThreadGoal, ThreadGoal) {
+        let firstSession = makeSession(
+            id: "goal-a", projectID: "goal-project", title: "Session A", status: "completed", source: "codex",
+            resumeID: firstResumeID
+        )
+        let secondSession = makeSession(
+            id: "goal-b", projectID: "goal-project", title: "Session B", status: "completed", source: "codex"
+        )
+        let first = ThreadGoal(threadID: firstSession.id, objective: "Goal A", status: .active, tokenBudget: nil)
+        let second = ThreadGoal(threadID: secondSession.id, objective: "Goal B", status: .active, tokenBudget: nil)
+        store.sessions = [firstSession, secondSession]
+        store.applyThreadGoal(first)
+        store.applyThreadGoal(second)
+        store.commitSelection(projectID: firstSession.projectID, sessionID: firstSession.id, reason: .userOpen)
+        return (first, second)
+    }
+
+    func testOverlappingGoalOperationsKeepLoadingUntilBothFinish() async {
+        let refreshGate = PreparedConnectionGate()
+        let clearGate = PreparedConnectionGate()
+        defer {
+            Task { await refreshGate.release() }
+            Task { await clearGate.release() }
+        }
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("正在执行的目标", in: store)
+        client.threadGoalHandler = { _ in
+            await refreshGate.wait()
+            return goal
+        }
+        client.clearThreadGoalHandler = { _ in
+            await clearGate.wait()
+        }
+
+        let refresh = Task { await store.refreshSelectedThreadGoal() }
+        await refreshGate.waitUntilStarted()
+        let clear = Task { await store.clearSelectedThreadGoal() }
+        await clearGate.waitUntilStarted()
+
+        await refreshGate.release()
+        await refresh.value
+        XCTAssertTrue(store.isUpdatingThreadGoal)
+
+        await clearGate.release()
+        await clear.value
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testLateGoalRefreshAfterSameHostResetCannotRepopulateGoal() async {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: appStore, client: client)
+        let oldScope = appStore.activeHostScope
+        let oldGoal = seedGoalTestSession("旧状态目标", in: store)
+        client.threadGoalHandler = { _ in
+            await gate.wait()
+            return oldGoal
+        }
+        let refresh = Task { await store.refreshSelectedThreadGoal() }
+        await gate.waitUntilStarted()
+
+        store.resetConnectionForSettingsChange(clearData: true)
+        XCTAssertEqual(appStore.activeHostScope, oldScope)
+        let currentGoal = seedGoalTestSession("重新加载的目标", in: store)
+        await gate.release()
+        await refresh.value
+
+        XCTAssertEqual(store.selectedThreadGoal, currentGoal)
+        XCTAssertEqual(store.contextStore.context(for: currentGoal.threadID)?.goal, currentGoal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testGoalRefreshIsRetiredWhenIdenticalConnectionSettingsAreRecommitted() async throws {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: appStore, client: client)
+        try await switchGoalTestHost(store, profile: "mac-a", address: "127.0.0.10")
+        let oldScope = appStore.activeHostScope
+        let originalGoal = seedGoalTestSession("当前目标", in: store)
+        client.threadGoalHandler = { _ in
+            await gate.wait()
+            return nil
+        }
+
+        let refresh = Task { await store.refreshSelectedThreadGoal() }
+        await gate.waitUntilStarted()
+        let changed = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.10:8787",
+            token: "test-token-mac-a",
+            profileTarget: .existingProfile(id: "mac-a"),
+            installationID: "installation-mac-a"
+        ))
+        XCTAssertFalse(changed)
+        XCTAssertNotEqual(appStore.activeHostScope.generation, oldScope.generation)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+
+        await gate.release()
+        await refresh.value
+        XCTAssertEqual(store.selectedThreadGoal, originalGoal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
 }

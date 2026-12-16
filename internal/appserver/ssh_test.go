@@ -23,6 +23,7 @@ import (
 const (
 	sshHelperEnv           = "MIMI_SSH_HELPER"
 	sshHelperProxyDelayEnv = "MIMI_SSH_PROXY_DELAY"
+	sshHelperSocketHoldEnv = "MIMI_SSH_SOCKET_HOLD_DIR"
 )
 
 func TestSSHHelperProcess(t *testing.T) {
@@ -51,12 +52,25 @@ func TestSSHHelperProcess(t *testing.T) {
 		}
 		fmt.Print("codex-cli 0.149.1\n")
 	case sshSocketStateCommand:
+		if os.Getenv(sshHelperSocketHoldEnv) != "" {
+			holder := exec.Command(os.Args[0], "-test.run=^TestSSHSocketPipeHolderProcess$")
+			holder.Stdout, holder.Stderr = os.Stdout, os.Stderr
+			if err := holder.Start(); err != nil {
+				os.Exit(94)
+			}
+			_ = holder.Process.Release()
+		}
 		if helperFileExists(os.Getenv("MIMI_SSH_SERVER_MARKER")) {
 			fmt.Print("socket-present")
 		} else {
 			fmt.Print("socket-missing")
 		}
 	case sshBootstrapRemoteCommand:
+		if os.Getenv("MIMI_SSH_BOOTSTRAP_FAIL") == "1" {
+			fmt.Fprint(os.Stdout, "synthetic-stdout-diagnostic")
+			fmt.Fprint(os.Stderr, "synthetic-stderr-diagnostic")
+			os.Exit(91)
+		}
 		if err := os.WriteFile(os.Getenv("MIMI_SSH_SERVER_MARKER"), []byte("ready"), 0o600); err != nil {
 			os.Exit(91)
 		}
@@ -73,6 +87,18 @@ func TestSSHHelperProcess(t *testing.T) {
 		}
 	default:
 		os.Exit(93)
+	}
+	os.Exit(0)
+}
+
+func TestSSHSocketPipeHolderProcess(t *testing.T) {
+	dir := os.Getenv(sshHelperSocketHoldEnv)
+	if dir == "" {
+		return
+	}
+	// 主进程先退出，辅助进程持有继承的管道，直到测试清理临时目录。
+	for deadline := time.Now().Add(15 * time.Second); helperFileExists(dir) && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
 	}
 	os.Exit(0)
 }
@@ -293,6 +319,42 @@ func TestSSHTransportBootstrapsOnlyWhenSocketMissing(t *testing.T) {
 	}
 	if strings.Contains(readSSHHelperLog(t, presentLog), sshBootstrapRemoteCommand) {
 		t.Fatal("socket present 时禁止 bootstrap")
+	}
+}
+
+func TestSSHTransportBootstrapFailureOmitsProcessOutput(t *testing.T) {
+	transport, _, _, _ := newSSHHelperTransport(t, false)
+	t.Cleanup(transport.Shutdown)
+	t.Setenv("MIMI_SSH_BOOTSTRAP_FAIL", "1")
+	err := transport.EnsureReady(t.Context())
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 91 {
+		t.Fatalf("bootstrap 应保留退出状态：%v", err)
+	}
+	if strings.Contains(err.Error(), "synthetic-stdout-diagnostic") || strings.Contains(err.Error(), "synthetic-stderr-diagnostic") {
+		t.Fatal("bootstrap 错误包含原始子进程输出")
+	}
+}
+
+func TestSSHSocketStateProbeReleasesReadyFlight(t *testing.T) {
+	transport, logPath, serverMarker, _ := newSSHHelperTransport(t, false)
+	t.Cleanup(transport.Shutdown)
+	t.Setenv(sshHelperSocketHoldEnv, t.TempDir())
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := transport.EnsureReady(ctx); !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("Socket 探测应释放仍被辅助进程持有的输出管道：%v", err)
+	}
+	if err := os.WriteFile(serverMarker, []byte("ready"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.EnsureReady(t.Context()); err != nil {
+		t.Fatalf("上游恢复后下一轮探测应完成 initialize：%v", err)
+	}
+	if got := countSSHHelperCommand(t, logPath, sshProxyRemoteCommand); got != 2 {
+		t.Fatalf("预期两轮独立 proxy 探测，实际为 %d", got)
 	}
 }
 

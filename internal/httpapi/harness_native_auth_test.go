@@ -155,3 +155,45 @@ func TestHarnessNativeClientExplainsRejectedCredential(t *testing.T) {
 		t.Fatalf("错误不得回显凭据：%q", policyErr.message)
 	}
 }
+
+func TestDeepSeekCancelledRenewalDoesNotPoisonHealthyWaiter(t *testing.T) {
+	router, harness, tokenPath := restartedDeepSeekHarness(t)
+	firstEntered := make(chan struct{})
+	var renewals atomic.Int32
+	router.deepSeekCredential.renew = func(ctx context.Context) error {
+		n := renewals.Add(1)
+		if n == 1 {
+			close(firstEntered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return replaceDeepSeekTestToken(tokenPath, harness.token)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := router.authenticatedDeepSeekClient(cancelCtx)
+		firstDone <- err
+	}()
+	<-firstEntered
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := router.authenticatedDeepSeekClient(context.Background())
+		secondDone <- err
+	}()
+	// 让健康调用方排到门外等待。
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	if err := <-firstDone; err == nil {
+		t.Fatal("已取消的首个调用不应认证成功")
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("首个调用取消不得让健康等待者落入共享冷却：%v", err)
+	}
+	if renewals.Load() != 2 {
+		t.Fatalf("健康等待者应执行第二次重新发现，实际 %d 次", renewals.Load())
+	}
+}

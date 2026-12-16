@@ -1,19 +1,38 @@
 import SwiftUI
 import UIKit
 
+struct TaskNotificationOffer {
+    let enable: @MainActor () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var taskNotificationOffer: TaskNotificationOffer? = nil
+}
+
 struct ConversationView: View {
+    @Environment(\.taskNotificationOffer) private var taskNotificationOffer
+    @State private var notificationOfferSession: SessionID?
+    @AppStorage("messageNotifications.offerShown.v1") private var notificationOfferShown = false
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     // 紧凑导航的 Shell 根部统一注入该值，push 出来的会话详情同样继承；宽屏侧栏布局为 false。
     @Environment(\.workbenchHasCompactTabBar) private var usesCompactNavigation
+    @Environment(\.workbenchUsesFloatingCapsuleHeader) private var usesFloatingCapsuleHeader
+    @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
+    @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     // 不同 iPadOS 侧栏形态下，detail 的 size 提案和 leading safe area 组合并不一致：
     // 有的版本给整窗宽度并把侧栏记在 safe area，有的已经缩小 size 却仍报告 inset，
     // 纯提案算术会把横屏详情列的宽度重复扣除侧栏而误入紧凑分支。
     // 内容真实排版宽度才是唯一可信来源，提案算术只用于测量到达前的首帧。
     @State private var measuredContentWidth: CGFloat?
+    @State private var measuredTopStatusHeight: CGFloat = 0
+    @State private var showingWriterConflictSharedGuide = false
+    @State private var writerConflictSharedGuideOriginLease: HostSessionLease?
+    @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     private let initialGoalStatusExpanded: Bool
 
     init(initialGoalStatusExpanded: Bool = false) {
@@ -54,9 +73,21 @@ struct ConversationView: View {
                 safeAreaInsets: proxy.safeAreaInsets
             )
             let composerWidth = min(layout.composerAvailableWidth, layout.composerMaxWidth)
+            let hasTopStatusStrip = hasStatusNotice(model) || notificationOfferSession != nil
+            // 将详情容器扣除顶部状态条后的实测可用高度传给输入区，由输入区再扣除自身实测高度计算审批卡限高。
+            let phoneAvailableDetailHeight: CGFloat? = phoneKeyboardVisible == nil
+                ? nil
+                : max(0, proxy.size.height - (hasTopStatusStrip ? measuredTopStatusHeight : 0))
 
             VStack(spacing: 0) {
                 topStatusStrip(model: model, layout: layout)
+                    .onGeometryChange(for: CGFloat.self) { geometry in
+                        geometry.size.height
+                    } action: { height in
+                        if abs(measuredTopStatusHeight - height) > 0.5 {
+                            measuredTopStatusHeight = height
+                        }
+                    }
                     // 状态提示只占用自己的布局高度，不能改变导航栏与时间线的材质模式；
                     // List 扩展进顶部安全区后也始终让提示保持在正文之上。
                     .zIndex(1)
@@ -69,8 +100,14 @@ struct ConversationView: View {
                     ),
                     // 系统 soft edge 太弱，正文滚到标题后方仍能逐字辨读，紧凑导航再叠一层加深。
                     // 宽屏侧栏布局不叠：详情列顶部被提亮后会比相邻侧栏亮一档，界线压在分栏缝上。
-                    deepensTopScrollEdge: usesCompactNavigation
+                    // iPhone 悬浮胶囊顶栏也不叠全宽雾带：由居中玻璃胶囊直接折射后方滚过的内容，
+                    // 两侧保持清澈以突出悬浮感。
+                    deepensTopScrollEdge: usesCompactNavigation && !usesFloatingCapsuleHeader,
+                    hidesBottomScrollEdge: composerChromeUnderlay.hidesBottomScrollEdge
                 )
+                .environment(\.presentConversationImageGallery) { presentation in
+                    imageGalleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: sessionStore.appStore.activeHostScope)
+                }
             }
             // 测量层必须先占满 NavigationStack 实际分配的详情列，再把结果回写给
             // ConversationLayout。若跟随 List / Composer 的 intrinsic width 收缩，
@@ -95,6 +132,7 @@ struct ConversationView: View {
                                 errorMessage: sessionStore.selectedWriterConflictForkErrorMessage,
                                 isDuplicating: sessionStore.isDuplicatingSelectedWriterConflictSession,
                                 isRetrying: sessionStore.isRetryingSelectedWriterConflict,
+                                hostPlatform: sessionStore.activeHostPlatform,
                                 onFork: {
                                     Task { await sessionStore.duplicateSelectedWriterConflictSession() }
                                 },
@@ -107,6 +145,10 @@ struct ConversationView: View {
                                 },
                                 onRetry: {
                                     Task { await sessionStore.retrySelectedSessionWriterAccess() }
+                                },
+                                onOpenSharedGuide: {
+                                    writerConflictSharedGuideOriginLease = sessionStore.selectedWriterConflictLease
+                                    showingWriterConflictSharedGuide = true
                                 }
                             )
                             .task(id: sessionStore.selectedWriterConflictForkPreparationID) {
@@ -117,6 +159,7 @@ struct ConversationView: View {
                                 availableWidth: composerWidth,
                                 initialGoalStatusExpanded: initialGoalStatusExpanded
                             )
+                            .environment(\.phoneConversationAvailableHeight, phoneAvailableDetailHeight)
                         }
                     }
                         // 确定宽度阻止固定尺寸的工具按钮反向撑大输入卡和上方目标栏。
@@ -125,14 +168,47 @@ struct ConversationView: View {
                 }
                 .padding(.horizontal, layout.composerHorizontalInset)
                 .padding(.top, layout.composerTopPadding)
-                .padding(.bottom, layout.composerBottomPadding)
+                .padding(.bottom, phoneKeyboardVisible.map { $0 ? 6 : 8 } ?? layout.composerBottomPadding)
                 .background {
                     composerReadabilityBackdrop(tokens: tokens)
                 }
+                .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
-            .task(id: sessionStore.selectedSession?.id) {
+            .task(id: eligibleNotificationOffer(model)) {
+                notificationOfferSession = nil
+                guard let id = eligibleNotificationOffer(model), !notificationOfferShown else { return }
+                // 跳过瞬间完成的任务，避免首发草稿替换和短暂切换会话时闪现。
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled, !notificationOfferShown else { return }
+                notificationOfferShown = true
+                notificationOfferSession = id
+                guard !UIAccessibility.isVoiceOverRunning else { return }
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                dismissNotificationOffer()
+            }
+            .task(id: isPhoneDetailActive ? sessionStore.selectedSession?.id : nil) {
+                guard isPhoneDetailActive else { return }
                 await sessionStore.warmSelectedClaudeAuthentication()
+            }
+            .sheet(
+                isPresented: $showingWriterConflictSharedGuide,
+                onDismiss: { writerConflictSharedGuideOriginLease = nil }
+            ) {
+                WriterConflictSharedGuideSheet(
+                    sourceIsRunning: sessionStore.selectedSession?.isRunning == true,
+                    availability: sessionStore.selectedWriterConflictForkAvailability,
+                    status: sessionStore.writerConflictSharedGuideStatus(
+                        originLease: writerConflictSharedGuideOriginLease
+                    ),
+                    hostPlatform: sessionStore.activeHostPlatform
+                )
+            }
+            .fullScreenCover(item: $imageGalleryPresentation) { presentation in
+                ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {
+                    imageGalleryPresentation = nil
+                }
+                .presentationBackground(.clear)
             }
         }
     }
@@ -144,16 +220,24 @@ struct ConversationView: View {
         !reduceTransparency
     }
 
-    /// 半透明底衬只有在系统自带 soft scroll edge 时才成立：它最深也只有 10–12%，
-    /// 真正把正文虚化掉的是滚动边缘效果。紧凑宽度的 composerBottomPadding 是 0，
-    /// 底衬又要一路盖到 home indicator，没有 soft edge 的 iOS 18–25 会让正文
-    /// 以近乎全对比度从输入卡下沿滚过去，所以旧系统必须退回实色。
+    /// 半透明底衬只给仍铺底板的路径用（手机集成底栏、实色卡）。它最深也只有 10–12%。
+    /// 没有 soft edge 的 iOS 18–25 会让正文以近乎全对比度从实色卡下沿滚过去，所以旧系统必须退回实色。
+    /// 宽档玻璃卡不走这里：底板和全宽 soft edge 会把正文挡在卡片外面，玻璃只能采到一片灰。
     static func usesTranslucentComposerBackdrop(
-        isPhone: Bool,
         reduceTransparency: Bool,
         hasSoftScrollEdge: Bool
     ) -> Bool {
-        isPhone && !reduceTransparency && hasSoftScrollEdge
+        !reduceTransparency && hasSoftScrollEdge
+    }
+
+    private var composerChromeUnderlay: ConversationComposerChromeUnderlay {
+        ConversationComposerChromeUnderlay.resolve(
+            usesFloatingGlass: true,
+            interfaceStyle: themeStore.interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased,
+            usesPhoneIntegratedChrome: phoneKeyboardVisible != nil
+        )
     }
 
     static var systemProvidesSoftScrollEdge: Bool {
@@ -163,11 +247,23 @@ struct ConversationView: View {
         return false
     }
 
+    private func dismissNotificationOffer() {
+        notificationOfferSession = nil
+    }
+
+    private func hasStatusNotice(_ model: ConversationScreenModel) -> Bool {
+        model.errorPresentation != nil || model.historySavingsNotice != nil || model.quotaNotice != nil
+    }
+
+    private func eligibleNotificationOffer(_ model: ConversationScreenModel) -> SessionID? {
+        guard isPhoneDetailActive, taskNotificationOffer != nil, !hasStatusNotice(model),
+              let session = sessionStore.selectedSession, session.activityState.isRunning else { return nil }
+        return session.id
+    }
+
     @ViewBuilder
     private func topStatusStrip(model: ConversationScreenModel, layout: ConversationLayout) -> some View {
-        if model.errorPresentation != nil
-            || model.historySavingsNotice != nil
-            || model.quotaNotice != nil {
+        if hasStatusNotice(model) || notificationOfferSession != nil {
             statusStripContainer(model: model)
                 // 卡片里有「加载完整内容」「重新连接」等按钮，一次性提示落在它下方（#738）。
                 .inAppNoticeProtectedRegion()
@@ -179,6 +275,24 @@ struct ConversationView: View {
 
     private func statusStripContainer(model: ConversationScreenModel) -> some View {
         VStack(spacing: 8) {
+            if let id = notificationOfferSession, id == eligibleNotificationOffer(model),
+               let taskNotificationOffer {
+                InlineNoticeCard(
+                    tone: .neutral, systemImage: "bell",
+                    title: L10n.text("ui.push_offer_title"),
+                    subtitle: L10n.text("ui.push_offer_body"),
+                    onClose: dismissNotificationOffer,
+                    closeAccessibilityIdentifier: "conversation.notificationOffer.close"
+                ) {
+                    Button(L10n.text("ui.push_enable_system")) {
+                        dismissNotificationOffer()
+                        taskNotificationOffer.enable()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .accessibilityIdentifier("conversation.notificationOffer")
+            }
             if let notice = model.historySavingsNotice {
                 historySavingsBanner(notice)
             }
@@ -326,19 +440,23 @@ struct ConversationView: View {
     }
 
     private func composerReadabilityBackdrop(tokens: ThemeTokens) -> some View {
-        let usesTranslucentBackdrop = Self.usesTranslucentComposerBackdrop(
-            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+        let underlay = composerChromeUnderlay
+        let usesTranslucentBackdrop = underlay.paintsBackingPlate && Self.usesTranslucentComposerBackdrop(
             reduceTransparency: reduceTransparency,
             hasSoftScrollEdge: Self.systemProvidesSoftScrollEdge
         )
         return Group {
-            if !usesTranslucentBackdrop {
-                // 辅助功能、iPad，以及没有 soft scroll edge 的旧系统都使用确定性实色。
+            if !underlay.paintsBackingPlate {
+                // 宽档玻璃卡自己折射正文。这里再铺画布或渐变，玻璃采到的就是这块底板，
+                // 看起来和实色输入卡一样，气泡会被齐边切断。
+                Color.clear
+            } else if !usesTranslucentBackdrop {
+                // 降低透明度，以及没有 soft scroll edge 的旧系统，都使用确定性实色。
                 tokens.conversationCanvasBackground
             } else {
                 // 只保留一条连续衰减。此前在 inset 上沿额外拼接 28pt 渐变，交界处会从
                 // 32% 背景色突然跳回透明，在深色代码块上形成一条明显的亮带。
-                // 字形虚化继续交给 Composer 自身的 Material，避免叠加第二层采样。
+                // 字形虚化继续交给 Composer 自身的玻璃，避免叠加第二层采样。
                 LinearGradient(
                     colors: [
                         .clear,
@@ -350,8 +468,57 @@ struct ConversationView: View {
                 )
             }
         }
-        .ignoresSafeArea(edges: .bottom)
+        .ignoresSafeArea(
+            edges: underlay.paintsBackingPlate && phoneKeyboardVisible == nil ? .bottom : []
+        )
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// 输入卡与正文的叠放。手机集成底栏保持现状；宽档玻璃卡必须让正文滑到卡片下面，
+/// 由卡片自己虚化。再叠全宽 soft edge 或画布底板时，卡片只能采到一片均匀的灰，
+/// 和实色 `#323232` 输入卡无法区分。顶栏胶囊和浮动 Tab 栏已经按这个规则处理。
+struct ConversationComposerChromeUnderlay: Equatable {
+    var hidesBottomScrollEdge: Bool
+    var paintsBackingPlate: Bool
+    var groupsLiquidGlass: Bool
+
+    static func resolve(
+        surface: ComposerCardResolvedSurface,
+        usesPhoneIntegratedChrome: Bool
+    ) -> Self {
+        guard !usesPhoneIntegratedChrome, surface != .solidCard else {
+            return Self(
+                hidesBottomScrollEdge: false,
+                paintsBackingPlate: true,
+                groupsLiquidGlass: false
+            )
+        }
+        return Self(
+            hidesBottomScrollEdge: true,
+            paintsBackingPlate: false,
+            groupsLiquidGlass: surface == .liquidGlass
+        )
+    }
+
+    static func resolve(
+        usesFloatingGlass: Bool,
+        interfaceStyle: ThemeInterfaceStyle,
+        reduceTransparency: Bool,
+        increasedContrast: Bool,
+        usesPhoneIntegratedChrome: Bool,
+        supportsLiquidGlass: Bool = WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
+    ) -> Self {
+        resolve(
+            surface: ComposerCardResolvedSurface.resolve(
+                usesFloatingGlass: usesFloatingGlass,
+                interfaceStyle: interfaceStyle,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: increasedContrast,
+                supportsLiquidGlass: supportsLiquidGlass
+            ),
+            usesPhoneIntegratedChrome: usesPhoneIntegratedChrome
+        )
     }
 }

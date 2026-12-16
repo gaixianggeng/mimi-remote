@@ -328,13 +328,49 @@ func TestCodexGatewayBrokerSurvivesDetachBeforeTurnStarted(t *testing.T) {
 }
 
 func TestCodexGatewayBrokerClearsStartingTurnWhenUpstreamRejectsStart(t *testing.T) {
-	b := &codexGatewayBroker{startingTurns: map[string]string{"thread-1": `"turn-start-1"`}}
-	b.observeLifecycle(websocket.TextMessage, []byte(
+	b := &codexGatewayBroker{startingTurns: map[string]*brokerStartingTurn{`"turn-start-1"`: {threadID: "thread-1", method: "turn/start"}}}
+	b.observeTurnResponse(websocket.TextMessage, []byte(
 		`{"jsonrpc":"2.0","id":"turn-start-1","error":{"code":-32602,"message":"invalid params"}}`,
 	))
 	if len(b.startingTurns) != 0 {
 		t.Fatalf("上游明确拒绝 turn/start 后应撤销启动占位：%v", b.startingTurns)
 	}
+}
+
+func TestCodexGatewayBrokerEarlierCompletionKeepsNewStartAfterDetach(t *testing.T) {
+	up := newBrokerUpstream(t)
+	server, router := brokerTestServer(t, up.url, true)
+	client := brokerDial(t, server, brokerTestSession)
+	upstream := up.accept(t)
+	broker := waitForBroker(t, router, brokerTestSession, true)
+	thread, ok := broker.policy.allowedThread("thread-1")
+	if !ok {
+		t.Fatal("broker fixture did not register thread-1")
+	}
+	up.emit(t, upstream, brokerTurnStartedFrame)
+	readFrameWithMethod(t, client, "turn/started", time.Second)
+
+	turnStart := fmt.Sprintf(
+		`{"id":"next-start","method":"turn/start","params":{"threadId":"thread-1","cwd":%q,"input":[{"type":"text","text":"next turn"}],"approvalPolicy":"on-request","approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite","writableRoots":[%q],"networkAccess":false}}}`,
+		thread.cwd, thread.cwd,
+	)
+	if err := client.WriteMessage(websocket.TextMessage, []byte(turnStart)); err != nil {
+		t.Fatal(err)
+	}
+	up.waitForUpstreamFrame(t, func(payload []byte) bool {
+		var frame appServerGatewayFrame
+		return json.Unmarshal(payload, &frame) == nil && frame.Method == "turn/start"
+	}, time.Second)
+
+	up.emit(t, upstream, brokerTurnDoneFrame)
+	readFrameWithMethod(t, client, "turn/completed", time.Second)
+	_ = client.Close()
+	waitForDetachedBroker(t, broker)
+
+	up.emit(t, upstream, `{"id":"next-start","result":{"turn":{"id":"turn-2","status":"inProgress","items":[]}}}`)
+	up.emit(t, upstream, `{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-2","status":"inProgress"}}}`)
+	up.emit(t, upstream, `{"id":"approval-2","method":"execCommandApproval","params":{"threadId":"thread-1","turnId":"turn-2","callId":"call-2","command":"ls"}}`)
+	waitForPendingCount(t, broker, 1, "the detached broker did not retain the second turn")
 }
 
 // 没有活跃 turn 也没有待审批请求时，broker 不能继续占住上游连接。
@@ -474,6 +510,28 @@ func TestCodexGatewayBrokerSerializesSinkReplacementWithClientFrame(t *testing.T
 	}
 }
 
+func (b *codexGatewayBroker) sweepCloseReason(now time.Time) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sweepCloseReasonLocked(now)
+}
+
+func TestCodexGatewayBrokerSweepPreservesPendingTakeover(t *testing.T) {
+	now := time.Now()
+	b := &codexGatewayBroker{
+		attachSeq:  2,
+		sinkSeq:    1,
+		detachedAt: now.Add(-2 * codexGatewayBrokerDetachTTL),
+	}
+	if reason := b.sweepCloseReason(now); reason != "" {
+		t.Fatalf("sweep retired broker during a pending takeover: %s", reason)
+	}
+	b.sinkSeq = b.attachSeq
+	if reason := b.sweepCloseReason(now); reason != "broker_detach_ttl" {
+		t.Fatalf("detached broker should expire once no takeover is pending: %s", reason)
+	}
+}
+
 func TestCodexGatewayBrokerSweepDecisionAlwaysReleasesLock(t *testing.T) {
 	attached := &codexGatewayBroker{sink: &codexGatewaySink{}}
 	if reason := attached.sweepCloseReason(time.Now()); reason != "" {
@@ -500,8 +558,8 @@ func TestCodexGatewayBrokerSweepDecisionAlwaysReleasesLock(t *testing.T) {
 
 	idle := &codexGatewayBroker{
 		detachedAt:       time.Now(),
-		startingTurns:    map[string]string{},
-		activeTurns:      map[string]struct{}{},
+		startingTurns:    map[string]*brokerStartingTurn{},
+		activeTurns:      map[brokerTurnKey]struct{}{},
 		pending:          map[string][]byte{},
 		pendingDelivered: map[string]*codexGatewaySink{},
 	}
@@ -664,7 +722,10 @@ func TestCodexGatewayBrokerForwardsFirstInitializedOnly(t *testing.T) {
 	if handled, _ := broker.interceptClientFrame(initialized); handled {
 		t.Fatal("首次 initialized 是上游握手的一部分，不能被 broker 吞掉")
 	}
-	rollback := broker.trackClientFrameForward(websocket.TextMessage, initialized)
+	rollback, policyErr := broker.trackClientFrameForward(websocket.TextMessage, initialized)
+	if policyErr != nil {
+		t.Fatal(policyErr.message)
+	}
 	if rollback == nil {
 		t.Fatal("首次 initialized 写入前必须登记握手状态")
 	}

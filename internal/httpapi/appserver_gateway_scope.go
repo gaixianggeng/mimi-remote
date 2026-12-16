@@ -38,8 +38,15 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	}()
 	if value, exists := params[gatewayPreserveThreadPermissionsParam]; exists {
 		preserve, ok := value.(bool)
-		if !ok || !preserve || runtimeID != "codex" || (method != "thread/resume" && method != "thread/fork" && method != "turn/start") {
-			return validated, fmt.Errorf("%s 只允许 Codex thread/resume、thread/fork 或 turn/start 使用 true", gatewayPreserveThreadPermissionsParam)
+		allowedCodex := runtimeID == appServerRuntimeCodexID && (method == "thread/resume" || method == "thread/fork" || method == "turn/start")
+		allowedAgy := runtimeID == appServerRuntimeAgyID && (method == "thread/resume" || method == "turn/start")
+		if !ok || !preserve || (!allowedCodex && !allowedAgy) {
+			return validated, fmt.Errorf("%s 只允许 Codex thread/resume、thread/fork、turn/start 或 Antigravity thread/resume、turn/start 使用 true", gatewayPreserveThreadPermissionsParam)
+		}
+		if allowedAgy {
+			if probe := r.agyAdapterProbeSnapshot(); !probe.preserveThreadPermissionsAvailable() {
+				return validated, fmt.Errorf("当前 Antigravity 适配器尚不支持沿用已有会话权限")
+			}
 		}
 		for _, key := range []string{"approvalPolicy", "approvalsReviewer", "permissions", "sandbox", "sandboxPolicy"} {
 			if override, present := params[key]; present && override != nil {
@@ -67,6 +74,11 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 				return validated, fmt.Errorf("当前 Claude 适配器尚不支持完全访问")
 			}
 			return validated, fmt.Errorf("Claude 完全访问需要 bridge >= %s，请更新 Mimi Remote Mac 或 Claude bridge", claudebridge.FullAccessVersion)
+		}
+	}
+	if runtimeID == appServerRuntimeAgyID && gatewayAllowsNoApproval(runtimeID, method, params) {
+		if probe := r.agyAdapterProbeSnapshot(); !probe.fullAccessAvailable() {
+			return validated, fmt.Errorf("当前 Antigravity 适配器尚不支持完全访问")
 		}
 	}
 	if hasNetworkAccessEnabled(params) {
@@ -152,6 +164,9 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	}
 	if cwd, ok := gatewayStringParam(params, "cwd"); ok {
 		scope, pendingManagedPath, scopeOK := r.gatewayScopeForPathWithPendingUse(cwd, gatewayMethodNeedsManagedPendingUse(method))
+		if !scopeOK && method == "thread/list" {
+			scope, scopeOK = r.gatewayReadOnlyScopeForHistoryPath(cwd)
+		}
 		if !scopeOK {
 			return validated, fmt.Errorf("%s.cwd 必须来自 projects allowlist 或 browse_roots", method)
 		}
@@ -167,7 +182,8 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	// git common-dir 的映射，与 runtime 无关，因此所有已接入 runtime 同等适用。
 	allowsControlledGlobalList := method == "thread/list" &&
 		(runtimeID == appServerRuntimeCodexID ||
-			runtimeID == appServerRuntimeClaudeID)
+			runtimeID == appServerRuntimeClaudeID ||
+			runtimeID == appServerRuntimeAgyID)
 	if requiresGatewayCWD(method) && !allowsControlledGlobalList {
 		if !validated.hasCWD {
 			return validated, fmt.Errorf("%s.cwd 必须来自 projects allowlist 或 browse_roots", method)
@@ -543,7 +559,7 @@ func (r *Router) projectForGatewayPathWithRealPath(raw string) (projects.Project
 	if err != nil {
 		return projects.Project{}, "", false
 	}
-	project, ok := r.projects.FindByPath(realPath)
+	project, ok := r.projects.FindByPathVerifyingMatch(realPath)
 	return project, realPath, ok
 }
 
@@ -567,7 +583,7 @@ func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse
 	if err != nil {
 		return gatewayScope{}, "", false
 	}
-	if project, ok := r.projects.FindByPath(realPath); ok {
+	if project, ok := r.projects.FindByPathVerifyingMatch(realPath); ok {
 		return gatewayScope{id: project.ID, realPath: realPath, project: project}, "", true
 	}
 
@@ -594,6 +610,88 @@ func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse
 		return gatewayScope{id: workspaceIDForRealPath(realPath), realPath: realPath, browse: true}, "", true
 	}
 	return gatewayScope{}, "", false
+}
+
+// canonicalMissingPath 解析已移动或删除目录的规范路径（C14/C15）：
+// 仅当目标路径本身在磁盘上真实缺失（os.Lstat 返回 os.ErrNotExist）时才进入兜底；
+// 若目标实际存在（含指向授权范围外的末端符号链接、悬空链接）或遇到权限/循环错误，直接拒绝。
+// 向上回溯时同样逐段检查 os.Lstat，对最近存在的祖先执行 EvalSymlinks 并确认其为目录后再拼回缺失尾段。
+func canonicalMissingPath(abs string) (string, bool) {
+	cleaned := filepath.Clean(abs)
+	if !filepath.IsAbs(cleaned) {
+		return "", false
+	}
+	if _, err := os.Lstat(cleaned); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return "", false
+	}
+	var tail []string
+	cur := cleaned
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			realAncestor, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", false
+			}
+			info, statErr := os.Stat(realAncestor)
+			if statErr != nil || !info.IsDir() {
+				return "", false
+			}
+			parts := append([]string{realAncestor}, tail...)
+			return filepath.Join(parts...), true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		base := filepath.Base(cur)
+		if base == "" || base == "." || base == ".." {
+			return "", false
+		}
+		tail = append([]string{base}, tail...)
+		cur = parent
+	}
+}
+
+// gatewayReadOnlyScopeForHistoryPath 仅用于只读历史发现与读取（thread/list / thread/read）。
+// 当会话原工作目录被移动或删除时，若其规范路径仍落在已登记项目或 browse_roots 范围内，
+// 返回 missing=true 的只读作用域，让历史仍可找回并提示路径缺失，写操作路径不受影响（C14/C15）。
+func (r *Router) gatewayReadOnlyScopeForHistoryPath(raw string) (gatewayScope, bool) {
+	if scope, ok := r.gatewayScopeForPath(raw); ok {
+		return scope, true
+	}
+	path := strings.TrimSpace(raw)
+	if path == "" {
+		return gatewayScope{}, false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return gatewayScope{}, false
+	}
+	canonicalMissing, ok := canonicalMissingPath(abs)
+	if !ok {
+		return gatewayScope{}, false
+	}
+	if project, found := r.projects.FindByPath(canonicalMissing); found {
+		return gatewayScope{
+			id:       project.ID,
+			realPath: canonicalMissing,
+			project:  project,
+			missing:  true,
+		}, true
+	}
+	if r.realPathInBrowseRoots(canonicalMissing) {
+		return gatewayScope{
+			id:       workspaceIDForRealPath(canonicalMissing),
+			realPath: canonicalMissing,
+			browse:   true,
+			missing:  true,
+		}, true
+	}
+	return gatewayScope{}, false
 }
 
 // realPathInBrowseRoots 期望传入已 EvalSymlinks 的路径；browse root 自身每次惰性
@@ -708,8 +806,8 @@ func hasApprovalPolicyNever(value any) bool {
 
 func gatewayAllowsNoApproval(runtimeID string, method string, params map[string]any) bool {
 	runtimeID = normalizeAppServerRuntimeID(runtimeID)
-	// Codex 与 Claude 同规则：只有显式完全访问才携带 approvalPolicy=never。
-	if runtimeID != "codex" && runtimeID != "claude" {
+	// Codex、Claude 与 Antigravity 同规则：只有显式完全访问才携带 approvalPolicy=never。
+	if runtimeID != appServerRuntimeCodexID && runtimeID != appServerRuntimeClaudeID && runtimeID != appServerRuntimeAgyID {
 		return false
 	}
 	if profileID, ok := gatewayPermissionProfileID(params["permissions"]); ok && runtimeID == "codex" {

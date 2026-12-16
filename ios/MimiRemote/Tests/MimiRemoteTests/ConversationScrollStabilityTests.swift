@@ -9,8 +9,11 @@ final class ConversationScrollStabilityTests: XCTestCase {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
         defer { window.isHidden = true }
-        rig.messages = [ConversationMessage(turnID: "turn", role: .assistant, kind: .commentary,
-                                            content: "检查中", turnLifecycle: .inProgress)]
+        rig.messages = [ConversationMessage(
+            turnID: "turn", role: .system, kind: .commandSummary, content: "检查中",
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "检查中", status: "inProgress"),
+            turnLifecycle: .inProgress
+        )]
         rig.publish(changes: .live, activeTurn: .init(id: "turn"))
         rig.report(offset: 1_200)
         rig.drain()
@@ -27,10 +30,13 @@ final class ConversationScrollStabilityTests: XCTestCase {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
         defer { window.isHidden = true }
-        let process = ConversationMessage(turnID: "turn", role: .assistant, kind: .commentary,
-                                          content: "检查中", turnLifecycle: .inProgress)
+        let process = ConversationMessage(
+            turnID: "turn", role: .system, kind: .commandSummary, content: "检查中",
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "检查中", status: "inProgress"),
+            turnLifecycle: .inProgress
+        )
         rig.messages = [process]
-        rig.publish(changes: .live, activeTurn: .init(id: "turn"))
+        rig.publish(changes: .live, expandedProcessMessageIDs: [process.id], activeTurn: .init(id: "turn"))
         rig.report(offset: 1_200)
         rig.drain()
         rig.controller.beginLoadingEarlierHistory()
@@ -167,6 +173,90 @@ final class ConversationScrollStabilityTests: XCTestCase {
         rig.drain()
         XCTAssertEqual(rig.scrollView.contentOffset.y, 2_800)
         XCTAssertEqual(rig.commands.count, commandCount)
+    }
+
+    func testSubsequentHistoryEnrichmentProtectsSameCountRowsWithoutBlockingLiveUpdates() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker(id: rig.messages[0].id)
+        rig.publish(changes: .historyPrepend)
+        rig.advance(by: .milliseconds(300))
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2, "摘要后的条目补齐需要独立保护")
+        marker.frame.origin.y += 60
+        rig.report(offset: 1_200, height: 2_060)
+        rig.drain()
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 100, accuracy: 1)
+        rig.publish(changes: [.live, .historyEnrichment])
+        rig.publish(changes: [.presentation, .historyReplacement])
+        XCTAssertEqual(rig.historyTransitions, 2)
+        rig.controller.phaseChanged(.tracking)
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2)
+    }
+
+    func testPendingMediaCapturesTextBeforeIdleReestimatesRows() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.phaseChanged(.tracking)
+        rig.report(offset: 500)
+        let marker = rig.addMarker(y: 966)
+        rig.controller.mediaReadyDuringScroll()
+        rig.controller.phaseChanged(.decelerating)
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.controller.phaseChanged(.idle)
+        // 失败卡和占位卡同高，但 List 解冻时先回写了一个临时 offset。
+        rig.report(offset: 184)
+        rig.controller.mediaLayoutWillChange()
+        rig.advance(by: .milliseconds(100))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(500)])
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 466, accuracy: 1)
+    }
+
+    func testMediaUsesSettledLayoutAndCancelsOnNewGesture() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker()
+        rig.controller.mediaLayoutWillChange()
+        for (index, delta) in [214, -281, 168].enumerated() {
+            marker.frame.origin.y = 1_300 + CGFloat(delta)
+            rig.report(offset: 1_200, height: 2_500 + CGFloat(index))
+            rig.advance(by: .milliseconds(16))
+        }
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.advance(by: .milliseconds(50))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(1_368)])
+        rig.controller.mediaLayoutWillChange()
+        marker.frame.origin.y += 150
+        rig.controller.phaseChanged(.tracking)
+        rig.advance(by: .milliseconds(300))
+        XCTAssertEqual(rig.commands.count, 1)
+    }
+
+    func testHistoryBurstAndMediaRetainPositionAcrossCellRecycling() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        rig.report(offset: 0)
+        let original = rig.messages[0].id
+        let marker = rig.addMarker(y: 178, id: original)
+        rig.publish(changes: .historyPrepend)
+        marker.removeFromSuperview()
+        _ = rig.addMarker(y: 126)
+        rig.controller.mediaLayoutWillChange()
+        rig.publish(changes: .historyEnrichment)
+        rig.report(offset: 0, height: 6_000)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.anchorItem(rig.snapshot.rowIDs[0])])
+        _ = rig.addMarker(y: 3_178, id: original)
+        rig.drain()
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 3_000, accuracy: 0.5)
     }
 
     func testReusedNativeMarkerCannotStandInForAnOldMessage() throws {
@@ -340,6 +430,128 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(commands.map(\.target), [.tail])
     }
 
+    func testLateNativeViewportRecoversInitialTailAfterProxyMiss() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        var proxyAttempts = 0
+        var nativeAttempts = 0
+        rig.controller.connect(epoch: epoch) { command in
+            XCTAssertEqual(command.target, .tail)
+            if rig.controller.viewport.scrollToTail(animated: command.animated) {
+                nativeAttempts += 1
+            } else {
+                // SwiftUI has reported geometry, but the new List snapshot cannot resolve the sentinel yet.
+                proxyAttempts += 1
+            }
+        }
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(proxyAttempts, 1)
+        XCTAssertFalse(rig.controller.isReadable)
+
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.report(offset: 0)
+        rig.drain()
+
+        XCTAssertEqual(nativeAttempts, 1, "Binding a usable native view must recover the missed tail command")
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.drain()
+        XCTAssertEqual(nativeAttempts, 1, "Repeated binding is not a new scroll intent")
+    }
+
+    func testMountedZeroHeightViewportDefersNativeTailUntilSameLayoutIsReady() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        rig.report(offset: 0)
+
+        rig.scrollView.contentSize.height = 0
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        var proxyAttempts = 0
+        var nativeAttempts = 0
+        rig.controller.connect(epoch: epoch) { command in
+            XCTAssertEqual(command.target, .tail)
+            if rig.controller.viewport.scrollToTail(animated: command.animated) {
+                nativeAttempts += 1
+            } else {
+                proxyAttempts += 1
+            }
+        }
+        rig.drain()
+        XCTAssertEqual(proxyAttempts, 1, "An empty native layout must leave the proxy fallback available")
+        XCTAssertEqual(nativeAttempts, 0)
+        XCTAssertFalse(rig.controller.isReadable, "A zero-height view at offset zero cannot confirm the tail")
+
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(nativeAttempts, 1, "The now-usable viewport must recover at the original layout size")
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+    }
+
+    func testLateNativeViewportDoesNotReplayProxyTailAfterReadingGesture() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        rig.controller.connect(epoch: epoch) { rig.commands.append($0) }
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+
+        rig.controller.phaseChanged(.tracking, epoch: epoch)
+        rig.report(offset: 0)
+        rig.controller.phaseChanged(.idle, epoch: epoch)
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        let row = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 40))
+        rig.scrollView.addSubview(row)
+        rig.controller.anchorViewDidLayout([rig.markerID], view: row, epoch: epoch)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 0)
+    }
+
+    func testCurrentListGeometryConnectsMissingExecutorAfterRapidReplacement() throws {
+        let rig = ScrollRig(connect: false)
+        let oldEpoch = rig.controller.epoch
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertTrue(rig.commands.isEmpty)
+        XCTAssertFalse(rig.controller.isReadable)
+
+        var connections = 0
+        let connect = {
+            connections += 1
+            rig.connect()
+        }
+        rig.controller.geometryChanged(rig.metrics(offset: 0, height: 2_000), epoch: oldEpoch, connectIfMissing: connect)
+        XCTAssertEqual(connections, 0, "Stale geometry cannot install a new executor")
+        rig.controller.geometryChanged(rig.metrics(offset: 0, height: 2_000), epoch: epoch, connectIfMissing: connect)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+        rig.controller.geometryChanged(rig.metrics(offset: 1_200, height: 2_000), epoch: epoch, connectIfMissing: connect)
+        XCTAssertEqual(connections, 1)
+    }
+
     func testEmptyListCallbacksCannotAffectFirstContentList() {
         let controller = ConversationTimelineScrollController()
         let cache = ConversationTimelineItemCache()
@@ -467,10 +679,14 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertTrue(rig.controller.canReturnToTail)
     }
 
-    func testNativeViewportScrollsToActualBottomWithContentInset() {
+    func testNativeViewportScrollsToActualBottomWithContentInset() throws {
         let rig = ScrollRig()
         rig.scrollView.contentInset.bottom = 40
         rig.scrollView.contentOffset.y = 400
+        XCTAssertFalse(rig.controller.viewport.scrollToTail(animated: false))
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 400)
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
         XCTAssertTrue(rig.controller.viewport.scrollToTail(animated: false))
         XCTAssertEqual(rig.scrollView.contentOffset.y, 1_240, accuracy: 0.5)
     }
@@ -643,6 +859,7 @@ private final class ScrollRig {
     let markerID = UUID()
     var commands: [ConversationTimelineScrollCommand] = []
     private var revision = 0
+    private(set) var historyTransitions = 0
     private(set) var snapshot = ConversationTimelineSnapshot.empty
 
     init(connect shouldConnect: Bool = true, startsEmpty: Bool = false) {
@@ -671,15 +888,28 @@ private final class ScrollRig {
         scheduler.advance(by: delta)
     }
 
-    func publish(changes: ConversationTimelineChangeReasons, activeTurn: ConversationTimelineActiveTurn? = nil) {
+    func publish(
+        changes: ConversationTimelineChangeReasons,
+        expandedProcessMessageIDs: Set<UUID> = [],
+        activeTurn: ConversationTimelineActiveTurn? = nil
+    ) {
         revision += 1
-        let rows = ConversationTimelineItemBuilder.items(from: messages, activeTurn: activeTurn)
+        let rows = ConversationTimelineItemBuilder.items(
+            from: messages,
+            expandedProcessMessageIDs: expandedProcessMessageIDs,
+            activeTurn: activeTurn
+        )
         snapshot = ConversationTimelineSnapshot(
             scope: scope, rows: rows, rowIDs: rows.map(\.id), tail: nil,
             changes: changes, revision: revision
         )
-        controller.prepare(snapshot)
+        controller.prepare(snapshot, canvas: transitionCanvas())
         controller.snapshotWasPublished()
+    }
+
+    private func transitionCanvas() -> UIColor {
+        historyTransitions += 1
+        return .systemBackground
     }
 
     func connect() {

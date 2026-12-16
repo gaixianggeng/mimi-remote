@@ -402,10 +402,14 @@ func dialSharedLocalRepairConnection(
 	if err != nil {
 		return nil, err
 	}
-	return dialSharedLocalRepairTransport(ctx, transport)
+	conn, err := dialSharedLocalRepairTransport(ctx, transport)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
-func dialSharedLocalRepairTransport(ctx context.Context, transport *SharedLocalTransport) (sharedLocalRepairConnection, error) {
+func dialSharedLocalRepairTransport(ctx context.Context, transport *SharedLocalTransport) (*websocketSharedLocalRepairConnection, error) {
 	dialer, err := transport.rawWebSocketDialer(4 * time.Second)
 	if err != nil {
 		return nil, err

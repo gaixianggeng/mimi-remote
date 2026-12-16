@@ -1,7 +1,69 @@
+import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import MimiRemote
 
 final class FileAttachmentModelsTests: XCTestCase {
+    @MainActor
+    func testPhotoPickerFailureDoesNotExposeProviderDetails() async {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.image.identifier, visibility: .all) { finish in
+            finish(nil, NSError(
+                domain: "SyntheticPhotoProvider",
+                code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "provider-internal-detail"]
+            ))
+            return nil
+        }
+
+        do {
+            _ = try await ComposerView.loadImageData(from: provider)
+            XCTFail("Expected an image read failure")
+        } catch {
+            XCTAssertEqual(error as? PhotoLibraryPickerError, .unreadableImage)
+            XCTAssertEqual(error.localizedDescription, L10n.text("ui.photo_picker_select_again"))
+        }
+    }
+
+    @MainActor
+    func testPhotoPickerKeepsImageDataAndDistinguishesUnsupportedItems() async throws {
+        let data = Data([1, 2, 3])
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.image.identifier, visibility: .all) { finish in
+            finish(data, nil)
+            return nil
+        }
+        let loaded = try await ComposerView.loadImageData(from: provider)
+        XCTAssertEqual(loaded, data)
+
+        do {
+            _ = try await ComposerView.loadImageData(from: NSItemProvider())
+            XCTFail("Expected an unsupported image")
+        } catch {
+            XCTAssertEqual(error as? PhotoLibraryPickerError, .unsupportedImage)
+        }
+    }
+
+    func testFilePickerFailureUsesActionableCopyWithoutProviderDetails() {
+        let error = NSError(
+            domain: "SyntheticFileProvider",
+            code: 17,
+            userInfo: [NSLocalizedDescriptionKey: "provider-internal-detail"]
+        )
+
+        XCTAssertEqual(
+            ComposerView.filePickerFailureMessage(error),
+            L10n.text("ui.file_picker_failed_select_again_or_check_access")
+        )
+        XCTAssertFalse(ComposerView.filePickerFailureMessage(error)?.contains("provider-internal-detail") ?? true)
+    }
+
+    func testFilePickerCancellationDoesNotShowFailure() {
+        let cancellation = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+
+        XCTAssertNil(ComposerView.filePickerFailureMessage(cancellation))
+    }
+
     func testFileImporterKeepsRequestUntilResultCallbackAfterDismissal() {
         let request = FileImporterRequest(
             targetScope: .session("session-1"),
@@ -214,7 +276,95 @@ final class FileAttachmentModelsTests: XCTestCase {
         XCTAssertNotEqual(prepared.fileURL, source)
     }
 
-    func testFilePreparationRejectsUnsupportedExtension() async throws {
+    func testTextPreparationUsesContentForUnknownExtensionsAndExtensionlessFiles() async throws {
+        let directory = try makeUploadDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for name in ["日志.LOG", "events.jsonl", "changes.diff", "app.vue", "Dockerfile", ".gitignore", "README", "data.tsv"] {
+            let url = directory.appendingPathComponent(name)
+            let text = "第一行\n第二行\n"
+            try Data(text.utf8).write(to: url)
+            let file = try await FileAttachmentPreparer.prepare(selectedURL: url)
+            defer { file.removeStagingFiles() }
+            XCTAssertEqual(file.name, name)
+            XCTAssertEqual(file.extractedText, text)
+            XCTAssertFalse(file.needsHostPreview)
+            XCTAssertEqual(file.contentType, name == "data.tsv" ? "text/tab-separated-values" : "text/plain; charset=utf-8")
+        }
+    }
+
+    func testBinaryContentsAndExecutablesFailBeforeUpload() async throws {
+        let directory = try makeUploadDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (name, bytes) in [("data.unknown", Data([0xff])), ("bad.log", Data([65, 0])), ("binary.EXE", Data("MZ".utf8))] {
+            let url = directory.appendingPathComponent(name)
+            try bytes.write(to: url)
+            do {
+                let file = try await FileAttachmentPreparer.prepare(selectedURL: url)
+                file.removeStagingFiles()
+                XCTFail("Unexpectedly prepared \(name)")
+            } catch let error as FileAttachmentPreparationError {
+                XCTAssertEqual(error, name == "binary.EXE" ? .unsupported : .invalidUTF8)
+            }
+        }
+    }
+
+    func testImageFromFilesExpandsToImageInputAndRestoresAsOneAttachment() async throws {
+        let directory = try makeUploadDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("photo.PNG")
+        let data = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 12)).pngData { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 24, height: 12))
+        }
+        try data.write(to: url)
+        let prepared = try await FileAttachmentPreparer.prepare(selectedURL: url)
+        defer { prepared.removeStagingFiles() }
+        XCTAssertEqual(prepared.contentType, "image/png")
+        XCTAssertEqual(try Data(contentsOf: prepared.fileURL), data)
+        let response = FileUploadResponse(
+            uploadID: "test-image", name: prepared.name, contentType: prepared.contentType,
+            size: prepared.size, sha256: String(repeating: "b", count: 64),
+            createdAt: Date(timeIntervalSince1970: 10), expiresAt: Date(timeIntervalSince1970: 20),
+            downloadPath: "/api/file-uploads/test-image", previewText: nil
+        )
+        let file = try response.attachment(for: prepared)
+        let inputs = MimiFileContextCodec.expandedInputs(for: file)
+        XCTAssertEqual(inputs.count, 2)
+        guard case .image(let dataURL, _) = inputs.last else {
+            return XCTFail("Missing preview image")
+        }
+        XCTAssertTrue(dataURL.hasPrefix("data:image/jpeg;base64,"))
+        XCTAssertEqual(MimiFileContextCodec.collapsingExpandedInputs(inputs), [.uploadedFile(file)])
+    }
+
+    func testZipListingIsTheOnlyArchiveContentSentToTheAgent() async throws {
+        let directory = try makeUploadDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("project.ZIP")
+        try Data([0x50, 0x4b, 0x03, 0x04]).write(to: source)
+        let prepared = try await FileAttachmentPreparer.prepare(selectedURL: source)
+        defer { prepared.removeStagingFiles() }
+        XCTAssertTrue(prepared.needsHostPreview)
+        let response = FileUploadResponse(
+            uploadID: "test-zip", name: prepared.name, contentType: "application/zip",
+            size: prepared.size, sha256: String(repeating: "b", count: 64),
+            createdAt: Date(timeIntervalSince1970: 10), expiresAt: Date(timeIntervalSince1970: 20),
+            downloadPath: "/api/file-uploads/test-zip", previewText: #""src/main.go" (11 bytes)"#
+        )
+        let file = try response.attachment(for: prepared)
+        let inputs = MimiFileContextCodec.expandedInputs(for: file)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertTrue(inputs[0].previewText.contains("only entry names and uncompressed sizes"))
+        XCTAssertEqual(MimiFileContextCodec.collapsingExpandedInputs(inputs), [.uploadedFile(file)])
+    }
+
+    private func makeUploadDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    func testFilePreparationRejectsSpoofedZIP() async throws {
         let source = FileManager.default.temporaryDirectory
             .appendingPathComponent("mimi-file-test-\(UUID().uuidString).zip")
         try Data("not a supported archive".utf8).write(to: source, options: .atomic)

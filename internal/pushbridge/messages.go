@@ -15,18 +15,24 @@ const (
 	maxMessages     = maxRoutes
 )
 
+func isTerminalEvent(event string) bool {
+	return event == EventTurnCompleted || event == EventTurnFailed || event == EventTurnInterrupted
+}
+
 // Message 只保留打开任务所需的本机路由。正文和错误详情不进入推送。
 // ScopeID/CWD/ReadOnly 是推送时从线程授权记录截下的快照：agentd 重启后授权缓存
 // 为空，定位时要靠它们按当前作用域配置重新推导线程授权。
 type Message struct {
-	Runtime   string
-	ThreadID  string
-	ProjectID string
-	ScopeID   string
-	CWD       string
-	ReadOnly  bool
-	MessageID string `json:"message_id,omitempty"`
-	Event     string
+	// 同会话还有已知后续回合时，不把这轮误报为最终结果。仅参与本机筛选。
+	Intermediate bool `json:"-"`
+	Runtime      string
+	ThreadID     string
+	ProjectID    string
+	ScopeID      string
+	CWD          string
+	ReadOnly     bool
+	MessageID    string `json:"message_id,omitempty"`
+	Event        string
 }
 
 // PrepareMessage 按 runtime/thread/message identity 去重。错误事件和随后的失败终态
@@ -50,12 +56,13 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 		return nil
 	}
 	devices := make([]Device, 0, MaxDevices)
-	for _, device := range m.devices.Active() {
+	active := m.devices.Active()
+	for _, device := range active {
 		if device.acceptsMessage(message) {
 			devices = append(devices, device)
 		}
 	}
-	if len(devices) == 0 {
+	if len(devices) == 0 && (!message.Intermediate || len(active) == 0) {
 		return nil
 	}
 	id, err := randomActionID()
@@ -84,6 +91,11 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 	if !m.routes.Insert(now, record) {
 		return nil
 	}
+	if len(devices) == 0 {
+		// 中间结果也记入去重表，但不授权任何设备定位。下次 Flush 一并落盘，
+		// 避免队列清空后重播旧终态时再次弹出。
+		return nil
+	}
 	// 仅复用投递数据形状，不把消息放进 ActionStore，因而不能用它执行允许/拒绝。
 	delivery := Action{ID: id, Runtime: message.Runtime, ThreadID: message.ThreadID, ExpiresAt: record.ExpiresAt}
 	return func(ctx context.Context) {
@@ -91,6 +103,13 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 		m.routes.Flush()
 		m.fanout(ctx, delivery, message.Event, devices)
 	}
+}
+
+// HasRecordedTurn 查询所有连接共享的终态记录，沿用投递去重的身份和有效期。
+// 未投递的中间结果也算已结束，不要求记录中有可定位的设备。
+func (m *Manager) HasRecordedTurn(runtime, threadID, turnID string) bool {
+	key := LocateRecord{Kind: RouteKindMessage, Runtime: runtime, ThreadID: threadID, MessageID: "turn:" + turnID}
+	return m.routes.hasTerminal(m.now(), key)
 }
 
 func (m *Manager) MessageRoute(id, deviceID string) (Message, bool) {

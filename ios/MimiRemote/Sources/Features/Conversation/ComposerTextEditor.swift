@@ -166,8 +166,9 @@ struct ComposerTextView: UIViewRepresentable {
     let onSkillAutocompleteMove: (Int) -> Void
     let onSkillAutocompleteCommit: () -> Void
     let onSkillAutocompleteDismiss: () -> Void
-    /// 剪贴板里只有图片时，⌘V 或长按「粘贴」把图片交给输入框作为附件（#829）；nil 表示当前通道不收附件。
+    /// ⌘V 或长按「粘贴」时将纯图片作为附件交给输入框。未提供回调时沿用系统粘贴行为。
     var onPasteImages: (([Data]) -> Void)? = nil
+    var onEditingStateChange: ((Bool) -> Void)? = nil
 
     func makeUIView(context: Context) -> CommandSubmitTextView {
         let textView = CommandSubmitTextView()
@@ -381,6 +382,11 @@ struct ComposerTextView: UIViewRepresentable {
             updateSkillQuery(for: textView)
         }
 
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            guard !isRetiredFromComposer, !isSynchronizingFromSwiftUI else { return }
+            parent.onEditingStateChange?(true)
+        }
+
         func textViewDidEndEditing(_ textView: UITextView) {
             guard !isRetiredFromComposer,
                   !isSynchronizingFromSwiftUI,
@@ -392,6 +398,7 @@ struct ComposerTextView: UIViewRepresentable {
             // 失焦是最后兜底边界，保证 UIKit 文本不会滞留在旧 draft 之外。
             syncCommittedTextIfNeeded(textView.text ?? "", force: true)
             publishSkillQuery(nil)
+            parent.onEditingStateChange?(false)
         }
 
         func updateCompositionState(_ isComposing: Bool) {
@@ -432,6 +439,8 @@ struct ComposerTextView: UIViewRepresentable {
             }
             let height = visibleContentHeight(for: textView)
             guard abs(lastReportedContentHeight - height) > 0.5 else {
+                // 快速拖动分屏可能在同一轮布局里恢复原高度，取消排队中的过期测量。
+                pendingContentHeight = nil
                 return
             }
             pendingContentHeight = height
@@ -527,6 +536,15 @@ extension UITextView {
     }
 }
 
+@MainActor
+protocol ComposerImagePasteboard {
+    var hasImages: Bool { get }
+    var hasStrings: Bool { get }
+    var images: [UIImage]? { get }
+}
+
+extension UIPasteboard: ComposerImagePasteboard {}
+
 final class CommandSubmitTextView: UITextView {
     var onCommandSubmit: (() -> Bool)?
     var onContentLayoutChanged: ((CommandSubmitTextView) -> Void)?
@@ -535,6 +553,7 @@ final class CommandSubmitTextView: UITextView {
     var onSkillAutocompleteCommit: (() -> Void)?
     var onSkillAutocompleteDismiss: (() -> Void)?
     var onPasteImages: (([Data]) -> Void)?
+    var pasteboardProvider: () -> any ComposerImagePasteboard = { UIPasteboard.general }
     var onRetireFromComposer: (() -> Void)?
     var isSkillAutocompleteActive = false
     private(set) var isRetiredFromComposer = false
@@ -576,7 +595,7 @@ final class CommandSubmitTextView: UITextView {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         switch action {
-        case #selector(paste(_:)) where onPasteImages != nil && UIPasteboard.general.hasImages:
+        case #selector(paste(_:)) where onPasteImages != nil && pasteboardProvider().hasImages:
             return true
         case #selector(selectPreviousSkill),
              #selector(selectNextSkill),
@@ -591,7 +610,7 @@ final class CommandSubmitTextView: UITextView {
     /// 只有图片、没有文字时才当作图片附件；同时带文字（例如从网页复制）仍按文字粘贴。
     /// 这是用户主动的粘贴动作，读取剪贴板不会触发系统授权提示。
     override func paste(_ sender: Any?) {
-        let pasteboard = UIPasteboard.general
+        let pasteboard = pasteboardProvider()
         guard let onPasteImages, pasteboard.hasImages, !pasteboard.hasStrings else {
             super.paste(sender)
             return

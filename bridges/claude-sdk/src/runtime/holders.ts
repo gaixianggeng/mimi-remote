@@ -3,7 +3,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { claudeConfigDir } from "../claude/transcripts.ts";
-import type { ThreadStatus } from "../protocol/codex/v2/ThreadStatus.ts";
+import type { ThreadStatus } from "@mimi/appserver-kit/protocol/codex/v2/ThreadStatus.ts";
 
 export interface SessionHolder {
   pid: number;
@@ -65,6 +65,16 @@ export function ownerSummary(holder: SessionHolder): Record<string, unknown> {
 
 export function isBusyHolder(holder: SessionHolder): boolean {
   return holder.status === "busy" || holder.status === "shell";
+}
+
+export type ExternalActivity = "busy" | "waiting" | "idle";
+
+/** 三端统一外部活跃枚举：区分正在执行（busy）、等待审批/输入（waiting）、静置占用或空闲（idle）。 */
+export function externalActivityOf(holder: SessionHolder | undefined): ExternalActivity {
+  if (!holder) return "idle";
+  if (holder.status === "waiting") return "waiting";
+  if (isBusyHolder(holder)) return "busy";
+  return "idle";
 }
 
 /** 持有方还在处理这一轮：正在执行，或停在确认 / 输入上。它最后发出的工具调用不能算中断。 */

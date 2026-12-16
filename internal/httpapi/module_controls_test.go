@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -38,9 +39,69 @@ func TestDisabledCodexSkipsProbeGatewayAndQuotaButPreservesClaudeChannel(t *test
 	}
 }
 
+func TestAppServerConfigPrefersCodexWithoutRefreshingOtherRuntimes(t *testing.T) {
+	upstream, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstream, nil)
+	router.cfg.Claude.Enabled = true
+	router.cfg.Claude.BridgeBin = filepath.Join(t.TempDir(), "missing-claude-bridge")
+	router.cfg.Agy.Enabled = true
+
+	const path = "/api/app-server/config"
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, path+"?runtime=codex", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("scoped config status = %d, want %d", unauthorized.Code, http.StatusUnauthorized)
+	}
+
+	readConfig := func(path string) appServerConfigResponse {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, authedRequest(t, http.MethodGet, path, nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("config status = %d, body: %s", recorder.Code, recorder.Body)
+		}
+		var response appServerConfigResponse
+		if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+
+	preferred := readConfig(path + "?runtime=codex")
+	if preferred.ConfigScope != "codex" || !preferred.Runtime.GatewayAvailable ||
+		len(preferred.Channels) != 1 || preferred.Channels[0].RuntimeID != "codex" ||
+		!preferred.Channels[0].GatewayAvailable || len(preferred.Projects) != 1 {
+		t.Fatalf("invalid Codex scope: %+v", preferred)
+	}
+	if !router.claudeBridgeProbe().CheckedAt.IsZero() || !router.agyAdapterProbeSnapshot().CheckedAt.IsZero() {
+		t.Fatal("Codex scope refreshed another runtime")
+	}
+
+	// Exercise Claude's full discovery without probing an AGY installation on the test host.
+	router.cfg.Agy.Enabled = false
+	full := readConfig(path)
+	if full.ConfigScope != "" || len(full.Channels) != 2 || full.Channels[1].RuntimeID != "claude" ||
+		router.claudeBridgeProbe().CheckedAt.IsZero() {
+		t.Fatalf("invalid full config: %+v", full)
+	}
+
+	disabled := false
+	router.cfg.Codex.Enabled = &disabled
+	fallback := readConfig(path + "?runtime=codex")
+	if fallback.ConfigScope != "" || fallback.Runtime.GatewayAvailable ||
+		len(fallback.Channels) != 1 || fallback.Channels[0].RuntimeID != "claude" {
+		t.Fatalf("preferred query did not fall back to full config: %+v", fallback)
+	}
+}
+
 func TestModuleStatusIsResidentStateAndRequiresLoopbackAndAuthentication(t *testing.T) {
 	upstream, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
 	handler, r := appServerGatewayRouterFixtureWithRouter(t, upstream, nil)
+	calls := 0
+	r.networkAvailability = func(context.Context) (bool, bool) {
+		calls++
+		return true, false
+	}
 	off := false
 	r.cfg.Codex.Enabled = &off
 	r.cfg.Claude.Enabled = true
@@ -66,6 +127,9 @@ func TestModuleStatusIsResidentStateAndRequiresLoopbackAndAuthentication(t *test
 	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
 		t.Fatal(err)
 	}
+	if calls != 1 || !status.TailscaleAvailable || status.LANAvailable {
+		t.Fatalf("unexpected availability: calls=%d status=%+v", calls, status)
+	}
 	if status.CodexEnabled || !status.ClaudeEnabled || status.TailscaleEnabled || !status.LANEnabled {
 		t.Fatalf("wrong resident flags: %+v", status)
 	}
@@ -83,7 +147,9 @@ func TestAllAgentsOffCannotIssueLocalOrTailcatPairing(t *testing.T) {
 		t.Fatal("local pairing returned credentials")
 	}
 	rec = httptest.NewRecorder()
-	r.tailcatLocalAction(rec, httptest.NewRequest(http.MethodPost, "/api/tailcat/local", strings.NewReader(`{"action":"pair"}`)))
+	req = httptest.NewRequest(http.MethodPost, "/api/tailcat/local", strings.NewReader(`{"action":"pair"}`))
+	req.Header.Set("Authorization", "Bearer module-test-only")
+	r.tailcatLocalAction(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatal("Tailcat pairing should fail before invoking sidecar")
 	}

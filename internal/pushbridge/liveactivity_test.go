@@ -171,7 +171,7 @@ func (h *laHarness) expectSends(count int) {
 func TestLiveActivityPushToStartWaitsForLocalActivityGrace(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.expectSends(0)
 	h.clock.advance(liveActivityStartGrace - time.Second)
 	h.expectSends(0)
@@ -188,7 +188,7 @@ func TestLiveActivityPushToStartWaitsForLocalActivityGrace(t *testing.T) {
 		t.Fatalf("start content-state 错误：%+v", start)
 	}
 	// 同一轮不重复 push-to-start，新会话加入也一样。
-	h.engine.TurnStarted("claude", "thread-2")
+	h.engine.TurnStarted("claude", "thread-2", "")
 	h.clock.advance(time.Minute)
 	h.expectSends(1)
 }
@@ -197,7 +197,7 @@ func TestLiveActivityPushToStartWaitsForLocalActivityGrace(t *testing.T) {
 func TestLiveActivityLocalActivitySkipsPushToStart(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(3 * time.Second)
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
 	h.expectSends(1)
@@ -213,7 +213,7 @@ func TestLiveActivityLocalActivitySkipsPushToStart(t *testing.T) {
 func TestLiveActivityUpdateTicketAfterRemoteStartCatchesUp(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(liveActivityStartGrace)
 	h.engine.ApprovalPending("codex", "thread-1", "req-1")
 	h.expectSends(1)
@@ -238,9 +238,9 @@ func TestLiveActivityUpdateThrottle(t *testing.T) {
 		{
 			name: "changes inside the window collapse to the latest",
 			events: func(h *laHarness) {
-				h.engine.TurnStarted("codex", "thread-2")
+				h.engine.TurnStarted("codex", "thread-2", "")
 				h.clock.advance(time.Second)
-				h.engine.TurnStarted("codex", "thread-3")
+				h.engine.TurnStarted("codex", "thread-3", "")
 			},
 			total: 1,
 			final: LiveActivityContentState{Status: LiveActivityStatusRunning, RunningCount: 3},
@@ -258,14 +258,14 @@ func TestLiveActivityUpdateThrottle(t *testing.T) {
 				h.engine.ApprovalPending("codex", "thread-1", "req-1")
 				h.clock.advance(time.Second)
 			},
-			events: func(h *laHarness) { h.engine.TurnStarted("codex", "thread-2") },
+			events: func(h *laHarness) { h.engine.TurnStarted("codex", "thread-2", "") },
 			total:  1,
 			final:  LiveActivityContentState{Status: LiveActivityStatusNeedsYou, RunningCount: 1, NeedsYouCount: 1},
 		},
 		{
 			name: "identical state is not resent",
 			events: func(h *laHarness) {
-				h.engine.TurnStarted("codex", "thread-1")
+				h.engine.TurnStarted("codex", "thread-1", "")
 				h.engine.ApprovalResolved("codex", "thread-1", "missing")
 			},
 			final: LiveActivityContentState{Status: LiveActivityStatusRunning, RunningCount: 1},
@@ -275,7 +275,7 @@ func TestLiveActivityUpdateThrottle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLAHarness(t, "device-1")
 			h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-			h.engine.TurnStarted("codex", "thread-1")
+			h.engine.TurnStarted("codex", "thread-1", "")
 			h.expectSends(1)
 			h.clock.advance(time.Second)
 			if tc.prepare != nil {
@@ -301,7 +301,7 @@ func TestLiveActivitySerializesInFlightDeliveries(t *testing.T) {
 	var queued []func(context.Context)
 	h.engine.dispatch = func(delivery func(context.Context)) { queued = append(queued, delivery) }
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.engine.ApprovalPending("codex", "thread-1", "req-1")
 	if len(queued) != 1 {
 		t.Fatalf("在途期间只能有一条投递，got=%d", len(queued))
@@ -321,9 +321,9 @@ func TestLiveActivitySerializesInFlightDeliveries(t *testing.T) {
 func TestLiveActivityEndsAfterIdleDelay(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(time.Minute)
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusCompleted)
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusCompleted)
 	h.expectSends(2)
 	if update := h.last(); update.Event != LiveActivityEventUpdate || update.ContentState.Status != LiveActivityStatusCompleted {
 		t.Fatalf("完成后先静默更新为终态：%+v", update)
@@ -347,10 +347,10 @@ func TestLiveActivityNewTurnDuringIdleKeepsActivity(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusFailed)
+	h.engine.TurnStarted("codex", "thread-1", "")
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusFailed)
 	h.clock.advance(time.Minute)
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(liveActivityEndDelay)
 	for _, sent := range h.sends() {
 		if sent.Event != LiveActivityEventUpdate {
@@ -367,7 +367,7 @@ func TestLiveActivityDismissedActivityRestartsNextPeriod(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.respond = func(n LiveActivityNotification) error {
 		if n.Ticket == "update-ticket" {
 			return ErrDeviceUnregistered
@@ -375,7 +375,7 @@ func TestLiveActivityDismissedActivityRestartsNextPeriod(t *testing.T) {
 		return nil
 	}
 	h.clock.advance(liveActivityMinInterval)
-	h.engine.TurnStarted("codex", "thread-2")
+	h.engine.TurnStarted("codex", "thread-2", "")
 	h.clock.advance(liveActivityMinInterval)
 	if _, update := h.engine.tickets.Get("device-1"); update != nil {
 		t.Fatal("410 后更新 Ticket 应被删除")
@@ -386,9 +386,9 @@ func TestLiveActivityDismissedActivityRestartsNextPeriod(t *testing.T) {
 			t.Fatal("同一轮不能把用户划掉的活动拉回来")
 		}
 	}
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusCompleted)
-	h.engine.TurnEnded("codex", "thread-2", LiveActivityStatusCompleted)
-	h.engine.TurnStarted("codex", "thread-3")
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusCompleted)
+	h.engine.TurnEnded("codex", "thread-2", "", LiveActivityStatusCompleted)
+	h.engine.TurnStarted("codex", "thread-3", "")
 	h.clock.advance(liveActivityStartGrace)
 	if start := h.last(); start.Event != LiveActivityEventStart || start.Ticket != "start-ticket" {
 		t.Fatalf("下一轮应重新 push-to-start：%+v", start)
@@ -405,7 +405,7 @@ func TestLiveActivityFailureBacksOffAndFailsOpen(t *testing.T) {
 	h.manager.notifyer = provider.notify
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
 	h.respond = func(LiveActivityNotification) error { return errors.New("push provider 返回 404 (unknown)") }
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.expectSends(1)
 	h.clock.advance(liveActivityMinInterval - time.Second)
 	h.expectSends(1)
@@ -433,7 +433,7 @@ func TestLiveActivityStartGivesUpAfterRepeatedFailures(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
 	h.respond = func(LiveActivityNotification) error { return errors.New("transport") }
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(time.Hour)
 	if got := len(h.sends()); got != liveActivityMaxStartAttempts {
 		t.Fatalf("同一轮 push-to-start 最多尝试 %d 次，got=%d", liveActivityMaxStartAttempts, got)
@@ -535,7 +535,7 @@ func TestLiveActivityRequiresActiveNotificationDevice(t *testing.T) {
 	if _, _, err := h.manager.Devices().Remove("device-1"); err != nil {
 		t.Fatal(err)
 	}
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.expectSends(0)
 	if _, update := h.engine.TicketStatus("device-1"); update {
 		t.Fatal("设备注销后活动票据应被清理")
@@ -547,7 +547,7 @@ func TestLiveActivityDevicesAreIndependent(t *testing.T) {
 	h := newLAHarness(t, "device-1", "device-2")
 	h.register("device-1", ActivityTicketUpdate, "update-1", "activity-1")
 	h.register("device-2", ActivityTicketStart, "start-2", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(liveActivityStartGrace)
 	byTicket := map[string]string{}
 	for _, sent := range h.sends() {
@@ -565,7 +565,7 @@ func TestLiveActivityDisabledManagerSendsNothing(t *testing.T) {
 	h.manager.mu.Lock()
 	h.manager.enabled = false
 	h.manager.mu.Unlock()
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(time.Hour)
 	h.expectSends(0)
 }
@@ -573,7 +573,7 @@ func TestLiveActivityDisabledManagerSendsNothing(t *testing.T) {
 func TestLiveActivityCloseStopsTimers(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.manager.Close()
 	h.clock.advance(time.Hour)
 	h.expectSends(0)
@@ -625,11 +625,11 @@ func TestLiveActivityRestartEndsUnknownActivity(t *testing.T) {
 func TestLiveActivityRequestsPassProviderValidation(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(liveActivityStartGrace)
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
 	h.engine.ApprovalPending("codex", "thread-1", "req-1")
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusFailed)
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusFailed)
 	h.clock.advance(liveActivityEndDelay + liveActivityMinInterval)
 	events := map[string]bool{}
 	for _, sent := range h.sends() {
@@ -683,7 +683,7 @@ func (h *laHarness) countEvent(event string) int {
 func TestLiveActivityEndsWhenObservationStops(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.expectSends(1)
 	started := h.clock.Now()
 	h.clock.advance(activityActiveTTL + time.Minute)
@@ -701,7 +701,7 @@ func TestLiveActivityEndsWhenObservationStops(t *testing.T) {
 func TestLiveActivityClosedThreadDismissesImmediately(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.engine.ThreadClosed("codex", "thread-1")
 	h.clock.advance(liveActivityEndDelay)
 	end := h.last()
@@ -716,15 +716,15 @@ func TestLiveActivityExpiredUpdateTicketSettlesRound(t *testing.T) {
 	h := newLAHarness(t, "device-1")
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
 	h.registerUntil("device-1", ActivityTicketUpdate, "update-ticket", "activity-1", h.clock.Now().Add(time.Hour))
-	h.engine.TurnStarted("codex", "thread-1")
+	h.engine.TurnStarted("codex", "thread-1", "")
 	h.clock.advance(time.Hour + time.Minute)
 	h.engine.ApprovalPending("codex", "thread-1", "req-1")
 	h.clock.advance(liveActivityStartGrace + time.Minute)
 	if got := h.countEvent(LiveActivityEventStart); got != 0 {
 		t.Fatalf("这一轮不应再 push-to-start，got=%d", got)
 	}
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusCompleted)
-	h.engine.TurnStarted("codex", "thread-2")
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusCompleted)
+	h.engine.TurnStarted("codex", "thread-2", "")
 	h.clock.advance(liveActivityStartGrace)
 	if got := h.countEvent(LiveActivityEventStart); got != 1 {
 		t.Fatalf("下一轮应重新拉起，got=%d", got)
@@ -742,8 +742,8 @@ func TestLiveActivityEndDoesNotRepeatWhenDeletionFails(t *testing.T) {
 	h.engine.tickets.mu.Lock()
 	h.engine.tickets.path = filepath.Join(blocker, "push-live-activities.json")
 	h.engine.tickets.mu.Unlock()
-	h.engine.TurnStarted("codex", "thread-1")
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusCompleted)
+	h.engine.TurnStarted("codex", "thread-1", "")
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusCompleted)
 	h.clock.advance(liveActivityEndDelay)
 	h.clock.advance(time.Hour)
 	h.engine.ReconcileAll()
@@ -758,8 +758,8 @@ func TestLiveActivityNewRoundDuringEndStillStarts(t *testing.T) {
 	var queued []func(context.Context)
 	h.register("device-1", ActivityTicketStart, "start-ticket", "")
 	h.register("device-1", ActivityTicketUpdate, "update-ticket", "activity-1")
-	h.engine.TurnStarted("codex", "thread-1")
-	h.engine.TurnEnded("codex", "thread-1", LiveActivityStatusCompleted)
+	h.engine.TurnStarted("codex", "thread-1", "")
+	h.engine.TurnEnded("codex", "thread-1", "", LiveActivityStatusCompleted)
 	h.clock.advance(liveActivityMinInterval)
 	if got := h.last().ContentState.Status; got != LiveActivityStatusCompleted {
 		t.Fatalf("应先送达终态，got=%s", got)
@@ -769,7 +769,7 @@ func TestLiveActivityNewRoundDuringEndStillStarts(t *testing.T) {
 	if len(queued) != 1 {
 		t.Fatalf("应有一条 end 在途，got=%d", len(queued))
 	}
-	h.engine.TurnStarted("codex", "thread-2")
+	h.engine.TurnStarted("codex", "thread-2", "")
 	h.engine.dispatch = func(delivery func(context.Context)) { delivery(context.Background()) }
 	queued[0](context.Background())
 	if got := h.countEvent(LiveActivityEventEnd); got != 1 {

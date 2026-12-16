@@ -28,17 +28,57 @@ struct SessionsPage: Equatable {
     let sessions: [AgentSession]
     let nextCursor: String?
     let hasMore: Bool
+    let listMeta: SessionListMeta?
+    let rawSortEvidenceBySessionID: [SessionID: RawSortEvidence]
+    /// 仅观测：本批聚合响应中实际推进的远端页数（`.samePageRetry` 不计入，`nil` 表示单页原始响应；不参与业务判等）。
+    let observedAdvancedPageCount: Int?
+
+    /// 仅观测：解析本页响应实际推进的远端页数；聚合响应优先使用 `observedAdvancedPageCount`，
+    /// 原始单页响应（`nil`）回退按 `listMeta` 推导（`.samePageRetry` 为 `0`，其余为 `1`）。
+    var resolvedObservedAdvancedPageCount: Int {
+        if let observed = observedAdvancedPageCount {
+            return max(0, observed)
+        }
+        if case .samePageRetry = SessionListMeta.resolvedDisposition(
+            from: listMeta,
+            isControlledGlobal: false
+        ) {
+            return 0
+        }
+        return 1
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.listMeta == rhs.listMeta
+            && lhs.rawSortEvidenceBySessionID == rhs.rawSortEvidenceBySessionID
+    }
 
     init(response: SessionsResponse) {
         self.sessions = response.sessions
         self.nextCursor = response.nextCursor
         self.hasMore = response.hasMore ?? false
+        self.listMeta = nil
+        self.rawSortEvidenceBySessionID = [:]
+        self.observedAdvancedPageCount = nil
     }
 
-    init(sessions: [AgentSession], nextCursor: String? = nil, hasMore: Bool = false) {
+    init(
+        sessions: [AgentSession],
+        nextCursor: String? = nil,
+        hasMore: Bool = false,
+        listMeta: SessionListMeta? = nil,
+        rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:],
+        observedAdvancedPageCount: Int? = nil
+    ) {
         self.sessions = sessions
         self.nextCursor = nextCursor
         self.hasMore = hasMore
+        self.listMeta = listMeta
+        self.rawSortEvidenceBySessionID = rawSortEvidenceBySessionID
+        self.observedAdvancedPageCount = observedAdvancedPageCount
     }
 }
 
@@ -299,6 +339,8 @@ struct HistoryTurnItemsContinuation: Equatable {
 }
 
 struct HistoryTurnItemsPage: Equatable {
+    var subagents: [SessionContextSubagent] = []
+    var plan: TurnPlanSnapshot?
     let messages: [CodexHistoryMessage]
     let itemIDs: Set<AgentItemID>
     let continuation: HistoryTurnItemsContinuation?
@@ -771,6 +813,11 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         case allowUnlisted
     }
 
+    enum HarnessComposerModelSource: Hashable {
+        case session
+        case draftDefault
+    }
+
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
@@ -798,6 +845,8 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     var collaborationMode: CollaborationMode?
     // 仅供本地派发前校验使用，不进入 app-server 请求；随队列持久化以保留提交时的权限边界。
     var modelSelectionPolicy: ModelSelectionPolicy
+    // 只用于输入框，提交时转换成已有的 model/provider 字段，不写入队列格式。
+    var harnessComposerModelSource: HarnessComposerModelSource? = nil
 
     enum CodingKeys: String, CodingKey {
         case runtimeProvider = "runtime_provider"
@@ -946,6 +995,31 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         return sanitized
     }
 
+    var harnessModelSelection: HarnessModelSelection? {
+        HarnessModelSelection(provider: modelProvider, model: model, reasoningEffort: reasoningEffort)
+    }
+
+    mutating func useHarnessSessionModel(_ selection: HarnessModelSelection?) {
+        runtimeProvider = "deepseek"
+        harnessComposerModelSource = .session
+        model = selection?.model
+        modelProvider = selection?.provider
+        reasoningEffort = selection?.reasoningEffort
+        serviceTier = nil
+    }
+
+    @discardableResult
+    mutating func prepareHarnessComposerModelForSubmit() -> Bool {
+        let inherits = harnessComposerModelSource == .session
+        harnessComposerModelSource = nil
+        if inherits {
+            model = nil
+            modelProvider = nil
+            reasoningEffort = nil
+        }
+        return inherits
+    }
+
     func sanitizedForRuntimePolicy() -> CodexAppServerTurnOptions {
         var sanitized = self
         if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) {
@@ -959,6 +1033,12 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
                 sanitized.sandboxMode = .dangerFullAccess
             }
             return sanitized
+        }
+        // 非 Codex 通道不支持 mimiPreserveThreadPermissions；若历史草稿/缓存残留该标记，
+        // 统一归一化为显式请求审批，避免网关以 -32080 拒绝请求。
+        if sanitized.preservesThreadPermissionSettings,
+           !RuntimeFeatureSupport.supportsPreserveThreadPermissions(for: sanitized.runtimeProvider) {
+            ComposerPermissionMode.requestApproval.apply(to: &sanitized)
         }
         // 两条通道的完全访问都表示显式免审批；旧草稿的 on-request 在发送前归一化。
         // 被动恢复仍继承会话设置，不能因为全局默认变化而提升现有会话权限。
@@ -1032,6 +1112,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
 
     func turnParams(projectPath: String) -> [String: CodexAppServerJSONValue?] {
         let preservesPermissions = preservesThreadPermissionSettings
+            && RuntimeFeatureSupport.supportsPreserveThreadPermissions(for: runtimeProvider)
         let profileID = preservesPermissions ? nil : permissionProfileID.flatMap(nonEmptyString)
         return [
             "model": model.flatMap(nonEmptyString).map { .string($0) },
@@ -1053,6 +1134,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
 
     func threadParams(projectPath: String) -> [String: CodexAppServerJSONValue?] {
         let preservesPermissions = preservesThreadPermissionSettings
+            && RuntimeFeatureSupport.supportsPreserveThreadPermissions(for: runtimeProvider)
         let profileID = preservesPermissions ? nil : permissionProfileID.flatMap(nonEmptyString)
         return [
             "model": model.flatMap(nonEmptyString).map { .string($0) },

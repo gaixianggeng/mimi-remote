@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import os
 
-/// 会话窗口的数据（#991）。每次加载重新取列表，不在电脑端缓存会话。
+/// 主窗口与概览共享本次运行的列表、筛选和位置。会话及搜索词不写入偏好设置。
 @MainActor
 @Observable
 final class SessionsStore {
@@ -13,44 +13,25 @@ final class SessionsStore {
         case failed(String)
     }
 
-    enum RuntimeFilter: String, CaseIterable, Identifiable {
-        case all
-        case codex
-        case claude
+    enum RuntimeFilter: String, Identifiable {
+        case all, codex, claude, agy, deepseek
+
+        init(_ runtime: SessionRuntime?) {
+            self = runtime.flatMap { Self(rawValue: $0.rawValue) } ?? .all
+        }
 
         var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .all: "全部"
-            case .codex: SessionRuntime.codex.title
-            case .claude: SessionRuntime.claude.title
-            }
-        }
-
-        func includes(_ runtime: SessionRuntime) -> Bool {
-            switch self {
-            case .all: true
-            case .codex: runtime == .codex
-            case .claude: runtime == .claude
-            }
-        }
-
-        var singleRuntime: SessionRuntime? {
-            switch self {
-            case .all: nil
-            case .codex: .codex
-            case .claude: .claude
-            }
-        }
+        var title: String { singleRuntime?.title ?? "全部" }
+        var singleRuntime: SessionRuntime? { SessionRuntime(rawValue: rawValue) }
+        func includes(_ runtime: SessionRuntime) -> Bool { self == .all || singleRuntime == runtime }
     }
 
     enum EmptyState: Equatable {
-        /// 选中的助手未启用（例如 Claude 未登录或已在菜单栏关闭）。
+        /// 选中的助手未启用（例如 Claude 未登录或已在助手页关闭）。
         case runtimeDisabled(SessionRuntime)
         /// 选中的助手已启用，但本次读取失败。
         case runtimeFailed(SessionRuntime, String)
-        /// 还没有会话（nil 表示「全部」下两类助手都没有会话）。
+        /// 还没有会话（nil 表示「全部」下所有助手都没有会话）。
         case noSessions(SessionRuntime?, hasMore: Bool)
         /// 输入了搜索词后没有匹配结果。
         case noMatches(hasMore: Bool)
@@ -69,42 +50,208 @@ final class SessionsStore {
     private(set) var runtimeFailures: [SessionRuntime: String] = [:]
     private(set) var hasMoreByRuntime: [SessionRuntime: Bool] = [:]
     private(set) var isRefreshing = false
+    private(set) var isCheckingAccess = false
+    private(set) var needsAssistantCheck = false
+    private(set) var refreshNotice: String?
+
+    var progressTitle: String {
+        isCheckingAccess ? "正在检查代理状态…" : "正在读取会话…"
+    }
+    private(set) var pendingRuntimes: Set<SessionRuntime> = []
+
+    var filteredHasMore: Bool {
+        guard let runtime = filter.singleRuntime else { return hasMore }
+        return hasMoreByRuntime[runtime] ?? false
+    }
+
+    var waitingForFilteredSource: Bool {
+        if let runtime = filter.singleRuntime { return pendingRuntimes.contains(runtime) }
+        return !pendingRuntimes.isEmpty
+    }
     /// 正在交接的会话；同一时间只处理一条，避免连点开出多个窗口。
     private(set) var workingSessionID: String?
     var actionError: String?
-    var filter: RuntimeFilter = .all
-    var query = ""
+    private(set) var followsApp = true
+    private(set) var warnings: [SessionRuntime: String] = [:]
+    @ObservationIgnored private var lastLoaded: Date?
+    @ObservationIgnored private var inFlightRuntimes: Set<SessionRuntime> = []
+    @ObservationIgnored private var lastEndpoint: String?
+    @ObservationIgnored private var lastBudget = 0
+    var filter: RuntimeFilter = .all {
+        didSet { if oldValue != filter { filtersChanged() } }
+    }
+    var query = "" {
+        didSet { if oldValue != query { filtersChanged() } }
+    }
+
+    private(set) var selectedID: String?
+    private(set) var isShowingDetail = false
+    @ObservationIgnored var scrollAnchor: String?
+    let isDemo: Bool
+
+    var selectedSession: DesktopSession? {
+        guard let selectedID else { return nil }
+        return sessions.first { $0.id == selectedID }
+    }
+
+    /// 概览与会话页使用同一助手范围，忽略会话页的搜索词。
+    func recent(for scope: SessionScope) -> [DesktopSession] {
+        let runtime = followsApp ? scope.preferred : filter.singleRuntime
+        let matching = sessions.filter { scope.available.contains($0.runtime) && (runtime == nil || $0.runtime == runtime) }
+        return Array(matching.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }.prefix(3))
+    }
+
+    func choose(_ choice: RuntimeFilter) {
+        followsApp = false
+        filter = choice
+    }
+
+    func follow(_ scope: SessionScope) {
+        followsApp = true
+        filter = RuntimeFilter(scope.preferred)
+    }
+
+    func reconcileScope(_ scope: SessionScope) {
+        if followsApp || filter.singleRuntime.map({ !scope.available.contains($0) }) == true {
+            follow(scope)
+        }
+        let allowed = Set(scope.available)
+        // 工具栏刷新和分页可能在离开页面后返回，此时没有新的视图任务来取代它。
+        if isRefreshing && !inFlightRuntimes.isSubset(of: allowed) {
+            generation += 1
+            pendingRuntimes = []
+            isRefreshing = false
+            isCheckingAccess = false
+            if phase == .loading { phase = .idle }
+        }
+        guard !loadedRuntimes.isSubset(of: allowed) else { return }
+        lastLoaded = nil
+        sessions.removeAll { !allowed.contains($0.runtime) }
+        loadedRuntimes.formIntersection(allowed)
+        hasMoreByRuntime = hasMoreByRuntime.filter { allowed.contains($0.key) }
+        hasMore = hasMoreByRuntime.values.contains(true)
+        runtimeFailures = runtimeFailures.filter { allowed.contains($0.key) }
+        warnings = warnings.filter { allowed.contains($0.key) }
+        notices = visibleNotices
+        reconcileSelection()
+    }
+
+    func showAll() {
+        choose(.all)
+        browseCurrentFilter()
+    }
+
+    func browseCurrentFilter() {
+        query = ""
+        selectedID = nil
+        scrollAnchor = nil
+        isShowingDetail = false
+    }
+
+    /// 从概览进入时先解除可能遮住此会话的筛选，再按带 runtime 的完整标识定位。
+    func focus(_ session: DesktopSession) {
+        guard sessions.contains(where: { $0.id == session.id }) else { return }
+        browseCurrentFilter()
+        if !filter.includes(session.runtime) { choose(.all) }
+        select(session.id)
+        scrollAnchor = session.id
+    }
+
+    func select(_ id: String?) {
+        guard let id, sessions.contains(where: {
+            $0.id == id && filter.includes($0.runtime) && $0.matches(query)
+        }) else {
+            isShowingDetail = false
+            return
+        }
+        selectedID = id
+        isShowingDetail = true
+    }
+
+    func toggleDetail() {
+        if isShowingDetail {
+            isShowingDetail = false
+        } else {
+            select(selectedID ?? visibleSections.first?.sessions.first?.id)
+        }
+    }
+
+    private func filtersChanged() {
+        scrollAnchor = nil
+        reconcileSelection()
+    }
+
+    private func reconcileSelection() {
+        if let selectedID, !sessions.contains(where: {
+            $0.id == selectedID && filter.includes($0.runtime) && $0.matches(query)
+        }) {
+            self.selectedID = nil
+            isShowingDetail = false
+        }
+        if let scrollAnchor, !sessions.contains(where: { $0.id == scrollAnchor }) {
+            self.scrollAnchor = nil
+        }
+    }
 
     /// 只记数量、阶段和错误，不记会话标题或路径。
     private static let log = Logger(subsystem: "com.gaixianggeng.mimi.mac", category: "sessions")
 
     private let source: any DesktopSessionSource
-    private let refreshDelay: Duration
     private var pageBudget = SessionsStore.initialPageBudget
     private var generation = 0
 
-    init(source: any DesktopSessionSource = LocalGatewayClient(), refreshDelay: Duration = .seconds(2)) {
+    init(source: any DesktopSessionSource = LocalGatewayClient()) {
         self.source = source
-        self.refreshDelay = refreshDelay
+#if DEBUG
+        isDemo = source is DemoSessionSource
+#else
+        isDemo = false
+#endif
     }
 
-    /// 在 Claude 桌面版打开（或切到已打开的窗口）。桌面版接手后占用状态会变，稍后刷新列表。
-    func openInClaudeDesktop(_ session: DesktopSession, endpoint: String?, runtimes: [SessionRuntime]) async {
-        guard session.runtime == .claude, workingSessionID == nil else { return }
-        guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint) else {
-            actionError = "Mimi 服务没有运行。"
-            return
+#if DEBUG
+    static var demo: SessionsStore {
+        let source = DemoSessionSource()
+        let store = SessionsStore(source: source)
+        store.apply(
+            sessions: source.sessions,
+            notices: [],
+            hasMore: false,
+            loadedRuntimes: Set(source.sessions.map(\.runtime)),
+            runtimeFailures: [:],
+            hasMoreByRuntime: [:],
+            phase: .loaded
+        )
+        return store
+    }
+#endif
+
+    static func endpoint(for host: HostStore) -> String? {
+        guard host.status?.processOK == true, !host.isOnboardingInProgress else { return nil }
+        switch host.lifecycle {
+        case .ready, .degraded, .migrationRequired: return host.status?.endpoint
+        case .notConfigured, .starting, .loading, .failed, .stopped: return nil
         }
-        workingSessionID = session.id
-        defer { workingSessionID = nil }
-        do {
-            _ = try await source.openInClaudeDesktop(threadID: session.threadID, cwd: session.cwd, port: port)
-        } catch {
-            actionError = error.localizedDescription
-            return
-        }
-        try? await Task.sleep(for: refreshDelay)
-        await load(endpoint: endpoint, runtimes: runtimes)
+    }
+
+    /// 单页摘要不覆盖已展开的历史。弱网重试与上一轮完成的请求用 generation 隔离。
+    func loadForDisplay(_ host: HostStore, recentOnly: Bool, force: Bool = false) async {
+        let scope = host.sessionScope
+        let endpoint = Self.endpoint(for: host)
+        reconcileScope(scope)
+        let sameSource = endpoint == lastEndpoint && Set(scope.available) == loadedRuntimes
+        if !force, sameSource, phase == .loaded, let lastLoaded,
+           Date().timeIntervalSince(lastLoaded) < 20, recentOnly || lastBudget >= pageBudget { return }
+        if !sameSource { pageBudget = Self.initialPageBudget }
+        let budget = recentOnly && (!sameSource || lastBudget <= 1) ? 1 : pageBudget
+        await load(
+            endpoint: endpoint, runtimes: scope.available, limit: budget, emptyMessage: scope.emptyMessage,
+            recheckHost: force && needsAssistantCheck ? host : nil
+        )
+    }
+
+    func reloadFromHost(_ host: HostStore) async {
+        await loadForDisplay(host, recentOnly: false, force: true)
     }
 
     /// 让 agentd 生成命令，再交给终端打开。
@@ -123,7 +270,12 @@ final class SessionsStore {
         do {
             try await launch(try await command(session.runtime, session.threadID, session.cwd))
         } catch {
-            actionError = error.localizedDescription
+            if case .invalidResponse = error as? AgentClientError {
+                // 用户需要知道应刷新哪一端，不能把 JSON 字段名放进错误弹窗。
+                actionError = "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。"
+            } else {
+                actionError = error.localizedDescription
+            }
         }
     }
 
@@ -154,6 +306,7 @@ final class SessionsStore {
         guard phase == .loaded, visibleSections.isEmpty else { return nil }
         let hasQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if let runtime = filter.singleRuntime {
+            if pendingRuntimes.contains(runtime) { return nil }
             if !loadedRuntimes.contains(runtime) {
                 return .runtimeDisabled(runtime)
             }
@@ -161,21 +314,22 @@ final class SessionsStore {
                 return .runtimeFailed(runtime, failure)
             }
             if !hasQuery {
-                return .noSessions(runtime, hasMore: hasMoreByRuntime[runtime] ?? false)
+                return .noSessions(runtime, hasMore: filteredHasMore)
             }
-            return .noMatches(hasMore: hasMore)
+            return .noMatches(hasMore: filteredHasMore)
         }
         if sessions.isEmpty, !hasQuery {
             return .noSessions(nil, hasMore: hasMore)
         }
-        return .noMatches(hasMore: hasMore)
+        return .noMatches(hasMore: filteredHasMore)
     }
 
     /// 顶部提示条只展示与当前筛选相关、且没有被主内容区单独承接的读取失败。
     var visibleNotices: [String] {
         guard phase == .loaded else { return [] }
         return SessionRuntime.allCases.compactMap { runtime in
-            guard filter.includes(runtime), let failure = runtimeFailures[runtime] else { return nil }
+            guard filter.includes(runtime) else { return nil }
+            guard let failure = runtimeFailures[runtime] else { return warnings[runtime] }
             if emptyState == .runtimeFailed(runtime, failure) { return nil }
             return "暂时读不到 \(runtime.title) 会话：\(failure)"
         }
@@ -192,10 +346,54 @@ final class SessionsStore {
         await load(endpoint: endpoint, runtimes: runtimes)
     }
 
-    private func load(endpoint: String?, runtimes: [SessionRuntime]) async {
+    /// 仅用于用户点击「重新检查助手」。服务会先发布 Codex 账号状态（探测上限 8 秒），
+    /// 其他助手可能要等 18 秒。必要时在 15 秒有效期内发起同一个本机检查。
+    /// 状态刷新完成并核对来源前，不使用返回的读取器。
+    static func prepareAfterRecheck(
+        earlyCheckAfter delay: Duration?,
+        refresh: @escaping @MainActor @Sendable () async throws -> Void,
+        prepare: @MainActor () async throws -> DesktopSessionReader
+    ) async throws -> DesktopSessionReader {
+        guard let delay else {
+            try await refresh()
+            return try await prepare()
+        }
+        return try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try await refresh()
+                return true
+            }
+            group.addTask {
+                try await Task.sleep(for: delay)
+                return false
+            }
+            if try await group.next() == true {
+                group.cancelAll()
+                return try await prepare()
+            }
+            let reader: DesktopSessionReader
+            do {
+                reader = try await prepare()
+            } catch LocalGatewayError.assistantNotReady {
+                // 手动检查可能排在一轮后台检查之后。只有尚未就绪才在它完成后再取一次。
+                _ = try await group.next()
+                return try await prepare()
+            }
+            _ = try await group.next()
+            return reader
+        }
+    }
+
+    private func load(
+        endpoint: String?, runtimes: [SessionRuntime], limit: Int? = nil,
+        emptyMessage: String = SessionScope.allDisabledMessage,
+        recheckHost: HostStore? = nil
+    ) async {
         generation += 1
         let current = generation
         let requestedRuntimes = Set(runtimes)
+        needsAssistantCheck = false
+        refreshNotice = nil
         guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint) else {
             apply(
                 sessions: [],
@@ -216,24 +414,88 @@ final class SessionsStore {
                 loadedRuntimes: [],
                 runtimeFailures: [:],
                 hasMoreByRuntime: [:],
-                phase: .failed("Codex 和 Claude 都已关闭，在菜单栏打开后再试。")
+                phase: .failed(emptyMessage)
             )
             return
         }
+        // 列表来源收窄时立即清掉不再允许的内容，迟到的上一轮请求不能重新填入。
+        if lastEndpoint != endpoint {
+            sessions = []
+        } else {
+            sessions.removeAll { !requestedRuntimes.contains($0.runtime) }
+        }
+        reconcileSelection()
+        lastEndpoint = endpoint
+        lastLoaded = nil
+        inFlightRuntimes = requestedRuntimes
+        pendingRuntimes = requestedRuntimes
         // 已有内容时保留列表，只显示刷新状态，避免每次刷新整窗闪成加载页。
-        if sessions.isEmpty { phase = .loading }
+        if sessions.isEmpty {
+            phase = .loading
+            runtimeFailures = [:]
+            warnings = [:]
+            notices = []
+            hasMore = false
+        }
         isRefreshing = true
 
-        let source = self.source
-        let budget = pageBudget
+        let initialLoad = sessions.isEmpty
+        let budget = limit ?? pageBudget
         Self.log.notice("load start gen=\(current) runtimes=\(runtimes.map(\.rawValue).joined(separator: ","), privacy: .public) budget=\(budget)")
+        isCheckingAccess = true
+        let read: DesktopSessionReader
+        do {
+            try Task.checkCancellation()
+            if let host = recheckHost {
+                func validateSource() throws {
+                    try Task.checkCancellation()
+                    guard current == generation, Self.endpoint(for: host) == endpoint,
+                          Set(host.sessionScope.available) == requestedRuntimes else { throw CancellationError() }
+                }
+                read = try await Self.prepareAfterRecheck(
+                    earlyCheckAfter: host.codexEnabled ? .seconds(9) : nil
+                ) {
+                    _ = try await host.fetchAndApplyLatestStatus(refreshRuntimes: true)
+                } prepare: {
+                    try validateSource()
+                    return try await source.prepareList(port: port)
+                }
+                try validateSource()
+            } else {
+                read = try await source.prepareList(port: port)
+            }
+            try Task.checkCancellation()
+        } catch {
+            guard current == generation else { return }
+            isCheckingAccess = false
+            isRefreshing = false
+            pendingRuntimes = []
+            if Task.isCancelled || error is CancellationError {
+                if phase == .loading { phase = .idle }
+                return
+            }
+            let issue = error as? LocalGatewayError
+            Self.log.error("session access failed gen=\(current) timeout=\(issue == .accessCheckTimedOut)")
+            // 只有检查超时才保留本机同一来源的可见行。明确拒绝、停服或地址变化时清空。
+            if issue == .accessCheckTimedOut, !sessions.isEmpty, loadedRuntimes == requestedRuntimes {
+                refreshNotice = "本次检查超时，正在显示上次读取的会话。"
+                return
+            }
+            needsAssistantCheck = issue == .assistantNotReady
+            let message = issue?.errorDescription ?? "无法更新代理状态，请稍后重试。"
+            apply(sessions: [], notices: [], hasMore: false, loadedRuntimes: requestedRuntimes,
+                  runtimeFailures: [:], hasMoreByRuntime: [:], phase: .failed(message))
+            return
+        }
+        guard current == generation else { return }
+        isCheckingAccess = false
         // 每一路结果自带 runtime 放进数组。原先用「元组 + 字典」收集，Release（-O）构建下
         // 后到的一路会丢失（#991 实机：Claude 恒为空），调试构建与单测都复现不了。
         let outcomes = await withTaskGroup(of: RuntimeLoadOutcome.self, returning: [RuntimeLoadOutcome].self) { group in
             for runtime in runtimes {
                 group.addTask {
                     do {
-                        let listing = try await source.listSessions(runtime: runtime, port: port, pageBudget: budget)
+                        let listing = try await read(runtime, budget)
                         return RuntimeLoadOutcome(runtime: runtime, listing: listing, errorMessage: nil)
                     } catch {
                         return RuntimeLoadOutcome(runtime: runtime, listing: nil, errorMessage: error.localizedDescription)
@@ -241,15 +503,37 @@ final class SessionsStore {
                 }
             }
             var collected: [RuntimeLoadOutcome] = []
-            for await outcome in group { collected.append(outcome) }
+            for await outcome in group {
+                collected.append(outcome)
+                guard current == generation, !Task.isCancelled else {
+                    group.cancelAll()
+                    continue
+                }
+                pendingRuntimes.remove(outcome.runtime)
+                // 首屏先交付已到达的会话，未完成的来源保持等待状态。已有列表刷新时原位保留。
+                if initialLoad, let listing = outcome.listing, !listing.sessions.isEmpty {
+                    sessions.append(contentsOf: listing.sessions)
+                    loadedRuntimes = requestedRuntimes
+                    phase = .loaded
+                }
+            }
             return collected
+        }
+        // 离开页面会取消视图任务，不能把这种取消当成读取失败或清空另一个页面的列表。
+        if Task.isCancelled {
+            if current == generation {
+                isRefreshing = false
+                pendingRuntimes = []
+                if phase == .loading { phase = .idle }
+            }
+            return
         }
         for runtime in runtimes {
             let outcome = outcomes.first { $0.runtime == runtime }
             if let listing = outcome?.listing {
                 Self.log.notice("load result gen=\(current) \(runtime.rawValue, privacy: .public) ok count=\(listing.sessions.count) more=\(listing.hasMore)")
             } else {
-                Self.log.error("load result gen=\(current) \(runtime.rawValue, privacy: .public) failed: \(outcome?.errorMessage ?? "missing", privacy: .public)")
+                Self.log.error("load result gen=\(current) \(runtime.rawValue, privacy: .public) failed")
             }
         }
         // 用户在等待期间刷新或换了服务，旧结果不能盖住新的。
@@ -258,6 +542,9 @@ final class SessionsStore {
             return
         }
 
+        lastLoaded = Date()
+        lastBudget = budget
+        warnings = [:]
         var merged: [DesktopSession] = []
         var notices: [String] = []
         var failures: [String] = []
@@ -267,6 +554,10 @@ final class SessionsStore {
         for runtime in runtimes {
             let outcome = outcomes.first { $0.runtime == runtime }
             if let listing = outcome?.listing {
+                if let warning = listing.warning {
+                    warnings[runtime] = warning
+                    notices.append(warning)
+                }
                 merged += listing.sessions
                 hasMoreByRuntime[runtime] = listing.hasMore
                 hasMore = hasMore || listing.hasMore
@@ -310,6 +601,7 @@ final class SessionsStore {
         hasMoreByRuntime: [SessionRuntime: Bool],
         phase: Phase
     ) {
+        isCheckingAccess = false
         self.sessions = sessions
         self.notices = notices
         self.hasMore = hasMore
@@ -317,6 +609,8 @@ final class SessionsStore {
         self.runtimeFailures = runtimeFailures
         self.hasMoreByRuntime = hasMoreByRuntime
         self.phase = phase
+        pendingRuntimes = []
+        reconcileSelection()
         isRefreshing = false
     }
 }
@@ -327,3 +621,44 @@ struct RuntimeLoadOutcome: Sendable {
     let listing: DesktopSessionListing?
     let errorMessage: String?
 }
+
+#if DEBUG
+/// 仅供受控演示，绝不访问演示地址对应的本机端口。
+private struct DemoSessionSource: DesktopSessionSource {
+    let sessions: [DesktopSession]
+
+    init() {
+        let now = Date()
+        func item(
+            _ id: String,
+            _ runtime: SessionRuntime,
+            _ title: String,
+            _ project: String,
+            _ delay: TimeInterval,
+            activity: DesktopSession.Activity = .idle
+        ) -> DesktopSession {
+            DesktopSession(
+                threadID: id, runtime: runtime, title: title, projectName: project,
+                cwd: "/Demo/\(project)", updatedAt: now.addingTimeInterval(-delay),
+                activity: activity, holder: nil
+            )
+        }
+        sessions = [
+            item("demo-1", .codex, "优化图片预览", "Mimi Remote", 45, activity: .running),
+            item("demo-2", .claude, "整理发布说明", "Atlas", 720),
+            item("demo-3", .codex, "修复搜索高亮", "Notes", 86_400),
+            item("demo-4", .claude, "补充登录页测试", "Atlas", 93_600),
+            item("demo-5", .codex, "调整列表行距", "Mimi Remote", 259_200),
+            item("demo-6", .claude, "导出本地报告", "Notes", 345_600),
+            item("demo-7", .agy, "检查同步队列", "Mimi Remote", 95_000),
+            item("demo-8", .deepseek, "优化索引速度", "Notes", 175_000),
+        ]
+    }
+
+    func prepareList(port: Int) async throws -> DesktopSessionReader {
+        { runtime, _ in
+            DesktopSessionListing(sessions: self.sessions.filter { $0.runtime == runtime }, hasMore: false)
+        }
+    }
+}
+#endif

@@ -6,6 +6,8 @@ struct ConnectionSettingsView: View {
     @EnvironmentObject private var appStore: AppStore
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
+    @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
     @EnvironmentObject private var lockScreenApprovalStore: LockScreenApprovalStore
     @EnvironmentObject private var themeStore: ThemeStore
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
@@ -47,8 +49,20 @@ struct ConnectionSettingsView: View {
                 mode: .deviceHome,
                 onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
                 onRequestManualConnection: {
-                    navigation.connectionDraft.beginAddingComputer()
-                    isPresentingAddComputerForManualConnection = true
+                    if isDevicesTab {
+                        navigation.devicePath.append(.addComputer)
+                    } else {
+                        navigation.connectionDraft.beginAddingComputer()
+                        isPresentingAddComputerForManualConnection = true
+                    }
+                },
+                usesDevicePath: isDevicesTab,
+                onPairingCompleted: { completion in
+                    if isDevicesTab {
+                        navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
+                    } else if completion != .managedInScannerStack, let settingsSheetDismiss {
+                        settingsSheetDismiss()
+                    }
                 },
                 probesRouteAutomatically: probesRouteAutomatically
             )
@@ -84,9 +98,14 @@ struct ConnectionSettingsView: View {
                 .settingsGroupRowStyle()
             }
         }
-        .navigationDestination(isPresented: $isPresentingAddComputerForManualConnection) {
-            AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !isDevicesTab,
+                isPresented: $isPresentingAddComputerForManualConnection
+            ) {
+                AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
+            }
+        )
         .themedSettingsForm(tokens: tokens)
         // 普通操作和展开箭头保持中性；扫码按钮单独使用主操作色。
         .tint(tokens.secondaryText)
@@ -101,23 +120,44 @@ struct ConnectionSettingsView: View {
         .navigationTitle(L10n.text(navigationTitleKey))
         .accessibilityIdentifier("settings.devices.page")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(
+            ConnectionSettingsExitToolbarModifier(
+                draft: navigation.connectionDraft,
+                isDevicesTab: isDevicesTab,
+                settingsSheetDismiss: settingsSheetDismiss,
+                enterWorkbenchFromInitialSetup: enterWorkbenchFromInitialSetup
+            )
+        )
         // 扫码 Cover 必须挂在当前真正显示的连接页上。挂在 SettingsView 根层时，
         // 紧凑布局把连接页 push 进导航栈后，根层已不在被呈现的层级里，点击扫码不会有任何反应。
         // 这一层是整页而不是 Form.Section，权限弹窗引起的 Section 重建不会销毁它。
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
-        .navigationDestination(isPresented: qrScannerPresentation.managedConnectionBinding(for: .connectionSettings)) {
-            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !isDevicesTab,
+                isPresented: qrScannerPresentation.managedConnectionBinding(for: .connectionSettings)
+            ) {
+                ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
+            }
+        )
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .connectionSettings),
-            onDismiss: qrScannerPresentation.didDismiss
+            onDismiss: { qrScannerPresentation.didDismiss(from: .connectionSettings) }
         ) { intent in
             QRCodeScannerSheet(
                 onDismiss: qrScannerPresentation.dismiss,
                 onChooseManualConnection: {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
-                onOpenManagedConnection: { qrScannerPresentation.openManagedConnection() },
+                onOpenManagedConnection: {
+                    if isDevicesTab {
+                        qrScannerPresentation.openManagedConnection {
+                            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+                        }
+                    } else {
+                        qrScannerPresentation.openManagedConnection()
+                    }
+                },
                 onCode: { rawValue in
                     await qrScannerPresentation.submit(rawValue, intent: intent)
                 }
@@ -148,6 +188,29 @@ struct ConnectionSettingsView: View {
         return model.current != nil || !model.others.isEmpty
     }
 
+    /// 无条件在首次连接导航栏暴露「稍后连接」的功能门控。
+    /// UI-7 无主机真实空态已就绪，允许未配对用户在首次连接页随时选择「稍后连接」进入工作台。
+    static let allowsUnconditionalInitialSetupConnectLater = true
+
+    /// 首次连接根页提供「稍后连接」回到工作台的出口；
+    /// 当调用方显式关闭 `allowsUnconditionalConnectLater` 时仅在已开通 Mimi 中转或配对失败后暴露。
+    static func showsInitialSetupWorkbenchExit(
+        isDevicesTab: Bool,
+        hasSheetDismiss: Bool,
+        hasActiveMimiEntitlement: Bool,
+        hasPairingError: Bool,
+        hasEnterWorkbenchAction: Bool = true,
+        allowsUnconditionalConnectLater: Bool = allowsUnconditionalInitialSetupConnectLater
+    ) -> Bool {
+        guard !isDevicesTab, !hasSheetDismiss, hasEnterWorkbenchAction else {
+            return false
+        }
+        if allowsUnconditionalConnectLater {
+            return true
+        }
+        return hasActiveMimiEntitlement || hasPairingError
+    }
+
     /// 一台电脑都没有时这一页是首次连接引导，Windows 用户也会看到，标题不写「Mac」（#554）。
     private var navigationTitleKey: String {
         if isDevicesTab {
@@ -176,13 +239,60 @@ struct ConnectionSettingsView: View {
     }
 }
 
+/// 单独观察 `ConnectionSettingsDraft`，确保首次配对失败写入 `addComputerError` 时
+/// 导航栏右上角的「稍后连接」按钮能即时出现，且始终绑定 `@StateObject navigation` 的同一份草稿。
+private struct ConnectionSettingsExitToolbarModifier: ViewModifier {
+    @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
+    @ObservedObject var draft: ConnectionSettingsDraft
+    let isDevicesTab: Bool
+    let settingsSheetDismiss: (() -> Void)?
+    let enterWorkbenchFromInitialSetup: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            if !isDevicesTab, let settingsSheetDismiss {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("ui.complete")) {
+                        settingsSheetDismiss()
+                    }
+                    .accessibilityLabel(L10n.text("ui.close_settings"))
+                    .accessibilityIdentifier("settings.connection.close")
+                }
+            } else if let enterWorkbenchFromInitialSetup,
+                      ConnectionSettingsView.showsInitialSetupWorkbenchExit(
+                          isDevicesTab: isDevicesTab,
+                          hasSheetDismiss: settingsSheetDismiss != nil,
+                          hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement,
+                          hasPairingError: draft.addComputerError != nil,
+                          hasEnterWorkbenchAction: true
+                      ) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        enterWorkbenchFromInitialSetup()
+                    } label: {
+                        Text(L10n.text("ui.connect_later"))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("settings.firstConnection.enterWorkbench")
+                }
+            }
+        }
+    }
+}
+
 /// 添加电脑独立成一页：设备首页只留一个入口，安装说明、命令行方式和手动地址
 /// 不再常驻日常管理页。已经连接成功的用户不用每次管理设备都重看一遍安装教程。
 struct AddComputerView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var appStore: AppStore
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @ObservedObject var navigation: SettingsNavigationState
+    var usesDevicePath = false
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -193,7 +303,19 @@ struct AddComputerView: View {
                 draft: navigation.connectionDraft,
                 transientPreferences: navigation.transientPreferences,
                 mode: .addComputer,
-                onRequestProfileRename: { navigation.profileRenamePresentation.present($0) }
+                onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
+                usesDevicePath: usesDevicePath,
+                onPairingCompleted: { completion in
+                    if usesDevicePath {
+                        navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
+                    } else if let settingsSheetDismiss {
+                        if completion != .managedInScannerStack {
+                            settingsSheetDismiss()
+                        }
+                    } else {
+                        dismiss()
+                    }
+                }
             )
         }
         .themedSettingsForm(tokens: tokens)
@@ -202,23 +324,47 @@ struct AddComputerView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.add_mac"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let settingsSheetDismiss {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("ui.complete")) {
+                        settingsSheetDismiss()
+                    }
+                    .accessibilityLabel(L10n.text("ui.close_settings"))
+                    .accessibilityIdentifier("settings.addComputer.close")
+                }
+            }
+        }
         .accessibilityIdentifier("settings.addComputer.page")
         // 扫码 Cover 必须由当前真正显示的页面持有。这一页 push 在设备页之上，
         // 设备页已经不在被呈现的层级里，仍挂在那里的 presenter 不会呈现。
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
-        .navigationDestination(isPresented: qrScannerPresentation.managedConnectionBinding(for: .addComputer)) {
-            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !usesDevicePath,
+                isPresented: qrScannerPresentation.managedConnectionBinding(for: .addComputer)
+            ) {
+                ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
+            }
+        )
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .addComputer),
-            onDismiss: qrScannerPresentation.didDismiss
+            onDismiss: { qrScannerPresentation.didDismiss(from: .addComputer) }
         ) { intent in
             QRCodeScannerSheet(
                 onDismiss: qrScannerPresentation.dismiss,
                 onChooseManualConnection: {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
-                onOpenManagedConnection: { qrScannerPresentation.openManagedConnection() },
+                onOpenManagedConnection: {
+                    if usesDevicePath {
+                        qrScannerPresentation.openManagedConnection {
+                            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+                        }
+                    } else {
+                        qrScannerPresentation.openManagedConnection()
+                    }
+                },
                 onCode: { rawValue in
                     await qrScannerPresentation.submit(rawValue, intent: intent)
                 }
@@ -226,5 +372,21 @@ struct AddComputerView: View {
         }
         // 安装说明只在这一页，分享面板同理只由这一页呈现（#424 真机验收）。
         .modifier(HostInstallerSharePresenter(preferences: navigation.transientPreferences))
+    }
+}
+
+/// 设备 Tab 统一通过 `NavigationStack(path: $navigation.devicePath)` 导航，不在同一栈中混用
+/// `navigationDestination(isPresented:)`；非设备 Tab（首次连接、独立设置 sheet）仍按原路径推出。
+private struct ConditionalNavigationDestinationModifier<Destination: View>: ViewModifier {
+    let isEnabled: Bool
+    let isPresented: Binding<Bool>
+    @ViewBuilder let destination: () -> Destination
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.navigationDestination(isPresented: isPresented, destination: destination)
+        } else {
+            content
+        }
     }
 }

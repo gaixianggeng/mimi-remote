@@ -1,8 +1,152 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testQueueRestoreFailureDoesNotReportSaveOrExposeStorageDetails() {
+        let disk = QueueCancellationTestStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk
+        )
+        disk.readError = CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "queue-fixture.json"])
+        store.reloadQueuedTurns()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, L10n.text("ui.queue_restore_failed"))
+        XCTAssertEqual(store.errorPresentation?.message, store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, "queue-fixture.json")
+
+        let versionError = QueuedTurnStoreError.unsupportedVersion(42)
+        disk.readError = versionError
+        store.reloadQueuedTurns()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, versionError.localizedDescription)
+
+        disk.readError = nil
+        store.reloadQueuedTurns()
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+    }
+
+    func testClearingProfileReportsRemainingQueueWhenRemovalFails() async throws {
+        let disk = QueueCancellationTestStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk
+        )
+        disk.rejectRemoval = true
+        try await store.clearCurrentConnectionProfile()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, L10n.text("ui.queue_cleanup_failed"))
+        XCTAssertEqual(store.errorPresentation?.message, store.queuedTurnStorageErrorMessage)
+    }
+
+    func testQueueCancellationStorageFailurePreservesTimelineAndDispatchState() throws {
+        let disk = QueueCancellationTestStore()
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk
+        )
+        let sessionID = "session-cancel-transaction"
+        let clientID = "message-cancel-transaction"
+        let outgoing = QueuedTurnEntry(
+            sessionID: sessionID, payload: CodexAppServerTurnPayload(prompt: "waiting result"),
+            clientMessageID: clientID, intent: .standard, dispatchState: .dispatching
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[sessionID] = [outgoing]
+        })
+        store.conversationStore.appendLocalUser("waiting result", sessionID: sessionID, clientMessageID: clientID)
+        store.queuedTurnAwaitingStartSessionIDs.insert(sessionID)
+        store.queuedServerSubmissionAwaitingOutcomeBySessionID[sessionID] = clientID
+        store.queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.insert(clientID)
+        store.queuedGuidanceDispatchClientMessageIDs.insert(clientID)
+        store.queuedTurnStartedIDBySessionID[sessionID] = "started-turn"
+        store.queuedTurnBlockedCompletionIDBySessionID[sessionID] = "blocked-turn"
+
+        disk.rejectWrites = true
+        XCTAssertFalse(store.cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true))
+
+        XCTAssertEqual(try disk.load(profileID: appStore.notificationRoutingProfileID).queuesBySessionID[sessionID], [outgoing])
+        XCTAssertEqual(store.queuedTurns(sessionID: sessionID), [outgoing])
+        XCTAssertEqual(store.conversationStore.messages(for: sessionID).first?.sendStatus, .sending)
+        XCTAssertTrue(store.queuedTurnAwaitingStartSessionIDs.contains(sessionID))
+        XCTAssertEqual(store.queuedServerSubmissionAwaitingOutcomeBySessionID[sessionID], clientID)
+        XCTAssertTrue(store.queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.contains(clientID))
+        XCTAssertTrue(store.queuedGuidanceDispatchClientMessageIDs.contains(clientID))
+        XCTAssertEqual(store.queuedTurnStartedIDBySessionID[sessionID], "started-turn")
+        XCTAssertEqual(store.queuedTurnBlockedCompletionIDBySessionID[sessionID], "blocked-turn")
+        XCTAssertEqual(
+            store.queuedTurnStorageErrorMessage,
+            L10n.format("ui.failed_to_save_local_queue_value", L10n.text("ui.queue_free_space_before_retry"))
+        )
+
+        disk.rejectWrites = false
+        XCTAssertTrue(store.cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true))
+        XCTAssertTrue(store.queuedTurns(sessionID: sessionID).isEmpty)
+        XCTAssertEqual(store.conversationStore.messages(for: sessionID).first?.sendStatus, .failed)
+        XCTAssertFalse(store.queuedTurnAwaitingStartSessionIDs.contains(sessionID))
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+    }
+
+    func testLateStopSuccessCannotCancelReplacementHostQueue() async throws {
+        try await assertLateStopDoesNotChangeReplacementHost(error: nil)
+    }
+
+    func testLateStaleTargetStopErrorCannotCancelReplacementHostQueue() async throws {
+        try await assertLateStopDoesNotChangeReplacementHost(
+            error: CodexAppServerConnectionError.appServer(
+                CodexAppServerError(code: -32600, message: "thread not found", data: nil)
+            )
+        )
+    }
+
+    private func assertLateStopDoesNotChangeReplacementHost(error: Error?) async throws {
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let project = makeProject(id: "session-stop-host-ownership")
+        let session = makeSession(
+            id: "shared-session-id", projectID: project.id, title: "Same session ID",
+            status: SessionStatus.running.rawValue, source: "codex", activeTurnID: "running-turn"
+        )
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        client.stopSessionHandler = { _ in
+            await gate.wait()
+            if let error { throw error }
+        }
+        let disk = QueueCancellationTestStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk, clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.takeOverSession(session)
+        let stop = Task { await store.stopSelectedSession() }
+        await gate.waitUntilStarted()
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787", token: "test-token",
+            profileTarget: .newProfile(id: "stop-ownership-b", displayName: "Mac B"),
+            installationID: "stop-ownership-installation-b"
+        ))
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        let waiting = QueuedTurnEntry(
+            sessionID: session.id, payload: CodexAppServerTurnPayload(prompt: "B entry"),
+            clientMessageID: "b-waiting", intent: .standard
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[session.id] = [waiting]
+        })
+
+        await gate.release()
+        await stop.value
+
+        XCTAssertEqual(store.sessionsByID[session.id]?.activeTurnID, "running-turn")
+        XCTAssertEqual(store.queuedTurns(sessionID: session.id), [waiting])
+        XCTAssertTrue(store.conversationStore.messages(for: session.id).isEmpty)
+    }
+
     func testTurnInterruptUsesExpectedTurnWhenRuntimeCacheIsMissing() async throws {
         let project = AgentProject(
             id: "proj_interrupt_expected_turn",
@@ -210,6 +354,79 @@ extension ConversationDataFlowTests {
         )
         XCTAssertEqual(store.selectedSession?.status, SessionStatus.running.rawValue)
         XCTAssertNil(store.errorMessage)
+    }
+
+    func testLateInterruptFailuresDoNotReplaceNewerTurnStopFeedback() async throws {
+        let lateFailures = [
+            ControlCommandFailure.classify(
+                AgentAPIError.server(status: 403, message: "Original stop rejected"),
+                expectedTurnID: "turn-old"
+            ),
+            ControlCommandFailure(kind: .staleTarget, message: "turn not found", expectedTurnID: "turn-old")
+        ]
+        for failure in lateFailures {
+            let harness = try await makeInterruptHarness(
+                projectID: "project-interrupt-feedback",
+                sessionID: "session-interrupt-feedback",
+                activeTurnID: "turn-old"
+            )
+            let store = harness.store
+            let stopping = L10n.text("ui.stopping_current_reply")
+            store.interruptSelectedTurn()
+            store.updateSession(harness.session.id) { $0.activeTurnID = "turn-new" }
+            store.interruptSelectedTurn()
+            XCTAssertEqual(harness.socket.sentCtrlCTurnIDs, ["turn-old", "turn-new"])
+            XCTAssertEqual(store.statusMessage, stopping)
+
+            let unexpectedFeedback = expectation(description: "Superseded \(failure.kind) stop changes current feedback")
+            unexpectedFeedback.isInverted = true
+            unexpectedFeedback.assertForOverFulfill = false
+            let statusObservation = store.$statusMessage.dropFirst().sink { _ in
+                unexpectedFeedback.fulfill()
+            }
+            let errorObservation = store.$errorPresentation.dropFirst().sink { _ in
+                unexpectedFeedback.fulfill()
+            }
+            harness.socket.emitControlFailure(failure)
+
+            await fulfillment(of: [unexpectedFeedback], timeout: 0.3)
+            statusObservation.cancel()
+            errorObservation.cancel()
+            XCTAssertEqual(store.selectedSession?.activeTurnID, "turn-new")
+            XCTAssertEqual(store.statusMessage, stopping)
+            XCTAssertNil(store.errorPresentation)
+        }
+    }
+
+    func testCurrentAndThreadLevelInterruptFailuresStillReportRejection() async throws {
+        for expectedTurnID in ["turn-current", nil] as [TurnID?] {
+            let harness = try await makeInterruptHarness(
+                projectID: "project-current-interrupt-feedback",
+                sessionID: "session-current-interrupt-feedback",
+                activeTurnID: "turn-current"
+            )
+            let store = harness.store
+            store.interruptSelectedTurn()
+            XCTAssertEqual(harness.socket.sentCtrlCTurnIDs, ["turn-current"])
+            XCTAssertEqual(store.statusMessage, L10n.text("ui.stopping_current_reply"))
+            let didReportError = expectation(description: "Current stop failure is visible")
+            let observation = store.$errorPresentation.dropFirst().sink { failure in
+                if failure != nil {
+                    didReportError.fulfill()
+                }
+            }
+            let rejection = AgentAPIError.server(status: 403, message: "Current stop rejected")
+            harness.socket.emitControlFailure(ControlCommandFailure.classify(rejection, expectedTurnID: expectedTurnID))
+
+            await fulfillment(of: [didReportError], timeout: 3)
+            observation.cancel()
+            XCTAssertEqual(store.selectedSession?.activeTurnID, "turn-current")
+            XCTAssertNil(store.statusMessage)
+            XCTAssertEqual(store.errorMessage, L10n.format(
+                "ui.failed_to_send_control_command_value",
+                rejection.localizedDescription
+            ))
+        }
     }
 
     /// 以 thread 为目标的陈旧失败不带具体轮次：仍然收敛当前活跃轮次（gh-509）。
@@ -627,4 +844,26 @@ private struct StaleControlRuntimeFixture {
     let session: AgentSession
     let runtime: CodexAppServerSessionRuntime
     let transport: FakeCodexAppServerTransport
+}
+
+private final class QueueCancellationTestStore: QueuedTurnPersisting {
+    private var snapshots: [String: QueuedTurnProfileSnapshot] = [:]
+    var readError: Error?
+    var rejectWrites = false
+    var rejectRemoval = false
+
+    func load(profileID: String) throws -> QueuedTurnProfileSnapshot {
+        if let readError { throw readError }
+        return snapshots[profileID] ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
+    }
+
+    func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
+        if rejectWrites { throw CocoaError(.fileWriteOutOfSpace) }
+        snapshots[snapshot.profileID] = snapshot
+    }
+
+    func remove(profileID: String) throws {
+        if rejectRemoval { throw CocoaError(.fileWriteNoPermission) }
+        snapshots.removeValue(forKey: profileID)
+    }
 }

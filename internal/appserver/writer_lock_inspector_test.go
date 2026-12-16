@@ -146,3 +146,15 @@ func TestWriterLockInspectorLsofSeesOpenFile(t *testing.T) {
 		t.Fatalf("held=%v", held)
 	}
 }
+
+func TestWriterLockInspectorCodexHome(t *testing.T) {
+	var nilInspector *WriterLockInspector
+	if got := nilInspector.CodexHome(); got != "" {
+		t.Fatalf("nil inspector 应返回空目录：%q", got)
+	}
+	home := t.TempDir()
+	inspector := NewWriterLockInspector("  " + home + "  ")
+	if got := inspector.CodexHome(); got != home {
+		t.Fatalf("CodexHome=%q want=%q", got, home)
+	}
+}

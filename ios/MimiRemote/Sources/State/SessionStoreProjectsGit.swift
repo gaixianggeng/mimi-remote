@@ -11,6 +11,40 @@ struct WorkspaceHostLease {
     let client: any WorkspaceHostAPIClient
 }
 
+struct FileImageCopy: Equatable {
+    let url: URL
+    let isOriginal: Bool
+}
+
+/// 本次运行内最多记住 64 个已下载副本的位置。文件仍由 MediaWorker 按原有生命周期管理。
+struct FileImageCopyIndex {
+    struct Key: Hashable {
+        let profileID: String
+        let path: String
+        let variant: FileImageVariant
+    }
+
+    struct Entry {
+        let key: Key
+        let version: String
+        let copy: FileImageCopy
+    }
+
+    var firstReads: [Key: Task<FileImageCopy, Error>] = [:]
+    private var entries: [Entry] = []
+
+    func copy(for key: Key) -> Entry? {
+        entries.first { $0.key == key }
+    }
+
+    mutating func remember(key: Key, version: String?, copy: FileImageCopy) {
+        entries.removeAll { $0.key == key }
+        guard let version, !version.isEmpty else { return }
+        entries.append(Entry(key: key, version: version, copy: copy))
+        if entries.count > 64 { entries.removeFirst() }
+    }
+}
+
 // 文件预览、命令动作、Git、项目列表与网络恢复按工作区能力集中。
 extension SessionStore {
     func captureWorkspaceHostLease() throws -> WorkspaceHostLease {
@@ -74,10 +108,76 @@ extension SessionStore {
         }
     }
 
+    func previewImageFile(path: String, variant: FileImageVariant) async throws -> FileImageCopy {
+        let lease = try captureWorkspaceHostLease()
+        let key = FileImageCopyIndex.Key(profileID: mediaProfileScope, path: path, variant: variant)
+        try requireCurrentWorkspaceHost(lease)
+        // 列表可能已开始取同一张图；等首次正文落盘后，画廊仍用自己的请求重验权限和版本。
+        if let firstRead = fileImageCopies.firstReads[key] {
+            _ = await firstRead.result
+            try requireCurrentWorkspaceHost(lease)
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        if fileImageCopies.copy(for: key) != nil {
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        let firstRead = Task {
+            defer { fileImageCopies.firstReads[key] = nil }
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        fileImageCopies.firstReads[key] = firstRead
+        return try await withTaskCancellationHandler {
+            let copy = try await firstRead.value
+            try requireCurrentWorkspaceHost(lease)
+            return copy
+        } onCancel: {
+            firstRead.cancel()
+        }
+    }
+
+    private func readFileImageCopy(lease: WorkspaceHostLease, key: FileImageCopyIndex.Key) async throws -> FileImageCopy {
+        try requireCurrentWorkspaceHost(lease)
+        let cached = fileImageCopies.copy(for: key)
+        do {
+            var response = try await lease.client.readImageFile(path: key.path, variant: key.variant, ifVersion: cached?.version)
+            try requireCurrentWorkspaceHost(lease)
+            if case .unchanged(let version) = response {
+                // 主机已按当前权限核准本次请求，且确认了这一份副本的内容版本。
+                if let cached, cached.version == version, FileManager.default.isReadableFile(atPath: cached.copy.url.path) {
+                    return cached.copy
+                }
+                // 系统可能在运行中回收临时文件，只有重新读取正文才能恢复预览。
+                guard cached != nil else { throw AgentAPIError.invalidResponse }
+                response = try await lease.client.readImageFile(path: key.path, variant: key.variant, ifVersion: nil)
+                try requireCurrentWorkspaceHost(lease)
+            }
+            guard case .content(let content, let version) = response else { throw AgentAPIError.invalidResponse }
+            let url = try await MediaWorker.shared.previewURL(from: MediaPreviewPayload(response: content), profileID: key.profileID)
+            try requireCurrentWorkspaceHost(lease)
+            let copy = FileImageCopy(url: url, isOriginal: key.variant == .original || content.originalByteCount == nil)
+            fileImageCopies.remember(key: key, version: version, copy: copy)
+            if key.variant == .preview, copy.isOriginal {
+                let original = FileImageCopyIndex.Key(profileID: key.profileID, path: key.path, variant: .original)
+                fileImageCopies.remember(key: original, version: version, copy: copy)
+            }
+            return copy
+        } catch {
+            try requireCurrentWorkspaceHost(lease)
+            throw error
+        }
+    }
+
     // 历史图片走 app-server gateway 的短期缓存 ID，不阻塞会话文字首屏；点按后再落到临时文件预览。
-    func previewHistoryMedia(id: String) async throws -> URL {
-        try await previewMedia { client in
-            try await client.readHistoryMedia(id: id)
+    func previewHistoryMedia(id: String, fallbackPath: String? = nil) async throws -> URL {
+        do {
+            return try await previewMedia { client in
+                try await client.readHistoryMedia(id: id)
+            }
+        } catch {
+            // 只有历史媒体确实已过期才重新向同一主机请求原件，权限拒绝和网络错误原样保留。
+            guard case AgentAPIError.server(404, _) = error, let fallbackPath else { throw error }
+            try Task.checkCancellation()
+            return try await previewImageFile(path: fallbackPath, variant: .original).url
         }
     }
 
@@ -140,7 +240,7 @@ extension SessionStore {
             lease = try captureWorkspaceHostLease()
         } catch {
             commandActionsByPath[targetPath] = []
-            commandActionErrorByPath[targetPath] = error.localizedDescription
+            commandActionErrorByPath[targetPath] = UserFacingError(error).message
             return
         }
         isRefreshingCommandActions = true
@@ -158,7 +258,7 @@ extension SessionStore {
         } catch {
             guard canApplyWorkspaceHostResult(lease) else { return }
             commandActionsByPath[targetPath] = []
-            commandActionErrorByPath[targetPath] = error.localizedDescription
+            commandActionErrorByPath[targetPath] = UserFacingError(error).message
         }
     }
 
@@ -227,7 +327,7 @@ extension SessionStore {
         do {
             lease = try captureWorkspaceHostLease()
         } catch {
-            commandActionErrorByPath[run.path] = error.localizedDescription
+            commandActionErrorByPath[run.path] = UserFacingError(error).message
             return
         }
         runningCommandActionPath = run.path
@@ -256,7 +356,7 @@ extension SessionStore {
             commandActionErrorByPath.removeValue(forKey: run.path)
         } catch {
             guard canApplyWorkspaceHostResult(lease) else { return }
-            commandActionErrorByPath[run.path] = error.localizedDescription
+            commandActionErrorByPath[run.path] = UserFacingError(error).message
         }
     }
 
@@ -353,6 +453,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.workspaceID != project.id
+        }
         sessionListRequestLineageByWorkspaceKey = sessionListRequestLineageByWorkspaceKey.filter {
             $0.key.workspaceID != project.id
         }
@@ -385,7 +488,7 @@ extension SessionStore {
             setStatusMessage(L10n.format("ui.pinned_value", session.title))
         }
         saveSessionListPreferences()
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "pin_toggle")
     }
 
     func toggleSessionArchived(_ session: AgentSession) {
@@ -435,7 +538,7 @@ extension SessionStore {
         do {
             client = try clientFactory()
         } catch {
-            setSessionArchiveError(archived: shouldArchive, error: error)
+            reportSessionArchiveFailure(archived: shouldArchive, error: error)
             return false
         }
 
@@ -480,6 +583,11 @@ extension SessionStore {
             // 同步写入指定 Profile 后 defer 才释放 pending；这样任何通用偏好保存都仍会
             // 过滤其他未确认事务，同时旧 Profile 的成功不会污染当前 Profile 内存。
             persistSessionArchivePreferenceState(target, key: key)
+            // 归档/取消归档成功后立即失效该 Profile 对应工作区的 2s 首屏短缓存，避免短时间内切回看到归档前旧页。
+            sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { entry in
+                guard entry.key.profileID == hostScope.profileID else { return true }
+                return !session.projectID.isEmpty && entry.key.workspaceID != session.projectID
+            }
             return didApplyToCurrentHost
         } catch {
             guard isCurrentSessionArchiveMutation(mutation, key: key) else { return false }
@@ -496,7 +604,7 @@ extension SessionStore {
             // 失败提示必须和成功提示走同一条 Host 归属判定：只比 Profile 不够，同一 Profile
             // 重新绑定到另一台安装身份后，旧连接的失败不能写进当前 Host 的错误 UI。
             if canApplySessionArchiveMutation(mutation, key: key) {
-                setSessionArchiveError(archived: shouldArchive, error: error)
+                reportSessionArchiveFailure(archived: shouldArchive, error: error)
             }
             return false
         }
@@ -569,7 +677,7 @@ extension SessionStore {
         if persist {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "archive_preference_apply")
     }
 
     private func canApplySessionArchiveMutation(
@@ -642,9 +750,15 @@ extension SessionStore {
         sessionListPreferenceStore.save(preferences, profileID: key.profileID)
     }
 
-    private func setSessionArchiveError(archived: Bool, error: Error) {
+    private func reportSessionArchiveFailure(archived: Bool, error: Error) {
+        let failure = UserFacingError(error)
+        if failure.category == .outcomeUnknown {
+            let message = L10n.text(archived ? "ui.archive_outcome_unknown" : "ui.unarchive_outcome_unknown")
+            reportOperationFailure(failure.withMessage(message))
+            return
+        }
         let action = L10n.text(archived ? "ui.archive" : "ui.unarchive")
-        setErrorMessage(for: error) { L10n.format("ui.value_failed_value", action, $0) }
+        reportOperationFailure(failure.withMessage(L10n.format("ui.value_failed_value", action, failure.message)))
     }
 
     func supportsCodexThreadManagement(_ session: AgentSession) -> Bool {
@@ -653,48 +767,62 @@ extension SessionStore {
             && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == "codex"
     }
 
-    @discardableResult
-    func renameSession(_ session: AgentSession, name: String) async -> Bool {
-        await renameSessionReportingFailure(session, name: name) == nil
+    enum SessionRenameOutcome: Equatable {
+        case renamed
+        case cancelled
+        case failed(OperationFeedback)
     }
 
-    /// 重命名会话；失败时返回已经写入状态通道的失败反馈，成功返回 nil。
-    ///
-    /// 重命名弹窗需要就地展示失败原因并保留输入，不能只依赖会被后续写入覆盖的全局提示（#508）。
-    func renameSessionReportingFailure(_ session: AgentSession, name: String) async -> OperationFeedback? {
+    @discardableResult
+    func renameSession(_ session: AgentSession, name: String) async -> Bool {
+        await renameSessionOutcome(session, name: name) == .renamed
+    }
+
+    func isSessionActionHostCurrent(_ scope: HostScope) -> Bool {
+        guard !Task.isCancelled, appStore.activeHostScope == scope else { return false }
+        // 淘汰临时连接时，新档案与凭据可能先于新的 HostScope 生效。拒绝混合状态。
+        if let activeProfileID = appStore.activeConnectionProfileID {
+            return activeProfileID == scope.profileID
+        }
+        return true
+    }
+
+    /// 弹窗就地展示真实失败，明确取消时结束保存并保留输入。
+    func renameSessionOutcome(
+        _ session: AgentSession,
+        name: String,
+        hostScope: HostScope? = nil
+    ) async -> SessionRenameOutcome {
+        let scope = hostScope ?? appStore.activeHostScope
+        guard isSessionActionHostCurrent(scope) else { return .cancelled }
+
         let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard supportsCodexThreadManagement(session), !normalized.isEmpty else {
-            return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_be_empty")))
+            return .failed(reportOperationFailure(.described(L10n.text("ui.session_name_cannot_be_empty"))))
         }
         guard normalized.utf8.count <= 256 else {
-            return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_exceed_256_bytes")))
-        }
-        let lease: ProjectsGitHostLease
-        do {
-            lease = try captureProjectsGitHostLease()
-        } catch {
-            return reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) }
+            return .failed(reportOperationFailure(.described(L10n.text("ui.session_name_cannot_exceed_256_bytes"))))
         }
         do {
+            let lease = try captureProjectsGitHostLease()
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             try await lease.client.setThreadName(threadID: session.id, name: normalized)
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             // 名称由 app-server 持久化；再读一次权威 thread，立即刷新侧栏，不维护第二份本地标题。
             let refreshed = try? await lease.client.session(id: session.id, afterSeq: nil)
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             if let refreshed {
                 upsert(refreshed.session)
             }
             setStatusMessage(L10n.format("ui.session_renamed_to_value", normalized))
-            return nil
+            return .renamed
         } catch {
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
-            return reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) }
+            // 写出后的结果未知仍需提示；只有明确取消或旧主机结果可以静默结束。
+            guard isSessionActionHostCurrent(scope),
+                  !CodexAppServerConnection.isExplicitCancellation(error)
+            else { return .cancelled }
+            return .failed(reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) })
         }
-    }
-
-    /// 结果返回时电脑已经切换：不写入任何提示（不属于当前电脑），但调用方仍需知道没有成功。
-    private static var staleHostOperationFeedback: OperationFeedback {
-        OperationFeedback(kind: .failure, message: L10n.text("ui.error_unknown"))
     }
 
     @discardableResult
@@ -731,7 +859,14 @@ extension SessionStore {
     }
 
     @discardableResult
-    func startReview(_ session: AgentSession, target: CodexAppServerReviewTarget) async -> Bool {
+    func startReview(
+        _ session: AgentSession,
+        target: CodexAppServerReviewTarget,
+        hostScope: HostScope? = nil
+    ) async -> Bool {
+        let scope = hostScope ?? appStore.activeHostScope
+        guard isSessionActionHostCurrent(scope) else { return false }
+
         let latestSession = sessionsByID[session.id] ?? session
         guard supportsCodexThreadManagement(latestSession) else {
             reportOperationFailure(.described(L10n.text("ui.the_current_running_channel_does_not_support_codex")))
@@ -750,25 +885,20 @@ extension SessionStore {
             return false
         }
 
-        let lease: ProjectsGitHostLease
         do {
-            lease = try captureProjectsGitHostLease()
-        } catch {
-            reportOperationFailure(error) { L10n.format("ui.review_startup_failed_value", $0) }
-            return false
-        }
-        do {
+            let lease = try captureProjectsGitHostLease()
+            guard isSessionActionHostCurrent(scope) else { return false }
             _ = try await lease.client.startReview(
                 threadID: latestSession.id,
                 target: normalizedTarget,
                 // 产品入口始终在原会话内执行，不能由调用方切换成 detached。
                 delivery: .inline
             )
-            guard canApplyProjectsGitResult(lease) else { return false }
+            guard isSessionActionHostCurrent(scope) else { return false }
             setStatusMessage(L10n.format("ui.review_started_for_value_value", latestSession.title, reviewTargetDescription(normalizedTarget)))
             return true
         } catch {
-            guard canApplyProjectsGitResult(lease) else { return false }
+            guard isSessionActionHostCurrent(scope) else { return false }
             reportOperationFailure(error) { L10n.format("ui.review_startup_failed_value", $0) }
             return false
         }
@@ -978,7 +1108,7 @@ extension SessionStore {
             clearWorkspaceUnavailable(projectID)
             setErrorMessage(nil)
         } catch {
-            guard canApplyProjectsGitResult(lease) else { return }
+            guard canApplyProjectsGitResult(lease), !isCancellationError(error) else { return }
             if let requestToken,
                !isCurrentSessionPageRequest(projectID: projectID, token: requestToken) {
                 return
@@ -1066,6 +1196,7 @@ extension SessionStore {
 #endif
         // 后台没有可用的 Runtime bundle；被取消的遍历也不算刷新过，回前台的轮询才会从首页重走（#792）。
         guard appStore.activeHostScope == hostScope, !isAppInBackground else { return }
+        settlePreviousDiscoveryBeforeRefresh()
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
         defer {
@@ -1093,10 +1224,20 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
+        var needsFirstLibraryContent = !sessions.contains(where: isListableSession)
+        let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
+            !directoryScopedSessionsUnsorted(
+                workspaceID: workspace.id,
+                runtimeProviders: RuntimeFeatureSupport.runtimeProviders
+            ).contains(where: isListableSession)
+        } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
+        var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
-                  appStore.connectionGeneration == generation, !Task.isCancelled else { return }
+                  appStore.connectionGeneration == generation, !isAppInBackground,
+                  !Task.isCancelled else { return }
+            var needsPriorityContent = workspace.id == priorityWorkspace?.id && priorityWorkspaceNeedsContent
             let outcome = await refreshDirectoryScopedSessionLibrary(
                 workspace: workspace,
                 consistency: consistency,
@@ -1106,16 +1247,48 @@ extension SessionStore {
                 client: client,
                 hostScope: hostScope,
                 generation: generation
-            )
+            ) { entry in
+                collectedDirectoryEntries.append(entry)
+                // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
+                guard needsFirstLibraryContent || needsPriorityContent,
+                      self.hasListableSessionLibraryPage(entry) else { return }
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                    needsFirstLibraryContent = false
+                }
+                if needsPriorityContent, self.directoryScopedSessionsUnsorted(
+                    workspaceID: workspace.id,
+                    runtimeProviders: RuntimeFeatureSupport.runtimeProviders
+                ).contains(where: self.isListableSession) {
+                    needsPriorityContent = false
+                }
+                guard needsFirstLibraryContent || needsPriorityContent else { return }
+                self.commitOrDeferSessionLibraryDirectoryBatch(
+                    collectedDirectoryEntries,
+                    hostScope: hostScope,
+                    generation: generation,
+                    consistency: consistency,
+                    restartsFromFirst: authoritative,
+                    settlement: .firstUsablePage
+                )
+                collectedDirectoryEntries.removeAll(keepingCapacity: true)
+            }
+            guard appStore.activeHostScope == hostScope,
+                  appStore.connectionGeneration == generation, !isAppInBackground,
+                  !Task.isCancelled else { return }
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, !Task.isCancelled else { return }
 
-        if succeededRequestCount > 0 {
-            settleInitialSessionLibrary(profileID: hostScope.profileID)
-        }
+        commitOrDeferSessionLibraryDirectoryBatch(
+            collectedDirectoryEntries,
+            hostScope: hostScope,
+            generation: generation,
+            consistency: consistency,
+            restartsFromFirst: authoritative,
+            settlement: succeededRequestCount > 0 ? .completedDirectoryPhase : nil
+        )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
         // agentd 返回的每一项都已经过项目、browse_root 与 git common-dir 裁剪；
@@ -1140,6 +1313,9 @@ extension SessionStore {
             var cursorRestartedRuntimes: Set<String> = []
             // 4 页上限按渠道计，cursor 失效从首页重走时重新计数，重走的遍历也能走完（#792）。
             var pageCountByRuntime: [String: Int] = [:]
+            // 仅观测：各渠道下一次请求的 0-based 逻辑页索引；保留 pageCountByRuntime 作为 4 次请求预算，
+            // same_page_retry 即使网关签发指向原页的新 opaque cursor 也不递增。
+            var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
                 $0 != "codex" || !controlledGlobalDiscoveryUnavailable
@@ -1153,11 +1329,25 @@ extension SessionStore {
                     let hostRequestStartedAt = sessionListNow()
                     do {
                         let archiveSnapshot = archiveReconciliationSnapshot(consistency: consistency)
-                        let page = try await client.controlledGlobalSessionsPage(
-                            runtimeProvider: runtimeProvider,
-                            cursor: cursor,
-                            limit: 50
+                        let globalPageContext = WorkspaceSwipeSignpost.RPCContext(
+                            workspaceID: "",
+                            runtime: runtimeProvider,
+                            mode: .background,
+                            pageIndex: observedPageIndexByRuntime[runtimeProvider, default: 0],
+                            attemptKind: .primary,
+                            isRetry: false
                         )
+                        let page = try await requestSessionListPage(
+                            scope: hostScope, workspace: nil, runtime: runtimeProvider
+                        ) {
+                            try await WorkspaceSwipeSignpost.$rpcContext.withValue(globalPageContext) {
+                                try await client.controlledGlobalSessionsPage(
+                                    runtimeProvider: runtimeProvider,
+                                    cursor: cursor,
+                                    limit: 50
+                                )
+                            }
+                        }
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }
@@ -1168,6 +1358,14 @@ extension SessionStore {
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
                         discoveredSessions.append(contentsOf: page.sessions)
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
+                        observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(
+                            listMeta: page.listMeta,
+                            previousCursor: cursor,
+                            nextCursor: page.nextCursor,
+                            hasMore: page.hasMore,
+                            isControlledGlobal: true,
+                            observedAdvancedPageCount: page.observedAdvancedPageCount
+                        )
                         succeededRequestCount += 1
                         guard page.hasMore,
                               let nextCursor = page.nextCursor,
@@ -1192,6 +1390,7 @@ extension SessionStore {
                             // 已见的会话仍算本轮证据，撤权照旧只认完整遍历。
                             cursorsByRuntime[runtimeProvider] = nil
                             pageCountByRuntime[runtimeProvider] = 0
+                            observedPageIndexByRuntime[runtimeProvider] = 0
                             continuingRuntimes.append(runtimeProvider)
                             continue
                         }
@@ -1200,6 +1399,8 @@ extension SessionStore {
                         if round == 0, runtimeProvider == "codex", isControlledGlobalDiscoveryUnavailable(error) {
                             controlledGlobalDiscoveryUnavailable = true
                         }
+                        // 本轮跳过可选通道，不代表宿主传输失败，也不能结算该通道的旧会话。
+                        if (error as? HarnessNativeUnavailableError) == .directoryNotConfigured { continue }
                         if !isCancellationError(error) {
                             if Self.carStatusHostDidRespond(to: error) {
                                 recordCarStatusHostObservation(at: sessionListNow())
@@ -1212,14 +1413,22 @@ extension SessionStore {
                 pendingRuntimes = continuingRuntimes
                 if round == 0, !pendingRuntimes.isEmpty {
                     // 首屏仅增加已确认的结果。删除旧会话仍在各渠道完整遍历后统一结算。
-                    publishControlledGlobalSessions(discoveredSessions, ids: discoveredSessionIDs)
+                    commitOrDeferControlledGlobalSessions(
+                        discoveredSessions,
+                        ids: discoveredSessionIDs,
+                        revokedSessionIDs: [],
+                        settledControlledGlobalIDs: nil,
+                        hostScope: hostScope,
+                        generation: generation
+                    )
                 }
                 round += 1
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation,
                   !Task.isCancelled else { return }
-            publishControlledGlobalSessions(discoveredSessions, ids: discoveredSessionIDs)
+            var revokedSessionIDs: Set<SessionID> = []
+            var settledIDs: Set<SessionID>?
             if !completedRuntimes.isEmpty {
                 // 完整遍历是删除旧授权 ID 的唯一证据；分页上限、重复 cursor 或错误时
                 // 只合并本次已见项，避免把尚未扫到的外部 Worktree 从列表误删。
@@ -1239,49 +1448,27 @@ extension SessionStore {
                 }
                 // 全局发现资格仍撤销；本轮目录返回或主渠道复用的行继续按工作区展示。
                 // 目录补查前移后必须保留这份结果，不能再请求一次来恢复它。
-                let revokedSessionIDs = revokedGlobalSessionIDs.subtracting(directoryPhaseSessionIDs)
-                if !revokedSessionIDs.isEmpty {
-                    removeWorkspaceDirectorySessionIDs(Set(revokedSessionIDs))
-                    let retainedSessions = sessions.filter { !revokedSessionIDs.contains($0.id) }
-                    if retainedSessions != sessions {
-                        // 授权撤销与列表删除必须在同一轮完成。不能等待精确 cwd 刷新：
-                        // Host 可能没有工作区，外部 Worktree 也可能已经被删除。
-                        sessions = retainedSessions
-                    }
-                    // 远端搜索是独立于 canonical sessions 的增强缓存。若不同时清理，
-                    // 激活搜索后会把已撤权的外部 Worktree Thread 再投影回完整列表。
-                    let retainedRemoteSearchResults = remoteSessionSearchResults.filter {
-                        !revokedSessionIDs.contains($0.id)
-                    }
-                    if retainedRemoteSearchResults != remoteSessionSearchResults {
-                        remoteSessionSearchResults = retainedRemoteSearchResults
-                    }
-                    for sessionID in revokedSessionIDs {
-                        remoteSessionSearchSnippetByID.removeValue(forKey: sessionID)
-                    }
-                }
+                revokedSessionIDs = revokedGlobalSessionIDs.subtracting(directoryPhaseSessionIDs)
                 let retainedFromUnsettledRuntimes = controlledIDsBeforeTraversal
                     .subtracting(revokedGlobalSessionIDs)
-                let settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
-                if controlledGlobalSessionIDs != settledIDs {
-                    controlledGlobalSessionIDs = settledIDs
-                }
+                settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
             }
+            commitOrDeferControlledGlobalSessions(
+                discoveredSessions,
+                ids: discoveredSessionIDs,
+                revokedSessionIDs: revokedSessionIDs,
+                settledControlledGlobalIDs: settledIDs,
+                hostScope: hostScope,
+                generation: generation
+            )
         }
 
 
-    }
-
-    private func publishControlledGlobalSessions(_ discovered: [AgentSession], ids: Set<SessionID>) {
-        // 先发布授权 ID，再合并会话；工作区归属只沿用已被精确 cwd 查询确认的 identity。
-        let expandedIDs = controlledGlobalSessionIDs.union(ids)
-        if expandedIDs != controlledGlobalSessionIDs {
-            controlledGlobalSessionIDs = expandedIDs
-        }
-        mergeSessionPage(discovered.map(alignGlobalSessionToKnownDirectoryScope))
     }
 
     func isControlledGlobalDiscoveryUnavailable(_ error: Error) -> Bool {
+        // 网关限流文案也带有 thread/method，不能把临时拒绝记为永久能力缺失。
+        guard sessionListPolicyFailure(from: error) == nil else { return false }
         let message = error.localizedDescription.lowercased()
         return message.contains("thread/list")
             && (message.contains("cwd")
@@ -1303,7 +1490,6 @@ extension SessionStore {
         let previousStatus = networkReachabilityStatus
         networkReachabilityStatus = status
         networkPathGeneration += 1
-        let generation = networkPathGeneration
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
 
@@ -1311,6 +1497,7 @@ extension SessionStore {
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
             cancelWebSocketReconnect(resetAttempts: false)
+            stopAllExternalLiveSync()
             // 访问码失效是更高优先级的确定性终态，离线提示不能覆盖重新配对指引。
             guard connectionTermination == nil, !appStore.requiresRePairing else {
                 return
@@ -1331,9 +1518,20 @@ extension SessionStore {
               !appStore.requiresRePairing else {
             return
         }
-        // unknown 是 NWPathMonitor 首次回调前的正常状态；只有已经存在传输错误或挂起会话时
-        // 才复用现有单次恢复任务，避免健康冷启动额外刷新，也不引入常驻 timer。
+        // unknown 是 NWPathMonitor 首次回调前的正常状态；健康冷启动不重复刷新。
+        scheduleNetworkRecovery()
+    }
+
+    var needsTailcatRouteForNetworkRecovery: Bool {
+        appStore.isConfigured && appStore.isTailcatExperimentModeEnabled
+            && appStore.tailcatExperimentEndpoint == nil && tailcatExperimentController != nil
+            && inFlightConnectionChangeGeneration == nil
+    }
+
+    func scheduleNetworkRecovery() {
+        networkRecoveryTask?.cancel()
         setStatusMessage(L10n.text("ui.the_network_has_been_restored_and_is_reconnecting"))
+        let generation = networkPathGeneration
         let hostScope = appStore.activeHostScope
         networkRecoveryTask = Task { [weak self] in
             await self?.recoverAfterNetworkBecameAvailable(
@@ -1347,6 +1545,7 @@ extension SessionStore {
         let reconnectSessionID = sessionID
             ?? connectedSessionID
             ?? (webSocketReconnectTask == nil ? nil : selectedSessionID)
+            ?? resumingTurnSessionID
             ?? appLifecycleSuspendedSessionID
         if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
             networkSuspendedSessionID = reconnectSessionID
@@ -1374,17 +1573,49 @@ extension SessionStore {
         pathGeneration: Int,
         hostScope: HostScope
     ) async {
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              !isAppInBackground,
-              connectionTermination == nil,
-              !appStore.requiresRePairing else {
-            return
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pathGeneration == networkPathGeneration
+                && hostScope == appStore.activeHostScope && networkReachabilityStatus == .satisfied
+                && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
+        }
+        guard isCurrent() else { return }
+
+        let repairedTailcat = needsTailcatRouteForNetworkRecovery
+        if repairedTailcat, let controller = tailcatExperimentController {
+            let ready = await controller.recoverMissingRouteAfterNetworkChange(appStore: appStore)
+            guard ready, isCurrent() else { return }
         }
 
-        let reconnectSessionID = networkSuspendedSessionID
+        resumeNativeHarnessHostEvents()
+        async let verified = verifyRecoveredTailcatRoute(ifNeeded: repairedTailcat)
+        await resumeNetworkTraffic(reloadWorkspaceCatalog: repairedTailcat) { isCurrent() }
+        await verified
+        if isCurrent() {
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
+    }
+
+    private func verifyRecoveredTailcatRoute(ifNeeded: Bool) async {
+        if ifNeeded {
+            _ = await appStore.preflightConnection()
+        }
+    }
+
+    // 历史、列表请求挂起期间保留订阅意图，让后到的前台或联网恢复能接管。
+    // 只有仍持有同一选择的恢复任务，才在真正建立订阅前消费它。
+    func takeSuspendedWebSocket(for sessionID: SessionID, selection: SessionSelectionLease) -> Bool {
+        guard selection.sessionID == sessionID, isSelectionLeaseCurrent(selection),
+              appLifecycleSuspendedSessionID == sessionID || networkSuspendedSessionID == sessionID else {
+            return false
+        }
+        appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        return true
+    }
+
+    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+        let selection = currentSelectionLease()
+        let reconnectSessionID = networkSuspendedSessionID ?? appLifecycleSuspendedSessionID
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         if let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
@@ -1393,38 +1624,28 @@ extension SessionStore {
                 sessionID: reconnectSessionID,
                 generation: recoveryGeneration
             )
-            guard pathGeneration == networkPathGeneration,
-                  hostScope == appStore.activeHostScope,
-                  networkReachabilityStatus == .satisfied,
-                  !isAppInBackground else {
-                return
+            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
+            if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
+                // 历史成功后只补状态；失败时用完整回放补齐。
+                connectWebSocket(
+                    sessionsByID[reconnectSessionID] ?? session,
+                    isReconnectAttempt: true,
+                    replayBufferedEvents: !didReconcileHistorySnapshot,
+                    allowNonRunning: true
+                )
             }
-            // 恢复事件按 path generation 去重。历史成功后只补状态；失败时完整回放内容兜底。
-            connectWebSocket(
-                sessionsByID[reconnectSessionID] ?? session,
-                isReconnectAttempt: true,
-                replayBufferedEvents: !didReconcileHistorySnapshot,
-                allowNonRunning: true
-            )
         }
 
         await reconcilePersistedQueuedTurns()
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              !isAppInBackground else {
-            return
-        }
+        guard isCurrent() else { return }
         ensureAllQueuedSessionMonitoring()
 
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              connectionTermination == nil,
-              !appStore.requiresRePairing,
-              selectedProjectID != nil else {
+        if reloadWorkspaceCatalog, loadedWorkspaceCatalogScope != appStore.activeHostScope {
+            // 离线启动尚未加载工作区。连接恢复后补齐首屏和会话库。
+            await refreshUntilLoaded(maxWait: 10, autoAttach: true)
             return
         }
+        guard selectedProjectID != nil else { return }
         // 可见轮询在离线期间不会发 REST；恢复后补一次轻量刷新，不等待原轮询 sleep 到期。
         await refreshSelectedProjectSessions(showLoading: false)
     }
@@ -1477,4 +1698,121 @@ extension SessionStore {
         return sessionListDisconnectedPollingDelayNanoseconds
     }
 
+}
+
+extension SessionStore {
+    // thread/list 局部预算按实际 cwd 区分。无 cwd 的跨目录发现有自己的预算。
+    func sessionListBudgetKey(for workspace: AgentWorkspace?, runtime: String = "codex") -> SessionListBudgetKey {
+        SessionListBudgetKey(
+            scope: appStore.activeHostScope,
+            runtime: Self.normalizedRuntimeProvider(runtime),
+            cwd: workspace.map { standardizedSessionListPath($0.path) }
+        )
+    }
+
+    private var globalHistoryBudgetKey: SessionListBudgetKey {
+        SessionListBudgetKey(scope: appStore.activeHostScope, runtime: "", cwd: nil)
+    }
+
+    func sessionListCooldownDelayNanoseconds(for workspace: AgentWorkspace?, runtime: String = "codex") -> UInt64? {
+        let key = sessionListBudgetKey(for: workspace, runtime: runtime)
+        let now = sessionListNow()
+        var maximum: TimeInterval = 0
+        // 除网关渠道外，其他原生目录请求不消费历史下行预算。
+        let keys = RuntimeFeatureSupport.appServerRuntimeProviders.contains(key.runtime) ? [key, globalHistoryBudgetKey] : [key]
+        for budget in keys {
+            guard let until = sessionListCooldownUntilByBudgetKey[budget] else { continue }
+            if until <= now {
+                sessionListCooldownUntilByBudgetKey.removeValue(forKey: budget)
+            } else {
+                maximum = max(maximum, until.timeIntervalSince(now))
+            }
+        }
+        return maximum > 0 ? UInt64(ceil(maximum * 1_000_000_000)) : nil
+    }
+
+    @discardableResult
+    func recordGlobalHistoryCooldown(_ error: Error, delay: UInt64) -> Bool {
+        let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
+        guard case CodexAppServerConnectionError.appServer(let rpc) = underlying,
+              rpc.code == -32080, let data = rpc.data?.objectValue,
+              data["reason"]?.stringValue == "history_budget_limited",
+              data["scope"]?.stringValue == "global" else { return false }
+        recordSessionListCooldown(globalHistoryBudgetKey, delay: delay)
+        return true
+    }
+
+    private func recordSessionListCooldown(_ key: SessionListBudgetKey, delay: UInt64) {
+        let until = sessionListNow().addingTimeInterval(Double(delay) / 1_000_000_000)
+        sessionListCooldownUntilByBudgetKey[key] = max(sessionListCooldownUntilByBudgetKey[key] ?? .distantPast, until)
+    }
+
+    func requestSessionListPage(
+        scope: HostScope,
+        workspace: AgentWorkspace?,
+        runtime: String,
+        request: () async throws -> SessionsPage
+    ) async throws -> SessionsPage {
+        // 目录扫描和续页也会经过此处。窗口内不发额外探测，也不能把跳过的通道结算为空页。
+        guard scope == appStore.activeHostScope, !Task.isCancelled,
+              sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtime) == nil else {
+            throw CancellationError()
+        }
+        do {
+            return try await request()
+        } catch {
+            if scope == appStore.activeHostScope, let failure = sessionListPolicyFailure(from: error),
+               !recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds) {
+                recordSessionListCooldown(
+                    sessionListBudgetKey(for: workspace, runtime: runtime),
+                    delay: failure.retryAfterNanoseconds
+                )
+            }
+            throw error
+        }
+    }
+
+    func scheduleSessionListRecovery(
+        workspace: AgentWorkspace, runtime: String, consistency: SessionListConsistency,
+        message: String, failure: SessionListPolicyFailure, remainingRetries: Int = 1
+    ) {
+        guard selectedProjectID == workspace.id else { return }
+        sessionListRecovery?.task.cancel()
+        let scope = appStore.activeHostScope
+        let id = UUID()
+        let sleep = sessionListSleep
+        let deadline = sessionListNow().addingTimeInterval(Double(failure.retryAfterNanoseconds) / 1_000_000_000)
+        let task = Task { @MainActor [weak self] in
+            await sleep(failure.retryAfterNanoseconds)
+            guard let self, self.sessionListRecovery?.id == id else { return }
+            defer {
+                if !Task.isCancelled, self.sessionListRecovery?.id == id { self.sessionListRecovery = nil }
+            }
+            guard !Task.isCancelled, self.sessionListNow() >= deadline,
+                  !self.isAppInBackground, self.selectedProjectID == workspace.id,
+                  self.isCurrentWorkspaceIdentity(workspace, hostScope: scope) else { return }
+            // 已有列表继续可用。恢复只刷新当前目录，不改变选择或吞掉发送等新错误。
+            await self.refreshSessions(
+                forProjectID: workspace.id, showLoading: false, clearErrorOnSuccess: false,
+                updateStatusMessage: false, reportErrorOnFailure: false, reuseRecent: false,
+                consistency: consistency, activatesProject: false,
+                recoveryRuntime: runtime, remainingListRecoveryRetries: remainingRetries
+            )
+        }
+        sessionListRecovery = (id, workspace.id, runtime, message, task)
+    }
+
+    func finishSessionListRecovery(projectID: String, runtime: String) {
+        guard let recovery = sessionListRecovery, recovery.projectID == projectID,
+              recovery.runtime == runtime else { return }
+        sessionListRecovery = nil
+        recovery.task.cancel()
+        if statusMessage == recovery.message { statusMessage = nil }
+        if operationFeedback?.kind == .info, operationFeedback?.message == recovery.message {
+            operationFeedback = nil
+        }
+        if errorMessageOrigin == .connectionProbe, errorMessage == recovery.message {
+            setErrorMessage(nil)
+        }
+    }
 }

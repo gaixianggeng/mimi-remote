@@ -496,22 +496,32 @@ enum SessionListPresentation {
         let normalizedDir = session.dir.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedProject = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
         let preferred = normalizedDir.isEmpty ? normalizedProject : normalizedDir
-        let withoutTrailingSlashes = preferred.replacingOccurrences(
-            of: "/+$",
-            with: "",
-            options: .regularExpression
-        )
+        var end = preferred.endIndex
+        while end > preferred.startIndex {
+            let previous = preferred.index(before: end)
+            if preferred[previous] == "/" {
+                end = previous
+            } else {
+                break
+            }
+        }
+        let withoutTrailingSlashes = preferred[..<end]
 
-        guard !withoutTrailingSlashes.isEmpty,
-              let lastComponent = withoutTrailingSlashes
-                .split(separator: "/", omittingEmptySubsequences: true)
-                .last,
-              !lastComponent.isEmpty else {
-            // 例如 "/" 或空字符串没有可提取的 component，原值是稳定且可解释的 fallback。
+        guard !withoutTrailingSlashes.isEmpty else {
+            // 例如 "/"、"///" 或空字符串没有可提取的 component，原值是稳定且可解释的 fallback。
             return preferred
         }
 
-        return String(lastComponent)
+        if let lastSlash = withoutTrailingSlashes.lastIndex(of: "/") {
+            let tailStart = withoutTrailingSlashes.index(after: lastSlash)
+            let lastComponent = withoutTrailingSlashes[tailStart...]
+            if !lastComponent.isEmpty {
+                return String(lastComponent)
+            }
+            return preferred
+        }
+
+        return String(withoutTrailingSlashes)
     }
 
     /// SessionListView 的命名入口；不改变原始 dir/project 字段。
@@ -546,7 +556,8 @@ enum SessionListPresentation {
         now: Date = Date(),
         justCompletedWindow: TimeInterval = SessionListPresentation.sidebarJustCompletedWindow,
         justCompletedLimit: Int = 5,
-        recentLimit: Int = 8
+        recentLimit: Int = 8,
+        members: MemberActivityGroups = .init()
     ) -> [SessionSidebarSection] {
         var unclaimed = chronologicallySortedUniqueSessions(sessions)
 
@@ -571,10 +582,10 @@ enum SessionListPresentation {
         // 「进行中」含本 App 的运行时、电脑上正在处理的 Claude Code，以及尚未发送首条消息的本地草稿
         // （草稿固定留在这里，不能被 recent 上限截掉）。
         // 「待你处理」与工作区页同一判定：等待你的会话，加上 12 小时内失败的会话（#546）。
-        let needYou = consume { SessionAttentionPolicy.needsAttention($0, now: now) }
+        let needYou = consume { SessionAttentionPolicy.needsAttention($0, now: now, members: members) }
         let running = consume { session in
             let state = session.activityState
-            return state.isRunning || state == .draft
+            return state.isRunning || state == .draft || members[session] == .working
         }
         let completionCandidates = unclaimed.enumerated().compactMap { index, session -> (AgentSession, Date, Int)? in
             guard let completionDate = completionObservedAtByID[session.id] else { return nil }
@@ -616,7 +627,8 @@ enum SessionListPresentation {
         now: Date = Date(),
         justCompletedWindow: TimeInterval = SessionListPresentation.sidebarJustCompletedWindow,
         justCompletedLimit: Int = 5,
-        recentLimit: Int = 8
+        recentLimit: Int = 8,
+        members: MemberActivityGroups = .init()
     ) -> [SessionSidebarSection] {
         sidebarSections(
             sessions,
@@ -625,7 +637,8 @@ enum SessionListPresentation {
             now: now,
             justCompletedWindow: justCompletedWindow,
             justCompletedLimit: justCompletedLimit,
-            recentLimit: recentLimit
+            recentLimit: recentLimit,
+            members: members
         )
     }
 

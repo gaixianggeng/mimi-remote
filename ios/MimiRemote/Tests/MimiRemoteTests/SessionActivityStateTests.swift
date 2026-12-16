@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -100,6 +101,46 @@ final class SessionActivityStateTests: XCTestCase {
             .unread,
             "空闲持有的会话可以标未读"
         )
+    }
+
+    @MainActor
+    func testOnlyIdleComputerStatusFitsBesideLongTitleOnNarrowRows() throws {
+        let suite = "SessionActivityStateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        var session = makeSession(
+            id: "held", projectID: "p", title: "检查窄屏会话列表长标题和电脑状态的对齐",
+            status: "history", source: "codex"
+        )
+        session.writerHeldElsewhere = true
+
+        func height(_ activity: ExternalSessionActivity, slot: SessionIndexRowLeadingSlot) throws -> CGFloat {
+            session.externalSyncState = ExternalSessionSyncState(activity: activity)
+            let row = SessionIndexRow(
+                session: session,
+                foregroundActivity: nil,
+                isSelected: false,
+                isPinned: false,
+                isArchived: false,
+                reminder: nil,
+                isObserving: false,
+                isUnread: activity == .idle,
+                density: .compact,
+                leadingSlot: slot
+            )
+            .environmentObject(theme)
+            .environment(\.dynamicTypeSize, .xxxLarge)
+            .frame(width: 300)
+            return try XCTUnwrap(ImageRenderer(content: row).uiImage).size.height
+        }
+
+        for slot in [SessionIndexRowLeadingSlot.runtimeIcon, .none] {
+            let idle = try height(.idle, slot: slot)
+            XCTAssertEqual(idle, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
+            XCTAssertGreaterThan(try height(.busy, slot: slot), idle)
+            XCTAssertGreaterThan(try height(.waiting, slot: slot), idle)
+        }
     }
 
     func testComputerWaitingShowsReasonWithoutAnActionableRequestOnEverySurface() throws {
@@ -212,7 +253,11 @@ final class SessionActivityStateTests: XCTestCase {
         var running = held
         running.status = SessionStatus.running.rawValue
         running.claudeOwner = busyOwner
+        let syncCount = store.historyReadSyncCountForTesting
         store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1)
+        store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1, "相同运行快照不能重复全表同步")
         let live = store.sessions.first { $0.id == held.id }
         XCTAssertEqual(live?.activityState, .running(.computer(busyOwner)))
         XCTAssertEqual(live?.canAcceptDirectInput, false)

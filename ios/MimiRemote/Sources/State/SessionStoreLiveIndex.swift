@@ -6,6 +6,19 @@ import Foundation
 // 不碰标题、摘要和分页成员。
 extension SessionStore {
     func installSessionIndexObserver() {
+        contextStore.onHarnessRevocation = { [weak self] owner, members in
+            guard let self, let owner, owner.host == self.appStore.activeHostScope,
+                  let bundle = self.appStore.activeRuntimeBundle, owner.bundle == ObjectIdentifier(bundle) else { return }
+            bundle.harness?.revokeHostInteractions(for: members)
+            self.refreshHarnessAttention()
+        }
+        contextStore.onHarnessMembers = { [weak self] roster in
+            guard let self else { return }
+            self.appStore.memberIndex.replaceHarness(
+                roster,
+                requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
+            )
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
@@ -17,6 +30,11 @@ extension SessionStore {
         guard let existing = sessionsByID[incoming.id], connectedSessionID != incoming.id else {
             return
         }
+        if incoming.runtimeProvider != nil, existing.runtimeProvider != nil {
+            guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
+                  SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
+        }
+        let previousSession = existing
         let wasRunning = existing.isRunning
         var didChange = false
         var clearedApproval = false
@@ -27,6 +45,21 @@ extension SessionStore {
             item.activeTurnID = incoming.activeTurnID
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
             item.claudeOwner = incoming.claudeOwner
+            if let writerHeldElsewhere = incoming.writerHeldElsewhere {
+                item.writerHeldElsewhere = writerHeldElsewhere
+            }
+            if let incomingSync = incoming.externalSyncState {
+                if incomingSync.lastSyncReason == .released
+                    || incoming.canAcceptDirectInput == true
+                    || incoming.writerHeldElsewhere == false {
+                    item.externalSyncState = nil
+                } else {
+                    item.externalSyncState = incomingSync
+                }
+            } else if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
+                item.externalSyncState = nil
+            }
+            item.cwdMissing = incoming.cwdMissing
             // 待处理的审批 / 补充输入也以快照为准：别的客户端答复后会话转为运行或空闲，
             // 这里不清掉旧请求，列表就会一直把它归在「待你处理」。仍在等待但快照没带载荷
             // （列表快照不含请求正文）时保留已有的可操作请求。
@@ -41,33 +74,70 @@ extension SessionStore {
             clearedUserInput = previous.pendingUserInput != nil && item.pendingUserInput == nil
             didChange = item != previous
         }
-        guard didChange else {
+        let hasExternalSyncSignal = incoming.externalSyncState?.lastSyncReason == .transcriptGrowth
+            || incoming.externalSyncState?.lastSyncReason == .released
+            || (incoming.externalSyncState?.transcriptRevision != nil
+                && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
+        guard didChange || hasExternalSyncSignal else {
             return
         }
-        if clearedApproval {
-            clearPendingApprovalDecisions(sessionID: incoming.id)
+        if didChange {
+            if clearedApproval {
+                clearPendingApprovalDecisions(sessionID: incoming.id)
+                if let parentID = incoming.parentThreadID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parentID.isEmpty {
+                    contextStore.setSubagentPendingApproval(
+                        parentSessionID: parentID,
+                        childSessionID: incoming.id,
+                        approval: nil,
+                        nickname: incoming.agentNickname,
+                        role: incoming.agentRole,
+                        resolvedApprovalID: previousSession.pendingApproval?.id
+                    )
+                }
+            }
+            if clearedUserInput {
+                clearPendingUserInputResponses(sessionID: incoming.id)
+            }
+            if incoming.status == SessionStatus.completed.rawValue {
+                markSessionLocallyCompleted(
+                    incoming.id,
+                    completedTurnIDs: [existing.activeTurnID],
+                    updatedAt: incoming.updatedAt
+                )
+            } else if Self.isRunningStatus(incoming.status) {
+                clearLocalCompletionMark(incoming.id)
+            }
+            if !Self.isRunningStatus(incoming.status) {
+                clearRuntimeActivity(sessionID: incoming.id)
+            }
+            contextStore.updateStatus(sessionID: incoming.id, status: incoming.status)
+            // sessions 提交时 rebuildSessionIndexes 已同步完成与未读，批内也由最终提交统一处理。
+            if wasRunning, sessionsByID[incoming.id]?.isRunning == false {
+                // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
+                scheduleSessionListReconciliation(projectID: existing.projectID)
+            }
         }
-        if clearedUserInput {
-            clearPendingUserInputResponses(sessionID: incoming.id)
-        }
-        if incoming.status == SessionStatus.completed.rawValue {
-            markSessionLocallyCompleted(
-                incoming.id,
-                completedTurnIDs: [existing.activeTurnID],
-                updatedAt: incoming.updatedAt
+        if let updated = sessionsByID[incoming.id] {
+            handleExternalSessionStatusUpdate(
+                sessionID: incoming.id,
+                previous: previousSession,
+                updated: updated,
+                syncState: incoming.externalSyncState
             )
-        } else if Self.isRunningStatus(incoming.status) {
-            clearLocalCompletionMark(incoming.id)
         }
-        if !Self.isRunningStatus(incoming.status) {
-            clearRuntimeActivity(sessionID: incoming.id)
-        }
-        contextStore.updateStatus(sessionID: incoming.id, status: incoming.status)
-        // 运行 → 空闲在这里被观察到，才会按既有规则产生未读与"刚完成"。
-        synchronizeHistoryReadStates()
-        if wasRunning, sessionsByID[incoming.id]?.isRunning == false {
-            // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
-            scheduleSessionListReconciliation(projectID: existing.projectID)
+    }
+}
+
+extension AppStore {
+    func installMemberIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setMemberIndexObserver { [weak self, weak bundle] update in
+            // Preserve delivery order from each runtime across reset/reconnect.
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.memberIndex.receive(update)
+            }
         }
     }
 }

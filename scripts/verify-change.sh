@@ -145,6 +145,7 @@ rust_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "rust" { print $2 }
 macos_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "macos" { print $2 }')"
 docs_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "docs" { print $2 }')"
 windows_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "windows" { print $2 }')"
+darwin_go_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "darwin_go" { print $2 }')"
 
 # config.example.json 与 README/示例文档同类：对外发布的配置示例，不是产品源码。
 # 此前它没有映射，改一行也会让 quick 在任何检查前 fail closed；这里按文档路径归口到文档静态门禁。
@@ -198,10 +199,19 @@ is_rust_source_path() {
   return 1
 }
 
-# 基于 Claude Agent SDK 的 TypeScript 适配器（#655），与 Rust bridge 分开验证。
+# 基于 Claude Agent SDK 及共享 appserver-kit 的 TypeScript 适配器，与 Rust bridge 分开验证。
 is_claude_sdk_source_path() {
   case "$1" in
-    bridges/claude-sdk/*|scripts/check-claude-sdk-adapter.sh)
+    bridges/appserver-kit/*|bridges/claude-sdk/*|scripts/check-claude-sdk-adapter.sh)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+is_agy_acp_source_path() {
+  case "$1" in
+    bridges/appserver-kit/*|bridges/agy-acp/*|scripts/check-agy-acp-adapter.sh)
       return 0
       ;;
   esac
@@ -224,6 +234,7 @@ direct_rust=false
 direct_macos=false
 direct_windows=false
 direct_claude_sdk=false
+direct_agy_acp=false
 has_control=false
 has_contract=false
 has_harness_native_contract=false
@@ -232,6 +243,7 @@ has_gate_control=false
 has_codex_control=false
 has_verify_control=false
 has_packaging_control=false
+has_macos_installer_signing_control=false
 has_source_size_control=false
 has_repository_security_control=false
 has_notices_control=false
@@ -331,6 +343,7 @@ for path in "${changed_paths[@]:-}"; do
   path_is_rust=false
   path_is_macos=false
   path_is_claude_sdk=false
+  path_is_agy_acp=false
   path_is_windows=false
   case "$path" in
     contracts/host-cli/*)
@@ -381,6 +394,10 @@ for path in "${changed_paths[@]:-}"; do
       path_is_claude_sdk=true
       direct_claude_sdk=true
     fi
+    if is_agy_acp_source_path "$path"; then
+      path_is_agy_acp=true
+      direct_agy_acp=true
+    fi
   fi
   if is_control_path "$path"; then
     has_control=true
@@ -407,7 +424,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh)
+    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py)
       has_gate_control=true
       ;;
   esac
@@ -422,8 +439,13 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    packaging/*|.goreleaser.yml|scripts/check-packaging.sh|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/verify-release.sh|scripts/build-*-installer.*|scripts/check-*-installer.*)
+    packaging/*|.goreleaser.yml|scripts/check-packaging.sh|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/verify-release.sh|scripts/build-*-installer.*|scripts/check-*-installer.*|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh)
       has_packaging_control=true
+      ;;
+  esac
+  case "$path" in
+    scripts/build-macos-installer.sh|scripts/check-macos-installer.sh|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh|macos/MimiRemoteMac/Scripts/embed-agentd.sh|macos/MimiRemoteMac/Resources/ClaudeAdapter.entitlements|macos/MimiRemoteMac/Resources/MimiRemoteMac.entitlements)
+      has_macos_installer_signing_control=true
       ;;
   esac
   case "$path" in
@@ -511,6 +533,7 @@ for path in "${changed_paths[@]:-}"; do
      [[ "$path_is_rust" == false ]] && \
      [[ "$path_is_macos" == false ]] && \
      [[ "$path_is_claude_sdk" == false ]] && \
+     [[ "$path_is_agy_acp" == false ]] && \
      [[ "$path_is_windows" == false ]]; then
     unknown_paths+=("$path")
   fi
@@ -723,12 +746,18 @@ if [[ "$direct_claude_sdk" == true ]]; then
   add_check "Claude SDK 适配器：锁定依赖、类型检查与测试" "bash ./scripts/check-claude-sdk-adapter.sh" "claude-sdk"
 fi
 
+if [[ "$direct_agy_acp" == true ]]; then
+  add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "bash ./scripts/check-agy-acp-adapter.sh" "agy-acp"
+fi
+
 if [[ "$direct_windows" == true ]]; then
   add_check "Windows 宿主编译、单测与隔离进程树验证" "pwsh -NoProfile -File ./scripts/test-windows-app.ps1" "windows"
 fi
 
 if [[ "$direct_macos" == true ]]; then
   add_check "Mac App 变更执行统一无签名编译测试" "bash ./scripts/test-macos-app.sh" "macos"
+elif [[ "$has_macos_installer_signing_control" == true && "$(uname -s)" == "Darwin" ]]; then
+  add_check "Mac 安装包签名相关脚本变化在 Darwin 上执行真实签名防回归测试" "bash ./scripts/test-macos-installer-signing.sh" "macos"
 fi
 
 print_plan() {
@@ -743,7 +772,7 @@ print_plan() {
     echo "- 来源计数：committed=${committed_count}, staged=${staged_count}, unstaged=${unstaged_count}, untracked=${untracked_count}"
   fi
   echo "- 去重后路径：${#changed_paths[@]}"
-  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}"
+  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}"
   echo
 
   echo "验证阶段："

@@ -1,6 +1,25 @@
 import Foundation
 
+enum ConnectionTestOutcome {
+    case finished(ConnectionTestReport?)
+    case cancelled
+}
+
 extension AppStore {
+    var hasVerifiedActiveTailcatRoute: Bool {
+        guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
+              let endpoint = tailcatExperimentEndpoint, activeRouteEndpoint == endpoint,
+              let verifiedTailcatRoute else { return false }
+        return verifiedTailcatRoute.generation == connectionGeneration
+            && verifiedTailcatRoute.credential == authenticatedCredentialFingerprint
+    }
+
+    func rememberVerifiedTailcatRoute() {
+        guard activeConnectionRoute == .tailcat, let credential = authenticatedCredentialFingerprint else { return }
+        // 进后台会清空内存凭据。回前台比对恢复后的凭据，同时拒绝已切换的主机或路由。
+        verifiedTailcatRoute = (connectionGeneration, credential)
+    }
+
     static func defaultConnectionRouteProbe(
         endpoint: String,
         token: String,
@@ -15,7 +34,9 @@ extension AppStore {
             token: token,
             timeout: timeout,
             config: config,
-            transportFactory: transportFactory
+            transportFactory: transportFactory,
+            // 预检只握手，不提交业务请求。保留明确取消，避免把它误报为请求结果未知。
+            preservesInitializeCancellation: true
         )
     }
 
@@ -25,7 +46,8 @@ extension AppStore {
         timeout: TimeInterval,
         config: CodexAppServerConfigResponse,
         transportFactory: @escaping () -> CodexAppServerTransport,
-        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
+        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory,
+        preservesInitializeCancellation: Bool = false
     ) async throws {
         guard let runtimeProvider = AppServerRuntimeBundle.preferredAvailableRuntimeProvider(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
@@ -49,42 +71,146 @@ extension AppStore {
             configProvider: { config }
         )
         // 连通性检查只建立无名短连接，不登记 thread，也不复用正式 RuntimeBundle。
-        try await runtime.validateDirectGateway()
+        try await runtime.validateDirectGateway(preservesInitializeCancellation: preservesInitializeCancellation)
     }
 
+    static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
+        _ = try await AgentAPIClient(endpoint: endpoint, token: "").health(timeout: timeout)
+    }
+
+    static func defaultLocalAgentPairingClaim(endpoint: String, timeout: TimeInterval) async throws -> String {
+        let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimLocalPairing(timeout: timeout)
+        let claimedToken = response.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !claimedToken.isEmpty else {
+            throw PairingLinkError.missingToken
+        }
+        return claimedToken
+    }
+
+    /// 放弃失去归属的探测。新线路不能继承旧连接的成功或错误，新的状态写入同样不能被清空。
+    func acceptsPreflightResult(_ scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot) -> Bool {
+        if scope.canVerify(self) { return true }
+        if case .testing = connectionStatus, connectionStatusRevision == snapshot.revision &+ 1,
+           connectionTermination == nil {
+            connectionStatus = .idle
+            lastError = nil
+        }
+        return false
+    }
+
+    /// 探测被取消时只保留已收到的鉴权或安装身份错误。新的连接结论始终优先。
+    func retainedConfiguredPreflightFailure(
+        current: Error?, previous: Error?, snapshot: ConnectionProbeSnapshot
+    ) -> Error? {
+        guard connectionStatusRevision == snapshot.revision &+ 1 else { return nil }
+        return [current, previous].compactMap { $0 }.first { error in
+            if acceptsCredentialInvalidation(error) { return true }
+            switch error as? ConnectionProfileError {
+            case .installationIdentityRequired?, .installationIdentityMismatch?:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    func finishConnectionPreflight(with error: Error, usesTailcatExperiment: Bool) -> Bool {
+        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(error) {
+            return true
+        }
+        if !usesTailcatExperiment { resetConnectionRoute() }
+        if !usesTailcatExperiment, acceptsCredentialInvalidation(error) {
+            markCredentialsInvalid()
+            return false
+        }
+        if usesTailcatExperiment {
+            onTailcatPreflightFailure?(error)
+        }
+        connectionStatus = .failed(error.localizedDescription)
+        lastError = error.localizedDescription
+        return false
+    }
+
+    static func isTransientGatewayProbeFailure(_ error: Error) -> Bool {
+        if case let AgentAPIError.server(status, _) = error {
+            return [502, 503, 504].contains(status)
+        }
+        // 已发出的 initialize 超时会携带 outcomeUnknown。只有这条无名探测握手可以重新建立。
+        if case let CodexAppServerConnectionError.outcomeUnknown(method, _, cause) = error {
+            return method == "initialize" && cause == L10n.text("ui.request_timed_out_after_sending")
+        }
+        return ConnectionFailureGuidance.isReachabilityFailure(error)
+    }
+
+    func verifyPreflightCandidate(
+        endpoint: String, route: ActiveConnectionRoute, token: String,
+        timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
+        scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
+        probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
+    ) async throws {
+        let profile = activeConnectionProfile
+        let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
+            ? versionProbe : nil
+        try await StartupConnectionRecovery.attempt(retryWhen: { error in
+            guard retryTransient, scope.canVerify(self),
+                  connectionStatusRevision == snapshot.revision &+ 1,
+                  (error as? URLError)?.code != .notConnectedToInternet else { return false }
+            return Self.isTransientGatewayProbeFailure(error)
+        }) {
+            guard scope.canVerify(self) else { throw CancellationError() }
+            // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
+            async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
+            try await probe(endpoint, token, timeout)
+            let version = try await candidateVersion
+            try Task.checkCancellation()
+            guard scope.canVerify(self) else { throw CancellationError() }
+            if let version, let profile {
+                try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
+            }
+        }
+    }
+
+    @discardableResult
     func testConnection(
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
         affectsConnectionStatus: Bool = true
-    ) async {
+    ) async -> ConnectionTestOutcome {
 #if DEBUG
         if debugLaunchConfiguration.applyStoreScreenshotConnectionState(
             status: &connectionStatus,
             lastError: &lastError
         ) {
-            return
+            return .finished(nil)
         }
 #endif
         let probeSnapshot = captureConnectionProbeSnapshot()
+        let scope = ConnectionProbeScope(self)
+        var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
                 endpoint: endpoint,
                 token: token,
                 route: route,
-                affectsConnectionStatus: affectsConnectionStatus
+                affectsConnectionStatus: affectsConnectionStatus,
+                onReport: { report = $0 }
             )
         } catch {
-            guard affectsConnectionStatus else { return }
-            // 页面切走导致的取消不是连接失败：把探测前的状态放回去，
-            // 不能让设备页显示「连接失败」外加一条「已取消」。
-            if Self.isConnectionProbeCancellation(error) {
-                restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
-                return
+            guard scope.canVerify(self) else { return .cancelled }
+            if CodexAppServerConnection.isExplicitCancellation(error) {
+                if affectsConnectionStatus {
+                    restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                }
+                return .cancelled
             }
-            connectionStatus = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            if affectsConnectionStatus, connectionStatusRevision == probeSnapshot.revision &+ 1 {
+                connectionStatus = .failed(error.localizedDescription)
+                lastError = error.localizedDescription
+            }
         }
+        guard scope.canVerify(self) else { return .cancelled }
+        return .finished(report)
     }
 
     /// 会话 WebSocket 真正连上时调用。这是比探测更强的「已连接」证据，用来覆盖冷启动首个
@@ -120,10 +246,79 @@ extension AppStore {
         lastError = snapshot.lastError
     }
 
+    /// 局域网首次配对可能触发 iOS「本地网络」权限弹窗，第一发 TCP 连接极易立刻失败；
+    /// `/api/pair/claim` 在服务端无状态且幂等，对可重试传输错误做短退避重试后再上报失败。
+    static func claimPairingWithRetry(
+        maxAttempts: Int = 3,
+        retryDelaysNanoseconds: [UInt64] = [400_000_000, 800_000_000],
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        operation: () async throws -> PairingClaimResponse
+    ) async throws -> PairingClaimResponse {
+        let attempts = max(1, maxAttempts)
+        var lastError: Error?
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                guard attempt + 1 < attempts,
+                      ConnectionFailureGuidance.isReachabilityFailure(error) else {
+                    throw error
+                }
+                let delay = attempt < retryDelaysNanoseconds.count ? retryDelaysNanoseconds[attempt] : 0
+                if delay > 0 {
+                    try await sleep(delay)
+                }
+            }
+        }
+        throw lastError ?? URLError(.cannotConnectToHost)
+    }
+
     static func isConnectionProbeCancellation(_ error: Error) -> Bool {
         if Task.isCancelled || error is CancellationError {
             return true
         }
         return (error as? URLError)?.code == .cancelled
+    }
+}
+
+/// 一次短退避仅用于可恢复的首连错误。每次操作自行核对当前电脑与线路的归属。
+@MainActor
+enum StartupConnectionRecovery {
+    static func attempt<T>(retryWhen: (Error) -> Bool, operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        do {
+            return try await operation()
+        } catch {
+            guard !Task.isCancelled, retryWhen(error) else { throw error }
+            try await Task.sleep(for: .milliseconds(300))
+            return try await operation()
+        }
+    }
+}
+
+/// 探测的归属包含临时路由和前后台凭据代次。界面状态变化不改变正在验证的主机身份。
+struct ConnectionProbeScope: Equatable {
+    let host: HostScope
+    let routeGeneration: Int
+    private let credentialGeneration: UInt64
+    private let tokenFingerprint: String?
+
+    @MainActor init(_ store: AppStore) {
+        host = store.activeHostScope
+        routeGeneration = store.connectionGeneration
+        credentialGeneration = store.credentialLifecycleGeneration
+        tokenFingerprint = store.authenticatedCredentialFingerprint
+    }
+
+    @MainActor func canVerify(_ store: AppStore) -> Bool {
+        self == Self(store) && !store.isCredentialMemorySuspended && store.connectionTermination == nil
+    }
+
+    @MainActor func canVerifyAfterRouteChange(_ store: AppStore) -> Bool {
+        let current = Self(store)
+        return host == current.host && credentialGeneration == current.credentialGeneration
+            && tokenFingerprint == current.tokenFingerprint && current.canVerify(store)
     }
 }

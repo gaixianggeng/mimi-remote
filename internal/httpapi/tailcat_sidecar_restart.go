@@ -47,6 +47,19 @@ func (s *tailcatSidecarSupervisor) scheduleRestartLocked(cmd *exec.Cmd) {
 	go s.restartLoop(ctx, cancel, nil)
 }
 
+// ensureRestartLoop 在调用方的启动失败后登记退避重启。只在仍需进程时登记，
+// 已有循环会在结算时重新检查进程，不重复开启。
+func (s *tailcatSidecarSupervisor) ensureRestartLoop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || !s.config.Enabled || s.starting || s.cmd != nil || s.restartCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.restartCancel = cancel
+	go s.restartLoop(ctx, cancel, nil)
+}
+
 // cancelRestartLocked 让等待中的循环退出，也让正在等待就绪的重启立刻放弃，
 // 否则用户关闭和 agentd 退出都要等 operationMu 等满就绪超时。
 func (s *tailcatSidecarSupervisor) cancelRestartLocked() {

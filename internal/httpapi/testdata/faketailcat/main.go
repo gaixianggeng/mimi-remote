@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/gaixianggeng/mimi-remote/internal/config"
 )
 
 func main() {
@@ -31,7 +33,7 @@ func main() {
 	identity, err := os.ReadFile(identityPath)
 	if os.IsNotExist(err) {
 		identity = []byte(newKey())
-		must(os.WriteFile(identityPath, identity, 0o600))
+		must(config.WritePrivateFile(identityPath, identity))
 	} else {
 		must(err)
 	}
@@ -40,12 +42,16 @@ func main() {
 	if failureErr == nil && string(failure) == *relay {
 		os.Exit(1)
 	}
+	// 模拟所有中继暂时不可达，验证回滚后的启动失败仍由退避重启接手。
+	if _, err := os.Stat(filepath.Join(*stateDir, "fail-every-start")); err == nil {
+		os.Exit(1)
+	}
 	// 模拟控制接口迟迟不就绪，验证等待就绪期间可以被取消。
 	if _, err := os.Stat(filepath.Join(*stateDir, "hang-before-ready")); err == nil {
 		select {}
 	}
 	address := "tailcat:test?relay=" + url.QueryEscape(*relay)
-	must(os.WriteFile(filepath.Join(*stateDir, "host.address"), []byte(address), 0o600))
+	must(config.WritePrivateFile(filepath.Join(*stateDir, "host.address"), []byte(address)))
 	var clients []string
 	if raw, err := os.ReadFile(filepath.Join(*stateDir, "clients.json")); err == nil {
 		must(json.Unmarshal(raw, &clients))
@@ -64,7 +70,7 @@ func main() {
 		freeIdentity, err := os.ReadFile(freeIdentityPath)
 		if os.IsNotExist(err) {
 			freeIdentity = []byte(newKey())
-			must(os.WriteFile(freeIdentityPath, freeIdentity, 0o600))
+			must(config.WritePrivateFile(freeIdentityPath, freeIdentity))
 		} else {
 			must(err)
 		}
@@ -96,7 +102,7 @@ func main() {
 			clients = append(clients, body.PublicKey)
 			encoded, err := json.Marshal(clients)
 			must(err)
-			must(os.WriteFile(filepath.Join(*stateDir, "clients.json"), encoded, 0o600))
+			must(config.WritePrivateFile(filepath.Join(*stateDir, "clients.json"), encoded))
 			status["paired_device_count"] = len(clients)
 		case "/shutdown":
 			time.AfterFunc(10*time.Millisecond, func() { os.Exit(0) })

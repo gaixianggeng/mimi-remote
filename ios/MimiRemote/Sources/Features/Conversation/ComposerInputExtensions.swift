@@ -226,7 +226,8 @@ enum ComposerTextLayoutPolicy {
         fontLineHeight: CGFloat
     ) -> CGFloat {
         guard isPhone else {
-            return usesCompactMetrics ? 72 : 92
+            // 平板先为两到三行文字留出空间，长草稿继续跟随 TextKit 增高。
+            return max(usesCompactMetrics ? 56 : 64, ceil(fontLineHeight) + 8)
         }
         // 36pt 只承载一行正文；外围卡片 padding 继续提供可点击余量。
         // 大字号按真实行高增长，避免 Dynamic Type 首行被裁切。
@@ -265,6 +266,7 @@ struct ComposerToolbarControlLabel: View {
     let accessibilityLabel: String
     var usesPhoneStyle = false
     var usesCondensedTitle = false
+    var fallbackTitle: String?
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -281,31 +283,33 @@ struct ComposerToolbarControlLabel: View {
                         themeStore.uiFont(size: 17, weight: .medium)
                     )
             }
-            if let title {
-                Text(title)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: titleMaxWidth, alignment: .leading)
-            }
-            if let trailingSystemImage {
-                Image(systemName: trailingSystemImage)
-                    .font(themeStore.uiFont(size: 13, weight: .bold))
-                    .accessibilityHidden(true)
+            if let title, let fallbackTitle {
+                // 让箭头始终贴着文字。短名被选中时，多余宽度留在按钮外侧。
+                ViewThatFits(in: .horizontal) {
+                    labelWithIndicator(title).fixedSize()
+                    labelWithIndicator(fallbackTitle)
+                }
+                .frame(maxWidth: titleMaxWidth.map { $0 + 20 }, alignment: .leading)
+            } else {
+                if let title {
+                    Text(title)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: titleMaxWidth, alignment: .leading)
+                }
+                indicator
             }
         }
         .font(
-            usesPhoneStyle && usesCondensedTitle
-                ? themeStore.uiFont(size: 15, weight: .medium)
-                : themeStore.uiFont(
-                    usesPhoneStyle ? .body : .caption,
-                    weight: usesPhoneStyle ? .medium : .semibold
-                )
+            usesPhoneStyle && !usesCondensedTitle
+                ? themeStore.uiFont(.body, weight: .medium)
+                : themeStore.uiFont(size: usesPhoneStyle ? 15 : ConversationMetrics.metadataSize, weight: .medium)
         )
         .foregroundStyle(foreground)
         .frame(height: 44)
         .padding(
             .horizontal,
-            title == nil ? 0 : (usesPhoneStyle ? (usesCondensedTitle ? 12 : 14) : 12)
+            title == nil ? 0 : (usesPhoneStyle ? (usesCondensedTitle ? 12 : 14) : 8)
         )
         .frame(minWidth: 44)
         .background {
@@ -318,6 +322,22 @@ struct ComposerToolbarControlLabel: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private func labelWithIndicator(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Text(text).lineLimit(1)
+            indicator
+        }
+    }
+
+    @ViewBuilder
+    private var indicator: some View {
+        if let trailingSystemImage {
+            Image(systemName: trailingSystemImage)
+                .font(themeStore.uiFont(size: 12, weight: .semibold))
+                .accessibilityHidden(true)
+        }
+    }
+
     /// 品牌紫只表达选中/运行状态；普通输入控件保持中性，降低底部工具区的视觉噪声。
     ///
     /// 键帽底色去掉之后，iPhone 上唯一的纯文字控件（模型标签）如果继续用正文墨色，
@@ -325,7 +345,7 @@ struct ComposerToolbarControlLabel: View {
     /// 模型名表达的是"当前用什么"这一上下文，不是与发送并列的动作，压到次级灰；
     /// 图标按钮本身是动作，保持正文墨色。
     private func restingForeground(tokens: ThemeTokens) -> Color {
-        guard usesPhoneStyle else { return tokens.primaryText }
+        guard usesPhoneStyle else { return title == nil ? tokens.primaryText : tokens.conversationSecondaryText }
         return usesCondensedTitle ? tokens.conversationSecondaryText : tokens.conversationPrimaryText
     }
 }
@@ -353,12 +373,14 @@ struct CompactComposerToolbarShell: View {
 /// 不再用一整块胶囊把两个不同动作粘在一起。
 struct CompactComposerToolControlsShell: View {
     let optionsControl: AnyView
-    let microphoneControl: AnyView
+    let microphoneControl: AnyView?
 
     var body: some View {
         HStack(spacing: 6) {
             optionsControl
-            microphoneControl
+            if let microphoneControl {
+                microphoneControl
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -372,6 +394,7 @@ struct CompactComposerLeadingControlsShell: View {
     let deliveryControl: AnyView?
 
     var body: some View {
+        // 窄屏只允许模型名让位，两端的操作保持完整命中区。
         HStack(spacing: 6) {
             addControl
             modelControl
@@ -379,12 +402,184 @@ struct CompactComposerLeadingControlsShell: View {
                 deliveryControl
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+enum PhoneComposerTrailingAction: Equatable {
+    case voice
+    case send
+    case stop
+}
+
+enum PhoneComposerPresentation {
+    static var verticalInset: CGFloat {
+        (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
+    }
+
+    static func collapsedHeight(lineHeight: CGFloat) -> CGFloat {
+        max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
+    }
+
+    static func showsSingleLine(
+        keyboardVisible: Bool?, isEditing: Bool, isComposing: Bool, draft: ComposerState,
+        requiresAttention: Bool = false
+    ) -> Bool {
+        // 等系统移开软键盘，也等 TextKit 完成失焦和输入法提交，再收起空输入框。
+        !requiresAttention && keyboardVisible == false && !isEditing && !isComposing
+            && draft.draft.isEmpty && draft.attachments.isEmpty && !draft.voiceDraftNeedsReview
+    }
+
+    /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
+    static func trailingAction(
+        canSubmitDraft: Bool,
+        isStopPrimaryAction: Bool
+    ) -> PhoneComposerTrailingAction {
+        if isStopPrimaryAction {
+            return .stop
+        }
+        return canSubmitDraft ? .send : .voice
+    }
+
+    /// iPhone 常规输入态在占位符里带出当前工作区名，减少多工作区并行时的发错风险。
+    static func contextualPlaceholder(
+        defaultPlaceholder: String,
+        targetName: String?,
+        usesContextualPrompt: Bool
+    ) -> String {
+        guard usesContextualPrompt,
+              let trimmed = targetName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return defaultPlaceholder
+        }
+        return L10n.format("ui.ask_context_value", trimmed)
     }
 }
 
 // ComposerView 的输入、语音和附件动作集中在这里；状态仍由主 View 持有，避免新增镜像 ViewModel。
 extension ComposerView {
+    var resolvedComposerPlaceholderText: String {
+        let isDefaultInputMode = !composerState.isGoalModeSelected
+            && !(composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected)
+            && !canChooseRunningFollowUpDelivery
+            && sessionStore.selectedThreadGoal == nil
+        let sessionProject = sessionStore.selectedSession?.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetName = (sessionProject?.isEmpty == false ? sessionProject : nil)
+            ?? sessionStore.selectedProject?.name
+        return PhoneComposerPresentation.contextualPlaceholder(
+            defaultPlaceholder: composerPlaceholderText,
+            targetName: targetName,
+            usesContextualPrompt: phoneKeyboardVisible != nil && isDefaultInputMode
+        )
+    }
+    func handlePhoneDetailActiveChange(_ isActive: Bool) {
+        if isActive {
+            sessionStore.activeComposerInstanceID = composerInstanceID
+            return
+        }
+        if sessionStore.activeComposerInstanceID == composerInstanceID {
+            sessionStore.activeComposerInstanceID = nil
+        }
+        isComposerTextEditing = false
+        synchronizeComposerTextBeforeDraftScopeChange()
+        sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
+    }
+
+    var collapsedPhoneCardHeight: CGFloat {
+        PhoneComposerPresentation.collapsedHeight(lineHeight: composerUIFont.lineHeight)
+    }
+
+    var singleLinePhoneEditorHeight: CGFloat {
+        collapsedPhoneCardHeight - 2 * PhoneComposerPresentation.verticalInset
+    }
+
+    var phoneTrailingAction: PhoneComposerTrailingAction {
+        PhoneComposerPresentation.trailingAction(
+            canSubmitDraft: canSubmitDraft,
+            isStopPrimaryAction: primaryComposerAction == .stopCurrentReply
+        )
+    }
+
+    var phoneTrailingActionControl: some View {
+        let action = phoneTrailingAction
+        return ZStack {
+            switch action {
+            case .voice:
+                microphoneControlBox()
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            case .send, .stop:
+                submitControlBox()
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : composerMotionAnimation, value: action)
+    }
+
+    func integratedPhoneComposerCard(tokens: ThemeTokens) -> some View {
+        let singleLine = PhoneComposerPresentation.showsSingleLine(
+            keyboardVisible: phoneKeyboardVisible,
+            isEditing: isComposerTextEditing,
+            isComposing: isComposerTextComposing,
+            draft: composerState,
+            requiresAttention: phoneComposerNeedsAttention
+        )
+        let shape = RoundedRectangle(
+            cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
+            style: .continuous
+        )
+
+        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
+            if !singleLine {
+                // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
+                composerStatusHeaderBox()
+                    .transition(.opacity)
+            }
+            HStack(spacing: 2) {
+                if singleLine {
+                    Color.clear.frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+                }
+                // 编辑器始终留在同一位置，展开时只改变外壳和旁边的控件。
+                integratedPhoneEditorBox(tokens: tokens, singleLine: singleLine)
+                if singleLine {
+                    phoneTrailingActionBox()
+                        .transition(.opacity)
+                }
+            }
+            if !singleLine {
+                compactPrimaryComposerToolbar(
+                    showsModelTitle: compactToolbarShowsModelTitle,
+                    includesAddContent: false,
+                    usesIntegratedPhoneLayout: true
+                )
+                .transition(.opacity)
+            }
+        }
+        // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
+        // 单行胶囊态给「+」叠加柔和圆形底衬，明确左侧触控锚点而不改变展开态工具栏一致性。
+        .overlay(alignment: singleLine ? .leading : .bottomLeading) {
+            addContentControlBox()
+                .background {
+                    Circle()
+                        .fill(colorScheme == .light ? Color.black.opacity(0.055) : Color.white.opacity(0.10))
+                        .frame(width: 34, height: 34)
+                        .opacity(singleLine ? 1 : 0)
+                        .allowsHitTesting(false)
+                }
+        }
+        .padding(.horizontal, singleLine ? 6 : 8)
+        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : ConversationMetrics.composerSpacing)
+        .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
+        .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
+        .tint(tokens.accent)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.size.height
+        } action: { height in
+            if height > 0, abs(measuredPhoneComposerCardHeight - height) > 0.5 {
+                measuredPhoneComposerCardHeight = height
+            }
+        }
+        .animation(reduceMotion ? nil : composerMotionAnimation, value: singleLine)
+    }
+
     @ViewBuilder
     var addContentButton: some View {
         ZStack {
@@ -406,6 +601,9 @@ extension ComposerView {
         // Popover 必须挂在不会参与按压缩放的固定锚点上；否则系统可能在 spring
         // 回弹途中读取 source rect，让箭头与“+”入口出现瞬时偏移。
         .frame(width: 44, height: 44)
+        #if DEBUG
+        .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
+        #endif
         .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
             AddContentPanel(
                 skillShortcuts: enabledSkillShortcuts,
@@ -422,6 +620,7 @@ extension ComposerView {
                     for: composerRuntimeProvider
                 ),
                 showsCameraAction: showsCameraAttachmentAction,
+                usesFloatingGlass: composerUsesFloatingGlassSurface,
                 selectedSkillPaths: selectedSkillPaths,
                 onPickFile: {
                     presentFileImporter()
@@ -458,10 +657,14 @@ extension ComposerView {
                 }
             )
             .environmentObject(themeStore)
+            .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
             .onDisappear {
                 consumePendingAddContentAction()
             }
-            .presentationCompactAdaptation(horizontal: .popover, vertical: .sheet)
+            .presentationCompactAdaptation(
+                horizontal: dynamicTypeSize.isAccessibilitySize ? .sheet : .popover,
+                vertical: .sheet
+            )
         }
     }
 
@@ -473,53 +676,45 @@ extension ComposerView {
 #endif
     }
 
-    // 悬浮控件底衬：与 composerContainerBackground 同源，只是换成胶囊轮廓，
-    // 保证语音状态与底部输入面板属于同一层材质语言。
+    // 悬浮控件底衬：与全局悬浮 chrome 同源，采用透明玻璃胶囊材质，
+    // 保证语音状态与底部输入面板、顶栏悬浮控件属于同一套视觉语言。
     @ViewBuilder
     func composerFloatingControlBackground(tokens: ThemeTokens) -> some View {
-        let shape = Capsule(style: .continuous)
-        if reduceTransparency {
-            shape.fill(tokens.elevatedSurface)
-        } else {
-            shape
-                .fill(WorkbenchMaterial.surface)
-                .overlay {
-                    shape.fill(tokens.elevatedSurface.opacity(colorScheme == .light ? 0.58 : 0.46))
-                }
+        WorkbenchChromeMaterial(shape: Capsule(style: .continuous), tokens: tokens)
+    }
+
+    var composerContextControlsRow: some View {
+        // 先用真实内容宽度参与工具栏排版。只有独占一行也放不下时才滚动，
+        // 正常手势不经过 UIScrollView 的 delaysContentTouches（gh-408）。
+        ViewThatFits(in: .horizontal) {
+            composerContextControls.fixedSize()
+            ScrollView(.horizontal) {
+                composerContextControls
+            }
+            .scrollIndicators(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    // 宽屏设备直接平铺发送上下文。横向滚动只为大字号与极窄分屏兜底，
-    // 不改变“无需先点开开关即可操作”的默认形态。
-    var composerContextControlsRow: some View {
-        HStack(spacing: 8) {
-            // 放得下就不套 ScrollView。UIScrollView 默认 delaysContentTouches，会把
-            // 权限菜单与 Skill 的触摸按下推迟约 150ms，而系统菜单又要等抬手才呈现，
-            // 于是权限入口每次点击都比同排的模型、选项按钮慢一拍（gh-408）。
-            // 只有内容确实溢出（辅助功能字号、极窄分屏）时才退回横向滚动。
-            ViewThatFits(in: .horizontal) {
-                composerContextControls
-                ScrollView(.horizontal) {
-                    composerContextControls
-                }
-                .scrollIndicators(.hidden)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func composerDisclosure(expanded: Bool) -> some View {
+        Image(systemName: expanded ? "chevron.compact.down" : "chevron.compact.up")
+            .font(themeStore.uiFont(size: 20, weight: .medium))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+            .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+            .accessibilityHidden(true)
+    }
 
-            if canCollapseIPadComposer {
-                Button(action: collapseIPadComposer) {
-                    Image(systemName: "chevron.down")
-                        .font(themeStore.uiFont(.caption, weight: .bold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                        .accessibilityHidden(true)
-                }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(L10n.text("ui.collapse_input_box"))
-                .accessibilityIdentifier("composer.collapse")
+    @ViewBuilder
+    var collapseComposerButton: some View {
+        if canCollapseIPadComposer {
+            Button(action: collapseIPadComposer) {
+                composerDisclosure(expanded: true)
             }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(L10n.text("ui.collapse_input_box"))
+            .accessibilityIdentifier("composer.collapse")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var composerContextControls: some View {
@@ -533,39 +728,22 @@ extension ComposerView {
         }
     }
 
-    /// iPad 收起态是独立的一行卡片，不保留 iPad 完整 Composer 的工具栏。
-    /// 附件条位于外层 `body`，因此这里仅替换输入卡本身，不会清理附件状态。
+    /// 整行均可展开。使用与展开态相同的正文起点、箭头尺寸和颜色。
     func collapsedIPadComposerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-
-        return Button(action: expandIPadComposer) {
-            HStack(spacing: 8) {
+        Button(action: expandIPadComposer) {
+            HStack(spacing: ConversationMetrics.composerSpacing) {
                 Text(collapsedComposerText)
-                    .font(themeStore.uiFont(.body))
-                    .foregroundStyle(composerState.draft.isEmpty ? tokens.tertiaryText : tokens.primaryText)
+                    .font(themeStore.uiFont(size: typography.bodySize))
+                    .foregroundStyle(composerState.draft.isEmpty ? tokens.conversationTertiaryText : tokens.conversationPrimaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                Image(systemName: "chevron.up")
-                    .font(themeStore.uiFont(.caption2, weight: .bold))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .accessibilityHidden(true)
+                    .padding(.leading, 8)
+                composerDisclosure(expanded: false)
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .padding(8)
-        .frame(maxWidth: .infinity)
-        .background {
-            composerContainerBackground(shape: shape, tokens: tokens)
-        }
-        .overlay {
-            shape.strokeBorder(composerCardBorderColor(tokens), lineWidth: composerCardBorderWidth)
-        }
-        .tint(tokens.accent)
         .accessibilityLabel(L10n.text("ui.expand_input_box"))
         .accessibilityValue(collapsedComposerText)
         .accessibilityIdentifier("composer.expand")
@@ -577,6 +755,10 @@ extension ComposerView {
 
     var usesNarrowComposerLayout: Bool {
         composerTier == .narrow
+    }
+
+    var usesIntegratedPhoneComposer: Bool {
+        phoneKeyboardVisible != nil && usesNarrowComposerLayout
     }
 
     var isIPadComposer: Bool {
@@ -646,6 +828,11 @@ extension ComposerView {
         composerTextSubmitBridge.resetTextAfterSubmit(to: composerState.draft)
         measuredComposerTextHeight = 0
         activeSkillQuery = nil
+        if phoneKeyboardVisible != nil {
+            // iPhone 集成底栏发送后立刻收起键盘并收回单行胶囊。
+            composerTextSubmitBridge.resignFirstResponder()
+            isComposerTextEditing = false
+        }
     }
 
     @ViewBuilder
@@ -663,7 +850,8 @@ extension ComposerView {
 
     @ViewBuilder
     func attachmentChip(_ item: CodexAppServerUserInput, index: Int) -> some View {
-        if case .skill(let name, let path) = item {
+        switch item {
+        case .skill(let name, let path):
             let capability = enabledSkillShortcuts.first { $0.path == path || $0.name == name }
             SkillAttachmentToken(
                 metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
@@ -671,7 +859,27 @@ extension ComposerView {
                 onRemove: { removeAttachment(item, at: index) }
             )
             .environmentObject(themeStore)
-        } else {
+        case .image(let url, _):
+            ComposerImageAttachmentThumbnail(
+                id: item.id,
+                source: .dataURL(url),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .localImage(let path, _):
+            ComposerImageAttachmentThumbnail(
+                id: item.id,
+                source: .localPath(path),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        default:
             HStack(spacing: 6) {
                 Button {
                     previewAttachment(item, at: index)
@@ -798,17 +1006,36 @@ extension ComposerView {
 
     @ViewBuilder
     var pendingApprovalAction: some View {
-        if !sessionStore.isSelectedSessionObserving,
-           let session = sessionStore.selectedSession,
-           let approval = session.pendingApproval {
-            PendingApprovalActionCard(
-                approval: approval,
-                runtimePresentation: SessionRuntimePresentation(session: session),
-                isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
-                onDecision: { decision in
-                    sessionStore.decideApproval(approval, decision: decision)
-                }
-            )
+        if let session = sessionStore.selectedSession {
+            let approvalMaximumHeight = phoneConversationAvailableHeight.map { availableHeight in
+                PhoneApprovalCardLayout.maximumCardHeight(
+                    availableDetailHeight: availableHeight,
+                    measuredComposerHeight: measuredPhoneComposerCardHeight > 0
+                        ? measuredPhoneComposerCardHeight
+                        : collapsedPhoneCardHeight,
+                    keyboardVisible: phoneKeyboardVisible == true
+                )
+            }
+            let mainApproval = session.pendingApproval.flatMap { approval -> ApprovalSummary? in
+                let owner = approval.owningSessionID ?? session.id
+                return owner == session.id ? approval : nil
+            }
+            // Keep the observer mounted, but do not add an empty stack to the
+            // composer: even a zero-height row reserves inter-item spacing.
+            if !sessionStore.isSelectedSessionObserving, let approval = mainApproval {
+                PendingApprovalActionCard(
+                    approval: approval,
+                    runtimePresentation: SessionRuntimePresentation(session: session),
+                    isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
+                    onDecision: { decision in
+                        sessionStore.decideApproval(approval, decision: decision)
+                    }
+                )
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                .accessibilityIdentifier("approval.mainSessionCard")
+            }
+            SubagentApprovalCards(parent: session.id, contextStore: sessionStore.contextStore)
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
         }
     }
 
@@ -818,6 +1045,10 @@ extension ComposerView {
            let session = sessionStore.selectedSession,
            let request = session.pendingUserInput {
             let runtimePresentation = SessionRuntimePresentation(session: session)
+            if let member = request.sourceMemberID {
+                MemberQuestionAttribution(parent: session.id, member: member)
+                    .environmentObject(sessionStore.contextStore)
+            }
             if usesNarrowComposerLayout {
                 PendingUserInputResumeButton(
                     request: request,
@@ -830,7 +1061,7 @@ extension ComposerView {
                     request: request,
                     runtimePresentation: runtimePresentation,
                     isSubmitting: sessionStore.isUserInputResponsePending(request),
-                    draft: pendingUserInputDraftBinding,
+                    draft: pendingUserInputDraftBinding(for: request),
                     onSubmit: { answers in
                         sessionStore.respondToUserInput(request, answers: answers)
                     }
@@ -850,10 +1081,13 @@ extension ComposerView {
         )
     }
 
-    var pendingUserInputDraftBinding: Binding<PendingUserInputDraft> {
-        Binding(
-            get: { pendingUserInputFormState.draft },
+    func pendingUserInputDraftBinding(for request: AgentUserInputRequest) -> Binding<PendingUserInputDraft> {
+        let id = PendingUserInputPresentation.id(for: request)
+        return Binding(
+            get: { pendingUserInputFormState.activePresentationID == id ? pendingUserInputFormState.draft : .init() },
             set: { draft in
+                guard pendingUserInputFormState.activePresentationID == id,
+                      sessionStore.selectedSession?.pendingUserInput == request else { return }
                 pendingUserInputFormState.draft = draft
                 persistPendingUserInputFormState()
             }
@@ -900,15 +1134,15 @@ extension ComposerView {
         guard presentation.id == current.requestPresentationID else {
             return
         }
-        pendingUserInputFormState.activate(presentation.id)
+        presentedPendingUserInput = pendingUserInputFormState.synchronize(
+            presentation, narrow: usesNarrowComposerLayout, presented: presentedPendingUserInput
+        )
         persistPendingUserInputFormState()
-        if usesNarrowComposerLayout {
-            presentedPendingUserInput = presentation
-        }
     }
 
     func presentPendingUserInputSheet(_ request: AgentUserInputRequest) {
-        guard let session = sessionStore.selectedSession else {
+        guard let session = sessionStore.selectedSession, session.pendingUserInput == request,
+              !sessionStore.isSelectedSessionObserving else {
             return
         }
         let presentation = PendingUserInputPresentation(
@@ -1042,7 +1276,9 @@ extension ComposerView {
 
     var permissionTint: Color {
         if composerState.turnOptions.preservesThreadPermissionSettings {
-            guard let activeProfileID = activePermissionProfile?.id else { return .secondary }
+            guard let activeProfileID = activePermissionProfile?.id else {
+                return themeStore.tokens(for: colorScheme).conversationSecondaryText
+            }
             guard let mode = ComposerPermissionMode(builtInPermissionProfileID: activeProfileID) else {
                 return themeStore.tokens(for: colorScheme).accent
             }
@@ -1057,12 +1293,19 @@ extension ComposerView {
         switch mode {
         case .requestApproval:
             return themeStore.tokens(for: colorScheme).accent
+        case .acceptEdits:
+            return themeStore.tokens(for: colorScheme).accent
         case .readOnly:
             return .secondary
         case .autoApprove:
             return themeStore.tokens(for: colorScheme).success
         case .fullAccess:
-            return .red
+            // 宽档卡片在 GlassEffectContainer 里。系统 `.red` 在离屏快照会收成黑色，
+            // 实机仍是红。这里用旧基线已经录到的 sRGB。iPhone 集成底栏继续用系统红。
+            if phoneKeyboardVisible != nil {
+                return .red
+            }
+            return Color(.sRGB, red: 1, green: 66.0 / 255.0, blue: 69.0 / 255.0, opacity: 1)
         }
     }
 
@@ -1071,11 +1314,12 @@ extension ComposerView {
     }
 
     var composerMinHeight: CGFloat {
-        ComposerTextLayoutPolicy.minimumHeight(
+        let minimum = ComposerTextLayoutPolicy.minimumHeight(
             isPhone: usesNarrowComposerLayout,
             usesCompactMetrics: usesCompactComposerMetrics,
             fontLineHeight: composerUIFont.lineHeight
         )
+        return usesIntegratedPhoneComposer ? max(ConversationMetrics.hitTarget, minimum) : minimum
     }
 
     var composerMaxHeight: CGFloat {
@@ -1104,11 +1348,11 @@ extension ComposerView {
     }
 
     var composerCardSpacing: CGFloat {
-        12
+        ConversationMetrics.composerSpacing
     }
 
     var composerUIFont: UIFont {
-        let size = themeStore.scaledFontSize(17)
+        let size = themeStore.scaledFontSize(typography.bodySize)
         let base = UIFont.systemFont(ofSize: size)
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {
@@ -1426,7 +1670,7 @@ extension ComposerView {
     }
 
     func userFacingVoiceTranscriptionError(_ error: Error, recording: VoiceRecordingResult? = nil) -> String {
-        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        var message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             return L10n.text("ui.voice_transcription_failed_please_try_again_later")
         }
@@ -1445,7 +1689,41 @@ extension ComposerView {
         if Self.isTimeoutVoiceErrorMessage(message) {
             return L10n.text("ui.the_speech_transcription_request_timed_out_please_try")
         }
+        if let urlError = error as? URLError {
+            let failure = UserFacingError(urlError)
+            switch failure.category {
+            case .offline:
+                // 转写需要用户主动重试，沿用提示恢复网络后再试的文案。
+                message = L10n.text("ui.connection_diagnosis_no_network")
+            case .hostUnreachable, .connectionLost:
+                message = failure.message
+            default:
+                break
+            }
+        } else if case AgentAPIError.server(_, let serverMessage) = error,
+                  let readable = Self.readableVoiceTranscriptionServerMessage(serverMessage) {
+            message = readable
+        } else {
+            // 协议包装、HTTP 状态和解码细节只留给诊断；输入框复用统一的错误分类文案。
+            message = UserFacingError(error).message
+        }
         return L10n.format("ui.speech_transcription_failed", message)
+    }
+
+    nonisolated static func readableVoiceTranscriptionServerMessage(_ rawMessage: String) -> String? {
+        let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message == "Codex 在 Mimi 中已关闭，语音转写不可用" {
+            return L10n.text("ui.voice_transcription_codex_disabled")
+        }
+        if message.hasPrefix("未找到 Codex 登录态，") {
+            return L10n.text("ui.voice_transcription_codex_login_missing")
+        }
+        // 电脑端的登录指引是中文，按已知原因提供当前语言的操作提示，避免把普通上游错误也当作登录失败。
+        if message.hasPrefix("Codex 登录态已过期，") || message.hasPrefix("Codex 登录态已失效，")
+            || message.hasPrefix("Codex 登录态缺少 access_token，") || message.hasPrefix("当前 Codex 不是 ChatGPT 登录模式，") {
+            return L10n.text("ui.voice_transcription_codex_sign_in")
+        }
+        return nil
     }
 
     nonisolated static func isRetryableVoiceTranscriptionError(_ error: Error) -> Bool {
@@ -1580,420 +1858,84 @@ extension ComposerView {
         pendingAddContentAction = .files(targetScope: targetScope)
         showsAddContentPanel = false
     }
-
-    @MainActor
-    func consumePendingAddContentAction() {
-        guard let action = pendingAddContentAction,
-              photoLibraryPickerRequest == nil,
-              cameraAttachmentPickerRequest == nil,
-              cameraAttachmentAccessIssue == nil,
-              !fileImporterPresentation.isPresented,
-              !isRequestingCameraAuthorization
-        else {
-            return
-        }
-        pendingAddContentAction = nil
-        switch action {
-        case .camera(let targetScope):
-            beginCameraAttachmentCapture(for: targetScope)
-        case .photos(let targetScope, let selectionLimit):
-            photoLibraryPickerRequest = PhotoLibraryPickerRequest(
-                selectionLimit: selectionLimit,
-                targetScope: targetScope
-            )
-        case .files(let targetScope):
-            Task {
-                let decision = await sessionStore.appStore.refreshCapabilityNegotiationForCurrentHost(
-                    capability: "file_upload_v1"
-                )
-                guard !Task.isCancelled else {
-                    return
-                }
-                guard let capabilityLease = sessionStore.appStore.capabilityLease(
-                    for: "file_upload_v1"
-                ) else {
-                    attachmentErrorMessage = MobileFileUploadError(decision: decision).localizedDescription
-                    return
-                }
-                fileImporterPresentation.present(
-                    FileImporterRequest(
-                        targetScope: targetScope,
-                        capabilityLease: capabilityLease
-                    )
-                )
-            }
-        }
-    }
-
-    @MainActor
-    func beginCameraAttachmentCapture(for targetScope: ComposerDraftScopeKey) {
-        guard targetScope != .none,
-              remainingImageAttachmentCapacity(for: targetScope) > 0
-        else {
-            attachmentErrorMessage = targetScope == .none
-                ? L10n.text("ui.select_a_workspace_before_adding_files")
-                : L10n.format("ui.at_most_images_can_be_added_to_each", Self.maximumImageAttachmentCount)
-            return
-        }
-
-        switch CameraAttachmentAccess.currentAvailability {
-        case .ready:
-            cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(targetScope: targetScope)
-        case .needsAuthorization:
-            requestCameraAttachmentAuthorization(for: targetScope)
-        case .denied:
-            cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                kind: .denied,
-                targetScope: targetScope
-            )
-        case .restricted:
-            cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                kind: .restricted,
-                targetScope: targetScope
-            )
-        case .unavailable:
-            cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                kind: .unavailable,
-                targetScope: targetScope
-            )
-        }
-    }
-
-    @MainActor
-    func requestCameraAttachmentAuthorization(for targetScope: ComposerDraftScopeKey) {
-        guard !isRequestingCameraAuthorization else {
-            return
-        }
-        isRequestingCameraAuthorization = true
-
-        Task { @MainActor in
-            _ = await CameraAttachmentAccess.requestAccess()
-            // TCC 的回调会早于权限弹窗完全退场；等待系统过渡结束后再呈现全屏相机。
-            try? await Task.sleep(for: .milliseconds(550))
-            isRequestingCameraAuthorization = false
-
-            guard photoLibraryPickerRequest == nil,
-                  cameraAttachmentPickerRequest == nil,
-                  cameraAttachmentAccessIssue == nil,
-                  !fileImporterPresentation.isPresented
-            else {
-                return
-            }
-
-            switch CameraAttachmentAccess.currentAvailability {
-            case .ready:
-                cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(targetScope: targetScope)
-            case .denied, .needsAuthorization:
-                cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                    kind: .denied,
-                    targetScope: targetScope
-                )
-            case .restricted:
-                cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                    kind: .restricted,
-                    targetScope: targetScope
-                )
-            case .unavailable:
-                cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
-                    kind: .unavailable,
-                    targetScope: targetScope
-                )
-            }
-        }
-    }
-
-    @MainActor
-    func handleCameraAttachmentCapture(
-        _ result: Result<Data?, Error>,
-        targetScope: ComposerDraftScopeKey
-    ) {
-        cameraAttachmentPickerRequest = nil
-
-        switch result {
-        case .success(nil):
-            return
-        case .failure(let error):
-            attachmentErrorMessage = userFacingAttachmentError(error)
-        case .success(.some(let data)):
-            Task {
-                do {
-                    let prepared = try await Task.detached(priority: .userInitiated) {
-                        try ImageAttachmentEncoder.prepare(data)
-                    }.value
-                    let input = CodexAppServerUserInput.image(url: prepared.dataURL, detail: .auto)
-                    let addedCount = addPreparedImageAttachments([input], to: targetScope)
-                    updateBatchAttachmentNotice(
-                        addedCount: addedCount,
-                        failedCount: 0,
-                        skippedCount: max(0, 1 - addedCount),
-                        firstError: nil
-                    )
-                } catch {
-                    attachmentErrorMessage = userFacingAttachmentError(error)
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func choosePhotosAfterCameraIssue(_ issue: CameraAttachmentAccessIssue) {
-        cameraAttachmentAccessIssue = nil
-
-        Task { @MainActor in
-            // confirmationDialog 仍在执行关闭动画；稍后再交给 PHPicker，避免 presenter 冲突。
-            try? await Task.sleep(for: .milliseconds(350))
-            guard photoLibraryPickerRequest == nil,
-                  cameraAttachmentPickerRequest == nil,
-                  !fileImporterPresentation.isPresented
-            else {
-                return
-            }
-
-            let availableCount = remainingImageAttachmentCapacity(for: issue.targetScope)
-            guard issue.targetScope != .none, availableCount > 0 else {
-                attachmentErrorMessage = issue.targetScope == .none
-                    ? L10n.text("ui.select_a_workspace_before_adding_files")
-                    : L10n.format("ui.at_most_images_can_be_added_to_each", Self.maximumImageAttachmentCount)
-                return
-            }
-            photoLibraryPickerRequest = PhotoLibraryPickerRequest(
-                selectionLimit: availableCount,
-                targetScope: issue.targetScope
-            )
-        }
-    }
-
-    @MainActor
-    func openCameraPrivacySettings() {
-        guard let url = URL(string: UIApplication.openSettingsURLString) else {
-            return
-        }
-        UIApplication.shared.open(url)
-    }
-
-    func handleSelectedFile(
-        _ result: Result<[URL], Error>,
-        request: FileImporterRequest
-    ) {
-        switch result {
-        case .failure(let error):
-            let nsError = error as NSError
-            guard nsError.code != NSUserCancelledError else {
-                return
-            }
-            attachmentErrorMessage = error.localizedDescription
-        case .success(let urls):
-            guard sessionStore.appStore.isCurrentCapabilityLease(request.capabilityLease) else {
-                attachmentErrorMessage = MobileFileUploadError.hostChanged.localizedDescription
-                return
-            }
-            guard let url = urls.first else {
-                return
-            }
-            guard FileAttachmentPreparer.isSupportedFilename(url.lastPathComponent) else {
-                attachmentErrorMessage = L10n.text("ui.only_pdf_text_and_source_files_are_supported")
-                return
-            }
-            attachmentErrorMessage = nil
-            sessionStore.fileUploadStore.start(
-                selectedURL: url,
-                targetScope: request.targetScope,
-                endpoint: sessionStore.appStore.connectionEndpoint,
-                token: sessionStore.appStore.token
-            ) { [weak sessionStore] attachment, scope in
-                sessionStore?.storeCompletedFileUpload(attachment, for: scope)
-            }
-        }
-    }
-
-    func hasFileAttachment(for scope: ComposerDraftScopeKey) -> Bool {
-        func containsFile(_ attachments: [CodexAppServerUserInput]) -> Bool {
-            attachments.contains { input in
-                if case .uploadedFile = input {
-                    return true
-                }
-                return false
-            }
-        }
-        // 上传完成时 SessionStore 会先写稳定草稿，再发布 completion 给当前 View。
-        // 同时检查两处可关闭这一个发布帧内再次选择第二个文件的竞态。
-        if scope == activeComposerDraftScope, containsFile(composerState.attachments) {
-            return true
-        }
-        return containsFile(sessionStore.composerDraft(for: scope).attachments)
-    }
-
-    func loadPhotoAttachments(
-        _ results: [PHPickerResult],
-        targetScope: ComposerDraftScopeKey
-    ) {
-        let availableCount = remainingImageAttachmentCapacity(for: targetScope)
-        let selectedResults = Array(results.prefix(availableCount))
-        let skippedCount = max(0, results.count - selectedResults.count)
-        guard !selectedResults.isEmpty else {
-            attachmentErrorMessage = L10n.format("ui.at_most_images_can_be_added_to_each", Self.maximumImageAttachmentCount)
-            return
-        }
-
-        Task {
-            var preparedInputs: [CodexAppServerUserInput] = []
-            var failedCount = 0
-            var firstError: Error?
-
-            // 串行读取和下采样，避免多张 iPad 截图同时完整解码造成瞬时内存峰值。
-            for result in selectedResults {
-                do {
-                    let data = try await Self.loadImageData(from: result.itemProvider)
-                    let prepared = try await Task.detached(priority: .userInitiated) {
-                        try ImageAttachmentEncoder.prepare(data)
-                    }.value
-                    preparedInputs.append(.image(url: prepared.dataURL, detail: .auto))
-                } catch {
-                    failedCount += 1
-                    firstError = firstError ?? error
-                }
-            }
-
-            let addedCount = addPreparedImageAttachments(preparedInputs, to: targetScope)
-            updateBatchAttachmentNotice(
-                addedCount: addedCount,
-                failedCount: failedCount,
-                skippedCount: skippedCount + max(0, preparedInputs.count - addedCount),
-                firstError: firstError
-            )
-        }
-    }
-
-    static func loadImageData(from provider: NSItemProvider) async throws -> Data {
-        guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
-            throw PhotoLibraryPickerError.unsupportedImage
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, error in
-                if let data {
-                    continuation.resume(returning: data)
-                } else if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(throwing: PhotoLibraryPickerError.unreadableImage)
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func addPreparedImageAttachments(
-        _ inputs: [CodexAppServerUserInput],
-        to targetScope: ComposerDraftScopeKey
-    ) -> Int {
-        guard targetScope != .none, !inputs.isEmpty else {
-            return 0
-        }
-
-        if targetScope == activeComposerDraftScope {
-            let allowed = Array(inputs.prefix(remainingImageAttachmentCapacity(in: composerState.attachments)))
-            composerState.attachments.append(contentsOf: allowed)
-            // 异步图片任务可能在旧 ComposerView 已消失后才完成，必须直接写稳定仓，不能只依赖 onChange。
-            sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: targetScope)
-            return allowed.count
-        }
-
-        // 图片处理期间如果用户切了会话，结果仍写回发起选择时的草稿，不能串到当前会话。
-        var snapshot = sessionStore.composerDraft(for: targetScope)
-        let allowed = Array(inputs.prefix(remainingImageAttachmentCapacity(in: snapshot.attachments)))
-        snapshot.attachments.append(contentsOf: allowed)
-        sessionStore.saveComposerDraft(snapshot, for: targetScope)
-        return allowed.count
-    }
-
-    func remainingImageAttachmentCapacity(for scope: ComposerDraftScopeKey) -> Int {
-        if scope == activeComposerDraftScope {
-            return remainingImageAttachmentCapacity(in: composerState.attachments)
-        }
-        return remainingImageAttachmentCapacity(in: sessionStore.composerDraft(for: scope).attachments)
-    }
-
-    func remainingImageAttachmentCapacity(in attachments: [CodexAppServerUserInput]) -> Int {
-        let imageCount = attachments.reduce(into: 0) { count, input in
-            switch input {
-            case .image, .localImage:
-                count += 1
-            case .text, .uploadedFile, .skill, .mention:
-                break
-            }
-        }
-        return max(0, Self.maximumImageAttachmentCount - imageCount)
-    }
-
-    @MainActor
-    func updateBatchAttachmentNotice(
-        addedCount: Int,
-        failedCount: Int,
-        skippedCount: Int,
-        firstError: Error?
-    ) {
-        if failedCount == 0, skippedCount == 0 {
-            attachmentErrorMessage = nil
-        } else if addedCount > 0 {
-            let omitted = failedCount + skippedCount
-            attachmentErrorMessage = L10n.format("ui.pictures_have_been_added_and_have_not_been", addedCount, omitted)
-        } else if skippedCount > 0, failedCount == 0 {
-            attachmentErrorMessage = L10n.format("ui.at_most_images_can_be_added_to_each", Self.maximumImageAttachmentCount)
-        } else if let firstError {
-            attachmentErrorMessage = userFacingAttachmentError(firstError)
-        } else {
-            attachmentErrorMessage = L10n.text("ui.image_reading_failed")
-        }
-    }
-
-    func canPreviewAttachment(_ item: CodexAppServerUserInput) -> Bool {
-        switch item {
-        case .image, .localImage, .uploadedFile:
-            return true
-        case .text, .skill, .mention:
-            return false
-        }
-    }
-
-    func userFacingAttachmentError(_ error: Error) -> String {
-        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        return message.isEmpty ? L10n.text("ui.image_reading_failed") : L10n.format("ui.image_reading_failed_20ce920a", message)
-    }
-
-    func attachmentSymbol(for item: CodexAppServerUserInput) -> String {
-        switch item {
-        case .image, .localImage:
-            return "photo"
-        case .uploadedFile:
-            return "doc"
-        case .skill:
-            return "wand.and.stars"
-        case .mention:
-            return "at"
-        case .text:
-            return "text.alignleft"
-        }
-    }
 }
 
-enum VoiceInputToggleAction: Equatable {
-    case start
-    case end
-    case ignore
+/// Observe the parent directory directly. A child need not have a loaded page.
+struct SubagentApprovalCards: View {
+    let parent: SessionID
+    var child: SessionID? = nil
+    @ObservedObject var contextStore: SessionContextStore
+    @EnvironmentObject private var sessionStore: SessionStore
 
-    static func resolve(
-        isPressActive: Bool,
-        isPreparing: Bool,
-        isRecording: Bool,
-        isTranscribing: Bool
-    ) -> Self {
-        if isTranscribing {
-            return .ignore
+    @State private var selectedTicketID: UUID?
+
+    private struct Entry: Identifiable {
+        let ticket: SubagentApproval
+        let member: SessionContextSubagent
+        let name: String
+        var id: UUID { ticket.id }
+    }
+
+    private var entries: [Entry] {
+        let members = contextStore.context(for: parent)?.subagents ?? []
+        var result: [Entry] = []
+        let names = contextStore.memberNames(parent: parent)
+        for member in members where member.parentThreadID == parent && (child == nil || member.id == child) {
+            for ticket in member.liveApprovals ?? [] {
+                result.append(Entry(ticket: ticket, member: member, name: names[member.id] ?? member.displayName))
+            }
         }
-        if isPressActive || isPreparing || isRecording {
-            return .end
+        return result.sorted { $0.ticket.order < $1.ticket.order }
+    }
+
+    var body: some View {
+        if let session = sessionStore.selectedSession, session.id == parent {
+            let options = entries
+            let queue = sessionStore.appStore.memberIndex.slot(for: session)?.value.queue
+            let source = child == nil ? queue ?? MemberQueueSummary() : MemberQueueSummary()
+            let visible = source.visibleTicket(in: options.map(\.id), selected: selectedTicketID)
+            if let current = options.first(where: { $0.id == visible }) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if options.count > 1 {
+                        Menu {
+                            ForEach(options) { entry in
+                                Button {
+                                    selectedTicketID = entry.id
+                                } label: {
+                                    let label = "\(entry.name) · \(entry.ticket.approval.title)"
+                                    if entry.id == current.id {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("\(L10n.text("ui.pending_approval")) \(options.count)", systemImage: "chevron.up.chevron.down")
+                                .frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("approval.subagentQueue")
+                    }
+                    let ticket = current.ticket
+                    PendingApprovalActionCard(
+                        approval: ticket.approval.attributed(
+                            owningSessionID: ticket.approval.owningSessionID, parentSessionID: parent,
+                            nickname: current.name, role: current.member.role
+                        ),
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isSubagentApprovalPending(ticket),
+                        onDecision: { sessionStore.decideSubagentApproval(ticket, decision: $0) }
+                    )
+                    .id(current.id)
+                    .disabled(!sessionStore.canSubmitSubagentApproval(parent: parent))
+                    .accessibilityIdentifier(child == nil
+                        ? "approval.subagentCard." + current.member.id
+                        : "approval.relatedSubagentCard." + current.member.id)
+                }
+            }
+            if child == nil, let queue, queue.hasRequests {
+                MemberRequestLocation(parent: parent, queue: queue, contextStore: contextStore)
+            }
         }
-        return .start
     }
 }

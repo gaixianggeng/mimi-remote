@@ -31,11 +31,22 @@ struct ConversationTimelineReducer {
 
     func rebase(
         snapshot rawSnapshot: [ConversationMessage],
-        current: [ConversationMessage],
+        current rawCurrent: [ConversationMessage],
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: SnapshotOrdering = .authoritative
+        snapshotOrdering: SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false
     ) -> RebaseResult {
         let snapshot = deduplicatedSnapshot(rawSnapshot)
+        let current = reconcilingLocalUserEchoes(rawCurrent, with: snapshot)
+        if current.isEmpty, snapshotOrdering == .authoritative {
+            var aliases: [MessageID: UUID] = [:]
+            for message in snapshot {
+                if let stableID = message.stableID {
+                    aliases[stableID] = message.id
+                }
+            }
+            return RebaseResult(messages: snapshot, stableIDAliases: aliases, ambiguousAliasCount: 0, hadOrderingCycle: false)
+        }
         var matchedCurrentBySnapshotIndex: [Int: Int] = [:]
         var consumedCurrentIndices = Set<Int>()
         var ambiguousAliasCount = 0
@@ -131,17 +142,26 @@ struct ConversationTimelineReducer {
         // 老 Claude bridge 或 bridge 重启后的 JSONL 历史可能不给 client_message_id。
         // 未确认回显沿用旧兼容逻辑；已确认消息只允许带本地 client ID 的 user 气泡
         // 与唯一、近时间、且缺 client ID 的历史合并，避免误吞用户刻意发送的重复内容。
+        var echoIndices: [ConversationMessage.Role: [Int]] = [:]
+        if matchedCurrentBySnapshotIndex.count < snapshot.count {
+            for index in current.indices where !consumedCurrentIndices.contains(index) {
+                let local = current[index]
+                if local.sendStatus != .confirmed || (local.role == .user && local.clientMessageID != nil) {
+                    echoIndices[local.role, default: []].append(index)
+                }
+            }
+        }
         for snapshotIndex in snapshot.indices where matchedCurrentBySnapshotIndex[snapshotIndex] == nil {
             let history = snapshot[snapshotIndex]
-            let candidates = current.indices.filter { index in
+            guard let echoes = echoIndices[history.role] else { continue }
+            let candidates = echoes.filter { index in
                 guard !consumedCurrentIndices.contains(index) else { return false }
                 let local = current[index]
-                // 有 client id 的 Guided 消息已经绑定目标 turn。历史必须同时匹配两者；
-                // 相同 client id 出现在其他 turn 时不能走正文/时间兼容路径误确认。
-                if let localTurnID = local.turnID, !localTurnID.isEmpty,
-                   local.clientMessageID != nil {
-                    guard local.clientMessageID == history.clientMessageID,
-                          history.turnID == localTurnID else { return false }
+                // 双方均有发送标识时，仅允许协议身份匹配。正文不能代替不同的
+                // client ID，也不能裁决一个 client ID 在多个回合中的归属。
+                if local.clientMessageID != nil,
+                   history.clientMessageID != nil || local.turnID?.isEmpty == false {
+                    return false
                 }
                 let isUnconfirmedLocalEcho = local.sendStatus != .confirmed
                 let isConfirmedLegacyClaudeEcho = local.sendStatus == .confirmed
@@ -149,9 +169,8 @@ struct ConversationTimelineReducer {
                     && local.clientMessageID != nil
                     && history.clientMessageID == nil
                 return (isUnconfirmedLocalEcho || isConfirmedLegacyClaudeEcho)
-                    && local.role == history.role
-                    && local.content == history.content
                     && abs(local.createdAt.timeIntervalSince(history.createdAt)) <= 10 * 60
+                    && local.content == history.content
             }
             guard candidates.count == 1, let currentIndex = candidates.first else {
                 continue
@@ -169,7 +188,9 @@ struct ConversationTimelineReducer {
         for currentIndex in current.indices {
             let existing = current[currentIndex]
             if let snapshotIndex = snapshotIndexByCurrentIndex[currentIndex] {
-                let authoritative = mergedMessage(snapshot: snapshot[snapshotIndex], existing: existing)
+                let authoritative = mergedMessage(
+                    snapshot: snapshot[snapshotIndex], existing: existing, resumesStreamingItems: resumesStreamingItems
+                )
                 let nodeIndex = nodes.count
                 nodes.append(Node(message: authoritative, currentIndex: currentIndex, snapshotIndex: snapshotIndex))
                 nodeIndexByCurrentIndex[currentIndex] = nodeIndex
@@ -348,6 +369,64 @@ struct ConversationTimelineReducer {
         return right.message.createdAt < left.message.createdAt
     }
 
+    /// 首发图文的本地预览含图片占位符，历史正文与图片分开存储。
+    /// 从同一发送的权威记录补齐回合后，首屏和分页都能沿用同一个协议键。
+    private func reconcilingLocalUserEchoes(
+        _ current: [ConversationMessage], with snapshot: [ConversationMessage]
+    ) -> [ConversationMessage] {
+        var localIndices: [ClientMessageID: [Int]] = [:]
+        for (index, message) in current.enumerated() {
+            guard message.role == .user, message.itemID == nil,
+                  let clientID = message.clientMessageID, !clientID.isEmpty,
+                  message.stableID == clientID else { continue }
+            localIndices[clientID, default: []].append(index)
+        }
+        guard !localIndices.isEmpty else { return current }
+
+        var turns: [ClientMessageID: Set<TurnID>] = [:]
+        for message in snapshot where message.role == .user {
+            guard let clientID = message.clientMessageID, localIndices[clientID] != nil,
+                  let turnID = message.turnID, !turnID.isEmpty else { continue }
+            turns[clientID, default: []].insert(turnID)
+        }
+        guard !turns.isEmpty else { return current }
+
+        var existingItems: [ClientMessageID: [Int]] = [:]
+        for (index, message) in current.enumerated() {
+            guard message.role == .user, let clientID = message.clientMessageID,
+                  turns[clientID] != nil, let turnID = message.turnID, !turnID.isEmpty else { continue }
+            turns[clientID, default: []].insert(turnID)
+            if message.itemID != nil {
+                existingItems[clientID, default: []].append(index)
+            }
+        }
+
+        var reconciled = current
+        var removed = Set<Int>()
+        for (clientID, indices) in localIndices {
+            guard indices.count == 1, let local = indices.first,
+                  let candidates = turns[clientID] else { continue }
+            let turnID: TurnID
+            if let bound = current[local].turnID, !bound.isEmpty {
+                turnID = bound
+            } else if candidates.count == 1, let uniqueTurn = candidates.first {
+                turnID = uniqueTurn
+            } else {
+                continue
+            }
+            let items = (existingItems[clientID] ?? []).filter { current[$0].turnID == turnID }
+            if items.isEmpty {
+                if reconciled[local].turnID != turnID { reconciled[local].turnID = turnID }
+            } else if items.count == 1, let item = items.first {
+                // 旧时间线可能同时保存了本地与已确认的副本，保留原气泡和附件。
+                reconciled[local] = mergedMessage(snapshot: current[item], existing: current[local])
+                removed.insert(item)
+            }
+        }
+        guard !removed.isEmpty else { return reconciled }
+        return reconciled.indices.compactMap { removed.contains($0) ? nil : reconciled[$0] }
+    }
+
     private func deduplicatedSnapshot(_ snapshot: [ConversationMessage]) -> [ConversationMessage] {
         var seenUUIDs = Set<UUID>()
         var seenPrimaryKeys = Set<String>()
@@ -358,9 +437,11 @@ struct ConversationTimelineReducer {
         }
     }
 
-    private func mergedMessage(snapshot: ConversationMessage, existing: ConversationMessage) -> ConversationMessage {
+    private func mergedMessage(
+        snapshot: ConversationMessage, existing: ConversationMessage, resumesStreamingItems: Bool = false
+    ) -> ConversationMessage {
         let shouldUseExistingTime = snapshot.isTimestampFallback && !existing.isTimestampFallback
-        let snapshotIsOlder = isSnapshotOlder(snapshot, than: existing)
+        let snapshotIsOlder = isSnapshotOlder(snapshot, than: existing, resumesStreamingItems: resumesStreamingItems)
         return ConversationMessage(
             id: existing.id,
             stableID: snapshot.stableID ?? existing.stableID,
@@ -385,7 +466,16 @@ struct ConversationTimelineReducer {
         )
     }
 
-    private func isSnapshotOlder(_ snapshot: ConversationMessage, than existing: ConversationMessage) -> Bool {
+    private func isSnapshotOlder(
+        _ snapshot: ConversationMessage, than existing: ConversationMessage, resumesStreamingItems: Bool
+    ) -> Bool {
+        // 手机的「已送达」时间可能晚于服务器记录时间。已经匹配的本地占位
+        // 以首次权威 user item 为准，才能取得确认状态和回合身份。
+        if snapshot.role == .user, snapshot.sendStatus == .confirmed, snapshot.itemID != nil,
+           existing.role == .user, existing.itemID == nil, existing.sendStatus == .sent,
+           let clientID = existing.clientMessageID, existing.stableID == clientID, snapshot.clientMessageID == clientID {
+            return false
+        }
         // 同一个 Item 一旦由实时事件进入终态，历史读取不能用较晚的 snapshotReadAt
         // 把它重新写回 running。部分 activity 没有 turnLifecycle，因此同时检查 payload 状态。
         let existingIsTerminal = existing.turnLifecycle?.isTerminal == true
@@ -394,6 +484,23 @@ struct ConversationTimelineReducer {
             || isTerminalActivity(snapshot.activityPayload)
         if existingIsTerminal, !snapshotIsTerminal {
             return true
+        }
+        // 离开页面时只收到 item/started，重开后的历史可能是唯一带回完成结果的来源。
+        // 本地事件序号不能挡住同一过程项的终态，其他快照仍按版本和时间比较。
+        if !existingIsTerminal, snapshot.revision == nil,
+           let turnID = existing.turnID, !turnID.isEmpty, turnID == snapshot.turnID,
+           let itemID = existing.itemID, !itemID.isEmpty, itemID == snapshot.itemID {
+            if existing.activityPayload?.isInProgress == true, isTerminalActivity(snapshot.activityPayload) {
+                return false
+            }
+            // 只有恢复首屏有明确的后续回放边界。在线刷新、分页和无边界快照不能
+            // 按正文相似性吞掉或重复计算仍在路上的增量。
+            if resumesStreamingItems, existing.role == .assistant, snapshot.role == .assistant,
+               existing.kind == snapshot.kind, existing.kind == .message || existing.kind == .commentary,
+               existing.sendStatus == .sending, snapshot.sendStatus == .sending,
+               snapshot.contentByteCount > existing.contentByteCount, snapshot.content.hasPrefix(existing.content) {
+                return false
+            }
         }
         // 历史没有本地事件 revision。已经结束的正文仍能收敛尚在 streaming 的气泡，
         // 但不能覆盖已由实时终态确认的内容与失败/取消状态。

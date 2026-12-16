@@ -3,52 +3,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-enum InitialConnectionErrorClassifier {
-    static func isCredentialRejection(_ raw: String) -> Bool {
-        let lowercased = raw.lowercased()
-        if lowercased.contains("unauthorized") {
-            return true
-        }
-        // 401 必须是独立状态码；Keychain 的 -34018 等 OSStatus 不能被子串误判为鉴权失败。
-        return raw.range(
-            of: #"(^|\D)401(\D|$)"#,
-            options: .regularExpression
-        ) != nil
-    }
-}
-
-enum ConnectionQRCodeScanIntent: Equatable, Identifiable {
-    case initialConnection
-    case addConnectionProfile
-    case repairCurrentProfile(expectedProfileID: String)
-
-    var id: String {
-        switch self {
-        case .initialConnection:
-            return "initialConnection"
-        case .addConnectionProfile:
-            return "addConnectionProfile"
-        case .repairCurrentProfile(let expectedProfileID):
-            return "repairCurrentProfile:\(expectedProfileID)"
-        }
-    }
-
-    var addsConnectionProfile: Bool {
-        self == .addConnectionProfile
-    }
-
-    func isValid(activeProfileID: String?) -> Bool {
-        switch self {
-        case .initialConnection:
-            return activeProfileID == nil
-        case .addConnectionProfile:
-            return true
-        case .repairCurrentProfile(let expectedProfileID):
-            return activeProfileID == expectedProfileID
-        }
-    }
-}
-
 /// 扫码 Cover 必须由当前真正显示的页面呈现；这个标识用来把同一个 presentation
 /// 对象绑定到唯一一个还在被呈现层级里的宿主，避免多个 Cover 同时抢呈现。
 enum ConnectionQRCodeScannerHost: String {
@@ -66,23 +20,24 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
     ) async -> QRCodeScannerSubmissionResult
 
     @Published var intent: ConnectionQRCodeScanIntent?
+    /// 真实 Cover 生命周期：从呈现开始到系统 `onDismiss` 回调完成为止保持为 true。
+    /// `dismiss()` 会立即清空 `intent` 以触发收起动画，但宿主视图必须等到 `didDismiss()` 后再切换。
+    @Published private(set) var isCoverPresented = false
     @Published private(set) var isRequestingCameraAuthorization = false
     @Published private(set) var host: ConnectionQRCodeScannerHost = .connectionSettings
     @Published private(set) var managedConnectionHost: ConnectionQRCodeScannerHost?
     private var pendingManagedConnectionHost: ConnectionQRCodeScannerHost?
+    private var pendingManagedConnectionAction: (() -> Void)?
 
+    private let cameraAuthorizationStatus: () -> AVAuthorizationStatus
     private var submissionHandler: SubmissionHandler?
     private var manualConnectionHandler: ((ConnectionQRCodeScanIntent) -> Void)?
     private var dismissalHandler: (() -> Void)?
 
-    func configure(
-        onSubmit: @escaping SubmissionHandler,
-        onChooseManualConnection: @escaping (ConnectionQRCodeScanIntent) -> Void,
-        onDismiss: @escaping () -> Void
-    ) {
-        submissionHandler = onSubmit
-        manualConnectionHandler = onChooseManualConnection
-        dismissalHandler = onDismiss
+    init(cameraAuthorizationStatus: @escaping () -> AVAuthorizationStatus = {
+        AVCaptureDevice.authorizationStatus(for: .video)
+    }) {
+        self.cameraAuthorizationStatus = cameraAuthorizationStatus
     }
 
     /// 只有 `host` 指向的宿主会真正呈现扫码页；其它页面拿到的绑定始终是 nil。
@@ -110,16 +65,25 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
 
     func request(
         _ requestedIntent: ConnectionQRCodeScanIntent,
-        from host: ConnectionQRCodeScannerHost
+        from host: ConnectionQRCodeScannerHost,
+        onSubmit: SubmissionHandler? = nil,
+        onChooseManualConnection: ((ConnectionQRCodeScanIntent) -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
-        guard !isRequestingCameraAuthorization else {
+        guard !isCoverPresented, !isRequestingCameraAuthorization else {
             return
         }
 
         self.host = host
+        submissionHandler = onSubmit
+        manualConnectionHandler = onChooseManualConnection
+        dismissalHandler = onDismiss
+        pendingManagedConnectionHost = nil
+        pendingManagedConnectionAction = nil
 
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined else {
+        guard cameraAuthorizationStatus() == .notDetermined else {
             intent = requestedIntent
+            isCoverPresented = true
             return
         }
 
@@ -138,6 +102,7 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
                 self.isRequestingCameraAuthorization = false
                 if self.intent == nil {
                     self.intent = requestedIntent
+                    self.isCoverPresented = true
                 }
             }
         }
@@ -148,9 +113,21 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
     }
 
     /// 扫码失败页的「开通托管连接」：关掉扫码页，由发起扫码的那一页推出开通页。
-    func openManagedConnection() {
-        pendingManagedConnectionHost = host
+    func openManagedConnection(onDismiss action: (() -> Void)? = nil) {
+        if let action {
+            pendingManagedConnectionAction = action
+            pendingManagedConnectionHost = nil
+        } else {
+            pendingManagedConnectionHost = host
+            pendingManagedConnectionAction = nil
+        }
         intent = nil
+    }
+
+    /// 扫码成功后需要同栈推出中转页时，只登记目标而不提前清空 `intent`，
+    /// 让扫码页完整展示成功态并自然收起，在 `didDismiss()` 中再推出中转页。
+    func scheduleManagedConnectionOnDismiss() {
+        pendingManagedConnectionHost = host
     }
 
     /// 与扫码 Cover 同理，只让发起扫码的宿主页推出开通页。
@@ -178,12 +155,23 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
         return await submissionHandler(rawValue, intent)
     }
 
-    func didDismiss() {
-        dismissalHandler?()
+    func didDismiss(from owner: ConnectionQRCodeScannerHost) {
+        guard host == owner, isCoverPresented else { return }
+        let finish = dismissalHandler
+        let openManaged = pendingManagedConnectionAction
+        let managedHost = pendingManagedConnectionHost
+        submissionHandler = nil
+        manualConnectionHandler = nil
+        dismissalHandler = nil
+        pendingManagedConnectionAction = nil
+        pendingManagedConnectionHost = nil
+        isCoverPresented = false
+        finish?()
         // 关闭动画结束后才推出开通页；Cover 还在退场时推送，导航栈不会接受。
-        if let pendingManagedConnectionHost {
-            self.pendingManagedConnectionHost = nil
-            managedConnectionHost = pendingManagedConnectionHost
+        if let openManaged {
+            openManaged()
+        } else if let managedHost {
+            managedConnectionHost = managedHost
         }
     }
 }
@@ -200,13 +188,16 @@ struct InitialConnectionSettingsSections: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
+    @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var tailcatController: TailcatExperimentController
     /// 只在托管入口可见时读取；快照测试不注入它，入口也不会显示。
     @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
-    @AppStorage("managedConnection.lanHintDismissedAt") private var managedLANHintDismissedAt: Double = 0
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @ScaledMetric(relativeTo: .body) private var profileTitlePointSize = 17.0
     @ScaledMetric(relativeTo: .subheadline) private var profileDetailPointSize = 15.0
@@ -257,29 +248,33 @@ struct InitialConnectionSettingsSections: View {
     }
     private var localError: String? {
         get { draft.localError }
-        nonmutating set { draft.localError = newValue }
+        nonmutating set {
+            draft.localError = newValue
+            draft.hostSwitchFailure = nil
+            if newValue == nil {
+                draft.localErrorRoute = nil
+                draft.localOnboardingError = nil
+            }
+        }
     }
     /// 首次连接也渲染在设备页；连接尝试按页面用途写入对应错误，设备管理的迟到结果
     /// 仍写 localError，不能覆盖正在添加电脑时的粘贴或扫码反馈。
     private var connectionAttemptError: String? {
         get { showsAddComputerError ? draft.addComputerError : draft.localError }
         nonmutating set {
-            if showsAddComputerError {
-                draft.addComputerError = newValue
-            } else {
-                draft.localError = newValue
-            }
+            setConnectionAttemptError(newValue, route: nil, onboardingError: nil, forAddComputer: showsAddComputerError)
         }
     }
     private var showsAddComputerError: Bool {
         mode == .addComputer || appStore.connectionProfiles.isEmpty
     }
-    private func setConnectionAttemptError(_ error: String?, forAddComputer: Bool) {
-        if forAddComputer {
-            draft.addComputerError = error
-        } else {
-            draft.localError = error
-        }
+    private func setConnectionAttemptError(
+        _ error: String?,
+        route: ConnectionProfileRoute? = nil,
+        onboardingError: MappedPairingError? = nil,
+        forAddComputer: Bool
+    ) {
+        draft.setConnectionAttemptError(error, route: route, onboardingError: onboardingError, forAddComputer: forAddComputer)
     }
     private var copyingConnectionProfileID: String? {
         get { draft.copyingConnectionProfileID }
@@ -301,6 +296,9 @@ struct InitialConnectionSettingsSections: View {
     let onRequestProfileRename: (ConnectionProfile) -> Void
     /// 手动表单只在添加电脑页渲染；设备首页上的扫码/重新配对回落到手动时，由外壳把那一页推出来。
     var onRequestManualConnection: (() -> Void)? = nil
+    /// 配对或添加电脑提交成功后的导航收尾（由添加页自动返回上一层，或由独立设置 sheet 自动关闭）。
+    var usesDevicePath = false
+    var onPairingCompleted: ((PendingConnectionPairingCompletion) -> Void)? = nil
     /// 快照容器要的是确定的静态画面：探测结果带时间戳、spinner 取决于网络耗时，都不能进基线。
     /// 同时关掉进入页面时的连接状态核实，快照里的状态就是传入的状态。
     var probesRouteAutomatically = true
@@ -336,9 +334,14 @@ struct InitialConnectionSettingsSections: View {
             case .idle:
                 return
             case .connecting:
-                connectionAttemptError = nil
+                setConnectionAttemptError(nil, route: nil, onboardingError: nil, forAddComputer: showsAddComputerError)
             case .failed(let message):
-                connectionAttemptError = message
+                setConnectionAttemptError(
+                    message,
+                    route: sessionStore.lastPairingLinkRoute,
+                    onboardingError: sessionStore.lastPairingOnboardingError,
+                    forAddComputer: showsAddComputerError
+                )
                 sessionStore.pairingLinkAttempt = .idle
             }
         }
@@ -354,13 +357,14 @@ struct InitialConnectionSettingsSections: View {
         .onDisappear {
             copyConnectionTask?.cancel()
             copyFeedbackTask?.cancel()
+            if mode == .deviceHome { draft.hostSwitchFailure = nil }
         }
         .task {
             // 根启动任务负责自动配对和提交；这里与它复用同一个探测 Task，只更新设置页提示，
             // 避免两个连接事务争抢后导致 bootstrap 提前返回。
             _ = await appStore.detectLocalAgent()
         }
-        .task(id: appStore.activeConnectionProfileID) {
+        .task(id: automaticRouteProbeState) {
             await autoRefreshRouteProbeIfNeeded()
         }
         .task(id: appStore.activeHostScope) {
@@ -369,22 +373,35 @@ struct InitialConnectionSettingsSections: View {
     }
 
     /// 设备首页是用户看连接状态的地方，进入时重新核实，而不是展示上一次探测留下的结论。
-    /// connectionStatus 只由主动探测写入：冷启动首个 preflight 在隧道建好前几乎必然失败，
-    /// 之后真实会话链路连上了也没人改回来。已经是 .connected 时 preflightConnection 直接返回，
-    /// 不产生网络请求；正在探测时由 AppStore 内部互斥去重。
     private func preflightConnectionIfNeeded() async {
         guard probesRouteAutomatically, mode == .deviceHome,
-              appStore.isConfigured, !appStore.requiresRePairing else { return }
+              deviceConnectionPhase == .settled, appStore.isConfigured,
+              devicePresentation.terminalExplanation == nil else { return }
+        sessionStore.lastPairingLinkRoute = nil
         _ = await appStore.preflightConnection()
+    }
+
+    private var automaticRouteProbeState: DeviceRouteProbeState {
+        DeviceRouteProbeState(appStore: appStore, presentation: devicePresentation)
+    }
+
+    private var usesLANDeviceProbe: Bool { DeviceLANRouteProbeTarget(appStore) != nil }
+
+    private var automaticLANRouteProbeTarget: DeviceLANRouteProbeTarget? {
+        guard probesRouteAutomatically, scenePhase == .active, deviceConnectionPhase == .settled,
+              appStore.isConfigured, !automaticRouteProbeState.waitsForConnection else { return nil }
+        return DeviceLANRouteProbeTarget(appStore)
     }
 
     /// 切到这台电脑就该直接看到延迟，不必先点刷新；30 秒内已有结果就不重复打扰网络。
     private func autoRefreshRouteProbeIfNeeded() async {
-        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured else { return }
+        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured,
+              !usesLANDeviceProbe else { return }
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
-        if routeProbeBelongsToActiveProfile {
-            let lastCheckedAt = tailcatController.isEnabled
-                ? tailcatController.lastDiagnostic?.checkedAt
+        guard !automaticRouteProbeState.waitsForConnection else { return }
+        if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
+            let lastCheckedAt = appStore.isTailcatExperimentModeEnabled
+                ? draft.tailcatRouteProbe?.checkedAt
                 : draft.fallbackRouteProbe?.checkedAt
             if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < 30 {
                 return
@@ -401,11 +418,23 @@ struct InitialConnectionSettingsSections: View {
 
         if let current = model.current {
             currentComputerSection(current, tokens: tokens)
+                .task(id: automaticLANRouteProbeTarget) {
+                    guard automaticLANRouteProbeTarget != nil else { return }
+                    await DeviceLANRouteProbeTarget.pollWhileVisible { await refreshRouteProbe() }
+                }
             otherComputersSection(model.others, ownsPresentation: false)
         } else if !model.others.isEmpty {
             // 忘记当前电脑后仍会留下已保存的其它电脑；此时由这一组承接确认弹窗。
             // 没有当前电脑卡片可挂错误行，外部链接配对失败等本页反馈单独成组显示（#959）。
-            if let message = localError.map({ friendlyConnectionMessage($0, honorsActiveConnectionTermination: false) }) {
+            if let message = localError.map({
+                ConnectionFailureGuidance.friendlyMessage(
+                    from: $0,
+                    route: draft.localErrorRoute ?? sessionStore.lastPairingLinkRoute,
+                    activeTermination: nil,
+                    tailcatExperimentEnabled: false,
+                    hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+                )
+            }) {
                 Section {
                     connectionErrorMessageRow(message, tokens: tokens)
                 }
@@ -450,7 +479,7 @@ struct InitialConnectionSettingsSections: View {
                     .accessibilityIdentifier("settings.profile.copyNotice")
             }
 
-            connectionErrorMessageRow(displayErrorMessage, tokens: tokens)
+            connectionDiagnosisRow(displayErrorDiagnosis, tokens: tokens)
 
             routeStatusRow(tokens: tokens)
             connectionMethodRows(tokens: tokens)
@@ -474,25 +503,34 @@ struct InitialConnectionSettingsSections: View {
     /// 线路行：切到这台电脑就能直接看到走哪条路、多少延迟，并原地刷新。
     private func routeStatusRow(tokens: ThemeTokens) -> some View {
         RouteStatusRow(
-            value: routeProbeSummary,
-            isFailed: routeProbeFailed,
-            isBusy: draft.isProbingRoute,
-            isEnabled: appStore.isConfigured
+            value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
+            isFailed: !devicePresentation.isConnecting && routeProbeFailed,
+            isBusy: !devicePresentation.isConnecting && (
+                usesLANDeviceProbe ? draft.isManuallyProbingRoute : draft.isProbingRoute
+            ),
+            isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
-            Task { await refreshRouteProbe() }
+            Task { await refreshRouteProbe(reconnectIfNeeded: true) }
         }
     }
 
     /// 只承认为当前电脑探测出的结果；持久化的 Tailcat 历史和上一台电脑的结果都不算。
     private var routeProbeBelongsToActiveProfile: Bool {
-        draft.routeProbeProfileID != nil
+        if usesLANDeviceProbe { return currentLANRouteProbe != nil }
+        return draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
+            && draft.measuredRouteGeneration == appStore.connectionGeneration
+            && !(appStore.connectionStatus.isConnected && measuredRouteFailed
+                && draft.measuredStatusRevision != appStore.connectionStatusRevision)
     }
 
     private var routeProbeFailed: Bool {
-        guard routeProbeBelongsToActiveProfile else { return false }
-        if tailcatController.isEnabled {
-            return tailcatController.lastDiagnostic.map(ConnectionRouteFormatting.isFailure) ?? false
+        routeProbeBelongsToActiveProfile && measuredRouteFailed
+    }
+
+    private var measuredRouteFailed: Bool {
+        if appStore.isTailcatExperimentModeEnabled {
+            return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.isFailure) ?? false
         }
         return draft.fallbackRouteProbe.map { !$0.succeeded } ?? false
     }
@@ -502,8 +540,8 @@ struct InitialConnectionSettingsSections: View {
         guard routeProbeBelongsToActiveProfile else {
             return L10n.text("ui.route_not_probed")
         }
-        if tailcatController.isEnabled {
-            guard let diagnostic = tailcatController.lastDiagnostic else {
+        if appStore.isTailcatExperimentModeEnabled {
+            guard let diagnostic = draft.tailcatRouteProbe else {
                 return L10n.text("ui.route_not_probed")
             }
             return ConnectionRouteFormatting.briefSummary(diagnostic)
@@ -516,43 +554,22 @@ struct InitialConnectionSettingsSections: View {
 
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
-    private func refreshRouteProbe() async {
-        guard !draft.isProbingRoute else { return }
-        draft.isProbingRoute = true
-        defer { draft.isProbingRoute = false }
-        // 探测期间可能切换电脑：结果记在发起时的那台名下，展示时再与当前电脑比对。
-        let profileID = appStore.activeConnectionProfileID
-
-        if tailcatController.isEnabled {
-            let diagnostic = await tailcatController.refreshPathDiagnostic(appStore: appStore)
-            if diagnostic != nil, !Task.isCancelled {
-                draft.routeProbeProfileID = profileID
+    private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: reconnectIfNeeded) {
+            if appStore.isTailcatExperimentModeEnabled {
+                return await tailcatController.refreshPathDiagnostic(
+                    appStore: appStore,
+                    reconnectIfNeeded: reconnectIfNeeded
+                ).map(DeviceRouteMeasurement.tailcat)
             }
-            return
+            guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
+            if usesLANDeviceProbe {
+                return await FallbackRouteProbe.measureLAN {
+                    _ = try await client.health(timeout: 5)
+                }.map(DeviceRouteMeasurement.fallback)
+            }
+            return await FallbackRouteProbe.measure(using: client, appStore: appStore).map(DeviceRouteMeasurement.fallback)
         }
-        guard appStore.isConfigured else { return }
-        let startedAt = Date()
-        var httpMillis: Int?
-        var succeeded = false
-        do {
-            _ = try await appStore.client().health()
-            httpMillis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-            succeeded = true
-        } catch is CancellationError {
-            return
-        } catch {
-            succeeded = false
-        }
-        let path = try? await appStore.client().tailscaleNetworkPath()
-        guard !Task.isCancelled else { return }
-        draft.routeProbeProfileID = profileID
-        draft.fallbackRouteProbe = FallbackRouteProbe(
-            checkedAt: Date(),
-            pathKind: path?.kind,
-            relayRegion: path?.relayRegion,
-            httpMillis: httpMillis,
-            succeeded: succeeded
-        )
     }
 
     /// 其它电脑和添加电脑回答的是同一个问题：「还能连哪台」。合成一组：已保存的电脑在上，
@@ -569,10 +586,28 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
+        let rows = Group {
+            ForEach(items) { item in
+                otherComputerRow(item)
+                if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                    HostSwitchFailureInlineRow(failure: failure)
+                }
+            }
+            if sessionStore.isConnectionSwitchInProgress {
+                Button {
+                    sessionStore.cancelConnectionSwitch()
+                } label: {
+                    ConnectionRowLabel(title: L10n.text("ui.cancel_computer_switch"), systemImage: "xmark.circle")
+                }
+                .settingsStandardListRow()
+                .accessibilityIdentifier("settings.profile.cancelSwitch")
+            }
+            addComputerEntryRow
+        }
+
         if ownsPresentation {
             connectionPresentationSection {
-                ForEach(items) { otherComputerRow($0) }
-                addComputerEntryRow
+                rows
             } header: {
                 header
             } footer: {
@@ -580,8 +615,7 @@ struct InitialConnectionSettingsSections: View {
             }
         } else {
             Section {
-                ForEach(items) { otherComputerRow($0) }
-                addComputerEntryRow
+                rows
             } header: {
                 header
             }
@@ -592,24 +626,27 @@ struct InitialConnectionSettingsSections: View {
     private func currentComputerRow(_ item: ConnectionProfileSettingsItem) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+        return HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             computerGlyph(item)
 
-            VStack(alignment: .leading, spacing: 3) {
-                // 电脑行固定两行：名称一行、平台与状态一行，当前电脑与其他电脑同一种写法。
+            VStack(alignment: .leading, spacing: 5) {
+                // 名称和状态各占一行起点，窄屏或大字号下允许完整换行。
                 // 线路、连接方式、诊断都是它下面的单行功能行，不再挤进这一块（#575）。
                 computerNameText(item, tokens: tokens)
 
                 HStack(spacing: 6) {
                     computerSubtitle(
                         item,
-                        state: compactConnectionStatusTitle,
+                        state: devicePresentation.title,
                         stateTint: statusColor
                     )
                     .font(themeStore.uiFont(size: profileDetailPointSize))
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    if isDisplayingConnectionProgress {
+                    if devicePresentation.isConnecting {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -619,7 +656,7 @@ struct InitialConnectionSettingsSections: View {
 
             profileMenu(item)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
@@ -634,10 +671,13 @@ struct InitialConnectionSettingsSections: View {
             : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
 
         return layout {
-            HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            HStack(
+                alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+                spacing: SettingsLayoutMetrics.iconSpacing
+            ) {
                 computerGlyph(item)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     computerNameText(item, tokens: tokens)
 
                     // 没有实际检测过就只能说「已保存」；没连接不等于确认离线。
@@ -676,7 +716,8 @@ struct InitialConnectionSettingsSections: View {
                             .font(themeStore.uiFont(size: profileDetailPointSize, weight: .medium))
                             .foregroundStyle(tokens.accent)
                             .padding(.horizontal, SettingsChoiceMetrics.capsuleHorizontalPadding)
-                            .frame(minHeight: 30)
+                            .padding(.vertical, 5)
+                            .frame(minHeight: 32)
                             .overlay(Capsule().strokeBorder(tokens.groupRule, lineWidth: 1))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
@@ -692,40 +733,22 @@ struct InitialConnectionSettingsSections: View {
             .padding(.leading, dynamicTypeSize.isAccessibilitySize ? SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing : 0)
         }
         // 与当前电脑行同一行高，两组电脑行节奏一致。
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.profile.\(item.id)")
     }
 
-    /// 卡片上的状态要跟用户的实际体验一致。connectionStatus 是最近一次探测的结论，冷启动
-    /// 首个探测几乎必然失败并遗留 .failed；预热窗口内这只是过程，显示为「连接中」。
-    /// 会话列表和电脑切换菜单用的是同一条判断。
-    private var displayedConnectionStatus: ConnectionStatus {
-        if case .connected = appStore.connectionStatus {
-            return appStore.connectionStatus
-        }
-        if sessionStore.isEstablishingConnection {
-            return .testing
-        }
-        return appStore.connectionStatus
+    private var currentLANRouteProbe: FallbackRouteProbe? {
+        draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
     }
 
-    /// 卡片主行的 spinner 跟随展示状态；表单提交门禁（isConnectionTesting）仍只看真实探测态。
-    private var isDisplayingConnectionProgress: Bool {
-        if case .testing = displayedConnectionStatus {
-            return true
-        }
-        return false
-    }
-
-    /// 系统状态文案带电脑名（「已连接 Mimi Mac 助手」）；卡片主行上一行就是电脑名，这里只留状态词。
-    private var compactConnectionStatusTitle: String {
-        if case .connected = displayedConnectionStatus {
-            return L10n.text("ui.connected")
-        }
-        return displayedConnectionStatus.title
+    private var devicePresentation: DeviceConnectionPresentation {
+        DeviceConnectionPresentation(
+            appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase,
+            lanRouteProbe: mode == .deviceHome ? currentLANRouteProbe : nil
+        )
     }
 
     private func computerGlyph(_ item: ConnectionProfileSettingsItem) -> some View {
@@ -737,6 +760,9 @@ struct InitialConnectionSettingsSections: View {
         )
         .foregroundStyle(themeStore.tokens(for: colorScheme).settingsIconTint)
         .frame(width: SettingsLayoutMetrics.iconSlot, height: SettingsLayoutMetrics.iconSlot)
+        .alignmentGuide(.firstTextBaseline) { [titleSize = profileTitlePointSize] dimensions in
+            dimensions.height / 2 + titleSize * 0.36
+        }
         .accessibilityHidden(true)
     }
 
@@ -757,7 +783,7 @@ struct InitialConnectionSettingsSections: View {
         stateTint: Color
     ) -> Text {
         let tokens = themeStore.tokens(for: colorScheme)
-        let stateText = Text(state).foregroundStyle(stateTint)
+        let stateText = Text(state).fontWeight(item.isCurrent ? .medium : .regular).foregroundStyle(stateTint)
         guard let platformName = item.profile.hostPlatform.displayName else {
             return stateText
         }
@@ -990,14 +1016,80 @@ struct InitialConnectionSettingsSections: View {
             }
             .settingsGroupRowStyle()
         }
+        // 系统相机外链唤起或扫码失败时，用户往往停在页面顶部（尤其步骤 1 展开时）；
+        // 在顶部直接给出进度与错误反馈及重试入口，避免把反馈埋在两屏之外的步骤 3。
+        if isOpeningPairingLink {
+            Section {
+                HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+                    ProgressView()
+                        .frame(width: SettingsLayoutMetrics.iconSlot)
+                    Text(L10n.text("ui.connecting"))
+                        .font(themeStore.uiFont(.body))
+                        .foregroundStyle(tokens.primaryText)
+                }
+                .settingsRow()
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.firstConnection.connecting")
+            }
+            .settingsGroupRowStyle()
+        } else if let message = addComputerErrorMessage, !isShowingAdvancedManualConnection {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(tokens.warning)
+                        .font(themeStore.uiFont(.footnote))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(action: beginScanningHost) {
+                        ConnectionActionLabel(
+                            title: L10n.text("ui.scan_qr_code_on_computer"),
+                            systemImage: "qrcode.viewfinder",
+                            isBusy: qrScannerPresentation.isRequestingCameraAuthorization,
+                            busyTint: tokens.primaryActionForeground
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tokens.primaryAction)
+                    .foregroundStyle(tokens.primaryActionForeground)
+                    .controlSize(.regular)
+                    .disabled(isSavingConnection || qrScannerPresentation.isRequestingCameraAuthorization)
+                    .accessibilityIdentifier("settings.firstConnection.errorScanQRCode")
+
+                    if case .openURL(let fixURL) = draft.addComputerOnboardingError?.action {
+                        Link(destination: fixURL.url) {
+                            ConnectionActionLabel(
+                                title: L10n.text("ui.pairing_onboarding_open_guide"),
+                                systemImage: "arrow.up.right"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(tokens.secondaryText)
+                        .foregroundStyle(tokens.primaryText)
+                        .controlSize(.regular)
+                        .accessibilityIdentifier("settings.firstConnection.errorGuide")
+                    }
+
+                    if let enterWorkbenchFromInitialSetup {
+                        Button(action: enterWorkbenchFromInitialSetup) {
+                            ConnectionActionLabel(
+                                title: L10n.text("ui.connect_later"),
+                                systemImage: "rectangle.grid.2x2"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(tokens.secondaryText)
+                        .foregroundStyle(tokens.primaryText)
+                        .controlSize(.regular)
+                        .accessibilityIdentifier("settings.firstConnection.errorEnterWorkbench")
+                    }
+                }
+                .settingsRow(.descriptive)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings.firstConnection.errorBanner")
+            }
+            .settingsGroupRowStyle()
+        }
         Section {
-            SettingsExternalLinkRow(
-                title: L10n.text("ui.first_connection_install_codex"),
-                systemImage: "terminal",
-                destination: AppExternalLinks.codexSetup,
-                accessibilityHint: L10n.text("ui.first_connection_codex_note")
-            )
-            .accessibilityIdentifier("settings.firstConnection.codex")
+            FirstConnectionAssistantGuideRow()
 
             HostInstallationSetupView(transientPreferences: transientPreferences)
         } header: {
@@ -1008,6 +1100,7 @@ struct InitialConnectionSettingsSections: View {
             )
         } footer: {
             Text(L10n.text("ui.first_connection_codex_note"))
+                .lineSpacing(2)
                 .settingsSectionFooterStyle()
         }
         .settingsGroupRowStyle()
@@ -1015,6 +1108,7 @@ struct InitialConnectionSettingsSections: View {
         Section {
             Text(L10n.text("ui.first_connection_open_qr_detail"))
                 .settingsDetailFont()
+                .lineSpacing(3)
                 .foregroundStyle(tokens.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 14)
@@ -1071,8 +1165,8 @@ struct InitialConnectionSettingsSections: View {
             }
 
             Text(L10n.text("ui.first_connection_paste_hint"))
-                .font(themeStore.uiFont(.footnote))
-                .foregroundStyle(tokens.secondaryText)
+                .settingsCaptionStyle()
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 12)
                 .settingsRow()
@@ -1169,8 +1263,6 @@ struct InitialConnectionSettingsSections: View {
             footer()
         }
         .settingsGroupRowStyle()
-        // 真正的相机 Cover 由 SettingsView 根层呈现，避免 Form.Section 重建后丢失 presenter。
-        .onAppear(perform: configureQRCodeScannerPresentation)
         .confirmationDialog(
             activeRemovalConfirmation?.title ?? L10n.text("ui.confirm_to_delete_connection_credentials"),
             isPresented: removalConfirmationBinding,
@@ -1239,8 +1331,9 @@ struct InitialConnectionSettingsSections: View {
         switch appStore.connectionStatus {
         case .testing:
             return L10n.text("ui.automatically_claiming_local_credentials_and_verifying_codex_connection")
-        case .failed:
-            return L10n.text("ui.the_automatic_connection_is_not_completed_please_upgrade")
+        case .failed(let message):
+            return PairingErrorMapper.isUserFacingMessage(message)
+                ? message : L10n.text("ui.the_automatic_connection_is_not_completed_please_upgrade")
         case .idle, .connected:
             return L10n.text("ui.the_local_assistant_will_be_automatically_connected_older")
         }
@@ -1311,92 +1404,37 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private var statusColor: Color {
-        switch displayedConnectionStatus {
+        switch devicePresentation.status {
         case .connected:
             return themeStore.tokens(for: colorScheme).success
         case .failed:
             return themeStore.tokens(for: colorScheme).warning
-        case .testing:
-            return themeStore.tokens(for: colorScheme).warning
-        case .idle:
+        case .testing, .idle:
             return .secondary
         }
     }
 
-    /// 连接失败时的可见错误行。设备首页挂在「当前电脑」卡片里，
-    /// 首启页没有那张卡片，必须自己渲染——否则手动连接或粘贴失败后页面毫无变化，
-    /// 用户只会反复点「连接」，或认定 App 坏了（#554）。
-    /// 文案由调用方给出：设备首页用全局口径，添加电脑页只用本次操作的反馈。
-    /// 添加电脑页最多渲染一处：手动表单展开时贴在提交按钮下方，收起时贴在扫码按钮下方。
+    @ViewBuilder
+    private func connectionDiagnosisRow(
+        _ diagnosis: ConnectionFailureDiagnosis?,
+        tokens: ThemeTokens
+    ) -> some View {
+        if let diagnosis {
+            ConnectionFailureDiagnosisView(diagnosis: diagnosis, tokens: tokens)
+        }
+    }
+
     @ViewBuilder
     private func connectionErrorMessageRow(
         _ message: String?,
         tokens: ThemeTokens
     ) -> some View {
         if let message {
-            Text(message)
-                .foregroundStyle(tokens.warning)
-                .font(themeStore.uiFont(.footnote))
-                .settingsRow(.descriptive)
-                .accessibilityIdentifier("settings.connection.error")
+            ConnectionFailureDiagnosisView(
+                diagnosis: ConnectionFailureDiagnosis(summary: message, steps: []),
+                tokens: tokens
+            )
         }
-    }
-
-    /// 局域网档案连不上时（常见于出门用流量），提示一次可以开通托管连接（#894）。
-    /// 只按连接失败判断，不探测网络类型；关闭后 7 天内不再出现。
-    @ViewBuilder
-    private func managedConnectionLANHintRows(tokens: ThemeTokens) -> some View {
-        if showsManagedConnectionLANHint {
-            NavigationLink(value: SettingsDestination.managedConnection) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.text("ui.managed_lan_hint_message"))
-                        .font(themeStore.uiFont(.footnote))
-                        .foregroundStyle(tokens.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(L10n.text("ui.managed_lan_hint_action"))
-                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
-                }
-                .settingsRow(.descriptive)
-            }
-            .accessibilityIdentifier("settings.connection.managedLANHint")
-
-            Button(L10n.text("ui.managed_lan_hint_dismiss")) {
-                managedLANHintDismissedAt = Date().timeIntervalSince1970
-            }
-            .font(themeStore.uiFont(.footnote))
-            .foregroundStyle(tokens.secondaryText)
-            .settingsRow()
-            .accessibilityIdentifier("settings.connection.managedLANHint.dismiss")
-        }
-    }
-
-    private var showsManagedConnectionLANHint: Bool {
-        // 已开通中转但局域网连接失败时，提示可以改用现有中转权益。
-        let connectionFailed: Bool
-        if case .failed = appStore.connectionStatus, displayErrorMessage != nil {
-            connectionFailed = true
-        } else {
-            connectionFailed = false
-        }
-        // 冷启动和回前台时订阅状态会经过检查中；只有确认未订阅（含已过期、撤销）才提示，
-        // 避免已订阅用户在核验完成前短暂看到开通提示。待批准的购买也不再打扰。
-        let confirmedNotSubscribed: Bool
-        switch managedConnectionEntitlementStore.status {
-        case .available, .expired, .revoked:
-            confirmedNotSubscribed = true
-        case .loading, .resolving, .failed, .pending, .entitled:
-            confirmedNotSubscribed = false
-        }
-        return Self.showsManagedConnectionLANHint(
-            route: appStore.activeConnectionProfile?.connectionRoute,
-            connectionFailed: connectionFailed,
-            confirmedNotSubscribed: confirmedNotSubscribed,
-            dismissedAt: managedLANHintDismissedAt > 0
-                ? Date(timeIntervalSince1970: managedLANHintDismissedAt)
-                : nil,
-            now: Date()
-        )
     }
 
     static let managedConnectionLANHintSnooze: TimeInterval = 7 * 24 * 60 * 60
@@ -1421,81 +1459,49 @@ struct InitialConnectionSettingsSections: View {
     /// 还会把新产生的粘贴错误盖掉。设备首页保留全局口径不变，那里两者确实指向同一台电脑。
     private var addComputerErrorMessage: String? {
         guard let raw = draft.addComputerError else { return nil }
-        return friendlyConnectionMessage(raw, honorsActiveConnectionTermination: false)
+        return ConnectionFailureGuidance.friendlyMessage(
+            from: raw,
+            route: draft.addComputerErrorRoute,
+            activeTermination: nil,
+            tailcatExperimentEnabled: false,
+            hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+        )
     }
 
-    private var displayErrorMessage: String? {
-        // 预热窗口内卡片显示「连接中」，不能同时贴一条上一轮探测留下的过期错误；
-        // 表单自己的错误（localError）不受影响。
-        if localError == nil, sessionStore.isEstablishingConnection {
-            return nil
-        }
-        guard let raw = appStore.lastError ?? localError else {
-            return nil
-        }
-        return friendlyConnectionMessage(raw)
-    }
-
-    /// `honorsActiveConnectionTermination` 为 false 时不把「当前这台电脑凭据失效」的终态
-    /// 盖到传入的错误上。添加电脑页必须关掉它：那条终态属于设备页正在用的那台电脑，
-    /// 一旦生效，用户粘贴一个空剪贴板或扫描一张过期二维码都会收到「访问码已过期」（#557 评审）。
-    private func friendlyConnectionMessage(
-        _ raw: String,
-        honorsActiveConnectionTermination: Bool = true
-    ) -> String {
-        if honorsActiveConnectionTermination, let termination = appStore.connectionTermination {
-            return termination.message
-        }
-        if raw == L10n.text("ui.clipboard_does_not_contain_connection_info") ||
-            HostPlatform.isPairingQRCodeExpiredGuidance(raw) ||
-            TailcatPairingError.isUserFacingMessage(raw) {
-            return raw
-        }
-        let lowercased = raw.lowercased()
-        if lowercased.contains("expired") || raw.contains("过期") {
-            // 走到这里时已不知道二维码属于哪台电脑，只能给覆盖各平台的说法。
-            return HostPlatform.unknown.pairingQRCodeExpiredGuidance
-        }
-        if InitialConnectionErrorClassifier.isCredentialRejection(raw) {
-            return L10n.text("ui.this_device_has_not_been_verified_by_mac")
-        }
-        if lowercased.contains("timed out") || lowercased.contains("cannot connect") || raw.contains("无法连接") {
-            if appStore.isTailcatExperimentModeEnabled {
-                return L10n.text("ui.please_check_mac_assistant_and_network_connections")
+    private var displayErrorDiagnosis: ConnectionFailureDiagnosis? {
+        if localError == nil {
+            if let diagnosis = devicePresentation.blockingDiagnosis {
+                return diagnosis
             }
-            return L10n.text("ui.the_current_device_cannot_find_this_mac_at")
+            if devicePresentation.isConnecting { return nil }
         }
-        if raw == L10n.text("ui.the_connection_credentials_have_been_saved_safely_but") ||
-            raw.contains("连接凭据已安全保存") {
-            // Old builds persisted this message in Chinese. Always return the current locale's
-            // copy so an English screen never echoes that legacy raw value.
-            return L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
+        let raw: String
+        let route: ConnectionProfileRoute?
+        let activeTermination: ConnectionTerminationStatus?
+        if let localError {
+            raw = localError
+            route = draft.localErrorRoute ?? currentConnectionRoute
+            activeTermination = draft.localErrorRoute == nil ? appStore.connectionTermination : nil
+        } else if let lastError = appStore.lastError {
+            raw = lastError
+            route = sessionStore.lastPairingLinkRoute ?? currentConnectionRoute
+            activeTermination = appStore.connectionTermination
+        } else {
+            return nil
         }
-        let localizedConnectionLinkKeys = [
-            "ui.clipboard_does_not_contain_connection_info",
-            "ui.invalid_connection_link",
-            "ui.the_connection_link_is_missing_the_access_code",
-            "ui.the_link_is_missing_an_address",
-            "ui.the_connection_address_format_is_invalid",
-            "ui.the_connection_address_is_invalid_please_enter_the"
-        ]
-        if localizedConnectionLinkKeys.contains(where: { raw == L10n.text($0) }) || raw.contains("Endpoint") {
-            return raw
-        }
-        if raw.contains("连接链接缺少访问码") {
-            return L10n.text("ui.the_connection_link_is_missing_the_access_code")
-        }
-        if raw.contains("连接链接缺少地址") {
-            return L10n.text("ui.the_link_is_missing_an_address")
-        }
-        if raw.contains("连接地址格式无效") {
-            return L10n.text("ui.the_connection_address_format_is_invalid")
-        }
-        if raw.contains("连接地址") || raw.contains("连接链接") {
-            return L10n.text("ui.invalid_connection_link")
-        }
-        return L10n.text("ui.the_connection_was_not_completed_please_confirm_that")
+        let latestFailure = tailcatController.activeFailure(for: appStore.activeConnectionProfileID)
+        return ConnectionFailureGuidance.diagnosis(
+            from: raw,
+            route: route,
+            activeTermination: activeTermination,
+            tailcatExperimentEnabled: appStore.isTailcatExperimentModeEnabled,
+            hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement,
+            latestTailcatFailure: latestFailure,
+            networkEnvironment: tailcatController.currentNetworkEnvironment
+        )
     }
+
+    private var displayErrorMessage: String? { displayErrorDiagnosis?.summary }
 
     private func loadInitialConnectionIfNeeded() {
         draft.reloadIfConnectionChanged(
@@ -1518,11 +1524,13 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private func beginScanningHost() {
+        setConnectionAttemptError(nil, route: nil, forAddComputer: showsAddComputerError)
         let intent: ConnectionQRCodeScanIntent = appStore.activeConnectionProfile == nil
             ? .initialConnection
             : .addConnectionProfile
         pendingManualConnectionIntent = nil
-        qrScannerPresentation.request(intent, from: scannerHost)
+        draft.pendingPairingCompletion = nil
+        requestScanner(intent)
     }
 
     private func pasteConnectionInfo() {
@@ -1576,8 +1584,9 @@ struct InitialConnectionSettingsSections: View {
         }
     }
 
-    private func configureQRCodeScannerPresentation() {
-        qrScannerPresentation.configure(
+    private func requestScanner(_ intent: ConnectionQRCodeScanIntent) {
+        qrScannerPresentation.request(
+            intent, from: scannerHost,
             onSubmit: { rawValue, intent in
                 // 「扫电脑」入口扫到另一台设备出示的邀请码：按系统相机打开链接处理，
                 // 后续启用和跳转由工作台统一完成，不报成配对失败（#989）。
@@ -1600,16 +1609,20 @@ struct InitialConnectionSettingsSections: View {
             localError = L10n.text("ui.the_current_mac_has_changed_please_try_again")
             return
         }
+        setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         pendingManualConnectionIntent = nil
-        qrScannerPresentation.request(
-            .repairCurrentProfile(expectedProfileID: activeProfileID),
-            from: scannerHost
-        )
+        draft.pendingPairingCompletion = nil
+        requestScanner(.repairCurrentProfile(expectedProfileID: activeProfileID))
     }
 
     private func finishQRCodeScannerPresentation() {
         defer {
             pendingManualConnectionIntent = nil
+        }
+        if let completion = draft.pendingPairingCompletion {
+            draft.pendingPairingCompletion = nil
+            onPairingCompleted?(completion)
+            return
         }
         guard let intent = pendingManualConnectionIntent else {
             isShowingAdvancedManualConnection = false
@@ -1645,23 +1658,51 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private func switchConnectionProfile(id: String) async {
+        let requestID = UUID()
+        draft.hostSwitchRequestID = requestID
+        let targetProfile = appStore.connectionProfiles.first(where: { $0.id == id })
+        let targetRoute = targetProfile?.routeForHostSwitch
+        let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
+        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
+        setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         profileOperationID = id
         // 被改选取代的旧切换会晚一步结束，不能清掉新选择的进度。
-        defer { if profileOperationID == id { profileOperationID = nil } }
+        defer {
+            if draft.hostSwitchRequestID == requestID {
+                draft.hostSwitchRequestID = nil
+                profileOperationID = nil
+            }
+        }
+        var previousHost: HostSwitchPreviousHost?
         do {
-            _ = try await sessionStore.switchConnectionProfile(id: id)
+            _ = try await sessionStore.switchConnectionProfile(id: id) { previousHost = $0 }
             endpoint = appStore.endpoint
             token = appStore.token
             isAddingConnectionProfile = false
-            guard await refreshCommittedConnection(maxWait: 10, forAddComputer: false) else {
-                return
-            }
+            _ = await refreshCommittedConnection(
+                maxWait: 10,
+                route: currentConnectionRoute ?? targetRoute,
+                forAddComputer: false,
+                switchRequestID: requestID
+            )
         } catch is CancellationError {
             // App 退后台或任务被系统取消时不把仍可用的旧连接标成失败。
-            localError = nil
         } catch {
-            // prepare/commit 失败时 SessionStore 尚未退役旧连接，这里只展示错误。
-            localError = error.localizedDescription
+            guard draft.hostSwitchRequestID == requestID else { return }
+            let stillConnected = sessionStore.isPreviousHostStillConnected(
+                previous: previousHost,
+                attemptedTargetRoute: targetRoute
+            )
+            draft.hostSwitchFailure = HostSwitchFailure.make(
+                targetProfileID: id,
+                targetName: targetName,
+                targetRoute: targetRoute,
+                targetMethod: targetMethod,
+                error: error,
+                previous: previousHost,
+                previousStillConnected: stillConnected,
+                hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+            )
         }
     }
 
@@ -1702,6 +1743,8 @@ struct InitialConnectionSettingsSections: View {
 
     private func save() async {
         let errorBelongsToAddComputer = showsAddComputerError
+        let attemptedRoute = ConnectionProfileRoute.fromEndpoint(endpoint)
+        setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
         isSavingConnection = true
         defer { isSavingConnection = false }
         do {
@@ -1721,18 +1764,33 @@ struct InitialConnectionSettingsSections: View {
             endpoint = appStore.endpoint
             token = appStore.token
             isAddingConnectionProfile = false
+            onPairingCompleted?(.finish)
             guard await refreshCommittedConnection(
                 maxWait: wasConfigured ? 10 : 45,
+                route: currentConnectionRoute ?? attemptedRoute,
                 forAddComputer: errorBelongsToAddComputer
             ) else {
                 return
             }
-        } catch is CancellationError {
-            setConnectionAttemptError(nil, forAddComputer: errorBelongsToAddComputer)
+        } catch let error where CodexAppServerConnection.isExplicitCancellation(error) {
+            // 握手可能用传输错误包装取消；只有明确取消才清除提示。
+            setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
         } catch {
-            appStore.connectionStatus = .failed(error.localizedDescription)
-            appStore.lastError = error.localizedDescription
-            setConnectionAttemptError(error.localizedDescription, forAddComputer: errorBelongsToAddComputer)
+            let message = ConnectionFailureGuidance.message(
+                for: error,
+                route: attemptedRoute,
+                tailcatExperimentEnabled: !errorBelongsToAddComputer && appStore.isTailcatExperimentModeEnabled,
+                hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+            )
+            if !errorBelongsToAddComputer || appStore.activeConnectionProfile == nil {
+                appStore.connectionStatus = .failed(error.localizedDescription)
+                appStore.lastError = error.localizedDescription
+            }
+            setConnectionAttemptError(
+                message,
+                route: attemptedRoute,
+                forAddComputer: errorBelongsToAddComputer
+            )
         }
     }
 
@@ -1741,11 +1799,14 @@ struct InitialConnectionSettingsSections: View {
         intent: ConnectionQRCodeScanIntent
     ) async -> QRCodeScannerSubmissionResult {
         let errorBelongsToAddComputer = showsAddComputerError
+        let attemptedRoute = ConnectionProfileRoute.fromPairingInput(rawValue)
+            ?? (intent.isRepair ? currentConnectionRoute : nil)
+        setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
         isSavingConnection = true
         guard intent.isValid(activeProfileID: appStore.activeConnectionProfileID) else {
             isSavingConnection = false
             let message = L10n.text("ui.the_current_mac_has_changed_please_try_again")
-            setConnectionAttemptError(message, forAddComputer: errorBelongsToAddComputer)
+            setConnectionAttemptError(message, route: nil, forAddComputer: errorBelongsToAddComputer)
             return .rejected(message)
         }
         do {
@@ -1766,14 +1827,27 @@ struct InitialConnectionSettingsSections: View {
             endpoint = appStore.endpoint
             token = appStore.token
             isAddingConnectionProfile = false
-            if RelayServiceChoice.fromPairingURL(url) == .mimi {
-                if !wasConfigured || qrScannerPresentation.intent == nil {
-                    // 粘贴没有扫码 Cover，不会触发 onDismiss。由工作台接续开通，
-                    // 也覆盖首台电脑建立后首次连接页被替换的情况。
-                    sessionStore.mimiRelaySetupProfileID = appStore.activeConnectionProfileID
-                } else {
-                    qrScannerPresentation.openManagedConnection()
-                }
+            let isPresentedInScanner = qrScannerPresentation.isCoverPresented || qrScannerPresentation.intent != nil
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: wasConfigured,
+                isPresentedInScanner: isPresentedInScanner,
+                wantsMimiRelaySetup: RelayServiceChoice.fromPairingURL(url) == .mimi,
+                mode: mode,
+                isPresentedInSettingsSheet: settingsSheetDismiss != nil,
+                activeProfileID: appStore.activeConnectionProfileID,
+                usesDevicePath: usesDevicePath
+            )
+            if completion == .managedInScannerStack {
+                qrScannerPresentation.scheduleManagedConnectionOnDismiss()
+            } else if case .managedInWorkbench(let deferredMimiProfileID) = completion {
+                // 立即以状态驱动登记后续 Mimi 中转配置，不依赖可能被替换的宿主视图关闭回调；
+                // RootView 与工作台会等待扫码 Cover 的 isCoverPresented 归零后再消费。
+                sessionStore.mimiRelaySetupProfileID = deferredMimiProfileID
+            }
+            if isPresentedInScanner {
+                draft.pendingPairingCompletion = completion
+            } else {
+                onPairingCompleted?(completion)
             }
             // 二维码在这里已经完成真实连接验证并提交。首屏数据继续后台加载，
             // 不让扫码页额外卡住最多 45 秒，也不要求用户重复扫描配对码。
@@ -1781,6 +1855,7 @@ struct InitialConnectionSettingsSections: View {
                 defer { isSavingConnection = false }
                 _ = await refreshCommittedConnection(
                     maxWait: wasConfigured ? 10 : 45,
+                    route: currentConnectionRoute ?? attemptedRoute,
                     forAddComputer: errorBelongsToAddComputer
                 )
             }
@@ -1791,14 +1866,52 @@ struct InitialConnectionSettingsSections: View {
             )
         } catch is CancellationError {
             isSavingConnection = false
-            setConnectionAttemptError(nil, forAddComputer: errorBelongsToAddComputer)
-            return .rejected(L10n.text("ui.the_code_scan_has_been_cancelled_please_scan"))
+            setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
+            return .cancelled
+        } catch let pairingError as PairingOnboardingAPIError {
+            isSavingConnection = false
+            let message = connectionAttemptMessage(
+                for: pairingError,
+                route: attemptedRoute,
+                intent: intent
+            )
+            // 401 短票等配对失败绝不破坏已连接的既有档案或触发凭据失效。
+            if !intent.addsConnectionProfile || appStore.activeConnectionProfile == nil {
+                if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
+                    appStore.connectionStatus = .failed(message)
+                }
+                appStore.lastError = message
+            }
+            setConnectionAttemptError(
+                message,
+                route: attemptedRoute,
+                onboardingError: pairingError.mapped,
+                forAddComputer: errorBelongsToAddComputer
+            )
+            if pairingError.action == .openManagedConnection {
+                return .requiresManagedConnection(message)
+            }
+            if message == pairingError.userFacingMessage {
+                return .onboardingFailure(pairingError.mapped)
+            }
+            return .rejected(message)
         } catch {
             isSavingConnection = false
-            appStore.connectionStatus = .failed(error.localizedDescription)
-            let message = connectionAttemptMessage(for: error, intent: intent)
-            appStore.lastError = message
-            setConnectionAttemptError(message, forAddComputer: errorBelongsToAddComputer)
+            let message = connectionAttemptMessage(
+                for: error,
+                route: attemptedRoute,
+                intent: intent
+            )
+            if !intent.addsConnectionProfile || appStore.activeConnectionProfile == nil {
+                appStore.connectionStatus = .failed(error.localizedDescription)
+                appStore.lastError = message
+            }
+            setConnectionAttemptError(
+                message,
+                route: attemptedRoute,
+                onboardingError: nil,
+                forAddComputer: errorBelongsToAddComputer
+            )
             // 扫码页失败时仍全屏停留，指引要在这里就能看到，不能等用户关掉扫码页。
             if (error as? TailcatPairingError) == .managedConnectionRequired {
                 return .requiresManagedConnection(message)
@@ -1809,27 +1922,42 @@ struct InitialConnectionSettingsSections: View {
 
     /// 二维码在本地就被判定过期，此时还没连上那台电脑。只有「重新配对当前电脑」能确定
     /// 二维码来自哪个平台；首次连接和添加电脑扫的是另一台机器，必须用通用指引（#673）。
-    private func connectionAttemptMessage(for error: Error, intent: ConnectionQRCodeScanIntent) -> String {
-        guard (error as? PairingLinkError) == .expired else {
-            return error.localizedDescription
+    private func connectionAttemptMessage(
+        for error: Error,
+        route: ConnectionProfileRoute?,
+        intent: ConnectionQRCodeScanIntent
+    ) -> String {
+        let repairPlatform: HostPlatform?
+        if case .repairCurrentProfile = intent {
+            repairPlatform = appStore.activeConnectionProfile?.hostPlatform
+        } else {
+            repairPlatform = nil
         }
-        guard case .repairCurrentProfile = intent,
-              let platform = appStore.activeConnectionProfile?.hostPlatform
-        else {
-            return HostPlatform.unknown.pairingQRCodeExpiredGuidance
-        }
-        return platform.pairingQRCodeExpiredGuidance
+        return ConnectionFailureGuidance.message(
+            for: error,
+            route: route,
+            repairPlatform: repairPlatform,
+            tailcatExperimentEnabled: !intent.addsConnectionProfile && appStore.isTailcatExperimentModeEnabled,
+            hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+        )
     }
 
-    private func refreshCommittedConnection(maxWait: TimeInterval, forAddComputer: Bool) async -> Bool {
-        let didLoad = await sessionStore.refreshAfterConnectionCommit(maxWait: maxWait)
-        if didLoad {
-            setConnectionAttemptError(nil, forAddComputer: forAddComputer)
-        } else if Task.isCancelled {
-            setConnectionAttemptError(nil, forAddComputer: forAddComputer)
-        } else {
-            setConnectionAttemptError(appStore.lastError ?? sessionStore.errorMessage, forAddComputer: forAddComputer)
-        }
+    private func refreshCommittedConnection(
+        maxWait: TimeInterval,
+        route: ConnectionProfileRoute?,
+        forAddComputer: Bool,
+        switchRequestID: UUID? = nil
+    ) async -> Bool {
+        let outcome = await sessionStore.refreshAfterConnectionCommitOutcome(maxWait: maxWait)
+        guard outcome != .cancelled, !Task.isCancelled else { return false }
+        let didLoad = outcome == .loaded
+        draft.applyCommittedConnectionRefresh(
+            didLoad: didLoad,
+            route: route,
+            forAddComputer: forAddComputer,
+            switchRequestID: switchRequestID,
+            error: appStore.lastError ?? sessionStore.errorMessage
+        )
         return didLoad
     }
 

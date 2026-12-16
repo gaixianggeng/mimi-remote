@@ -141,4 +141,188 @@ extension ConversationDataFlowTests {
         }
     }
 
+    private struct LegacyStreamedTextKey: Hashable {
+        let sessionID: String?
+        let turnID: String?
+        let itemID: String?
+        let suffix: String
+    }
+
+    private struct LegacyReasoningOracle {
+        private var streamedTextByKey: [LegacyStreamedTextKey: String] = [:]
+
+        mutating func apply(
+            sessionID: String?,
+            turnID: String?,
+            itemID: String?,
+            suffix: String,
+            delta: String
+        ) -> String? {
+            guard !delta.isEmpty else { return nil }
+            let key = LegacyStreamedTextKey(
+                sessionID: sessionID,
+                turnID: turnID,
+                itemID: itemID,
+                suffix: suffix
+            )
+            streamedTextByKey[key, default: ""].append(contentsOf: delta)
+            return streamedTextByKey.filter {
+                $0.key.sessionID == key.sessionID && $0.key.turnID == key.turnID
+                    && $0.key.itemID == key.itemID && $0.key.suffix.hasPrefix("reasoning-")
+            }.sorted {
+                let left = ($0.key.suffix.hasPrefix("reasoning-summary-") ? 0 : 1,
+                            Int($0.key.suffix.split(separator: "-").last ?? "0") ?? 0)
+                let right = ($1.key.suffix.hasPrefix("reasoning-summary-") ? 0 : 1,
+                             Int($1.key.suffix.split(separator: "-").last ?? "0") ?? 0)
+                return left < right
+            }.map(\.value).joined(separator: "\n\n")
+        }
+    }
+
+    private func makeReasoningDeltaNotification(
+        isSummary: Bool,
+        threadID: String = "thread-1",
+        turnID: String = "turn-1",
+        itemID: String? = "reason-1",
+        index: Int,
+        delta: String
+    ) -> CodexAppServerNotification {
+        var params: [String: CodexAppServerJSONValue] = [
+            "threadId": .string(threadID),
+            "turnId": .string(turnID),
+            isSummary ? "summaryIndex" : "contentIndex": .int(Int64(index)),
+            "delta": .string(delta),
+        ]
+        if let itemID {
+            params["itemId"] = .string(itemID)
+        }
+        return CodexAppServerNotification(
+            method: isSummary ? "item/reasoning/summaryTextDelta" : "item/reasoning/textDelta",
+            params: .object(params)
+        )
+    }
+
+    private func projectedReasoningContent(from event: AgentEvent?) -> String? {
+        guard case .messageCompleted(let message, _) = event else {
+            return nil
+        }
+        XCTAssertEqual(message.kind, .reasoningSummary)
+        XCTAssertEqual(message.activityPayload?.category, .thinking)
+        XCTAssertEqual(message.activityPayload?.subtitle, message.content)
+        return message.content
+    }
+
+    func testReasoningDeltaIncrementalConcatMatchesLegacyOracle() {
+        var projector = CodexAppServerEventProjector()
+        var oracle = LegacyReasoningOracle()
+
+        let steps: [(isSummary: Bool, index: Int, delta: String)] = [
+            (true, 0, ""),
+            (false, 1, "正文尾段\r"),
+            (true, 2, "总结三\r"),
+            (true, 0, "开头的🚀"),
+            (true, 0, ""),
+            (true, 1, "中间段"),
+            (true, 0, "补充"),
+            (true, 0, "补充"),
+            (false, 0, "正文首段"),
+            (true, 2, "续写"),
+            (false, 1, "再次追加"),
+            (false, 0, "·拼接"),
+            (false, 2, "最后一段"),
+            (false, 2, "最后一段"),
+            (true, 1, "\n换行内容"),
+        ]
+
+        for (stepIndex, step) in steps.enumerated() {
+            let suffix = step.isSummary ? "reasoning-summary-\(step.index)" : "reasoning-content-\(step.index)"
+            let notification = makeReasoningDeltaNotification(
+                isSummary: step.isSummary,
+                index: step.index,
+                delta: step.delta
+            )
+            let actual = projectedReasoningContent(from: projector.project(notification))
+            let expected = oracle.apply(
+                sessionID: "thread-1",
+                turnID: "turn-1",
+                itemID: "reason-1",
+                suffix: suffix,
+                delta: step.delta
+            )
+            XCTAssertEqual(actual, expected, "step \(stepIndex) (\(suffix)) 与原始拼接结果不一致")
+        }
+    }
+
+    func testReasoningDeltaBuffersIsolateItemsTurnsAndClearLifecycle() {
+        var projector = CodexAppServerEventProjector()
+
+        let itemA0 = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-a", index: 0, delta: "A0")
+        ))
+        XCTAssertEqual(itemA0, "A0")
+
+        let itemB0 = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-b", index: 0, delta: "B0")
+        ))
+        XCTAssertEqual(itemB0, "B0")
+
+        let nilItem = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: nil, index: 0, delta: "N0")
+        ))
+        XCTAssertEqual(nilItem, "N0")
+
+        let planDelta = CodexAppServerNotification(method: "item/plan/delta", params: .object([
+            "threadId": .string("thread-1"),
+            "turnId": .string("turn-1"),
+            "itemId": .string("item-a"),
+            "delta": .string("计划步骤"),
+        ]))
+        if case .messageCompleted(let planMsg, _) = projector.project(planDelta) {
+            XCTAssertEqual(planMsg.content, "计划步骤")
+        } else {
+            XCTFail("expected plan delta message")
+        }
+        let planUpdated = CodexAppServerNotification(method: "turn/plan/updated", params: .object([
+            "threadId": .string("thread-1"),
+            "turnId": .string("turn-1"),
+            "explanation": .string("完成计划"),
+        ]))
+        _ = projector.project(planUpdated)
+
+        let itemA1 = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-a", index: 0, delta: "-继续")
+        ))
+        XCTAssertEqual(itemA1, "A0-继续")
+
+        let itemACompleted = CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("thread-1"),
+            "turnId": .string("turn-1"),
+            "itemId": .string("item-a"),
+            "item": .object(["type": .string("reasoning"), "id": .string("item-a")]),
+        ]))
+        _ = projector.project(itemACompleted)
+
+        let itemARestart = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-a", index: 0, delta: "新A")
+        ))
+        XCTAssertEqual(itemARestart, "新A")
+
+        let itemBContinue = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-b", index: 1, delta: "B1")
+        ))
+        XCTAssertEqual(itemBContinue, "B0\n\nB1")
+
+        let turnCompleted = CodexAppServerNotification(method: "turn/completed", params: .object([
+            "threadId": .string("thread-1"),
+            "turnId": .string("turn-1"),
+            "turn": .object(["status": .string("completed")]),
+        ]))
+        _ = projector.project(turnCompleted)
+
+        let itemBAfterTurn = projectedReasoningContent(from: projector.project(
+            makeReasoningDeltaNotification(isSummary: true, itemID: "item-b", index: 0, delta: "重启B")
+        ))
+        XCTAssertEqual(itemBAfterTurn, "重启B")
+    }
+
 }

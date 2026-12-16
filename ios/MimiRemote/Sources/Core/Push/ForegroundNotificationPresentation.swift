@@ -6,7 +6,7 @@ import UserNotifications
 /// - 回复类（会话完成 / 失败 / 中断，agentd 推送与本机运行态通知同等对待）不再弹系统横幅，
 ///   改由 App 在顶部给一条轻提示，点按跳到对应会话；
 /// - 目标会话此刻就在某个窗口里可见时什么都不出；
-/// - 审批、补充信息与用户自设的定时提醒有时效，继续走系统横幅和声音；
+/// - 旧审批、提问、等待通知静默，用户自设的定时提醒保持原行为；
 /// - 类别不确定（旧版已排队的运行态通知、无法解码的载荷）或此刻没有能显示轻提示的前台窗口时，
 ///   按系统横幅兜底，不能把通知静默丢掉。
 ///
@@ -15,6 +15,7 @@ import UserNotifications
 enum ForegroundNotificationPresentation: Equatable {
     case quiet
     case system
+    case silentBanner
     case inApp(ForegroundSessionNotice.Tone, ForegroundSessionNotice.Target)
 
     var options: UNNotificationPresentationOptions {
@@ -26,6 +27,8 @@ enum ForegroundNotificationPresentation: Equatable {
             // 不弹横幅、不响铃，但仍写进通知中心：轻提示只有一个位置，几秒内连续收到时
             // 后到的会替换先到的；留在通知中心里的记录保证前一条不会丢，之后也能点开跳转。
             return [.list]
+        case .silentBanner:
+            return [.banner, .list]
         case .system:
             return [.banner, .sound]
         }
@@ -35,6 +38,7 @@ enum ForegroundNotificationPresentation: Equatable {
     var diagnosticOutcome: String {
         switch self {
         case .quiet: return "quiet"
+        case .silentBanner: return "silent_banner"
         case .system: return "system"
         case .inApp: return "in_app"
         }
@@ -53,7 +57,6 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
             case .completed: self = .completed
             case .failed: self = .failed
             case .interrupted: self = .interrupted
-            // 电脑端在等你确认，与审批一样需要当场看到，继续走系统横幅。
             case .pending, .resolved, .holderWaiting: return nil
             }
         }

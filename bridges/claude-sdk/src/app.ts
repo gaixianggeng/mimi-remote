@@ -1,9 +1,10 @@
 import os from "node:os";
 import path from "node:path";
+import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import { Catalog, HistoryStore } from "./claude/catalog.ts";
 import { ClaudeCodeVersionGate, type ClaudeCodeProbe } from "./claude/claudeCode.ts";
-import { systemDesktop, type DesktopSystem } from "./claude/desktop.ts";
 import { DesktopSpawnIndex } from "./claude/desktopSpawns.ts";
+import { summarizeTurn } from "./claude/history.ts";
 import { legacyIndexPath, migrateLegacyNames, readLegacyIndex } from "./claude/legacy.ts";
 import { Overlay } from "./claude/overlay.ts";
 import { sdkSessions, type ClaudeSessions } from "./claude/sdk.ts";
@@ -12,14 +13,12 @@ import { CommandCatalog, sdkCommandDiscovery, type DiscoverCommands } from "./cl
 import { ModelCatalog, sdkModelDiscovery, type DiscoverModels } from "./claude/models.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
-import { createDesktopHandlers } from "./handlers/desktop.ts";
-import { createHistoryHandlers } from "./handlers/history.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { isHolderWorking } from "./runtime/holders.ts";
 import { ThreadManager, type ManagerOptions } from "./runtime/manager.ts";
 import { unavailableRateLimits } from "./runtime/rateLimits.ts";
-import type { InitializeResponse } from "./protocol/codex/InitializeResponse.ts";
+import type { InitializeResponse } from "@mimi/appserver-kit/protocol/codex/InitializeResponse.ts";
 import { Router, type Handler, type Logger } from "./server/router.ts";
 import { logger } from "./util/logging.ts";
 import { ADAPTER_NAME, ADAPTER_VERSION, MINIMUM_CLAUDE_CODE_VERSION, USER_AGENT } from "./version.ts";
@@ -72,8 +71,11 @@ export interface AppOptions {
   claudeExecutable?: () => string;
   startQuery?: ManagerOptions["startQuery"];
   idleCloseMs?: number;
-  /** 测试用：占用登记轮询与接管的时限、进程核对。 */
-  ownership?: Pick<ManagerOptions, "ownershipPollMs" | "takeoverTimeouts" | "takeoverDeps">;
+  /** 测试用：占用登记轮询、transcript 监听与接管的时限、进程核对。 */
+  ownership?: Pick<
+    ManagerOptions,
+    "ownershipPollMs" | "transcriptPollMs" | "transcriptGrowthThrottleMs" | "transcriptWatchDebounceMs" | "takeoverTimeouts" | "takeoverDeps"
+  >;
   /** 测试用：turn 收尾后检查标题的时间点。 */
   titleCheckDelaysMs?: number[];
   /** 测试用：模型目录的来源。 */
@@ -84,8 +86,6 @@ export interface AppOptions {
   probeClaudeCode?: (executable: string) => Promise<ClaudeCodeProbe>;
   /** 发给全部已附着连接的通知；常驻模式由 main 接到会话注册表。 */
   broadcast?: ManagerOptions["broadcast"];
-  /** 测试用：Claude 桌面版的查找与深链打开。 */
-  desktop?: DesktopSystem;
   /** 缺省开启；agentd 的 Mac 配置关闭时用环境变量显式传 false。 */
   turnHintsEnabled?: boolean;
 }
@@ -108,10 +108,10 @@ export function createApp(options: AppOptions): App {
   const overlay = new Overlay(path.join(stateDir, "overlay.json"), legacyIndex);
   const desktopSpawns = new DesktopSpawnIndex();
   const catalog = new Catalog({ sessions, transcripts, activity, directories, overlay, desktopSpawns });
-  const history = new HistoryStore({ sessions, transcripts, overlay });
   const claudeExecutable = options.claudeExecutable ?? defaultClaudeExecutable;
   const claudeCode = new ClaudeCodeVersionGate(claudeExecutable, options.probeClaudeCode);
-  const manager = new ThreadManager({
+  const manager: ThreadManager = new ThreadManager({
+    previousTasks: id => history.previousTasks(id),
     claudeExecutable,
     promptSuggestionsSupported: () => claudeCode.supportsPromptSuggestions,
     log: options.log,
@@ -127,13 +127,31 @@ export function createApp(options: AppOptions): App {
     // 与 thread/list 的 updatedAt 同源：最后一条对话消息的时间（秒）。不能沿用 1 秒缓存：一轮很短的
     // 回合在这个窗口里结束时，旧索引会把回合前的时间当成最新，列表就认不出这次完成。只复用这一轮
     // 持有方扫描开始之后才发起的索引扫描，同批多个变化共用一次（#912）。
-    readActivity: async (threadId, freshSince) => {
-      await transcripts.refreshSince(freshSince);
+    readTranscriptInfo: async (threadId, freshSince, forceRefresh) => {
+      if (freshSince !== undefined) {
+        await transcripts.refreshSince(freshSince);
+      } else if (forceRefresh) {
+        await transcripts.refresh(true);
+      } else if (!transcripts.get(threadId)) {
+        await transcripts.refresh();
+      }
       const file = transcripts.get(threadId);
-      const ms = file ? await activity.lastActivityMs(file) : undefined;
+      if (!file) return undefined;
+      const ms = await activity.lastActivityMs(file);
+      return {
+        path: file.path,
+        size: file.size,
+        mtimeMs: file.mtimeMs,
+        ...(ms !== undefined ? { updatedAt: Math.floor(ms / 1000) } : {}),
+      };
+    },
+    observeTranscriptFile: async (threadId, filePath, size, mtimeMs) => {
+      const file = transcripts.observeFile(threadId, filePath, size, mtimeMs);
+      const ms = await activity.lastActivityMs(file);
       return ms === undefined ? undefined : Math.floor(ms / 1000);
     },
   });
+  const history: HistoryStore = new HistoryStore({ sessions, transcripts, overlay, progress: id => manager.get(id)?.progress });
   const holders = () => manager.holders();
   const activeTurnId = (threadId: string) => manager.get(threadId)?.activeTurnId;
   const threads = createThreadHandlers(catalog, history, {
@@ -144,12 +162,11 @@ export function createApp(options: AppOptions): App {
   });
   const historyHandlers = createHistoryHandlers(
     history,
+    summarizeTurn,
     (threadId) => activeTurnId(threadId) !== undefined,
     async (threadId) => isHolderWorking((await holders()).get(threadId)),
   );
   const turns = createTurnHandlers({ manager, catalog, sessions, holders, claudeCode, overlay });
-  const desktopSystem = options.desktop ?? systemDesktop;
-  const desktop = createDesktopHandlers({ manager, catalog, sessions, holders, desktop: desktopSystem });
   const models = new ModelCatalog({ discover: options.discoverModels ?? sdkModelDiscovery(claudeExecutable), log: options.log });
   const account = createAccountHandlers(models, () => manager.observedRateLimits ?? unavailableRateLimits());
   const commands = createCommandHandlers(
@@ -185,10 +202,6 @@ export function createApp(options: AppOptions): App {
     ["model/list", () => account.modelList()],
     ["slashCommand/list", (params) => commands.list(params)],
     ["account/rateLimits/read", () => account.rateLimitsRead()],
-    // 桌面版深链只在 macOS 上可用；其他平台不声明，客户端据此不显示入口。
-    ...(desktopSystem.platform === "darwin"
-      ? ([["thread/desktop/open", (params: unknown) => desktop.open(params)]] as Array<[string, Handler]>)
-      : []),
   ]);
   async function migrateNames(): Promise<void> {
     await overlay.load();

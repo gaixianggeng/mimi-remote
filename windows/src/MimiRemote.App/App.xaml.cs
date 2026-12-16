@@ -16,7 +16,10 @@ public sealed partial class App : Application, IDisposable
     private FileSystemWatcher? legacyTrayWatcher;
     private bool disposed;
 
-    public App() { InitializeComponent(); }
+    public App()
+    {
+        InitializeComponent();
+    }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
@@ -26,6 +29,7 @@ public sealed partial class App : Application, IDisposable
         preview = arguments.Contains("--debug-seed-ui", StringComparer.Ordinal);
 #endif
         var background = arguments.Contains("--background", StringComparer.Ordinal);
+        var pairRequested = arguments.Contains("--pair", StringComparer.Ordinal);
         var installation = preview ? null : DesktopInstallation.Find();
         if (installation?.LegacyTrayExists == true || !ClientStartup.ShouldLaunch(background, installation is not null)) { Exit(); return; }
         instance = AppInstance.FindOrRegisterForKey(installation is null ? "MimiRemote.Preview" : "MimiRemote.Installed");
@@ -39,10 +43,13 @@ public sealed partial class App : Application, IDisposable
         instance.Activated += (_, activation) =>
         {
             if (activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs backgroundLaunch &&
-                backgroundLaunch.Arguments.Contains("--background", StringComparison.Ordinal)) { return; }
+                backgroundLaunch.Arguments.Contains("--background", StringComparison.Ordinal))
+            {
+                return;
+            }
             var pair = activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch &&
                 launch.Arguments.Contains("--pair", StringComparison.Ordinal);
-            dispatcher.TryEnqueue(() => { if (pair) { window?.ShowPage("pair"); } else { window?.ShowHome(); } });
+            dispatcher.TryEnqueue(() => window?.HandleActivation(pair));
         };
         if (installation is not null)
         {
@@ -51,7 +58,7 @@ public sealed partial class App : Application, IDisposable
             if (!created) { Dispose(); Exit(); return; }
         }
         Services = new ClientContext(preview) { Installation = installation };
-        window = new MainWindow(Services);
+        window = new MainWindow(Services, pairRequested);
         window.Closed += (_, _) => Dispose();
         if (installation is not null)
         {
@@ -62,9 +69,14 @@ public sealed partial class App : Application, IDisposable
             if (installation.LegacyTrayExists) { window.Quit(); return; }
             window.InitializeTray();
         }
-        if (Environment.GetCommandLineArgs().Contains("--pair", StringComparer.Ordinal)) { window.ShowPage("pair"); }
-        else if (background) { window.HideToTray(); }
-        else { window.Activate(); }
+        if (background && !pairRequested)
+        {
+            window.HideToTray();
+        }
+        else
+        {
+            window.Activate();
+        }
     }
 
     private void WatchForLegacyTray(DesktopInstallation installation, MainWindow target)
@@ -86,7 +98,10 @@ public sealed partial class App : Application, IDisposable
 
     public void Dispose()
     {
-        if (disposed) { return; }
+        if (disposed)
+        {
+            return;
+        }
         disposed = true;
         legacyTrayWatcher?.Dispose();
         shutdownRegistration?.Unregister(null);

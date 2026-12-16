@@ -18,6 +18,11 @@ struct SessionContextSnapshot: Codable, Hashable {
     /// 仅随实时 `thread/tokenUsage/updated` 传递的数值用量，供本轮 token 计数使用；
     /// 不在 CodingKeys 中，不进入持久化。
     var tokenUsage: AppServerTokenUsageSample?
+    var progressChanges: [TurnProgressUpdate] = []
+    var harnessFacts: [HarnessProgressFact] = []
+    var harnessTeam: TurnPlanSnapshot?
+    // Transient hint on a live tool result. Never cache or serialize it.
+    var refreshHarnessDirectory = false
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
@@ -224,7 +229,101 @@ struct SessionContextSource: Identifiable, Codable, Hashable {
     }
 }
 
+/// This capability is valid for one pending request on one live connection.
+/// It must never be reconstructed from a cached approval summary.
+struct SubagentApproval: Identifiable, Hashable {
+    let id: UUID
+    let approval: ApprovalSummary
+    let order: UInt64
+    var submitted = false
+    /// The coordinator owns an agy RPC. The member only identifies its row.
+    var sourceMemberID: SessionID?
+    var memberID: SessionID? { sourceMemberID ?? approval.owningSessionID }
+}
+
+/// Older history pages have smaller ordinals. Pages of the same turn
+/// advance by offset even when turns are fetched round-robin.
+struct MemberHistoryPosition: Hashable, Comparable {
+    let page: Int
+    let turn: Int
+    let offset: Int
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.page, lhs.turn, lhs.offset) < (rhs.page, rhs.turn, rhs.offset)
+    }
+}
+
+// An attempt carries a short display snapshot only. Never retain a ticket,
+// connection, question or child address as part of a previous attempt.
+enum MemberExecutionID: Hashable {
+    case dispatch(String)
+    case claude(task: String, run: String)
+    case codex(String)
+}
+
+struct MemberExecutionSummary: Identifiable, Hashable {
+    let id: MemberExecutionID
+    let status: SubagentProductStatus
+    let assignment: String?
+    let detail: String?
+}
+
 struct SessionContextSubagent: Identifiable, Codable, Hashable {
+    var executionItemID: String?
+    var priorExecutions: [MemberExecutionSummary] = []
+    var displayedTurn: TurnID?
+
+    var executionID: MemberExecutionID? {
+        if let dispatch = swarm?.dispatchID { return .dispatch(dispatch) }
+        if let task = claude?.taskID, let run = claude?.runID { return .claude(task: task, run: run) }
+        return executionItemID.map(MemberExecutionID.codex)
+    }
+
+    private var executionSummary: MemberExecutionSummary? {
+        guard let executionID else { return nil }
+        return MemberExecutionSummary(
+            id: executionID, status: .resolve(status: status),
+            assignment: CodexSubagentItemProjection.preview(assignment),
+            detail: CodexSubagentItemProjection.preview(swarm?.result ?? statusMessage)
+        )
+    }
+
+    mutating func includeEarlier(_ older: Self) {
+        if priorExecutions.isEmpty && executionID == older.executionID {
+            priorExecutions = older.priorExecutions
+            return
+        }
+        if let end = older.executionSummary, end.status.isTerminal,
+           let index = priorExecutions.firstIndex(where: { $0.id == end.id }) {
+            let prior = priorExecutions[index]
+            if !prior.status.isTerminal || (prior.status == end.status && prior.detail == nil) {
+                priorExecutions[index] = MemberExecutionSummary(
+                    id: end.id, status: end.status, assignment: end.assignment ?? prior.assignment,
+                    detail: end.detail ?? prior.detail
+                )
+            }
+        }
+        let incoming = older.priorExecutions + [older.executionSummary].compactMap { $0 }
+        guard !incoming.isEmpty else { return }
+        var seen = Set(priorExecutions.map(\.id))
+        if let executionID { seen.insert(executionID) }
+        let missing = incoming.filter { seen.insert($0.id).inserted }
+        if !missing.isEmpty { priorExecutions.insert(contentsOf: missing, at: 0) }
+    }
+    var historyPosition: MemberHistoryPosition?
+    // nil means a sparse update; [] is an authoritative empty queue. Never encoded.
+    var liveApprovals: [SubagentApproval]?
+    // Publish only the presence of a child question, never its answers or fields.
+    var liveInputCount: Int?
+    var agentPath: String?
+    var assignment: String?
+    var swarm: SwarmMemberSnapshot?
+    // Derived from the Claude bridge. Never a session address.
+    var claude: ClaudeMemberExecution?
+    var harnessMember = false
+    var harnessAddress: HarnessMemberAddress?
+    var startsExecution = false
+    var isHistory = false
     var id: String
     var parentThreadID: String?
     var sessionID: String?
@@ -233,6 +332,11 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var status: String?
     var statusMessage: String?
     var canAcceptDirectInput: Bool?
+    /// 挂在父会话目录上的子 Agent 审批副本；与主会话 `pendingApproval` 分离，避免混淆。
+    var pendingApproval: ApprovalSummary?
+    /// 合并时显式清除父目录审批副本；不落盘，仅用于解决后的上下文更新。
+    var clearsPendingApproval: Bool
+    var resolvedApprovalID: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -240,9 +344,13 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case sessionID = "session_id"
         case nickname
         case role
+        case agentPath = "agent_path"
+        case assignment
+        case swarm
         case status
         case statusMessage = "status_message"
         case canAcceptDirectInput = "can_accept_direct_input"
+        case pendingApproval = "pending_approval"
     }
 
     private enum AlternateCodingKeys: String, CodingKey {
@@ -250,13 +358,16 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case sessionID = "sessionId"
         case statusMessage
         case canAcceptDirectInput
+        case pendingApproval
     }
 
     var displayName: String {
         if let nickname, !nickname.isEmpty {
             return nickname
         }
-        return id.isEmpty ? "Subagent" : id
+        if let agentPath, !agentPath.isEmpty { return agentPath }
+        if let role, !role.isEmpty { return role }
+        return L10n.text("ui.sub_agent")
     }
 
     init(
@@ -267,8 +378,17 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         role: String? = nil,
         status: String? = nil,
         statusMessage: String? = nil,
-        canAcceptDirectInput: Bool? = nil
+        canAcceptDirectInput: Bool? = nil,
+        pendingApproval: ApprovalSummary? = nil,
+        clearsPendingApproval: Bool = false,
+        resolvedApprovalID: String? = nil,
+        agentPath: String? = nil,
+        assignment: String? = nil,
+        startsExecution: Bool = false
     ) {
+        self.agentPath = agentPath
+        self.assignment = assignment
+        self.startsExecution = startsExecution
         self.id = id
         self.parentThreadID = parentThreadID
         self.sessionID = sessionID
@@ -277,6 +397,9 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.status = status
         self.statusMessage = statusMessage
         self.canAcceptDirectInput = canAcceptDirectInput
+        self.pendingApproval = pendingApproval
+        self.clearsPendingApproval = clearsPendingApproval
+        self.resolvedApprovalID = resolvedApprovalID
     }
 
     init(from decoder: Decoder) throws {
@@ -289,11 +412,141 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID)
             ?? alternate.decodeIfPresent(String.self, forKey: .sessionID)
         self.nickname = nickname
+        self.agentPath = try container.decodeIfPresent(String.self, forKey: .agentPath)
+        self.swarm = try container.decodeIfPresent(SwarmMemberSnapshot.self, forKey: .swarm)
+        self.assignment = try container.decodeIfPresent(String.self, forKey: .assignment)
         self.role = try container.decodeIfPresent(String.self, forKey: .role)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
         self.statusMessage = try container.decodeIfPresent(String.self, forKey: .statusMessage)
             ?? alternate.decodeIfPresent(String.self, forKey: .statusMessage)
         self.canAcceptDirectInput = try container.decodeIfPresent(Bool.self, forKey: .canAcceptDirectInput)
             ?? alternate.decodeIfPresent(Bool.self, forKey: .canAcceptDirectInput)
+        self.pendingApproval = try container.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
+            ?? alternate.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
+        self.clearsPendingApproval = false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(parentThreadID, forKey: .parentThreadID)
+        try container.encodeIfPresent(sessionID, forKey: .sessionID)
+        try container.encodeIfPresent(nickname, forKey: .nickname)
+        try container.encodeIfPresent(role, forKey: .role)
+        try container.encodeIfPresent(agentPath, forKey: .agentPath)
+        try container.encodeIfPresent(assignment, forKey: .assignment)
+        try container.encodeIfPresent(swarm, forKey: .swarm)
+        try container.encodeIfPresent(status, forKey: .status)
+        try container.encodeIfPresent(statusMessage, forKey: .statusMessage)
+        try container.encodeIfPresent(canAcceptDirectInput, forKey: .canAcceptDirectInput)
+        try container.encodeIfPresent(pendingApproval, forKey: .pendingApproval)
+    }
+}
+
+extension SessionContextSubagent {
+    /// Preserve identity independently of status. Prior history may fill in
+    /// missing metadata but must never reopen a completed execution.
+    mutating func supplement(from previous: SessionContextSubagent) {
+        parentThreadID = previous.parentThreadID ?? parentThreadID
+        sessionID = sessionID ?? previous.sessionID
+        let earlierPage = historyPosition.flatMap { current in previous.historyPosition.map { current < $0 } } ?? false
+        let sameExecution = executionID != nil && executionID == previous.executionID
+        let different = executionID != nil && previous.executionID != nil && !sameExecution
+        let repeated = different && previous.priorExecutions.contains { $0.id == executionID }
+        if earlierPage || repeated || (different && isHistory && !previous.isHistory && claude == nil) {
+            let older = self
+            self = previous
+            includeEarlier(older)
+            nickname = nickname ?? older.nickname
+            role = role ?? older.role
+            agentPath = agentPath ?? older.agentPath
+            if older.canAcceptDirectInput == false { canAcceptDirectInput = false }
+            return
+        }
+        historyPosition = historyPosition ?? previous.historyPosition
+        nickname = nickname ?? previous.nickname
+        role = role ?? previous.role
+        agentPath = agentPath ?? previous.agentPath
+        if let current = claude {
+            if let prior = previous.claude {
+                let sameTask = current.taskID != nil && current.taskID == prior.taskID
+                let later: Bool
+                let older: Bool
+                if sameTask, let nextRun = current.runID, let priorRun = prior.runID {
+                    later = priorRun.utf16.lexicographicallyPrecedes(nextRun.utf16)
+                    older = nextRun.utf16.lexicographicallyPrecedes(priorRun.utf16)
+                } else {
+                    later = false
+                    older = false
+                }
+                if older || (isHistory && !previous.isHistory && !later)
+                    || (!later && SubagentProductStatus.resolve(status: previous.status).isTerminal
+                        && status != previous.status) {
+                    let incoming = self
+                    priorExecutions = previous.priorExecutions
+                    claude = prior
+                    includeEarlier(incoming)
+                    status = previous.status
+                    statusMessage = previous.statusMessage
+                    assignment = previous.assignment
+                    isHistory = previous.isHistory
+                    return
+                }
+            }
+            includeEarlier(previous)
+            return
+        }
+        executionItemID = executionItemID ?? previous.executionItemID
+        claude = previous.claude
+        let newDispatch = swarm?.dispatchID != nil && swarm?.dispatchID != previous.swarm?.dispatchID
+        let backfill = isHistory && !previous.isHistory && previous.swarm != nil
+        if backfill {
+            nickname = previous.nickname ?? nickname
+            role = previous.role ?? role
+        }
+        if (!newDispatch && !different) || backfill { assignment = assignment ?? previous.assignment }
+        if previous.canAcceptDirectInput == false || canAcceptDirectInput == nil {
+            canAcceptDirectInput = previous.canAcceptDirectInput
+        }
+        if backfill {
+            swarm = previous.swarm
+            includeEarlier(previous)
+            status = previous.status
+            statusMessage = previous.statusMessage
+            assignment = previous.assignment ?? assignment
+            isHistory = false
+            return
+        }
+        if swarm != nil {
+            includeEarlier(previous)
+            if !newDispatch, SubagentProductStatus.resolve(status: previous.status).isTerminal,
+               !SubagentProductStatus.resolve(status: status).isTerminal {
+                self.swarm = previous.swarm
+                status = previous.status
+                statusMessage = previous.statusMessage
+                isHistory = previous.isHistory
+            }
+            return
+        }
+        swarm = previous.swarm
+        if priorExecutions.isEmpty && !different {
+            priorExecutions = previous.priorExecutions
+        } else {
+            includeEarlier(previous)
+        }
+        if different { return }
+        let prior = SubagentProductStatus.resolve(status: previous.status)
+        let candidate = SubagentProductStatus.resolve(status: status)
+        let historicalBackfill = isHistory && !previous.isHistory && prior != .unknown
+        if historicalBackfill || (prior.isTerminal && (!startsExecution || isHistory || sameExecution))
+            || (candidate == .dispatched && prior != .unknown) {
+            status = previous.status
+            statusMessage = previous.statusMessage ?? statusMessage
+            isHistory = previous.isHistory
+        } else if status == nil || candidate == .unknown && prior != .unknown {
+            status = previous.status
+            isHistory = previous.isHistory
+        }
+        if !startsExecution { statusMessage = statusMessage ?? previous.statusMessage }
     }
 }

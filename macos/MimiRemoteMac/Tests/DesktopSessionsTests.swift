@@ -156,22 +156,12 @@ final class LocalGatewayClientTests: XCTestCase {
 final class SessionsStoreTests: XCTestCase {
     private struct FakeSource: DesktopSessionSource {
         var results: [SessionRuntime: Result<DesktopSessionListing, LocalGatewayError>]
-        var openResult: Result<ClaudeDesktopOpenResult, LocalGatewayError> = .success(ClaudeDesktopOpenResult(alreadyInDesktop: false))
-        var opened: OpenLog? = nil
 
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            try results[runtime, default: .failure(.invalidResponse)].get()
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                try self.results[runtime, default: .failure(.invalidResponse)].get()
+            }
         }
-
-        func openInClaudeDesktop(threadID: String, cwd: String, port: Int) async throws -> ClaudeDesktopOpenResult {
-            opened?.append("\(threadID)@\(cwd):\(port)")
-            return try openResult.get()
-        }
-    }
-
-    final class OpenLog: @unchecked Sendable {
-        private(set) var entries: [String] = []
-        func append(_ entry: String) { entries.append(entry) }
     }
 
     private func listing(_ runtime: SessionRuntime, ids: [String], hasMore: Bool = false) -> DesktopSessionListing {
@@ -179,6 +169,91 @@ final class SessionsStoreTests: XCTestCase {
             DesktopSession(threadID: $0, runtime: runtime, title: $0, projectName: "p", cwd: "/p",
                            updatedAt: Date(), activity: .idle, holder: nil)
         }, hasMore: hasMore)
+    }
+
+    func testOverviewUsesMostRecentSessionsAcrossRuntimesAndFocusingClearsHiddenFilters() async throws {
+        let store = SessionsStore.demo
+        let scope = SessionScope(host: SessionRuntime.allCases, clients: [])
+        let newest = store.recent(for: scope)
+        XCTAssertEqual(newest.count, 3)
+        XCTAssertEqual(newest.map(\.runtime), [.codex, .claude, .codex])
+        store.filter = .claude
+        store.query = "没有匹配的搜索"
+        XCTAssertEqual(store.recent(for: scope), newest)
+        XCTAssertTrue(store.visibleSections.isEmpty)
+
+        let target = try XCTUnwrap(newest.first)
+        store.focus(target)
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.filter, .all)
+        XCTAssertEqual(store.selectedSession, target)
+        XCTAssertEqual(store.scrollAnchor, target.id)
+        XCTAssertTrue(store.isShowingDetail)
+
+        store.toggleDetail()
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertEqual(store.selectedSession, target)
+        store.toggleDetail()
+        XCTAssertEqual(store.selectedSession, target)
+        XCTAssertTrue(store.isShowingDetail)
+        store.showAll()
+        XCTAssertNil(store.selectedSession)
+        XCTAssertNil(store.scrollAnchor)
+        XCTAssertFalse(store.isShowingDetail)
+    }
+
+    func testFilteredRefreshKeepsLocationButHiddenAndRemovedSessionsCannotBeOpened() async throws {
+        let store = SessionsStore(source: FakeSource(results: [
+            .codex: .success(listing(.codex, ids: ["shared"])),
+            .claude: .success(listing(.claude, ids: ["shared"])),
+        ]))
+        let endpoint = "http://127.0.0.1:8787"
+        await store.reload(endpoint: endpoint, runtimes: [.codex, .claude])
+        let codex = try XCTUnwrap(store.sessions.first(where: { $0.runtime == .codex }))
+        store.focus(codex)
+        store.query = "sha"
+        store.filter = .codex
+        store.scrollAnchor = codex.id
+        await store.reload(endpoint: endpoint, runtimes: [.codex, .claude])
+        XCTAssertEqual(store.query, "sha")
+        XCTAssertEqual(store.filter, .codex)
+        XCTAssertEqual(store.scrollAnchor, codex.id)
+        XCTAssertEqual(store.selectedSession, codex)
+        XCTAssertTrue(store.isShowingDetail)
+
+        store.filter = .claude
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertNil(store.selectedSession)
+        store.select(codex.id)
+        XCTAssertFalse(store.isShowingDetail)
+
+        store.focus(codex)
+        await store.reload(endpoint: endpoint, runtimes: [.claude])
+        XCTAssertNil(store.selectedSession)
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertNil(store.scrollAnchor)
+        store.focus(codex)
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertEqual(store.sessions.first?.runtime, .claude)
+    }
+
+    func testOverviewRefreshRejectsStoppedServiceEvenWithPreviousStatus() async {
+        let host = HostStore.preview(.ready)
+        let store = SessionsStore.demo
+        XCTAssertTrue(store.isDemo)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(store.phase, .loaded)
+        XCTAssertEqual(store.recent(for: host.sessionScope).count, 3)
+        host.lifecycle = .stopped
+        XCTAssertNotNil(host.status)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.lifecycle, .stopped)
+        XCTAssertTrue(store.sessions.isEmpty)
+        if case .failed = store.phase {
+            XCTAssertFalse(store.isRefreshing)
+        } else {
+            XCTFail("已停服时不能继续显示旧会话。")
+        }
     }
 
     func testMergesRuntimesAndFilters() async {
@@ -196,7 +271,9 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertEqual(store.visibleSections.flatMap(\.sessions).map(\.threadID), ["k2"])
         store.query = "nothing"
         XCTAssertTrue(store.isEmptyAfterFiltering)
-        XCTAssertTrue(store.hasMore, "筛选后为空时仍要能继续读取更早的会话")
+        XCTAssertFalse(store.filteredHasMore)
+        store.choose(.codex)
+        XCTAssertTrue(store.filteredHasMore, "当前助手有更多历史时可继续读取")
     }
 
     func testEmptyFirstPagesStillOfferMore() async {
@@ -229,33 +306,8 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertTrue(store.sessions.isEmpty)
     }
 
-    func testOpenInClaudeDesktopCallsSourceThenRefreshes() async {
-        let log = OpenLog()
-        let claude = DesktopSession(threadID: "k1", runtime: .claude, title: "k1", projectName: "p", cwd: "/repo",
-                                    updatedAt: Date(), activity: .idle, holder: nil)
-        let store = SessionsStore(source: FakeSource(results: [
-            .claude: .success(DesktopSessionListing(sessions: [claude], hasMore: false)),
-        ], opened: log), refreshDelay: .zero)
-        await store.openInClaudeDesktop(claude, endpoint: "http://127.0.0.1:9000", runtimes: [.claude])
-        XCTAssertEqual(log.entries, ["k1@/repo:9000"])
-        XCTAssertNil(store.actionError)
-        XCTAssertNil(store.workingSessionID)
-        XCTAssertEqual(store.phase, .loaded, "打开后刷新列表以更新占用状态")
-    }
-
-    func testOpenInClaudeDesktopFailureIsShown() async {
-        let claude = DesktopSession(threadID: "k1", runtime: .claude, title: "k1", projectName: "p", cwd: "/repo",
-                                    updatedAt: nil, activity: .idle, holder: nil)
-        let store = SessionsStore(source: FakeSource(results: [:], openResult: .failure(
-            .requestRejected(code: -32602, reason: "not_installed", message: "Claude Desktop is not installed")
-        )), refreshDelay: .zero)
-        await store.openInClaudeDesktop(claude, endpoint: "http://127.0.0.1:8787", runtimes: [.claude])
-        XCTAssertEqual(store.actionError, "这台电脑上没有安装 Claude 桌面版。")
-        XCTAssertNil(store.workingSessionID)
-    }
-
     func testOpenInCodexDesktopOpensOrShowsError() async {
-        let store = SessionsStore(source: FakeSource(results: [:]), refreshDelay: .zero)
+        let store = SessionsStore(source: FakeSource(results: [:]))
         let codex = DesktopSession(threadID: "c1", runtime: .codex, title: "c1", projectName: "p", cwd: "/repo",
                                    updatedAt: nil, activity: .running, holder: .otherCodexProcess)
         var opened: [String] = []
@@ -268,7 +320,7 @@ final class SessionsStoreTests: XCTestCase {
     }
 
     func testContinueInTerminalLaunchesGeneratedCommandOrExplains() async {
-        let store = SessionsStore(source: FakeSource(results: [:]), refreshDelay: .zero)
+        let store = SessionsStore(source: FakeSource(results: [:]))
         let codex = DesktopSession(threadID: "c1", runtime: .codex, title: "c1", projectName: "p", cwd: "/repo",
                                    updatedAt: nil, activity: .running, holder: nil)
         var launched: [TerminalHandoffCommand] = []
@@ -284,6 +336,32 @@ final class SessionsStoreTests: XCTestCase {
             return TerminalHandoffCommand(cwd: "", argv: [])
         }, launch: { _ in })
         XCTAssertEqual(store.actionError, "这一轮结束后才能在终端继续。")
+    }
+
+    func testContinueInTerminalHidesInvalidCommandResponseDetailsAndAllowsRetry() async {
+        let store = SessionsStore(source: FakeSource(results: [:]))
+        let session = DesktopSession(
+            threadID: "c1", runtime: .codex, title: "c1", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil
+        )
+        var commandAttempts = 0
+
+        await store.continueInTerminal(session, command: { _, _, _ in
+            commandAttempts += 1
+            throw AgentClientError.invalidResponse("keyNotFound argv at response.payload")
+        }, launch: { _ in XCTFail("异常回执不应启动终端") })
+
+        XCTAssertEqual(store.actionError, "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。")
+        XCTAssertFalse(store.actionError?.contains("keyNotFound") == true)
+        XCTAssertNil(store.workingSessionID)
+
+        await store.continueInTerminal(session, command: { _, id, cwd in
+            commandAttempts += 1
+            return TerminalHandoffCommand(cwd: cwd, argv: ["codex", "resume", id])
+        }, launch: { _ in throw TerminalLaunchError.commandRejected("Herdr") })
+        XCTAssertEqual(commandAttempts, 2, "失败后应能再次生成交接命令")
+        XCTAssertEqual(store.actionError, "Herdr 没有接受继续会话的命令。请重试。")
+        XCTAssertNil(store.workingSessionID)
     }
 
     func testMissingServiceOrRuntimesExplainsWhy() async {
@@ -317,6 +395,8 @@ final class SessionsStoreTests: XCTestCase {
         emptyClaudeStore.filter = .claude
         XCTAssertEqual(emptyClaudeStore.emptyState, .noSessions(.claude, hasMore: false))
         emptyClaudeStore.query = "login"
+        XCTAssertEqual(emptyClaudeStore.emptyState, .noMatches(hasMore: false))
+        emptyClaudeStore.choose(.all)
         XCTAssertEqual(emptyClaudeStore.emptyState, .noMatches(hasMore: true))
 
         // 3. Claude 读取失败（Codex 正常）：切换到 Claude 时由空状态直接展示失败原因，顶部提示条不重复展示。
@@ -365,17 +445,6 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertEqual(DesktopSessionParser.holder(from: ["claudeOwner": ["entrypoint": "claude-desktop-3p"]], runtime: .claude), .claudeDesktop)
     }
 
-    func testPrimaryActionOnlyForClaudeAndRespectsTurnsAndHolders() {
-        XCTAssertNil(DesktopSessionActions.primary(for: session(.codex)), "Codex 桌面版交接在下一步")
-        XCTAssertEqual(DesktopSessionActions.primary(for: session(.claude)), .openInClaudeDesktop)
-        XCTAssertEqual(DesktopSessionActions.primary(for: session(.claude, activity: .failed)), .openInClaudeDesktop)
-        XCTAssertEqual(DesktopSessionActions.primary(for: session(.claude, activity: .running)), .waitForTurn)
-        XCTAssertEqual(DesktopSessionActions.primary(for: session(.claude, activity: .waitingForApproval)), .waitForTurn)
-        XCTAssertEqual(DesktopSessionActions.primary(for: session(.claude, holder: .claudeDesktop)), .bringClaudeDesktopForward)
-        XCTAssertNil(DesktopSessionActions.primary(for: session(.claude, holder: .claudeTerminal)))
-        XCTAssertNil(DesktopSessionActions.primary(for: session(.claude, holder: .otherClaudeProcess)))
-    }
-
     func testTerminalRules() {
         XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex)))
         XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex, activity: .running)), "Codex 终端与 Mimi 可同时使用")
@@ -409,29 +478,6 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertLessThan(exportLine, script.range(of: "exec ")!.lowerBound, "要在启动命令之前生效")
     }
 
-    func testAuthorizationKeepsPagingUntilTheSessionIsFound() async throws {
-        var calls = 0
-        let found = try await LocalGatewayClient.authorizeThread("target", cwd: "/repo") { params in
-            calls += 1
-            XCTAssertEqual(params["cwd"] as? String, "/repo")
-            let isLast = calls == 9
-            return [
-                "data": [["id": isLast ? "target" : "other-\(calls)"]],
-                "nextCursor": isLast ? "" : "c\(calls)",
-            ]
-        }
-        XCTAssertTrue(found, "超过 6 页的旧会话也要能打开")
-        XCTAssertEqual(calls, 9)
-
-        calls = 0
-        let missing = try await LocalGatewayClient.authorizeThread("target", cwd: "/repo") { _ in
-            calls += 1
-            return ["data": [], "nextCursor": "same"]
-        }
-        XCTAssertFalse(missing)
-        XCTAssertEqual(calls, LocalGatewayClient.authorizationPageLimit, "游标出错时不能死循环")
-    }
-
     func testHandoffArgumentsAndFriendlyErrors() {
         XCTAssertEqual(
             AgentCommandClient.handoffCommandArguments(runtime: .claude, threadID: "abc", cwd: "/repo"),
@@ -443,6 +489,31 @@ final class DesktopSessionActionsTests: XCTestCase {
         )
         XCTAssertTrue(LocalGatewayError.requestRejected(code: -32080, reason: nil, message: "app-server method 不允许").errorDescription?.contains("重新启动") == true)
         XCTAssertEqual(LocalGatewayError.requestRejected(code: 1, reason: "other", message: "原文").errorDescription, "原文")
+    }
+
+    func testTerminalLaunchFailureCopyDoesNotExposeSystemOrTerminalOutput() {
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(
+                NSError(domain: NSCocoaErrorDomain, code: 4, userInfo: [NSLocalizedDescriptionKey: "private path"]),
+                appTitle: "终端"
+            ).localizedDescription,
+            "没能在终端里打开。请确认终端可以正常启动后重试。"
+        )
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(TerminalLaunchError.commandRejected("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
+            "Herdr 没有接受继续会话的命令。请重试。"
+        )
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(TerminalLaunchError.appNotReady("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
+            "Herdr 的窗口没有就绪。请打开 Herdr 后重试。"
+        )
+        XCTAssertEqual(
+            TerminalLaunchError.scriptPreparationFailed.localizedDescription,
+            "没能准备继续会话的终端命令。请重试。"
+        )
+        XCTAssertFalse(TerminalLaunchError.appUnavailable("终端").localizedDescription.contains("private path"))
     }
 }
 
@@ -459,17 +530,15 @@ final class SessionRuntimeSelectionTests: XCTestCase {
 @MainActor
 final class SessionsStoreOutcomeTests: XCTestCase {
     private struct SlowClaudeSource: DesktopSessionSource {
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
-            if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
-            return DesktopSessionListing(sessions: [DesktopSession(
-                threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
-                updatedAt: Date(), activity: .idle, holder: nil
-            )], hasMore: false)
-        }
-
-        func openInClaudeDesktop(threadID: String, cwd: String, port: Int) async throws -> ClaudeDesktopOpenResult {
-            ClaudeDesktopOpenResult(alreadyInDesktop: false)
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
+                if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
+                return DesktopSessionListing(sessions: [DesktopSession(
+                    threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
+                    updatedAt: Date(), activity: .idle, holder: nil
+                )], hasMore: false)
+            }
         }
     }
 

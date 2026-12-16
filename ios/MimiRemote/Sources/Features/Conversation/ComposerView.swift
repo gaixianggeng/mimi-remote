@@ -14,6 +14,11 @@ enum VoiceTranscriptionDefaults {
     }
 }
 
+private struct ComposerModelObservation: Equatable {
+    let menuOptions: [CodexAppServerModelOption]
+    let sessionSelection: HarnessModelSelection?
+}
+
 struct ComposerView: View {
     // 相关实现按职责分布在 Composer* 扩展文件中；这些成员保持 module-internal，
     // 仅用于跨文件扩展协作，不构成对外 API。
@@ -26,6 +31,11 @@ struct ComposerView: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.accessibilityReduceTransparency) var reduceTransparency
     @Environment(\.composerLayoutHandoff) var composerLayoutHandoff
+    @Environment(\.phoneConversationKeyboardVisible) var phoneKeyboardVisible
+    @Environment(\.phoneConversationDetailIsActive) var isPhoneDetailActive
+    @Environment(\.phoneConversationAvailableHeight) var phoneConversationAvailableHeight
+    var typography = ConversationTypography()
+    @ScaledMetric(relativeTo: .subheadline) var modelLabelSize: CGFloat = ConversationMetrics.metadataSize
     @State var composerState = ComposerState()
     @State var activeComposerDraftScope = ComposerDraftScopeKey.none
     @State var composerTextExternalRevision = 0
@@ -48,13 +58,16 @@ struct ComposerView: View {
     @State var isGoalStatusExpanded = false
     @State var isClaudeTakeoverConfirmationPresented = false
     @State var attachmentErrorMessage: String?
+    @State var deepSeekPermissionAlertLease: SessionSelectionLease?
     @State var isVoicePressActive = false
     @State var isVoiceTranscribing = false
     @State var voiceTranscriptionTask: Task<Void, Never>?
     @State var activeVoiceTranscriptionContext: VoiceTranscriptionContext?
     @State var retryableVoiceTranscription: RetryableVoiceTranscription?
     @State var measuredComposerTextHeight: CGFloat = 0
+    @State var measuredPhoneComposerCardHeight: CGFloat = 0
     @State var isComposerTextComposing = false
+    @State var isComposerTextEditing = false
     @State var composerTextSubmitBridge = ComposerTextSubmitBridge()
     @State var composerTextFocusRequestID: UUID?
     // 收起状态服务 iPad 的显式操作，以及提问卡片内联输入框聚焦时的自动让位。
@@ -158,7 +171,9 @@ struct ComposerView: View {
             await autoDismissVoiceErrorIfNeeded(voiceInput.errorMessage)
         }
         .onAppear {
-            sessionStore.activeComposerInstanceID = composerInstanceID
+            if isPhoneDetailActive {
+                sessionStore.activeComposerInstanceID = composerInstanceID
+            }
             switchComposerDraftScope(to: currentComposerDraftScope)
             restoreFollowUpDeliveryForReappearance()
             composerState.setSendMode(
@@ -180,6 +195,7 @@ struct ComposerView: View {
                 sessionStore.activeComposerInstanceID = nil
             }
             composerLayoutHandoff?.unregister(composerInstanceID)
+            isComposerTextEditing = false
             synchronizeComposerTextBeforeDraftScopeChange()
             sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
             sessionStore.saveComposerModelSelection(
@@ -199,20 +215,14 @@ struct ComposerView: View {
     func composerPresentedContent(tokens: ThemeTokens) -> some View {
         // 外层保持透明，由底部输入面板承担唯一主表面；面板内部依靠实色和间距分组，
         // 不再叠加玻璃材质、键帽高光或投影。
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: usesIntegratedPhoneComposer ? ConversationMetrics.composerSpacing : 10) {
             queuedTurnTray
-            // iPhone 把会话状态并入唯一 Composer 外壳；iPad 继续使用独立托盘，
-            // 保留宽屏上的信息密度与既有收起布局。
-            if !usesNarrowComposerLayout {
-                composerStatusTray
-            }
             pendingApprovalAction
             pendingUserInputAction
             voiceErrorMessage
             voiceNoticeMessage
             attachmentErrorNotice
             contextWindowNoticeBox()
-            clipboardImageNotice
             FileUploadJobsStrip(store: sessionStore.fileUploadStore, scope: activeComposerDraftScope)
                 .environmentObject(themeStore)
             attachmentStrip
@@ -221,7 +231,7 @@ struct ComposerView: View {
             composerInputRow(tokens: tokens)
         }
         // 零尺寸键盘快捷键不能作为 VStack 的 arranged child：即使自身是 0×0，
-        // 它仍会吃掉一段 spacing，让 iPhone 输入卡无故悬高 10pt。
+        // 它仍会吃掉一段 spacing，让 iPhone 输入卡无故悬高。
         .background(alignment: .topLeading) {
             voiceKeyboardShortcutButton
                 .overlay {
@@ -243,7 +253,7 @@ struct ComposerView: View {
                 options: composerState.turnOptions,
                 modelOptions: modelOptionsForMenu
             ) { options in
-                composerState.updateTurnOptions { $0 = options }
+                composerState.applyAdvancedTurnOptions(options)
             }
         }
         .sheet(item: $previewingAttachment) { item in
@@ -251,7 +261,7 @@ struct ComposerView: View {
                 .environmentObject(themeStore)
         }
         .sheet(item: $goalEditor) { draft in
-            ThreadGoalEditorSheet(draft: draft)
+            ThreadGoalEditorSheet(draft: draft, appStore: sessionStore.appStore)
                 .environmentObject(sessionStore)
                 .environmentObject(themeStore)
         }
@@ -259,12 +269,13 @@ struct ComposerView: View {
             PendingUserInputSheet(
                 presentation: presentation,
                 isSubmitting: sessionStore.isUserInputResponsePending(presentation.request),
-                draft: pendingUserInputDraftBinding,
+                draft: pendingUserInputDraftBinding(for: presentation.request),
                 onSubmit: { answers in
                     sessionStore.respondToUserInput(presentation.request, answers: answers)
                 }
             )
             .environmentObject(themeStore)
+            .environmentObject(sessionStore.contextStore)
         }
         .sheet(item: $editingQueuedTurn) { draft in
             QueuedTurnEditorSheet(draft: draft) { payload in
@@ -278,6 +289,7 @@ struct ComposerView: View {
         .sheet(isPresented: $showsQueuedTurnManager) {
             QueuedTurnManagerSheet(
                 turns: sessionStore.selectedQueuedTurns,
+                showsGuideCurrentTurn: sessionStore.supportsTurnSteer(runtimeProvider: composerRuntimeProvider),
                 canGuideCurrentTurn: canUseGuidedFollowUp,
                 onUpdate: { turn, payload in
                     _ = sessionStore.updateQueuedTurn(clientMessageID: turn.id, payload: payload)
@@ -350,7 +362,6 @@ struct ComposerView: View {
     /// 草稿作用域、宽度档位、设置项与待答输入的变化。
     func composerScopeObservers(_ content: AnyView) -> some View {
         content
-        .onReceive(Self.clipboardRefreshPublisher) { _ in refreshClipboardImageAvailability() }
         .onReceive(NotificationCenter.default.publisher(for: .agentQuestionInputFocusDidChange)) { notification in
             if let focused = notification.userInfo?["isFocused"] as? Bool {
                 isExternalQuestionFieldEditing = focused
@@ -361,7 +372,6 @@ struct ComposerView: View {
                 isExternalQuestionFieldEditing = false
             }
         }
-        .onChange(of: activeComposerDraftScope, initial: true) { _, _ in refreshClipboardImageAvailability() }
         .onChange(of: availableWidth, initial: true) { _, width in
             guard let width else { return }
             composerLayoutBaseTier = ComposerLayoutTier.baseTier(width: width, previous: composerLayoutBaseTier)
@@ -399,11 +409,25 @@ struct ComposerView: View {
         .onChange(of: pendingUserInputSelectionIdentity) { previous, current in
             synchronizePendingUserInputPresentation(previous: previous, current: current)
         }
+        .onReceive(sessionStore.memberQuestionPresentations) { id in
+            guard isPhoneDetailActive, !sessionStore.isSelectedSessionObserving,
+                  let request = sessionStore.selectedSession?.pendingUserInput,
+                  request.sourceMemberID != nil, PendingUserInputPresentation.id(for: request) == id else { return }
+            presentPendingUserInputSheet(request)
+        }
     }
 
     /// 草稿与模型选择的保存、上传完成和外部追加的正文。
     func composerDraftObservers(_ content: AnyView) -> some View {
-        content
+        let modelObservation = ComposerModelObservation(
+            menuOptions: modelOptionsForMenu,
+            sessionSelection: sessionStore.selectedSession?.harnessModelSelection
+        )
+
+        return content
+        .onChange(of: isPhoneDetailActive) { _, isActive in
+            handlePhoneDetailActiveChange(isActive)
+        }
         .onChange(of: composerState.draftSnapshot()) { _, snapshot in
             // 每次确认文字或附件变化都写入稳定内存仓，视图突然重建时也能恢复最新草稿。
             sessionStore.saveComposerDraft(snapshot, for: activeComposerDraftScope)
@@ -413,7 +437,8 @@ struct ComposerView: View {
             sessionStore.saveComposerModelSelection(snapshot, for: activeComposerDraftScope)
         }
         .onChange(of: sessionStore.latestFileUploadCompletion) { _, completion in
-            guard let completion,
+            guard isPhoneDetailActive,
+                  let completion,
                   completion.targetScope == activeComposerDraftScope,
                   !composerState.attachments.contains(where: {
                       $0.id == "uploadedFile:\(completion.attachment.uploadID)"
@@ -424,6 +449,7 @@ struct ComposerView: View {
             composerState.addAttachment(.uploadedFile(completion.attachment))
         }
         .onReceive(sessionStore.composerDraftAppends) { event in
+            guard isPhoneDetailActive else { return }
             applyExternalDraftAppend(event)
         }
         .onChange(of: selectedSessionRuntimeProviderForModelMenu) { _, _ in
@@ -436,12 +462,21 @@ struct ComposerView: View {
             enforceComposerTurnSettingsPolicy()
             clampModelSelectionToSelectedSessionRuntime()
         }
-        .onChange(of: modelOptionsForMenu) { _, _ in
-            // model/list 刷新后能力元数据可能变化；立即清理当前模型已不支持的推理强度。
-            guard activeComposerDraftScope == currentComposerDraftScope else {
+        .onChange(of: modelObservation) { previous, current in
+            // 目录变化仍需校验全部模型选择；会话投影变化只刷新继承会话模型的选择。
+            guard activeComposerDraftScope == currentComposerDraftScope,
+                  previous.menuOptions != current.menuOptions
+                    || composerState.turnOptions.harnessComposerModelSource == .session
+            else {
                 return
             }
             clampModelSelectionToSelectedSessionRuntime()
+        }
+        .onChange(of: sessionStore.preserveThreadPermissionRuntimeProviders) { _, _ in
+            guard activeComposerDraftScope == currentComposerDraftScope else {
+                return
+            }
+            restoreComposerPermissionSelection(for: activeComposerDraftScope)
         }
     }
 
@@ -473,6 +508,18 @@ struct ComposerView: View {
 
     @discardableResult
     func submitDraft() -> Bool {
+        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu ?? composerState.turnOptions.runtimeProvider
+        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
+           activeComposerDraftScope == currentComposerDraftScope,
+           canSubmitDraft {
+            // Match the store's runtime lock and normalization before taking the draft.
+            var options = preparedTurnOptionsForSubmit()
+            options.runtimeProvider = runtimeProvider
+            if RuntimeFeatureSupport.requiresDeepSeekFullAccess(options.sanitizedForRuntimePolicy()) {
+                deepSeekPermissionAlertLease = sessionStore.currentSelectionLease()
+                return false
+            }
+        }
         guard synchronizeComposerTextBeforeSubmit() else {
             return false
         }
@@ -641,7 +688,9 @@ struct ComposerView: View {
             // local:* 只是创建接口返回前的临时身份。服务端 ID 回来时迁移当前可见草稿，
             // 避免用户正在输入的追加指令和模型选择被新 scope 的默认值覆盖。
             sessionStore.saveComposerDraft(outgoingDraft, for: nextScope)
-            sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            if outgoingModelSelection.harnessModelSource != .draftDefault {
+                sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            }
             sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: nextScope)
             sessionStore.removeComposerDraft(for: previousScope)
             sessionStore.removeComposerModelSelection(for: previousScope)
@@ -786,7 +835,7 @@ struct ComposerView: View {
         return session.isRunning &&
             composerState.sendMode == .standard &&
             sessionStore.canControlSession(session) &&
-            !RuntimeFeatureSupport.isDeepSeek(composerRuntimeProvider)
+            sessionStore.supportsTurnSteer(runtimeProvider: composerRuntimeProvider)
     }
 
     var canUseGuidedFollowUp: Bool {
@@ -892,14 +941,22 @@ struct ComposerView: View {
                 }
             }
             .padding(10)
-            // 待发送内容悬浮在正文上方，复用输入框的模糊材质，避免高对比文字穿透后叠字。
+            // 待发送内容悬浮在正文上方，与当前输入卡保持同一套表面材质（iPhone 与 iPad 都是透明玻璃）。
             // 圆角略小于主输入框，保留二级浮层层级，不与主要输入操作争夺注意力。
-            .background {
-                composerContainerBackground(shape: shape, tokens: tokens)
-            }
-            .overlay {
-                shape.strokeBorder(tokens.border.opacity(0.58), lineWidth: 0.75)
-            }
+            .modifier(
+                ComposerCardSurfaceModifier(
+                    shape: shape,
+                    tokens: tokens,
+                    colorScheme: colorScheme,
+                    reduceTransparency: reduceTransparency,
+                    increasedContrast: colorSchemeContrast == .increased,
+                    usesFloatingGlass: composerUsesFloatingGlassSurface,
+                    voiceAccentBorderColor: nil,
+                    solidBorderColor: tokens.border.opacity(0.58),
+                    borderWidth: 0.75,
+                    presentsInGlassContainer: composerChromeUnderlay.groupsLiquidGlass
+                )
+            )
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .accessibilityElement(children: .contain)
         }
@@ -935,7 +992,8 @@ struct ComposerView: View {
                 }
                 .disabled(turn.dispatchState == .dispatching)
 
-                if turn.intent.canGuideCurrentTurn {
+                if turn.intent.canGuideCurrentTurn,
+                   sessionStore.supportsTurnSteer(runtimeProvider: composerRuntimeProvider) {
                     Button {
                         _ = sessionStore.guideQueuedTurnNow(clientMessageID: turn.id)
                     } label: {
@@ -971,94 +1029,6 @@ struct ComposerView: View {
         .padding(.leading, 2)
     }
 
-
-    @ViewBuilder
-    var composerStatusTray: some View {
-        let visibleGoal = selectedVisibleThreadGoal
-        let usageNotice = selectedComposerUsageNotice
-        let ownershipNotice = sessionStore.selectedOwnershipNotice
-        // Claude 被 Mac 持有本身就是只读的原因；运行中的持有会话同时满足「仅观察」，
-        // 只保留信息更完整的持有态，不叠两枚 chip。
-        let sessionControlNotice = ownershipNotice == nil ? sessionStore.selectedSessionControlNotice : nil
-        if ownershipNotice != nil ||
-            sessionControlNotice != nil ||
-            usageNotice != nil ||
-            visibleGoal != nil {
-            ComposerStatusTray(
-                sessionControlNotice: sessionControlNotice,
-                ownershipNotice: ownershipNotice,
-                // 阻断额度已经由 Conversation 顶部唯一状态区展示，Composer 不再重复一份。
-                quotaNotice: nil,
-                usage: usageNotice,
-                goal: visibleGoal,
-                placement: usesNarrowComposerLayout ? .embedded : .standalone,
-                isGoalExpanded: isGoalStatusExpanded,
-                isGoalUpdating: sessionStore.isUpdatingThreadGoal,
-                goalErrorMessage: sessionStore.threadGoalErrorMessage,
-                isRefreshDisabled: sessionStore.isRefreshingSelectedSession || sessionStore.isLoading,
-                allowsTakeOver: sessionStore.selectedSessionAllowsTakeOver,
-                onTakeOver: {
-                    sessionStore.takeOverSelectedSession()
-                },
-                onTakeOverHeldSession: {
-                    isClaudeTakeoverConfirmationPresented = true
-                },
-                onRefreshUsage: {
-                    Task {
-                        await sessionStore.refreshCurrentContext(origin: .routine)
-                    }
-                },
-                onEditGoal: {
-                    if let goal = visibleGoal {
-                        goalEditor = ThreadGoalEditorDraft(sessionID: goal.threadID, existing: goal)
-                    }
-                },
-                onTogglePauseGoal: {
-                    if let goal = visibleGoal {
-                        Task { await sessionStore.updateSelectedThreadGoalStatus(nextPrimaryGoalStatus(for: goal.status)) }
-                    }
-                },
-                onCompleteGoal: {
-                    Task { await sessionStore.updateSelectedThreadGoalStatus(.complete) }
-                },
-                onClearGoal: {
-                    Task { await sessionStore.clearSelectedThreadGoal() }
-                },
-                onToggleGoalExpanded: {
-                    withAnimation(composerMotionAnimation) {
-                        isGoalStatusExpanded.toggle()
-                    }
-                }
-            )
-            .environmentObject(themeStore)
-            // 只在出现持有态时探测一次主机是否支持 thread/takeover，老主机不出现接管按钮。
-            .task(id: ownershipNotice?.sessionID) {
-                guard let sessionID = ownershipNotice?.sessionID else {
-                    return
-                }
-                await sessionStore.refreshClaudeTakeoverSupportIfNeeded(sessionID: sessionID)
-            }
-            // 接管会结束 Mac 上的一个进程，必须二次确认；失败后按钮保留可重试。
-            .confirmationDialog(
-                L10n.text("ui.take_over_claude_session_confirm_title"),
-                isPresented: $isClaudeTakeoverConfirmationPresented,
-                titleVisibility: .visible,
-                presenting: ownershipNotice
-            ) { notice in
-                Button(L10n.text("ui.take_over_claude_session_confirm_action"), role: .destructive) {
-                    let sessionID = notice.sessionID
-                    Task { await sessionStore.takeOverHeldClaudeSession(sessionID: sessionID) }
-                }
-            } message: { notice in
-                Text(notice.takeOverConfirmationMessage)
-            }
-            .transition(
-                reduceMotion || usesNarrowComposerLayout
-                    ? .opacity
-                    : .move(edge: .top).combined(with: .opacity)
-            )
-        }
-    }
 
     var selectedComposerUsageNotice: CodexUsageDisplaySummary? {
         guard sessionStore.selectedQuotaNotice == nil,
@@ -1140,10 +1110,8 @@ struct ComposerView: View {
 
     func composerInputRow(tokens: ThemeTokens) -> some View {
         Group {
-            if usesNarrowComposerLayout {
+            if usesIntegratedPhoneComposer {
                 phoneComposerCardBox(tokens: tokens)
-            } else if usesCollapsedIPadComposer {
-                collapsedIPadComposerCardBox(tokens: tokens)
             } else {
                 composerCardBox(tokens: tokens)
             }
@@ -1157,88 +1125,87 @@ struct ComposerView: View {
         )
     }
 
-    /// iPhone 始终保留同一个编辑器和工具栏：空草稿是一行，正文增加时按 TextKit
-    /// 实际高度自然向上生长。这样不再需要向上箭头，也避免切换 View 树打断输入法。
-    func phoneComposerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 4) {
-            // 状态是输入上下文的一部分，不再单独绘制第二张材质卡。展开时整个
-            // Composer 向上生长，编辑器和主工具栏仍保持同一外轮廓与阅读顺序。
-            composerStatusTray
-            expandedPhoneComposerContent(tokens: tokens)
-
-            // 工具栏身份稳定，输入区增高时只向上生长，不重新插入或缩放按钮。
-            compactPrimaryComposerToolbar(showsModelTitle: compactToolbarShowsModelTitle)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity)
-        .background {
-            composerContainerBackground(shape: shape, tokens: tokens)
-        }
-        .overlay {
-            shape.strokeBorder(composerCardBorderColor(tokens), lineWidth: composerCardBorderWidth)
-        }
-        .tint(tokens.accent)
-    }
-
-    func expandedPhoneComposerContent(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: composerCardSpacing) {
-            composerTextArea(tokens: tokens)
+    func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
+            composerTextArea(tokens: tokens, singleLine: singleLine)
             voiceReviewNotice
         }
-        // 水平保留 10pt 阅读边距，与参考输入光标位置对齐；竖向由外层 8pt 统一控制，避免单行态
-        // 在编辑器与工具栏之间多出一档空白。
-        .padding(.horizontal, 2)
+        // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
+        .padding(.horizontal, singleLine ? 2 : 10)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return VStack(alignment: .leading, spacing: composerCardSpacing) {
-            // iPad、iPad mini 与 Catalyst 有稳定的横向空间，直接展示发送上下文；
-            // iPhone 则统一收进底部「+」，不再保留需要二次展开的“快捷”状态。
-            if !usesNarrowComposerLayout {
-                composerContextControlsRow
+            // 收起只替换输入行，状态和材质留在原来的层级，两个展开操作各自响应。
+            composerStatusHeaderBox()
+            if usesCollapsedIPadComposer {
+                collapsedIPadComposerCardBox(tokens: tokens)
+            } else {
+                expandedComposerFields(tokens: tokens)
             }
-            composerTextArea(tokens: tokens)
-            voiceReviewNotice
+        }
+        .padding(.horizontal, usesNarrowComposerLayout ? 8 : composerCardPadding)
+        .padding(.vertical, ConversationMetrics.composerSpacing)
+        .frame(maxWidth: .infinity)
+        .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
+        .tint(tokens.accent)
+    }
+
+    /// 分屏跨过窄档阈值时只调整周边控件。编辑器、选区与输入法上下文不换树。
+    func expandedComposerFields(tokens: ThemeTokens) -> some View {
+        ExpandedComposerLayout {
+            VStack(alignment: .leading, spacing: composerCardSpacing) {
+                composerTextArea(tokens: tokens)
+                    .padding(.horizontal, usesNarrowComposerLayout ? 10 : 8)
+                voiceReviewNotice
+            }
+            HStack(spacing: 0) { collapseComposerButton }
+            compactLeadingControlsBox(showsModelTitle: compactToolbarShowsModelTitle, includesAddContent: true)
+            HStack(spacing: 0) {
+                if !usesNarrowComposerLayout { contextControlsBox() }
+            }
             primaryComposerToolbar
         }
-        .padding(composerCardPadding)
-        .frame(maxWidth: .infinity)
-        .background {
-            composerContainerBackground(shape: shape, tokens: tokens)
-        }
-        .tint(tokens.accent)
-        .overlay {
-            shape.strokeBorder(composerCardBorderColor(tokens), lineWidth: composerCardBorderWidth)
-        }
     }
 
-    @ViewBuilder
-    func composerContainerBackground(
+    /// iPhone 与 iPad 的输入卡共用这一层表面。玻璃是否落地由 `ComposerCardResolvedSurface`
+    /// 决定。宽档玻璃卡放进 `GlassEffectContainer`，正文直接滑到卡片后面，不再隔一层底板。
+    func composerCardSurfaceModifier(
         shape: RoundedRectangle,
         tokens: ThemeTokens
-    ) -> some View {
-        // 输入卡是实色面，不是材质层。
-        //
-        // 正文由 `safeAreaInset` 让位，卡片后方压根没有内容可供 Material 采样折射；
-        // 之前那层 Material + tint + 两道阴影只在暖白画布上折射出第三圈模糊白边，
-        // 花了成本却买不到任何虚化。参考实现（Claude iOS）同样是一块实色近白面，
-        // 只靠单层柔和阴影与画布分离，这里对齐同一档质感。
-        let fill = colorScheme == .light ? tokens.inputBackground : tokens.elevatedSurface
-        // 增强对比度时边界交给描边，阴影再压一档，避免和实线描边叠成脏边。
-        let shadowOpacity: Double = colorSchemeContrast == .increased
-            ? 0.05
-            : (colorScheme == .light ? 0.06 : 0.22)
-
-        shape
-            .fill(fill)
-            .shadow(color: Color.black.opacity(shadowOpacity), radius: 6, y: 2)
+    ) -> ComposerCardSurfaceModifier<RoundedRectangle> {
+        ComposerCardSurfaceModifier(
+            shape: shape,
+            tokens: tokens,
+            colorScheme: colorScheme,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased,
+            usesFloatingGlass: composerUsesFloatingGlassSurface,
+            voiceAccentBorderColor: composerActiveVoiceBorderColor(tokens),
+            solidBorderColor: composerCardBorderColor(tokens),
+            borderWidth: composerCardBorderWidth,
+            presentsInGlassContainer: composerChromeUnderlay.groupsLiquidGlass
+        )
     }
 
-    func composerTextArea(tokens: ThemeTokens) -> some View {
-        ZStack(alignment: .topLeading) {
+    /// 与会话页底衬共用同一判定。宽档（`phoneConversationKeyboardVisible == nil`）
+    /// 在玻璃模式下把卡片放进玻璃容器，并要求列表不要再铺底板。
+    var composerChromeUnderlay: ConversationComposerChromeUnderlay {
+        ConversationComposerChromeUnderlay.resolve(
+            usesFloatingGlass: composerUsesFloatingGlassSurface,
+            interfaceStyle: themeStore.interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased,
+            usesPhoneIntegratedChrome: phoneKeyboardVisible != nil
+        )
+    }
+
+    func composerTextArea(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
+        let topInset = singleLine
+            ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
+            : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
+        return ZStack(alignment: .topLeading) {
             ComposerTextView(
                 text: composerDraftBinding,
                 submitBridge: composerTextSubmitBridge,
@@ -1249,9 +1216,7 @@ struct ComposerView: View {
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
                 maxHeight: composerMaxHeight,
-                textContainerInset: usesNarrowComposerLayout
-                    ? UIEdgeInsets(top: 8, left: 0, bottom: 0, right: 0)
-                    : .zero,
+                textContainerInset: UIEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0),
                 onSubmit: { submitDraft() },
                 onContentHeightChange: { height in
                     if abs(measuredComposerTextHeight - height) > 0.5 {
@@ -1286,16 +1251,19 @@ struct ComposerView: View {
                 onSkillAutocompleteDismiss: {
                     activeSkillQuery = nil
                 },
-                onPasteImages: composerPasteImagesHandler
+                onPasteImages: composerPasteImagesHandler,
+                onEditingStateChange: phoneKeyboardVisible == nil ? nil : { isComposerTextEditing = $0 }
             )
-            .frame(height: composerTextHeight)
+            .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
 
             if composerState.draft.isEmpty && !isComposerTextComposing {
-                // 占位文案复用 TextKit 的手机上内边距，确保首行文字与真实输入基线一致。
-                Text(composerPlaceholderText)
-                    .font(themeStore.uiFont(.body))
+                // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
+                Text(resolvedComposerPlaceholderText)
+                    .font(themeStore.uiFont(size: typography.bodySize))
                     .foregroundStyle(tokens.conversationTertiaryText)
-                    .padding(.top, usesNarrowComposerLayout ? 8 : 0)
+                    .lineLimit(singleLine ? 1 : nil)
+                    .truncationMode(.tail)
+                    .padding(.top, topInset)
                     .allowsHitTesting(false)
             }
         }
@@ -1368,25 +1336,11 @@ struct ComposerView: View {
         return colorScheme == .light && !usesNarrowComposerLayout ? 1 : 0.75
     }
 
-    @ViewBuilder
+    /// 发送、语音等主要动作固定在末端。模型和上下文由 ExpandedComposerLayout 独立测量。
     var primaryComposerToolbar: some View {
-        if usesCompactComposerMetrics {
-            compactPrimaryComposerToolbar(showsModelTitle: compactToolbarShowsModelTitle)
-        } else {
-            // 宽档与紧凑档共用同一组擦除边界：两条分支都在 `primaryComposerToolbar`
-            // 的组合类型里，任一分支直接平铺复杂控件，都会让真机解析元数据时栈溢出（#852）。
-            HStack(spacing: 10) {
-                addContentControlBox()
-                // 模型永不收起：不能改设置时也留锁定图标，与窄、中档一致（#835）。
-                modelControlBox(showsTitle: true)
-                deliveryControlBox()
-                Spacer(minLength: 0)
-                contextWindowControlBox()
-                optionsControlBox()
-                microphoneControlBox()
-                submitControlBox()
-            }
-            .frame(maxWidth: .infinity)
+        HStack(spacing: 8) {
+            compactToolControlsBox()
+            submitControlBox()
         }
     }
 
@@ -1407,11 +1361,18 @@ struct ComposerView: View {
             && !compactToolbarShowsInlineDeliveryControl
     }
 
-    func compactPrimaryComposerToolbar(showsModelTitle: Bool) -> some View {
+    func compactPrimaryComposerToolbar(
+        showsModelTitle: Bool,
+        includesAddContent: Bool = true,
+        usesIntegratedPhoneLayout: Bool = false
+    ) -> some View {
         CompactComposerToolbarShell(
-            leadingControls: compactLeadingControlsBox(showsModelTitle: showsModelTitle),
-            toolControls: compactToolControlsBox(),
-            submitControl: submitControlBox(),
+            leadingControls: compactLeadingControlsBox(
+                showsModelTitle: showsModelTitle,
+                includesAddContent: includesAddContent
+            ),
+            toolControls: compactToolControlsBox(includesMicrophone: !usesIntegratedPhoneLayout),
+            submitControl: usesIntegratedPhoneLayout ? phoneTrailingActionBox() : submitControlBox(),
             spacing: usesNarrowComposerLayout ? 6 : 10
         )
     }
@@ -1703,6 +1664,7 @@ struct ComposerView: View {
         tint: Color? = nil,
         titleMaxWidth: CGFloat? = nil,
         usesCondensedTitle: Bool = false,
+        fallbackTitle: String? = nil,
         accessibilityLabel: String
     ) -> some View {
         ComposerToolbarControlLabel(
@@ -1714,7 +1676,8 @@ struct ComposerView: View {
             titleMaxWidth: titleMaxWidth,
             accessibilityLabel: accessibilityLabel,
             usesPhoneStyle: usesNarrowComposerLayout,
-            usesCondensedTitle: usesCondensedTitle
+            usesCondensedTitle: usesCondensedTitle,
+            fallbackTitle: fallbackTitle
         )
     }
 
@@ -1802,10 +1765,12 @@ struct ComposerView: View {
                 Text(L10n.text("ui.voice_draft_to_be_confirmed"))
                     .lineLimit(1)
             }
-            .font(themeStore.uiFont(.caption, weight: .medium))
+            .font(usesIntegratedPhoneComposer
+                ? themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium)
+                : themeStore.uiFont(.caption, weight: .medium))
             .foregroundStyle(themeStore.tokens(for: colorScheme).accent)
             .padding(.horizontal, 9)
-            .frame(height: 28)
+            .frame(minHeight: usesIntegratedPhoneComposer ? ConversationMetrics.pillHeight : 28)
             .background(themeStore.tokens(for: colorScheme).accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)

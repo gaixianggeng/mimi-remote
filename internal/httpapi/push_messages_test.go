@@ -206,10 +206,10 @@ func TestRetryableErrorPreservesBackgroundObservation(t *testing.T) {
 	if _, ok := active["thread-1"]; !ok {
 		t.Fatal("retry closed active turn observation")
 	}
-	broker := &codexGatewayBroker{router: router, policy: policy, key: "session", activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}, detachedAt: time.Now().Add(-20 * time.Minute)}
+	broker := &codexGatewayBroker{router: router, policy: policy, key: "session", activeTurns: map[brokerTurnKey]struct{}{}, startingTurns: map[string]*brokerStartingTurn{}, detachedAt: time.Now().Add(-20 * time.Minute)}
 	broker.observeLifecycle(websocket.TextMessage, started)
 	broker.observeLifecycle(websocket.TextMessage, retry)
-	if _, ok := broker.activeTurns["thread-1"]; !ok {
+	if !broker.threadHasActiveTurnLocked("thread-1") {
 		t.Fatal("retry removed active broker turn")
 	}
 	if reason := broker.sweepCloseReason(time.Now()); reason != "" {

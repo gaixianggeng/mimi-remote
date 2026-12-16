@@ -1794,6 +1794,166 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(socket.sentTurns.first?.clientMessageID, laterClientMessageID)
     }
 
+    func testRestartRecoversOutOfOrderPermissionProofsAcrossHistoryPages() async throws {
+        let project = makeProject(id: "permission-boundary-history-pages")
+        let session = makeSession(
+            id: "permission-history-pages", projectID: project.id, title: "History",
+            status: SessionStatus.completed.rawValue, source: "codex"
+        )
+        let oldestID = "oldest-permission-message"
+        let newestID = "newest-permission-message"
+        func proof(_ id: String) -> CodexHistoryMessage {
+            CodexHistoryMessage(
+                role: "user", content: "confirmed", createdAt: Date(timeIntervalSince1970: 1),
+                clientMessageID: id, turnID: "turn-\(id)"
+            )
+        }
+        let olderCursor = "permission-older"
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session],
+            historyPages: [session.id: HistoryMessagesPage(
+                messages: [proof(newestID)], previousCursor: olderCursor, hasMoreBefore: true
+            )],
+            historyCursorPages: [olderCursor: HistoryMessagesPage(messages: [proof(oldestID)])]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueProofTests.\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: FileQueuedTurnStore(directoryURL: directory),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.sessions = [session]
+        var composer = ComposerState()
+        composer.applyPermissionMode(.fullAccess, sessionIsRunning: true)
+        let firstPermission = composer.permissionSelectionSnapshot()
+        composer.applyPermissionMode(.readOnly, sessionIsRunning: true)
+        let secondPermission = composer.permissionSelectionSnapshot()
+        let later = QueuedTurnEntry(
+            sessionID: session.id, projectID: project.id,
+            payload: CodexAppServerTurnPayload(prompt: "后续等待项"), clientMessageID: "plain-follower", intent: .standard
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[session.id] = [later]
+            store.pendingPermissionTurnBoundariesBySessionID[session.id] = [
+                PendingPermissionTurnBoundary(
+                    sessionID: session.id, clientMessageID: oldestID, permissionSelection: firstPermission
+                ),
+                PendingPermissionTurnBoundary(
+                    sessionID: session.id, clientMessageID: newestID, permissionSelection: secondPermission
+                )
+            ]
+        })
+
+        await store.reconcilePersistedQueuedTurns()
+
+        XCTAssertEqual(client.requestedMessageCursors, [nil, olderCursor])
+        XCTAssertNil(store.pendingPermissionTurnBoundary(for: session.id))
+        XCTAssertEqual(store.queuedTurns(sessionID: session.id).map(\.clientMessageID), [later.clientMessageID])
+    }
+
+    func testRestartFindsAcceptedStartProofOnOlderHistoryPage() async throws {
+        let project = makeProject(id: "accepted-start-history-pages")
+        let session = makeSession(
+            id: "accepted-start-history-pages", projectID: project.id, title: "History",
+            status: SessionStatus.completed.rawValue, source: "codex"
+        )
+        let targetTurnID = "previously-accepted-turn"
+        let olderCursor = "accepted-older"
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session],
+            historyPages: [session.id: HistoryMessagesPage(
+                messages: [], previousCursor: olderCursor, hasMoreBefore: true
+            )],
+            historyCursorPages: [olderCursor: HistoryMessagesPage(messages: [
+                CodexHistoryMessage(
+                    role: "user", content: "confirmed", createdAt: Date(timeIntervalSince1970: 1),
+                    clientMessageID: "accepted-message", turnID: targetTurnID
+                )
+            ])]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueProofTests.\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: FileQueuedTurnStore(directoryURL: directory),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.sessions = [session]
+        let follower = QueuedTurnEntry(
+            sessionID: session.id, projectID: project.id,
+            payload: CodexAppServerTurnPayload(prompt: "后续等待项"), clientMessageID: "plain-follower",
+            intent: .standard, expectedTurnID: targetTurnID, waitsForAcceptedTurnStart: true
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[session.id] = [follower]
+        })
+
+        await store.reconcilePersistedQueuedTurns()
+
+        XCTAssertEqual(client.requestedMessageCursors, [nil, olderCursor])
+        let recovered = try XCTUnwrap(store.queuedTurns(sessionID: session.id).first)
+        XCTAssertNotEqual(recovered.waitsForAcceptedTurnStart, true)
+        XCTAssertNil(recovered.expectedTurnID)
+    }
+
+    func testPersistedQueueRecoveryCannotInsertPreviousHostSessionAfterSwitch() async throws {
+        let project = makeProject(id: "queue-recovery-host-switch")
+        let old = makeSession(
+            id: "same-session-id", projectID: project.id, title: "Old host",
+            status: SessionStatus.completed.rawValue, source: "codex"
+        )
+        let current = makeSession(
+            id: old.id, projectID: project.id, title: "Current host",
+            status: SessionStatus.completed.rawValue, source: "codex"
+        )
+        let gate = PreparedConnectionGate()
+        defer { Task { await gate.release() } }
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            sessionHandler: { _, _ in
+                await gate.wait()
+                return SessionResponse(session: old)
+            }
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueRecoveryScopeTests.\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: FileQueuedTurnStore(directoryURL: directory),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let waiting = QueuedTurnEntry(
+            sessionID: old.id, projectID: project.id, payload: CodexAppServerTurnPayload(prompt: "队列项"),
+            clientMessageID: "queued-before-switch", intent: .standard
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[old.id] = [waiting]
+        })
+        let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+        await gate.waitUntilStarted()
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787", token: "test-token",
+            profileTarget: .newProfile(id: "queue-test-mac-b", displayName: "Mac B"),
+            installationID: "queue-test-installation-b"
+        ))
+        store.sessions = [current]
+
+        await gate.release()
+        await recovery.value
+        XCTAssertEqual(store.sessionsByID[current.id]?.title, "Current host")
+        XCTAssertTrue(store.queuedTurns(sessionID: current.id).isEmpty)
+    }
+
     func testCompletedSessionAwaitingAcceptedStartMarksPermissionChangeForFreshTurn() async throws {
         let project = makeProject(id: "proj_completed_queue_permission_change")
         let completed = makeSession(

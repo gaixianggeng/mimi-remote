@@ -731,6 +731,59 @@ final class NotificationRouteResolutionTests: XCTestCase {
         XCTAssertEqual(NotificationRouteDiagnostics.entries().last?.reason, "target_missing")
     }
 
+    func testObsoleteMissingNotificationDoesNotReplaceCurrentFeedback() async {
+        await assertObsoleteNotificationFailureIsSilent(
+            AgentAPIError.server(status: 404, message: "synthetic fixture")
+        )
+    }
+
+    func testObsoleteNotificationCredentialFailureDoesNotTerminateCurrentConnection() async {
+        await assertObsoleteNotificationFailureIsSilent(AgentAPIError.credentialsInvalid(status: 401))
+    }
+
+    private func assertObsoleteNotificationFailureIsSilent(_ failure: AgentAPIError) async {
+        let project = makeProject(id: "notification-obsolete-failure")
+        let readGate = PreparedConnectionGate()
+        defer { Task { await readGate.release() } }
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [],
+            projectPages: [project.id: SessionsPage(sessions: [])],
+            sessionHandler: { _, _ in
+                await readGate.wait()
+                throw failure
+            }
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let store = makeStore(client: client, appStore: appStore)
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID,
+            projectID: project.id,
+            sessionID: "older-notification",
+            runtimeProvider: "codex"
+        )
+        let oldIntent = store.notificationNavigation.accept()
+        let old = Task { await store.openSessionFromNotification(route, navigationIntent: oldIntent) }
+        await readGate.waitUntilStarted()
+        // 新通知已经入队，尚未改变选择。旧请求的完成仍不得报告应用状态。
+        let currentIntent = store.notificationNavigation.accept()
+        store.setStatusMessage("当前操作反馈")
+        let currentFeedback = store.operationFeedback
+
+        await readGate.release()
+        let oldOutcome = await old.value
+
+        XCTAssertEqual(oldOutcome, .superseded)
+        XCTAssertTrue(store.notificationNavigation.isCurrent(currentIntent))
+        XCTAssertEqual(store.statusMessage, "当前操作反馈")
+        XCTAssertEqual(store.operationFeedback, currentFeedback)
+        XCTAssertNil(store.connectionTermination)
+        XCTAssertFalse(appStore.requiresRePairing)
+    }
+
     func testNewestNotificationWinsWhenOlderReadReturnsFirst() async {
         await assertNewestNotificationWins(olderReturnsFirst: true)
     }

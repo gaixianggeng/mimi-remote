@@ -4,6 +4,10 @@ enum AppDiagnosticStage: String, Codable, Sendable {
     case lifecycle
     case connection
     case reconnection
+    case pairingTemporaryTunnel = "pairing_temporary_tunnel"
+    case pairingTicketClaim = "pairing_ticket_claim"
+    case pairingStableTunnel = "pairing_stable_tunnel"
+    case pairingGatewayVerification = "pairing_gateway_verification"
     case sessionList = "session_list"
     case sessionHistory = "session_history"
     case messageSend = "message_send"

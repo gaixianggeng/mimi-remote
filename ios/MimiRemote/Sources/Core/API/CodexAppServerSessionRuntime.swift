@@ -23,8 +23,11 @@ enum CodexAppServerProtocolDiagnostics {
 enum CodexAppServerSessionRuntimeError: LocalizedError {
     case invalidGatewayURL
     case gatewayUnavailable
+    case channelUnavailable(RuntimeChannelDiagnostic)
     case threadSearchUnavailable
     case threadGoalsUnavailable
+    case turnSteerUnavailable
+    case forkResultUnconfirmed
     case projectNotFound(String)
     case projectRequired
     case sessionNotFound(SessionID)
@@ -43,10 +46,16 @@ enum CodexAppServerSessionRuntimeError: LocalizedError {
             return L10n.text("ui.app_server_gateway_url_is_invalid")
         case .gatewayUnavailable:
             return L10n.text("ui.agentd_does_not_enable_app_server_gateway_please")
+        case .channelUnavailable(let diagnostic):
+            return diagnostic.localizedMessage
         case .threadSearchUnavailable:
             return L10n.text("ui.currently_agentd_or_codex_app_server_does_not")
         case .threadGoalsUnavailable:
             return L10n.text("ui.the_current_running_channel_does_not_support_goals")
+        case .turnSteerUnavailable:
+            return L10n.text("ui.the_current_running_channel_does_not_support_steer")
+        case .forkResultUnconfirmed:
+            return L10n.text("ui.error_outcome_unknown")
         case .projectNotFound(let projectID):
             return L10n.format("ui.the_project_does_not_exist_or_is_not", projectID)
         case .projectRequired:
@@ -109,7 +118,7 @@ struct CodexAppServerResolvedServerRequests {
     var approvalSessionIDs: [SessionID] = []
     var userInputSessionIDs: [SessionID] = []
     var approvalRequests: [CodexAppServerServerRequest] = []
-    var userInputRequests: [CodexAppServerServerRequest] = []
+    var userInputRequests: [(request: CodexAppServerServerRequest, localID: String)] = []
 }
 
 struct CodexMimiTaskCallIdentity: Hashable {
@@ -206,6 +215,7 @@ actor CodexAppServerSessionRuntime {
     /// 丢弃配置的次数。Bundle 用它判断共享快照是否还有效：daemon 重载可能只让其中一个
     /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
     private(set) var configInvalidationSequence: UInt64 = 0
+    private(set) var isRetired = false
     var connection: CodexAppServerConnection?
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
@@ -256,11 +266,16 @@ actor CodexAppServerSessionRuntime {
     // 列表级实时更新（#683）：没有邮箱的会话收到权威快照（状态、持有方、标题）时交给它，
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
-    var pendingApprovalRequestsByID: [String: CodexAppServerServerRequest] = [:]
-    var pendingUserInputRequestsByID: [String: CodexAppServerServerRequest] = [:]
+    var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
+    var subagentParentByID: [SessionID: SessionID] = [:]
+    var interactionOrder: UInt64 = 0
+    var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
+    var pendingApprovalRequestsByID: [CodexPendingRequestKey: CodexAppServerServerRequest] = [:]
+    var pendingUserInputRequestsByID: [CodexPendingRequestKey: CodexAppServerServerRequest] = [:]
+    var inputPresentations: [CodexPendingRequestKey: (id: String, order: UInt64)] = [:]
     // notification 与 reverse server request 由两条 pump 投递。resolved/terminal 可能先落到 actor，
     // 因此保留有界 tombstone，拒绝随后迟到的旧请求，避免重新生成孤儿待输入状态。
-    var resolvedServerRequestTombstonesByKey: [String: Date] = [:]
+    var resolvedServerRequestTombstonesByKey: [CodexPendingRequestKey: Date] = [:]
     var terminalTurnTombstonesByKey: [String: Date] = [:]
     var terminalSessionBarriers: [SessionID: Date] = [:]
     var accountRateLimit: RateLimitSummary?
@@ -314,8 +329,16 @@ actor CodexAppServerSessionRuntime {
     let gatewayDefaults: UserDefaults
     var rateLimitRequestTimeout: TimeInterval {
         // Claude 首次读取可能需要通过交互式 `/status` 刷新 Keychain 凭据；
-        // 该请求仍在独立 actor/transport 上等待，不阻塞主线程。Codex 保持原 5 秒上限。
-        runtimeProvider == "claude" ? min(requestTimeout, 15) : min(requestTimeout, 5)
+        // Antigravity (`agy`) 首次读取需要运行 `agy --print /usage` 获取云端额度；
+        // 请求仍在独立 actor/transport 上等待，不阻塞主线程。Codex 保持原 5 秒上限。
+        switch runtimeProvider {
+        case "claude":
+            return min(requestTimeout, 15)
+        case "agy":
+            return min(requestTimeout, 20)
+        default:
+            return min(requestTimeout, 5)
+        }
     }
     // 每个 thread 最近一次收到上游实时通知的时间。thread/list、thread/read 偶发把正在执行的
     // turn 误读成 idle/notLoaded；刚收到过实时信号的 thread 在这个时间窗内不接受 history 降级。
@@ -435,7 +458,7 @@ actor CodexAppServerSessionRuntime {
         )
     }
 
-    func validateDirectGateway() async throws {
+    func validateDirectGateway(preservesInitializeCancellation: Bool = false) async throws {
         let config = try await ensureConfig(forceRefresh: true)
         guard runtimeGatewayAvailable(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
@@ -443,7 +466,10 @@ actor CodexAppServerSessionRuntime {
         // Codex 探针使用无名短连接，既不接管正式会话，也不占常驻 broker 槽位。
         let gatewayURL = try gatewayURL(from: config, purpose: .probe)
         let probe = CodexAppServerConnection(transport: transportFactory())
-        try await probe.connect(url: gatewayURL, token: token)
+        try await probe.connect(
+            url: gatewayURL, token: token, initializeTimeout: requestTimeout,
+            preservesInitializeCancellation: preservesInitializeCancellation
+        )
         await probe.disconnect()
     }
 
@@ -460,13 +486,12 @@ actor CodexAppServerSessionRuntime {
         }
     }
 
-    func setSessionIndexObserver(_ observer: (@Sendable (AgentSession) -> Void)?) {
-        sessionIndexObserver = observer
-    }
-
     /// 主机切换结束或候选验证失败时显式释放连接和 pump。
     /// 不能只依赖 deinit，否则短时间内可能同时残留多条业务 WebSocket。
     func shutdownForHostSwitch() async {
+        guard !isRetired else { return }
+        isRetired = true
+        invalidateConfigSnapshot()
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
         await cancelConnectionAttempt()
@@ -576,11 +601,18 @@ actor CodexAppServerSessionRuntime {
         let useIndex = runtimeProvider == "codex" && !stateDBOnlyListUnavailable
             && !threadListScanCursors.contains(.init(cwd: nil, cursor: cursor))
         var page: SessionsPage
+        let globalBaseContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: WorkspaceSwipeSignpost.rpcContext?.workspaceID ?? "",
+            runtime: runtimeProvider,
+            mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+        )
         do {
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
-                cursor: cursor
-            )
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(globalBaseContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             if !useIndex { rememberThreadListScanCursor(page, cwd: nil) }
             globalListVerifiedMissingSessionIDs.subtract(page.sessions.map(\.id))
@@ -593,10 +625,14 @@ actor CodexAppServerSessionRuntime {
             // 没有已知缺口的带游标空页直接续读；完整空首屏或已知缺口才确认历史。
             let needsEmptyPageVerification = cursor == nil && page.sessions.isEmpty && !page.hasMore
             if useIndex, needsEmptyPageVerification || !repairCandidates.isEmpty {
-                let scanned = try await sendControlledGlobalThreadList(
-                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                    cursor: cursor
-                )
+                var verifyContext = globalBaseContext
+                verifyContext.attemptKind = .fallbackScan
+                let scanned = try await WorkspaceSwipeSignpost.$rpcContext.withValue(verifyContext) {
+                    try await sendControlledGlobalThreadList(
+                        builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                        cursor: cursor
+                    )
+                }
                 page = threadListPage(from: scanned, projects: projects, fallbackProject: nil)
                 rememberThreadListScanCursor(page, cwd: nil)
                 globalListVerifiedMissingSessionIDs.formUnion(repairCandidates.intersection(
@@ -606,10 +642,14 @@ actor CodexAppServerSessionRuntime {
         } catch {
             guard useIndex, shouldFallbackFromStateDBOnlyList(error) else { throw error }
             stateDBOnlyListUnavailable = true
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                cursor: cursor
-            )
+            var fallbackContext = globalBaseContext
+            fallbackContext.attemptKind = .fallbackScan
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             rememberThreadListScanCursor(page, cwd: nil)
         }
@@ -653,8 +693,8 @@ actor CodexAppServerSessionRuntime {
         return page
     }
 
-    /// 面向没有 thread/search 的 runtime（Claude）的搜索：走 thread/list + searchTerm。
-    /// 结果按单页返回且不给 nextCursor —— 翻页由 Codex 的 thread/search 驱动。
+    /// 面向没有 thread/search 的 runtime（Claude、Agy）的搜索，走 thread/list + searchTerm。
+    /// Agy 可重取同一页一次，对外翻页由 Codex 的 thread/search 驱动。
     /// bridge 的 thread/list 不返回命中片段，因此用会话 preview 兜底当 snippet；
     /// 为空时上层会自动不渲染片段行，不会留下空白。
     func globalThreadListSearchPage(query: String, limit: Int?) async throws -> ThreadSearchPage {
@@ -667,12 +707,48 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.threadSearchUnavailable
         }
         let projects = config.projects
+        let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
+        var searchConnection: CodexAppServerConnection?
         let result = try await sendRecoveringFromStaleInitialization(
-            CodexAppServerRequestBuilder(allowlistedProjects: projects)
-                .searchThreadListGlobally(query: searchTerm, limit: limit),
-            timeout: longRunningRequestTimeout
+            builder.searchThreadListGlobally(query: searchTerm, limit: limit),
+            timeout: longRunningRequestTimeout,
+            beforeSend: { searchConnection = $0 }
         )
-        let page = threadListPage(from: result, projects: projects, fallbackProject: nil)
+
+        var page = threadListPage(from: result, projects: projects, fallbackProject: nil)
+        var disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
+        if runtimeProvider == "agy",
+           case .samePageRetry = disposition,
+           let retryToken = page.nextCursor, !retryToken.isEmpty,
+           let searchConnection, connection === searchConnection {
+            try Task.checkCancellation()
+            do {
+                // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
+                let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                    isRetry: true
+                )
+                let retried = try await WorkspaceSwipeSignpost.$rpcContext.withValue(retrySearchContext) {
+                    try await searchConnection.send(
+                        builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
+                        timeout: longRunningRequestTimeout
+                    )
+                }
+                try Task.checkCancellation()
+                page = threadListPage(from: retried, projects: projects, fallbackProject: nil)
+                disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // 仍可展示此前已收到的部分结果。
+                try Task.checkCancellation()
+            }
+        }
+        var incomplete = page.listMeta?.complete == false
+        if runtimeProvider == "agy", case .samePageRetry = disposition {
+            incomplete = true
+        }
         for session in page.sessions {
             contextsBySessionID[session.id] = CodexAppServerSessionContext(
                 session: session,
@@ -683,7 +759,8 @@ actor CodexAppServerSessionRuntime {
         return ThreadSearchPage(
             results: page.sessions.map {
                 ThreadSearchResult(session: $0, snippet: $0.preview ?? "")
-            }
+            },
+            unavailableRuntimeProviders: incomplete ? [runtimeProvider] : []
         )
     }
 
@@ -923,7 +1000,8 @@ actor CodexAppServerSessionRuntime {
             // Codex/Claude 继续遵守旧 app-server 对线程级模型字段的兼容约束。
             threadOptions.modelProvider = nil
         }
-        threadOptions = runtimeScopedThreadOptions(threadOptions)
+        let config = try await ensureConfig()
+        threadOptions = runtimeScopedThreadOptions(threadOptions, config: config)
         let resumeID = payload.resumeID.trimmingCharacters(in: .whitespacesAndNewlines)
         if payload.mimiTaskProposal != nil,
            (!resumeID.isEmpty || Self.normalizedRuntimeProvider(runtimeProvider) != "claude") {
@@ -1271,9 +1349,13 @@ actor CodexAppServerSessionRuntime {
         let baseProjects = try await projects()
         let project = AgentProject(id: workspace.id, name: workspace.name, path: workspace.path)
         let projects = projectsIncludingWorkspace(baseProjects, workspace: workspace)
+        let config = try await ensureConfig()
         var options = CodexAppServerTurnOptions.default
         options.threadSource = reason.rawValue
-        options.preservesThreadPermissionSettings = true
+        options.preservesThreadPermissionSettings = supportsPreserveThreadPermissions(in: config)
+        if !options.preservesThreadPermissionSettings {
+            ComposerPermissionMode.requestApproval.apply(to: &options)
+        }
         let reconciliationToken: UUID?
         if runtimeProvider == "codex" {
             reconciliationToken = beginForkReconciliation(
@@ -1314,10 +1396,12 @@ actor CodexAppServerSessionRuntime {
             }
             throw error
         }
-        guard let thread = threadObject(from: result) else {
-            throw AgentAPIError.invalidResponse
+        // 成功响应可能已经创建了副本。缺少可用 thread 时仍不能安全地再创建一次。
+        guard let thread = threadObject(from: result),
+              let session = try? agentSession(from: thread, projects: projects, fallbackProject: project),
+              !session.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CodexAppServerSessionRuntimeError.forkResultUnconfirmed
         }
-        let session = try agentSession(from: thread, projects: projects, fallbackProject: project)
         emitActivePermissionProfile(from: result, threadID: session.id)
         rememberForkedSession(session)
         return session
@@ -1348,6 +1432,7 @@ actor CodexAppServerSessionRuntime {
             loadMode: loadMode,
             projects: config.projects,
             canHydrateTurnItems: runtimeSupportsMethod("thread/items/list", in: config),
+            canRefreshThreadMetadata: runtimeSupportsMethod("thread/read", in: config),
             recoveringInterruptedTurnID: recoveringInterruptedTurnID
         )
     }
@@ -1366,6 +1451,8 @@ actor CodexAppServerSessionRuntime {
             loadMode: .full,
             projects: config.projects,
             canHydrateTurnItems: runtimeSupportsMethod("thread/items/list", in: config),
+            canRefreshThreadMetadata: contextsBySessionID[sessionID] == nil
+                && runtimeSupportsMethod("thread/read", in: config),
             recoveringInterruptedTurnID: nil
         )
     }
@@ -1377,15 +1464,25 @@ actor CodexAppServerSessionRuntime {
         loadMode: HistoryMessagesPage.LoadMode,
         projects: [AgentProject],
         canHydrateTurnItems: Bool,
+        canRefreshThreadMetadata: Bool? = nil,
         recoveringInterruptedTurnID: TurnID?
     ) async throws -> HistoryMessagesPage {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
         let cursor = Self.decodeThreadTurnsCursor(before)
+        let supportsThreadRead = canRefreshThreadMetadata ?? true
+        let needsUncachedMetadata = contextsBySessionID[sessionID] == nil
+        let wantsOpportunisticAgyRefresh = cursor == nil && runtimeProvider == "agy"
+        // Codex 非共享外部占锁会话打开首屏时补一次轻量 thread/read，向网关登记只读 rollout 活跃度监听。
+        let wantsCodexExternalHoldRefresh = cursor == nil
+            && runtimeProvider == "codex"
+            && contextsBySessionID[sessionID]?.session.writerHeldElsewhere == true
         let threadMetadata = try await threadMetadataForHistoryPage(
             sessionID: sessionID,
             builder: builder,
             projects: projects,
-            shouldRefresh: contextsBySessionID[sessionID] == nil
+            shouldRefresh: supportsThreadRead
+                && (needsUncachedMetadata || wantsOpportunisticAgyRefresh || wantsCodexExternalHoldRefresh),
+            allowDegradedFallback: !needsUncachedMetadata
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
         let result: CodexAppServerJSONValue?
@@ -1414,12 +1511,30 @@ actor CodexAppServerSessionRuntime {
         guard let object = result?.objectValue else {
             throw AgentAPIError.invalidResponse
         }
-        if runtimeProvider == "claude" {
-            // turns/list 不携带持有态。等待期间 read/resume/接管可能更新它；只使用
-            // 返回后的缓存，不能让请求前的 metadata 把新的只读状态或解除结果写回去。
+        if runtimeProvider == "claude" || runtimeProvider == "agy" {
+            // turns/list 不携带持有态与目录缺失标记。等待期间 read/resume/接管可能更新它；
+            // 只使用返回后的缓存，不能让请求前的 metadata 把新的只读状态或解除结果写回去。
             let cachedThread = historyThreadShell(sessionID: sessionID, projects: projects)
             thread["canAcceptDirectInput"] = cachedThread["canAcceptDirectInput"]
             thread["claudeOwner"] = cachedThread["claudeOwner"]
+            thread["cwdMissing"] = cachedThread["cwdMissing"]
+            thread["externalActivity"] = cachedThread["externalActivity"]
+            thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+        } else if runtimeProvider == "codex" {
+            let cachedThread = historyThreadShell(sessionID: sessionID, projects: projects)
+            if thread["writerHeldElsewhere"] == nil {
+                thread["writerHeldElsewhere"] = cachedThread["writerHeldElsewhere"]
+            }
+            if thread["externalActivity"] == nil {
+                thread["externalActivity"] = cachedThread["externalActivity"]
+            }
+            if thread["transcriptRevision"] == nil {
+                thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            }
+            if thread["transcriptUpdatedAt"] == nil {
+                thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+            }
         }
         let validatedPage = try Self.validatedHistoryTurnsPage(object)
         let rawTurns = validatedPage.turns
@@ -1577,9 +1692,7 @@ actor CodexAppServerSessionRuntime {
             snapshotReadAt: Date()
         )
         let itemIDs = Set(items.compactMap { item -> AgentItemID? in
-            guard let itemID = item["id"]?.stringValue, !itemID.isEmpty else {
-                return nil
-            }
+            guard let itemID = item["id"]?.stringValue, !itemID.isEmpty else { return nil }
             return itemID
         })
         if let upstreamNextCursor, upstreamNextCursor == continuation.cursor {
@@ -1588,6 +1701,8 @@ actor CodexAppServerSessionRuntime {
             throw AgentAPIError.invalidResponse
         }
         return HistoryTurnItemsPage(
+            subagents: historyMembers(items, parent: sessionID),
+            plan: agyHistoryPlan(items),
             messages: messages,
             itemIDs: itemIDs,
             continuation: upstreamNextCursor.map {
@@ -1709,16 +1824,38 @@ actor CodexAppServerSessionRuntime {
         sessionID: SessionID,
         builder: CodexAppServerRequestBuilder,
         projects: [AgentProject],
-        shouldRefresh: Bool
+        shouldRefresh: Bool,
+        allowDegradedFallback: Bool = false
     ) async throws -> [String: CodexAppServerJSONValue]? {
         if !shouldRefresh {
             return nil
         }
-        let result = try await sendRecoveringFromStaleInitialization(
-            builder.threadRead(threadID: sessionID, includeTurns: false),
-            timeout: longRunningRequestTimeout
-        )
+        let result: CodexAppServerJSONValue?
+        do {
+            result = try await sendRecoveringFromStaleInitialization(
+                builder.threadRead(threadID: sessionID, includeTurns: false),
+                timeout: longRunningRequestTimeout
+            )
+        } catch {
+            if error is CancellationError {
+                throw error
+            }
+            if case CodexAppServerConnectionError.appServer(let failure) = error, failure.code == -32601 {
+                // 上游不支持 thread/read 时受控降级为已有上下文壳 + thread/turns/list，不阻断首屏历史加载（C11）。
+                return nil
+            }
+            if allowDegradedFallback {
+                if case CodexAppServerConnectionError.appServer(let failure) = error, failure.code == -32080 {
+                    throw error
+                }
+                return nil
+            }
+            throw error
+        }
         guard let thread = threadObject(from: result) else {
+            if allowDegradedFallback {
+                return nil
+            }
             throw CodexAppServerSessionRuntimeError.sessionNotFound(sessionID)
         }
         if let session = try? agentSession(from: thread, projects: projects, fallbackProject: nil) {
@@ -1727,6 +1864,8 @@ actor CodexAppServerSessionRuntime {
                 cwd: session.dir,
                 activeTurnID: session.activeTurnID
             )
+            // 打开详情时把最新 thread/read 的运行态、外部持有方与路径缺失状态同步回列表与详情投影（C11/C14）。
+            emit(.session(session))
         }
         return thread
     }
@@ -1796,6 +1935,11 @@ actor CodexAppServerSessionRuntime {
                 // 分页历史不重新读取持有方。缓存壳必须保留只读及其原因，否则额度更新
                 // 再推送整条会话时会把提示清掉，直到下一次权威快照才恢复。
                 "canAcceptDirectInput": cached.canAcceptDirectInput.map { .bool($0) } ?? .null,
+                "cwdMissing": cached.cwdMissing.map { .bool($0) } ?? .null,
+                "writerHeldElsewhere": cached.writerHeldElsewhere.map { .bool($0) } ?? .null,
+                "externalActivity": cached.externalSyncState?.activity.map { .string($0.rawValue) } ?? .null,
+                "transcriptRevision": cached.externalSyncState?.transcriptRevision.map { .string($0) } ?? .null,
+                "transcriptUpdatedAt": cached.externalSyncState?.transcriptUpdatedAt.map { .int(Int64($0.timeIntervalSince1970 * 1_000)) } ?? .null,
                 "claudeOwner": cached.claudeOwner.map { owner in .object([
                     "entrypoint": owner.entrypoint.map { .string($0) } ?? .null,
                     "kind": owner.kind.map { .string($0) } ?? .null,
@@ -1887,15 +2031,21 @@ actor CodexAppServerSessionRuntime {
             if sortKey == "recency_at", shouldFallbackFromRecencySort(error) {
                 // 旧 agentd/Codex 不认识 recency_at 时，本连接只探测一次，之后稳定退回 updated_at。
                 recencySortUnavailable = true
-                return try await threadListPageWithIndexedFallback(
-                    cwd: cwd,
-                    cursor: cursor,
-                    limit: limit,
-                    builder: builder,
-                    projects: projects,
-                    fallbackProject: fallbackProject,
-                    consistency: consistency
+                let fallbackContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    attemptKind: .recencyFallback
                 )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                    try await threadListPageWithIndexedFallback(
+                        cwd: cwd,
+                        cursor: cursor,
+                        limit: limit,
+                        builder: builder,
+                        projects: projects,
+                        fallbackProject: fallbackProject,
+                        consistency: consistency
+                    )
+                }
             }
             guard canUseIndexedList, shouldFallbackFromStateDBOnlyList(error) else {
                 throw error
@@ -1920,16 +2070,22 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         fallbackProject: AgentProject
     ) async throws -> SessionsPage {
-        let result = try await sendRecoveringFromStaleInitialization(
-            try builder.threadList(
-                cwd: cwd,
-                limit: limit,
-                cursor: cursor,
-                useStateDBOnly: false,
-                sortKey: preferredThreadListSortKey
-            ),
-            timeout: longRunningRequestTimeout
+        let scanContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            runtime: runtimeProvider,
+            attemptKind: .fallbackScan
         )
+        let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(scanContext) {
+            try await sendRecoveringFromStaleInitialization(
+                try builder.threadList(
+                    cwd: cwd,
+                    limit: limit,
+                    cursor: cursor,
+                    useStateDBOnly: false,
+                    sortKey: preferredThreadListSortKey
+                ),
+                timeout: longRunningRequestTimeout
+            )
+        }
         let page = threadListPage(from: result, projects: projects, fallbackProject: fallbackProject)
         rememberThreadListScanCursor(page, cwd: cwd)
         return page
@@ -2161,18 +2317,9 @@ actor CodexAppServerSessionRuntime {
         if defersStateReplay {
             // 初始 backlog 在门打开前保持共享。旧订阅取消与新订阅 attach 可能交错；若这里
             // 提前搬进旧 token 的私有数组，新订阅会看到“已有订阅者”并永久丢掉 backlog。
-            let currentGeneration = bufferedEventGenerationBySessionID[sessionID, default: 0]
+            let boundary = validatedReplayGeneration(historyReplayBoundary, sessionID: sessionID)
             let attachGeneration = advanceBufferedEventGeneration(sessionID: sessionID)
-            let boundary: Int
-            if let historyReplayBoundary,
-               historyReplayBoundary.runtimeID == historyReplayRuntimeID,
-               historyReplayBoundary.sessionID == sessionID,
-               historyReplayBoundary.generation <= currentGeneration {
-                boundary = historyReplayBoundary.generation
-            } else {
-                boundary = attachGeneration
-            }
-            deferredStateReplayEventsBySessionID[sessionID, default: [:]][token] = boundary
+            deferredStateReplayEventsBySessionID[sessionID, default: [:]][token] = boundary ?? attachGeneration
             return CodexAppServerDeferredEventAttachment(
                 events: CodexAppServerEventStream(mailbox: mailbox),
                 token: token
@@ -2192,6 +2339,7 @@ actor CodexAppServerSessionRuntime {
         // server request 本身不在 thread/list/read 里，页面切换或进后台时又可能已经从
         // runtime 收到、但还没投影到新页面。新订阅者必须直接补放 runtime 内存里仍挂起的
         // 审批/补充信息请求，否则侧边栏只会显示“待输入”，详情却没有可操作卡片。
+        replaySubagentApprovals(parent: sessionID, to: mailbox)
         for event in pendingInteractionEvents(sessionID: sessionID) {
             guard let interactionID = pendingInteractionReplayID(for: event),
                   replayedInteractionIDs.insert(interactionID).inserted else {
@@ -2203,46 +2351,6 @@ actor CodexAppServerSessionRuntime {
             events: CodexAppServerEventStream(mailbox: mailbox),
             token: token
         )
-    }
-
-    func completeDeferredStateReplay(
-        sessionID: SessionID,
-        token: UUID
-    ) {
-        guard let mailbox = eventMailboxesBySessionID[sessionID]?[token],
-              let generation = deferredStateReplayEventsBySessionID[sessionID]?.removeValue(forKey: token)
-        else {
-            return
-        }
-        let hasRemainingDeferredSubscriber = deferredStateReplayEventsBySessionID[sessionID]?.isEmpty == false
-        if !hasRemainingDeferredSubscriber {
-            deferredStateReplayEventsBySessionID.removeValue(forKey: sessionID)
-        }
-        let captured = bufferedEventsBySessionID[sessionID] ?? []
-        if hasRemainingDeferredSubscriber {
-            completedDeferredStateReplaySessionIDs.insert(sessionID)
-        } else {
-            bufferedEventsBySessionID.removeValue(forKey: sessionID)
-            completedDeferredStateReplaySessionIDs.remove(sessionID)
-        }
-        var replayedInteractionIDs: Set<String> = []
-        for event in stateOnlyBufferedEvents(
-            captured,
-            sessionID: sessionID,
-            activeIncrementalPayloadFromGeneration: generation
-        ) {
-            if let interactionID = pendingInteractionReplayID(for: event) {
-                replayedInteractionIDs.insert(interactionID)
-            }
-            mailbox.send(event)
-        }
-        for event in pendingInteractionEvents(sessionID: sessionID) {
-            guard let interactionID = pendingInteractionReplayID(for: event),
-                  replayedInteractionIDs.insert(interactionID).inserted else {
-                continue
-            }
-            mailbox.send(event)
-        }
     }
 
     func isDeferredStateReplay(sessionID: SessionID, token: UUID) -> Bool {
@@ -2281,7 +2389,7 @@ actor CodexAppServerSessionRuntime {
         }
     }
 
-    private func stateOnlyBufferedEvents(
+    func stateOnlyBufferedEvents(
         _ events: [BufferedEvent],
         sessionID: SessionID,
         activeIncrementalPayloadFromGeneration: Int? = nil
@@ -2354,26 +2462,6 @@ actor CodexAppServerSessionRuntime {
              .promptSuggestion:
             return false
         }
-    }
-
-    func pendingInteractionEvents(sessionID: SessionID) -> [AgentEvent] {
-        var seenApprovalRequestIDs: Set<CodexAppServerRequestID> = []
-        let approvalEvents = pendingApprovalRequestsByID.values.compactMap { request -> AgentEvent? in
-            guard approvalSessionID(for: request) == sessionID,
-                  seenApprovalRequestIDs.insert(request.id).inserted else {
-                return nil
-            }
-            return projector.project(request)
-        }
-        var seenUserInputRequestIDs: Set<CodexAppServerRequestID> = []
-        let userInputEvents = pendingUserInputRequestsByID.values.compactMap { request -> AgentEvent? in
-            guard approvalSessionID(for: request) == sessionID,
-                  seenUserInputRequestIDs.insert(request.id).inserted else {
-                return nil
-            }
-            return projector.project(request)
-        }
-        return approvalEvents + userInputEvents
     }
 
     nonisolated func pendingInteractionReplayID(for event: AgentEvent) -> String? {
@@ -2693,8 +2781,9 @@ actor CodexAppServerSessionRuntime {
         clientMessageID: ClientMessageID?
     ) async throws -> CodexAppServerTurnStartOutcome {
         var payload = payload
-        // 与 thread/start 一样，以实际连接通道为准，归一化旧草稿的审批参数。
-        payload.options = runtimeScopedThreadOptions(payload.options)
+        // 与 thread/start 一样，以实际连接通道及当前网关能力为准，归一化旧草稿的审批参数。
+        let config = try await ensureConfig()
+        payload.options = runtimeScopedThreadOptions(payload.options, config: config)
         guard let context = contextsBySessionID[sessionID] else {
             throw CodexAppServerSessionRuntimeError.sessionNotFound(sessionID)
         }
@@ -2883,6 +2972,9 @@ actor CodexAppServerSessionRuntime {
         guard context.activeTurnID == expectedTurnID else {
             throw CodexAppServerSessionRuntimeError.missingActiveTurn(sessionID)
         }
+        guard supportsTurnSteer(in: try await ensureConfig()) else {
+            throw CodexAppServerSessionRuntimeError.turnSteerUnavailable
+        }
         turnSteerSubmissionCountsBySessionID[sessionID, default: 0] += 1
         defer { finishTurnSteerSubmission(sessionID: sessionID) }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: projectsIncludingSessionContext(try await projects(), context: context))
@@ -2976,10 +3068,20 @@ actor CodexAppServerSessionRuntime {
     }
 
     // 实际 gateway 由 actor 的 runtimeProvider 决定，不能相信草稿中残留的通道。
-    func runtimeScopedThreadOptions(_ options: CodexAppServerTurnOptions) -> CodexAppServerTurnOptions {
+    // 若传入已探测的网关配置，则对未声明 preserve_thread_permissions 的旧网关降级为显式请求审批，避免 -32080。
+    func runtimeScopedThreadOptions(
+        _ options: CodexAppServerTurnOptions,
+        config: CodexAppServerConfigResponse? = nil
+    ) -> CodexAppServerTurnOptions {
         var scoped = options
         scoped.runtimeProvider = runtimeProvider
-        return scoped.sanitizedForRuntimePolicy()
+        scoped = scoped.sanitizedForRuntimePolicy()
+        if let config,
+           scoped.preservesThreadPermissionSettings,
+           !supportsPreserveThreadPermissions(in: config) {
+            ComposerPermissionMode.requestApproval.apply(to: &scoped)
+        }
+        return scoped
     }
 
     // 直连发送路径下，thread 可能只在 thread/list 或 thread/start 里出现过，但没有在当前 gateway
@@ -3040,16 +3142,15 @@ actor CodexAppServerSessionRuntime {
     ) async throws {
         let usesSharedServerQueue = try await turnDeliveryMode() == .sharedServerQueue
         let collaborationModeGeneration = collaborationModeGenerationBySessionID[sessionID, default: 0]
+        let config = try await ensureConfig()
         var passiveResumeOptions = CodexAppServerTurnOptions.default
-        // 被动监听/重连不能把 Mimi 的安全默认重新写进已有 Codex Thread；否则 Windows
-        // managed permission profiles 会把原来的 :danger-full-access 静默改成 :workspace。
-        passiveResumeOptions.preservesThreadPermissionSettings = runtimeProvider == "codex"
-        if runtimeProvider == "claude" {
-            // Claude 的被动恢复只连接会话，不应用下一轮的权限。使用普通参数让
-            // 仍受支持的旧 bridge 可以连接；显式完全访问仍在 turn/start 检查版本。
+        // 被动监听/重连不能把 Mimi 的安全默认重新写进已有会话；支持权限继承的通道（Codex 及声明了
+        // preserve_thread_permissions 的 Antigravity）统一沿用原会话权限，旧网关或 Claude 回退为请求审批。
+        passiveResumeOptions.preservesThreadPermissionSettings = supportsPreserveThreadPermissions(in: config)
+        if !passiveResumeOptions.preservesThreadPermissionSettings {
             ComposerPermissionMode.requestApproval.apply(to: &passiveResumeOptions)
         }
-        let scopedPassiveResumeOptions = runtimeScopedThreadOptions(passiveResumeOptions)
+        let scopedPassiveResumeOptions = runtimeScopedThreadOptions(passiveResumeOptions, config: config)
         let result: CodexAppServerJSONValue?
         do {
             let request = usesSharedServerQueue
@@ -3377,24 +3478,6 @@ actor CodexAppServerSessionRuntime {
         tasks.forEach { $0.cancel() }
     }
 
-    func respondToApproval(sessionID: SessionID? = nil, approvalID: String, decision: String) async throws {
-        let lookupKeys = pendingApprovalLookupKeys(sessionID: sessionID, approvalID: approvalID)
-        guard let request = lookupKeys.compactMap({ pendingApprovalRequestsByID[$0] }).first else {
-            throw CodexAppServerSessionRuntimeError.approvalNotFound(approvalID)
-        }
-        let normalized = normalizeApprovalDecision(decision)
-        let result = approvalResponse(method: request.method, params: request.params?.objectValue ?? [:], decision: normalized)
-        try await ensureConnection().respond(to: request, result: result)
-    }
-
-    func respondToUserInput(sessionID: SessionID? = nil, requestID: String, answers: [String: [String]]) async throws {
-        let lookupKeys = pendingUserInputLookupKeys(sessionID: sessionID, requestID: requestID)
-        guard let request = lookupKeys.compactMap({ pendingUserInputRequestsByID[$0] }).first else {
-            throw CodexAppServerSessionRuntimeError.userInputRequestNotFound(requestID)
-        }
-        try await ensureConnection().respond(to: request, result: userInputResponse(for: request, answers: answers))
-    }
-
     /// Stable per-install name for this client's resumable gateway session.
     ///
     /// One gateway connection carries every thread of a runtime — the URL's
@@ -3498,6 +3581,8 @@ actor CodexAppServerSessionRuntime {
             return "codex"
         case "claude", "anthropic", "claude_code", "claude-code", "claude_code_bridge", "claude-code-bridge":
             return "claude"
+        case "agy", "antigravity", "antigravity_cli", "antigravity-cli", "agy_cli", "agy-cli":
+            return "agy"
         case "deepseek", "deepseek_harness", "deepseek-harness", "deepseek_harness_service", "deepseek-harness-service", "dsh":
             return "deepseek"
         default:
@@ -3597,11 +3682,13 @@ actor CodexAppServerSessionRuntime {
     }
 
     func ensureConfig(forceRefresh: Bool = false) async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
         if let config, !forceRefresh {
             return config
         }
-        let next = try await configProvider()
-        config = next
+        let generation = configInvalidationSequence
+        let next = try await fetchConfigSnapshot()
+        guard installConfigSnapshot(next, ifGenerationMatches: generation) else { throw CancellationError() }
         return next
     }
 
@@ -3629,6 +3716,15 @@ actor CodexAppServerSessionRuntime {
         let firstConnection = try await ensureConnection()
         try beforeSend(firstConnection)
         do {
+            if request.method == "thread/list" {
+                let runtimeContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+                )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(runtimeContext) {
+                    try await firstConnection.send(request, timeout: timeout)
+                }
+            }
             return try await firstConnection.send(request, timeout: timeout)
         } catch {
             if let threadID = Self.unauthorizedThreadID(in: request, error: error),
@@ -3637,7 +3733,14 @@ actor CodexAppServerSessionRuntime {
                 let current = try await ensureConnection()
                 try beforeSend(current)
                 do {
-                    return try await current.send(request, timeout: timeout)
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        attemptKind: .reauth
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext) {
+                        try await current.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(current, error: error)
                     throw error
@@ -3647,7 +3750,14 @@ actor CodexAppServerSessionRuntime {
                 let secondConnection = try await ensureConnection()
                 try beforeSend(secondConnection)
                 do {
-                    return try await secondConnection.send(request, timeout: timeout)
+                    let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        attemptKind: .staleInitRetry
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {
+                        try await secondConnection.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(secondConnection, error: error)
                     throw error
@@ -3773,6 +3883,10 @@ actor CodexAppServerSessionRuntime {
         purpose: GatewayConnectionPurpose = .resident
     ) throws -> URL {
         guard runtimeGatewayAvailable(in: config) else {
+            if let channel = runtimeGatewayChannel(in: config),
+               let diagnostic = RuntimeChannelDiagnostic.from(channel: channel) {
+                throw CodexAppServerSessionRuntimeError.channelUnavailable(diagnostic)
+            }
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
         // config 只用于确认 gateway 能力；真实 URL 始终从当前连接代次的 endpoint 派生。
@@ -3839,6 +3953,53 @@ actor CodexAppServerSessionRuntime {
         Self.supportsThreadGoals(runtimeProvider: runtimeProvider, in: try await ensureConfig())
     }
 
+    /// 已有会话权限继承（`mimiPreserveThreadPermissions`）按通道能力声明判断（#1177）。
+    /// Codex 保持兼容旧版 agentd；Antigravity 等其他通道仅在 `channel.capabilities["preserve_thread_permissions"] == true` 时开放。
+    static func supportsPreserveThreadPermissions(
+        runtimeProvider raw: String,
+        in config: CodexAppServerConfigResponse
+    ) -> Bool {
+        let runtime = normalizedRuntimeProvider(raw)
+        if runtime == "codex" {
+            return true
+        }
+        let channel = config.channels.first { channel in
+            normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
+                normalizedRuntimeProvider(channel.provider) == runtime
+        }
+        return channel?.capabilities?["preserve_thread_permissions"] == true
+    }
+
+    func supportsPreserveThreadPermissions(in config: CodexAppServerConfigResponse) -> Bool {
+        Self.supportsPreserveThreadPermissions(runtimeProvider: runtimeProvider, in: config)
+    }
+
+    func preserveThreadPermissionsSupported(runtimeProvider: String) async throws -> Bool {
+        Self.supportsPreserveThreadPermissions(runtimeProvider: runtimeProvider, in: try await ensureConfig())
+    }
+
+    /// 当前回合引导（`turn/steer`）按通道声明判断（#1172）。通道返回了 `methods` 时只看它是否包含
+    /// `turn/steer`；旧 agentd 未返回 `channel.methods` 时仅对 Codex 与 Claude 保持原行为。
+    static func supportsTurnSteer(runtimeProvider raw: String, in config: CodexAppServerConfigResponse) -> Bool {
+        let runtime = normalizedRuntimeProvider(raw)
+        let channel = config.channels.first { channel in
+            normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
+                normalizedRuntimeProvider(channel.provider) == runtime
+        }
+        guard let methods = channel?.methods else {
+            return runtime == "codex" || runtime == "claude"
+        }
+        return methods.contains("turn/steer")
+    }
+
+    func supportsTurnSteer(in config: CodexAppServerConfigResponse) -> Bool {
+        Self.supportsTurnSteer(runtimeProvider: runtimeProvider, in: config)
+    }
+
+    func turnSteerSupported(runtimeProvider: String) async throws -> Bool {
+        Self.supportsTurnSteer(runtimeProvider: runtimeProvider, in: try await ensureConfig())
+    }
+
     /// 入口已按能力隐藏；这里兜住排队目标、旧草稿等残留路径，确保不支持的通道一条 goal 请求都不发。
     func requireThreadGoalSupport() async throws {
         guard supportsThreadGoals(in: try await ensureConfig()) else {
@@ -3868,7 +4029,7 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
-        if notification.method == "_mimi/turn/promptSuggestion" {
+        if notification.method == "_mimi/turn/promptSuggestion" || notification.method == "thread/claudeProgress/updated" {
             // Mimi 的 Claude 扩展，不作为 Codex 原生能力，也不改变已完成回合的活动状态。
             if runtimeProvider == "claude", let event = projector.project(notification) { emit(event) }
             return
@@ -3947,7 +4108,7 @@ actor CodexAppServerSessionRuntime {
         if notification.method == "serverRequest/resolved" {
             // resolved 通知本身不区分 approval 和 requestUserInput/MCP form。必须根据本地挂起表
             // 投影对应的 resolved 事件，否则 MCP 表单已回答后补充信息卡仍会留在 UI。
-            for request in resolved.approvalRequests {
+            for request in resolved.approvalRequests where memberApprovalSource(request) == nil {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitApprovalResolved(
                         sessionID: sessionID,
@@ -3964,12 +4125,12 @@ actor CodexAppServerSessionRuntime {
                     }
                 }
             }
-            for request in resolved.userInputRequests {
+            for (request, localID) in resolved.userInputRequests {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitUserInputResolved(
                         sessionID: sessionID,
                         skipped: false,
-                        resolvedRequestID: userInputRequestID(for: request),
+                        resolvedRequestID: localID,
                         preservingStatus: interactionPreservesBaseStatus(request)
                     )
                     if didResolve,
@@ -4008,7 +4169,7 @@ actor CodexAppServerSessionRuntime {
             deprecationDiagnosticSink(diagnostic)
             return
         }
-        guard var event = projector.project(notification) else {
+        guard var event = projector.project(notification, runtimeProvider: runtimeProvider) else {
             for sessionID in resolved.approvalSessionIDs {
                 emitApprovalResolved(sessionID: sessionID)
             }
@@ -4088,7 +4249,7 @@ actor CodexAppServerSessionRuntime {
         }
         if isUserInputServerRequest(request) {
             guard let event = projector.project(request) else { return }
-            rememberPendingUserInputRequest(request)
+            guard rememberPendingUserInputRequest(request) else { return }
             emitPendingInteraction(event, request: request)
             return
         }
@@ -4132,7 +4293,7 @@ actor CodexAppServerSessionRuntime {
             }
             if isUserInputServerRequest(request) {
                 guard let event = projector.project(request) else { continue }
-                rememberPendingUserInputRequest(request)
+                guard rememberPendingUserInputRequest(request) else { continue }
                 emitPendingInteraction(event, request: request)
                 continue
             }

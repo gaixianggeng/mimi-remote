@@ -103,6 +103,7 @@ struct SettingsView: View {
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -166,7 +167,12 @@ struct SettingsView: View {
             }
         }
         .environment(\.settingsUsesWorkbenchCanvas, !showsDoneButton)
+        .environment(\.settingsSheetDismiss, (!isInitialSetup && showsDoneButton) ? { dismiss() } : nil)
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)
+    }
+
+    private var hidesTopTabBar: Bool {
+        !showsDoneButton && hasCompactTabBar && !hasBottomTabBar
     }
 
     @ViewBuilder
@@ -189,6 +195,7 @@ struct SettingsView: View {
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
+        .toolbar(hidesTopTabBar ? .hidden : .automatic, for: .tabBar)
         .environmentObject(qrScannerPresentation)
         .navigationDestination(for: SettingsDestination.self) { destination in
             SettingsDestinationView(navigation: navigation, qrScannerPresentation: qrScannerPresentation, destination: destination)
@@ -229,42 +236,39 @@ struct SettingsView: View {
     private func settingsForm(tokens: ThemeTokens, canvasBackground: Color) -> some View {
         let codexUsage = sessionStore.accountCodexUsageWindowsDisplay
         let claudeUsage = sessionStore.accountClaudeUsageWindowsDisplay
+        let agyUsage = sessionStore.accountAgyUsageWindowsDisplay
+        let includesCodex = sessionStore.hasCodexUsageChannel
+        let isRefreshingQuota = (
+                includesCodex && sessionStore.isRefreshingUsage(runtimeProvider: "codex")
+            )
+            || (
+                sessionStore.hasClaudeRuntimeChannel
+                    && sessionStore.isRefreshingUsage(runtimeProvider: "claude")
+            )
+            || (
+                sessionStore.hasAgyRuntimeChannel
+                    && sessionStore.isRefreshingUsage(runtimeProvider: "agy")
+            )
 
         return Form {
             Section {
                 AccountTokenUsageCard(
                     codexDisplay: codexUsage,
                     claudeDisplay: claudeUsage,
+                    includesCodex: includesCodex,
                     includesClaude: sessionStore.hasClaudeRuntimeChannel,
-                    snapshot: sessionStore.accountTokenUsage,
-                    activity: sessionStore.accountTokenActivity,
-                    // 刷新按钮代表整卡刷新，配额或活动任一在飞都转；
-                    // 活动面板的状态只看 activity 自己，不受配额刷新影响。
-                    isRefreshing: sessionStore.isRefreshingAccountTokenActivity
-                        || sessionStore.isRefreshingUsage(runtimeProvider: "codex")
-                        || (
-                            sessionStore.hasClaudeRuntimeChannel
-                                && sessionStore.isRefreshingUsage(runtimeProvider: "claude")
-                        ),
+                    agyDisplay: agyUsage,
+                    includesAgy: sessionStore.hasAgyRuntimeChannel,
+                    isRefreshing: isRefreshingQuota,
                     onRefresh: refreshAccountUsage
                 )
                 // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
                 .listRowInsets(EdgeInsets())
                 .accessibilityIdentifier("settings.tokenUsage")
             } header: {
-                // 四个分组都带标题，页面语法才一致。顶部两块原先没有标题，
-                // 读起来就是一坨没有标签的大块，底部却是分好组的列表。
-                // 累计值和刷新按钮挂在标题这一行的右端，卡片里就不必再留一层标题。
                 SettingsGroupHeader(title: L10n.text("ui.token_usage"), showsDivider: false) {
-                    lifetimeTokenLabel(tokens: tokens)
-
                     AccountUsageRefreshButton(
-                        isRefreshing: sessionStore.isRefreshingAccountTokenActivity
-                            || sessionStore.isRefreshingUsage(runtimeProvider: "codex")
-                            || (
-                                sessionStore.hasClaudeRuntimeChannel
-                                    && sessionStore.isRefreshingUsage(runtimeProvider: "claude")
-                            ),
+                        isRefreshing: isRefreshingQuota,
                         onRefresh: refreshAccountUsage
                     )
                 }
@@ -386,9 +390,9 @@ struct SettingsView: View {
             hasCompactTabBar ? bottomChromeClearance : WorkbenchPageLayout.regularPadding,
             for: .scrollContent
         )
-        .task(id: appStore.activeHostScope) {
+        .task(id: "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)") {
             // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
-            guard !appStore.requiresRePairing else {
+            guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
                 return
             }
             let preflightSucceeded = await appStore.preflightConnection()
@@ -417,29 +421,17 @@ struct SettingsView: View {
         }
     }
 
-    /// 累计值未知时整行不出现。渲染成 `累计 Token · —` 会被读成「累计是 0」。
-    @ViewBuilder
-    private func lifetimeTokenLabel(tokens: ThemeTokens) -> some View {
-        if let lifetimeTokens = sessionStore.accountTokenUsage?.summary.lifetimeTokens {
-            Text(
-                L10n.format(
-                    "ui.lifetime_token_value",
-                    TokenCountFormatter.string(lifetimeTokens)
-                )
-            )
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(tokens.secondaryText)
-            .lineLimit(1)
-        }
-    }
-
     private func refreshAccountUsage() async {
-        async let codexQuota: Void = sessionStore.refreshCodexUsage()
-        async let tokenActivity: Void = sessionStore.refreshAccountTokenUsage(forceRefresh: true)
-        if sessionStore.hasClaudeRuntimeChannel {
-            await sessionStore.refreshClaudeUsage()
-        }
-        _ = await (codexQuota, tokenActivity)
+        async let codexQuota: Void = sessionStore.isCodexRuntimeChannelAvailable
+            ? sessionStore.refreshCodexUsage()
+            : ()
+        async let claudeQuota: Void = sessionStore.hasClaudeRuntimeChannel
+            ? sessionStore.refreshClaudeUsage()
+            : ()
+        async let agyQuota: Void = sessionStore.hasAgyRuntimeChannel
+            ? sessionStore.refreshAgyUsage()
+            : ()
+        _ = await (codexQuota, claudeQuota, agyQuota)
     }
 
     private var compactConnectionStatusText: String {
@@ -542,7 +534,10 @@ struct SettingsValueLabel: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
+        HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             Image(systemName: systemImage)
                 .font(.system(size: symbolPointSize, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
@@ -554,26 +549,29 @@ struct SettingsValueLabel: View {
                 .accessibilityHidden(true)
 
             if let value {
-                ViewThatFits(in: .horizontal) {
-                    if !dynamicTypeSize.isAccessibilitySize {
+                let stacked = VStack(alignment: .leading, spacing: 4) {
+                    titleText(tokens: tokens)
+                    valueText(value, tokens: tokens)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if dynamicTypeSize.isAccessibilitySize {
+                    stacked
+                } else {
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
                             titleText(tokens: tokens).fixedSize()
                             Spacer(minLength: 12)
                             valueText(value, tokens: tokens).fixedSize()
                         }
+                        stacked
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        titleText(tokens: tokens)
-                        valueText(value, tokens: tokens)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 10)
                 }
             } else {
                 titleText(tokens: tokens)
             }
         }
-        // 标准行只规定下限。翻译变长或字体变大时必须能增加高度。
+        // 单行仍由最小行高控制，多行标题和副标题都与分隔线保持间距。
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
         .contentShape(Rectangle())
         // 卡片内的分隔线从标题文字起画，图标列不被线切开。
@@ -615,280 +613,215 @@ struct AccountTokenUsageCard: View {
 
     let codexDisplay: CodexUsageWindowsDisplay
     let claudeDisplay: CodexUsageWindowsDisplay
+    var includesCodex: Bool = true
     let includesClaude: Bool
-    let snapshot: AccountTokenUsageSnapshot?
-    let activity: AccountTokenActivityState
+    var agyDisplay: CodexUsageWindowsDisplay = CodexUsageWindowsDisplay.make(
+        rateLimit: nil,
+        fallbackDisplayName: "Gemini"
+    )
+    var includesAgy: Bool = false
     let isRefreshing: Bool
     let onRefresh: () async -> Void
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let ringDiameter: CGFloat = horizontalSizeClass == .compact ? 84 : 96
 
-        ViewThatFits(in: .horizontal) {
-            // 只有一个窗口时配额那栏只是一条进度条，撑不起 252pt 的左栏、下方会空出一片；
-            // 这种情况无论屏幕多宽都用上下排。
-            if !dynamicTypeSize.isAccessibilitySize, singleUsageItem == nil {
-                wideLayout(tokens: tokens)
-                    .frame(minWidth: 620)
-            }
-            stackedLayout(tokens: tokens)
-        }
-        // 卡片底由所在分组给出（#615）。左右与设置行同一条 16pt 边线；上下留同样的 16pt，
-        // 圆环和热力图不贴卡片边。
-        .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
-        .padding(.vertical, SettingsLayoutMetrics.rowHorizontalInset)
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .contain)
+        quotaPanel(tokens: tokens, ringDiameter: ringDiameter)
+            // 卡片底由所在分组给出（#615）。左右与设置行同一条 16pt 边线；上下留同样的 16pt。
+            .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
+            .padding(.vertical, SettingsLayoutMetrics.rowHorizontalInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
     }
 
-    private func wideLayout(tokens: ThemeTokens) -> some View {
-        // 156pt 的最小高度会比左右内容多出一段空间；居中分配这段空间，
-        // 避免所有内容贴近卡片上缘、只在底部留下明显空白。
-        HStack(alignment: .center, spacing: 20) {
-            quotaPanel(tokens: tokens, ringDiameter: 100)
-                .frame(width: 252)
-
-            Divider()
-                .overlay(tokens.border.opacity(0.72))
-                // 分隔线跟着较高的一侧拉长时，尾段会悬在另一侧内容之外。
-                .frame(maxHeight: 132)
-
-            // 右侧格子按左栏高度放大，不再固定 86pt 而在下方空出一块。
-            activityPanel(tokens: tokens, gridHeight: 132)
-                .frame(maxWidth: .infinity)
-        }
-        .frame(minHeight: 156)
-    }
-
-    /// 窄屏不再左右各占一半。点格图本来就是横向的，宽度给足才成立；
-    /// 配额那半也终于放得下环形图和完整图例，不用再挤成两列。
-    private func stackedLayout(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            quotaPanel(tokens: tokens, ringDiameter: 84)
-            // 上下排在 iPad 上也会用到（单窗口时强制走这条），宽屏要给点格图更大的高度，
-            // 否则一条进度条上面很轻、下面 86pt 的网格撑不住整张卡。
-            activityPanel(
-                tokens: tokens,
-                gridHeight: horizontalSizeClass == .compact
-                    ? TokenActivityGridMetrics.totalHeight
-                    : 150
-            )
-        }
-    }
-
-    /// 卡片内不再有「当前剩余」「Token 活动」两个小标题：外层分组已经叫「Token 使用量」，
-    /// 中间那层是重复的层级；而且一边带 44pt 刷新按钮、一边只有文字，两行基线永远对不齐。
-    /// 图形本身自解释，文字标签改由 accessibilityLabel 承担。
     private func quotaPanel(tokens: ThemeTokens, ringDiameter: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let onlyItem = singleUsageItem {
-                singleWindowBar(item: onlyItem, tokens: tokens)
-            } else if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 14) {
-                    usageRings(tokens: tokens, diameter: 92)
-                    usageLegend(tokens: tokens)
-                }
+        let items = usageItems
+        return VStack(alignment: .leading) {
+            if items.count == 1, let item = items.first {
+                singleWindowBar(item: item, tokens: tokens)
             } else {
-                HStack(alignment: .center, spacing: 16) {
-                    usageRings(tokens: tokens, diameter: ringDiameter)
-                    usageLegend(tokens: tokens)
+                let layout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+                    : AnyLayout(HStackLayout(alignment: .center, spacing: 20))
+                layout {
+                    // 各环对应独立额度。环心留空，百分比与各自的窗口一起显示和朗读。
+                    CombinedUsageRingsGraphic(
+                        items: items,
+                        expectedRingCount: Self.ringCount(forItemCount: items.count),
+                        diameter: dynamicTypeSize.isAccessibilitySize ? 92 : ringDiameter,
+                        lineWidth: 6,
+                        ringSpacing: 6
+                    )
+                    usageLegend(items: items, tokens: tokens)
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.tokenUsage.quota")
     }
 
-    /// 只接了一个 runtime（例如没有 Claude 通道）时，三环退化成一条进度条。
-    private var singleUsageItem: CombinedUsageItem? {
-        let items = usageItems
-        return items.count == 1 ? items[0] : nil
+    static func ringCount(forItemCount itemCount: Int) -> Int {
+        itemCount == 2 ? 2 : 3
     }
 
-    private func usageRings(tokens: ThemeTokens, diameter: CGFloat) -> some View {
-        VStack(spacing: 6) {
-            ZStack {
-                CombinedUsageRingsGraphic(
-                    items: usageItems,
-                    expectedRingCount: 3,
-                    diameter: diameter,
-                    lineWidth: Self.ringLineWidth,
-                    ringSpacing: Self.ringSpacing
-                )
-
-                // 三个百分比平权并列时，用户看不出哪个窗口先耗尽。环心只放最紧张的那个，
-                // 明细仍由右侧图例给出。无障碍字号下环心装不下，改由图例独自承担。
-                //
-                // 环心不再重复写出窗口名：最短的那条弧本身就指明了是哪个窗口，
-                // 再写一遍 provider · window 会让同一条信息在卡片上出现第三次。
-                // 数字用正文色而不是该窗口的 tint——tint 是为环形轨道挑的，
-                // 放到浅色底上做文字达不到需要的对比度。
-                if !dynamicTypeSize.isAccessibilitySize, let tightestItem {
-                    Text(tightestItem.window.remainingPercentText ?? "—")
-                        .font(themeStore.uiFont(.footnote, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .frame(width: Self.ringInnerHoleDiameter(for: diameter))
-                }
-            }
-            .frame(width: diameter, height: diameter)
-        }
-        // 环形和环心数字是同一条信息，拆成两个元素读会让 VoiceOver 念出无意义的裸数字。
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
-    }
-
-    private static let ringLineWidth: CGFloat = 6
-    // 环间距直接决定环心可用宽度：8pt 时 84 直径只剩 22pt，放不下「17%」会被截成「1...」。
-    private static let ringSpacing: CGFloat = 6
-
-    /// 三环由外到内每层缩小 (lineWidth + ringSpacing) * 2；环心可用宽度是最内环再去掉一个线宽。
-    private static func ringInnerHoleDiameter(for diameter: CGFloat) -> CGFloat {
-        let step = (ringLineWidth + ringSpacing) * 2
-        return max(diameter - step * 2 - ringLineWidth, 24)
-    }
-
-    /// 剩余比例最低的窗口，也就是最先耗尽的那个。没有可用进度时不猜。
-    private var tightestItem: CombinedUsageItem? {
-        usageItems
-            .filter { $0.window.remainingProgress != nil }
-            .min { ($0.window.remainingProgress ?? 1) < ($1.window.remainingProgress ?? 1) }
-    }
-
-    private var ringsAccessibilityValue: String {
-        let items = usageItems
-        guard !items.isEmpty else {
-            return L10n.text("ui.token_activity_waiting")
-        }
-        return items
-            .map { "\($0.providerName) \($0.window.label) \($0.window.remainingPercentText ?? "—")" }
-            .joined(separator: ", ")
+    /// 即使本地化时间恰巧显示为同一分钟，也不能把不同时刻的重置合并。
+    private func sharedResetText(for items: [CombinedUsageItem]) -> String? {
+        guard let first = items.first?.window, !first.resetText.isEmpty,
+              items.dropFirst().allSatisfy({
+                  $0.window.resetDate == first.resetDate && $0.window.resetText == first.resetText
+              }) else { return nil }
+        return first.resetText
     }
 
     @ViewBuilder
-    private func usageLegend(tokens: ThemeTokens) -> some View {
-        let items = usageItems
-
+    private func usageLegend(items: [CombinedUsageItem], tokens: ThemeTokens) -> some View {
         if items.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(codexDisplay.creditText)
-                if includesClaude {
-                    Text(claudeDisplay.creditText)
+            VStack(alignment: .leading, spacing: 6) {
+                if includesCodex { Text(codexDisplay.creditText) }
+                if includesClaude { Text(claudeDisplay.creditText) }
+                if includesAgy { Text(agyDisplay.creditText) }
+                if !includesCodex && !includesClaude && !includesAgy {
+                    Text(L10n.text("ui.account_usage_has_not_been_obtained_yet"))
                 }
             }
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(tokens.secondaryText)
+            .settingsCaptionStyle()
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            // 一行还是两行必须整组一起决定。让每项各自 ViewThatFits 会出现
-            // 「第一项一行、第二项两行、第三项又一行」的锯齿，看着就是乱换行。
-            ViewThatFits(in: .horizontal) {
-                if !dynamicTypeSize.isAccessibilitySize {
-                    legendStack(items: items, tokens: tokens, usesSingleLine: true)
+            let sharedReset = sharedResetText(for: items)
+            VStack(alignment: .leading, spacing: 10) {
+                legendHeader(reset: sharedReset)
+                ViewThatFits(in: .horizontal) {
+                    if horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize {
+                        // 宽屏把窗口和值放在同一列，避免跨过整个详情栏找对应数字。
+                        HStack(alignment: .top, spacing: 18) {
+                            ForEach(items) { item in
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: sharedReset == nil ? 10 : 7) {
+                        ForEach(items) { item in
+                            ViewThatFits(in: .horizontal) {
+                                legendItem(item, tokens: tokens, column: false, showsReset: sharedReset == nil)
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                            }
+                        }
+                    }
                 }
-                legendStack(items: items, tokens: tokens, usesSingleLine: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func legendStack(
-        items: [CombinedUsageItem],
-        tokens: ThemeTokens,
-        usesSingleLine: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: usesSingleLine ? 7 : 10) {
-            ForEach(items) { item in
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(item.tint)
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-
-                    legendItemContent(
-                        item: item,
-                        tokens: tokens,
-                        usesSingleLine: usesSingleLine
-                    )
+    private func legendHeader(reset: String?) -> some View {
+        let heading = Text(L10n.text("ui.current_remaining"))
+            .settingsSectionHeaderStyle()
+        return ViewThatFits(in: .horizontal) {
+            if let reset {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    heading
+                    Spacer(minLength: 0)
+                    resetLabel(reset)
                 }
-                .accessibilityElement(children: .combine)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                heading
+                if let reset { resetLabel(reset) }
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
-    /// 窄列(iPhone 环形右侧只有约 240pt)放不下三段，就把重置时间落到第二行；
-    /// iPad 的图例列宽得多，一行就能同时给出窗口、重置时间和剩余比例。
-    /// 固定成两行会让 iPad 显得拥挤，固定成一行则会在 iPhone 上被压扁。
-    @ViewBuilder
-    private func legendItemContent(
-        item: CombinedUsageItem,
+    private func legendItem(
+        _ item: CombinedUsageItem,
         tokens: ThemeTokens,
-        usesSingleLine: Bool
+        column: Bool,
+        showsReset: Bool
     ) -> some View {
-        let name = Text("\(item.providerName) · \(item.window.label)")
-            .font(themeStore.uiFont(.caption, weight: .medium))
+        let layout = column
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(item.tint)
+                .frame(width: 7, height: 7)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                layout {
+                    windowName(item, tokens: tokens)
+                    if !column { Spacer(minLength: 0) }
+                    Text(item.window.remainingPercentText ?? "—")
+                        .settingsTitleFont(weight: .semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                if showsReset { resetLabel(item.window.resetText) }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
+    }
+
+    private func windowName(_ item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
+        Text("\(item.providerName) · \(item.window.label)")
+            .settingsDetailFont(weight: .medium)
             .foregroundStyle(tokens.primaryText)
-
-        // 只有「还剩多少」而没有「什么时候回血」，用户没法判断要不要现在省着用。
-        let reset = Text(item.window.resetText)
-            .font(themeStore.uiFont(.caption2))
-            .foregroundStyle(tokens.tertiaryText)
-
-        let percent = Text(item.window.remainingPercentText ?? "—")
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .monospacedDigit()
-            .foregroundStyle(
-                item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText
-            )
-
-        if usesSingleLine {
-            HStack(spacing: 8) {
-                name.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                reset.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                percent
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    name
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    percent
-                }
-                reset.lineLimit(1).minimumScaleFactor(0.8)
-            }
-        }
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 只有一个窗口时三环里两条是空轨道，大半个圆是无意义的留白。
-    /// 单窗口改用一条占满宽度的进度条，同样的信息密度换来更少的空白。
+    private func resetLabel(_ text: String) -> some View {
+        Text(text)
+            .settingsCaptionStyle()
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func usageDescription(_ item: CombinedUsageItem) -> String {
+        L10n.format("ui.usage_window_accessibility_value", item.window.remainingText, item.window.resetText)
+    }
+
     private func singleWindowBar(item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // 窗口、重置时间和剩余比例挤在一行，配额区就只占两行；
-            // 原先标题、进度条、重置各占一行，把整张卡压得头重脚轻。
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(item.providerName) · \(item.window.label)")
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+        let name = windowName(item, tokens: tokens)
+        let reset = resetLabel(item.window.resetText)
+        let remaining = Text(item.window.remainingText)
+            .settingsTitleFont(weight: .semibold)
+            .monospacedDigit()
+            .foregroundStyle(tokens.primaryText)
+            .fixedSize(horizontal: false, vertical: true)
 
-                Text(item.window.resetText)
-                    .font(themeStore.uiFont(.caption))
-                    .foregroundStyle(tokens.tokenActivityAxisText)
-                    .lineLimit(1)
+        return VStack(alignment: .leading, spacing: 9) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    name
+                    reset
+                    Spacer(minLength: 0)
+                    remaining
+                }
 
-                Spacer(minLength: 8)
-
-                Text(item.window.remainingPercentText ?? "—")
-                    // 单窗口时这是卡片里唯一的数字，但不该大到压过下方点格图。
-                    .font(themeStore.uiFont(.callout, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(tokens.primaryText)
+                VStack(alignment: .leading, spacing: 4) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            name
+                            Spacer(minLength: 0)
+                            remaining
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            name
+                            remaining
+                        }
+                    }
+                    reset
+                }
             }
 
             GeometryReader { proxy in
@@ -898,9 +831,7 @@ struct AccountTokenUsageCard: View {
                         .fill(tokens.tertiaryText.opacity(0.18))
 
                     Capsule()
-                        // 单窗口没有三环的颜色编码要对应，用点格图的主题紫色保持一套配色；
-                        // item.tint 那套青/粉/紫只在多环并列、需要靠颜色区分窗口时才有意义。
-                        .fill(tokens.tokenActivityAccent)
+                        .fill(item.tint)
                         .frame(width: max(proxy.size.width * progress, progress > 0 ? 6 : 0))
                         .animation(
                             reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 1),
@@ -911,235 +842,19 @@ struct AccountTokenUsageCard: View {
             .frame(height: 6)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
     }
 
-    private func activityPanel(tokens: ThemeTokens, gridHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // 主内容和占位文案都在同一个高度预算里测量；这样状态切换不会因某条
-            // 本地化文案换行而改变卡片高度，同时不以固定高度裁掉 Dynamic Type 文本。
-            activityBody(tokens: tokens, gridHeight: gridHeight)
-            activityCaptionArea(tokens: tokens)
-        }
-        // 先声明为容器，标识才只属于这一列；否则会覆盖点格的 settings.tokenActivity.grid（#678）。
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("settings.tokenUsage.activity")
-    }
-
-    private func activityBody(tokens: ThemeTokens, gridHeight: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            activityContent(tokens: tokens, gridHeight: gridHeight)
-
-            // 占位态的最长本地化文案决定最小高度。隐藏测量视图仍参与布局，
-            // 但完全从 VoiceOver 树移除；网格态也预留同样的空间，状态切换不会跳。
-            ZStack {
-                ForEach(
-                    Array(activityPlaceholderCandidates.enumerated()),
-                    id: \.offset
-                ) { candidate in
-                    HStack(spacing: 10) {
-                        Color.clear
-                            .frame(width: 18, height: 18)
-
-                        Text(candidate.element)
-                            .font(themeStore.uiFont(.caption))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .hidden()
-                    .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityHidden(true)
-        }
-        .frame(
-            maxWidth: .infinity,
-            minHeight: gridHeight,
-            alignment: .topLeading
-        )
-    }
-
-    @ViewBuilder
-    private func activityContent(tokens: ThemeTokens, gridHeight: CGFloat) -> some View {
-        switch activity {
-        case .loaded(let buckets, let asOf):
-            activityGrid(
-                buckets: buckets,
-                endingAt: asOf,
-                gridHeight: gridHeight
-            )
-
-        case .empty(let asOf):
-            // 画成一整片未活动的格子，比一句话更能说明“接口是通的，只是还没有记录”。
-            activityGrid(
-                buckets: [],
-                endingAt: asOf,
-                gridHeight: gridHeight
-            )
-
-        case .failed(let previous):
-            if let previous, !previous.buckets.isEmpty {
-                activityGrid(
-                    buckets: previous.buckets,
-                    endingAt: previous.asOf,
-                    gridHeight: gridHeight
-                )
-            } else {
-                activityPlaceholder(tokens: tokens, gridHeight: gridHeight)
-            }
-
-        case .idle, .loading, .unsupported:
-            activityPlaceholder(tokens: tokens, gridHeight: gridHeight)
-        }
-    }
-
-    private func activityGrid(
-        buckets: [AccountTokenUsageDailyBucket],
-        endingAt: Date,
-        gridHeight: CGFloat
-    ) -> some View {
-        TokenActivityDotGrid(
-            buckets: buckets,
-            endingAt: endingAt,
-            height: gridHeight
-        )
-    }
-
-    // 没有提示文字时不保留空白；loading 与 loaded 仍同高，empty/stale 出现时才增加提示区。
-    @ViewBuilder
-    private func activityCaptionArea(tokens: ThemeTokens) -> some View {
-        if let caption = activityCaptionText {
-            ZStack(alignment: .topLeading) {
-                // 测量候选本地化文案，避免提示切换跳高或大字号被固定高度裁切。
-                ForEach(
-                    Array(activityCaptionCandidates.enumerated()),
-                    id: \.offset
-                ) { candidate in
-                    Text(candidate.element)
-                        .font(themeStore.uiFont(.caption2))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .hidden()
-                        .accessibilityHidden(true)
-                }
-
-                Text(caption)
-                    .font(themeStore.uiFont(.caption2))
-                    .foregroundStyle(activityCaptionTint(tokens: tokens))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier(activityCaptionIdentifier)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private var activityCaptionText: String? {
-        switch activity {
-        case .empty:
-            return L10n.text("ui.token_activity_empty")
-        case .failed(let previous):
-            return previous?.buckets.isEmpty == false
-                ? L10n.text("ui.token_activity_stale")
-                : nil
-        case .idle, .loading, .loaded, .unsupported:
-            return nil
-        }
-    }
-
-    private func activityCaptionTint(tokens: ThemeTokens) -> Color {
-        if case .failed(let previous) = activity,
-           previous?.buckets.isEmpty == false
-        {
-            return tokens.warning
-        }
-        return tokens.secondaryText
-    }
-
-    private var activityCaptionIdentifier: String {
-        switch activity {
-        case .empty:
-            return "settings.tokenActivity.empty"
-        case .failed:
-            return "settings.tokenActivity.stale"
-        case .idle, .loading, .loaded, .unsupported:
-            return "settings.tokenActivity.caption"
-        }
-    }
-
-    private var activityCaptionCandidates: [String] {
-        [
-            L10n.text("ui.token_activity_empty"),
-            L10n.text("ui.token_activity_stale")
-        ]
-    }
-
-    private var activityPlaceholderCandidates: [String] {
-        [
-            L10n.text("ui.loading_token_activity"),
-            L10n.text("ui.token_activity_unavailable"),
-            L10n.text("ui.token_activity_failed"),
-            L10n.text("ui.token_activity_waiting")
-        ]
-    }
-
-    /// 占位高度和真实点格图一致，状态之间切换时卡片不跳。
-    private func activityPlaceholder(tokens: ThemeTokens, gridHeight: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            if case .loading = activity {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Image(systemName: activityPlaceholderSymbol)
-                    .foregroundStyle(
-                        isActivityFailure ? tokens.warning : tokens.tertiaryText
-                    )
-            }
-            Text(activityPlaceholderText)
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(
-            maxWidth: .infinity,
-            minHeight: gridHeight,
-            alignment: .center
-        )
-        .accessibilityIdentifier("settings.tokenActivity.unavailable")
-    }
-
-    private var isActivityFailure: Bool {
-        if case .failed = activity { return true }
-        return false
-    }
-
-    private var activityPlaceholderSymbol: String {
-        isActivityFailure ? "exclamationmark.triangle" : "chart.dots.scatter"
-    }
-
-    private var activityPlaceholderText: String {
-        switch activity {
-        case .loading:
-            return L10n.text("ui.loading_token_activity")
-        case .unsupported:
-            return L10n.text("ui.token_activity_unavailable")
-        case .failed:
-            return L10n.text("ui.token_activity_failed")
-        case .idle, .empty, .loaded:
-            // empty 与 loaded 都走点格图分支，不会落到占位。
-            return L10n.text("ui.token_activity_waiting")
-        }
-    }
-
-    /// 产品只需要 Codex 的长窗口，以及 Claude 的长、短两个窗口。
     /// 服务端的 primary/secondary 槽位并不稳定，因此按真实时长选择而不是写死槽位。
     private var usageItems: [CombinedUsageItem] {
         CombinedUsageItem.make(
             codexDisplay: codexDisplay,
             claudeDisplay: claudeDisplay,
+            includesCodex: includesCodex,
             includesClaude: includesClaude,
+            agyDisplay: agyDisplay,
+            includesAgy: includesAgy,
             colorScheme: colorScheme
         )
     }

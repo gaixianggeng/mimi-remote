@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -81,6 +83,86 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(commits, 1)
     }
 
+    func testSidebarCompletionRebaselinesAfterCommittedCompactLayout() throws {
+        let scope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let pending = SessionLifecycleObservation(id: "pending", phase: .waiting)
+        let finished = SessionLifecycleObservation(id: pending.id, phase: .completion)
+        let liveWaiting = SessionLifecycleObservation(id: "live", phase: .waiting)
+        let liveFinished = SessionLifecycleObservation(id: liveWaiting.id, phase: .completion)
+        var expiryActions: [@MainActor () -> Void] = []
+        var cancelledExpiries: [Int] = []
+        let highlights = SessionSidebarHighlightCoordinator { expire in
+            let index = expiryActions.count
+            expiryActions.append(expire)
+            return { cancelledExpiries.append(index) }
+        }
+        let gate = makeGate()
+
+        func observe(_ observations: [SessionLifecycleObservation], compact: Bool = false) {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: compact, hostScope: scope, observations: observations
+            ))
+        }
+
+        observe([pending, liveWaiting])
+        let endNarrowing = gate.sizeTransitionWillBegin()
+        gate.request { observe([], compact: true) }
+        runScheduled()
+
+        // 提议缩窄时宽屏仍在显示，必须继续处理实时完成。
+        observe([pending, liveFinished])
+        XCTAssertTrue(highlights.isHighlighted(liveFinished.id, in: scope))
+        let previousExpiry = try XCTUnwrap(expiryActions.first)
+
+        endNarrowing()
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(cancelledExpiries, [0])
+        // 紧凑布局期间经过旧高亮截止时间，另一个会话也已经完成。
+        observe([finished, liveFinished], compact: true)
+        previousExpiry()
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(expiryActions.count, 1)
+
+        gate.request { observe([finished, liveFinished]) }
+        runScheduled()
+        XCTAssertNil(highlights.highlightedSessionID, "恢复宽屏时先以当前终态建立基线")
+
+        observe([pending, liveFinished])
+        observe([finished, liveFinished])
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: scope))
+        XCTAssertEqual(expiryActions.count, 2)
+        let currentExpiry = try XCTUnwrap(expiryActions.last)
+        currentExpiry()
+        XCTAssertNil(highlights.highlightedSessionID)
+    }
+
+    func testSupersededCompactProposalKeepsTheWideSidebarBaseline() {
+        let scope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let waiting = SessionLifecycleObservation(id: "session", phase: .waiting)
+        let completed = SessionLifecycleObservation(id: waiting.id, phase: .completion)
+        let highlights = SessionSidebarHighlightCoordinator { _ in {} }
+        let gate = makeGate()
+
+        highlights.synchronize(SessionSidebarLifecycleInput(
+            usesCompactNavigation: false, hostScope: scope, observations: [waiting]
+        ))
+        let endTransition = gate.sizeTransitionWillBegin()
+        gate.request {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: true, hostScope: scope, observations: []
+            ))
+        }
+        // 过渡尚未结束，宽度已经回到已提交的宽屏布局。
+        gate.request {}
+        runScheduled()
+        endTransition()
+
+        highlights.synchronize(SessionSidebarLifecycleInput(
+            usesCompactNavigation: false, hostScope: scope, observations: [completed]
+        ))
+        XCTAssertTrue(highlights.isHighlighted(completed.id, in: scope))
+    }
+
     func testHandoffRestoresFocusAndPanelForSameScopeOnce() {
         let handoff = ComposerLayoutHandoff()
         let scope = ComposerDraftScopeKey.session("session-a")
@@ -149,5 +231,540 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         handoff.unregister(sheetComposer)
         handoff.capture()
         XCTAssertEqual(handoff.consume(scope: editing.scope), editing)
+    }
+
+    func testWorkspaceBrowseSelectionBoxRecordDoesNotInvalidateOwningShellView() {
+        let controller = BrowseSelectionShellHarnessController()
+        let host = makeHostedView(BrowseSelectionShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        let initialBodyCount = controller.bodyEvaluationCount
+        XCTAssertGreaterThan(initialBodyCount, 0)
+
+        controller.selectWorkspace("workspace-second")
+        controller.selectWorkspace("workspace-third")
+        controller.selectWorkspace(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(
+            controller.bodyEvaluationCount,
+            initialBodyCount,
+            "切页写入非发布引用盒子不得触发 Shell body 失效"
+        )
+        XCTAssertEqual(controller.currentBoxWorkspaceID, "workspace-third")
+    }
+
+    func testWorkspaceBrowseSelectionBoxRestoresAcrossCompactPhoneNavigationAndSessionReturn() {
+        let controller = BrowseSelectionShellHarnessController(
+            usesCompactNavigation: true,
+            isShowingSessionDetail: false
+        )
+        let host = makeHostedView(BrowseSelectionShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        let projectIDs = ["workspace-first", "workspace-second", "workspace-third"]
+        controller.selectWorkspace("workspace-second")
+        // 模拟目录短暂为空时子视图回调 nil：盒子必须保留原选择。
+        controller.selectWorkspace(nil)
+
+        // 手机端进入会话详情（或离开工作区根视图），再返回重建工作区根视图。
+        controller.isShowingSessionDetail = true
+        host.pump()
+        controller.isShowingSessionDetail = false
+        host.pump()
+
+        XCTAssertEqual(controller.lastRestoredInitialWorkspaceID, "workspace-second")
+        XCTAssertEqual(
+            WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+                current: nil,
+                retainedCurrent: nil,
+                remembered: controller.lastRestoredInitialWorkspaceID,
+                activeProjectID: "workspace-third",
+                projectIDs: projectIDs
+            ),
+            "workspace-second"
+        )
+    }
+
+    func testWorkspaceBrowseSelectionBoxRestoresAcrossWideScreenRotationAndSessionReturn() {
+        let controller = BrowseSelectionShellHarnessController(
+            usesCompactNavigation: false,
+            isShowingSessionDetail: false
+        )
+        let host = makeHostedView(BrowseSelectionShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        let projectIDs = ["workspace-first", "workspace-second", "workspace-third"]
+        controller.selectWorkspace("workspace-third")
+
+        // 宽屏进入会话详情替换工作区根视图，返回后应恢复原工作区。
+        controller.isShowingSessionDetail = true
+        host.pump()
+        controller.isShowingSessionDetail = false
+        host.pump()
+        XCTAssertEqual(controller.lastRestoredInitialWorkspaceID, "workspace-third")
+
+        // 旋转/分屏跨 860pt 在宽屏与紧凑树之间来回重建，Shell 的引用盒子继续保留选择。
+        controller.usesCompactNavigation = true
+        host.pump()
+        XCTAssertEqual(controller.lastRestoredInitialWorkspaceID, "workspace-third")
+
+        controller.selectWorkspace("workspace-second")
+        controller.usesCompactNavigation = false
+        host.pump()
+        XCTAssertEqual(controller.lastRestoredInitialWorkspaceID, "workspace-second")
+        XCTAssertEqual(
+            WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+                current: nil,
+                retainedCurrent: nil,
+                remembered: controller.lastRestoredInitialWorkspaceID,
+                activeProjectID: "workspace-first",
+                projectIDs: projectIDs
+            ),
+            "workspace-second"
+        )
+    }
+
+    func testWorkspaceBrowseSelectionBoxResetsOnHostSwitch() {
+        let controller = BrowseSelectionShellHarnessController(
+            usesCompactNavigation: false,
+            isShowingSessionDetail: false
+        )
+        let host = makeHostedView(BrowseSelectionShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        controller.selectWorkspace("workspace-second")
+        XCTAssertEqual(controller.currentBoxWorkspaceID, "workspace-second")
+
+        // 切换 Host：重置引用盒子并触发 Shell 刷新，新工作区树不再沿用旧 Host 的工作区 ID。
+        controller.switchHost()
+        host.pump()
+
+        XCTAssertNil(controller.currentBoxWorkspaceID)
+        XCTAssertNil(controller.lastRestoredInitialWorkspaceID)
+        XCTAssertEqual(
+            WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+                current: nil,
+                retainedCurrent: nil,
+                remembered: controller.lastRestoredInitialWorkspaceID,
+                activeProjectID: nil,
+                projectIDs: ["host-b-first", "workspace-second"]
+            ),
+            "host-b-first"
+        )
+    }
+
+    func testCompactPhoneSkipsSidebarShortcuts() {
+        let phone = WorkbenchLayout(containerWidth: 400, horizontalSizeClass: .compact, isPad: false, isPhone: true)
+        let store = makeShortcutStore()
+        let shortcuts = WorkbenchSidebarShortcutCache().shortcuts(
+            layout: phone, hasConfiguredHost: true, sessionStore: store, now: Date()
+        ) {
+            XCTFail("iPhone 紧凑导航不得生成侧栏快捷键")
+            return []
+        }
+        XCTAssertTrue(shortcuts.isEmpty)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.openedWorkspaceSessionLibraryMissCount, 0)
+    }
+
+    func testCompactPadSharesWidePadShortcutOrderAndOnlyRebuildsWhenNeeded() {
+        let splitPad = WorkbenchLayout(containerWidth: 600, horizontalSizeClass: .compact, isPad: true)
+        let portraitMini = WorkbenchLayout(containerWidth: 768, horizontalSizeClass: .regular, isPad: true)
+        let widePad = WorkbenchLayout(containerWidth: 1200, horizontalSizeClass: .regular, isPad: true)
+        XCTAssertTrue(splitPad.usesCompactNavigation)
+        XCTAssertTrue(portraitMini.usesCompactNavigation)
+        XCTAssertFalse(widePad.usesCompactNavigation)
+
+        let store = makeShortcutStore()
+        let now = Date(timeIntervalSince1970: 1_700_000_100)
+        var waiting = makeSampleSession(id: "waiting", title: "Waiting")
+        waiting.status = SessionStatus.waitingForInput.rawValue
+        var running = makeSampleSession(id: "running", title: "Running")
+        running.status = SessionStatus.running.rawValue
+        let justCompleted = makeSampleSession(id: "completed", title: "Completed")
+        let pinned = makeSampleSession(id: "pinned", title: "Pinned")
+        let recent = (10...21).map { makeSampleSession(id: "recent-\($0)", title: "Session \($0)") }
+        store.sessions = [waiting, running, justCompleted, pinned] + recent
+        store.toggleSessionPinned(pinned)
+        store.setHistoryCompletionObservedAtBySessionID([justCompleted.id: now])
+
+        let cache = WorkbenchSidebarShortcutCache()
+        var rebuilds = 0
+        func shortcuts(_ layout: WorkbenchLayout, at date: Date) -> [WorkbenchCommandActions.SidebarShortcut] {
+            cache.shortcuts(layout: layout, hasConfiguredHost: true, sessionStore: store, now: date) {
+                rebuilds += 1
+                return SessionListPresentation.sidebarSections(
+                    sessions: SessionStore.sortedSessions(store.openedWorkspaceSessionLibrarySessions),
+                    pinnedIDs: store.pinnedSessionIDs,
+                    completionObservedAtByID: store.historyCompletionObservedAtBySessionID,
+                    now: date
+                )
+            }
+        }
+        let compact = shortcuts(splitPad, at: now)
+        XCTAssertEqual(compact.map(\.id), ["waiting", "running", "completed", "pinned",
+                                             "recent-21", "recent-20", "recent-19", "recent-18", "recent-17"])
+        XCTAssertEqual(shortcuts(portraitMini, at: now.addingTimeInterval(1)), compact)
+        XCTAssertEqual(shortcuts(widePad, at: now.addingTimeInterval(2)), compact)
+        XCTAssertEqual(rebuilds, 1)
+
+        store.sessions[0].title = "Updated"
+        store.setHistoryCompletionObservedAtBySessionID([justCompleted.id: now])
+        let updated = shortcuts(splitPad, at: now.addingTimeInterval(3))
+        XCTAssertEqual(updated.first?.title, "Updated")
+        XCTAssertEqual(updated.map(\.id), compact.map(\.id))
+        XCTAssertEqual(rebuilds, 2)
+
+        let afterCompletionExpiry = now.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow + 1)
+        XCTAssertEqual(Array(shortcuts(splitPad, at: afterCompletionExpiry).prefix(3).map(\.id)),
+                       ["waiting", "running", "pinned"])
+        XCTAssertEqual(rebuilds, 3)
+    }
+
+    func testCompactNavigationSkipsSidebarLifecycleObservations() {
+        let sampleSessions = (1...12).map { index in
+            makeSampleSession(id: "session-\(index)", title: "Session \(index)")
+        }
+
+        var compactObservationCalls = 0
+        let compactObservations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+            usesCompactNavigation: true
+        ) {
+            compactObservationCalls += 1
+            return sampleSessions.map { SessionLifecycleObservation(session: $0, foregroundActivity: nil) }
+        }
+        XCTAssertTrue(compactObservations.isEmpty)
+        XCTAssertEqual(compactObservationCalls, 0, "紧凑导航不得全量映射 sidebarLifecycleObservations")
+
+        var regularObservationCalls = 0
+        let regularObservations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+            usesCompactNavigation: false
+        ) {
+            regularObservationCalls += 1
+            return sampleSessions.map { SessionLifecycleObservation(session: $0, foregroundActivity: nil) }
+        }
+        XCTAssertEqual(regularObservationCalls, 1)
+        XCTAssertEqual(regularObservations.count, sampleSessions.count)
+    }
+
+    func testCompactSelectedTabPersistenceBoxDoesNotInvalidateOwningShellView() throws {
+        let suiteName = "WorkbenchLayoutModeCommitTests.tabPersistence.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = CompactTabPersistenceShellHarnessController(defaults: defaults)
+        let host = makeHostedView(CompactTabPersistenceShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        let initialBodyCount = controller.bodyEvaluationCount
+        XCTAssertGreaterThan(initialBodyCount, 0)
+
+        controller.recordTab(.workspaces)
+        controller.recordTab(.devices)
+        controller.recordTab(.me)
+        controller.recordTab(.sessions)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(
+            controller.bodyEvaluationCount,
+            initialBodyCount,
+            "切 Tab 静默写入非发布持久化盒子不得触发 Shell body 失效"
+        )
+        XCTAssertEqual(
+            CompactSelectedTabPersistenceBox(defaults: defaults).restoredTab(),
+            .sessions
+        )
+    }
+
+    func testCompactSelectedTabPersistenceBoxRestoresSelectedTabAcrossRelaunchAndSynchronize() throws {
+        let suiteName = "WorkbenchLayoutModeCommitTests.tabRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initialBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        XCTAssertNil(initialBox.restoredTab())
+
+        for savedTab in CompactWorkbenchTab.allCases {
+            initialBox.record(savedTab)
+
+            // 模拟进程重启后新建 Shell 与新持久化盒子，从 UserDefaults 读取上次选中的 Tab。
+            let relaunchedBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+            let restoredTab = relaunchedBox.restoredTab()
+            XCTAssertEqual(restoredTab, savedTab)
+
+            var navigationState = WorkbenchNavigationState()
+            navigationState.reduce(
+                .synchronize(.session(id: "s-1", source: .sessions), preferredCompactTab: restoredTab),
+                usesCompactNavigation: true,
+                selectedSessionID: "s-1",
+                usesPhoneIntegratedBottomChrome: true
+            )
+            XCTAssertEqual(navigationState.compactSelectedTab, savedTab)
+            XCTAssertEqual(navigationState.route, .session(id: "s-1", source: .sessions))
+        }
+
+        defaults.set("invalid-tab-raw-value", forKey: CompactSelectedTabPersistenceBox.defaultStorageKey)
+        XCTAssertNil(CompactSelectedTabPersistenceBox(defaults: defaults).restoredTab())
+    }
+
+    func testCompactSelectedTabPersistenceBoxMigratesLegacySceneValueOnceWithoutOverridingDefaults() throws {
+        let suiteName = "WorkbenchLayoutModeCommitTests.tabLegacyMigration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 无效旧值不得写入 UserDefaults。
+        let invalidBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        XCTAssertNil(invalidBox.restoredTab(legacyRawValue: "unknown-tab"))
+        XCTAssertNil(defaults.string(forKey: CompactSelectedTabPersistenceBox.defaultStorageKey))
+
+        // 升级首启：UserDefaults 为空时迁移旧版 @SceneStorage 值（例如停留在「设备」覆盖后台会话）。
+        let upgradeBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        let migratedTab = upgradeBox.restoredTab(legacyRawValue: CompactWorkbenchTab.devices.rawValue)
+        XCTAssertEqual(migratedTab, .devices)
+        XCTAssertEqual(
+            defaults.string(forKey: CompactSelectedTabPersistenceBox.defaultStorageKey),
+            CompactWorkbenchTab.devices.rawValue
+        )
+
+        var navigationState = WorkbenchNavigationState()
+        navigationState.reduce(
+            .synchronize(.session(id: "s-1", source: .sessions), preferredCompactTab: migratedTab),
+            usesCompactNavigation: true,
+            selectedSessionID: "s-1",
+            usesPhoneIntegratedBottomChrome: true
+        )
+        XCTAssertEqual(navigationState.compactSelectedTab, .devices)
+        XCTAssertEqual(navigationState.route, .session(id: "s-1", source: .sessions))
+
+        // 用户切换到工作区后再次重启：即使旧版 @SceneStorage 仍残留 "devices"，新存储必须优先。
+        upgradeBox.record(.workspaces)
+        let relaunchedBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        XCTAssertEqual(
+            relaunchedBox.restoredTab(legacyRawValue: CompactWorkbenchTab.devices.rawValue),
+            .workspaces
+        )
+    }
+
+    func testCompactTabInteractiveSwitchTriggersSingleShellBodyPassWithoutSecondPersistenceInvalidation() throws {
+        let suiteName = "WorkbenchLayoutModeCommitTests.tabSinglePass.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = CompactTabPersistenceShellHarnessController(defaults: defaults)
+        let host = makeHostedView(CompactTabPersistenceShellHarnessView(controller: controller))
+        defer { host.teardown() }
+
+        let initialBodyCount = controller.bodyEvaluationCount
+
+        controller.switchCompactTab(.devices)
+        host.pump()
+        XCTAssertEqual(
+            controller.bodyEvaluationCount,
+            initialBodyCount + 1,
+            "切到设备 Tab 只应触发视觉提交 1 轮 body，不得被持久化回写触发第 2 轮"
+        )
+        XCTAssertEqual(CompactSelectedTabPersistenceBox(defaults: defaults).restoredTab(), .devices)
+
+        controller.switchCompactTab(.workspaces)
+        host.pump()
+        XCTAssertEqual(
+            controller.bodyEvaluationCount,
+            initialBodyCount + 2,
+            "切到工作区 Tab 只应触发视觉提交 1 轮 body，不得被持久化回写触发第 2 轮"
+        )
+        XCTAssertEqual(CompactSelectedTabPersistenceBox(defaults: defaults).restoredTab(), .workspaces)
+    }
+
+    private func makeSampleSession(id: SessionID, title: String) -> AgentSession {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        return AgentSession(
+            id: id,
+            projectID: "project-a",
+            project: "Demo",
+            dir: "/tmp/demo",
+            title: title,
+            status: SessionStatus.idle.rawValue,
+            source: "codex",
+            resumeID: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+    }
+
+    private func makeShortcutStore() -> SessionStore {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { throw CancellationError() }
+        )
+        store.recentWorkspaces = [AgentWorkspace(project: AgentProject(id: "project-a", name: "Demo", path: "/tmp/demo"))]
+        return store
+    }
+
+    private func makeHostedView<Content: View>(
+        _ view: Content
+    ) -> (window: UIWindow, host: UIHostingController<Content>, pump: () -> Void, teardown: () -> Void) {
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let host = UIHostingController(rootView: view)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = bounds
+        } else {
+            window = UIWindow(frame: bounds)
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = bounds
+        let pump: () -> Void = {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        }
+        pump()
+        let teardown: () -> Void = {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        return (window, host, pump, teardown)
+    }
+}
+
+@MainActor
+private final class BrowseSelectionShellHarnessController: ObservableObject {
+    @Published var usesCompactNavigation: Bool
+    @Published var isShowingSessionDetail: Bool
+    @Published var hostSwitchGeneration = 0
+
+    var bodyEvaluationCount = 0
+    var lastRestoredInitialWorkspaceID: String?
+    private weak var observedBox: WorkspaceBrowseSelectionBox?
+
+    init(usesCompactNavigation: Bool = true, isShowingSessionDetail: Bool = false) {
+        self.usesCompactNavigation = usesCompactNavigation
+        self.isShowingSessionDetail = isShowingSessionDetail
+    }
+
+    var currentBoxWorkspaceID: String? {
+        observedBox?.workspaceID
+    }
+
+    func recordBodyEvaluation(box: WorkspaceBrowseSelectionBox) {
+        bodyEvaluationCount += 1
+        observedBox = box
+    }
+
+    func selectWorkspace(_ id: String?) {
+        observedBox?.record(id)
+    }
+
+    func switchHost() {
+        observedBox?.reset()
+        hostSwitchGeneration += 1
+    }
+}
+
+private struct BrowseSelectionShellHarnessView: View {
+    @ObservedObject var controller: BrowseSelectionShellHarnessController
+    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+
+    var body: some View {
+        let _ = controller.recordBodyEvaluation(box: workspaceBrowseSelection)
+
+        Group {
+            if controller.isShowingSessionDetail {
+                Color.clear
+            } else if controller.usesCompactNavigation {
+                BrowseSelectionRestoringLeafView(
+                    initialWorkspaceID: workspaceBrowseSelection.workspaceID,
+                    onRestore: { controller.lastRestoredInitialWorkspaceID = $0 }
+                )
+                .id("compact-\(controller.hostSwitchGeneration)")
+            } else {
+                BrowseSelectionRestoringLeafView(
+                    initialWorkspaceID: workspaceBrowseSelection.workspaceID,
+                    onRestore: { controller.lastRestoredInitialWorkspaceID = $0 }
+                )
+                .id("regular-\(controller.hostSwitchGeneration)")
+            }
+        }
+    }
+}
+
+private struct BrowseSelectionRestoringLeafView: View {
+    let initialWorkspaceID: String?
+    let onRestore: (String?) -> Void
+
+    var body: some View {
+        let _ = onRestore(initialWorkspaceID)
+        Color.clear
+    }
+}
+
+@MainActor
+private final class CompactTabPersistenceShellHarnessController {
+    let defaults: UserDefaults
+    var bodyEvaluationCount = 0
+    private weak var observedStorage: CompactSelectedTabPersistenceBox?
+    private var tabSwitchHandler: ((CompactWorkbenchTab) -> Void)?
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    func recordBodyEvaluation(
+        storage: CompactSelectedTabPersistenceBox,
+        onSwitchTab: @escaping (CompactWorkbenchTab) -> Void
+    ) {
+        bodyEvaluationCount += 1
+        observedStorage = storage
+        tabSwitchHandler = onSwitchTab
+    }
+
+    func recordTab(_ tab: CompactWorkbenchTab) {
+        observedStorage?.record(tab)
+    }
+
+    func switchCompactTab(_ tab: CompactWorkbenchTab) {
+        tabSwitchHandler?(tab)
+    }
+}
+
+private struct CompactTabPersistenceShellHarnessView: View {
+    let controller: CompactTabPersistenceShellHarnessController
+    @State private var navigationState = WorkbenchNavigationState()
+    @State private var bindingScheduler = WorkbenchNavigationBindingScheduler()
+    @State private var compactSelectedTabStorage: CompactSelectedTabPersistenceBox
+
+    init(controller: CompactTabPersistenceShellHarnessController) {
+        self.controller = controller
+        _compactSelectedTabStorage = State(
+            initialValue: CompactSelectedTabPersistenceBox(defaults: controller.defaults)
+        )
+    }
+
+    var body: some View {
+        let _ = controller.recordBodyEvaluation(storage: compactSelectedTabStorage) { tab in
+            bindingScheduler.commit(
+                on: .compactTab,
+                visualUpdate: { () -> WorkbenchNavigationState in
+                    var nextState = navigationState
+                    nextState.reduce(
+                        .compactTabChanged(tab),
+                        usesCompactNavigation: true,
+                        selectedSessionID: nil,
+                        usesPhoneIntegratedBottomChrome: true
+                    )
+                    if nextState != navigationState {
+                        navigationState = nextState
+                    }
+                    return nextState
+                },
+                deferredSideEffect: { (committedState: WorkbenchNavigationState) in
+                    guard navigationState == committedState else { return }
+                    compactSelectedTabStorage.record(committedState.compactSelectedTab)
+                }
+            )
+        }
+        Text(navigationState.compactSelectedTab.rawValue)
     }
 }

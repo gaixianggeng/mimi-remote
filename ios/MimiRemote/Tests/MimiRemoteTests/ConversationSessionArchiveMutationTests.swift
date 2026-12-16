@@ -3,6 +3,61 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testArchiveClientSetupFailureShowsOfflineFeedback() async throws {
+        let session = makeSession(id: "archive-offline-session", projectID: "archive-feedback-project", title: "Test conversation", status: "history", source: "codex")
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { throw URLError(.notConnectedToInternet) }
+        )
+        store.sessions = [session]
+
+        let applied = await store.setSessionArchivedRemote(session, archived: true)
+
+        XCTAssertFalse(applied)
+        XCTAssertFalse(store.isSessionArchived(session.id))
+        XCTAssertFalse(store.isSessionArchiveMutationPending(session.id))
+        let toast = try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+            in: store, showsHostSwitchNotice: false, inSettingsSheet: false
+        ))
+        XCTAssertEqual(toast.title, L10n.format("ui.value_failed_value", L10n.text("ui.archive"), L10n.text("ui.error_offline")))
+    }
+
+    func testArchiveAndUnarchiveUnconfirmedOutcomesOfferNoReplay() async throws {
+        let project = makeProject(id: "archive-feedback-project")
+        let session = makeSession(id: "archive-feedback-session", projectID: project.id, title: "Test conversation", status: "history", source: "codex")
+
+        for archived in [true, false] {
+            let method = archived ? "thread/archive" : "thread/unarchive"
+            let client = MockSessionStoreClient(projects: [project], sessions: [session], sessionArchiveHandler: { _, _ in
+                throw CodexAppServerConnectionError.outcomeUnknown(method: method, id: .int(1), cause: "test connection loss")
+            })
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(),
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { client }
+            )
+            store.sessions = [session]
+            if !archived {
+                store.toggleSessionArchived(session)
+            }
+
+            let applied = await store.setSessionArchivedRemote(session, archived: archived)
+
+            XCTAssertFalse(applied)
+            XCTAssertEqual(store.isSessionArchived(session.id), !archived)
+            XCTAssertEqual(client.requestedSessionArchives, [RequestedSessionArchive(id: session.id, archived: archived)])
+            let toast = try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+                in: store, showsHostSwitchNotice: false, inSettingsSheet: false
+            ))
+            XCTAssertEqual(toast.title, L10n.text(archived ? "ui.archive_outcome_unknown" : "ui.unarchive_outcome_unknown"))
+            XCTAssertTrue(toast.technicalDetail?.contains(method) == true)
+            XCTAssertNil(toast.action)
+        }
+    }
+
     func testArchiveLateSuccessAfterSwitchingBackRestoresMemoryAndDurableState() async throws {
         let suiteName = "ConversationDataFlowTests.ArchiveSwitchBack.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

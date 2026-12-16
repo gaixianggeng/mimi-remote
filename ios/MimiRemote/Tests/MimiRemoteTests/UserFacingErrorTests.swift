@@ -40,6 +40,127 @@ final class UserFacingErrorTests: XCTestCase {
         XCTAssertFalse(offline.suggestsReconnect, "离线由网络横幅负责，不在错误横幅上重复给重连入口")
     }
 
+    @MainActor
+    func testVoiceTranscriptionNetworkFailuresUseReadableCopyAndCanRetry() {
+        let composer = ComposerView()
+        let cases: [(URLError.Code, String)] = [
+            (.notConnectedToInternet, "ui.connection_diagnosis_no_network"),
+            (.cannotConnectToHost, "ui.error_host_unreachable"),
+            (.dnsLookupFailed, "ui.error_host_unreachable"),
+            (.networkConnectionLost, "ui.error_connection_lost")
+        ]
+        for (code, messageKey) in cases {
+            let error = URLError(code)
+            XCTAssertEqual(
+                composer.userFacingVoiceTranscriptionError(error),
+                L10n.format("ui.speech_transcription_failed", L10n.text(messageKey))
+            )
+            XCTAssertTrue(ComposerView.isRetryableVoiceTranscriptionError(error))
+        }
+    }
+
+    @MainActor
+    func testVoiceTranscriptionKeepsItsSpecificFailureGuidance() {
+        let composer = ComposerView()
+        let noSpeech = AgentAPIError.server(status: 422, message: "没有识别到语音内容")
+        let limited = AgentAPIError.server(status: 429, message: #"{"retry_after_seconds":15}"#)
+        let timeout = AgentAPIError.server(status: 504, message: "request timed out")
+        let disabledMessage = "Codex 在 Mimi 中已关闭，语音转写不可用"
+        let loginMessage = "Please run codex login"
+        let disabled = AgentAPIError.server(status: 503, message: disabledMessage)
+        let login = AgentAPIError.server(status: 503, message: loginMessage)
+        let missingLoginGuidance = "未找到 Codex 登录态，请在 Mimi Remote Mac 的 Codex 详情中复制登录命令，并在终端为共享目录重新登录"
+        let missingLogin = AgentAPIError.server(
+            status: 503,
+            message: missingLoginGuidance + "：open /private/example/auth.json: no such file"
+        )
+
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(noSpeech),
+            L10n.text("ui.no_clear_voice_was_recognized_please_hold_down")
+        )
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(limited),
+            L10n.plural("ui.speech_retry_seconds_count", count: 15)
+        )
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(timeout),
+            L10n.text("ui.the_speech_transcription_request_timed_out_please_try")
+        )
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(disabled),
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.voice_transcription_codex_disabled"))
+        )
+        XCTAssertTrue(composer.userFacingVoiceTranscriptionError(login).contains(loginMessage))
+        let missingLoginMessage = composer.userFacingVoiceTranscriptionError(missingLogin)
+        XCTAssertEqual(
+            missingLoginMessage,
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.voice_transcription_codex_login_missing"))
+        )
+        XCTAssertFalse(missingLoginMessage.contains("/private/example"))
+        XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(login))
+    }
+
+    @MainActor
+    func testVoiceTranscriptionRequiresSignInWhenCodexLoginExpires() {
+        let composer = ComposerView()
+        let reasons = [
+            "Codex 登录态已过期，请在 Mac 上运行 codex login status 或重新登录 Codex",
+            "Codex 登录态已失效，请先在 Mac 上运行 codex login 或打开 Codex Desktop 重新登录",
+            "Codex 登录态已过期，请在 Mimi Remote Mac 的 Codex 详情中复制登录命令，并在终端为共享目录重新登录",
+            "Codex 登录态缺少 access_token，请重新登录 Codex",
+            "当前 Codex 不是 ChatGPT 登录模式，无法使用 Codex 内置语音转写"
+        ]
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            withInterfaceLanguage(language) {
+                let guidance = L10n.text("ui.voice_transcription_codex_sign_in")
+                XCTAssertEqual(guidance, L10n.text("ui.voice_transcription_codex_sign_in", language: language))
+                XCTAssertTrue(guidance.contains(language == .english ? "Sign in" : "重新登录"))
+                for reason in reasons {
+                    let error = AgentAPIError.server(status: 503, message: reason)
+                    XCTAssertEqual(
+                        composer.userFacingVoiceTranscriptionError(error),
+                        L10n.format("ui.speech_transcription_failed", guidance)
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testVoiceTranscriptionHidesServerAndDecodingDetails() {
+        let composer = ComposerView()
+        let serverDetail = "Codex 登录态语音转写返回 HTTP 500：upstream internal response"
+        let serverError = AgentAPIError.server(status: 502, message: serverDetail)
+        let opaqueServerError = AgentAPIError.server(status: 502, message: "internal error")
+        let decodingDetail = "voice response field was malformed"
+        let decodingError = AgentAPIError.decoding(
+            DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: decodingDetail))
+        )
+
+        let serverMessage = composer.userFacingVoiceTranscriptionError(serverError)
+        XCTAssertEqual(
+            serverMessage,
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_host_error"))
+        )
+        XCTAssertFalse(serverMessage.contains("HTTP"))
+        XCTAssertFalse(serverMessage.contains(serverDetail))
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(opaqueServerError),
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_host_error"))
+        )
+
+        let decodingMessage = composer.userFacingVoiceTranscriptionError(decodingError)
+        XCTAssertEqual(
+            decodingMessage,
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_invalid_response"))
+        )
+        XCTAssertFalse(decodingMessage.contains("JSON"))
+        XCTAssertFalse(decodingMessage.contains(decodingDetail))
+        XCTAssertTrue(ComposerView.isRetryableVoiceTranscriptionError(serverError))
+        XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(decodingError))
+    }
+
     func testHTTPStatusIsTranslatedAndOnlyKeptInDetails() {
         let serverError = UserFacingError(AgentAPIError.server(status: 500, message: "internal error"))
         assertFriendly(serverError, .hostError)
@@ -89,6 +210,27 @@ final class UserFacingErrorTests: XCTestCase {
             UserFacingError(CodexAppServerConnectionError.transport(URLError(.notConnectedToInternet))),
             .offline
         )
+    }
+
+    func testConversationListReadFailuresHaveListScopedCopyAndRetainDetails() {
+        let listTimeout = CodexAppServerConnectionError.timeout(method: "thread/list", id: .int(17))
+        let listResponseMissing = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/list", id: .int(18), cause: "connection closed"
+        )
+        for error in [listTimeout, listResponseMissing] {
+            let presentation = UserFacingError(error)
+            assertFriendly(presentation, .sessionListUnavailable)
+            XCTAssertEqual(presentation.message, L10n.text("ui.error_session_list_unavailable"))
+            XCTAssertEqual(presentation.technicalDetail, error.localizedDescription)
+            XCTAssertFalse(presentation.suggestsReconnect)
+        }
+
+        let sendResponseMissing = CodexAppServerConnectionError.outcomeUnknown(
+            method: "turn/start", id: .int(19), cause: "connection closed"
+        )
+        let sendPresentation = UserFacingError(sendResponseMissing)
+        assertFriendly(sendPresentation, .outcomeUnknown)
+        XCTAssertEqual(sendPresentation.message, L10n.text("ui.error_outcome_unknown"))
     }
 
     func testAlreadyReadableErrorsKeepTheirOwnMessage() {
@@ -379,6 +521,76 @@ final class UserFacingErrorTests: XCTestCase {
         XCTAssertEqual(presented.message, L10n.text("ui.error_run_failed"))
         XCTAssertEqual(presented.technicalDetail, noisy)
     }
+
+    func testPairingOnboarding401TicketsNeverBecomeSavedHostAuthenticationExpired() {
+        let expiredMapped = PairingErrorMapper.mapHTTPErrorEnvelope(
+            data: Data(#"{"ok":false,"error":{"code":"pair_ticket_expired","step":"network_any","message":"raw","fix":{"kind":"retry"}}}"#.utf8)
+        )
+        let expiredError = PairingOnboardingAPIError(
+            status: 401,
+            mapped: expiredMapped,
+            contentType: PairingErrorMapper.acceptMediaType,
+            varyHeader: "Accept"
+        )
+        XCTAssertFalse(isCredentialInvalidatingError(expiredError))
+        let expiredPresented = UserFacingError(expiredError)
+        XCTAssertNotEqual(expiredPresented.category, .authenticationExpired)
+        XCTAssertEqual(expiredPresented.category, .rejected)
+        XCTAssertEqual(expiredPresented.message, expiredMapped.userFacingMessage)
+        XCTAssertNil(expiredPresented.technicalDetail)
+        XCTAssertFalse(expiredPresented.message.contains("{"))
+        XCTAssertFalse(expiredPresented.message.contains("10 分钟"))
+
+        // Clock skew surfaces localized Date & Time guidance text, NEVER App-Prefs:.
+        let clockMapped = PairingErrorMapper.mapHTTPErrorEnvelope(
+            data: Data(#"{"ok":false,"error":{"code":"pair_clock_skew","step":"network_any","message":"raw","fix":{"kind":"open_settings","target":"date_time"}}}"#.utf8)
+        )
+        let clockError = PairingOnboardingAPIError(
+            status: 401,
+            mapped: clockMapped,
+            contentType: PairingErrorMapper.acceptMediaType,
+            varyHeader: "Accept"
+        )
+        let clockPresented = UserFacingError(clockError)
+        XCTAssertEqual(clockPresented.category, .rejected)
+        XCTAssertEqual(clockPresented.message, PairingErrorMapper.dateTimeInstructions)
+        XCTAssertFalse(clockPresented.message.contains("App-Prefs:"))
+        XCTAssertNil(clockPresented.technicalDetail)
+
+        // 403 / 409 / 503 onboarding errors keep exact typed copy and never leak raw JSON.
+        let localForbidden = PairingOnboardingAPIError(
+            status: 403,
+            mapped: PairingErrorMapper.mapHTTPErrorEnvelope(
+                data: Data(#"{"ok":false,"error":{"code":"pair_local_forbidden","step":"service_daemon","message":"raw","fix":{"kind":"retry"}}}"#.utf8)
+            ),
+            contentType: PairingErrorMapper.acceptMediaType,
+            varyHeader: "Accept"
+        )
+        XCTAssertEqual(UserFacingError(localForbidden).category, .permissionDenied)
+
+        let workspacePending = PairingOnboardingAPIError(
+            status: 409,
+            mapped: PairingErrorMapper.mapHTTPErrorEnvelope(
+                data: Data(#"{"ok":false,"error":{"code":"workspace_confirmation_required","step":"workspace_root","message":"raw","fix":{"kind":"choose_path","target":"workspace_root"}}}"#.utf8)
+            ),
+            contentType: PairingErrorMapper.acceptMediaType,
+            varyHeader: "Accept"
+        )
+        let workspacePresented = UserFacingError(workspacePending)
+        XCTAssertEqual(workspacePresented.category, .rejected)
+        XCTAssertEqual(workspacePresented.message, L10n.text("ui.pairing_onboarding_desktop_workspace_guidance"))
+
+        let noAssistant = PairingOnboardingAPIError(
+            status: 503,
+            mapped: PairingErrorMapper.mapHTTPErrorEnvelope(
+                data: Data(#"{"ok":false,"error":{"code":"no_enabled_assistant","step":"assistant_any","message":"raw","fix":{"kind":"open_url","url":"https://github.com/gaixianggeng/mimi-remote/blob/main/docs/quickstart.md"}}}"#.utf8)
+            ),
+            contentType: PairingErrorMapper.acceptMediaType,
+            varyHeader: "Accept"
+        )
+        XCTAssertEqual(UserFacingError(noAssistant).category, .described)
+        XCTAssertEqual(UserFacingError(noAssistant).message, L10n.text("ui.pairing_onboarding_no_enabled_assistant"))
+    }
 }
 
 /// `DecodingError` 需要一个 CodingKey 实例来构造。
@@ -428,25 +640,73 @@ final class OperationFeedbackStoreTests: XCTestCase {
         let store = makeStore(client: client)
         store.upsert(session)
 
-        let failure = await store.renameSessionReportingFailure(session, name: "新的名字")
+        let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("明确的服务端失败应返回失败反馈")
+        }
 
         let expected = L10n.format("ui.rename_failed_value", L10n.text("ui.error_host_error"))
-        XCTAssertEqual(failure?.kind, .failure)
-        XCTAssertEqual(failure?.message, expected)
-        XCTAssertTrue(failure?.technicalDetail?.contains("500") == true, "原始 HTTP 状态只进详情")
+        XCTAssertEqual(failure.kind, .failure)
+        XCTAssertEqual(failure.message, expected)
+        XCTAssertTrue(failure.technicalDetail?.contains("500") == true, "原始 HTTP 状态只进详情")
         XCTAssertEqual(store.statusMessage, expected)
-        XCTAssertEqual(store.operationFeedback?.id, failure?.id, "失败必须有可见反馈，不能静默")
+        XCTAssertEqual(store.operationFeedback?.id, failure.id, "失败必须有可见反馈，不能静默")
         XCTAssertEqual(store.sessionsByID[session.id]?.title, "修复 Git 状态", "失败后标题保持原样")
         XCTAssertEqual(client.requestedThreadNames, [RequestedThreadName(threadID: session.id, name: "新的名字")])
 
         // 弹窗就地展示后收起浮层；再次保存（重试）成功时得到普通反馈。
-        store.dismissOperationFeedback(id: failure?.id)
+        store.dismissOperationFeedback(id: failure.id)
         XCTAssertNil(store.operationFeedback)
         client.setThreadNameError = nil
-        let retried = await store.renameSessionReportingFailure(session, name: "新的名字")
-        XCTAssertNil(retried)
+        let retried = await store.renameSessionOutcome(session, name: "新的名字")
+        XCTAssertEqual(retried, .renamed)
         XCTAssertEqual(store.statusMessage, L10n.format("ui.session_renamed_to_value", "新的名字"))
         XCTAssertEqual(store.operationFeedback?.kind, .info)
+    }
+
+    func testRenameCancellationKeepsTitleAndExistingFeedback() async {
+        let errors: [Error] = [
+            CancellationError(),
+            CodexAppServerConnectionError.transport(URLError(.cancelled))
+        ]
+        let session = makeCodexSession()
+
+        for error in errors {
+            let client = MockSessionStoreClient(projects: [], sessions: [session])
+            client.setThreadNameError = error
+            let store = makeStore(client: client)
+            store.upsert(session)
+            store.setStatusMessage("已有会话提示")
+            let priorFeedback = store.operationFeedback
+
+            let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+
+            XCTAssertEqual(outcome, .cancelled)
+            XCTAssertEqual(store.operationFeedback, priorFeedback)
+            XCTAssertEqual(store.statusMessage, "已有会话提示")
+            XCTAssertEqual(store.sessionsByID[session.id]?.title, session.title)
+            XCTAssertEqual(client.requestedThreadNames, [RequestedThreadName(threadID: session.id, name: "新的名字")])
+        }
+    }
+
+    func testRenameStillReportsUnconfirmedResultAfterRequestWasSent() async {
+        let session = makeCodexSession()
+        let client = MockSessionStoreClient(projects: [], sessions: [session])
+        client.setThreadNameError = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/name/set", id: .int(2), cause: URLError(.cancelled).localizedDescription
+        )
+        let store = makeStore(client: client)
+        store.upsert(session)
+
+        let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("已发送且结果无法确认时应返回失败反馈")
+        }
+
+        XCTAssertEqual(failure.kind, .failure)
+        XCTAssertEqual(failure.message, L10n.format("ui.rename_failed_value", L10n.text("ui.error_outcome_unknown")))
+        XCTAssertEqual(store.operationFeedback?.id, failure.id)
+        XCTAssertEqual(store.sessionsByID[session.id]?.title, session.title)
     }
 
     func testRenameValidationFailureIsReportedInsteadOfSilentlyIgnored() async {
@@ -454,11 +714,85 @@ final class OperationFeedbackStoreTests: XCTestCase {
         let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: [session]))
         let tooLong = String(repeating: "名", count: 100)
 
-        let failure = await store.renameSessionReportingFailure(session, name: tooLong)
+        let outcome = await store.renameSessionOutcome(session, name: tooLong)
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("无效名称应返回失败反馈")
+        }
 
-        XCTAssertEqual(failure?.message, L10n.text("ui.session_name_cannot_exceed_256_bytes"))
-        XCTAssertNil(failure?.technicalDetail)
+        XCTAssertEqual(failure.message, L10n.text("ui.session_name_cannot_exceed_256_bytes"))
+        XCTAssertNil(failure.technicalDetail)
         XCTAssertEqual(store.operationFeedback?.kind, .failure)
+    }
+
+    func testSessionActionSheetsCannotSubmitToTheSameIDAfterHostSwitch() async throws {
+        let appStore = makeIsolatedAppStore()
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-a.example.test", token: "test-token-a",
+            profileTarget: .newProfile(id: "host-a", displayName: "Host A"), installationID: "installation-a"
+        ))
+        let sessionA = makeCodexSession(title: "会话 A")
+        let sessionB = makeCodexSession(title: "会话 B")
+        let clientA = MockSessionStoreClient(projects: [], sessions: [sessionA])
+        let clientB = MockSessionStoreClient(projects: [], sessions: [sessionB])
+        let scopeA = appStore.activeHostScope
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { appStore.activeHostScope == scopeA ? clientA : clientB }
+        )
+        store.upsert(sessionA)
+        var actionFromA: SessionActionPresentation?
+        let staleMenuAction = SessionRowAction.presentSheet(.rename(sessionA, hostScope: scopeA))
+        SessionRowActionDispatcher.perform(staleMenuAction, in: store) { actionFromA = $0 }
+        XCTAssertEqual(actionFromA, .rename(sessionA, hostScope: scopeA))
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-b.example.test", token: "test-token-b",
+            profileTarget: .newProfile(id: "host-b", displayName: "Host B"), installationID: "installation-b"
+        ))
+        let previousScopeB = appStore.activeHostScope
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-b.example.test", token: "test-token-b",
+            profileTarget: .existingProfile(id: "host-b"), installationID: "installation-b"
+        ))
+        let scopeB = appStore.activeHostScope
+        XCTAssertEqual(previousScopeB.profileID, scopeB.profileID)
+        XCTAssertNotEqual(previousScopeB.generation, scopeB.generation)
+        XCTAssertEqual(sessionA.id, sessionB.id)
+        store.upsert(sessionB)
+        XCTAssertNotEqual(actionFromA?.id, SessionActionPresentation.rename(sessionB, hostScope: scopeB).id)
+
+        SessionRowActionDispatcher.perform(staleMenuAction, in: store) { _ in
+            XCTFail("上一台电脑的菜单动作不能打开弹窗")
+        }
+
+        let feedbackBeforeStaleSubmit = store.operationFeedback?.id
+        for staleScope in [scopeA, previousScopeB] {
+            let renameOutcome = await store.renameSessionOutcome(
+                sessionA, name: "旧弹窗的名称", hostScope: staleScope
+            )
+            let didStartReview = await store.startReview(
+                sessionA, target: .uncommittedChanges, hostScope: staleScope
+            )
+            XCTAssertEqual(renameOutcome, .cancelled)
+            XCTAssertFalse(didStartReview)
+        }
+        XCTAssertEqual(store.sessionsByID[sessionB.id]?.title, sessionB.title)
+        XCTAssertEqual(store.operationFeedback?.id, feedbackBeforeStaleSubmit)
+        XCTAssertTrue(clientA.requestedThreadNames.isEmpty)
+        XCTAssertTrue(clientA.requestedSessionReviews.isEmpty)
+        XCTAssertTrue(clientB.requestedThreadNames.isEmpty)
+        XCTAssertTrue(clientB.requestedSessionReviews.isEmpty)
+
+        let renameOutcome = await store.renameSessionOutcome(sessionB, name: "新名称", hostScope: scopeB)
+        let didStartReview = await store.startReview(sessionB, target: .uncommittedChanges, hostScope: scopeB)
+        XCTAssertEqual(renameOutcome, .renamed)
+        XCTAssertTrue(didStartReview)
+        XCTAssertEqual(clientB.requestedThreadNames, [RequestedThreadName(threadID: sessionB.id, name: "新名称")])
+        XCTAssertEqual(clientB.requestedSessionReviews, [
+            RequestedSessionReview(threadID: sessionB.id, target: .uncommittedChanges, delivery: .inline)
+        ])
     }
 
     func testCompactionFailureOffersRetryThatRunsTheOperationAgain() async {
@@ -599,5 +933,37 @@ final class OperationFeedbackStoreTests: XCTestCase {
         let other = model(errorMessage: "发送失败：网络连接已中断")
         XCTAssertNotNil(other.errorMessage)
         XCTAssertNotNil(other.errorPresentation)
+    }
+
+    func testB11AntigravitySignedOutAndAuthenticationRequiredDoNotSuggestReconnect() {
+        let structured = CodexAppServerError(
+            code: -32602,
+            message: "Antigravity CLI is not signed in.",
+            data: .object(["code": .string("agy_authentication_required"), "loginCommand": .string("agy")])
+        )
+        let structuredPresentation = UserFacingError(CodexAppServerConnectionError.appServer(structured))
+        XCTAssertEqual(structuredPresentation.category, .described)
+        XCTAssertFalse(structuredPresentation.suggestsReconnect)
+        XCTAssertTrue(structuredPresentation.message.contains("agy"))
+
+        let rawAuthRequired = CodexAppServerError(
+            code: -32000,
+            message: "Authentication required",
+            data: nil
+        )
+        let rawPresentation = UserFacingError(CodexAppServerConnectionError.appServer(rawAuthRequired))
+        XCTAssertEqual(rawPresentation.category, .described)
+        XCTAssertFalse(rawPresentation.suggestsReconnect)
+        XCTAssertNotEqual(rawPresentation.message, L10n.text("ui.error_host_error"))
+
+        let bridgeSignedOut = CodexAppServerError(
+            code: -32081,
+            message: "AGY_ADAPTER_UNAVAILABLE: Antigravity CLI 尚未登录",
+            data: .object(["bridgeStatus": .string("agy_signed_out")])
+        )
+        let bridgePresentation = UserFacingError(CodexAppServerConnectionError.appServer(bridgeSignedOut))
+        XCTAssertEqual(bridgePresentation.category, .described)
+        XCTAssertFalse(bridgePresentation.suggestsReconnect)
+        XCTAssertTrue(bridgePresentation.message.contains("agy"))
     }
 }

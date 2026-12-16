@@ -180,11 +180,51 @@ func workspaceSessionLoadFailureDisposition(_ error: Error) -> WorkspaceSessionL
 struct WorkspaceCatalogRefreshScope: Equatable {
     let hostScope: HostScope
     let credentialsSuspended: Bool
+    var hasNoConfiguredHost: Bool = false
 }
 
 struct WorkspaceSessionRefreshScope: Equatable {
     let presentationKey: WorkspaceSessionPresentationKey?
     let needsInitialLoad: Bool
+    var hasNoConfiguredHost: Bool = false
+}
+
+private struct WorkspaceMergedAvailabilityReconcileScope: Equatable {
+    let key: WorkspaceMergedPresentationKey?
+    let availableRuntimeProviders: Set<String>
+    let hasNoConfiguredHost: Bool
+}
+
+/// 手势来源只供触感和请求归因回调使用。开始拖动、停稳都无需重建整个分页。
+@MainActor
+private final class WorkspacePagerInteraction {
+    var isUserPaging = false
+    var pendingHapticID: String?
+    var suppressedHapticID: String?
+}
+
+/// 请求放行和撤回只改变下方任务的生命周期，不应使顶栏和已挂载的分页重新布局。
+@MainActor @Observable
+private final class WorkspaceFetchTargets {
+    var selected: String?
+    var prefetch: String?
+
+    init(selected: String?) {
+        self.selected = selected
+    }
+}
+
+/// 在独立的 body 中读取请求目标。目标变化时沿用上次传入的页面，列表仍由各自的数据源驱动。
+private struct WorkspaceRefreshTasks<Page: View, Results: View>: View {
+    let page: Page
+    let attach: (Page) -> Results
+
+    var body: some View { attach(page) }
+}
+
+private struct WorkspaceRuntimeRecheckScope: Equatable {
+    let hostScope: HostScope
+    let enabledRuntimes: [WorkspaceSessionRuntimeChoice]
 }
 
 /// Catalog 没有底层 single-flight；这里只隔离 View 调用的提交权，避免旧请求回写或把取消留成永久 loading。
@@ -193,15 +233,22 @@ struct WorkspaceCatalogLoadCoordinator {
     private var currentInvocationID: UUID?
 
     @discardableResult
-    mutating func begin() -> UUID {
+    mutating func begin(showsLoadingState: Bool = true) -> UUID {
         let invocationID = UUID()
         currentInvocationID = invocationID
-        state = .loading
+        if showsLoadingState {
+            state = .loading
+        }
         return invocationID
     }
 
     func isCurrent(_ invocationID: UUID) -> Bool {
         currentInvocationID == invocationID
+    }
+
+    mutating func reset() {
+        currentInvocationID = nil
+        state = .idle
     }
 
     @discardableResult
@@ -237,33 +284,81 @@ private struct WorkspaceGitInspectionTarget: Identifiable {
     }
 }
 
+/// 统一计算工作区根页（候选项目列表与工作区会话详情）的滚动底部边距（#1108）。
+///
+/// 规则与 `SessionListView` / `SettingsView` 一致：
+/// - 紧凑导航显式传入 `bottomContentMargin` 时直接使用（iPhone 底部 Tab 栏为 118pt，iPadOS 26 顶部 Tab 为 24pt）；
+/// - 未显式传入且处于底部 Tab 栏时回落到环境 `workbenchBottomChromeClearance`；
+/// - 宽屏或顶部 Tab 栏不额外预留底部 Tab 高度，仅在存在右下角浮起新建按钮时补充 FAB 让位高度。
+enum WorkspaceBottomContentMarginPolicy {
+    static func resolvedMargin(
+        explicitMargin: CGFloat?,
+        hasCompactTabBar: Bool,
+        hasBottomTabBar: Bool,
+        environmentClearance: CGFloat,
+        includesFloatingActionButtonAllowance: Bool
+    ) -> CGFloat {
+        let baseMargin: CGFloat
+        if let explicitMargin {
+            baseMargin = explicitMargin
+        } else if hasCompactTabBar && hasBottomTabBar {
+            baseMargin = environmentClearance
+        } else {
+            baseMargin = WorkbenchPageLayout.regularPadding
+        }
+        let fabAllowance: CGFloat = (includesFloatingActionButtonAllowance && !hasBottomTabBar)
+            ? WorkspaceSessionFabMetrics.contentBottomAllowance
+            : 0
+        return baseMargin + fabAllowance
+    }
+}
+
 /// 工作区只维护本地浏览选择。只有用户明确进入会话或新建会话时，才交给 SessionStore 改变活动上下文。
 struct WorkspaceRootView: View {
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
+    private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+    @ScaledMetric(relativeTo: .callout) private var emptyActionSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .title3) private var emptyTitleSize: CGFloat = 20
     @StateObject private var appearanceStore: WorkspaceAppearanceStore
-    @StateObject private var pagerTransitionState = WorkspacePagerTransitionState()
+    @State private var pagerTransitionState = WorkspacePagerTransitionState()
+    /// 非发布持有：由各 `WorkspaceMergedDetailPageView` 按 `WorkspaceMergedPresentationKey` 逐页订阅，
+    /// 避免单页刷新时令 `WorkspaceRootView.body` 与其他已挂载页面连带失效。
+    @State private var mergedCoordinator = WorkspaceMergedSessionCoordinator()
 
     let onStartSession: (AgentProject, WorkspaceSessionRuntimeChoice) -> Void
     let onOpenSession: (AgentSession) -> Void
-    let manageConnections: (() -> Void)?
+    let onConnectComputer: (() -> Void)?
     let embedsNavigationStack: Bool
     // 完整调用边界包含目录发布后的 Git 尾部工作；供确定性测试观察，不影响加载态。
     private let onCatalogRefreshEvent: ((UUID, Bool) -> Void)?
     private let currentDate: () -> Date
     /// 重建前最后浏览的工作区；当前选择失效时优先回到它，而不是列表第一项。
     private let rememberedWorkspaceID: String?
+    private let bottomContentMargin: CGFloat?
     private let onWorkspaceSelectionChange: ((String?) -> Void)?
+    private let preferredRuntime: WorkspaceSessionRuntimeChoice
 
     @State private var selectedWorkspaceID: String?
-    @Binding private var selectedSessionRuntime: WorkspaceSessionRuntimeChoice
-    @State private var catalogLoad = WorkspaceCatalogLoadCoordinator()
+    /// D3 = (c)：横滑满足「≥180ms 且 .idle」后才放行首屏请求，邻页预取再晚 300ms；
+    /// 点胶囊、首次进入与目录恢复直接放行。
+    @State private var fetchTargets: WorkspaceFetchTargets
+    @State private var swipeFetchGateController: WorkspaceSwipeFetchGateController
+    @Binding private var browseScope: WorkspaceSessionBrowseScope
+    @State private var catalogLoadState: WorkspaceCatalogLoadState = .idle
+    @State private var tabReenterCoordinator = WorkspaceTabReenterCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
     @State private var manualCatalogRefreshInvocationID: UUID?
     @State private var runtimeSessionPagesByKey: [WorkspaceSessionPresentationKey: WorkspaceRuntimeSessionPageState] = [:]
@@ -273,40 +368,90 @@ struct WorkspaceRootView: View {
     /// canonical Store 可以持有超采样得到的额外 root；这里仅记录每个工作区已经向用户展开多少条。
     /// key 带 HostScope、路径和 Runtime，避免跨 Mac、目录身份或引擎复用旧窗口。
     @State private var workspaceSessionVisibleLimitByKey: [WorkspaceSessionPresentationKey: Int] = [:]
-    @State private var isPresentingOpenWorkspace = false
+    @StateObject private var openWorkspacePresenter: OpenWorkspaceSheetPresenter
     @State private var gitInspectionTarget: WorkspaceGitInspectionTarget?
     @State private var workspaceStripViewportWidth: CGFloat = 0
     /// 整条胶囊行的容器宽。与 `workspaceStripViewportWidth` 不同，它不受行内控件增减影响，
     /// 因此可以安全地用来决定要不要把 Runtime 筛选器并进这一行。
     @State private var workspaceStripContainerWidth: CGFloat = 0
-    @State private var pagerSelectionIsUserDriven = false
-    @State private var pendingHapticWorkspaceID: String?
-    @State private var suppressedHapticWorkspaceID: String?
+    @State private var interaction = WorkspacePagerInteraction()
+    @State private var dragSignpostTracker = WorkspacePagerDragSignpostTracker()
+
     init(
-        selectedSessionRuntime: Binding<WorkspaceSessionRuntimeChoice>,
+        browseScope: Binding<WorkspaceSessionBrowseScope>,
+        preferredRuntime: WorkspaceSessionRuntimeChoice = .codex,
         onStartSession: @escaping (AgentProject, WorkspaceSessionRuntimeChoice) -> Void,
         onOpenSession: @escaping (AgentSession) -> Void = { _ in },
-        manageConnections: (() -> Void)? = nil,
+        onConnectComputer: (() -> Void)? = nil,
         embedsNavigationStack: Bool = true,
         appearanceStore: WorkspaceAppearanceStore? = nil,
+        openWorkspacePresenter: OpenWorkspaceSheetPresenter? = nil,
         initialWorkspaceID: String? = nil,
+        bottomContentMargin: CGFloat? = nil,
         onWorkspaceSelectionChange: ((String?) -> Void)? = nil,
         onCatalogRefreshEvent: ((UUID, Bool) -> Void)? = nil,
         currentDate: @escaping () -> Date = Date.init
     ) {
         self.onStartSession = onStartSession
         self.onOpenSession = onOpenSession
-        self.manageConnections = manageConnections
+        self.onConnectComputer = onConnectComputer
         self.embedsNavigationStack = embedsNavigationStack
         self.onCatalogRefreshEvent = onCatalogRefreshEvent
         self.currentDate = currentDate
         self.rememberedWorkspaceID = initialWorkspaceID
+        self.bottomContentMargin = bottomContentMargin
         self.onWorkspaceSelectionChange = onWorkspaceSelectionChange
-        _selectedSessionRuntime = selectedSessionRuntime
+        self.preferredRuntime = preferredRuntime
+        _browseScope = browseScope
         _appearanceStore = StateObject(wrappedValue: appearanceStore ?? WorkspaceAppearanceStore())
+        _openWorkspacePresenter = StateObject(
+            wrappedValue: openWorkspacePresenter ?? OpenWorkspaceSheetPresenter()
+        )
         // 初值来自 Shell 记住的浏览选择（或预览、快照的固定值）：首帧分页就停在该工作区，
         // 不会先渲染第一页再跳转；它不在目录中时由 synchronizeSelection 回落。
         _selectedWorkspaceID = State(initialValue: initialWorkspaceID)
+        _fetchTargets = State(initialValue: WorkspaceFetchTargets(selected: initialWorkspaceID))
+        _swipeFetchGateController = State(
+            initialValue: WorkspaceSwipeFetchGateController(initialWorkspaceID: initialWorkspaceID)
+        )
+    }
+
+    init(
+        selectedSessionRuntime: Binding<WorkspaceSessionRuntimeChoice>,
+        onStartSession: @escaping (AgentProject, WorkspaceSessionRuntimeChoice) -> Void,
+        onOpenSession: @escaping (AgentSession) -> Void = { _ in },
+        onConnectComputer: (() -> Void)? = nil,
+        embedsNavigationStack: Bool = true,
+        appearanceStore: WorkspaceAppearanceStore? = nil,
+        openWorkspacePresenter: OpenWorkspaceSheetPresenter? = nil,
+        initialWorkspaceID: String? = nil,
+        bottomContentMargin: CGFloat? = nil,
+        onWorkspaceSelectionChange: ((String?) -> Void)? = nil,
+        onCatalogRefreshEvent: ((UUID, Bool) -> Void)? = nil,
+        currentDate: @escaping () -> Date = Date.init
+    ) {
+        self.init(
+            browseScope: Binding(
+                get: { .single(selectedSessionRuntime.wrappedValue) },
+                set: {
+                    if case let .single(choice) = $0 {
+                        selectedSessionRuntime.wrappedValue = choice
+                    }
+                }
+            ),
+            preferredRuntime: selectedSessionRuntime.wrappedValue,
+            onStartSession: onStartSession,
+            onOpenSession: onOpenSession,
+            onConnectComputer: onConnectComputer,
+            embedsNavigationStack: embedsNavigationStack,
+            appearanceStore: appearanceStore,
+            openWorkspacePresenter: openWorkspacePresenter,
+            initialWorkspaceID: initialWorkspaceID,
+            bottomContentMargin: bottomContentMargin,
+            onWorkspaceSelectionChange: onWorkspaceSelectionChange,
+            onCatalogRefreshEvent: onCatalogRefreshEvent,
+            currentDate: currentDate
+        )
     }
 
     static func shouldEmbedNavigationStack(usesCompactNavigation: Bool) -> Bool {
@@ -315,20 +460,26 @@ struct WorkspaceRootView: View {
     }
 
     var body: some View {
+        WorkspaceSwipeSignpost.measureSync(
+            WorkspaceSwipeSignpost.beginRootBody(
+                projectCount: sessionStore.sidebarProjects.count,
+                isAll: browseScope.isAll
+            )
+        ) { rootBodyContent() }
+    }
+
+    @ViewBuilder
+    private func rootBodyContent() -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let isInNoHostEmptyState = appStore.hasNoConfiguredHost
         let catalogRefreshScope = WorkspaceCatalogRefreshScope(
             hostScope: appStore.activeHostScope,
-            credentialsSuspended: appStore.isCredentialMemorySuspended
+            credentialsSuspended: appStore.isCredentialMemorySuspended,
+            hasNoConfiguredHost: isInNoHostEmptyState
         )
-        let selectedSessionPresentationKey = selectedProject.map(workspaceSessionPresentationKey(for:))
-        let sessionRefreshScope = WorkspaceSessionRefreshScope(
-            presentationKey: selectedSessionPresentationKey,
-            needsInitialLoad: selectedSessionPresentationKey.map {
-                runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
-            } ?? false
-        )
-
-        Group {
+        let runtimeAvailabilityHostScope = !isInNoHostEmptyState && sessionStore.canCheckRuntimeAvailability
+            ? appStore.activeHostScope : nil
+        let page = Group {
             if embedsNavigationStack {
                 NavigationStack {
                     navigationContent(tokens: tokens)
@@ -339,35 +490,112 @@ struct WorkspaceRootView: View {
                 navigationContent(tokens: tokens)
             }
         }
-        .onAppear { sessionRefreshOwner.activate() }
+        WorkspaceRefreshTasks(page: page, attach: attachingRefreshTasks)
+        .onAppear {
+            sessionRefreshOwner.activate()
+            if selectedWorkspaceID == nil, !sessionStore.sidebarProjects.isEmpty {
+                synchronizeSelection()
+            }
+            swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
+                selectedWorkspaceID: selectedWorkspaceID ?? effectiveSelectedWorkspaceID,
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
+            )
+        }
         .task(id: catalogRefreshScope) {
             // 后台会主动清空内存凭据；恢复完成发布 false 后，完整 scope 会确定性触发一次新刷新。
-            guard !catalogRefreshScope.credentialsSuspended else {
+            guard !catalogRefreshScope.credentialsSuspended,
+                  !catalogRefreshScope.hasNoConfiguredHost else {
                 return
             }
             migrateLegacyWorkspaceAppearance()
             synchronizeSelection()
-            // 每次进入工作区都做轻量目录同步，同时执行旧版自动候选数据清理；
+            // 每次进入工作区按 30s 冷却策略做轻量目录同步，同时执行旧版自动候选数据清理；
             // 该请求不改变当前会话和 WebSocket，上层选择保持稳定。
             await refreshCatalog()
             synchronizeSelection()
         }
         .onChange(of: appStore.activeHostScope) { _, _ in
-            sessionRefreshOwner.cancelAll()
+            sessionRefreshOwner.cancelAll(cause: .hostChange)
+            swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+            fetchTargets.selected = selectedWorkspaceID
+            fetchTargets.prefetch = nil
+            tabReenterCoordinator.invalidateCatalogCooldown()
+            tabReenterCoordinator.invalidatePositioning()
             cancelManualCatalogRefresh()
+            gitInspectionTarget = nil
+            mergedCoordinator.resetAll()
+        }
+        .onChange(of: appStore.hasNoConfiguredHost) { _, hasNoHost in
+            if hasNoHost {
+                sessionRefreshOwner.cancelAll(cause: .hostChange)
+                swipeFetchGateController.cancelAndReset(preservingSelectedID: nil)
+                fetchTargets.selected = nil
+                fetchTargets.prefetch = nil
+                tabReenterCoordinator.invalidateCatalogCooldown()
+                tabReenterCoordinator.invalidatePositioning()
+                tabReenterCoordinator.catalogLoad.reset()
+                syncCatalogLoadState()
+                cancelManualCatalogRefresh()
+                mergedCoordinator.resetAll()
+            }
         }
         .onChange(of: appStore.isCredentialMemorySuspended) { _, isSuspended in
             if isSuspended {
-                sessionRefreshOwner.cancelAll()
+                sessionRefreshOwner.cancelAll(cause: .hostChange)
+                swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+                fetchTargets.prefetch = nil
+                tabReenterCoordinator.invalidateCatalogCooldown()
                 cancelManualCatalogRefresh()
+            } else {
+                swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
+                    selectedWorkspaceID: selectedWorkspaceID,
+                    onTargetCommit: { fetchTargets.selected = $0 },
+                    onPrefetchCommit: { fetchTargets.prefetch = $0 }
+                )
             }
         }
-        .onChange(of: selectedWorkspaceID) { _, selectedID in
-            sessionRefreshOwner.cancelAll()
+        .onChange(of: selectedWorkspaceID) { previousID, selectedID in
+            swipeFetchGateController.handleSelectionChange(
+                previousID: previousID,
+                selectedID: selectedID,
+                onCancelPrevious: { cancelledWorkspaceID in
+                    let cancelledKeys = sessionRefreshOwner.cancelForSelectionChange(
+                        previousWorkspaceID: cancelledWorkspaceID,
+                        retainingPrefetchKeys: retainedNeighborPrefetchKeys(
+                            selectedWorkspaceID: selectedID,
+                            excludingWorkspaceID: cancelledWorkspaceID
+                        ),
+                        cause: .scopeChange
+                    )
+                    let cancelledSet = Set(cancelledKeys)
+                    sessionLoadInvocationTokens.remove {
+                        cancelledSet.contains($0) || $0.workspaceID == cancelledWorkspaceID
+                    }
+                    mergedCoordinator.cancelActiveRefresh(forWorkspaceID: cancelledWorkspaceID)
+                },
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
+            )
+            dragSignpostTracker.recordSelectionChange(
+                previousID: previousID, nextID: selectedID,
+                isExplicitTap: selectedID != nil && interaction.pendingHapticID == selectedID,
+                isUserPaging: interaction.isUserPaging
+            )
+            tabReenterCoordinator.recordPositionedPagerSelection(
+                hostScope: appStore.activeHostScope,
+                workspaceID: selectedID
+            )
             onWorkspaceSelectionChange?(selectedID)
         }
         .onDisappear {
+            interaction.isUserPaging = false
+            dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
+            sessionStore.setWorkspaceHorizontalScrollActive(false)
+            swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+            fetchTargets.prefetch = nil
             sessionRefreshOwner.deactivate()
+            mergedCoordinator.cancelActiveRefresh()
             cancelManualCatalogRefresh()
         }
         .onChange(of: appStore.connectionProfiles) { _, _ in
@@ -375,44 +603,30 @@ struct WorkspaceRootView: View {
             // 当前 Profile 一旦成为唯一匹配，就应立即恢复旧版自定义图标值。
             migrateLegacyWorkspaceAppearance()
         }
-        .task {
-            // 两个新建入口先稳定渲染；Claude 通道能力独立在后台刷新，不能让网络往返
-            // 决定按钮何时才出现在布局里。
-            await sessionStore.refreshAppServerModelOptions()
-        }
-        .task(id: sessionRefreshScope) {
-            guard sessionRefreshScope.needsInitialLoad,
-                  let presentationKey = sessionRefreshScope.presentationKey,
-                  let project = sessionStore.sidebarProjects.first(where: {
-                      $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
-                  })
-            else { return }
-            await refreshWorkspaceSessions(project: project, presentationKey: presentationKey)
-        }
-        .task(id: neighborPrefetchScope) {
-            // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
-            for project in neighborWorkspaceProjects {
-                guard !Task.isCancelled else { return }
-                let presentationKey = workspaceSessionPresentationKey(for: project)
-                // 全局工作区可能已由会话库加载，但当前 Runtime 仍没有独立首屏；
-                // 预取必须按 Host、路径和 Runtime 的完整 key 判断，不能复用全局完成状态。
-                guard WorkspaceSessionPresentation.needsFirstPagePrefetch(
-                    cachedPageState: runtimeSessionPagesByKey[presentationKey]
-                ) else {
-                    continue
-                }
-                await refreshWorkspaceSessions(
-                    project: project,
-                    presentationKey: presentationKey
-                )
-            }
+        .task(id: runtimeAvailabilityHostScope) {
+            guard let runtimeAvailabilityHostScope else { return }
+            let now = currentDate()
+            await sessionStore.refreshWorkspaceRuntimeAvailability(expectedHostScope: runtimeAvailabilityHostScope, now: now)
+            await sessionStore.refreshAppServerModelOptions(
+                expectedHostScope: runtimeAvailabilityHostScope,
+                refreshRuntimeCapabilities: false,
+                now: now
+            )
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
+            tabReenterCoordinator.invalidatePositioning()
             pagerTransitionState.update(pagePosition: nil)
+            pagerTransitionState.pruneSlots(keepingCount: sessionStore.sidebarProjects.count)
+            pagerTransitionState.update(
+                restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
+                    viewportWidth: workspaceStripViewportWidth,
+                    projectCount: sessionStore.sidebarProjects.count
+                )
+            )
             synchronizeSelection()
         }
-        .sheet(isPresented: $isPresentingOpenWorkspace) {
-            OpenWorkspaceSheet { workspaceID in
+        .sheet(item: $openWorkspacePresenter.presentation) { presentation in
+            OpenWorkspaceSheet(model: presentation.model) { workspaceID in
                 // 工作区页使用本地浏览选择；Sheet 成功打开目录后要显式切到新工作区，
                 // 不能依赖全局 selectedProjectID，否则会破坏浏览选择与会话上下文的解耦。
                 selectWorkspace(id: workspaceID)
@@ -435,8 +649,113 @@ struct WorkspaceRootView: View {
         }
         // 与侧栏 gutter、会话画布同底，宽屏下三块相邻面不出现同亮度色差。
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // iPad 紧凑布局的设备入口浮在 TabView 上、归 Shell 所有；它要不要让位只有这里知道。
-        .workbenchRootShowsConnectionProgress(showsInPlaceConnectionProgress)
+    }
+
+    private func attachingRefreshTasks<Page: View>(to page: Page) -> some View {
+        let isInNoHostEmptyState = appStore.hasNoConfiguredHost
+        let gatedSelectedProject = fetchTargets.selected.flatMap { targetID in
+            sessionStore.sidebarProjects.first { $0.id == targetID }
+        }
+        let selectedSessionPresentationKey = browseScope.isAll
+            ? nil
+            : gatedSelectedProject.map(workspaceSessionPresentationKey(for:))
+        let sessionRefreshScope = WorkspaceSessionRefreshScope(
+            presentationKey: selectedSessionPresentationKey,
+            needsInitialLoad: selectedSessionPresentationKey.map {
+                runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
+            } ?? false,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+        let selectedMergedKey = browseScope.isAll
+            ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
+            : nil
+        let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
+            key: selectedMergedKey,
+            sessionStore: sessionStore,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+        let mergedAvailabilityReconcileScope = WorkspaceMergedAvailabilityReconcileScope(
+            key: mergedRefreshScope.key,
+            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+
+        return page
+            .onChange(of: mergedRefreshScope.key) { previousKey, _ in
+                if let previousKey {
+                    mergedCoordinator.cancelActiveRefresh(for: previousKey)
+                }
+            }
+            .task(id: sessionRefreshScope) {
+                guard !sessionRefreshScope.hasNoConfiguredHost,
+                      sessionRefreshScope.needsInitialLoad,
+                      let presentationKey = sessionRefreshScope.presentationKey,
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
+                      })
+                else { return }
+                let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
+                dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+                await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
+            }
+            .task(id: mergedRefreshScope) {
+                guard !mergedRefreshScope.hasNoConfiguredHost,
+                      let mergedKey = mergedRefreshScope.key,
+                      mergedCoordinator.needsInitialPages(for: mergedKey),
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
+                      })
+                else { return }
+                let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
+                dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+                await mergedCoordinator.refresh(
+                    project: project,
+                    key: mergedKey,
+                    sessionStore: sessionStore,
+                    reason: reason,
+                    resumingMissingFirstPages: true
+                )
+            }
+            .task(id: mergedAvailabilityReconcileScope) {
+                guard !mergedAvailabilityReconcileScope.hasNoConfiguredHost,
+                      let mergedKey = mergedAvailabilityReconcileScope.key,
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
+                      })
+                else { return }
+                await mergedCoordinator.reconcileAvailableRuntimeProviders(
+                    project: project,
+                    key: mergedKey,
+                    sessionStore: sessionStore
+                )
+                if Task.isCancelled {
+                    WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .all, workspaceID: mergedKey.workspaceID, runtime: "all", cause: .scopeChange)
+                }
+            }
+            .task(id: neighborPrefetchScope) {
+                // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
+                // 避免首屏进入或紧接着下拉刷新时消耗网关 thread/list 预算。
+                guard !isInNoHostEmptyState,
+                      !browseScope.isAll,
+                      fetchTargets.prefetch != nil else { return }
+                // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
+                for project in neighborWorkspaceProjects {
+                    guard !Task.isCancelled else { return }
+                    let presentationKey = workspaceSessionPresentationKey(for: project)
+                    // 全局工作区可能已由会话库加载，但当前 Runtime 仍没有独立首屏；
+                    // 预取必须按 Host、路径和 Runtime 的完整 key 判断，不能复用全局完成状态。
+                    guard WorkspaceSessionPresentation.needsFirstPagePrefetch(
+                        cachedPageState: runtimeSessionPagesByKey[presentationKey]
+                    ) else {
+                        continue
+                    }
+                    await refreshWorkspaceSessions(
+                        project: project,
+                        presentationKey: presentationKey,
+                        reason: .prefetch
+                    )
+                }
+            }
     }
 
     private func migrateLegacyWorkspaceAppearance() {
@@ -447,110 +766,49 @@ struct WorkspaceRootView: View {
         )
     }
 
-    /// iPad 紧凑导航需要把设备入口放进系统顶栏与会话页对齐；iPhone 保留原来的
-    /// 工作区胶囊行布局，避免窄屏导航出现一条额外的顶栏占位。
-    private var usesTabletTopBarHostSwitcher: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && manageConnections != nil
+    private var stripLayoutWidth: CGFloat {
+        workspaceStripContainerWidth > 0
+            ? workspaceStripContainerWidth
+            : min(compactWorkspaceWidth ?? 0, WorkspaceStripLayout.maxContentWidth)
     }
 
     private var stripContentPadding: CGFloat {
         let pagePadding = hasCompactTabBar
             ? WorkbenchPageLayout.compactPadding : WorkbenchPageLayout.regularPadding
         let rowPadding = SessionIndexRowDensity.resolved(
-            availableWidth: workspaceStripContainerWidth,
+            availableWidth: stripLayoutWidth,
             dynamicTypeSize: dynamicTypeSize
         ).horizontalPadding
         return pagePadding + rowPadding
-    }
-
-    /// 设备入口是否占用胶囊行的横向预算。宽屏由顶栏或侧栏承载它，这一行就整条留给工作区。
-    private var showsHostSwitcherInStrip: Bool {
-        !usesTabletTopBarHostSwitcher && manageConnections != nil
-    }
-
-    /// 正文此刻是连接过渡或目录加载态：整块版面中央已经有一处"正在进行"的表达，
-    /// 设备入口就不该再叠一枚转圈。判据与 `workspaceBrowser` 的分支完全同源。
-    private var showsInPlaceConnectionProgress: Bool {
-        sessionStore.sidebarProjects.isEmpty
-            && (sessionStore.isEstablishingConnection || catalogLoad.state == .loading)
     }
 
     /// 宽度够时 Runtime 筛选器并入胶囊行，内容头部整条消失；不够时退回列表上方独立一行。
     /// 判定统一由 `WorkspaceStripLayout` 处理，保证底部 Tab 栏始终保留行内新建入口。
     private var usesInlineRuntimePicker: Bool {
         WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: workspaceStripContainerWidth,
-            showsHostSwitcherInStrip: showsHostSwitcherInStrip,
+            viewportWidth: stripLayoutWidth,
             hasBottomTabBar: hasBottomTabBar,
-            contentPadding: stripContentPadding
+            contentPadding: stripContentPadding,
+            enabledRuntimeCount: enabledWorkspaceRuntimes.count,
+            dynamicTypeSize: dynamicTypeSize
         )
     }
 
-    @ViewBuilder
     private func navigationContent(tokens: ThemeTokens) -> some View {
-        if usesTabletTopBarHostSwitcher, let manageConnections {
-            // 会话页把设备切换器放在顶栏左侧；工作区也复用同一位置，避免切换 Tab 时垂直跳动。
-            workspaceBrowser(tokens: tokens)
-                .accessibilityIdentifier("workspace.browser")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    if #available(iOS 26.0, *) {
-                        ToolbarItem(placement: .topBarLeading) {
-                            HostSwitcherMenu(
-                                presentation: .toolbar,
-                                suppressesProgressBadge: showsInPlaceConnectionProgress,
-                                manageConnections: manageConnections
-                            )
-                            .workbenchToolbarChromeCircle(tokens: tokens)
-                        }
-                        // 按钮自带磨砂圆；关掉系统共享玻璃，否则两层背景叠在一起。
-                        .sharedBackgroundVisibility(.hidden)
-                        // 与会话页保持相同的顶栏分组间距，避免设备入口和其他 leading 控件粘连。
-                        ToolbarSpacer(.fixed, placement: .topBarLeading)
-                    } else {
-                        ToolbarItem(placement: .topBarLeading) {
-                            HostSwitcherMenu(
-                                presentation: .toolbar,
-                                suppressesProgressBadge: showsInPlaceConnectionProgress,
-                                manageConnections: manageConnections
-                            )
-                            .workbenchToolbarChromeCircle(tokens: tokens)
-                        }
-                    }
-                }
-        } else {
-            // 宽屏由侧栏承载设备入口，工作区内容列继续隐藏空导航栏，避免多出一条空白顶栏。
-            workspaceBrowser(tokens: tokens)
-                .accessibilityIdentifier("workspace.browser")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar(.hidden, for: .navigationBar)
-        }
+        workspaceBrowser(tokens: tokens)
+            .accessibilityIdentifier("workspace.browser")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
     }
 
-    /// 「打开目录」不再是钉在行尾的工具栏圆钮，而是胶囊行末尾的虚线胶囊：
-    /// 与项目胶囊同高同形，待在它所添加的那个列表里面，读作「在这一排后面再加一个」。
-    /// 它仍然是个加号，但形状、材质和所处层次都与右下角浮起的新建会话按钮不同，
-    /// 因此两个加号不会互相冒充——一个添工作区，一个建会话。
+    /// 目录操作固定在滚动区外，用文件夹区别于下方的新建会话。
     private func addWorkspaceChip(tokens: ThemeTokens) -> some View {
         Button {
-            isPresentingOpenWorkspace = true
+            presentOpenWorkspaceSheet()
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(tokens.secondaryText)
-                .frame(
-                    width: WorkspaceStripLayout.addChipVisualSize,
-                    height: WorkspaceStripLayout.addChipVisualSize
-                )
-                .background {
-                    Capsule()
-                        .strokeBorder(
-                            tokens.border,
-                            style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
-                        )
-                }
-                // 视觉比项目胶囊小一圈——它是次级动作，不该和工作区身份等重；
-                // 但外层仍撑满 44pt 行高，命中区不跟着缩。
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .frame(
                     width: WorkspaceStripLayout.chipHeight,
                     height: WorkspaceStripLayout.chipHeight
@@ -564,24 +822,32 @@ struct WorkspaceRootView: View {
 
     @ViewBuilder
     private func workspaceBrowser(tokens: ThemeTokens) -> some View {
-        if sessionStore.sidebarProjects.isEmpty {
-            // 首次连接这台电脑期间，catalog/open 的失败只是本轮尝试的结果；此时展示
-            // "无法加载工作区" 会把仍在建立的连接说成结论。预热窗口结束后再落回原有空态。
+        if appStore.hasNoConfiguredHost {
+            UnpairedHostEmptyStateView(
+                context: .workspaces,
+                bottomContentMargin: suggestionsBottomContentMargin,
+                onConnectComputer: onConnectComputer
+            )
+        } else if sessionStore.sidebarProjects.isEmpty {
             if sessionStore.isEstablishingConnection {
+                // 首次连接这台电脑期间，catalog/open 的失败只是本轮尝试的结果；此时展示
+                // "无法加载工作区" 会把仍在建立的连接说成结论。预热窗口结束后再落回原有空态。
                 workspaceConnectingState(tokens: tokens)
-            } else if catalogLoad.state == .loading {
+            } else if catalogLoadState == .loading {
                 workspaceLoadingState(tokens: tokens)
             } else if showsWorkspaceSuggestions {
                 ScrollView {
                     WorkspaceSuggestionsView(
                         projects: sessionStore.projects,
                         onOpen: openSuggestedWorkspace,
-                        onBrowseOther: { isPresentingOpenWorkspace = true }
+                        onBrowseOther: presentOpenWorkspaceSheet
                     )
                     .padding(.horizontal, 20)
-                    .padding(.vertical, 24)
+                    .padding(.top, 24)
                 }
+                .contentMargins(.bottom, suggestionsBottomContentMargin, for: .scrollContent)
                 .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
+                .workbenchClearBottomScrollEdge()
             } else {
                 workspaceEmptyState(tokens: tokens)
             }
@@ -591,7 +857,22 @@ struct WorkspaceRootView: View {
 
                 // 原来这里是一条硬分割线。控件带与内容之间的边界改由 scroll edge effect 表达，
                 // 选中工作区的分支、Git 状态和活跃时间收进一行状态摘要。
-                projectPager(tokens: tokens)
+                projectPager()
+            }
+            // 左右页共享同一台主机。只在浏览器出现、切换主机或更改启用项时自动复查，
+            // 避免 LazyHStack 预装相邻页时逐页重读配置并刷新所有会话行。
+            .task(id: WorkspaceRuntimeRecheckScope(
+                hostScope: appStore.activeHostScope,
+                enabledRuntimes: enabledWorkspaceRuntimes
+            )) {
+                let providers = sessionStore.confirmedRuntimeProviders
+                guard !providers.isEmpty else { return }
+                await WorkspaceSessionRuntimeChoice.recheckUnavailable(
+                    in: providers,
+                    enabledRuntimes: Set(enabledWorkspaceRuntimes)
+                ) { choice in
+                    await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
+                }
             }
             .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         }
@@ -601,24 +882,28 @@ struct WorkspaceRootView: View {
     /// `scrollPosition(id:)` 是连续绑定，胶囊行能跟着滑动过程走；TabView 的 selection
     /// 要等落定才更新，滑到一半上方胶囊不动、松手才跳，正好丢掉跟手感。
     /// 分页物理特性（跟手、速度投射、可中断反向）由系统提供，不自己写 DragGesture。
-    private func projectPager(tokens: ThemeTokens) -> some View {
+    private func projectPager() -> some View {
         ScrollViewReader { proxy in
-            projectPagerScrollView(tokens: tokens)
+            projectPagerScrollView()
                 .onAppear {
                     // 宽屏会话详情返回、切换布局容器时分页会整个重建：`scrollPosition(id:)` 不会把
                     // 首帧之前已有的选择应用到 LazyHStack，正文会停在第一页而胶囊仍标着原工作区
-                    // （#501）。与胶囊行一致，出现后按当前选择主动定位一次，不带动画。
+                    // （#501）。若本实例已定位过同一 (hostScope, targetID)，切 Tab 返回跳过重复异步 scrollTo。
+                    let hostScope = appStore.activeHostScope
+                    guard let targetID = effectiveSelectedWorkspaceID,
+                          tabReenterCoordinator.shouldPositionPager(hostScope: hostScope, workspaceID: targetID) else {
+                        return
+                    }
                     DispatchQueue.main.async {
-                        guard let selectedWorkspaceID else { return }
-                        proxy.scrollTo(selectedWorkspaceID, anchor: .center)
+                        guard appStore.activeHostScope == hostScope,
+                              let currentTargetID = effectiveSelectedWorkspaceID else { return }
+                        proxy.scrollTo(currentTargetID, anchor: .center)
                     }
                 }
         }
     }
 
-    private func projectPagerScrollView(tokens: ThemeTokens) -> some View {
-        // scrollTransition 闭包是 Sendable；先冻结成值类型快照，避免直接跨隔离域读取 Environment。
-        let allowsSpatialMotion = !reduceMotion
+    private func projectPagerScrollView() -> some View {
         let projectCount = sessionStore.sidebarProjects.count
 
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -629,20 +914,13 @@ struct WorkspaceRootView: View {
                     workspaceDetail(
                         project: project,
                         showsStatusLine: sessionStore.isWorkspaceUnavailable(project.id)
-                    ) {
-                        workspaceStatusLine(project: project, tokens: tokens)
-                    }
+                    )
                     .refreshable {
                         await refreshWorkspaceContent(projectID: project.id)
                     }
                     .containerRelativeFrame(.horizontal)
-                    // 离开视口中心的页面按进度缩小并变淡。scrollTransition 的相位跟着
-                    // 手指走，所以缩放是 1:1 可中断的，而不是松手后再播一段固定动画。
-                    .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-                        content
-                            .scaleEffect(!allowsSpatialMotion || phase.isIdentity ? 1 : 0.97)
-                            .opacity(!allowsSpatialMotion || phase.isIdentity ? 1 : 0.72)
-                    }
+                    // D1 方案 B：去掉整页 scrollTransition 的缩放与组透明度衰减，
+                    // 采用纯原生平推分页，避免整屏离屏合成与纹理带宽开销。
                     .id(project.id)
                 }
             }
@@ -660,22 +938,37 @@ struct WorkspaceRootView: View {
             )
         } action: { _, pagePosition in
             pagerTransitionState.update(pagePosition: pagePosition)
+#if DEBUG || MIMI_PERF_SIGNPOST
+            dragSignpostTracker.recordGeometryChanged(selectedID: selectedWorkspaceID)
+#endif
         }
         .onScrollPhaseChange { _, phase in
+            let phaseTag = WorkspaceSwipeSignpost.ScrollPhaseTag(phase)
+            dragSignpostTracker.handlePhaseChange(phaseTag, selectedID: selectedWorkspaceID, browseScope: browseScope.id)
+            swipeFetchGateController.handleScrollPhaseChange(
+                phaseTag,
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
+            )
             switch phase {
             case .tracking, .interacting, .decelerating:
-                if !pagerSelectionIsUserDriven {
+                if !interaction.isUserPaging {
                     MimiHaptics.prepare(.snap)
                 }
-                pagerSelectionIsUserDriven = true
+                interaction.isUserPaging = true
+                sessionStore.setWorkspaceHorizontalScrollActive(true)
             case .idle:
-                pagerSelectionIsUserDriven = false
+                interaction.isUserPaging = false
+                sessionStore.setWorkspaceHorizontalScrollActive(false)
             case .animating:
                 // 系统分页可能在手势后进入动画阶段；保留来源直到真正停止。
                 break
             }
         }
         .scrollIndicators(.hidden)
+#if DEBUG
+        .modifier(DebugWorkspacePagerIdentifierModifier())
+#endif
     }
 
     private func workspaceLoadingState(tokens: ThemeTokens) -> some View {
@@ -724,59 +1017,95 @@ struct WorkspaceRootView: View {
 
     private func workspaceEmptyState(tokens: ThemeTokens) -> some View {
         let isFailure: Bool
-        if case .failed = catalogLoad.state {
+        if case .failed = catalogLoadState {
             isFailure = true
         } else {
             isFailure = false
         }
         let tint = isFailure ? tokens.warning : tokens.accentText
+        let actionTitle = isFailure ? L10n.text("ui.reload") : L10n.text("ui.open_directory")
+        let actionSymbol = isFailure ? "arrow.clockwise" : "folder.badge.plus"
+        let actionShape = RoundedRectangle(
+            cornerRadius: dynamicTypeSize.isAccessibilitySize ? 12 : 22,
+            style: .continuous
+        )
+        let cardContent = VStack(spacing: 18) {
+            Image(systemName: emptyWorkspaceSymbol)
+                .font(themeStore.uiFont(size: 28, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(tint)
+                .frame(width: 64, height: 64)
+                .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .accessibilityHidden(true)
 
-        return VStack(spacing: 0) {
-            Spacer(minLength: 40)
+            VStack(spacing: 7) {
+                Text(emptyWorkspaceTitle)
+                    .font(themeStore.uiFont(size: emptyTitleSize, weight: .semibold))
+                    .foregroundStyle(tokens.primaryText)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
 
-            VStack(spacing: 18) {
-                Image(systemName: emptyWorkspaceSymbol)
-                    .font(themeStore.uiFont(size: 28, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(tint)
-                    .frame(width: 64, height: 64)
-                    .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                VStack(spacing: 7) {
-                    Text(emptyWorkspaceTitle)
-                        .font(themeStore.uiFont(.title3, weight: .semibold))
-                        .foregroundStyle(tokens.primaryText)
-
-                    Text(emptyWorkspaceMessage)
-                        .font(themeStore.uiFont(.callout))
-                        .foregroundStyle(tokens.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(2)
-                }
-
-                Button {
-                    if isFailure {
-                        Task { await refreshCatalog() }
-                    } else {
-                        isPresentingOpenWorkspace = true
-                    }
-                } label: {
-                    Label(isFailure ? L10n.text("ui.reload") : L10n.text("ui.open_directory"), systemImage: isFailure ? "arrow.clockwise" : "folder.badge.plus")
-                        .font(themeStore.uiFont(.callout, weight: .semibold))
-                        .padding(.horizontal, 4)
-                }
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(tokens.primaryActionForeground)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .tint(tokens.primaryAction)
-                .accessibilityIdentifier("workspace.emptyAction")
+                Text(emptyWorkspaceMessage)
+                    .font(themeStore.uiFont(size: emptyActionSize))
+                    .foregroundStyle(tokens.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: 420)
-            .padding(.horizontal, 32)
-            .padding(.vertical, 36)
 
-            Spacer(minLength: 40)
+            Button {
+                if isFailure {
+                    Task { await refreshCatalog(force: true) }
+                } else {
+                    presentOpenWorkspaceSheet()
+                }
+            } label: {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Image(systemName: actionSymbol)
+                            .accessibilityHidden(true)
+                        Text(actionTitle)
+                            .fixedSize(horizontal: true, vertical: true)
+                    }
+                    VStack(spacing: 4) {
+                        Image(systemName: actionSymbol)
+                            .accessibilityHidden(true)
+                        Text(actionTitle)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(themeStore.uiFont(size: emptyActionSize, weight: .semibold))
+                .foregroundStyle(tokens.primaryActionForeground)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 11)
+                .frame(minWidth: 44, minHeight: 44)
+                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
+                .background(tokens.primaryAction, in: actionShape)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityIdentifier("workspace.emptyAction")
+        }
+        .frame(maxWidth: 420)
+        .padding(.horizontal, 32)
+        .padding(.vertical, 36)
+
+        return ViewThatFits(in: .vertical) {
+            VStack(spacing: 0) {
+                Spacer(minLength: 40)
+                cardContent
+                Spacer(minLength: 40)
+            }
+            .padding(.bottom, suggestionsBottomContentMargin)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            ScrollView {
+                cardContent
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, suggestionsBottomContentMargin)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
@@ -784,19 +1113,15 @@ struct WorkspaceRootView: View {
         .accessibilityIdentifier("workspace.emptyState")
     }
 
-    private func workspaceStrip(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 8) {
-            if !usesTabletTopBarHostSwitcher, let manageConnections {
-                // iPhone 保留原有工作区布局：设备入口与工作区文件夹胶囊共用这一行。
-                HostSwitcherMenu(
-                    presentation: .toolbar,
-                    suppressesProgressBadge: showsInPlaceConnectionProgress,
-                    manageConnections: manageConnections
-                )
-                .workbenchChromeCircle(tokens: tokens)
-            }
+    private var workspaceStripTarget: WorkspaceStripPositioning.Target? {
+        effectiveSelectedWorkspaceID.map {
+            WorkspaceStripPositioning.Target(hostScope: appStore.activeHostScope, workspaceID: $0)
+        }
+    }
 
-            ScrollViewReader { proxy in
+    private func workspaceStrip(tokens: ThemeTokens) -> some View {
+        HStack(spacing: hasCompactTabBar ? WorkspaceStripLayout.compactControlSpacing : 8) {
+            WorkspaceStripScrollReader(selection: { workspaceStripTarget }) { proxy, positioning in
                 // 收缩成头像是一种压缩手法：只有横向真的放不下时才该发生，
                 // 而且必须渐进——只有“全展开”和“只展开选中项”两档时，
                 // 项目一多就会整体跌到最压缩那一档，宽屏上白白浪费空间。
@@ -811,6 +1136,7 @@ struct WorkspaceRootView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     projectChips(
                         tokens: tokens,
+                        positioning: positioning,
                         restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
                             viewportWidth: workspaceStripViewportWidth,
                             projectCount: sessionStore.sidebarProjects.count
@@ -822,23 +1148,28 @@ struct WorkspaceRootView: View {
                 } action: { width in
                     guard width > 0, workspaceStripViewportWidth != width else { return }
                     workspaceStripViewportWidth = width
+                    pagerTransitionState.update(
+                        restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
+                            viewportWidth: width,
+                            projectCount: sessionStore.sidebarProjects.count
+                        )
+                    )
                 }
                 .onChange(of: selectedWorkspaceID) { previousID, selectedID in
                     handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: selectedID)
                     guard let selectedID else { return }
                     // 首次恢复选择直接定位，避免页面刚出现就自行滑动；后续切换与正文分页
-                    // 共用同一个临界阻尼 token，快速反向点击会从当前画面连续改向。
+                    // 共用同一个临界阻尼 token，快速反向点击或连续横滑时顶栏实时跟手联动。
                     withAnimation(previousID == nil ? nil : workspaceSelectionAnimation) {
                         proxy.scrollTo(selectedID, anchor: .center)
                     }
                 }
-                .onAppear {
-                    guard let selectedWorkspaceID else { return }
-                    // 恢复已有选择时主动定位胶囊，保证选中项不会留在横向列表的屏幕外。
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(selectedWorkspaceID, anchor: .center)
-                    }
-                }
+            }
+
+            if !sessionStore.sidebarProjects.isEmpty
+                || (catalogLoadState != .loading && !sessionStore.isEstablishingConnection) {
+                addWorkspaceChip(tokens: tokens)
+                    .fixedSize()
             }
 
             // 宽屏把 Runtime 筛选器收进这一行，整条内容头部因此可以整体消失。
@@ -850,15 +1181,16 @@ struct WorkspaceRootView: View {
                     .padding(.horizontal, 4)
 
                 WorkspaceRuntimePicker(
-                    selection: $selectedSessionRuntime,
-                    availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+                    browseScope: $browseScope,
+                    availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
                     onRetryUnavailable: { choice in
                         await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
                     }
                 )
             }
         }
-        .padding(.horizontal, stripContentPadding)
+        .padding(.leading, stripContentPadding)
+        .padding(.trailing, hasCompactTabBar ? WorkbenchPageLayout.compactPadding : stripContentPadding)
         .frame(height: WorkspaceStripLayout.stripHeight)
         .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
         // 只观测已经排好的整行宽度，不参与布局协商；插不插筛选器都读到同一个值。
@@ -869,126 +1201,164 @@ struct WorkspaceRootView: View {
             workspaceStripContainerWidth = width
         }
         .frame(maxWidth: .infinity, alignment: .center)
+        // 项目与固定的目录按钮是独立操作，分组名称不能覆盖子控件的无障碍标识。
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("ui.workspace_list"))
     }
 
-    /// 所有项目始终保留同一份 View 身份；名称不插入/移除，而是按分页进度裁切宽度，
-    /// 这样反向横滑可以直接沿当前画面恢复，不会重建 HStack 或跳回逻辑选中态。
+    @ViewBuilder
+    private func chipStripGlassContainer<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let usesGlassContainer = WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased,
+            supportsLiquidGlass: WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
+        )
+        if usesGlassContainer, #available(iOS 26.0, *) {
+            // spacing: 0 让顶栏胶囊共享同一组 Liquid Glass 渲染通道，同时保持各胶囊边界分离不粘连。
+            GlassEffectContainer(spacing: 0) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+
+    private func compactProjectNameLimit(count: Int) -> CGFloat? {
+        guard hasCompactTabBar else { return nil }
+        return WorkspaceStripLayout.compactNameWidthLimit(
+            projectCount: count,
+            viewportWidth: workspaceStripViewportWidth,
+            contentWidth: stripLayoutWidth - stripContentPadding - WorkbenchPageLayout.compactPadding
+        )
+    }
+
+    /// 所有项目始终保留同一份 View 身份；横滑期间通过逐胶囊 `@Observable` 过渡槽 1:1 裁切宽度，
+    /// 仅相邻两颗胶囊响应滚动帧，远端胶囊零失效。
     private func projectChips(
         tokens: ThemeTokens,
+        positioning: WorkspaceStripPositioning,
         restingNameDisclosure: CGFloat
     ) -> some View {
         let profileID = appStore.activeHostScope.profileID
-        let projectIDs = sessionStore.sidebarProjects.map(\.id)
+        let projects = sessionStore.sidebarProjects
+        let projectIDs = projects.map(\.id)
+        let selectedTarget = workspaceStripTarget
+        let activeSelectedID = selectedTarget?.workspaceID
+        let nameWidthLimit = compactProjectNameLimit(count: projects.count)
         let iconStyle = appearanceStore.style(profileID: profileID)
-        let characterAssignments = appearanceStore.characterAssignments(
-            style: iconStyle,
-            profileID: profileID,
-            projectIDs: projectIDs
-        )
-        let emojiAssignments = appearanceStore.emojiAssignments(
-            profileID: profileID,
-            projectIDs: projectIDs
-        )
-        let selectedIndex = sessionStore.sidebarProjects.firstIndex { $0.id == selectedWorkspaceID }
+        let characterAssignments: [String: WorkspaceCharacterIcon] = iconStyle.usesCharacters
+            ? appearanceStore.characterAssignments(
+                style: iconStyle,
+                profileID: profileID,
+                projectIDs: projectIDs
+            )
+            : [:]
+        let emojiAssignments: [String: String] = iconStyle.usesCharacters
+            ? [:]
+            : appearanceStore.emojiAssignments(
+                profileID: profileID,
+                projectIDs: projectIDs
+            )
 
         // 胶囊数量等于本机工作区数量，且每个都很轻；用 HStack 而不是 LazyHStack，
         // 否则选中项展开时宽度动画会因为懒加载复用而跳变。
-        return HStack(spacing: WorkspaceStripLayout.chipSpacing) {
-            if (catalogLoad.state == .loading || sessionStore.isEstablishingConnection)
-                && sessionStore.sidebarProjects.isEmpty {
-                ForEach(0..<4, id: \.self) { index in
-                    WorkspaceProjectChip(
-                        project: AgentProject(id: "loading-\(index)", name: L10n.text("ui.loading_workspace"), path: "/Users/you/code/project"),
-                        profileID: profileID,
-                        appearanceStore: appearanceStore,
-                        iconStyle: iconStyle,
-                        displayedCharacter: appearanceStore.character(
-                            style: iconStyle,
+        return chipStripGlassContainer {
+            HStack(spacing: WorkspaceStripLayout.chipSpacing) {
+                if (catalogLoadState == .loading || sessionStore.isEstablishingConnection)
+                    && projects.isEmpty {
+                    ForEach(0..<4, id: \.self) { index in
+                        let placeholderID = "loading-\(index)"
+                        let placeholderIcon: WorkspaceProjectIconContent = iconStyle.usesCharacters
+                            ? .character(
+                                appearanceStore.character(
+                                    style: iconStyle,
+                                    profileID: profileID,
+                                    projectID: placeholderID
+                                )
+                            )
+                            : .emoji(
+                                appearanceStore.emoji(
+                                    profileID: profileID,
+                                    projectID: placeholderID
+                                )
+                            )
+                        WorkspaceProjectChip(
+                            project: AgentProject(
+                                id: placeholderID,
+                                name: L10n.text("ui.loading_workspace"),
+                                path: "/Users/you/code/project"
+                            ),
                             profileID: profileID,
-                            projectID: "loading-\(index)"
-                        ),
-                        displayedEmoji: appearanceStore.emoji(
-                            profileID: profileID,
-                            projectID: "loading-\(index)"
-                        ),
-                        unavailableCharacterIDs: [],
-                        unavailableEmoji: [],
-                        gitSummary: nil,
-                        isUnavailable: false,
-                        isSelected: index == 0,
-                        projectIndex: index,
-                        distanceFromSelection: index,
-                        restingNameDisclosure: restingNameDisclosure,
-                        pagerTransitionState: pagerTransitionState,
-                        allowsCustomization: false,
-                        tokens: tokens,
-                        action: {},
-                        onOpenGitChanges: {},
-                        onConfirmRemove: {}
-                    )
-                    .redacted(reason: .placeholder)
-                }
-            } else {
-                ForEach(sessionStore.sidebarProjects) { project in
-                    let displayedCharacter = characterAssignments[project.id]
-                        ?? appearanceStore.character(
-                            style: iconStyle,
-                            profileID: profileID,
-                            projectID: project.id
+                            appearanceStore: appearanceStore,
+                            iconStyle: iconStyle,
+                            displayedIcon: placeholderIcon,
+                            allProjectIDs: [],
+                            isUnavailable: false,
+                            isSelected: index == 0,
+                            restingNameDisclosure: restingNameDisclosure,
+                            transitionSlot: nil,
+                            allowsCustomization: false,
+                            tokens: tokens,
+                            action: {},
+                            onOpenGitChanges: {},
+                            onConfirmRemove: {}
                         )
-                    let displayedEmoji = emojiAssignments[project.id]
-                        ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
-                    let projectIndex = projectIDs.firstIndex(of: project.id) ?? 0
-                    let unavailableCharacterIDs: Set<String> =
-                        projectIDs.count
-                            <= WorkspaceAppearanceStore.characters(for: iconStyle).count
-                        ? Set(
-                            characterAssignments.compactMap { otherProjectID, character in
-                                otherProjectID == project.id ? nil : character.id
-                            }
-                        )
-                        : []
-                    let unavailableEmoji: Set<String> =
-                        projectIDs.count <= WorkspaceAppearanceStore.builtInEmoji.count
-                        ? Set(
-                            emojiAssignments.compactMap { otherProjectID, emoji in
-                                otherProjectID == project.id ? nil : emoji
-                            }
-                        )
-                        : []
-                    WorkspaceProjectChip(
-                        project: project,
-                        profileID: profileID,
-                        appearanceStore: appearanceStore,
-                        iconStyle: iconStyle,
-                        displayedCharacter: displayedCharacter,
-                        displayedEmoji: displayedEmoji,
-                        unavailableCharacterIDs: unavailableCharacterIDs,
-                        unavailableEmoji: unavailableEmoji,
-                        gitSummary: sessionStore.workspaceGitSummaryByPath[project.path],
-                        isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
-                        isSelected: selectedWorkspaceID == project.id,
-                        projectIndex: projectIndex,
-                        distanceFromSelection: selectedIndex.map { abs($0 - projectIndex) } ?? 0,
-                        restingNameDisclosure: restingNameDisclosure,
-                        pagerTransitionState: pagerTransitionState,
-                        allowsCustomization: true,
-                        tokens: tokens
-                    ) {
-                        // 工作区页面只更新本地浏览选择，避免切换胶囊时意外改变当前会话上下文。
-                        selectWorkspace(project)
-                    } onOpenGitChanges: {
-                        gitInspectionTarget = WorkspaceGitInspectionTarget(project: project)
-                    } onConfirmRemove: {
-                        removeWorkspace(project)
+                        .redacted(reason: .placeholder)
                     }
-                    .id(project.id)
+                } else {
+                    ForEach(Array(projects.enumerated()), id: \.element.id) { projectIndex, project in
+                        let displayedIcon: WorkspaceProjectIconContent = if iconStyle.usesCharacters {
+                            .character(
+                                characterAssignments[project.id]
+                                    ?? appearanceStore.character(
+                                        style: iconStyle,
+                                        profileID: profileID,
+                                        projectID: project.id
+                                    )
+                            )
+                        } else {
+                            .emoji(
+                                emojiAssignments[project.id]
+                                    ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
+                            )
+                        }
+                        WorkspaceProjectChip(
+                            project: project,
+                            profileID: profileID,
+                            appearanceStore: appearanceStore,
+                            iconStyle: iconStyle,
+                            displayedIcon: displayedIcon,
+                            allProjectIDs: projectIDs,
+                            isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
+                            isSelected: activeSelectedID == project.id,
+                            restingNameDisclosure: restingNameDisclosure,
+                            nameWidthLimit: nameWidthLimit,
+                            transitionSlot: pagerTransitionState.slot(for: projectIndex),
+                            allowsCustomization: true,
+                            tokens: tokens
+                        ) {
+                            // 工作区页面只更新本地浏览选择，避免切换胶囊时意外改变当前会话上下文。
+                            selectWorkspace(project)
+                        } onOpenGitChanges: {
+                            gitInspectionTarget = WorkspaceGitInspectionTarget(project: project)
+                        } onConfirmRemove: {
+                            removeWorkspace(project)
+                        }
+                        .background {
+                            if let selectedTarget, selectedTarget.workspaceID == project.id {
+                                WorkspaceStripChipVisibilityProbe { isVisible in
+                                    guard workspaceStripTarget == selectedTarget else { return }
+                                    positioning.recordVisibility(isVisible, for: selectedTarget)
+                                }
+                                .id(selectedTarget)
+                            }
+                        }
+                        .id(project.id)
+                    }
                 }
-
-                // 「添加工作区」跟着胶囊一起横滚，而不是钉在行尾：
-                // 它必须待在它所添加的那个列表里面，「在这一排后面再加一个」才成立。
-                addWorkspaceChip(tokens: tokens)
             }
         }
         .padding(.vertical, 8)
@@ -1005,13 +1375,16 @@ struct WorkspaceRootView: View {
     }
     private func selectWorkspace(id: String, providesHaptic: Bool = false) {
         guard selectedWorkspaceID != id else { return }
+        // 硬规则：点胶囊或显式打开目录切换必须立刻请求，不等防抖。
+        swipeFetchGateController.markExplicitTap(workspaceID: id)
         if providesHaptic {
-            pendingHapticWorkspaceID = id
-            suppressedHapticWorkspaceID = nil
+            dragSignpostTracker.markExplicitTap(id: id)
+            interaction.pendingHapticID = id
+            interaction.suppressedHapticID = nil
             MimiHaptics.prepare(.snap)
         } else {
-            pendingHapticWorkspaceID = nil
-            suppressedHapticWorkspaceID = id
+            interaction.pendingHapticID = nil
+            interaction.suppressedHapticID = id
         }
         withAnimation(workspaceSelectionAnimation) {
             selectedWorkspaceID = id
@@ -1021,12 +1394,12 @@ struct WorkspaceRootView: View {
         let shouldFire = WorkspaceSelectionHapticPolicy.shouldFire(
             previousID: previousID,
             selectedID: selectedID,
-            isExplicitSelection: pendingHapticWorkspaceID == selectedID,
-            isUserPaging: pagerSelectionIsUserDriven,
-            isSuppressed: suppressedHapticWorkspaceID == selectedID
+            isExplicitSelection: interaction.pendingHapticID == selectedID,
+            isUserPaging: interaction.isUserPaging,
+            isSuppressed: interaction.suppressedHapticID == selectedID
         )
-        pendingHapticWorkspaceID = nil
-        suppressedHapticWorkspaceID = nil
+        interaction.pendingHapticID = nil
+        interaction.suppressedHapticID = nil
         if shouldFire {
             MimiHaptics.fire(.snap)
         }
@@ -1034,8 +1407,9 @@ struct WorkspaceRootView: View {
     /// 目录恢复和数据同步不代表用户发起了导航；禁止隐式动画，避免首次进入工作区自行滑动。
     private func restoreWorkspaceSelection(_ id: String?) {
         guard selectedWorkspaceID != id else { return }
-        pendingHapticWorkspaceID = nil
-        suppressedHapticWorkspaceID = id
+        swipeFetchGateController.markRestore(workspaceID: id)
+        interaction.pendingHapticID = nil
+        interaction.suppressedHapticID = id
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1043,85 +1417,97 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// 胶囊收缩后，工作区不可用状态仍集中在这一行，保留导航恢复线索。
-    /// 根工作区的 Git 摘要不在这里展示：它描述的是 project.path，不能代表各会话 worktree。
-    private func workspaceStatusLine(project: AgentProject, tokens: ThemeTokens) -> some View {
-        Group {
-            if sessionStore.isWorkspaceUnavailable(project.id) {
-                Label(L10n.text("ui.need_to_retry"), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(tokens.warning)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
+    @ViewBuilder
+    private func workspaceDetail(
+        project: AgentProject,
+        showsStatusLine: Bool
+    ) -> some View {
+        if browseScope.isAll {
+            let mergedKey = workspaceMergedPresentationKey(for: project)
+            WorkspaceMergedDetailPageView(
+                mergedCoordinator: mergedCoordinator,
+                project: project,
+                mergedKey: mergedKey,
+                showsStatusLine: showsStatusLine,
+                showsInlineRuntimePicker: usesInlineRuntimePicker,
+                browseScope: $browseScope,
+                preferredRuntime: preferredRuntime,
+                currentDate: currentDate,
+                onStartSession: onStartSession,
+                onOpenSession: onOpenSession,
+                bottomContentMargin: bottomContentMargin
+            )
+        } else {
+            let presentationKey = workspaceSessionPresentationKey(for: project)
+            // Store 已有首屏时先按当前 Runtime 投影，避免进入工作区或切换筛选后先退回骨架屏；
+            // authoritative 请求仍会在后台刷新，并在返回后接管独立 cursor 与 hasMore。
+            let projection: WorkspaceSingleRuntimeProjection = {
+                let token = WorkspaceSwipeSignpost.beginDetailProjection(workspaceID: project.id, mode: .single)
+                let value = sessionStore.cachedSingleRuntimeProjection(
+                    workspaceID: project.id,
+                    runtimeProvider: presentationKey.runtimeProvider,
+                    pageState: runtimeSessionPagesByKey[presentationKey],
+                    visibleLimit: workspaceSessionVisibleLimit(for: presentationKey)
+                )
+                WorkspaceSwipeSignpost.endDetailProjection(
+                    token, rawCount: value.storedSessions.count, visibleCount: value.visibleSessions.count
+                )
+                return value
+            }()
+            let loadState = sessionLoadState(for: presentationKey)
+            WorkspaceDetailView(
+                statusLine: WorkspaceUnavailableStatusLine(isUnavailable: showsStatusLine),
+                showsStatusLine: showsStatusLine,
+                // 胶囊行已经承载筛选器时，详情页不再自己画一条筛选行。
+                showsInlineRuntimePicker: usesInlineRuntimePicker,
+                // Store 保留全部已取回 root 作为预取缓冲；工作区详情按 20 条窗口逐步展开，
+                // 不能让一次超采样把首屏从 20 条直接放大到 50 条。
+                recentSessions: projection.visibleSessions,
+                unreadHistorySessionIDs: sessionStore.unreadHistorySessionIDs,
+                sessionLoadState: loadState,
+                hasInitialSessionContent: projection.hasInitialContent,
+                canLoadMoreSessions: projection.canLoadMore,
+                browseScope: $browseScope,
+                preferredRuntime: preferredRuntime,
+                confirmedRuntimeProviders: sessionStore.confirmedRuntimeProviders,
+                runtimeDiagnostic: sessionStore.workspaceRuntimeNotice(for: selectedSingleRuntime),
+                onRetryUnavailable: { choice in
+                    await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
+                },
+                currentDate: currentDate,
+                onRefreshSessions: {
+                    Task {
+                        await refreshWorkspaceSessions(
+                            project: project,
+                            presentationKey: presentationKey,
+                            restartFromFirst: true,
+                            reason: .manual
+                        )
+                    }
+                },
+                onLoadMoreSessions: {
+                    await loadMoreWorkspaceSessions(project: project, presentationKey: presentationKey)
+                },
+                onStartSession: { runtimeChoice in
+                    onStartSession(project, runtimeChoice)
+                },
+                onOpenSession: onOpenSession,
+                bottomContentMargin: bottomContentMargin
+            )
         }
-        .font(themeStore.uiFont(.caption))
-        .foregroundStyle(tokens.secondaryText)
-        // 状态行现在渲染在会话列表容器内部，那层已经有横向内边距了；
-        // 这里再加一次会比筛选行和会话行多缩进一截。
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("workspace.statusLine")
     }
 
-    private func workspaceDetail<StatusLine: View>(
-        project: AgentProject,
-        showsStatusLine: Bool,
-        @ViewBuilder statusLine: () -> StatusLine
-    ) -> some View {
-        let presentationKey = workspaceSessionPresentationKey(for: project)
-        let cachedPageState = runtimeSessionPagesByKey[presentationKey]
-        // Store 已有首屏时先按当前 Runtime 投影，避免进入工作区或切换筛选后先退回骨架屏；
-        // authoritative 请求仍会在后台刷新，并在返回后接管独立 cursor 与 hasMore。
-        let storedRuntimeSessions = sessionStore.directoryScopedSessions(
-            workspaceID: project.id,
-            runtimeProvider: presentationKey.runtimeProvider
-        )
-        let loadedSessions = cachedPageState?.reconciledSessions(with: storedRuntimeSessions) ?? storedRuntimeSessions
-        let loadState = sessionLoadState(for: presentationKey)
-        let visibleLimit = workspaceSessionVisibleLimit(for: presentationKey)
-        return WorkspaceDetailView(
-            statusLine: statusLine(),
-            showsStatusLine: showsStatusLine,
-            // 胶囊行已经承载筛选器时，详情页不再自己画一条筛选行。
-            showsInlineRuntimePicker: usesInlineRuntimePicker,
-            // Store 保留全部已取回 root 作为预取缓冲；工作区详情按 20 条窗口逐步展开，
-            // 不能让一次超采样把首屏从 20 条直接放大到 50 条。
-            recentSessions: WorkspaceSessionPresentation.visibleSessions(
-                loadedSessions,
-                limit: visibleLimit
-            ),
-            unreadHistorySessionIDs: sessionStore.unreadHistorySessionIDs,
-            sessionLoadState: loadState,
-            hasInitialSessionContent: cachedPageState?.hasLoadedFirstPage == true || !storedRuntimeSessions.isEmpty,
-            canLoadMoreSessions: WorkspaceSessionPresentation.canLoadMore(
-                loadedCount: loadedSessions.count,
-                visibleLimit: visibleLimit,
-                remoteHasMore: cachedPageState?.hasMore == true
-            ),
-            selectedRuntime: $selectedSessionRuntime,
-            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
-            onRetryUnavailable: { choice in
-                await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
-            },
-            currentDate: currentDate,
-            onRefreshSessions: {
-                Task {
-                    await refreshWorkspaceSessions(
-                        project: project,
-                        presentationKey: presentationKey,
-                        restartFromFirst: true
-                    )
-                }
-            },
-            onLoadMoreSessions: {
-                await loadMoreWorkspaceSessions(project: project, presentationKey: presentationKey)
-            },
-            onStartSession: { runtimeChoice in
-                onStartSession(project, runtimeChoice)
-            },
-            onOpenSession: { session in
-                onOpenSession(session)
-            }
+    private func presentOpenWorkspaceSheet() {
+        openWorkspacePresenter.present()
+    }
+
+    private var suggestionsBottomContentMargin: CGFloat {
+        WorkspaceBottomContentMarginPolicy.resolvedMargin(
+            explicitMargin: bottomContentMargin,
+            hasCompactTabBar: hasCompactTabBar,
+            hasBottomTabBar: hasBottomTabBar,
+            environmentClearance: bottomChromeClearance,
+            includesFloatingActionButtonAllowance: false
         )
     }
 
@@ -1135,7 +1521,7 @@ struct WorkspaceRootView: View {
     /// 一个工作区都没打开、但电脑端已经给出候选项目时，空态直接列出它们（#554）。
     /// 目录加载失败时仍走原有的错误空态和「重新加载」。
     private var showsWorkspaceSuggestions: Bool {
-        if case .failed = catalogLoad.state { return false }
+        if case .failed = catalogLoadState { return false }
         return !sessionStore.projects.isEmpty
     }
 
@@ -1149,28 +1535,34 @@ struct WorkspaceRootView: View {
     }
 
     private var emptyWorkspaceTitle: String {
-        if case .failed = catalogLoad.state { return L10n.text("ui.unable_to_load_workspace") }
+        if case .failed = catalogLoadState { return L10n.text("ui.unable_to_load_workspace") }
         return L10n.text("ui.no_workspace_yet")
     }
 
     private var emptyWorkspaceSymbol: String {
-        if case .failed = catalogLoad.state { return "exclamationmark.triangle" }
+        if case .failed = catalogLoadState { return "exclamationmark.triangle" }
         return "folder.badge.plus"
     }
 
     private var emptyWorkspaceMessage: String {
-        if case .failed(let message) = catalogLoad.state { return message }
+        if case .failed(let message) = catalogLoadState { return message }
         return L10n.text("ui.once_the_directory_is_open_you_can_browse")
     }
 
-    private func synchronizeSelection() {
-        restoreWorkspaceSelection(WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+    /// 当前有效选中工作区；首帧 `selectedWorkspaceID` 尚未由 `synchronizeSelection()` 写入时
+    /// 按同一恢复优先级回落到有效目录项，确保首次进入工作区首帧即展开对应胶囊。
+    private var effectiveSelectedWorkspaceID: String? {
+        WorkspaceBrowseSelectionState.resolvedWorkspaceID(
             current: selectedWorkspaceID,
             retainedCurrent: selectedWorkspaceID.map { sessionStore.retainedWorkspaceID(for: $0) },
             remembered: rememberedWorkspaceID,
             activeProjectID: sessionStore.selectedProjectID,
             projectIDs: sessionStore.sidebarProjects.map(\.id)
-        ))
+        )
+    }
+
+    private func synchronizeSelection() {
+        restoreWorkspaceSelection(effectiveSelectedWorkspaceID)
     }
 
     private func removeWorkspace(_ project: AgentProject) {
@@ -1181,15 +1573,25 @@ struct WorkspaceRootView: View {
         workspaceSessionVisibleLimitByKey = workspaceSessionVisibleLimitByKey.filter {
             $0.key.workspaceID != project.id
         }
+        mergedCoordinator.removeWorkspace(workspaceID: project.id)
         sessionStore.forgetWorkspace(project)
+    }
+
+    private var enabledWorkspaceRuntimes: [WorkspaceSessionRuntimeChoice] {
+        WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
+    }
+
+    private var selectedSingleRuntime: WorkspaceSessionRuntimeChoice {
+        browseScope.singleRuntimeChoice ?? preferredRuntime
     }
 
     /// LazyHStack 会预先构建左右相邻页；提前取回它们的首屏窗口，
     /// 否则滑动落地时才开始请求，会先看到骨架屏再跳成列表。
-    /// 只取紧邻的前后各一页，且只取当前 Runtime——不做整库预热。
+    /// 只取紧邻的前后各一页，且只取当前浏览范围——不做整库预热。
     private var neighborWorkspaceProjects: [AgentProject] {
         let projects = sessionStore.sidebarProjects
-        guard let index = projects.firstIndex(where: { $0.id == selectedWorkspaceID }) else {
+        guard let targetID = fetchTargets.prefetch,
+              let index = projects.firstIndex(where: { $0.id == targetID }) else {
             return []
         }
         return [index - 1, index + 1]
@@ -1200,10 +1602,32 @@ struct WorkspaceRootView: View {
     private var neighborPrefetchScope: String {
         (
             [appStore.activeHostScope.profileID,
-             selectedSessionRuntime.rawValue,
-             selectedWorkspaceID ?? ""]
+             appStore.hasNoConfiguredHost ? "no-host" : "host",
+             browseScope.id,
+             enabledRuntimesRawValue,
+             fetchTargets.prefetch ?? ""]
                 + neighborWorkspaceProjects.map(\.id)
         ).joined(separator: "|")
+    }
+
+    /// 计算新选中页 `[index - 1, index + 1]` 窗口内允许继续保留的独立邻页预取 key 集合；
+    /// 始终排除 `excludingWorkspaceID`（上一选中页），确保上一页刷新永远被取消。
+    private func retainedNeighborPrefetchKeys(
+        selectedWorkspaceID: String?,
+        excludingWorkspaceID: String?
+    ) -> Set<WorkspaceSessionPresentationKey> {
+        guard !browseScope.isAll, let selectedWorkspaceID else {
+            return []
+        }
+        let projects = sessionStore.sidebarProjects
+        guard let index = projects.firstIndex(where: { $0.id == selectedWorkspaceID }) else {
+            return []
+        }
+        let windowProjects = [index - 1, index, index + 1]
+            .filter { projects.indices.contains($0) }
+            .map { projects[$0] }
+            .filter { $0.id != excludingWorkspaceID }
+        return Set(windowProjects.map(workspaceSessionPresentationKey(for:)))
     }
 
     private func workspaceSessionPresentationKey(for project: AgentProject) -> WorkspaceSessionPresentationKey {
@@ -1211,7 +1635,16 @@ struct WorkspaceRootView: View {
             hostScope: appStore.activeHostScope,
             workspaceID: project.id,
             workspacePath: project.path,
-            runtimeProvider: selectedSessionRuntime.runtimeProvider
+            runtimeProvider: selectedSingleRuntime.runtimeProvider
+        )
+    }
+
+    private func workspaceMergedPresentationKey(for project: AgentProject) -> WorkspaceMergedPresentationKey {
+        WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: enabledWorkspaceRuntimes
         )
     }
 
@@ -1239,13 +1672,19 @@ struct WorkspaceRootView: View {
             remoteHasMore: pageState.hasMore
         ) {
             do {
-                let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                    projectID: project.id,
-                    runtimeProvider: presentationKey.runtimeProvider,
-                    cursor: pageState.nextCursor,
-                    limit: SessionStore.expandedSessionPageLimit,
-                    excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    workspaceID: project.id, runtime: presentationKey.runtimeProvider,
+                    mode: .single, pageIndex: pageState.observedNextPageIndex, isRetry: false
                 )
+                let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(loadMoreContext) {
+                    try await sessionStore.workspaceRuntimeSessionsPage(
+                        projectID: project.id,
+                        runtimeProvider: presentationKey.runtimeProvider,
+                        cursor: pageState.nextCursor,
+                        limit: SessionStore.expandedSessionPageLimit,
+                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                    )
+                }
                 pageState.append(page)
                 runtimeSessionPagesByKey[presentationKey] = pageState
                 sessionLoadStates[presentationKey] = .loaded
@@ -1268,43 +1707,63 @@ struct WorkspaceRootView: View {
         )
     }
 
-    private func refreshCatalog(refreshesGitSummaries: Bool = true) async {
-        let invocationID = catalogLoad.begin()
+    private func syncCatalogLoadState() {
+        let nextState = tabReenterCoordinator.catalogLoad.state
+        if catalogLoadState != nextState {
+            catalogLoadState = nextState
+        }
+    }
+
+    private func refreshCatalog(force: Bool = false) async {
+        guard !appStore.hasNoConfiguredHost else { return }
+        let hostScope = appStore.activeHostScope
+        let hasCachedProjects = !sessionStore.sidebarProjects.isEmpty
+        if !force,
+           tabReenterCoordinator.shouldSkipAutomaticCatalogRefresh(
+               hostScope: hostScope,
+               hasCachedProjects: hasCachedProjects,
+               now: currentDate()
+           ) {
+            return
+        }
+        // 已有缓存目录时后台静默刷新，不再把 catalogLoadState 切为 .loading 触发二次 body 震荡。
+        let invocationID = tabReenterCoordinator.catalogLoad.begin(showsLoadingState: !hasCachedProjects)
+        syncCatalogLoadState()
         onCatalogRefreshEvent?(invocationID, false)
         defer { onCatalogRefreshEvent?(invocationID, true) }
         do {
             try await sessionStore.refreshWorkspaceCatalog()
-            guard catalogLoad.isCurrent(invocationID) else {
+            guard tabReenterCoordinator.catalogLoad.isCurrent(invocationID) else {
                 return
             }
             guard !Task.isCancelled else {
-                catalogLoad.complete(
+                tabReenterCoordinator.catalogLoad.complete(
                     invocationID,
                     result: .cancelled,
                     hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
                 )
+                syncCatalogLoadState()
                 return
             }
-            catalogLoad.complete(
+            // D5：进入工作区 Tab 与目录同步不再批量探测所有目录的 Git 摘要，
+            // 改由用户点开「Git 变更」按需探测，避免每次进页触发 N×(5~6) 个只读 git 子进程。
+            tabReenterCoordinator.recordCatalogRefreshSuccess(
+                hostScope: hostScope,
+                at: currentDate()
+            )
+            tabReenterCoordinator.catalogLoad.complete(
                 invocationID,
                 result: .loaded,
                 hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
             )
-            // 下拉只服务会话列表，不碰 Git。每个工作区的摘要都要在 Mac 上启动
-            // 5~6 个 git 子进程，其中 `status --porcelain` 还要遍历整个工作树；
-            // 放进下拉路径就会和用户随后的“加载更多”抢同一个 agentd 与同一条链路。
-            // 变更数由回合结束后的定向刷新负责，工作区页重新出现时仍按 TTL 补齐。
-            guard refreshesGitSummaries else { return }
-            await sessionStore.refreshWorkspaceGitSummaries(
-                for: sessionStore.sidebarProjects,
-                force: false
-            )
+            syncCatalogLoadState()
         } catch {
-            catalogLoad.complete(
+            tabReenterCoordinator.catalogLoad.complete(
                 invocationID,
                 result: isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message),
                 hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
             )
+            syncCatalogLoadState()
         }
     }
 
@@ -1316,42 +1775,66 @@ struct WorkspaceRootView: View {
             SessionListDiagnostics.refreshStage("manual_end", startedAt: startedAt, source: .workspaceForeground)
         }
         guard sessionRefreshOwner.isActive,
+              !appStore.hasNoConfiguredHost,
               !appStore.isCredentialMemorySuspended,
               selectedWorkspaceID == projectID,
               let project = sessionStore.sidebarProjects.first(where: { $0.id == projectID })
         else {
             return
         }
-        let presentationKey = workspaceSessionPresentationKey(for: project)
-        // 下拉先提交用户正在看的会话列表，目录和全部工作区的 Git 摘要不能挡住它。
-        await refreshWorkspaceSessions(
-            project: project,
-            presentationKey: presentationKey,
-            restartFromFirst: true
-        )
+        let hostScope = appStore.activeHostScope
+        if browseScope.isAll {
+            let mergedKey = workspaceMergedPresentationKey(for: project)
+            await mergedCoordinator.refresh(
+                project: project,
+                key: mergedKey,
+                sessionStore: sessionStore,
+                restartFromFirst: true,
+                reason: .manual
+            )
+        } else {
+            let presentationKey = workspaceSessionPresentationKey(for: project)
+            // 下拉先提交用户正在看的会话列表，目录和全部工作区的 Git 摘要不能挡住它。
+            await refreshWorkspaceSessions(
+                project: project,
+                presentationKey: presentationKey,
+                restartFromFirst: true,
+                reason: .manual
+            )
+        }
         // 目录同步要活过这次下拉手势本身，所以不能用 refreshable 任务的取消状态当门槛：
         // 指示器结束时这个任务就会被取消，拿它当条件会让后台同步永远起不来。
         // 页面离开和 Host 切换由 onDisappear 与 onChange 取消后台任务，语义不受影响。
-        guard appStore.activeHostScope == presentationKey.hostScope else { return }
+        guard appStore.activeHostScope == hostScope else { return }
         // 下拉完成只等待会话；目录同步在后台补齐，同一页面尚未完成的请求直接复用。
-        startManualCatalogRefresh(hostScope: presentationKey.hostScope)
+        startManualCatalogRefresh(hostScope: hostScope)
     }
 
     private func refreshWorkspaceSessions(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey,
-        restartFromFirst: Bool = false
+        restartFromFirst: Bool = false,
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
     ) async {
         // 有效手动操作在进入 owner 前也可能被 SwiftUI 取消等待者。
         // 页面 owner 的活动状态与 Store 的 Host/路径 lease 决定它是否还能启动。
-        guard !appStore.isCredentialMemorySuspended,
+        guard !appStore.hasNoConfiguredHost,
+              !appStore.isCredentialMemorySuspended,
               appStore.activeHostScope == presentationKey.hostScope,
               sessionStore.sidebarProjects.contains(where: {
                   $0.id == project.id && $0.path == presentationKey.workspacePath
               }) else { return }
-        await sessionRefreshOwner.refresh(key: presentationKey, allowsCancelledWaiter: restartFromFirst) {
+        let kind: WorkspaceSessionRefreshOwner.RefreshKind = (reason == .prefetch)
+            ? .neighborPrefetch
+            : .selectedPage
+        await sessionRefreshOwner.refresh(
+            key: presentationKey,
+            kind: kind,
+            reuseInFlight: !restartFromFirst,
+            allowsCancelledWaiter: restartFromFirst
+        ) {
             await performWorkspaceSessionsRefresh(
-                project: project, presentationKey: presentationKey, restartFromFirst: restartFromFirst
+                project: project, presentationKey: presentationKey, restartFromFirst: restartFromFirst, reason: reason
             )
         }
     }
@@ -1359,8 +1842,14 @@ struct WorkspaceRootView: View {
     private func performWorkspaceSessionsRefresh(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey,
-        restartFromFirst: Bool
+        restartFromFirst: Bool,
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
     ) async {
+        let logicalToken = WorkspaceSwipeSignpost.beginLogicalRefresh(
+            workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, reason: reason
+        )
+        var logicalOutcome: WorkspaceSwipeSignpost.LogicalOutcome = .cancelled
+        defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         // 每个 Runtime 独立占有提交 token；切换筛选不会让旧请求覆盖当前 Runtime 的缓存。
         let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
         let canonicalSessionIDsBeforeLoad = Set<SessionID>(
@@ -1370,15 +1859,21 @@ struct WorkspaceRootView: View {
             ).map(\.id)
         )
         sessionLoadStates[presentationKey] = .loading
+        let rpcContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, isRetry: false
+        )
         do {
-            let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                projectID: project.id,
-                runtimeProvider: presentationKey.runtimeProvider,
-                cursor: nil,
-                limit: SessionStore.initialSessionPageLimit,
-                restartFromFirst: restartFromFirst
-            )
+            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(rpcContext) {
+                try await sessionStore.workspaceRuntimeSessionsPage(
+                    projectID: project.id,
+                    runtimeProvider: presentationKey.runtimeProvider,
+                    cursor: nil,
+                    limit: SessionStore.initialSessionPageLimit,
+                    restartFromFirst: restartFromFirst
+                )
+            }
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
+                logicalOutcome = .superseded
                 return
             }
             guard !Task.isCancelled,
@@ -1388,6 +1883,7 @@ struct WorkspaceRootView: View {
                   })
             else {
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
                 return
             }
             var nextState = WorkspaceRuntimeSessionPageState()
@@ -1398,21 +1894,26 @@ struct WorkspaceRootView: View {
             runtimeSessionPagesByKey[presentationKey] = nextState
             workspaceSessionVisibleLimitByKey[presentationKey] = SessionStore.initialSessionPageLimit
             sessionLoadStates[presentationKey] = .loaded
+            logicalOutcome = .ok
         } catch {
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
+                logicalOutcome = .superseded
                 return
             }
             switch workspaceSessionLoadFailureDisposition(error) {
             case .cancelled:
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
             case .failed(let message):
                 sessionLoadStates[presentationKey] = .failed(message)
+                logicalOutcome = .failed
             }
         }
     }
 
     private func startManualCatalogRefresh(hostScope: HostScope) {
         guard manualCatalogRefreshTask == nil,
+              !appStore.hasNoConfiguredHost,
               !appStore.isCredentialMemorySuspended,
               appStore.activeHostScope == hostScope else {
             return
@@ -1421,6 +1922,7 @@ struct WorkspaceRootView: View {
         manualCatalogRefreshInvocationID = invocationID
         manualCatalogRefreshTask = Task { @MainActor in
             guard !Task.isCancelled,
+                  !appStore.hasNoConfiguredHost,
                   appStore.activeHostScope == hostScope,
                   !appStore.isCredentialMemorySuspended else {
                 guard manualCatalogRefreshInvocationID == invocationID else { return }
@@ -1428,7 +1930,7 @@ struct WorkspaceRootView: View {
                 manualCatalogRefreshInvocationID = nil
                 return
             }
-            await refreshCatalog(refreshesGitSummaries: false)
+            await refreshCatalog(force: true)
             // 被取消的旧任务可能晚于新任务返回，只允许当前 owner 清理句柄。
             guard manualCatalogRefreshInvocationID == invocationID else { return }
             manualCatalogRefreshTask = nil
@@ -1448,225 +1950,5 @@ struct WorkspaceRootView: View {
 
     private func fallbackSessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
         runtimeSessionPagesByKey[key]?.hasLoadedFirstPage == true ? .loaded : .idle
-    }
-
-}
-
-/// 44pt 的项目胶囊：选中项展开成带名称的胶囊，其余收缩成头像圆，整行只占一条控件带。
-/// 原来 316×138pt 卡片上有三个可见操作，胶囊只留得下“选中”；Git 变更、换图标和移除目录
-/// 都是低频操作，收进长按菜单。分支与 Git 状态改由页面的状态行承担。
-private struct WorkspaceProjectChip: View {
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let project: AgentProject
-    let profileID: String
-    @ObservedObject var appearanceStore: WorkspaceAppearanceStore
-    let iconStyle: WorkspaceIconStyle
-    let displayedCharacter: WorkspaceCharacterIcon
-    let displayedEmoji: String
-    let unavailableCharacterIDs: Set<String>
-    let unavailableEmoji: Set<String>
-    /// 胶囊本身不再展示 Git 摘要；这里只用来决定“Git 变更”菜单项是否可用。
-    let gitSummary: GitStatusResponse?
-    let isUnavailable: Bool
-    let isSelected: Bool
-    let projectIndex: Int
-    /// 距选中项的档数。只用来做透明度和图标微缩的衰减，不改变行高——
-    /// 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖动。
-    let distanceFromSelection: Int
-    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只读取分页进度。
-    let restingNameDisclosure: CGFloat
-    @ObservedObject var pagerTransitionState: WorkspacePagerTransitionState
-    let allowsCustomization: Bool
-    let tokens: ThemeTokens
-    let action: () -> Void
-    let onOpenGitChanges: () -> Void
-    let onConfirmRemove: () -> Void
-
-    @State private var isPresentingIconPicker = false
-    @State private var isPresentingRemoveConfirmation = false
-    @State private var measuredNameWidth: CGFloat = 0
-
-    var body: some View {
-        let progress = selectionProgress
-        let restingNameWidth = min(
-            measuredNameWidth,
-            WorkspaceStripLayout.restingNameWidth
-        ) * restingNameDisclosure
-        let nameWidth = restingNameWidth + (measuredNameWidth - restingNameWidth) * progress
-        let restingNameOpacity = min(1, restingNameDisclosure * 1.6)
-        let nameOpacity = restingNameOpacity + (1 - restingNameOpacity) * progress
-        let distanceOpacityFloor = 0.42 + 0.26 * Double(restingNameDisclosure)
-
-        Button(action: action) {
-            HStack(spacing: 0) {
-                iconTile
-
-                Text(project.name)
-                    .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                    .foregroundStyle(
-                        tokens.secondaryText.mix(
-                            with: tokens.primaryText,
-                            by: Double(progress)
-                        )
-                    )
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.leading, 8)
-                    .frame(width: nameWidth, alignment: .leading)
-                    .clipped()
-                    .opacity(Double(nameOpacity))
-                    .background {
-                        // 非选中项首帧的可见文字宽度可能为 0；若直接测裁切后的 Text，
-                        // 宽屏底值永远没有机会展开。背景副本固定按完整内容测量，但不参与布局。
-                        Text(project.name)
-                            .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.leading, 8)
-                            .hidden()
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.width
-                            } action: { width in
-                                guard width > 0, measuredNameWidth != width else { return }
-                                measuredNameWidth = width
-                            }
-                    }
-            }
-            .padding(.horizontal, 8 + 4 * progress)
-            .frame(height: WorkspaceStripLayout.chipHeight)
-            // 中性提亮和名称宽度读取同一份 0...1 进度，旧项目退场与新项目进入同帧发生。
-            .background {
-                WorkbenchChromeMaterial(
-                    shape: Capsule(),
-                    tokens: tokens,
-                    tintLevel: Double(progress)
-                )
-            }
-            // 波形衰减：越远离选中项越淡。只动透明度，不动行高——
-            // 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖。
-            .opacity(max(distanceOpacityFloor, 1 - Double(visualDistance) * 0.16))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .contextMenu { contextActions }
-        .popover(isPresented: $isPresentingIconPicker, arrowEdge: .top) {
-            iconPicker
-        }
-        // iPad 会把 confirmationDialog 适配成 popover；挂在胶囊本身，
-        // 让系统在旋转和分栏宽度变化时按当前位置计算箭头，而不是使用整页根视图。
-        .confirmationDialog(
-            L10n.text("ui.remove_directory"),
-            isPresented: $isPresentingRemoveConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(L10n.format("ui.remove_directory_value", project.name), role: .destructive) {
-                onConfirmRemove()
-            }
-            .accessibilityIdentifier("workspace.remove.confirm.\(project.id)")
-            Button(L10n.text("ui.cancel"), role: .cancel) {
-                isPresentingRemoveConfirmation = false
-            }
-        } message: {
-            Text(L10n.text("ui.removing_a_directory_only_removes_it_from_the_workspace"))
-        }
-        .accessibilityLabel(accessibilitySummary)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("workspace.card.\(project.id)")
-    }
-    /// Reduce Motion 下只在分页落定后静态切换；正常模式完全读取系统滚动的呈现位置。
-    private var selectionProgress: CGFloat {
-        guard !reduceMotion, let pagePosition = pagerTransitionState.pagePosition else {
-            return isSelected ? 1 : 0
-        }
-        return WorkspacePagerTransition.selectionProgress(
-            projectIndex: projectIndex,
-            pagePosition: pagePosition
-        )
-    }
-    private var visualDistance: CGFloat {
-        guard !reduceMotion, let pagePosition = pagerTransitionState.pagePosition else {
-            return CGFloat(distanceFromSelection)
-        }
-        return abs(CGFloat(projectIndex) - pagePosition)
-    }
-
-    @ViewBuilder
-    private var contextActions: some View {
-        Button(action: onOpenGitChanges) {
-            Label(L10n.text("ui.git_changes"), systemImage: "doc.text.magnifyingglass")
-        }
-        .disabled(gitSummary?.isRepository == false)
-        .accessibilityIdentifier("workspace.card.git.\(project.id)")
-
-        if allowsCustomization {
-            Button {
-                isPresentingIconPicker = true
-            } label: {
-                Label(
-                    L10n.text("ui.workspace_icon"),
-                    systemImage: iconStyle == .emoji ? "face.smiling" : "person.crop.square"
-                )
-            }
-            .accessibilityIdentifier("workspace.card.icon.\(project.id)")
-        }
-
-        Button(role: .destructive) {
-            isPresentingRemoveConfirmation = true
-        } label: {
-            Label(L10n.text("ui.remove_directory"), systemImage: "xmark.circle")
-        }
-        .accessibilityIdentifier("workspace.remove.request.\(project.id)")
-    }
-
-    @ViewBuilder
-    private var iconTile: some View {
-        let size = WorkspaceStripLayout.chipIconSize
-        WorkspaceProjectIconTile(
-            content: iconStyle.usesCharacters
-                ? .character(displayedCharacter)
-                : .emoji(displayedEmoji),
-            size: size,
-            tokens: tokens
-        )
-        .opacity(isUnavailable ? 0.62 : 1)
-    }
-
-    @ViewBuilder
-    private var iconPicker: some View {
-        if iconStyle.usesCharacters {
-            WorkspaceCharacterPicker(
-                project: project,
-                profileID: profileID,
-                appearanceStore: appearanceStore,
-                style: iconStyle,
-                currentCharacterID: displayedCharacter.id,
-                unavailableCharacterIDs: unavailableCharacterIDs,
-                tokens: tokens
-            )
-        } else {
-            WorkspaceEmojiPicker(
-                project: project,
-                profileID: profileID,
-                appearanceStore: appearanceStore,
-                currentEmoji: displayedEmoji,
-                unavailableEmoji: unavailableEmoji,
-                tokens: tokens
-            )
-        }
-    }
-
-    private var accessibilitySummary: String {
-        let status = isUnavailable
-            ? L10n.text("ui.need_to_retry")
-            : L10n.text("ui.git_status_unknown")
-        let selected = isSelected ? L10n.text("ui.selected_b4f8bea5") : ""
-        return L10n.format(
-            "ui.workspace_card_summary",
-            project.name,
-            project.path,
-            status,
-            selected
-        )
     }
 }

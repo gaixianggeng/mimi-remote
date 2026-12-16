@@ -193,6 +193,17 @@ func (s *RouteStore) Get(id string) (LocateRecord, bool) {
 	return record, true
 }
 
+func (s *RouteStore) hasTerminal(now time.Time, key LocateRecord) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, record := range s.records {
+		if now.Before(record.ExpiresAt) && isTerminalEvent(record.Event) && record.sameMessage(key) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *RouteStore) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

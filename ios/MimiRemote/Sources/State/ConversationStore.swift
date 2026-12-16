@@ -7,7 +7,8 @@ enum ConversationHistoryTimelineMutationKind: Equatable {
 
 @MainActor
 final class ConversationStore: ObservableObject {
-    @Published private var activeProfileID = ""
+    weak var turnProgress: TurnProgressStore?
+    @Published private(set) var activeProfileID = ""
     // 读取放开到模块内，写入仍限本文件：投递对账扩展只读快照，改写一律走
     // replaceMessagesWithoutEquivalenceCheck，避免绕过索引重建。
     @Published private(set) var messagesByScopedSessionID: [ScopedSessionID: [ConversationMessage]] = [:]
@@ -15,11 +16,11 @@ final class ConversationStore: ObservableObject {
     private var loadedHistorySessionIDs: Set<ScopedSessionID> = []
     private var lastSeenSeqBySessionID: [ScopedSessionID: EventSequence] = [:]
     private var revisionByStableMessageID: [StableMessageCacheKey: ModelRevision] = [:]
-    private var messageUUIDByStableMessageID: [StableMessageCacheKey: UUID] = [:]
+    var messageUUIDByStableMessageID: [StableMessageCacheKey: UUID] = [:]
     private var messageIndexByStableIDBySessionID: [ScopedSessionID: [MessageID: Int]] = [:]
     private var messageIndexByClientMessageIDBySessionID: [ScopedSessionID: [ClientMessageID: Int]] = [:]
     private var messageIndexByUUIDBySessionID: [ScopedSessionID: [UUID: Int]] = [:]
-    private var historyProjectionCacheBySessionID: [ScopedSessionID: HistoryProjectionCache] = [:]
+    var historyProjectionCacheBySessionID: [ScopedSessionID: HistoryProjectionCache] = [:]
     private var pendingAssistantDeltasBySessionID: [ScopedSessionID: PendingAssistantDelta] = [:]
     private var assistantDeltaFlushTasks: [ScopedSessionID: Task<Void, Never>] = [:]
     private(set) var turnLifecycleBySessionID: [ScopedSessionID: [TurnID: ConversationTurnLifecycle]] = [:]
@@ -57,12 +58,12 @@ final class ConversationStore: ObservableObject {
         var revision: ModelRevision?
     }
 
-    private struct HistoryProjectionCache {
+    struct HistoryProjectionCache {
         let keys: [HistoryProjectionKey]
         let messages: [ConversationMessage]
     }
 
-    private struct HistoryProjectionKey: Hashable {
+    struct HistoryProjectionKey: Hashable {
         let stableID: MessageID?
         let wireID: MessageID?
         let role: String
@@ -84,12 +85,12 @@ final class ConversationStore: ObservableObject {
         let isTimestampFallback: Bool
     }
 
-    private struct StableMessageCacheKey: Hashable {
+    struct StableMessageCacheKey: Hashable {
         let scopedSessionID: ScopedSessionID
         let stableID: MessageID
     }
 
-    private struct UnstableHistoryReuseKey: Hashable {
+    struct UnstableHistoryReuseKey: Hashable {
         let role: ConversationMessage.Role
         let kind: MessageKind
         let content: String
@@ -105,7 +106,7 @@ final class ConversationStore: ObservableObject {
         let isTimestampFallback: Bool
     }
 
-    private struct UnstableHistoryReuseBucket {
+    struct UnstableHistoryReuseBucket {
         let messages: [ConversationMessage]
         var nextIndex = 0
 
@@ -123,7 +124,7 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    private static let undatedHistoryFallbackDate = Date(timeIntervalSince1970: 0)
+    static let undatedHistoryFallbackDate = Date(timeIntervalSince1970: 0)
 
     /// 兼容现有定向测试与只读诊断；业务热路径应继续通过 messages(for:) 读取当前 Profile。
     var messagesBySessionID: [String: [ConversationMessage]] {
@@ -297,7 +298,8 @@ final class ConversationStore: ObservableObject {
     func replaceHistorySnapshot(
         _ history: [CodexHistoryMessage],
         sessionID: String,
-        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
+        resumesStreamingItems: Bool = false
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
@@ -326,7 +328,8 @@ final class ConversationStore: ObservableObject {
             converted,
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
-            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            resumesStreamingItems: resumesStreamingItems
         )
         recordTurnLifecycles(from: snapshot, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, snapshot) {
@@ -338,6 +341,50 @@ final class ConversationStore: ObservableObject {
         // 但保留尚未进入 thread/read 的本地发送、审批、补充信息等运行态消息。
         setMessages(snapshot, sessionID: sessionID, changeReasons: .historyReplacement)
         loadedHistorySessionIDs.insert(scopedSessionID)
+    }
+
+    /// 旁观态增量合并电脑端最新轮次：
+    /// - 不重置完整历史投影缓存，不删除已有更早轮次；
+    /// - 复用已有 UUID（保留用户已展开的过程与工具卡片）；
+    /// - 无变化时零发布；有变化时以 `.live` 原因发布，配合时间线智能吸底与上翻锚点保持。
+    @discardableResult
+    func mergeExternalLiveTurnSnapshot(
+        _ history: [CodexHistoryMessage],
+        sessionID: String,
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+    ) -> Bool {
+        guard !history.isEmpty else {
+            return false
+        }
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        _ = flushPendingAssistantDelta(sessionID: sessionID)
+        let converted = projectedIncrementalHistoryMessages(history, sessionID: sessionID)
+        for message in converted {
+            if let stableID = message.stableID {
+                let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
+                messageUUIDByStableMessageID[key] = message.id
+                if let revision = message.revision {
+                    revisionByStableMessageID[key] = max(revisionByStableMessageID[key] ?? revision, revision)
+                }
+            }
+        }
+        let current = messagesByScopedSessionID[scopedSessionID] ?? []
+        let merged = mergeHistory(
+            converted,
+            with: current,
+            sessionID: sessionID,
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            snapshotOrdering: .incrementalFragments
+        )
+        recordTurnLifecycles(from: merged, sessionID: sessionID)
+        if areMessagesEquivalent(current, merged) {
+            loadedHistorySessionIDs.insert(scopedSessionID)
+            touchConversationSession(scopedSessionID)
+            return false
+        }
+        setMessages(merged, sessionID: sessionID, changeReasons: .live)
+        loadedHistorySessionIDs.insert(scopedSessionID)
+        return true
     }
 
     func appendUser(_ text: String, sessionID: String, createdAt: Date? = nil) {
@@ -359,6 +406,13 @@ final class ConversationStore: ObservableObject {
         if let clientMessageID,
            var list = messagesByScopedSessionID[scopedSessionID],
            let index = messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) {
+            if list[index].sendStatus == .confirmed {
+                // 队列回显可能晚于服务端用户消息，只补回本地独有的附件。
+                guard list[index].turnPayload == nil, let retained = turnPayload?.retainedAfterAcceptedSend() else { return }
+                list[index].turnPayload = retained
+                replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
+                return
+            }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
@@ -506,9 +560,13 @@ final class ConversationStore: ObservableObject {
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {
-            target[targetIndex].content = message.content
-            target[targetIndex].sendStatus = message.sendStatus
-            target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            if target[targetIndex].sendStatus == .confirmed {
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload?.retainedAfterAcceptedSend()
+            } else {
+                target[targetIndex].content = message.content
+                target[targetIndex].sendStatus = message.sendStatus
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            }
             replaceMessagesWithoutEquivalenceCheck(
                 target,
                 sessionID: targetSessionID,
@@ -946,7 +1004,7 @@ final class ConversationStore: ObservableObject {
         turnLifecycleBySessionID[scopedSessionID(for: sessionID)]?[turnID]
     }
 
-    private func append(
+    func append(
         _ message: ConversationMessage,
         sessionID: String,
         changeReasons: ConversationTimelineChangeReasons = .live
@@ -1043,11 +1101,11 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    private func stableCacheKey(stableID: MessageID, sessionID: String) -> StableMessageCacheKey {
+    func stableCacheKey(stableID: MessageID, sessionID: String) -> StableMessageCacheKey {
         StableMessageCacheKey(scopedSessionID: scopedSessionID(for: sessionID), stableID: stableID)
     }
 
-    private func stableCacheKey(stableID: MessageID, scopedSessionID: ScopedSessionID) -> StableMessageCacheKey {
+    func stableCacheKey(stableID: MessageID, scopedSessionID: ScopedSessionID) -> StableMessageCacheKey {
         StableMessageCacheKey(scopedSessionID: scopedSessionID, stableID: stableID)
     }
 
@@ -1064,7 +1122,7 @@ final class ConversationStore: ObservableObject {
         return "\(prefix):\(fallbackSessionID):live"
     }
 
-    private func normalizedAssistantTextForDedup(_ text: String) -> String {
+    func normalizedAssistantTextForDedup(_ text: String) -> String {
         AssistantTextNormalizer.normalizedAssistantTextForDedup(text)
     }
 
@@ -1120,7 +1178,7 @@ final class ConversationStore: ObservableObject {
     }
 
     @discardableResult
-    private func flushPendingAssistantDelta(sessionID: String) -> Bool {
+    func flushPendingAssistantDelta(sessionID: String) -> Bool {
         flushPendingAssistantDelta(scopedSessionID: scopedSessionID(for: sessionID))
     }
 
@@ -1135,6 +1193,11 @@ final class ConversationStore: ObservableObject {
         var list = messagesByScopedSessionID[scopedSessionID] ?? []
         if let index = messageIndex(stableID: pending.stableID, scopedSessionID: scopedSessionID)
             ?? messageIndex(uuid: pending.uuid, scopedSessionID: scopedSessionID) {
+            let extendsStreamingTail = index == list.count - 1
+                && list[index].role == .assistant
+                && list[index].kind == .message
+                && list[index].sendStatus == .sending
+                && pending.kind == .message
             let previousRetainedByteCount = estimatedRetainedByteCount(of: list[index])
             list[index].appendContent(pending.text)
             list[index].kind = pending.kind
@@ -1148,7 +1211,8 @@ final class ConversationStore: ObservableObject {
                 list,
                 scopedSessionID: scopedSessionID,
                 rebuildIndexes: false,
-                retainedByteDelta: retainedByteDelta
+                retainedByteDelta: retainedByteDelta,
+                extendsStreamingTail: extendsStreamingTail
             )
             return true
         }
@@ -1316,7 +1380,8 @@ final class ConversationStore: ObservableObject {
         scopedSessionID: ScopedSessionID,
         rebuildIndexes: Bool = true,
         retainedByteDelta: Int? = nil,
-        changeReasons: ConversationTimelineChangeReasons = .live
+        changeReasons: ConversationTimelineChangeReasons = .live,
+        extendsStreamingTail: Bool = false
     ) {
         touchConversationSession(scopedSessionID)
         if let retainedByteDelta,
@@ -1339,7 +1404,7 @@ final class ConversationStore: ObservableObject {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
             clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
         }
-        timelineSourceTracker.record(changeReasons, for: scopedSessionID)
+        timelineSourceTracker.record(changeReasons, for: scopedSessionID, extendsStreamingTail: extendsStreamingTail)
         messagesByScopedSessionID = nextMessagesBySessionID
         if rebuildIndexes {
             rebuildMessageIndexes(for: scopedSessionID, messages: list)
@@ -1411,6 +1476,7 @@ final class ConversationStore: ObservableObject {
     }
 
     private func clearConversationSessionState(scopedSessionID: ScopedSessionID, messages: [ConversationMessage]) {
+        turnProgress?.remove(scope: scopedSessionID)
         loadedHistorySessionIDs.remove(scopedSessionID)
         lastSeenSeqBySessionID.removeValue(forKey: scopedSessionID)
         messageIndexByStableIDBySessionID.removeValue(forKey: scopedSessionID)
@@ -1581,7 +1647,8 @@ final class ConversationStore: ObservableObject {
         with local: [ConversationMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative
+        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false
     ) -> [ConversationMessage] {
 #if DEBUG
         historyMergeInvocationCountForTesting += 1
@@ -1590,7 +1657,8 @@ final class ConversationStore: ObservableObject {
             snapshot: history,
             current: local,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: snapshotOrdering
+            snapshotOrdering: snapshotOrdering,
+            resumesStreamingItems: resumesStreamingItems
         )
         for (stableID, uuid) in result.stableIDAliases {
             messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = uuid
@@ -1603,387 +1671,4 @@ final class ConversationStore: ObservableObject {
 #endif
         return result.messages
     }
-
-    private func projectedHistoryMessages(_ history: [CodexHistoryMessage], sessionID: String) -> [ConversationMessage] {
-        let scopedSessionID = scopedSessionID(for: sessionID)
-        let keys = history.map { historyProjectionKey(for: $0) }
-        let fallbackCreatedAts = deterministicHistoryCreatedAtFallbacks(for: history)
-        // Litter 的 ConversationScreenModel 会缓存“hydrated -> UI item”的投影结果；
-        // 这里也把历史 JSON 消息到本地 ConversationMessage 的转换缓存住。这样手动刷新、
-        // 前后台恢复拿到同一页历史时，不会因为缺少稳定 id 的历史项而反复生成新 UUID。
-        if let cached = historyProjectionCacheBySessionID[scopedSessionID],
-           cached.keys == keys {
-            return cached.messages
-        }
-
-        let converted: [ConversationMessage]
-        if let cached = historyProjectionCacheBySessionID[scopedSessionID],
-           cached.keys.count == cached.messages.count {
-            converted = incrementallyProjectedHistoryMessages(
-                history,
-                keys: keys,
-                fallbackCreatedAts: fallbackCreatedAts,
-                cached: cached,
-                sessionID: sessionID
-            )
-        } else {
-            var unstableReuseBuckets = unstableHistoryReuseBuckets(sessionID: sessionID)
-            converted = history.indices.map { index in
-                projectHistoryMessage(
-                    history[index],
-                    sessionID: sessionID,
-                    fallbackCreatedAt: fallbackCreatedAts[index],
-                    unstableReuseBuckets: &unstableReuseBuckets
-                )
-            }
-        }
-        historyProjectionCacheBySessionID[scopedSessionID] = HistoryProjectionCache(keys: keys, messages: converted)
-        return converted
-    }
-
-    private func incrementallyProjectedHistoryMessages(
-        _ history: [CodexHistoryMessage],
-        keys: [HistoryProjectionKey],
-        fallbackCreatedAts: [Date],
-        cached: HistoryProjectionCache,
-        sessionID: String
-    ) -> [ConversationMessage] {
-        let prefixCount = commonPrefixCount(lhs: cached.keys, rhs: keys)
-        let suffixCount = commonSuffixCount(lhs: cached.keys, rhs: keys, excludingPrefix: prefixCount)
-        let changedUpperBound = history.count - suffixCount
-
-        var converted: [ConversationMessage] = []
-        converted.reserveCapacity(history.count)
-
-        if prefixCount > 0 {
-            converted.append(contentsOf: cached.messages.prefix(prefixCount))
-        }
-
-        let suffixMessages = suffixCount > 0 ? cached.messages.suffix(suffixCount) : []
-        // 增量投影只需要知道 prefix/suffix 这些已复用消息的 UUID；逐条插入 Set，
-        // 避免 map + 数组拼接在长历史分页时额外复制一遍消息 id。
-        var preservedIDs = Set<UUID>()
-        preservedIDs.reserveCapacity(prefixCount + suffixCount)
-        for message in converted {
-            preservedIDs.insert(message.id)
-        }
-        for message in suffixMessages {
-            preservedIDs.insert(message.id)
-        }
-        var unstableReuseBuckets = unstableHistoryReuseBuckets(sessionID: sessionID, excludingIDs: preservedIDs)
-
-        if prefixCount < changedUpperBound {
-            for index in prefixCount..<changedUpperBound {
-                converted.append(projectHistoryMessage(
-                    history[index],
-                    sessionID: sessionID,
-                    fallbackCreatedAt: fallbackCreatedAts[index],
-                    unstableReuseBuckets: &unstableReuseBuckets
-                ))
-            }
-        }
-
-        converted.append(contentsOf: suffixMessages)
-        return converted
-    }
-
-    private func projectHistoryMessage(
-        _ item: CodexHistoryMessage,
-        sessionID: String,
-        fallbackCreatedAt: Date,
-        unstableReuseBuckets: inout [UnstableHistoryReuseKey: UnstableHistoryReuseBucket]
-    ) -> ConversationMessage {
-        let stableID = historyStableID(for: item)
-        let role = messageRole(item.role)
-        let createdAt = item.createdAt ?? fallbackCreatedAt
-        let isTimestampFallback = item.isTimestampFallback || item.createdAt == nil
-        let sendStatus = item.sendStatus ?? .confirmed
-        let id: UUID
-        if let stableID,
-           let reusedID = messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] {
-            id = reusedID
-        } else if stableID == nil,
-                  let reused = popUnstableHistoryMessage(
-                      role: role,
-                      kind: item.kind,
-                      content: item.content,
-                      createdAt: createdAt,
-                      updatedAt: item.updatedAt,
-                      sendStatus: sendStatus,
-                      revision: item.revision,
-                      turnPayload: item.turnPayload,
-                      activityPayload: item.activityPayload,
-                      timelineOrdinal: item.timelineOrdinal,
-                      turnLifecycle: item.turnLifecycle,
-                      userDelivery: item.userDelivery,
-                      isTimestampFallback: isTimestampFallback,
-                      buckets: &unstableReuseBuckets
-                  ) {
-            id = reused.id
-        } else {
-            id = UUID()
-        }
-        return ConversationMessage(
-            id: id,
-            stableID: stableID,
-            clientMessageID: item.clientMessageID,
-            turnID: item.turnID,
-            itemID: item.itemID,
-            role: role,
-            kind: item.kind,
-            content: item.content,
-            createdAt: createdAt,
-            updatedAt: item.updatedAt,
-            sendStatus: sendStatus,
-            revision: item.revision,
-            turnPayload: item.turnPayload,
-            activityPayload: item.activityPayload,
-            timelineOrdinal: item.timelineOrdinal,
-            turnLifecycle: item.turnLifecycle,
-            userDelivery: item.userDelivery,
-            isTimestampFallback: isTimestampFallback
-        )
-    }
-
-    private func deterministicHistoryCreatedAtFallbacks(for history: [CodexHistoryMessage]) -> [Date] {
-        guard !history.isEmpty else {
-            return []
-        }
-        var nextKnown = Array<Date?>(repeating: nil, count: history.count)
-        var upcoming: Date?
-        for index in stride(from: history.count - 1, through: 0, by: -1) {
-            nextKnown[index] = upcoming
-            if let createdAt = history[index].createdAt {
-                upcoming = createdAt
-            }
-        }
-
-        var fallbacks: [Date] = []
-        fallbacks.reserveCapacity(history.count)
-        var previousKnown: Date?
-        for index in history.indices {
-            if let createdAt = history[index].createdAt {
-                fallbacks.append(createdAt)
-                previousKnown = createdAt
-            } else if let previousKnown {
-                fallbacks.append(previousKnown.addingTimeInterval(0.001))
-            } else if let next = nextKnown[index] {
-                fallbacks.append(next.addingTimeInterval(-0.001))
-            } else {
-                // 历史缺时间时必须使用稳定值，不能用 Date()；否则旧消息会被投影成“刚刚加载”。
-                fallbacks.append(Self.undatedHistoryFallbackDate)
-            }
-        }
-        return fallbacks
-    }
-
-    private func commonPrefixCount(lhs: [HistoryProjectionKey], rhs: [HistoryProjectionKey]) -> Int {
-        let maxCount = min(lhs.count, rhs.count)
-        var index = 0
-        while index < maxCount, lhs[index] == rhs[index] {
-            index += 1
-        }
-        return index
-    }
-
-    private func commonSuffixCount(lhs: [HistoryProjectionKey], rhs: [HistoryProjectionKey], excludingPrefix prefixCount: Int) -> Int {
-        let maxCount = min(lhs.count, rhs.count) - prefixCount
-        guard maxCount > 0 else {
-            return 0
-        }
-        var suffixCount = 0
-        while suffixCount < maxCount {
-            let lhsIndex = lhs.index(lhs.endIndex, offsetBy: -suffixCount - 1)
-            let rhsIndex = rhs.index(rhs.endIndex, offsetBy: -suffixCount - 1)
-            guard lhs[lhsIndex] == rhs[rhsIndex] else {
-                break
-            }
-            suffixCount += 1
-        }
-        return suffixCount
-    }
-
-    private func unstableHistoryReuseBuckets(sessionID: String, excludingIDs: Set<UUID> = []) -> [UnstableHistoryReuseKey: UnstableHistoryReuseBucket] {
-        var grouped: [UnstableHistoryReuseKey: [ConversationMessage]] = [:]
-        for message in messagesByScopedSessionID[scopedSessionID(for: sessionID)] ?? [] {
-            guard message.stableID == nil,
-                  message.clientMessageID == nil,
-                  message.turnID == nil,
-                  message.itemID == nil,
-                  message.sendStatus == .confirmed,
-                  !excludingIDs.contains(message.id)
-            else {
-                continue
-            }
-            grouped[unstableHistoryReuseKey(for: message), default: []].append(message)
-        }
-
-        var buckets: [UnstableHistoryReuseKey: UnstableHistoryReuseBucket] = [:]
-        buckets.reserveCapacity(grouped.count)
-        for (key, messages) in grouped {
-            buckets[key] = UnstableHistoryReuseBucket(messages: messages)
-        }
-        return buckets
-    }
-
-    private func unstableHistoryReuseKey(for message: ConversationMessage) -> UnstableHistoryReuseKey {
-        UnstableHistoryReuseKey(
-            role: message.role,
-            kind: message.kind,
-            content: message.content,
-            createdAt: message.createdAt,
-            updatedAt: message.updatedAt,
-            sendStatus: message.sendStatus,
-            revision: message.revision,
-            turnPayload: message.turnPayload,
-            activityPayload: message.activityPayload,
-            timelineOrdinal: message.timelineOrdinal,
-            turnLifecycle: message.turnLifecycle,
-            userDelivery: message.userDelivery,
-            isTimestampFallback: message.isTimestampFallback
-        )
-    }
-
-    private func popUnstableHistoryMessage(
-        role: ConversationMessage.Role,
-        kind: MessageKind,
-        content: String,
-        createdAt: Date,
-        updatedAt: Date?,
-        sendStatus: MessageSendStatus,
-        revision: ModelRevision?,
-        turnPayload: CodexAppServerTurnPayload?,
-        activityPayload: ConversationActivityPayload?,
-        timelineOrdinal: Int64?,
-        turnLifecycle: ConversationTurnLifecycle?,
-        userDelivery: UserMessageDelivery?,
-        isTimestampFallback: Bool,
-        buckets: inout [UnstableHistoryReuseKey: UnstableHistoryReuseBucket]
-    ) -> ConversationMessage? {
-        let key = UnstableHistoryReuseKey(
-            role: role,
-            kind: kind,
-            content: content,
-            createdAt: createdAt,
-            updatedAt: updatedAt,
-            sendStatus: sendStatus,
-            revision: revision,
-            turnPayload: turnPayload,
-            activityPayload: activityPayload,
-            timelineOrdinal: timelineOrdinal,
-            turnLifecycle: turnLifecycle,
-            userDelivery: userDelivery,
-            isTimestampFallback: isTimestampFallback
-        )
-        guard var bucket = buckets[key] else {
-            return nil
-        }
-        // 同一时间同一文本也可能重复出现，按出现顺序逐个复用。
-        // 用游标代替 removeFirst，避免大批重复历史消息刷新时反复搬数组。
-        guard let message = bucket.pop() else {
-            buckets.removeValue(forKey: key)
-            return nil
-        }
-        if bucket.isExhausted {
-            buckets.removeValue(forKey: key)
-        } else {
-            buckets[key] = bucket
-        }
-        return message
-    }
-
-    private func historyProjectionKey(for item: CodexHistoryMessage) -> HistoryProjectionKey {
-        let stableID = historyStableID(for: item)
-        return HistoryProjectionKey(
-            stableID: stableID,
-            wireID: stableID == nil ? nil : item.id,
-            role: item.role,
-            kind: item.kind,
-            content: item.content,
-            turnPayload: item.turnPayload,
-            createdAt: item.createdAt,
-            updatedAt: item.updatedAt,
-            clientMessageID: item.clientMessageID,
-            turnID: item.turnID,
-            itemID: item.itemID,
-            seq: item.seq,
-            revision: item.revision,
-            sendStatus: item.sendStatus,
-            activityPayload: item.activityPayload,
-            timelineOrdinal: item.timelineOrdinal,
-            turnLifecycle: item.turnLifecycle,
-            userDelivery: item.userDelivery,
-            isTimestampFallback: item.isTimestampFallback
-        )
-    }
-
-    private func historyStableID(for item: CodexHistoryMessage) -> MessageID? {
-        if let stableID = appServerStableMessageID(turnID: item.turnID, itemID: item.itemID) {
-            return stableID
-        }
-        // 旧 Codex rollout 没有稳定 message id，Swift 解码会补一个随机 UUID；
-        // 只有带结构化元数据时才把 id 当稳定键，避免破坏本地回显去重。
-        if item.id.hasPrefix("rollout:") || item.clientMessageID != nil || item.turnID != nil || item.itemID != nil || item.seq != nil || item.revision != nil {
-            return item.id
-        }
-        return nil
-    }
-
-    private func messageRole(_ raw: String) -> ConversationMessage.Role {
-        switch raw {
-        case "assistant":
-            return .assistant
-        case "system":
-            return .system
-        default:
-            return .user
-        }
-    }
-
-    private func appServerStableMessageID(turnID: TurnID?, itemID: AgentItemID?) -> MessageID? {
-        guard let itemID, !itemID.isEmpty else {
-            return nil
-        }
-        guard let turnID, !turnID.isEmpty else {
-            return itemID
-        }
-        return "appserver:\(turnID):\(itemID)"
-    }
-
-    // thread/read 会把部分 item id 重排成整条线程的全局顺序号(item-N)，与流式 msg_… 对不上。
-    // 仅靠 appserver:<turnId>:<itemId> 无法把直播副本和历史快照判为同一条，所以补一个
-    // (turnId, 语义类型, 规范化文本) 的兜底键。这里只覆盖最终 assistant 和可折叠过程卡，
-    // user 继续走 clientMessageId，approval/error/userInput 等交互状态不能按文本合并。
-    private func turnScopedTextMergeKey(for item: ConversationMessage) -> String? {
-        guard let turnID = item.turnID, !turnID.isEmpty else {
-            return nil
-        }
-        let semanticKind: String
-        if item.role == .assistant {
-            semanticKind = "assistant:\(item.kind.rawValue)"
-        } else if item.role == .system, let processKind = processMessageMergeKind(for: item.kind) {
-            semanticKind = processKind
-        } else {
-            return nil
-        }
-        let normalized = normalizedAssistantTextForDedup(item.content)
-        guard !normalized.isEmpty else {
-            return nil
-        }
-        return "turn:\(turnID):\(semanticKind):\(normalized)"
-    }
-
-    private func processMessageMergeKind(for kind: MessageKind) -> String? {
-        switch kind {
-        case .reasoningSummary, .plan, .commandSummary, .fileChangeSummary, .context:
-            return kind.rawValue
-        case .message, .commentary, .approval, .userInput, .questionReply, .warning, .error:
-            return nil
-        }
-    }
-
-    func scopedSessionID(for sessionID: SessionID) -> ScopedSessionID {
-        ScopedSessionID(profileID: activeProfileID, sessionID: sessionID)
-    }
-
 }

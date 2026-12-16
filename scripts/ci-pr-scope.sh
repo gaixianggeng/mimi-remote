@@ -79,6 +79,7 @@ fi
 temporary_paths=""
 if [[ "$run_all" -eq 1 ]]; then
   go_scope=true
+  darwin_go_scope=true
   ios_scope=true
   rust_scope=true
   macos_scope=true
@@ -102,6 +103,7 @@ else
   fi
 
   go_scope=false
+  darwin_go_scope=false
   ios_scope=false
   rust_scope=false
   macos_scope=false
@@ -113,10 +115,16 @@ else
     [[ -n "$changed_path" ]] || continue
     path_count=$((path_count + 1))
 
+    if [[ "$changed_path" == internal/httpapi/testdata/codex-protocol/README.md ]]; then
+      docs_scope=true
+      continue
+    fi
+
     # CI 编排或分类规则本身变化时执行全部语言门禁，避免分类器修改静默缩小覆盖面。
     case "$changed_path" in
       .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh)
         go_scope=true
+        darwin_go_scope=true
         ios_scope=true
         rust_scope=true
         macos_scope=true
@@ -126,10 +134,36 @@ else
         ;;
     esac
 
+    # 与 Darwin 无关的平台文件仍由各自的 Go runner 验证。共享文件及
+    # 显式 build tag 由 macOS 上的 go list 选择实际可构建的后端包。
+    case "$changed_path" in
+      cmd/testdata/*|cmd/*/testdata/*|internal/testdata/*|internal/*/testdata/*)
+        # 测试数据由所属包读取，文件后缀不决定运行平台。
+        go_scope=true
+        darwin_go_scope=true
+        ;;
+      contracts/file-references/detector-cases.json|\
+      contracts/mimi-protocol/fixtures/version-current.json|\
+      contracts/mimi-protocol/fixtures/client-matrix.json|\
+      contracts/mimi-protocol/fixtures/critical-journey.json|\
+      contracts/harness-native/fixtures/stream/mux-carrier.json|\
+      contracts/host-cli/*.json|contracts/host-cli/*.ndjson|\
+      scripts/testdata/all-runtimes-phase0/accepted/*.json|\
+      scripts/testdata/all-runtimes-phase0/malformed/*.json|\
+      scripts/history-sync-regression.sh)
+        # 包外输入由 Darwin Go 测试直接读取，选包规则见 test-darwin-go.py。
+        darwin_go_scope=true
+        ;;
+      *_windows.go|*_windows_test.go|*_linux.go|*_linux_test.go) ;;
+      cmd/*.go|internal/*.go|go.mod|go.sum|scripts/test-darwin-go.py)
+        darwin_go_scope=true
+        ;;
+    esac
+
     # 公开说明和 App Store 文案只需要轻量静态门禁；产品源码、契约与发布
     # 脚本继续由下方语言 scope 覆盖，不能借文档路径绕过完整回归。
     case "$changed_path" in
-      README.md|README.zh-CN.md|CONTRIBUTING.md|config.example.json|docs/*|docs/**/*|scripts/check-docs-static.sh)
+      README.md|README.zh-CN.md|CONTRIBUTING.md|AGENTS.md|config.example.json|docs/*|docs/**/*|scripts/check-docs-static.sh|scripts/check-agent-rules.sh|scripts/test-check-agent-rules.sh)
         docs_scope=true
         continue
         ;;
@@ -148,7 +182,7 @@ else
       *.go|go.mod|go.sum|.goreleaser.yml|SKILL.md|packaging/*|packaging/**/*|contracts/mimi-protocol/*|contracts/mimi-protocol/**/*|contracts/harness-native/*|contracts/harness-native/**/*|contracts/file-references/*|contracts/file-references/**/*)
         go_scope=true
         ;;
-      scripts/test-conversation-regressions.sh|scripts/check-critical-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-packaging.sh|scripts/check-source-size.sh|scripts/check-mimi-protocol-contract.sh|scripts/check-harness-native-contract.sh|scripts/check-macos-*|scripts/check-release-*|scripts/build-macos-installer.sh|scripts/build-windows-installer.ps1|scripts/check-windows-installer.ps1|scripts/test-windows-install.ps1|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/package-skill.sh|scripts/sign-agentd-dev-macos.sh|scripts/restart-agentd-dev-macos.sh|scripts/restart-agentd-dev-handoff-macos.sh|scripts/verify-release.sh)
+      scripts/test-conversation-regressions.sh|scripts/check-critical-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-packaging.sh|scripts/check-source-size.sh|scripts/check-mimi-protocol-contract.sh|scripts/check-harness-native-contract.sh|scripts/check-macos-*|scripts/check-release-*|scripts/build-macos-installer.sh|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh|scripts/build-windows-installer.ps1|scripts/check-windows-installer.ps1|scripts/test-windows-install.ps1|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/package-skill.sh|scripts/sign-agentd-dev-macos.sh|scripts/restart-agentd-dev-macos.sh|scripts/restart-agentd-dev-handoff-macos.sh|scripts/verify-release.sh)
         go_scope=true
         ;;
     esac
@@ -163,13 +197,13 @@ else
     esac
 
     case "$changed_path" in
-      Cargo.toml|Cargo.lock|bridges/claude/*|bridges/claude/**/*|bridges/claude-sdk/*|bridges/claude-sdk/**/*|scripts/check-claude-sdk-adapter.sh|scripts/test-claude-adapter-windows.ps1)
+      Cargo.toml|Cargo.lock|bridges/appserver-kit/*|bridges/appserver-kit/**/*|bridges/claude/*|bridges/claude/**/*|bridges/claude-sdk/*|bridges/claude-sdk/**/*|bridges/agy-acp/*|bridges/agy-acp/**/*|scripts/check-claude-sdk-adapter.sh|scripts/check-agy-acp-adapter.sh|scripts/test-claude-adapter-windows.ps1)
         rust_scope=true
         ;;
     esac
 
     case "$changed_path" in
-      macos/MimiRemoteMac/*|macos/MimiRemoteMac/**/*|scripts/test-macos-app.sh)
+      macos/MimiRemoteMac/*|macos/MimiRemoteMac/**/*|scripts/test-macos-app.sh|scripts/build-macos-installer.sh|scripts/check-macos-installer.sh|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh)
         macos_scope=true
         ;;
     esac
@@ -177,7 +211,7 @@ else
     # Windows 原生 App 与它的宿主检查：C#/XAML 工程、宿主 PE 门禁和
     # windows-ci 工作流都只由 Windows Gate 覆盖。
     case "$changed_path" in
-      windows/*|windows/**/*|contracts/host-cli/*|packaging/windows/*|scripts/build-windows-installer.ps1|scripts/publish-windows-client.ps1|scripts/copy-windows-client-notices.ps1|scripts/check-windows-*.ps1|scripts/test-windows-*.ps1|.github/workflows/windows-ci.yml)
+      windows/*|windows/**/*|packaging/windows/*|scripts/build-windows-installer.ps1|scripts/publish-windows-client.ps1|scripts/copy-windows-client-notices.ps1|scripts/check-windows-*.ps1|scripts/test-windows-*.ps1|.github/workflows/windows-ci.yml)
         windows_scope=true
         ;;
     esac
@@ -185,7 +219,9 @@ else
     case "$changed_path" in
       contracts/host-cli/*)
         go_scope=true
+        ios_scope=true
         macos_scope=true
+        windows_scope=true
         ;;
     esac
 
@@ -198,8 +234,9 @@ else
 fi
 
 output="$(
-  printf 'go=%s\nios=%s\nrust=%s\nmacos=%s\nwindows=%s\ndocs=%s\n' \
+  printf 'go=%s\ndarwin_go=%s\nios=%s\nrust=%s\nmacos=%s\nwindows=%s\ndocs=%s\n' \
     "$go_scope" \
+    "$darwin_go_scope" \
     "$ios_scope" \
     "$rust_scope" \
     "$macos_scope" \
@@ -218,6 +255,7 @@ if [[ -n "$summary_file" ]]; then
     echo
     echo "- Changed paths: \`$path_count\`"
     echo "- Go and release: \`$go_scope\`"
+    echo "- Darwin Go: \`$darwin_go_scope\`"
     echo "- iOS: \`$ios_scope\`"
     echo "- Rust bridge: \`$rust_scope\`"
     echo "- Mac App: \`$macos_scope\`"

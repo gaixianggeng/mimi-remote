@@ -54,7 +54,7 @@ final class WorkbenchNavigationBindingScheduler {
     }
 }
 
-enum CompactWorkbenchTab: Hashable {
+enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case sessions
     case workspaces
     case devices
@@ -113,7 +113,7 @@ struct WorkbenchNavigationCommit {
 
 enum WorkbenchNavigationEvent: Equatable {
     case open(AppDestination, source: WorkbenchRootPage?)
-    case synchronize(WorkbenchRestorationRoute)
+    case synchronize(WorkbenchRestorationRoute, preferredCompactTab: CompactWorkbenchTab? = nil)
     case selectionCommitted(SessionSelectionCommit)
     case compactPathChanged(tab: CompactWorkbenchTab, path: [AppDestination])
     case compactTabChanged(CompactWorkbenchTab)
@@ -130,6 +130,15 @@ enum WorkbenchNavigationOrigin: Equatable {
 
 /// 工作台导航的纯状态机。所有入口先在副本上归并，再一次性写回 SwiftUI，避免多个
 /// `onChange` 在同一帧互相改写 selection、route 和 NavigationStack path。
+///
+/// iPhone 底部导航常驻（`usesPhoneIntegratedBottomChrome`）下的「全局单活会话」MVP 状态不变量：
+/// 1. `compactSelectedTab` 独立表示当前可见 Tab，不再隐式等同于会话 `route`；
+/// 2. 任意时刻最多只有一个紧凑导航栈（`compactSessionPath` 或 `compactWorkspacePath`）持有会话详情，
+///    且栈内容只能是 `[]`、`[.session(id)]` 或 `[.session(id), .subagent(id, childID)]`；
+/// 3. 切往工作区根页、设备或我的时保留单一会话路由和原栈，但 `visibleSessionID` 必须为 `nil`；
+/// 4. 从工作区打开另一会话时留在工作区栈，并在同一次 reduce 中原子清空会话 Tab 的旧详情；
+/// 5. 通知和深链（`reason == .notification`）统一切到会话 Tab，清空工作区详情并替换会话栈顶；
+/// 6. App 重启通过 `preferredCompactTab` 恢复上次 Tab，保留后台会话栈而不抢走当前 Tab。
 struct WorkbenchNavigationState: Equatable {
     private(set) var route: WorkbenchRestorationRoute
     private(set) var selection: AppDestination?
@@ -180,6 +189,16 @@ struct WorkbenchNavigationState: Equatable {
         return sessionID
     }
 
+    /// 判断紧凑导航栈内挂载的某条会话详情当前是否真正处于活跃 Tab 的可见前景。
+    /// iPhone 切 Tab 后旧详情会留在后台 Tab 内存里，视图层据此停止定时刷新、键盘监听与后台写入。
+    func isSessionDetailActiveOnScreen(
+        sessionID: SessionID?,
+        usesCompactNavigation: Bool
+    ) -> Bool {
+        guard let sessionID else { return false }
+        return visibleSessionID(usesCompactNavigation: usesCompactNavigation) == sessionID
+    }
+
     /// 路由先于 SessionStore 选择提交时，详情只能显示稳定底板，不能短暂复用上一个会话。
     func canPresentSessionDetail(selectedSessionID: SessionID?) -> Bool {
         guard let detailSessionID = route.detailSessionID else {
@@ -201,12 +220,14 @@ struct WorkbenchNavigationState: Equatable {
     mutating func reduce(
         _ event: WorkbenchNavigationEvent,
         usesCompactNavigation: Bool,
-        selectedSessionID: SessionID?
+        selectedSessionID: SessionID?,
+        usesPhoneIntegratedBottomChrome: Bool = false
     ) -> WorkbenchNavigationEffect? {
         let effect = apply(
             event,
             usesCompactNavigation: usesCompactNavigation,
-            selectedSessionID: selectedSessionID
+            selectedSessionID: selectedSessionID,
+            usesPhoneIntegratedBottomChrome: usesPhoneIntegratedBottomChrome
         )
         alignCompactPathsWithRoute()
         return effect
@@ -215,7 +236,8 @@ struct WorkbenchNavigationState: Equatable {
     private mutating func apply(
         _ event: WorkbenchNavigationEvent,
         usesCompactNavigation: Bool,
-        selectedSessionID: SessionID?
+        selectedSessionID: SessionID?,
+        usesPhoneIntegratedBottomChrome: Bool
     ) -> WorkbenchNavigationEffect? {
         switch event {
         case .open(let destination, let requestedSource):
@@ -226,7 +248,7 @@ struct WorkbenchNavigationState: Equatable {
                 selectedSessionID: selectedSessionID
             )
 
-        case .synchronize(let restoredRoute):
+        case .synchronize(let restoredRoute, let preferredCompactTab):
             let preservedGlobalTab = globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
             let preservedPendingSessionID = restoredRoute.detailSessionID == pendingSessionSelectionID
                 ? pendingSessionSelectionID
@@ -244,20 +266,27 @@ struct WorkbenchNavigationState: Equatable {
             if let preservedGlobalTab {
                 compactSelectedTab = preservedGlobalTab
                 selection = preservedGlobalTab.destination
+            } else if usesPhoneIntegratedBottomChrome, let preferredCompactTab {
+                restorePreferredCompactTabOnLaunch(preferredCompactTab)
             }
             return nil
 
         case .selectionCommitted(let commit):
-            let preservedGlobalTab = globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
+            let preservedTab = tabCoveringSession(
+                usesCompactNavigation: usesCompactNavigation,
+                usesPhoneIntegratedBottomChrome: usesPhoneIntegratedBottomChrome
+            )
+            let currentSessionID = route.detailSessionID
             pendingSessionSelectionID = nil
             switch commit.reason {
             case .invalidation:
                 guard route.detailSessionID != nil else { return nil }
+                if let preservedTab, !preservedTab.isGlobalSettings {
+                    applyRoot(Self.rootPage(for: preservedTab))
+                    return nil
+                }
                 applyRoot(route.rootPage)
-                restoreGlobalSettingsIfNeeded(
-                    preservedGlobalTab,
-                    usesCompactNavigation: usesCompactNavigation
-                )
+                restoreCoveringTab(preservedTab, usesCompactNavigation: usesCompactNavigation)
 
             case .identityReplacement(let previousID):
                 guard route.detailSessionID == previousID,
@@ -268,10 +297,7 @@ struct WorkbenchNavigationState: Equatable {
                     usesCompactNavigation: usesCompactNavigation,
                     replacesCompactPath: true
                 )
-                restoreGlobalSettingsIfNeeded(
-                    preservedGlobalTab,
-                    usesCompactNavigation: usesCompactNavigation
-                )
+                restoreCoveringTab(preservedTab, usesCompactNavigation: usesCompactNavigation)
 
             case .restoration:
                 // Root 只允许仍与启动快照一致的恢复提交；这里再约束一次，
@@ -284,10 +310,7 @@ struct WorkbenchNavigationState: Equatable {
                     usesCompactNavigation: usesCompactNavigation,
                     replacesCompactPath: true
                 )
-                restoreGlobalSettingsIfNeeded(
-                    preservedGlobalTab,
-                    usesCompactNavigation: usesCompactNavigation
-                )
+                restoreCoveringTab(preservedTab, usesCompactNavigation: usesCompactNavigation)
 
             case .notification:
                 guard let sessionID = commit.sessionID else { return nil }
@@ -295,7 +318,7 @@ struct WorkbenchNavigationState: Equatable {
                     sessionID,
                     source: .sessions,
                     usesCompactNavigation: usesCompactNavigation,
-                    replacesCompactPath: false
+                    replacesCompactPath: true
                 )
 
             case .userOpen:
@@ -309,6 +332,9 @@ struct WorkbenchNavigationState: Equatable {
                     usesCompactNavigation: usesCompactNavigation,
                     replacesCompactPath: false
                 )
+                if usesPhoneIntegratedBottomChrome, sessionID == currentSessionID {
+                    restoreCoveringTab(preservedTab, usesCompactNavigation: usesCompactNavigation)
+                }
             }
             return nil
 
@@ -344,6 +370,7 @@ struct WorkbenchNavigationState: Equatable {
             return effectForUserNavigation(to: destination, selectedSessionID: selectedSessionID)
 
         case .compactTabChanged(let tab):
+            let previousTab = compactSelectedTab
             compactSelectedTab = tab
             guard !tab.isGlobalSettings else {
                 // “我的”和“设备”是全局入口，切入时保留当前路由及其所在 Tab 的历史栈。
@@ -351,6 +378,20 @@ struct WorkbenchNavigationState: Equatable {
                 return nil
             }
             let path = tab == .sessions ? compactSessionPath : compactWorkspacePath
+            // iPhone 再次点击当前已选中的 Tab 时回到该 Tab 的列表根页。
+            if usesPhoneIntegratedBottomChrome, tab == previousTab, !path.isEmpty {
+                applyRoot(Self.rootPage(for: tab))
+                return effectForUserNavigation(
+                    to: Self.rootDestination(for: tab),
+                    selectedSessionID: selectedSessionID
+                )
+            }
+            // iPhone 可直接从详情切去另一个根页。保留单一会话路由和选择，
+            // selection 单独表示屏幕现在显示的根页，通知也据此判断会话是否可见。
+            if usesPhoneIntegratedBottomChrome, path.isEmpty, route.detailSessionID != nil {
+                selection = Self.rootDestination(for: tab)
+                return nil
+            }
             let destination = path.last ?? Self.rootDestination(for: tab)
             selection = destination
             switch destination {
@@ -378,9 +419,9 @@ struct WorkbenchNavigationState: Equatable {
         }
     }
 
-    /// 紧凑栈始终是路由的投影。详情页会隐藏 Tab 栏，用户不可能把详情“留”在另一个 Tab 里；
-    /// 那里的残留栈只来自通知、旋转后的侧栏选择等程序化跳转，下次点那个 Tab 就会打开早已
-    /// 离开的旧会话（#787），所以路由不指向的 Tab 一律清空。宽屏打开会话或替换乐观 ID 时
+    /// 紧凑栈始终是路由的投影。iPhone 切 Tab 可以保留会话路由，但最多只有一路详情。
+    /// 打开另一条会话时清空旧宿主的栈，避免返回后打开早已离开的旧会话（#787）。
+    /// 宽屏打开会话或替换乐观 ID 时
     /// 不改写紧凑栈，路由所在 Tab 的栈顶可能落后于路由；改成路由会话，转回紧凑布局时无论
     /// Shell 是否重放路由（停在“我的”“设备”时不重放），都打开同一个详情。紧凑布局不挂载
     /// 于宽屏，这里的改写在宽屏期间不可见。
@@ -400,9 +441,20 @@ struct WorkbenchNavigationState: Equatable {
         }
     }
 
-    /// “我的”和“设备”是覆盖在工作台路由之上的全局页面。后台恢复、失效或会话 ID 替换
-    /// 可以更新隐藏路由，但不能在没有用户导航意图时把当前页面抢走。
-    private mutating func restoreGlobalSettingsIfNeeded(
+    private func tabCoveringSession(
+        usesCompactNavigation: Bool,
+        usesPhoneIntegratedBottomChrome: Bool
+    ) -> CompactWorkbenchTab? {
+        if let settings = globalSettingsTab(usesCompactNavigation: usesCompactNavigation) {
+            return settings
+        }
+        guard usesPhoneIntegratedBottomChrome, case .session(_, let source) = route else { return nil }
+        return compactSelectedTab == (source == .sessions ? .sessions : .workspaces)
+            ? nil : compactSelectedTab
+    }
+
+    /// 后台会话的恢复、失效或 ID 替换可以更新隐藏路由，不能抢走当前 Tab。
+    private mutating func restoreCoveringTab(
         _ tab: CompactWorkbenchTab?,
         usesCompactNavigation: Bool
     ) {
@@ -502,6 +554,22 @@ struct WorkbenchNavigationState: Equatable {
                 usesCompactNavigation: true,
                 replacesCompactPath: true
             )
+        }
+    }
+
+    /// iPhone 冷启动恢复上次停留的 Tab。若原会话路由属于另一 Tab，保留其栈但不抢走当前可见页。
+    private mutating func restorePreferredCompactTabOnLaunch(_ tab: CompactWorkbenchTab) {
+        if tab.isGlobalSettings {
+            compactSelectedTab = tab
+            selection = tab.destination
+            return
+        }
+        guard compactSelectedTab != tab else { return }
+        if route.detailSessionID != nil {
+            compactSelectedTab = tab
+            selection = Self.rootDestination(for: tab)
+        } else {
+            applyRoot(Self.rootPage(for: tab))
         }
     }
 
@@ -611,17 +679,20 @@ struct WorkbenchNavigationState: Equatable {
         return updatedPath
     }
 
-    /// 栈顶详情已属于该会话时原样保留（子 Agent 页属于它的父会话），否则只留该会话。
+    /// 栈顶详情已属于该会话且满足单会话不变量时原样保留（子 Agent 页属于它的父会话），否则规范化为单一会话栈。
     private static func path(
         _ path: [AppDestination],
         endingAt sessionID: SessionID
     ) -> [AppDestination] {
-        switch path.last {
-        case .session(sessionID), .subagent(sessionID, _):
+        if path == [.session(sessionID)] {
             return path
-        default:
-            return [.session(sessionID)]
         }
+        if path.count == 2,
+           path[0] == .session(sessionID),
+           case .subagent(sessionID, _) = path[1] {
+            return path
+        }
+        return [.session(sessionID)]
     }
 
     private static func isSessionDetailDestination(_ destination: AppDestination) -> Bool {
@@ -684,6 +755,7 @@ struct WorkbenchLayout: Equatable {
         let max: CGFloat
     }
 
+    let containerWidth: CGFloat
     let projectColumn: ColumnWidth
     let inspectorColumn: ColumnWidth
     let titleMaxWidth: CGFloat
@@ -698,7 +770,21 @@ struct WorkbenchLayout: Equatable {
         !usesCompactNavigation && !usesAttachedInspector
     }
 
+    /// 侧栏布局仍按宽度决策。大屏 iPad 竖屏只收起快捷菜单，Catalyst 窗口不受方向限制。
+    func showsSidebarHostSwitcher(isLandscapeWindow: Bool) -> Bool {
+        guard !usesCompactNavigation, !isPhone else { return false }
+#if targetEnvironment(macCatalyst)
+        return true
+#else
+        return !usesFloatingSidebarSurface || isLandscapeWindow
+#endif
+    }
+
     var usesCompactPhoneNavigationTypography: Bool {
+        usesCompactNavigation && isPhone
+    }
+
+    var usesPhoneIntegratedBottomChrome: Bool {
         usesCompactNavigation && isPhone
     }
 
@@ -709,6 +795,7 @@ struct WorkbenchLayout: Equatable {
         isPhone: Bool = false,
         keepsCompactNavigation: Bool? = nil
     ) {
+        self.containerWidth = containerWidth
         self.isPhone = isPhone
         let usesCompactMetrics = horizontalSizeClass == .compact || containerWidth < 760
         // 768pt 的旧款 iPad mini 竖屏仍是 regular size class，但双栏会自动退成 detail-only。
@@ -774,11 +861,6 @@ enum WorkbenchChromeIconMetrics {
     /// 顶栏磨砂圆的视觉直径。取 40 而不是 44，是因为这正是系统给自己的工具栏圆
     /// 分配的尺寸——实测把 label 硬设成 44pt，系统会压回 40pt。
     static let toolbarCircleDiameter: CGFloat = 40
-    /// iPad 紧凑布局里设备入口是 TabView 的浮层，不受导航栏排版约束，要自己对齐到
-    /// Tab 胶囊与顶栏按钮的中心线（iPad mini 竖屏实测三者都在 y=53.8pt）。
-    /// 磨砂圆统一成 40pt 之后浮层原点正好落在那条线上，所以这里是 0；
-    /// 日后若改动 `toolbarCircleDiameter` 或浮层的 padding，要重新标定这个值。
-    static let compactHostSwitcherCenterOffset: CGFloat = 0
 }
 
 struct WorkbenchChromeIcon: View {
@@ -809,42 +891,29 @@ enum WorkbenchMaterial {
     static let surface: Material = .regularMaterial
 }
 
-/// 顶栏按钮与工作区项目胶囊共用的扁平磨砂。同一套材质覆盖所有 chrome，
-/// 避免一屏出现两种玻璃浓度。Reduce Transparency 下退成等价实色，尺寸和圆角都不变。
-struct WorkbenchChromeMaterial<ChromeShape: Shape>: View {
+/// 顶栏按钮、工作区项目胶囊、侧栏入口与悬浮按钮共用的统一玻璃材质。
+/// iOS 26+ 使用原生 Liquid Glass；旧系统回退 `.ultraThinMaterial`；
+/// Reduce Transparency / 增强对比度下退成等价实色，尺寸和圆角都不变。
+struct WorkbenchChromeMaterial<ChromeShape: InsettableShape>: View {
     let shape: ChromeShape
     let tokens: ThemeTokens
-    /// 0 是普通磨砂，1 是完整选中提亮；中间值服务手势驱动的连续状态过渡。
+    /// 0 是普通玻璃，1 是完整选中提亮；中间值服务手势驱动的连续状态过渡。
     var tintLevel: Double = 0
-
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var interactive: Bool = false
 
     var body: some View {
-        ZStack {
-            if reduceTransparency {
-                shape.fill(tokens.elevatedSurface)
-            } else {
-                shape.fill(WorkbenchMaterial.surface)
-            }
-
-            if tintLevel > 0 {
-                // 选中态用中性提亮而不是主题紫填充：这一屏已经有 Codex 和 Claude
-                // 两个无法控制的品牌色，再加一块大面积主题色就是三种颜色互相抢。
-                // tintLevel 让亮度与横滑进度 1:1 对应，不需要额外的主题色相。
-                shape.fill(
-                    Self.selectionTint(
-                        tokens: tokens,
-                        reduceTransparency: reduceTransparency,
-                        level: tintLevel
-                    )
-                )
-            }
-        }
+        Color.clear
+            .workbenchGlassSurface(
+                shape: shape,
+                tokens: tokens,
+                tintLevel: tintLevel,
+                interactive: interactive
+            )
     }
 }
 
 extension WorkbenchChromeMaterial {
-    /// 磨砂表面上的选中提亮。分段胶囊里的选中项只画这一层，不再叠第二层磨砂。
+    /// 玻璃与实色回退表面上的选中提亮。分段胶囊里的选中项只画这一层，不再叠第二层玻璃。
     static func selectionTint(
         tokens: ThemeTokens,
         reduceTransparency: Bool,
@@ -858,14 +927,8 @@ extension WorkbenchChromeMaterial {
 
 /// 顶栏图标控件的统一入口。
 ///
-/// iOS 26 会给每个 `ToolbarItem` 自动附加一层系统 Liquid Glass 底板。那层玻璃有高光
-/// 边缘和折射，和工作区胶囊、侧栏按钮共用的扁平磨砂是两种材质——同屏出现就是最刺眼的
-/// 那档冲突（工作区顶栏磨砂、会话页顶栏玻璃，切 Tab 就能看出来）。这里统一关掉系统
-/// 底板，改由 `WorkbenchChromeMaterial` 提供同一档磨砂。
-///
-/// `content` 自己负责画表面——图标按钮和 Menu 都应该在**自己的 label 上**调用
-/// `workbenchChromeCircle`，而不是套在 `Button` / `Menu` 外面：外层的 44pt 框撑不开
-/// 控件的命中区域，只会让图标保持原尺寸可点。
+/// 显式隐藏 `ToolbarItem` 自带的共享背景，改由统一玻璃材质 `workbenchToolbarChromeCircle`
+/// 独立绘制圆形表面，避免相邻按钮被系统粘成一整条胶囊或叠加双层背景。
 ///
 /// 需要在 `ToolbarItem` 上再挂 `matchedTransitionSource` 的调用方无法复用这个包装，
 /// 请在自己的 `#available(iOS 26.0, *)` 分支里同时补上 `sharedBackgroundVisibility(.hidden)`。
@@ -884,18 +947,14 @@ func workbenchChromeToolbarItem<Content: View>(
 }
 
 extension View {
-    /// 顶栏（`ToolbarItem`）专用：磨砂圆**只作为背景绘制，不参与布局**。
+    /// 顶栏（`ToolbarItem`）专用：玻璃圆**只作为背景绘制，不参与布局**。
     ///
     /// 不能在这里用 `workbenchChromeCircle`。给 ToolbarItem 的 label 硬设 44pt frame
     /// 会和导航栏的高度协商打架：系统会把它压回 40pt，而这次压缩会让详情列算错安全区。
-    /// 表现是宽屏下从工作区点进会话时 Composer 卡在半空、下方一大片空白，唤起并收起
-    /// 键盘（强制重算一次安全区）才恢复。三次隔离构建定位到就是这个 frame。
-    ///
-    /// 背景不影响父视图尺寸，所以这里画多大都不会动导航栏度量；命中区域仍由系统
-    /// 按工具栏项的标准规则提供。
+    /// 背景不影响父视图尺寸，所以这里画多大都不会动导航栏度量；命中区域仍由系统提供。
     func workbenchToolbarChromeCircle(tokens: ThemeTokens) -> some View {
         background {
-            WorkbenchChromeMaterial(shape: Circle(), tokens: tokens)
+            WorkbenchChromeMaterial(shape: Circle(), tokens: tokens, interactive: true)
                 .frame(
                     width: WorkbenchChromeIconMetrics.toolbarCircleDiameter,
                     height: WorkbenchChromeIconMetrics.toolbarCircleDiameter
@@ -903,16 +962,15 @@ extension View {
         }
     }
 
-    /// 顶栏图标按钮统一成 44pt 磨砂圆。放进 `ToolbarItem` 时不要直接用这个，
-    /// 走 `workbenchChromeToolbarItem`：它会同时关掉 iPadOS/iOS 26 自动附加的
-    /// 共享玻璃底板，否则那层玻璃会叠在这层磨砂下面，形成两层背景。
+    /// 独立圆形图标按钮统一成 44pt 交互式透明玻璃圆。放进 `ToolbarItem` 时不要直接用这个，
+    /// 走 `workbenchChromeToolbarItem` + `workbenchToolbarChromeCircle`。
     func workbenchChromeCircle(tokens: ThemeTokens) -> some View {
         frame(
             width: WorkbenchChromeIconMetrics.minimumHitTarget,
             height: WorkbenchChromeIconMetrics.minimumHitTarget
         )
-        .background { WorkbenchChromeMaterial(shape: Circle(), tokens: tokens) }
         .contentShape(Circle())
+        .workbenchGlassSurface(shape: Circle(), tokens: tokens, interactive: true)
     }
 
     /// 会话滚动边缘统一使用柔和渐隐：顶部正文进入导航控制层、底部正文经过 Composer
@@ -924,20 +982,34 @@ extension View {
     @ViewBuilder
     func workbenchSoftConversationScrollEdges(
         allowsTopUnderlap: Bool,
-        deepensTopEdge: Bool = false
+        deepensTopEdge: Bool = false,
+        hidesBottomEdge: Bool = false
     ) -> some View {
         if #available(iOS 26.0, *) {
+            // List 本来就绘制到导航栏后方，安全区只决定“静止时第一行落在哪里”。
+            // 这里不能再 ignoresSafeArea(.top)：那会把顶部内边距整个抹掉，静止状态的
+            // 首行内容直接顶进导航控制层，加载态的 ProgressView 会和标题副标题叠字。
+            // 需要的虚化由 scrollEdgeEffectStyle 在内容真正上滚重叠时提供。
+            // 宽档玻璃输入卡自己虚化盖住的正文，底部不能再留全宽 soft edge，
+            // 否则卡片采到的是雾带，看起来像实色底板。两条修饰必须链在同一个列表上。
             if allowsTopUnderlap {
-                // List 本来就绘制到导航栏后方，安全区只决定“静止时第一行落在哪里”。
-                // 这里不能再 ignoresSafeArea(.top)：那会把顶部内边距整个抹掉，静止状态的
-                // 首行内容直接顶进导航控制层，加载态的 ProgressView 会和标题副标题叠字。
-                // 需要的虚化由 scrollEdgeEffectStyle 在内容真正上滚重叠时提供。
                 if deepensTopEdge {
-                    scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
-                        .modifier(WorkbenchTopScrollEdgeBoostModifier())
+                    if hidesBottomEdge {
+                        scrollEdgeEffectStyle(.soft, for: .top)
+                            .scrollEdgeEffectHidden(true, for: .bottom)
+                            .modifier(WorkbenchTopScrollEdgeBoostModifier())
+                    } else {
+                        scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                            .modifier(WorkbenchTopScrollEdgeBoostModifier())
+                    }
+                } else if hidesBottomEdge {
+                    scrollEdgeEffectStyle(.soft, for: .top)
+                        .scrollEdgeEffectHidden(true, for: .bottom)
                 } else {
                     scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
                 }
+            } else if hidesBottomEdge {
+                scrollEdgeEffectHidden(true, for: .bottom)
             } else {
                 scrollEdgeEffectStyle(.soft, for: .bottom)
             }
@@ -1268,216 +1340,6 @@ struct SessionInspectorPresentation: ViewModifier {
     }
 }
 
-/// 子 Agent 始终保留父会话为主选择，并使用独立订阅读取真实 Thread。
-/// iPad 将它放入附着检查器列；iPhone 由外层 NavigationStack 原生 push。
-struct RelatedSessionConversationView: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    let relation: SessionContextSubagent
-    let parentSessionID: SessionID
-    let showsCloseButton: Bool
-    var shouldHideTabBar = false
-    let onClose: () -> Void
-
-    @State private var isLoading = true
-    @State private var didFailToLoad = false
-    @State private var measuredContentWidth: CGFloat?
-
-    private var childSession: AgentSession? {
-        sessionStore.sessionsByID[relation.id]
-    }
-
-    private var title: String {
-        let nickname = relation.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let nickname, !nickname.isEmpty {
-            return nickname
-        }
-        let childTitle = childSession?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let childTitle, !childTitle.isEmpty {
-            return childTitle
-        }
-        return relation.displayName
-    }
-
-    private var isReadOnly: Bool {
-        childSession?.allowsDirectInput != true || relation.canAcceptDirectInput != true
-    }
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-
-        GeometryReader { proxy in
-            let width = measuredContentWidth ?? proxy.size.width
-            let layout = ConversationLayout(
-                containerWidth: width,
-                horizontalSizeClass: horizontalSizeClass,
-                safeAreaInsets: proxy.safeAreaInsets
-            )
-
-            VStack(spacing: 0) {
-                relatedHeader(tokens: tokens)
-                Divider()
-                    .overlay(tokens.border.opacity(0.72))
-
-                ZStack {
-                    ConversationTimelineView(layout: layout, sessionID: relation.id)
-
-                    if isLoading {
-                        LoadingStateView(message: L10n.text("ui.loading"))
-                    } else if didFailToLoad && childSession == nil {
-                        ContentUnavailableView(
-                            L10n.text("ui.sub_agent"),
-                            systemImage: "exclamationmark.triangle",
-                            description: Text(L10n.text("ui.sub_agent_unavailable"))
-                        )
-                    }
-                }
-            }
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                geometry.size.width
-            } action: { newWidth in
-                guard newWidth > 0, measuredContentWidth != newWidth else { return }
-                measuredContentWidth = newWidth
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                relatedFooter(tokens: tokens)
-            }
-            .background(tokens.background.ignoresSafeArea())
-        }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
-        .accessibilityIdentifier("subagent.conversation.\(relation.id)")
-        .task(id: relation.id) {
-            isLoading = true
-            didFailToLoad = false
-            let loaded = await sessionStore.prepareRelatedSession(
-                relation,
-                parentSessionID: parentSessionID
-            )
-            guard !Task.isCancelled else { return }
-            didFailToLoad = loaded == nil
-            isLoading = false
-        }
-        .onDisappear {
-            sessionStore.stopRelatedSessionObservation(sessionID: relation.id)
-        }
-    }
-
-    private func relatedHeader(tokens: ThemeTokens) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: statusSymbolName)
-                        .foregroundStyle(statusColor(tokens: tokens))
-                    Text(title)
-                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(2)
-                }
-
-                HStack(spacing: 6) {
-                    if let role = relation.role, !role.isEmpty {
-                        Text(role)
-                    }
-                    Text(childSession?.displayStatusText ?? statusText)
-                    if isReadOnly {
-                        Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
-                    }
-                }
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
-                .lineLimit(2)
-
-                Text(L10n.text("ui.sub_agent_managed_by_parent"))
-                    .font(themeStore.uiFont(.caption2))
-                    .foregroundStyle(tokens.tertiaryText)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if showsCloseButton {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        // .frame 只排布局，命中区仍取自 label 真正绘制的字形；
-                        // 这里没有任何按钮样式画背景，只能显式声明交互形状。
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(L10n.text("ui.close"))
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, showsCloseButton ? 4 : 14)
-        .padding(.vertical, 10)
-    }
-
-    private func relatedFooter(tokens: ThemeTokens) -> some View {
-        Label(
-            isReadOnly
-                ? L10n.text("ui.sub_agent_managed_read_only")
-                : L10n.text("ui.sub_agent_managed_by_parent"),
-            systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
-        )
-        .font(themeStore.uiFont(.caption, weight: .medium))
-        .foregroundStyle(tokens.secondaryText)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 12)
-        .background(WorkbenchMaterial.surface)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(tokens.border.opacity(0.72))
-                .frame(height: 0.5)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var normalizedStatus: String {
-        (childSession?.status ?? relation.status ?? "").lowercased()
-    }
-
-    private var statusText: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return L10n.text("ui.running")
-        case "completed", "complete", "success", "succeeded":
-            return L10n.text("ui.complete")
-        case "systemerror", "failed":
-            return L10n.text("ui.abnormal")
-        default:
-            return L10n.text("ui.history")
-        }
-    }
-
-    private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
-    }
-
-    private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
-    }
-}
-
 enum WorkbenchPageLayout {
     static let maxContentWidth: CGFloat = 820
     static let regularPadding: CGFloat = 24
@@ -1486,9 +1348,17 @@ enum WorkbenchPageLayout {
     // iOS 26 的浮动 Tab Bar 没有公开可读取的实时高度。这里统一维护其视觉高度，
     // 再叠加设备 safe area 与 20pt 呼吸区，避免三个顶层页面各自猜一套底部留白。
     static let compactTabBarVisualHeight: CGFloat = 64
+
     static let compactTabBarBreathingRoom: CGFloat = 20
     static let compactTabBarMinimumSafeArea: CGFloat = 20
     static let defaultCompactBottomSafeAreaInset: CGFloat = 34
+
+    /// 标签行最多借用 10pt 底部安全区。较大的底部遮挡（例如停靠键盘）仍完整避让。
+    static func compactTabletTabBarDrop(bottomSafeAreaInset: CGFloat) -> CGFloat {
+        guard bottomSafeAreaInset <= compactTabBarVisualHeight else { return 0 }
+        return min(10, max(0, bottomSafeAreaInset - 10))
+    }
+
     static var defaultCompactBottomChromeClearance: CGFloat {
         compactBottomChromeClearance(
             bottomSafeAreaInset: defaultCompactBottomSafeAreaInset
@@ -1500,7 +1370,7 @@ enum WorkbenchPageLayout {
             + compactTabBarBreathingRoom
     }
 
-    // 把系统可用性结果显式传入，让 iPadOS 26 的位置变化可脱离真实运行环境单测。
+    // TabView 自带的标签栏位置。独立 iPad 底栏由工作台通过安全区留位。
     static func hasBottomTabBar(
         isPhone: Bool,
         isHorizontallyCompact: Bool,
@@ -1569,6 +1439,15 @@ enum SessionNavigationTitlePresentation {
         return project.isEmpty ? L10n.text("ui.session") : project
     }
 
+    static func showsWorkspaceIcon(layout: WorkbenchLayout, projectID: String?) -> Bool {
+        guard PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: layout),
+              let projectID = projectID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !projectID.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     static func subtitleFont(layout: WorkbenchLayout, themeStore: ThemeStore) -> Font {
         if layout.usesCompactPhoneNavigationTypography {
             // iPhone 与对话消息“发送 / 完成时间”复用同一 caption2 排版规格。
@@ -1589,33 +1468,15 @@ private struct WorkbenchHasCompactTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-/// Tab 栏是否位于屏幕**底部**。iPhone 始终是；iPad 按横向 size class 与系统版本适配。
-///
-/// 这不等同于 `workbenchHasCompactTabBar`：那个只回答「有没有紧凑 Tab 栏」，
-/// 两个平台都为真。页面要决定「右下角能不能放浮起按钮」时必须问这一个——
-/// 底部已经站着一条浮动 Tab 栏时再浮一颗按钮，同一个角上叠两层浮动材质，层级会塌。
+/// TabView 自带的底栏会浮在内容上，页面需要为它避让。
+/// 独立 iPad 底栏已通过 safeAreaInset 缩短内容区域，页面可按常规布局。
 private struct WorkbenchHasBottomTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-/// 根页面向上报告"正文此刻自己就在表达进行中"（连接过渡或目录加载）。
-///
-/// 页面自己持有的设备入口（iPhone 工作区胶囊行、会话页顶栏）可以直接读页面状态；
-/// iPad 紧凑布局那枚浮层归 Shell 所有、拿不到页面内部的展示状态，只能由页面沿视图树
-/// 报上来。两条路径必须得出同一个结论，否则同一屏上又会出现两处转圈。
-struct WorkbenchRootConnectionProgressKey: PreferenceKey {
+/// 紧凑导航会话详情是否启用悬浮胶囊顶栏；启用后顶部由胶囊自身提供玻璃材质，不再叠加全宽加深雾带。
+private struct WorkbenchUsesFloatingCapsuleHeaderKey: EnvironmentKey {
     static let defaultValue = false
-
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = value || nextValue()
-    }
-}
-
-extension View {
-    /// 页面在这里声明"进行中已经由我表达"。
-    func workbenchRootShowsConnectionProgress(_ showsProgress: Bool) -> some View {
-        preference(key: WorkbenchRootConnectionProgressKey.self, value: showsProgress)
-    }
 }
 
 extension EnvironmentValues {
@@ -1633,6 +1494,11 @@ extension EnvironmentValues {
         get { self[WorkbenchHasBottomTabBarKey.self] }
         set { self[WorkbenchHasBottomTabBarKey.self] = newValue }
     }
+
+    var workbenchUsesFloatingCapsuleHeader: Bool {
+        get { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] }
+        set { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] = newValue }
+    }
 }
 
 extension View {
@@ -1641,24 +1507,30 @@ extension View {
 /// 设置页和工作台侧栏共用的额度窗口模型。集中选择规则后，两个入口不会因为
 /// 服务端 primary / secondary 槽位变化而展示不同的三个圆环。
 struct CombinedUsageItem: Identifiable {
-    /// Codex 用低饱和墨蓝，Claude 两个窗口用同一陶土色系的深浅，与梅子紫热力图和暖白底同温。
-    /// 深色外观整体提亮一档，否则墨蓝会沉进 #1F1F1F 的卡片底。
+    /// Codex 用低饱和墨蓝，Claude 两个窗口用陶土色深浅，Gemini 两个窗口用玉青色深浅，与梅子紫热力图和暖白底同温。
+    /// 深色外观整体提亮一档，否则墨蓝和玉青会沉进 #1F1F1F 的卡片底。
     private struct Palette {
         let codex: Color
         let claudeLong: Color
         let claudeShort: Color
+        let geminiLong: Color
+        let geminiShort: Color
     }
 
     private static let lightPalette = Palette(
         codex: Color(red: 62.0 / 255.0, green: 92.0 / 255.0, blue: 128.0 / 255.0),
         claudeLong: Color(red: 200.0 / 255.0, green: 100.0 / 255.0, blue: 63.0 / 255.0),
-        claudeShort: Color(red: 232.0 / 255.0, green: 165.0 / 255.0, blue: 135.0 / 255.0)
+        claudeShort: Color(red: 232.0 / 255.0, green: 165.0 / 255.0, blue: 135.0 / 255.0),
+        geminiLong: Color(red: 58.0 / 255.0, green: 134.0 / 255.0, blue: 112.0 / 255.0),
+        geminiShort: Color(red: 126.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0)
     )
 
     private static let darkPalette = Palette(
         codex: Color(red: 143.0 / 255.0, green: 169.0 / 255.0, blue: 200.0 / 255.0),
         claudeLong: Color(red: 224.0 / 255.0, green: 135.0 / 255.0, blue: 106.0 / 255.0),
-        claudeShort: Color(red: 242.0 / 255.0, green: 192.0 / 255.0, blue: 168.0 / 255.0)
+        claudeShort: Color(red: 242.0 / 255.0, green: 192.0 / 255.0, blue: 168.0 / 255.0),
+        geminiLong: Color(red: 112.0 / 255.0, green: 188.0 / 255.0, blue: 165.0 / 255.0),
+        geminiShort: Color(red: 164.0 / 255.0, green: 214.0 / 255.0, blue: 198.0 / 255.0)
     )
 
     let runtimeProvider: String
@@ -1670,51 +1542,90 @@ struct CombinedUsageItem: Identifiable {
         "\(runtimeProvider):\(window.id)"
     }
 
-    // 三环由外到内依次是 Codex 长窗口、Claude 长窗口、Claude 短窗口。
-    // 颜色在此固定，设置页和侧栏的圆环、图例共享同一顺序。
+    // 三环最多承载 3 个窗口：优先保证每个有数据的运行时各占一环长窗口（Codex / Claude / Gemini）；
+    // 若仅有双运行时（如 Codex+Claude 或 Codex+Gemini），剩余一环补入对应运行时的短窗口（5h）。
     static func make(
         codexDisplay: CodexUsageWindowsDisplay,
         claudeDisplay: CodexUsageWindowsDisplay,
+        includesCodex: Bool = true,
         includesClaude: Bool,
+        agyDisplay: CodexUsageWindowsDisplay = CodexUsageWindowsDisplay.make(
+            rateLimit: nil,
+            fallbackDisplayName: "Gemini"
+        ),
+        includesAgy: Bool = false,
         colorScheme: ColorScheme
     ) -> [CombinedUsageItem] {
         let palette = colorScheme == .dark ? Self.darkPalette : Self.lightPalette
+        let codexLong = includesCodex ? preferredLongWindow(in: codexDisplay) : nil
+        let claudeLong = includesClaude ? preferredLongWindow(in: claudeDisplay) : nil
+        let claudeShort = claudeLong.flatMap { preferredShortWindow(in: claudeDisplay, excluding: $0) }
+        let agyLong = includesAgy ? preferredLongWindow(in: agyDisplay) : nil
+        let agyShort = agyLong.flatMap { preferredShortWindow(in: agyDisplay, excluding: $0) }
         var items: [CombinedUsageItem] = []
 
-        if let codexWindow = preferredLongWindow(in: codexDisplay) {
+        if let codexLong {
             items.append(
                 CombinedUsageItem(
                     runtimeProvider: "codex",
                     providerName: providerName(for: codexDisplay, fallback: "Codex"),
-                    window: codexWindow,
+                    window: codexLong,
                     tint: palette.codex
                 )
             )
         }
 
-        if includesClaude, let claudeLongWindow = preferredLongWindow(in: claudeDisplay) {
+        if let claudeLong {
             items.append(
                 CombinedUsageItem(
                     runtimeProvider: "claude",
                     providerName: providerName(for: claudeDisplay, fallback: "Claude"),
-                    window: claudeLongWindow,
+                    window: claudeLong,
                     tint: palette.claudeLong
                 )
             )
-
-            if let claudeShortWindow = preferredShortWindow(
-                in: claudeDisplay,
-                excluding: claudeLongWindow
-            ) {
+            if agyLong == nil, let claudeShort {
                 items.append(
                     CombinedUsageItem(
                         runtimeProvider: "claude",
                         providerName: providerName(for: claudeDisplay, fallback: "Claude"),
-                        window: claudeShortWindow,
+                        window: claudeShort,
                         tint: palette.claudeShort
                     )
                 )
             }
+        }
+
+        if let agyLong {
+            items.append(
+                CombinedUsageItem(
+                    runtimeProvider: "agy",
+                    providerName: providerName(for: agyDisplay, fallback: "Gemini"),
+                    window: agyLong,
+                    tint: palette.geminiLong
+                )
+            )
+            if items.count < 3, let agyShort {
+                items.append(
+                    CombinedUsageItem(
+                        runtimeProvider: "agy",
+                        providerName: providerName(for: agyDisplay, fallback: "Gemini"),
+                        window: agyShort,
+                        tint: palette.geminiShort
+                    )
+                )
+            }
+        }
+
+        if items.count < 3, agyLong != nil, let claudeShort {
+            items.append(
+                CombinedUsageItem(
+                    runtimeProvider: "claude",
+                    providerName: providerName(for: claudeDisplay, fallback: "Claude"),
+                    window: claudeShort,
+                    tint: palette.claudeShort
+                )
+            )
         }
 
         return Array(items.prefix(3))
@@ -1754,6 +1665,8 @@ struct CombinedUsageItem: Identifiable {
             return "Codex"
         case "claude":
             return "Claude"
+        case "agy", "antigravity", "gemini":
+            return "Gemini"
         default:
             return display.displayName.isEmpty ? fallback : display.displayName
         }
