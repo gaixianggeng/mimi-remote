@@ -408,6 +408,142 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(denied.requestedFileReadPaths, [path])
     }
 
+    func testScreenshotHistoryProjectionKeepsExactFallbackPath() throws {
+        for path in ["/tmp/a (1)/同名 #.png", "/tmp/b/sample.png"] {
+            let url = URL(fileURLWithPath: path).absoluteString
+            for value in [path, url] {
+                let content = try XCTUnwrap(ConversationImageItemProjection.markdownContent(from: [
+                    "type": .string("imageView"), "path": .string(value),
+                    "historyMediaUrl": .string("agentd-history-media://item_A-1")
+                ]))
+                let block = try XCTUnwrap(MarkdownParser.shared.parse(content).blocks.first)
+                guard case .image(let reference) = block.kind else { return XCTFail("缺少历史截图") }
+                XCTAssertEqual(ConversationImageSource.markdown(reference.source),
+                               .historyMedia(id: "item_A-1", fallbackPath: path))
+            }
+        }
+    }
+
+    func testScreenshotHistoryPreviewAndCompactMissingState() async throws {
+        let first = "/tmp/first/sample.png"
+        let second = "/tmp/second/sample.png"
+        let missing = "/tmp/missing/sample.png"
+        let gone = AgentAPIError.server(status: 404, message: "expired")
+        let noFile = FileAccessAPIError(status: 403, message: "missing", code: .fileNotFound, permissionDomain: nil, action: nil)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 120)).image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 180, height: 120))
+            UIColor.white.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 72, y: 42, width: 36, height: 36))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        let payload = FileReadResponse(path: first, name: "sample.png", contentType: "image/png",
+                                       size: Int64(data.count), contentBase64: data.base64EncodedString())
+        let client = MockSessionStoreClient(projects: [], sessions: [],
+            fileReadResults: [second: .success(payload), missing: .failure(noFile)],
+            historyMediaResults: ["available": .success(payload), "expired": .failure(gone),
+                                  "gone": .failure(gone), "blocked": .failure(AgentAPIError.server(status: 403, message: "denied"))])
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { client })
+        _ = try await store.previewHistoryMedia(id: "expired", fallbackPath: second)
+        do {
+            _ = try await store.previewHistoryMedia(id: "blocked", fallbackPath: first)
+            XCTFail("拒绝读取不能回退到路径")
+        } catch AgentAPIError.server(403, _) {}
+        XCTAssertEqual(client.requestedFileReadPaths, [second])
+
+        let sources: [ConversationImageSource] = [
+            .historyMedia(id: "available", fallbackPath: first),
+            .historyMedia(id: "gone", fallbackPath: missing),
+            .localPath(missing)
+        ]
+        let states = sources.map { _ in ScrollMediaTestState() }
+        let card = VStack(alignment: .leading, spacing: 12) {
+            ForEach(sources.indices, id: \.self) { i in
+                ConversationImagePreview(source: sources[i], title: L10n.text("ui.screenshot"),
+                                         style: .make(role: .assistant, colorScheme: .light))
+                    .environment(\.conversationMediaLayoutWillChange, { states[i].layoutChanges += 1 })
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { states[i].height = $0 }
+            }
+        }
+        .frame(width: 302, alignment: .leading)
+        .padding(16)
+        .background(Color(.systemBackground))
+        .environmentObject(store)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: card)
+        let diagnostics = ConversationScrollDiagnostics.shared
+        diagnostics.start()
+        defer { diagnostics.stop() }
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+            if diagnostics.export().components(separatedBy: " media_present ").count >= 4,
+               states[1].height > 0, states[1].height < 60, states[2].height < 60 { break }
+        }
+        XCTAssertTrue(diagnostics.export().contains("media_ready decoded=true"))
+        XCTAssertTrue(client.requestedHistoryMediaIDs.contains("available"))
+        XCTAssertFalse(client.requestedFileReadPaths.contains(first))
+        XCTAssertGreaterThanOrEqual(states[0].height, 208)
+        XCTAssertEqual(states.map(\.layoutChanges), [0, 1, 1])
+        for state in states.dropFirst() {
+            XCTAssertGreaterThan(state.height, 0)
+            XCTAssertLessThan(state.height, 60)
+        }
+        for appearance in [UIUserInterfaceStyle.light, .dark] {
+            window.overrideUserInterfaceStyle = appearance
+            try await Task.sleep(for: .milliseconds(60))
+            host.view.layoutIfNeeded()
+            let size = CGSize(width: 334, height: 336)
+            let rendered = UIGraphicsImageRenderer(size: size).image { ctx in
+                ctx.cgContext.translateBy(x: (size.width - host.view.bounds.width) / 2,
+                                          y: (size.height - host.view.bounds.height) / 2)
+                host.view.layer.render(in: ctx.cgContext)
+            }
+            let attachment = XCTAttachment(image: rendered)
+            attachment.name = "ScreenshotHistory-\(appearance.rawValue)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    func testMissingImageWaitsUntilScrollingEndsBeforeCollapsing() async throws {
+        let path = "/tmp/deleted/sample.png"
+        let noFile = FileAccessAPIError(status: 403, message: "missing", code: .fileNotFound, permissionDomain: nil, action: nil)
+        let client = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [path: .failure(noFile)])
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { client })
+        let state = ScrollMediaTestState()
+        let view = ScrollMediaTestView(state: state, source: .localPath(path), sessionStore: store)
+            .environment(\.conversationDeferredMedia, { state.deferred = true })
+        let host = UIHostingController(rootView: view)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let deadline = Date().addingTimeInterval(2)
+        while !state.deferred, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertTrue(state.deferred)
+        XCTAssertEqual(state.height, 208, accuracy: 1)
+        XCTAssertEqual(state.layoutChanges, 0)
+        state.scrolling = false
+        while state.height >= 60, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertGreaterThan(state.height, 0)
+        XCTAssertLessThan(state.height, 60)
+        XCTAssertEqual(state.layoutChanges, 1)
+    }
+
     func testThumbnailPlaceholderAndErrorHaveIdenticalBoundsAcrossLayouts() {
         let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
         for (width, height, grid) in [(CGFloat(302), CGFloat(208), false), (600, 208, false), (144, 148, true)] {
@@ -749,6 +885,7 @@ extension ConversationDataFlowTests {
 @MainActor
 private final class ScrollMediaTestState: ObservableObject {
     @Published var scrolling = true
+    var deferred = false
     var height: CGFloat = 0
     var layoutChanges = 0
 }
