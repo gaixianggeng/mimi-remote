@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Time Apple jobs in a clean, already reviewed merge checkout. Does not publish checks."""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+M5 = "iPad Pro 13-inch (M5)"
+RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
+XCODE = "Xcode 27.3\nBuild version 27C47"
+WORKFLOWS = Path(".github/workflows")
+
+
+def read(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
+
+
+def verify_checkout(merge, base, head):
+    for sha in (merge, base, head):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Expected full commit SHA")
+    if read("git", "show", "-s", "--format=%H %P", "HEAD") != f"{merge} {base} {head}":
+        raise ValueError("Unexpected checkout or merge parents")
+    if read("git", "status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("Dirty checkout")
+    if read("git", "diff", "--name-only", base, merge, "--", ".github", "scripts/ci-pr-scope.sh",
+            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/check-pr-gate.sh",
+            "scripts/ios-device-gui-handoff-macos.sh"):
+        raise ValueError("Workflow changes need separate review and hosted validation")
+
+
+def workflow(name):
+    return json.loads(read(
+        "ruby", "-ryaml", "-rjson", "-e",
+        "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0))))",
+        str(WORKFLOWS / name),
+    ))
+
+
+def extract_step(data, job, name):
+    matches = [s["run"] for s in data["jobs"][job]["steps"] if s.get("name") == name]
+    if len(matches) != 1 or "${{" in matches[0]:
+        raise ValueError(f"Unsupported workflow step: {name}")
+    return matches[0]
+
+
+def match_full(paths, patterns):
+    for pat in patterns:
+        root = pat[:-2] if pat.endswith("/**") else pat
+        if re.search(r"[*?!\[\]]", root):
+            raise ValueError(f"Unsupported path pattern: {pat}")
+        if any(p.startswith(root) if root != pat else p == pat for p in paths):
+            return True
+    return False
+
+
+def plan(base, head):
+    scope = dict(line.split("=", 1) for line in read(
+        "bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", head,
+    ).splitlines())
+    full = workflow("ios-full-tests.yml")
+    trigger = full.get("on", full.get("true"))
+    paths = subprocess.check_output(
+        ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"]
+    ).decode().split("\0")
+    jobs = []
+    if scope["darwin_go"] == "true":
+        jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
+    if scope["ios"] == "true":
+        ios = workflow("ios-ci.yml")
+        core = "conversation-regressions"
+        jobs.extend([
+            ("preflight", 900, extract_step(ios, core, "Run iOS preflight checks in parallel")),
+            ("localization", 300, extract_step(ios, core, "Check iOS localization")),
+            ("core", 2100, 'bash scripts/test-conversation-regressions.sh --ios-only --result-dir "$RUNNER_TEMP/core"'),
+            ("image", 1500, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
+                ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
+        ])
+    if scope["macos"] == "true":
+        jobs.append(("mac", 900, "bash scripts/test-macos-app.sh"))
+    hosted_full = match_full(paths, [
+        "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
+        "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
+    ])
+    if not hosted_full and match_full(paths, trigger["pull_request"]["paths"]):
+        jobs.append(("full", 4500, 'bash scripts/test-ios-full-suite.sh --result-dir "$RUNNER_TEMP/ios-full-suite"'))
+    if not jobs:
+        raise ValueError("No Apple jobs apply")
+    return jobs
+
+
+def select_device(devices):
+    matches = [d["udid"] for d in devices.get(RUNTIME, [])
+               if d["isAvailable"] and d["name"] == M5]
+    if len(matches) != 1:
+        raise ValueError("Expected one available M5 iPad on iOS 26.2")
+    return "platform=iOS Simulator,id=" + matches[0]
+
+
+def configure(out, cache, jobs, compatibility):
+    # SSH sessions may start with only 256 descriptors. Raise the soft limit
+    # for this process tree only, without changing launchd or account defaults.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 8192:
+        target = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    xcode = read("xcodebuild", "-version")
+    sdk = read("xcrun", "--sdk", "iphonesimulator", "--show-sdk-build-version")
+    if not compatibility and (xcode != XCODE or sdk != "24C60"):
+        raise ValueError("Expected Xcode 27.3 (27C47), SDK 27.3 (24C60)")
+    if compatibility:
+        # Keep artifacts from a different compiler out of the baseline.
+        cache = cache / ("compat-" + re.sub(r"[^A-Za-z0-9.]", "-", xcode + "-" + sdk))
+        cache.mkdir(exist_ok=True)
+    os.environ.update(
+        CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(Path.cwd()),
+        GITHUB_SHA=read("git", "rev-parse", "HEAD"), RUNNER_TEMP=str(out), GIT_TERMINAL_PROMPT="0",
+        IOS_DERIVED_DATA_PATH=str(cache / "iOSDerived"),
+        TAILCAT_MOBILE_TOOL_DIR=str(cache / "tailcat-tools"),
+        MACOS_DERIVED_DATA_PATH=str(cache / "MacDerived"),
+        MACOS_EMBED_CACHE_DIR=str(cache / "MacEmbed"), CARGO_INCREMENTAL="0",
+    )
+    if any(name in {"core", "image", "full"} for name, _, _ in jobs):
+        devices = json.loads(read("xcrun", "simctl", "list", "devices", "available", "-j"))
+        dest = select_device(devices["devices"])
+        os.environ["IOS_TEST_DESTINATION"] = dest
+        if read("bash", "scripts/ios-dev.sh", "test-destination") != dest:
+            raise ValueError("Unexpected test destination")
+        if read("bash", "scripts/ios-dev.sh", "test-derived-data-path") != os.environ["IOS_DERIVED_DATA_PATH"]:
+            raise ValueError("Unexpected DerivedData path")
+    return {"runtime": "26.2", "xcode": xcode, "simulator_sdk": sdk, "compatibility": compatibility}
+
+
+def counts(out, name):
+    if name not in {"core", "image", "full"}:
+        return []
+    paths = {
+        "core": list((out / "core").glob("*.xcresult")),
+        "image": [out / "conversation-image-recovery.xcresult"],
+        "full": [out / "ios-full-suite/full.xcresult"],
+    }[name]
+    if len(paths) != (2 if name == "core" else 1):
+        raise ValueError("Missing XCTest result bundles")
+    results = []
+    for path in sorted(paths):
+        data = json.loads(read(
+            "xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(path),
+        ))
+        devices = data.get("devicesAndConfigurations", [])
+        if not devices or any(d["device"]["osVersion"] != "26.2" for d in devices):
+            raise ValueError("Unexpected XCTest runtime")
+        if name == "image" and (data["totalTestCount"] != 5 or data["passedTests"] != 5):
+            raise ValueError("Expected all five image UI tests")
+        if data["passedTests"] < 1 or data["failedTests"] or data["result"] != "Passed":
+            raise ValueError("Missing or failed XCTest results")
+        results.append({k: data[k] for k in ("totalTestCount", "passedTests", "skippedTests", "failedTests")})
+    return results
+
+
+def command_line(name, command):
+    shell = ["/bin/bash", "-eo", "pipefail", "-c", command]
+    # Preflight checks the GUI helper's teardown. Running the whole trial inside
+    # that same helper would leave a parent LaunchAgent visible to its self-test.
+    if name not in {"core", "image", "mac", "full"}:
+        return shell
+    keys = (
+        "DEVELOPER_DIR", "MIMI_DEVELOPMENT_CACHE_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+        "IOS_DEVICE_LEASE_WAIT_SECONDS", "GIT_TERMINAL_PROMPT", "CI", "GITHUB_ACTIONS", "GITHUB_SHA",
+        "GITHUB_WORKSPACE", "RUNNER_TEMP", "IOS_DERIVED_DATA_PATH", "TAILCAT_MOBILE_TOOL_DIR",
+        "MACOS_DERIVED_DATA_PATH", "MACOS_EMBED_CACHE_DIR", "CARGO_INCREMENTAL", "IOS_TEST_DESTINATION",
+    )
+    config = [f"{key}={os.environ[key]}" for key in keys if key in os.environ]
+    return ["/bin/bash", "scripts/ios-device-gui-handoff-macos.sh", "/usr/bin/env", *config,
+            *shell[:-1], 'ulimit -Sn 8192\n' + command]
+
+
+def execute(command, timeout, name=None):
+    # The workflow scripts and xcresult packages own the diagnostics. Do not
+    # persist raw subprocess output (it may include names and device IDs).
+    proc = subprocess.Popen(
+        command_line(name, command), stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        return proc.wait(timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return 124
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("merge", "base", "head"):
+        parser.add_argument("--" + key, required=True)
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--compatibility", action="store_true",
+                        help="Benchmark a different Xcode in an independent cache, never for merge checks")
+    parser.add_argument("--state", type=Path, help="Private directory outside this checkout")
+    args = parser.parse_args()
+    os.umask(0o077)
+    # A trial never needs a GitHub write identity or forwarded SSH agent.
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK", "GITHUB_STEP_SUMMARY",
+                "GITHUB_OUTPUT", "GITHUB_ENV", "TEST_RUNNER_SNAPSHOT_TESTING_RECORD"):
+        os.environ.pop(key, None)
+    os.chdir(read("git", "rev-parse", "--show-toplevel"))
+    ids = args.merge, args.base, args.head
+    verify_checkout(*ids)
+    jobs = plan(args.base, args.head)
+    print("Apple jobs:", ", ".join(name for name, _, _ in jobs), flush=True)
+    if args.plan:
+        return 0
+    if not args.state:
+        parser.error("--state required for execution")
+    state = args.state.resolve()
+    if state == Path.cwd() or Path.cwd() in state.parents:
+        parser.error("State must be outside the checkout")
+    cache = state / "cache" / "27C47"
+    cache.mkdir(parents=True, exist_ok=True)
+    results = state / "results"
+    results.mkdir(exist_ok=True)
+    with (state / "trial.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify_checkout(*ids)
+        out = Path(tempfile.mkdtemp(prefix=args.merge[:8] + ".", dir=results))
+        toolchain = configure(out, cache, jobs, args.compatibility)
+        report = {
+            "merge": args.merge, "base": args.base, "head": args.head,
+            "tree": read("git", "rev-parse", "HEAD^{tree}"),
+            "host_os": read("sw_vers", "-productVersion"), **toolchain,
+            "required": [name for name, _, _ in jobs], "stages": [],
+            "complete": False, "passed": False,
+        }
+        for name, timeout, command in jobs:
+            verify_checkout(*ids)
+            started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            print(started, name, "start", flush=True)
+            before = time.monotonic()
+            code = execute(command, timeout, name)
+            stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
+            if not code:
+                try:
+                    stage["xctest"] = counts(out, name)
+                except (ValueError, KeyError, subprocess.CalledProcessError):
+                    stage["evidence_error"] = True
+            report["stages"].append(stage)
+            (out / "summary.json").write_text(json.dumps(report, indent=2))
+            print(json.dumps(stage), flush=True)
+            if code in (75, 124):
+                return code
+        verify_checkout(*ids)
+        report["complete"] = True
+        report["passed"] = not any(s["exit"] or s.get("evidence_error") for s in report["stages"])
+        (out / "summary.json").write_text(json.dumps(report, indent=2))
+        print("APPLE_REPORT=" + json.dumps(report, separators=(",", ":")), flush=True)
+        return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print("Trial stopped:", type(error).__name__, file=sys.stderr)
+        if isinstance(error, ValueError) and type(error) is ValueError:
+            print(str(error), file=sys.stderr)
+        sys.exit(1)

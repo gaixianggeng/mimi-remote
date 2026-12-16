@@ -823,6 +823,8 @@ extension ConversationDataFlowTests {
             webSocketFactory: { socket }
         )
         store.selectedProjectID = project.id
+        // 隔离独立的会话库索引，只有两次显式刷新可以占用慢响应。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         await store.refreshAll(autoAttach: false)
         await store.selectSession(first)
 
@@ -832,6 +834,7 @@ extension ConversationDataFlowTests {
         client.releaseBlockedSessionListRefresh()
         await refreshTask.value
 
+        XCTAssertEqual(client.sessionsPageCallCount, 2)
         XCTAssertEqual(store.selectedProjectID, project.id)
         XCTAssertEqual(store.selectedSessionID, second.id)
         XCTAssertEqual(store.connectedSessionID, second.id)
@@ -869,6 +872,8 @@ extension ConversationDataFlowTests {
             webSocketFactory: { MockWebSocketClient() }
         )
         store.selectedProjectID = firstProject.id
+        // 避免第二个项目的后台索引抢先触发旧项目的阻塞点。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         await store.refreshAll(autoAttach: false)
         _ = store.ensureWorkspace(for: secondProject)
         store.upsert(second)
@@ -880,6 +885,7 @@ extension ConversationDataFlowTests {
         client.releaseBlockedSessionListRefresh()
         await refreshTask.value
 
+        XCTAssertEqual(client.sessionsPageCallCount, 2)
         XCTAssertEqual(store.selectedProjectID, secondProject.id)
         XCTAssertEqual(store.selectedSessionID, second.id)
         XCTAssertEqual(store.connectedSessionID, second.id)

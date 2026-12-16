@@ -19,13 +19,22 @@ on:
 
 permissions:
   contents: read
+  statuses: read
+  pull-requests: read
 
 concurrency:
   group: macos-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  apple-route:
+    uses: ./.github/workflows/apple-route.yml
+    with:
+      lane: macos
+
   build-and-test:
+    needs: apple-route
+    if: needs.apple-route.outputs.route == 'hosted'
     runs-on: macos-26
     # Debug 门禁复用 DerivedData 内缓存，且不再误用 Cargo release profile；
     # 15 分钟为冷 runner 保留充足余量，同时避免异常构建再次黑盒等待半小时。
@@ -90,3 +99,24 @@ jobs:
           # 同一 job 内可复用且不会污染 checkout。脚本仍会按配置/架构隔离。
           MACOS_EMBED_CACHE_DIR: ${{ runner.temp }}/MimiRemoteMacEmbedCache
         run: bash ./scripts/test-macos-app.sh
+
+  apple-verdict:
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs: [apple-route, build-and-test]
+    steps:
+      - name: Require trusted evidence or all hosted tests
+        env:
+          ROUTE: ${{ needs.apple-route.outputs.route }}
+          VERIFIED: ${{ needs.apple-route.result }}
+          RESULTS: ${{ needs.build-and-test.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED" == success ]] || exit 1
+          case "$ROUTE" in
+            hosted) [[ "$RESULTS" == "success" ]] ;;
+            studio) [[ "$RESULTS" == "skipped" ]] ;;
+            *) exit 1 ;;
+          esac

@@ -149,6 +149,10 @@ bash ./scripts/test-conversation-regressions.sh
 - Cargo 或 `bridges/claude` 路径调用现有 Rust bridge CI；
 - `.github/workflows`、`.github/actions` 或 Gate 分类脚本变化时执行全部语言检查。
 
+仓库所有者可以在开 PR 前[在专用 Mac 上验证 Apple 测试](docs/operations/apple-ci.md)。
+只有合并基线、分支提交、合并树和测试任务都匹配时，才复用该任务的成功记录。
+GitHub 继续运行其余门禁，缺少可信记录时自动执行原有托管测试。
+
 本地统一入口会按变化范围选择上述门禁；不需要再手工重复一遍。要预览 PR 的语言
 scope，可运行：
 

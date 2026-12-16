@@ -17,13 +17,22 @@ on:
 
 permissions:
   contents: read
+  statuses: read
+  pull-requests: read
 
 concurrency:
   group: ios-full-tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  apple-route:
+    uses: ./.github/workflows/apple-route.yml
+    with:
+      lane: full
+
   full-xctest:
+    needs: apple-route
+    if: needs.apple-route.outputs.route == 'hosted'
     name: Full MimiRemoteTests
     # 与 PR Gate 的 iOS 回归使用同一 runner 镜像与同一台 iOS 26.2 M5 Simulator，
     # 仓库里的快照基线以这个环境为准。
@@ -122,3 +131,24 @@ jobs:
             "$IOS_DERIVED_DATA_PATH/Index.noindex" \
             "$IOS_DERIVED_DATA_PATH/MimiBuildEvidence" \
             "$IOS_DERIVED_DATA_PATH"/*.xcresult
+
+  apple-verdict:
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs: [apple-route, full-xctest]
+    steps:
+      - name: Require trusted evidence or all hosted tests
+        env:
+          ROUTE: ${{ needs.apple-route.outputs.route }}
+          VERIFIED: ${{ needs.apple-route.result }}
+          RESULTS: ${{ needs.full-xctest.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED" == success ]] || exit 1
+          case "$ROUTE" in
+            hosted) [[ "$RESULTS" == "success" ]] ;;
+            studio) [[ "$RESULTS" == "skipped" ]] ;;
+            *) exit 1 ;;
+          esac

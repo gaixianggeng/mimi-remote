@@ -122,7 +122,7 @@ else
 
     # CI 编排或分类规则本身变化时执行全部语言门禁，避免分类器修改静默缩小覆盖面。
     case "$changed_path" in
-      .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh)
+      .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/ci-apple-*.py|scripts/test-ci-apple-*.py|scripts/check-pr-gate.sh)
         go_scope=true
         darwin_go_scope=true
         ios_scope=true

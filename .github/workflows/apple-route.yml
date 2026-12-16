@@ -1,0 +1,49 @@
+name: Verify Apple CI evidence
+
+on:
+  workflow_call:
+    inputs:
+      lane:
+        required: true
+        type: string
+    outputs:
+      route:
+        value: ${{ jobs.verify.outputs.route }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      route: ${{ steps.verify.outputs.route }}
+    steps:
+      - name: Read merge history
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check owner, parents, tree, job and toolchain
+        id: verify
+        env:
+          LANE: ${{ inputs.lane }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          route=hosted
+          # Only load the verifier from main. Never run a PR-supplied verifier.
+          if [[ ( ( "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == main ) ||
+                  ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ) &&
+                "$GITHUB_REPOSITORY" == gaixianggeng/mimi-remote &&
+                "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+              git cat-file -e "$BASE:scripts/ci-apple-proof.py" 2>/dev/null; then
+            git show "$BASE:scripts/ci-apple-proof.py" > "$RUNNER_TEMP/verify.py"
+            route=$(python3 -I "$RUNNER_TEMP/verify.py" --lane "$LANE")
+            [[ "$route" == route=studio || "$route" == route=hosted ]]
+            route=${route#route=}
+          fi
+          echo "route=$route" >> "$GITHUB_OUTPUT"
+          echo "Apple CI · $LANE · $route" >> "$GITHUB_STEP_SUMMARY"
