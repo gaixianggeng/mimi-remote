@@ -103,7 +103,7 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
         self.assertIn("-skip-testing:MimiRemoteTests/Fixture/testQuarantined", invocations[0]["args"])
         self.assertEqual(invocations[1]["scheme"], "MimiRemotePhysicalUITests")
         self.assertIn(
-            "-only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests",
+            "-only-testing:MimiRemoteUITests/DesktopQueueUITests",
             invocations[1]["args"],
         )
         self.assertIn("已清理", result.stdout)

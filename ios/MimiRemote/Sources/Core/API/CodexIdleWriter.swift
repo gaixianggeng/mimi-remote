@@ -1,11 +1,7 @@
 import Foundation
 
 enum IdleWriterStep: Equatable {
-    case unsupported, busy, observing, desktop
-}
-
-extension DesktopQueueClient {
-    func idleWriterStep(sessionID: SessionID) async throws -> IdleWriterStep { .unsupported }
+    case unsupported, busy, observing, desktop, rebound, historyAdvanced
 }
 
 extension CodexAppServerSessionRuntime {
@@ -74,8 +70,13 @@ extension CodexAppServerSessionRuntime {
         return true
     }
 
-    // 只撤销当前线程的上游订阅，保留本地事件通道和页面租约。观察期间不重连、不抢 writer。
-    func idleWriterStep(sessionID id: SessionID) async throws -> IdleWriterStep {
+    // 只撤销当前线程的上游订阅，保留本地事件通道和页面租约。观察期间不重连、不抢 writer；
+    // 若同共享后台上的其他客户端重新激活了会话，则自动恢复实时订阅并同步增量历史。
+    func idleWriterStep(
+        sessionID id: SessionID,
+        hasPersistedHistory: Bool = false,
+        mayRelease: @escaping @MainActor @Sendable () -> Bool = { true }
+    ) async throws -> IdleWriterStep {
         guard let config, supportsIdleRelease(config) else { return .unsupported }
         guard let connection, let lease = threadSubscriptionLeaseBySessionID[id], lease.wantsEvents,
               let context = contextsBySessionID[id], canYieldWriter(id) else { return .busy }
@@ -89,17 +90,36 @@ extension CodexAppServerSessionRuntime {
         let read = try await connection.send(builder.threadRead(threadID: id))
         guard stillIdle(), let thread = threadObject(from: read), thread["id"]?.stringValue == id,
               let status = thread["status"]?["type"]?.stringValue else { return .busy }
+        if context.session.allowsDirectInput, !context.session.isSubagentThread {
+            desktopQueueAuthorizedThreads.insert(id)
+        }
+        let remoteUpdatedAt = date(from: thread["updatedAt"])
+        let remoteAdvanced = remoteUpdatedAt.map { $0 > (context.session.updatedAt ?? .distantPast) } ?? false
+        func recordUpdatedAt() {
+            guard let remoteUpdatedAt,
+                  var current = contextsBySessionID[id],
+                  remoteUpdatedAt > (current.session.updatedAt ?? .distantPast) else { return }
+            current.session.updatedAt = remoteUpdatedAt
+            contextsBySessionID[id] = current
+        }
 
         if status == "notLoaded" {
             pendingIdleUnsubscribes.remove(id)
             threadsResumedOnConnection.remove(id)
             // 占用提示只是线索。必须由服务端明确拒绝 resume 才切到桌面队列。
-            guard thread["writerHeldElsewhere"]?.boolValue == true else { return .observing }
+            guard thread["writerHeldElsewhere"]?.boolValue == true else {
+                if remoteAdvanced {
+                    recordUpdatedAt()
+                    return .historyAdvanced
+                }
+                return .observing
+            }
             do {
                 try await ensureThreadResumedOnConnection(
                     sessionID: id, cwd: context.cwd, builder: builder, connection: connection
                 )
-                return .busy
+                recordUpdatedAt()
+                return remoteAdvanced ? .rebound : .busy
             } catch {
                 guard stillIdle(), case CodexAppServerConnectionError.appServer(let response) = error,
                       response.code == -32600,
@@ -107,13 +127,43 @@ extension CodexAppServerSessionRuntime {
                 return .desktop
             }
         }
-        // 空白 thread/start 也会报告 idle 且已有 path，但尚无可恢复的 rollout。
-        guard status == "idle", thread["preview"]?.stringValue?.isEmpty == false,
-              threadsResumedOnConnection.contains(id) || pendingIdleUnsubscribes.contains(id)
-        else { return .observing }
+
+        // 退订响应丢失时，不能假定仍在监听。共享后台活跃时先恢复，空闲时才补退订。
+        if !threadsResumedOnConnection.contains(id)
+            && (status != "idle" || !pendingIdleUnsubscribes.contains(id) || remoteAdvanced) {
+            // Mimi 已主动退订，但共享后台中该线程仍被加载：说明同后台其他客户端（如终端 / Desktop SSH）
+            // 正在使用或刚完成一轮。活跃时立刻恢复实时订阅和审批推送，空闲但时间推进时补拉历史。
+            if status != "idle" {
+                do {
+                    try await ensureThreadResumedOnConnection(
+                        sessionID: id, cwd: context.cwd, builder: builder, connection: connection
+                    )
+                    recordUpdatedAt()
+                    return .rebound
+                } catch {
+                    guard stillIdle(), case CodexAppServerConnectionError.appServer(let response) = error,
+                          response.code == -32600,
+                          SessionStore.isCodexActiveWriterConflict(error.localizedDescription) else { throw error }
+                    return .desktop
+                }
+            }
+            if remoteAdvanced {
+                recordUpdatedAt()
+                return .historyAdvanced
+            }
+            return .observing
+        }
+
+        // 空白 thread/start 也会报告 idle 且已有 path，但尚无可恢复的 rollout；
+        // 纯图片首轮可能没有文本 preview，因此同时接受已确认历史或已落盘 turns 作为依据。
+        let hasPersistedTurn = hasPersistedHistory
+            || thread["preview"]?.stringValue?.isEmpty == false
+            || thread["turns"]?.arrayValue?.isEmpty == false
+        guard status == "idle", hasPersistedTurn else { return .observing }
+        guard await mayRelease(), stillIdle() else { return .busy }
         let page = try await connection.send(builder.threadQueueList(threadID: id, limit: 1))
         guard page?["data"]?.arrayValue?.isEmpty == true,
-              page?["nextCursor"]?.stringValue?.isEmpty != false, stillIdle(),
+              page?["nextCursor"]?.stringValue?.isEmpty != false, await mayRelease(), stillIdle(),
               threadsResumedOnConnection.contains(id) || pendingIdleUnsubscribes.contains(id) else { return .busy }
 
         // 从这里开始，页面取消也应让退订走完，避免迟到的 unsubscribe 覆盖下一次发送的 resume。

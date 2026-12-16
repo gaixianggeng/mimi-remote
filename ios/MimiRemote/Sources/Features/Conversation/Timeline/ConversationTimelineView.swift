@@ -132,11 +132,10 @@ struct ConversationTimelineView: View {
                 hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
                 liveStatusReadiness: liveStatus?.readiness
             )
-            // 主会话的输入区已有只读提示，阅读侧栏和没有输入框的页面仍需保留尾部状态。
+            // 主会话的输入区已说明发送方式或只读原因，阅读侧栏仍需保留尾部状态。
             let repeatsObservation = liveStatus?.readiness == .observing
                 && explicitSessionID == nil
-                && !sessionStore.selectedSessionShowsWriterConflictCard
-                && sessionStore.selectedSessionControlNotice != nil
+                && (sessionStore.selectedWriterConflictLease != nil || sessionStore.selectedSessionControlNotice != nil)
             if repeatsObservation {
                 tailStatus = nil
             } else {
@@ -273,7 +272,10 @@ struct ConversationTimelineView: View {
                 .allowsHitTesting(isTimelineReadable)
                 .accessibilityHidden(!isTimelineReadable)
                 .scrollContentBackground(.hidden)
-                .scrollDismissesKeyboard(.interactively)
+                .scrollDismissesKeyboard(
+                    phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil
+                        ? .immediately : .interactively
+                )
                 .background(tokens.conversationCanvasBackground)
                 // 顶部正文进入导航层、底部正文经过 Composer 时都使用系统柔和虚化；
                 // 不再在任一边缘切出一整块与页面不同的实色底板。
@@ -773,7 +775,7 @@ struct ConversationTimelineView: View {
                 .font(themeStore.uiFont(.subheadline))
                 .foregroundStyle(workbenchSecondaryText)
                 .accessibilityIdentifier("conversation.historyLoadFailed")
-        } else if let error = sessionStore.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+        } else if let error = sessionStore.visibleConversationError?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
             ContentUnavailableView {
                 Label(L10n.text("ui.session_record_loading_failed"), systemImage: "exclamationmark.triangle")
             } description: {
@@ -1304,7 +1306,7 @@ private struct ConversationReturnToTailButton: View {
     }
 }
 
-private enum KeyboardDismissal {
+enum KeyboardDismissal {
     static func dismiss() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }

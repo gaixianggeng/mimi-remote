@@ -902,7 +902,7 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
             sessionID: codexHeld.id
         )
         store.setWebSocketStatus(.failed("already has an active writer"))
-        store.setErrorMessage(L10n.text("ui.codex_active_writer_conflict"))
+        store.setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
         XCTAssertFalse(store.canControlSession(store.sessionsByID[codexHeld.id]))
 
         handlerBox.handler = { sessionID in
@@ -927,8 +927,8 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         )
         store.applyLiveSessionIndexUpdate(codexReleased)
 
-        XCTAssertFalse(store.hasActiveWriterConflict(sessionID: codexHeld.id), "Codex 释放后立即解除 writer 冲突卡")
-        XCTAssertNil(store.errorMessage, "Codex 释放后必须同步清除过期的 writer 冲突错误横幅")
+        XCTAssertFalse(store.hasActiveWriterConflict(sessionID: codexHeld.id))
+        XCTAssertNil(store.errorMessage, "Codex 释放后清除旧的持有状态")
         XCTAssertTrue(store.canControlSession(store.sessionsByID[codexHeld.id]), "Codex 输入框平滑解锁")
         try await waitUntil {
             store.conversationStore.messages(for: codexHeld.id).last?.content == "电脑端最终完成结果"

@@ -179,6 +179,7 @@ extension CodexAppServerSessionRuntime {
         threadResumeTasksBySessionID.removeAll(keepingCapacity: true)
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
             for await notification in notifications {
@@ -216,6 +217,7 @@ extension CodexAppServerSessionRuntime {
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         threadUnsubscribeRetryTasksBySessionID.values.forEach { $0.task.cancel() }
         threadUnsubscribeRetryTasksBySessionID.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()

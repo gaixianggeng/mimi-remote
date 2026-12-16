@@ -302,7 +302,12 @@ extension ConversationDataFlowTests {
         try await exerciseIdleRelease(.compact)
     }
 
-    private enum AfterIdleRelease { case desktop, send, compact }
+    func testIdleWriterRebindsWhenSharedBackendBecomesActive() async throws {
+        try await exerciseIdleRelease(.rebound)
+        try await exerciseIdleRelease(.lostResponse)
+    }
+
+    private enum AfterIdleRelease { case desktop, send, compact, rebound, lostResponse }
 
     private func exerciseIdleRelease(_ action: AfterIdleRelease) async throws {
         let rapidSend = action == .send
@@ -323,9 +328,15 @@ extension ConversationDataFlowTests {
         transportResponse(transport, id: resume.id, result: idle)
         try await connected.value
 
-        func step(read result: String, queue: String? = nil) async throws -> Task<IdleWriterStep, Error> {
+        func step(
+            read result: String,
+            queue: String? = nil,
+            hasPersistedHistory: Bool = false
+        ) async throws -> Task<IdleWriterStep, Error> {
             let index = await transport.sentMessages().count
-            let task = Task { try await runtime.idleWriterStep(sessionID: id) }
+            let task = Task {
+                try await runtime.idleWriterStep(sessionID: id, hasPersistedHistory: hasPersistedHistory)
+            }
             let read = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: index)
             transportResponse(transport, id: read.id, result: result)
             if let queue {
@@ -351,7 +362,12 @@ extension ConversationDataFlowTests {
             XCTAssertEqual(blocked, .busy)
         }
         let after = await transport.sentMessages().count
-        let release = try await step(read: idle, queue: #"{"data":[],"nextCursor":null}"#)
+        // rebound 分支顺带覆盖纯图片首轮（preview 为空但已有确认历史）也能退订释放写锁。
+        let release = try await step(
+            read: action == .rebound ? blank : idle,
+            queue: #"{"data":[],"nextCursor":null}"#,
+            hasPersistedHistory: action == .rebound
+        )
         let leave = try await waitForFakeAppServerRequest(transport, method: "thread/unsubscribe", after: after)
         XCTAssertEqual(leave.params?["threadId"]?.stringValue, id)
         let sent = await transport.sentMessages().count
@@ -384,6 +400,30 @@ extension ConversationDataFlowTests {
             _ = try await send.value
             let busy = try await runtime.idleWriterStep(sessionID: id)
             XCTAssertEqual(busy, .busy)
+        } else if action == .lostResponse {
+            transportResponse(transport, id: leave.id, result: #"{}"#)
+            if case .success = await release.result { XCTFail("missing release confirmation") }
+            let active = idle.replacingOccurrences(of: #""type":"idle""#, with: #""type":"active""#)
+            let check = try await step(read: active)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportResponse(transport, id: rebind.id, result: active)
+            let outcome = try await check.value
+            XCTAssertEqual(outcome, .rebound)
+        } else if action == .rebound {
+            transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
+            let released = try await release.value
+            XCTAssertEqual(released, .observing)
+            // 同共享后台另一客户端（如终端 / Desktop SSH）完成一轮后回到 idle，时间推进须触发历史对齐。
+            let newerIdle = idle.replacingOccurrences(of: #""updatedAt":2"#, with: #""updatedAt":4102444800"#)
+            let advanced = try await step(read: newerIdle).value
+            XCTAssertEqual(advanced, .historyAdvanced)
+            // 随后另一客户端再次激活同一会话，Mimi 必须立刻恢复订阅（thread/resume）避免失聪。
+            let active = newerIdle.replacingOccurrences(of: #""type":"idle""#, with: #""type":"active""#)
+            let checkActive = try await step(read: active)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportResponse(transport, id: rebind.id, result: active)
+            let rebound = try await checkActive.value
+            XCTAssertEqual(rebound, .rebound)
         } else {
             transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
             let released = try await release.value
@@ -469,11 +509,31 @@ extension ConversationDataFlowTests {
         transportResponse(transport, id: list.id, result: #"{"data":[]}"#)
         try await probe.value
 
-        let write = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile") }
-        let refresh = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: baseline)
+        // 明确 -32600 业务拒绝（例如会话已归档）应返回 .rejected 且不拆断当前连接。
+        let archivedAttempt = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "archived", id: "m0") }
+        let archivedAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: baseline)
+        transportErrorResponse(transport, id: archivedAdd.id, code: -32600, message: "session is archived")
+        let archivedOutcome = await archivedAttempt.value
+        XCTAssertEqual(archivedOutcome, .rejected)
+
+        // 若网关提示当前连接尚未授权该会话（-32080），自动补发一次 thread/read 后重试一次入队。
+        let beforeReauth = await transport.sentMessages().count
+        let reauthAttempt = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "reauth", id: "m1") }
+        let staleAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: beforeReauth)
+        transportErrorResponse(transport, id: staleAdd.id, code: -32080, message: "线程未由当前 gateway 连接授权")
+        let refresh = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: beforeReauth)
         XCTAssertEqual(refresh.params?["includeTurns"]?.boolValue, false)
+        let afterRefresh = await transport.sentMessages().count
         transportResponse(transport, id: refresh.id, result: sharedIdleThreadJSON(id: threadID, cwd: project.path))
-        let add = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add")
+        let retryAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: afterRefresh)
+        transportResponse(transport, id: retryAdd.id, result: #"{"queuedSubmission":{"id":"q1","clientUserMessageId":"m1"}}"#)
+        let reauthOutcome = await reauthAttempt.value
+        XCTAssertEqual(reauthOutcome, .queued)
+
+        // 授权已刷新且连接未重连时，后续直接发 thread/queue/add，省去多余的串行 thread/read。
+        let beforeSecondWrite = await transport.sentMessages().count
+        let write = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile") }
+        let add = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: beforeSecondWrite)
         let params = try XCTUnwrap(add.params?.objectValue)
         XCTAssertEqual(Set(params.keys), ["threadId", "input", "clientUserMessageId"])
         XCTAssertEqual(params["threadId"]?.stringValue, threadID)
@@ -494,7 +554,38 @@ extension ConversationDataFlowTests {
         let status = try await check.value
         XCTAssertEqual(status, .started)
         let methods = await transport.sentMessages().dropFirst(baseline).compactMap { try? decodeAppServerRequest($0).method }
-        XCTAssertEqual(methods, ["thread/queue/list", "thread/read", "thread/queue/add", "thread/queue/list", "thread/items/list"])
+        XCTAssertEqual(
+            methods,
+            ["thread/queue/list", "thread/queue/add", "thread/queue/add", "thread/read", "thread/queue/add", "thread/queue/add", "thread/queue/list", "thread/items/list"]
+        )
+        let settingsTask = Task { try await runtime.desktopQueueSettings(sessionID: threadID) }
+        let settingsRead = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: offset)
+        let saved = sharedIdleThreadJSON(id: threadID, cwd: project.path)
+            .replacingOccurrences(of: #""turns":[]"#, with: #""turns":[],"model":"desktop","reasoningEffort":"high","mimiLastDesktopSettings":{"access":"readOnly"}"#)
+        transportResponse(transport, id: settingsRead.id, result: saved)
+        let settings = try await settingsTask.value
+        XCTAssertEqual(settings, DesktopQueueSettings(model: "desktop", access: .readOnly, reasoningEffort: .high))
+
+        let startProbe = await transport.sentMessages().count
+        let oldServer = Task { try await runtime.probeDesktopQueue(sessionID: threadID) }
+        let unsupported = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list", after: startProbe)
+        transportErrorResponse(transport, id: unsupported.id, code: -32601, message: "method not found")
+        do {
+            try await oldServer.value
+            XCTFail("unsupported queue was accepted")
+        } catch CodexAppServerSessionRuntimeError.serverQueueUnavailable(let method) {
+            XCTAssertEqual(method, "thread/queue/list")
+        }
+
+        let stale = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "retry", id: "m2") }
+        let last = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: startProbe)
+        transportErrorResponse(transport, id: last.id, code: -32600, message: "Not initialized")
+        let rejected = await stale.value
+        let ready = await runtime.hasReadyConnectionForTesting()
+        XCTAssertEqual(rejected, .rejected)
+        XCTAssertFalse(ready)
+        let writes = await appServerRequests(transport).filter { $0.method == "thread/queue/add" }
+        XCTAssertEqual(writes.count, 5)
     }
 
     func testSharedSSHResumeActiveThreadQueuesFirstPromptWithoutTurnStart() async throws {

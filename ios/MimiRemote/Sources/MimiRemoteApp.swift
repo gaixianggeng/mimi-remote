@@ -628,8 +628,8 @@ struct MimiRemoteApp: App {
             DebugImageRecoveryFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-agy-html-preview-fixture") {
             DebugAgyHTMLPreviewFixture(appStore: appStore)
-        } else if ProcessInfo.processInfo.arguments.contains("--debug-writer-conflict-guide-fixture") {
-            DebugWriterConflictGuideFixture(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-desktop-queue-fixture") {
+            DebugDesktopQueueFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-seed-perf-workspace-ui") {
             DebugWorkspacePerfFixtureView(appStore: appStore)
         } else {

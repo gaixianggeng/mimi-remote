@@ -1920,6 +1920,8 @@ enum MessageSendStatus: String, Codable, Hashable {
 
 enum UserMessageDelivery: String, Codable, Hashable {
     case queued
+    // 跨进程发送的本地占位只能由同 client ID 的服务端消息确认。
+    case desktopQueued
     case guided
     case injected
 }

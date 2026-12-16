@@ -30,7 +30,8 @@ const (
 )
 
 func (r *Router) supportsCodexIdleRelease() bool {
-	return strings.EqualFold(strings.TrimSpace(r.cfg.AppServer.Transport), "local")
+	return strings.EqualFold(strings.TrimSpace(r.cfg.AppServer.Transport), "local") &&
+		strings.TrimSpace(r.cfg.AppServer.SharedCodexHome) == ""
 }
 
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {

@@ -234,9 +234,6 @@ final class SessionStore: ObservableObject {
     @Published var claudeSlashCommandCatalogs: [ClaudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogState] = [:]
     @Published var isCreatingWorktree = false
     @Published var duplicatingSessionIDs: Set<SessionID> = []
-    @Published var writerConflictForkAvailabilityByLease: [HostSessionLease: WriterConflictForkAvailability] = [:]
-    @Published var writerConflictForkErrorByLease: [HostSessionLease: String] = [:]
-    @Published var writerConflictForkPreparationRevision: UInt64 = 0
     @Published var worktreeBranchesByPath: [String: WorktreeBranchListResponse] = [:]
     @Published var worktreeBranchErrorByPath: [String: String] = [:]
     @Published var isRefreshingWorktreeBranches = false
@@ -429,8 +426,13 @@ final class SessionStore: ObservableObject {
         }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
+    var idleHistoryAlignmentTask: Task<Void, Never>?
+    var idleHistoryAlignmentPending = false
     var webSocketConnectionGeneration = 0 {
         didSet {
+            idleHistoryAlignmentTask?.cancel()
+            idleHistoryAlignmentTask = nil
+            idleHistoryAlignmentPending = false
             preparedRecoverySocket = nil
             if openingTimeline != nil { openingTimeline = nil }
         }

@@ -445,8 +445,8 @@ struct QRCodeScannerSheet: View {
         if isPrimary {
             button
                 .buttonStyle(.borderedProminent)
-                // GitHub、Xcode、Gruvbox 深色主操作上的白字不到 4.5:1；复用冲突卡按预设校准过的黑白前景。
-                .foregroundStyle(tokens.writerConflictPrimaryActionForeground)
+                // 扫码页始终使用深色主题，所有预设的主按钮都用黑字才能达到 4.5:1。
+                .foregroundStyle(.black)
         } else {
             button
                 .buttonStyle(.bordered)

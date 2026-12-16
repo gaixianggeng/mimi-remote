@@ -154,7 +154,7 @@ struct MessageRow: View, Equatable {
 
     private var sendingDeliveryCaption: String {
         switch message.userDelivery {
-        case .queued:
+        case .queued, .desktopQueued:
             return L10n.text("ui.queuing_to_send")
         case .guided, .injected:
             return L10n.text("ui.guide_is_being_sent")

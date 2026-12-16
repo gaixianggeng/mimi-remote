@@ -236,6 +236,7 @@ actor CodexAppServerSessionRuntime {
     var threadsResumedOnConnection: Set<SessionID> = []
     var idleWriterReleases: [SessionID: Task<Void, Error>] = [:]
     var pendingIdleUnsubscribes: Set<SessionID> = []
+    var desktopQueueAuthorizedThreads: Set<SessionID> = []
     var writerOperationCounts: [SessionID: Int] = [:]
     // thread/resume 等待响应时 actor 会继续处理 settings/updated。每次权威模式更新都换代，
     // 防止迟到的恢复快照覆盖恢复期间已经到达的新共享模式。
@@ -1170,6 +1171,9 @@ actor CodexAppServerSessionRuntime {
     }
 
     func setSessionArchived(id: SessionID, archived: Bool) async throws {
+        if archived, idleWriterReleases[id] != nil {
+            try await waitForIdleWriterRelease(id)
+        }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
         let spec = archived
             ? builder.threadArchive(threadID: id)
@@ -1182,6 +1186,7 @@ actor CodexAppServerSessionRuntime {
             collaborationModeGenerationBySessionID.removeValue(forKey: id)
             pendingTurnStartObservationsBySessionID.removeValue(forKey: id)
             pendingIdleUnsubscribes.remove(id)
+            desktopQueueAuthorizedThreads.remove(id)
             threadSubscriptionLeaseBySessionID.removeValue(forKey: id)
             cancelThreadUnsubscribeRetryTask(sessionID: id)
             cancelThreadResumeTask(sessionID: id)
@@ -1655,7 +1660,6 @@ actor CodexAppServerSessionRuntime {
             ),
             authoritativeCompletedTurnItems: [:],
             itemContinuations: itemContinuations,
-            latestForkableTurnID: Self.latestForkableTurnID(fromTurns: chronologicalTurns),
             turnStates: chronologicalTurns.compactMap { turn in
                 guard let id = turn["id"]?.stringValue else { return nil }
                 let completedAt = firstDate(in: turn, keys: ["completedAt", "completed_at"])
@@ -2223,24 +2227,6 @@ actor CodexAppServerSessionRuntime {
             result[turnID] = itemIDs
         }
         return result
-    }
-
-    static func latestForkableTurnID(
-        fromTurns turns: [[String: CodexAppServerJSONValue]]
-    ) -> TurnID? {
-        let terminalStatuses: Set<String> = ["completed", "interrupted", "failed"]
-        return turns.reversed().lazy.compactMap { turn -> TurnID? in
-            let rawStatus = turn["status"]?.stringValue
-                ?? turn["status"]?.objectValue?["type"]?.stringValue
-                ?? turn["status"]?.objectValue?["status"]?.stringValue
-            guard let status = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  terminalStatuses.contains(status),
-                  let turnID = turn["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !turnID.isEmpty else {
-                return nil
-            }
-            return turnID
-        }.first
     }
 
     /// itemsView=full（或 hasFullItems=true）表示该 Turn 的 items 已随本页完整返回，
@@ -3828,6 +3814,7 @@ actor CodexAppServerSessionRuntime {
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
         for sessionID in affected.approvalSessionIDs {
             emitApprovalResolved(sessionID: sessionID)

@@ -268,6 +268,13 @@ extension SessionStore {
         return L10n.text("ui.this_session_is_running_on_other_clients_the")
     }
 
+    /// 顶部横幅和空时间线共用判断，避免把电脑执行误报为历史加载失败。
+    var visibleConversationError: String? {
+        if errorMessageOrigin == .writerConflict { return nil }
+        if errorMessageOrigin == .connectionProbe && isEstablishingConnection { return nil }
+        return errorMessage
+    }
+
     var selectedSessionHasActiveWriterConflict: Bool {
         guard let selectedSessionID else {
             return false
@@ -286,17 +293,9 @@ extension SessionStore {
         let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID)
         if hasConflict {
             activeWriterConflictLeases.insert(lease)
-            // 每次明确的 writer 拒绝都代表远端状态可能已经变化。清掉旧边界，
-            // 让冲突卡重新读取最近的精简 Turn 摘要，不能复用上一次重试前的结果。
-            writerConflictForkAvailabilityByLease.removeValue(forKey: lease)
-            writerConflictForkErrorByLease.removeValue(forKey: lease)
-            writerConflictForkPreparationRevision &+= 1
         } else {
             activeWriterConflictLeases.remove(lease)
             releaseDesktopQueue(for: lease)
-            writerConflictForkAvailabilityByLease.removeValue(forKey: lease)
-            writerConflictForkErrorByLease.removeValue(forKey: lease)
-            writerConflictForkPreparationRevision &+= 1
         }
     }
 

@@ -72,17 +72,23 @@ func TestGatewayIdleWriterRequiresLocalCodex(t *testing.T) {
 		t.Fatal("unexpected SSH capability")
 	}
 	for _, tt := range []struct {
-		transport, runtime, method string
-		value                      any
+		transport, sharedHome, runtime, method string
+		value                                  any
 	}{
-		{"ssh", "codex", "thread/resume", true},
-		{"local", "claude", "thread/start", true},
-		{"local", "codex", "thread/fork", true},
-		{"local", "codex", "turn/start", true},
-		{"local", "codex", "thread/start", false},
-		{"local", "codex", "thread/resume", "true"},
+		{"ssh", "", "codex", "thread/resume", true},
+		{"local", "/tmp/isolated-codex-home", "codex", "thread/start", true},
+		{"local", "/tmp/isolated-codex-home", "codex", "thread/resume", true},
+		{"local", "", "claude", "thread/start", true},
+		{"local", "", "codex", "thread/fork", true},
+		{"local", "", "codex", "turn/start", true},
+		{"local", "", "codex", "thread/start", false},
+		{"local", "", "codex", "thread/resume", "true"},
 	} {
 		r.cfg.AppServer.Transport = tt.transport
+		r.cfg.AppServer.SharedCodexHome = tt.sharedHome
+		if tt.sharedHome != "" && r.codexAppServerChannel(httptest.NewRequest("GET", "/", nil), true).Capabilities.ReleaseWriterWhenIdle {
+			t.Fatalf("isolated shared_codex_home should not advertise idle release: %+v", tt)
+		}
 		if _, err := r.validateGatewayPolicyParams(tt.runtime, tt.method, map[string]any{
 			"cwd": cwd, gatewayReleaseWriterWhenIdleParam: tt.value,
 		}); err == nil || !strings.Contains(err.Error(), gatewayReleaseWriterWhenIdleParam) {
