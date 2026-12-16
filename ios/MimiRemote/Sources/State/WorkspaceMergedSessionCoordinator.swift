@@ -649,39 +649,45 @@ final class WorkspaceMergedSessionCoordinator {
                 return summary
             }
 
-            let enabledProviders = key.enabledRuntimes.map(\.runtimeProvider)
-            let cached = sessionStore.directoryScopedSessionsUnsorted(
-                workspaceID: key.workspaceID,
-                runtimeProviders: enabledProviders
-            )
-            let canonicalByKey = canonicalSessionMap(cached, hostScope: key.hostScope)
-            let preWaveKnownOwnership = sessionStore.knownSubagentOwnershipByCanonicalKey(hostScope: key.hostScope)
-            let archivedKeys = archivedCanonicalKeys(
-                sessionStore: sessionStore,
-                hostScope: key.hostScope,
-                engine: slot.engine,
-                canonicalByKey: canonicalByKey
-            )
-
-            let currentProjection = slot.engine.projection(
-                targetVisibleCount: slot.visibleLimit,
-                cachedFallbackSessions: cached,
-                canonicalByKey: canonicalByKey,
-                knownOwnership: preWaveKnownOwnership,
-                archivedKeys: archivedKeys
-            )
-            guard slot.engine.needsMorePages(
-                targetVisibleCount: slot.visibleLimit,
-                projection: currentProjection,
-                excluding: blockedRuntimesInPump
-            ) else {
-                return summary
-            }
-
+            // 还有未请求的通道时必取首屏，也不限制为严格健康流。
+            // 等首屏都返回后再合并和排序，避免停稳瞬间重复计算当前可见的缓存预览。
             let anyIdle = slot.engine.enabledRuntimes.contains {
                 !blockedRuntimesInPump.contains($0) && slot.engine.streams[$0]?.status == .idle
             }
-            let onlyHealthyForStrict = !anyIdle && currentProjection.totalLoadedListableCount >= slot.visibleLimit
+            let onlyHealthyForStrict: Bool
+            if anyIdle {
+                onlyHealthyForStrict = false
+            } else {
+                let enabledProviders = key.enabledRuntimes.map(\.runtimeProvider)
+                let cached = sessionStore.directoryScopedSessionsUnsorted(
+                    workspaceID: key.workspaceID,
+                    runtimeProviders: enabledProviders
+                )
+                let canonicalByKey = canonicalSessionMap(cached, hostScope: key.hostScope)
+                let preWaveKnownOwnership = sessionStore.knownSubagentOwnershipByCanonicalKey(hostScope: key.hostScope)
+                let archivedKeys = archivedCanonicalKeys(
+                    sessionStore: sessionStore,
+                    hostScope: key.hostScope,
+                    engine: slot.engine,
+                    canonicalByKey: canonicalByKey
+                )
+
+                let currentProjection = slot.engine.projection(
+                    targetVisibleCount: slot.visibleLimit,
+                    cachedFallbackSessions: cached,
+                    canonicalByKey: canonicalByKey,
+                    knownOwnership: preWaveKnownOwnership,
+                    archivedKeys: archivedKeys
+                )
+                guard slot.engine.needsMorePages(
+                    targetVisibleCount: slot.visibleLimit,
+                    projection: currentProjection,
+                    excluding: blockedRuntimesInPump
+                ) else {
+                    return summary
+                }
+                onlyHealthyForStrict = currentProjection.totalLoadedListableCount >= slot.visibleLimit
+            }
 
             // 收集本波可并发拉取的运行时（受 SessionListRPCBudgetLedger 原子并发与总预算硬限制）。
             var wave: [(runtime: WorkspaceSessionRuntimeChoice, cursor: String?, excluding: Set<SessionID>, isFirstPage: Bool, pageIndex: Int)] = []

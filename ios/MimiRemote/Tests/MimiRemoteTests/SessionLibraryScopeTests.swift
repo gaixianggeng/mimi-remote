@@ -31,6 +31,33 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(store.sessionsByID[worktree.id]?.dir, worktree.dir)
     }
 
+    func testWorkspaceProjectionChecksDirectoryEvidenceBeforeDiscardingOtherProjects() {
+        let project = makeProject(id: "target")
+        let other = makeProject(id: "other")
+        let workspace = AgentWorkspace(project: project)
+        let confirmed = session("confirmed", project: other, dir: project.path)
+        let unconfirmed = session("unconfirmed", project: project, dir: project.path)
+        let unrelated = session("unrelated", project: other, dir: other.path)
+        let local = session("local", project: project, dir: project.path)
+        let store = makeStore(workspace: workspace, sessions: [confirmed, unconfirmed, unrelated, local])
+        store.controlledGlobalSessionIDs = [confirmed.id, unconfirmed.id]
+        store.recordWorkspaceDirectorySessionPage([confirmed], in: workspace, runtimeProvider: "codex", replacing: true)
+
+        func assertVisible(_ expected: Set<SessionID>) {
+            let single = store.cachedSingleRuntimeProjection(
+                workspaceID: project.id, runtimeProvider: "codex", pageState: nil, visibleLimit: 20
+            )
+            let merged = store.directoryScopedSessionsUnsorted(
+                workspaceID: project.id, runtimeProviders: ["codex", "claude"]
+            )
+            XCTAssertEqual(Set(single.visibleSessions.map(\.id)), expected)
+            XCTAssertEqual(Set(merged.map(\.id)), expected)
+        }
+        assertVisible([confirmed.id, local.id])
+        store.recordWorkspaceDirectorySessionPage([], in: workspace, runtimeProvider: "codex", replacing: true)
+        assertVisible([local.id])
+    }
+
     func testAllScopeKeepsSearchAndHiddenSessionRules() {
         let project = makeProject(id: "cli-search")
         let worktree = session("searchable-worktree", project: project, dir: "/test/worktrees/searchable")

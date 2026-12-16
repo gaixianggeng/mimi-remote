@@ -257,7 +257,6 @@ struct WorkspaceRuntimePicker: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let choices = enabledChoices
-        let enabledSet = Set(choices)
 
         Group {
             if choices.count == 1, let onlyChoice = choices.first {
@@ -276,14 +275,6 @@ struct WorkspaceRuntimePicker: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("ui.runtime_provider"))
         .accessibilityIdentifier("workspace.sessions.runtimePicker")
-        .task(id: enabledRuntimesRawValue) {
-            guard !availableRuntimeProviders.isEmpty else { return }
-            await WorkspaceSessionRuntimeChoice.recheckUnavailable(
-                in: availableRuntimeProviders,
-                enabledRuntimes: enabledSet,
-                using: onRetryUnavailable
-            )
-        }
     }
 
     @ViewBuilder
@@ -600,14 +591,6 @@ struct WorkspaceRuntimePopoverPicker: View {
             if count <= 1, isPresented {
                 isPresented = false
             }
-        }
-        .task(id: enabledRuntimesRawValue) {
-            guard !availableRuntimeProviders.isEmpty else { return }
-            await WorkspaceSessionRuntimeChoice.recheckUnavailable(
-                in: availableRuntimeProviders,
-                enabledRuntimes: enabledSet,
-                using: onRetryUnavailable
-            )
         }
     }
 
