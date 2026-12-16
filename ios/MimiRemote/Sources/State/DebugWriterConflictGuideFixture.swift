@@ -72,15 +72,20 @@ private final class WriterConflictGuideConversationFixtureHost: ObservableObject
     init(appStore: AppStore) {
         WriterConflictGuideFixtureCounter.reset()
         let conversationStore = ConversationStore()
+        weak var fixtureStore: SessionStore?
         let sessionStore = SessionStore(
             appStore: appStore,
             conversationStore: conversationStore,
             logStore: LogStore(),
             clientFactory: {
-                WriterConflictGuideFixtureCounter.recordRetryAttempt()
+                // 队列可用性探测同样会创建客户端。只统计点击重试后发起的历史刷新请求。
+                if fixtureStore?.isRefreshingSelectedSession == true {
+                    WriterConflictGuideFixtureCounter.recordRetryAttempt()
+                }
                 throw URLError(.notConnectedToInternet)
             }
         )
+        fixtureStore = sessionStore
         let project = AgentProject(
             id: "proj-writer-guide-ui",
             name: "Fixture Workspace",

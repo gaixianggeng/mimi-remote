@@ -30,6 +30,8 @@ final class WriterConflictCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environmentObject(theme)
         .environment(\.colorScheme, .light)
         .padding(12)
+        // 固定画布的上下留白也使用浅色主题，避免继承模拟器宿主窗口的明暗模式。
+        .frame(width: 320, height: 254)
         .background(theme.tokens(for: .light).background)
         assertSnapshot(of: view, as: .image(precision: 0.98, layout: .fixed(width: 320, height: 254)))
     }
