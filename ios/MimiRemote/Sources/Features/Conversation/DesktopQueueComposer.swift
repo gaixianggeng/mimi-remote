@@ -98,11 +98,27 @@ struct DesktopQueueComposer: View {
     private var typography = ConversationTypography()
 
     let state: DesktopQueueState
-    var modelOptions: [CodexAppServerModelOption] = []
+    let modelOptions: [CodexAppServerModelOption]
     let onEdit: (String) -> Void
     let onSend: () -> Void
     let onCheck: () -> Void
-    var recovery: (title: String, action: () -> Void)?
+    let recovery: (title: String, action: () -> Void)?
+
+    init(
+        state: DesktopQueueState,
+        modelOptions: [CodexAppServerModelOption] = [],
+        onEdit: @escaping (String) -> Void,
+        onSend: @escaping () -> Void,
+        onCheck: @escaping () -> Void,
+        recovery: (title: String, action: () -> Void)? = nil
+    ) {
+        self.state = state
+        self.modelOptions = modelOptions
+        self.onEdit = onEdit
+        self.onSend = onSend
+        self.onCheck = onCheck
+        self.recovery = recovery
+    }
 
     private var status: String {
         switch state.delivery {
