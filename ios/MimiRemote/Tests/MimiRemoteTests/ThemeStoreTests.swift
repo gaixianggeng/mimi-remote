@@ -435,11 +435,8 @@ final class ThemeStoreTests: XCTestCase {
             assertGreen(color, context: "meadow dark \(name)")
         }
 
-        // 深色主操作是鼠尾草绿，白字压不出对比，主按钮和冲突卡都改用黑字；
-        // 同时主操作自身要在底色上可读。这三条互相牵制：压暗按钮能救白字，
-        // 但会让最后一条掉下去，所以只能从前景色解决。
+        // 深色主操作是鼠尾草绿，黑字保证可读性，同时按钮在底色上也要可辨。
         XCTAssertGreaterThanOrEqual(contrastRatio(dark.primaryActionForeground, dark.primaryAction), 4.5)
-        XCTAssertGreaterThanOrEqual(contrastRatio(dark.writerConflictPrimaryActionForeground, dark.primaryAction), 4.5)
         XCTAssertGreaterThanOrEqual(contrastRatio(dark.primaryAction, dark.background), 4.5)
         for surface in [dark.background, dark.surface, dark.elevatedSurface, dark.userBubble] {
             XCTAssertGreaterThanOrEqual(contrastRatio(dark.primaryText, surface), 7.0)
@@ -802,59 +799,11 @@ final class ThemeStoreTests: XCTestCase {
                 let context = "\(preset.rawValue) mode=\(mode.rawValue)"
                 XCTAssertEqual(tokens.resolvedScheme, .dark, context)
                 XCTAssertEqual(tokens.preset, preset, context)
-                // 实心按钮：底色在黑底上可辨；文字用按预设校准的黑白前景。
-                XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryAction, black), 3.0, context)
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(tokens.writerConflictPrimaryActionForeground, tokens.primaryAction),
-                    4.5,
-                    context
-                )
+                // 实心按钮上的黑字与黑色背景都要和按钮填充色形成足够对比。
+                XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryAction, black), 4.5, context)
                 // 描边按钮：强调前景压在 20% 同色软底合成到黑底上。
                 let borderedFill = flatten(tokens.accentText.opacity(0.2), over: black)
                 XCTAssertGreaterThanOrEqual(contrastRatio(tokens.accentText, borderedFill), 4.5, context)
-            }
-        }
-    }
-
-    func testWriterConflictCardStaysReadableInEveryPreset() {
-        let store = ThemeStore(defaults: defaults)
-        for preset in ThemePreset.allCases {
-            store.preset = preset
-            for scheme in [ColorScheme.light, .dark] {
-                store.mode = scheme == .light ? .light : .dark
-                let tokens = store.tokens(for: scheme)
-                let context = "\(preset.rawValue) \(scheme)"
-                let surface = tokens.elevatedSurface
-
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(flatten(tokens.primaryText, over: surface), surface),
-                    4.5,
-                    "\(context) title"
-                )
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(flatten(tokens.writerConflictBodyText, over: surface), surface),
-                    4.5,
-                    "\(context) body"
-                )
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(flatten(tokens.writerConflictWarningIcon, over: surface), surface),
-                    3.0,
-                    "\(context) lock icon"
-                )
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(flatten(tokens.writerConflictErrorText, over: surface), surface),
-                    4.5,
-                    "\(context) inline error"
-                )
-                let actionFill = flatten(tokens.primaryAction, over: surface)
-                XCTAssertGreaterThanOrEqual(
-                    contrastRatio(
-                        flatten(tokens.writerConflictPrimaryActionForeground, over: actionFill),
-                        actionFill
-                    ),
-                    4.5,
-                    "\(context) primary action"
-                )
             }
         }
     }

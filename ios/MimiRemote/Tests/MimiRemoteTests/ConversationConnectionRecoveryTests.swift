@@ -265,7 +265,7 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(appStore.requiresRePairing)
     }
 
-    func testActiveWriterConflictStopsReconnectAndShowsSharedSetupGuidance() async throws {
+    func testActiveWriterConflictStopsReconnectWithoutShowingAnError() async throws {
         let project = makeProject(id: "proj_active_writer_conflict")
         let running = makeSession(
             id: "sess_active_writer_conflict",
@@ -309,7 +309,7 @@ extension ConversationDataFlowTests {
             store.errorMessage,
             L10n.text("ui.codex_active_writer_conflict")
         )
-        XCTAssertFalse(store.errorMessage?.contains("-32600") == true)
+        XCTAssertNil(store.visibleConversationError)
         XCTAssertTrue(store.selectedSessionHasActiveWriterConflict)
         XCTAssertFalse(store.canSendInSelectedSession)
         XCTAssertEqual(store.sessionsByID[running.id]?.writerHeldElsewhere, true, "明确的拒绝要立刻反映到会话行")
@@ -344,7 +344,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.sessionsByID[running.id]?.writerHeldElsewhere, false, "取得 writer 后不能继续显示占用")
     }
 
-    func testActiveWriterSendFailureShowsDesktopSyncGuidance() async throws {
+    func testActiveWriterSendFailureSwitchesToDesktopWithoutSetupGuidance() async throws {
         let project = makeProject(id: "proj_active_writer_send_failure")
         let running = makeSession(
             id: "sess_active_writer_send_failure",
@@ -387,7 +387,7 @@ extension ConversationDataFlowTests {
             store.errorMessage,
             L10n.text("ui.codex_active_writer_conflict")
         )
-        XCTAssertFalse(store.errorMessage?.contains("-32600") == true)
+        XCTAssertNil(store.visibleConversationError)
         XCTAssertTrue(store.selectedSessionHasActiveWriterConflict)
         XCTAssertFalse(store.canSendInSelectedSession)
     }

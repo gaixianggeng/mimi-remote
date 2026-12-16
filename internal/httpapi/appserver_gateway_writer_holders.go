@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/gaixianggeng/mimi-remote/internal/codexhistory"
 )
 
 // gatewayWriterHeldElsewhereField 是网关附加在 Codex 会话上的展示字段：共享 App Server 没有
 // 加载这条会话，但它的 writer 锁被电脑上另一个 Codex 进程（通常是普通 Desktop “This Mac”）
 // 持有。它只说明占用，不代表正在运行，也不参与授权；能否写入仍以 thread/resume 的结果为准。
 const gatewayWriterHeldElsewhereField = "writerHeldElsewhere"
+const gatewayDesktopSettingsField = "mimiLastDesktopSettings"
 
 type gatewayWriterLockInspector interface {
 	HeldThreads(threadIDs []string) (held map[string]struct{}, known bool)
@@ -181,6 +184,7 @@ func (p *appServerGatewayPolicy) observeCodexThreadReadWriterHolder(payload []by
 
 	// 清除任何不可信的上游同名字段，保证 Codex 外部占用字段只由本网关生成。
 	delete(thread, gatewayWriterHeldElsewhereField)
+	delete(thread, gatewayDesktopSettingsField)
 	delete(thread, gatewayExternalActivityField)
 	delete(thread, gatewayTranscriptRevisionField)
 	delete(thread, gatewayTranscriptUpdatedAtField)
@@ -195,6 +199,18 @@ func (p *appServerGatewayPolicy) observeCodexThreadReadWriterHolder(payload []by
 		held, known := p.router.codexWriterLocks.HeldThreads([]string{threadID})
 		if _, isHeld := held[threadID]; isHeld {
 			thread[gatewayWriterHeldElsewhereField] = json.RawMessage("true")
+			// Only after the gateway has validated this thread/read and its project scope.
+			if source, ok := p.router.codexWriterLocks.(gatewayWriterLockInspectorWithHome); ok && threadID == fallbackThreadID {
+				var cwd string
+				if json.Unmarshal(thread["cwd"], &cwd) == nil {
+					saved := codexhistory.LookupDesktopSettings(source.CodexHome(), threadID, cwd)
+					if saved != (codexhistory.DesktopSettings{}) {
+						if data, err := json.Marshal(saved); err == nil {
+							thread[gatewayDesktopSettingsField] = data
+						}
+					}
+				}
+			}
 			var pathHint string
 			if rawPath, ok := thread["path"]; ok {
 				_ = json.Unmarshal(rawPath, &pathHint)

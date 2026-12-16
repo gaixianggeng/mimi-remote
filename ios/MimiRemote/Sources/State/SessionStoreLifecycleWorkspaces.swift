@@ -1204,25 +1204,12 @@ extension SessionStore {
     }
 
     @discardableResult
-    func duplicateSessionInCurrentWorkspace(
-        _ session: AgentSession,
-        lastTurnID: TurnID? = nil,
-        allowActiveWriterConflict: Bool = false
-    ) async -> Bool {
+    func duplicateSessionInCurrentWorkspace(_ session: AgentSession) async -> Bool {
         guard supportsCodexThreadManagement(session) else {
             setStatusMessage(L10n.text("ui.the_current_running_channel_does_not_support_manual"))
             return false
         }
-        if session.isRunning {
-            guard allowActiveWriterConflict,
-                  hasActiveWriterConflict(sessionID: session.id),
-                  lastTurnID != nil
-            else {
-                setStatusMessage(L10n.text("ui.please_wait_for_the_current_turn_to_complete"))
-                return false
-            }
-        }
-        guard !allowActiveWriterConflict || hasActiveWriterConflict(sessionID: session.id) else {
+        guard !session.isRunning else {
             setStatusMessage(L10n.text("ui.please_wait_for_the_current_turn_to_complete"))
             return false
         }
@@ -1231,12 +1218,8 @@ extension SessionStore {
         }
 
         let hostScope = appStore.activeHostScope
-        let sourceConflictLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
         let duplicateIntent = reserveSelectionIntent()
         duplicatingSessionIDs.insert(session.id)
-        if allowActiveWriterConflict {
-            writerConflictForkErrorByLease.removeValue(forKey: sourceConflictLease)
-        }
         defer {
             // 切换 Host 会清空当前页面的操作锁。旧 Host 的异步返回不能再删除
             // 新 Host 上同名 Session 的复制锁，否则会放行重复 fork。
@@ -1255,8 +1238,7 @@ extension SessionStore {
             let forked = try await client.forkSession(
                 threadID: sourceThreadID,
                 workspace: workspace,
-                reason: .duplicate,
-                lastTurnID: lastTurnID
+                reason: .duplicate
             )
             guard appStore.activeHostScope == hostScope else { return false }
 
@@ -1313,24 +1295,10 @@ extension SessionStore {
                     break
                 }
             }
-            if allowActiveWriterConflict {
-                // 新会话已经选中，但 source 的 writer lease 仍必须保留；用户返回 source 时
-                // 会重新读取安全分叉边界，而不是把复制误当成接管成功。
-                writerConflictForkAvailabilityByLease.removeValue(forKey: sourceConflictLease)
-                writerConflictForkErrorByLease.removeValue(forKey: sourceConflictLease)
-            }
             return true
         } catch {
             guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
-            if allowActiveWriterConflict {
-                // 失败留在原会话卡片，沿用 App 的可读错误说明。
-                writerConflictForkErrorByLease[sourceConflictLease] = L10n.format(
-                    "ui.duplicate_session_failed_value",
-                    UserFacingError(error).message
-                )
-            } else {
-                reportOperationFailure(error) { L10n.format("ui.duplicate_session_failed_value", $0) }
-            }
+            reportOperationFailure(error) { L10n.format("ui.duplicate_session_failed_value", $0) }
             return false
         }
     }

@@ -216,6 +216,12 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/NewSessionBufferedReplyTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSessionStoreConsumesDirectAppServerEventsWithoutMobileProtocolConversion \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedLocalOpeningIdleThreadResumesToValidateWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDesktopQueueSendsTextOnceWhileAnotherProcessOwnsWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterYieldsOnceAndConfirmsDesktopBeforeSwitchingToQueue \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRapidSendWaitsForUnsubscribeThenResumesOnce \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRetriesFailedReleaseAndResumesBeforeCompaction \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRebindsWhenSharedBackendBecomesActive \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRecoversWhenListUpdatesBeforeObservation \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedSSHOpeningIdleThreadResumesToValidateWriter \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testThreadResumeRestoresPlanModeWithoutWritingSharedMode \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedThreadResumeDoesNotPublishCollaborationMode \
@@ -233,7 +239,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testActiveTurnConflictKeepsSessionAndPendingInputAlive \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBootstrapHonorsThreadListRetryAfterBeforeRetrying \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkspaceManualRefreshWaitsOutCooldownAndFetchesFreshPage \
-  -only-testing:MimiRemoteTests/WriterConflictForkStoreTests \
+  -only-testing:MimiRemoteTests/DesktopQueueStoreTests \
   -only-testing:MimiRemoteTests/ForkOnWriterConflictProtocolTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSteerTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStartTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
@@ -421,14 +427,14 @@ if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
 fi
 
 if [[ "$test_status" -eq 0 ]]; then
-  echo "==> iOS writer conflict shared guide UI regressions"
+  echo "==> iOS desktop queue UI regressions"
   SCHEME=MimiRemotePhysicalUITests bash "$ROOT_DIR/scripts/ios-dev.sh" test \
     -quiet \
     -resultBundlePath "$ui_result_bundle" \
     -collect-test-diagnostics never \
     -testLanguage zh-Hans \
     -testRegion CN \
-    -only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests || test_status=$?
+    -only-testing:MimiRemoteUITests/DesktopQueueUITests || test_status=$?
 
   if [[ "$test_status" -ne 0 && -d "$ui_result_bundle" ]]; then
     xcrun xcresulttool get test-results summary --path "$ui_result_bundle" || true

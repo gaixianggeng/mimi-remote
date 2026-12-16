@@ -474,6 +474,9 @@ final class ThreadSearchResponseGate {
 }
 
 final class MockSessionStoreClient: SessionStoreAPIClient {
+    var desktopQueueClient: (any DesktopQueueClient)?
+    func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { desktopQueueClient }
+
     private let requestLogLock = NSLock()
     private var requestedProjectIDsStorage: [String?] = []
     private var requestedWorkspaceIDsStorage: [String] = []

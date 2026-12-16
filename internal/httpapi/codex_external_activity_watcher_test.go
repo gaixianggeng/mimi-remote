@@ -627,3 +627,34 @@ func jsonString(value string) string {
 	encoded, _ := json.Marshal(value)
 	return string(encoded)
 }
+
+func TestDesktopSettingsOnlyAnnotateMatchingExternalThreadReads(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(home, "state_5.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, sandbox_policy TEXT, approval_mode TEXT, model TEXT);
+        INSERT INTO threads VALUES('desktop',?,'{"type":"workspace-write","writable_roots":["omit-this"]}','on-request','test-model');`, cwd); err != nil {
+		t.Fatal(err)
+	}
+	locks := &mutableStubWriterLocks{codexHome: home, held: map[string]struct{}{"desktop": {}}, known: true}
+	policy := newAppServerGatewayPolicy(&Router{codexWriterLocks: locks}, "codex")
+	for _, tc := range []struct {
+		status, cwd, id string
+		ok              bool
+	}{
+		{"notLoaded", cwd, "desktop", true},
+		{"notLoaded", t.TempDir(), "desktop", false},
+		{"notLoaded", cwd, "other", false},
+		{"idle", cwd, "desktop", false},
+	} {
+		payload := []byte(`{"id":1,"result":{"thread":{"id":"desktop","cwd":` + jsonString(tc.cwd) + `,"status":{"type":"` + tc.status + `"},"mimiLastDesktopSettings":{"access":"spoof"}}}}`)
+		got := string(policy.observeCodexThreadReadWriterHolder(payload, tc.id))
+		if strings.Contains(got, "spoof") || strings.Contains(got, "omit-this") || strings.Contains(got, gatewayDesktopSettingsField) != tc.ok || strings.Contains(got, "workspaceWrite") != tc.ok {
+			t.Errorf("unexpected settings for %v: %s", tc, got)
+		}
+	}
+}
