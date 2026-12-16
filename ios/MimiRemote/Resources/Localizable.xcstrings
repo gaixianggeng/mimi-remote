@@ -7857,6 +7857,23 @@
         }
       }
     },
+    "ui.computer_version": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer version"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端版本"
+          }
+        }
+      }
+    },
     "ui.computer_waiting_input_message": {
       "extractionState": "manual",
       "localizations": {

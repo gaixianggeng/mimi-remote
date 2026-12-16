@@ -5,6 +5,23 @@ import XCTest
 /// 会话通道连上就是「已连接」，首页线路行只写直连/中转和延迟。
 @MainActor
 final class ConnectionStatusReconciliationTests: XCTestCase {
+    func testComputerVersionOnlyDisplaysMatchingHostAndNonemptyVersion() {
+        let profile = ConnectionProfile(
+            id: "mac", displayName: "Mac", endpoint: "http://localhost:8787",
+            lastSuccessfulAt: nil, installationID: "host-a"
+        )
+        func displayed(_ version: String, host: String?) -> String? {
+            ComputerVersionRow.displayVersion(
+                VersionResponse(name: "agentd", version: version, installationID: host), for: profile
+            )
+        }
+
+        XCTAssertEqual(displayed(" 1.1.20+mac.53 ", host: "HOST-A"), "1.1.20+mac.53")
+        XCTAssertNil(displayed("1.1.19", host: "host-b"))
+        XCTAssertNil(displayed("1.1.19", host: nil))
+        XCTAssertNil(displayed("  ", host: "host-a"))
+    }
+
     func testDeviceStatusTracksStartupAndForegroundWithoutADeadline() throws {
         let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

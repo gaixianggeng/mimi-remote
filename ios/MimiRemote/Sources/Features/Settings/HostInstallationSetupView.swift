@@ -444,6 +444,39 @@ struct ConnectionRowLabel: View {
     }
 }
 
+struct ComputerVersionRow: View {
+    @EnvironmentObject private var appStore: AppStore
+    let profile: ConnectionProfile
+    @State private var version: String?
+
+    var body: some View {
+        let scope = ConnectionProbeScope(appStore)
+        ConnectionRowLabel(
+            title: L10n.text("ui.computer_version"),
+            value: version ?? "—",
+            systemImage: "info.circle"
+        )
+        .accessibilityIdentifier("settings.connection.computerVersion")
+        .task(id: scope) {
+            // 电脑升级后可能沿用原连接，每次打开设备页都读取正在运行的版本。
+            version = nil
+            guard scope.canVerify(appStore), scope.host.profileID == profile.id,
+                  let response = try? await appStore.client().version(timeout: 3),
+                  !Task.isCancelled, scope.canVerify(appStore) else { return }
+            version = Self.displayVersion(response, for: profile)
+        }
+    }
+
+    @MainActor
+    static func displayVersion(_ response: VersionResponse, for profile: ConnectionProfile) -> String? {
+        guard (try? AppStore.validateInstallationIdentity(
+            actual: response.installationID, expected: profile.installationID, profileName: profile.displayName
+        )) != nil else { return nil }
+        let value = response.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+}
+
 /// 线路行：设备首页与连接方式页共用同一个组件，展示上一次探测并原地刷新。
 /// 与导航行同一套「标题左、值右」布局：放得下就一行 52pt，大字号或窄窗口才折成两行。
 /// 刷新中只把 ↻ 换成 spinner，旧值保留不清空。

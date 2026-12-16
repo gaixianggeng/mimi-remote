@@ -481,6 +481,11 @@ struct InitialConnectionSettingsSections: View {
 
             connectionDiagnosisRow(displayErrorDiagnosis, tokens: tokens)
 
+            if devicePresentation.status.isConnected {
+                ComputerVersionRow(profile: item.profile)
+                    .id(appStore.activeHostScope)
+                    .settingsStandardListRow()
+            }
             routeStatusRow(tokens: tokens)
             connectionMethodRows(tokens: tokens)
 
