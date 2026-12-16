@@ -377,6 +377,12 @@ extension SessionStore {
         return tracker
     }
 
+    func refreshDesktopQueueHistory(for lease: HostSessionLease) {
+        guard desktopQueueLease == lease else { return }
+        _ = ensureExternalLiveSyncTracker(sessionID: lease.sessionID, hostScope: lease.hostScope)
+        requestEventDrivenExternalSync(sessionID: lease.sessionID, targetRevision: nil)
+    }
+
     private func requestEventDrivenExternalSync(
         sessionID: SessionID,
         targetRevision: String?
@@ -1003,6 +1009,7 @@ extension SessionStore {
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
         )
+        reconcileDesktopQueueHistory(for: HostSessionLease(hostScope: hostScope, sessionID: sessionID))
         return ExternalTurnFetchOutcome(
             didMutate: didMutate,
             latestTurnID: latestTurnID,

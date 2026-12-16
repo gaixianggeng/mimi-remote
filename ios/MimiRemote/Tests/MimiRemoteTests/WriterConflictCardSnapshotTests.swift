@@ -14,6 +14,26 @@ final class WriterConflictCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    func testDesktopQueueInputAndPendingMessage() {
+        let theme = ThemeStore(defaults: UserDefaults(suiteName: "DesktopQueueSnapshot")!)
+        theme.mode = .light
+        let view = VStack(spacing: 12) {
+            DesktopQueueComposer(
+                state: DesktopQueueState(available: true, text: "继续上一步"),
+                onEdit: { _ in }, onSend: {}, onCheck: {}
+            ) { EmptyView() }
+            DesktopQueueComposer(
+                state: DesktopQueueState(available: true, text: "继续上一步", pendingID: "pending", delivery: .queued),
+                onEdit: { _ in }, onSend: {}, onCheck: {}
+            ) { EmptyView() }
+        }
+        .environmentObject(theme)
+        .environment(\.colorScheme, .light)
+        .padding(12)
+        .background(theme.tokens(for: .light).background)
+        assertSnapshot(of: view, as: .image(precision: 0.98, layout: .fixed(width: 320, height: 254)))
+    }
+
     func testIdleConflictCardWideLight() {
         assertSnapshot(
             of: makeCard(

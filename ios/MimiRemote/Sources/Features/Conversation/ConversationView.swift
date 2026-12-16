@@ -126,31 +126,33 @@ struct ConversationView: View {
                     Spacer(minLength: 0)
                     Group {
                         if sessionStore.selectedSessionShowsWriterConflictCard {
-                            WriterConflictCard(
-                                sourceIsRunning: sessionStore.selectedSession?.isRunning == true,
-                                availability: sessionStore.selectedWriterConflictForkAvailability,
-                                errorMessage: sessionStore.selectedWriterConflictForkErrorMessage,
-                                isDuplicating: sessionStore.isDuplicatingSelectedWriterConflictSession,
-                                isRetrying: sessionStore.isRetryingSelectedWriterConflict,
-                                hostPlatform: sessionStore.activeHostPlatform,
-                                onFork: {
-                                    Task { await sessionStore.duplicateSelectedWriterConflictSession() }
-                                },
-                                onRecheck: {
-                                    Task {
-                                        await sessionStore.prepareSelectedWriterConflictForkAvailability(
-                                            force: true
-                                        )
+                            DesktopQueueContainer {
+                                WriterConflictCard(
+                                    sourceIsRunning: sessionStore.selectedSession?.isRunning == true,
+                                    availability: sessionStore.selectedWriterConflictForkAvailability,
+                                    errorMessage: sessionStore.selectedWriterConflictForkErrorMessage,
+                                    isDuplicating: sessionStore.isDuplicatingSelectedWriterConflictSession,
+                                    isRetrying: sessionStore.isRetryingSelectedWriterConflict,
+                                    hostPlatform: sessionStore.activeHostPlatform,
+                                    onFork: {
+                                        Task { await sessionStore.duplicateSelectedWriterConflictSession() }
+                                    },
+                                    onRecheck: {
+                                        Task {
+                                            await sessionStore.prepareSelectedWriterConflictForkAvailability(
+                                                force: true
+                                            )
+                                        }
+                                    },
+                                    onRetry: {
+                                        Task { await sessionStore.retrySelectedSessionWriterAccess() }
+                                    },
+                                    onOpenSharedGuide: {
+                                        writerConflictSharedGuideOriginLease = sessionStore.selectedWriterConflictLease
+                                        showingWriterConflictSharedGuide = true
                                     }
-                                },
-                                onRetry: {
-                                    Task { await sessionStore.retrySelectedSessionWriterAccess() }
-                                },
-                                onOpenSharedGuide: {
-                                    writerConflictSharedGuideOriginLease = sessionStore.selectedWriterConflictLease
-                                    showingWriterConflictSharedGuide = true
-                                }
-                            )
+                                )
+                            }
                             .task(id: sessionStore.selectedWriterConflictForkPreparationID) {
                                 await sessionStore.prepareSelectedWriterConflictForkAvailability()
                             }

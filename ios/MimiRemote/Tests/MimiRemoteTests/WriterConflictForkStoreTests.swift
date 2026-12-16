@@ -5,6 +5,94 @@ import XCTest
 
 @MainActor
 final class WriterConflictForkStoreTests: XCTestCase {
+    func testDesktopQueueRequiresWriterConflictAndWaitsForMatchingHistory() async throws {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "test-token"
+        XCTAssertNil(store.desktopQueueLease)
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        XCTAssertEqual(store.desktopQueueLease, lease)
+        await store.prepareDesktopQueue(for: lease)
+        store.updateDesktopText("hello", for: lease)
+        await store.sendDesktopText(for: lease)
+        await store.sendDesktopText(for: lease)
+        XCTAssertEqual(queue.writes, ["hello"])
+        let id = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        XCTAssertEqual(store.desktopQueues[lease]?.delivery, .unconfirmed)
+        await store.checkDesktopQueue(for: lease, id: id)
+        XCTAssertEqual(store.desktopQueues[lease]?.delivery, .queued)
+        XCTAssertEqual(queue.writes.count, 1)
+        func receive(_ clientID: String) {
+            _ = store.conversationStore.mergeExternalLiveTurnSnapshot([
+                CodexHistoryMessage(role: "user", content: "hello", createdAt: Date(), clientMessageID: clientID, turnID: clientID)
+            ], sessionID: lease.sessionID)
+            store.reconcileDesktopQueueHistory(for: lease)
+        }
+        receive("different")
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, id)
+        receive(id)
+        XCTAssertNil(store.desktopQueues[lease]?.pendingID)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "")
+        XCTAssertTrue(store.hasActiveWriterConflict(sessionID: lease.sessionID))
+    }
+
+    func testDesktopQueueClearsOnlyAfterExplicitCheckOrMatchingServerItem() async throws {
+        let fixture = makeFixture(sourceStatus: "running")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "test-token"
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        await store.prepareDesktopQueue(for: lease)
+        store.updateDesktopText("first", for: lease)
+        await store.sendDesktopText(for: lease)
+        let firstID = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        store.dismissUnconfirmedDesktopText(for: lease, id: "stale")
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, firstID)
+        store.dismissUnconfirmedDesktopText(for: lease, id: firstID)
+        XCTAssertNil(store.desktopQueues[lease]?.pendingID)
+        queue.response = .queued
+        store.updateDesktopText("second", for: lease)
+        await store.sendDesktopText(for: lease)
+        let secondID = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        store.dismissUnconfirmedDesktopText(for: lease, id: secondID)
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, secondID)
+        queue.checked = .started
+        let waiting = await store.checkDesktopQueue(for: lease, id: secondID)
+        XCTAssertFalse(waiting)
+        XCTAssertNil(store.desktopQueues[lease]?.pendingID)
+        XCTAssertEqual(queue.writes, ["first", "second"])
+        store.stopAllExternalLiveSync()
+    }
+
+    func testDesktopQueuePreservesRejectedDraftOnReleaseAndDoesNotSendToNewSelection() async {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        queue.response = .rejected
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "test-token"
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        await store.prepareDesktopQueue(for: lease)
+        store.updateDesktopText("new", for: lease)
+        store.selectedSessionID = nil
+        await store.sendDesktopText(for: lease)
+        XCTAssertTrue(queue.writes.isEmpty)
+        store.selectedSessionID = lease.sessionID
+        await store.sendDesktopText(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.delivery, .rejected)
+        let scope = ComposerDraftScopeKey.session(lease.sessionID)
+        store.appendComposerDraftText("original", to: scope)
+        store.setActiveWriterConflict(false, sessionID: lease.sessionID)
+        XCTAssertEqual(store.composerDraft(for: scope).text, "original\n\nnew")
+        XCTAssertNil(store.desktopQueues[lease])
+    }
+
     func testIdleWriterConflictForksLatestStateAndKeepsSourceLock() async {
         let fixture = makeFixture(sourceStatus: "history")
         fixture.store.setErrorMessage(
@@ -1593,4 +1681,16 @@ private final class WriterConflictWorkspaceResolveGate: @unchecked Sendable {
         }
         continuation?.resume(returning: workspace)
     }
+}
+
+private final class TestDesktopQueue: DesktopQueueClient {
+    var writes: [String] = []
+    var response = DesktopQueueDelivery.unconfirmed
+    var checked = DesktopQueueDelivery.queued
+    func probeDesktopQueue(sessionID: SessionID) async throws {}
+    func enqueueDesktopText(sessionID: SessionID, text: String, id: ClientMessageID) async -> DesktopQueueDelivery {
+        writes.append(text)
+        return response
+    }
+    func desktopDelivery(sessionID: SessionID, id: ClientMessageID) async throws -> DesktopQueueDelivery { checked }
 }

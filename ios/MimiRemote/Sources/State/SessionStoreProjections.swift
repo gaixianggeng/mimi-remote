@@ -293,6 +293,7 @@ extension SessionStore {
             writerConflictForkPreparationRevision &+= 1
         } else {
             activeWriterConflictLeases.remove(lease)
+            releaseDesktopQueue(for: lease)
             writerConflictForkAvailabilityByLease.removeValue(forKey: lease)
             writerConflictForkErrorByLease.removeValue(forKey: lease)
             writerConflictForkPreparationRevision &+= 1

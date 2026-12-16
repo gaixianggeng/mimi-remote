@@ -2838,6 +2838,7 @@ extension SessionStore {
         }
         // endpoint 切换后 session/project ID 可能重复；旧 Mac 的草稿不能恢复到新连接。
         clearFileUploadsForConnectionChange()
+        desktopQueues.removeAll()
         composerDraftCache.removeAll()
         invalidateNativePromptSuggestion()
         composerModelSelectionCache.removeAll()

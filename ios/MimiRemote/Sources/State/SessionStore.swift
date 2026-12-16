@@ -265,6 +265,7 @@ final class SessionStore: ObservableObject {
     @Published var sessionControlStateByID: [SessionID: SessionControlState] = [:]
     /// 仅记录 App Server 明确返回的单 writer 冲突。不能从 thread/list 的 idle/notLoaded
     /// 推断写权限，否则只读打开历史也会被误判为可写或被另一端占用。
+    @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
     @Published var activeWriterConflictLeases: Set<HostSessionLease> = []
     @Published var queuedRunningTurnsBySessionID: [SessionID: [QueuedTurnEntry]] = [:]
     /// 同一 Session 可连续提交多次权限变更；必须按提交顺序逐条等待精确 turn/started。

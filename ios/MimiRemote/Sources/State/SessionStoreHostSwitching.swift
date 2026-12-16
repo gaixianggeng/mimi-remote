@@ -134,6 +134,7 @@ extension SessionStore {
         networkSuspendedSessionID = nil
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
+        desktopQueues.removeAll()
         clearAllWriterConflictForkState()
         if clearData {
             stopNativeHarnessHostEvents()

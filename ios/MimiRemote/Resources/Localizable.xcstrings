@@ -11757,6 +11757,198 @@
         }
       }
     },
+    "ui.desktop_queue_check": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check delivery status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对发送状态"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked on my computer. Dismiss this notice."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在电脑核对，关闭待确认提示"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex on your computer will use its current settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑上执行，沿用当前会话设置"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More conversation options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多会话操作"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_pending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued. Waiting for your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已排队，等待电脑执行"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Codex on your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续对话，仅支持文字"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_rejected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message not sent. Check the connection and permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未发送，请检查连接和会话权限。"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_send": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to this conversation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送到原会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_sending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending to your computer…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在发送到电脑…"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_started": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Started on your computer. Syncing messages…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑已开始执行，正在同步消息…"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_uncertain": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery unconfirmed. Check your computer before sending again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送结果待确认，请先在电脑上核对，避免重复发送。"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This version of Codex does not support the queue. Open more options to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 Codex 版本不支持排队，请打开更多会话操作。"
+          }
+        }
+      }
+    },
     "ui.desktop_worktree_notice": {
       "localizations": {
         "en": {

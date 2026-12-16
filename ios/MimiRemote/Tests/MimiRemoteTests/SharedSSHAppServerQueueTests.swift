@@ -286,11 +286,17 @@ extension ConversationDataFlowTests {
         try await assertOpeningIdleThreadValidatesWriter(transportName: "ssh")
     }
 
+    func testDesktopQueueSendsTextOnceWhileAnotherProcessOwnsWriter() async throws {
+        try await assertOpeningIdleThreadValidatesWriter(transportName: "local", exerciseDesktopQueue: true)
+    }
+
     func testSharedLocalOpeningIdleThreadResumesToValidateWriter() async throws {
         try await assertOpeningIdleThreadValidatesWriter(transportName: "local")
     }
 
-    private func assertOpeningIdleThreadValidatesWriter(transportName: String) async throws {
+    private func assertOpeningIdleThreadValidatesWriter(
+        transportName: String, exerciseDesktopQueue: Bool = false
+    ) async throws {
         let project = AgentProject(id: "shared-open", name: "Shared Open", path: "/tmp/shared-open")
         let transport = FakeCodexAppServerTransport()
         let runtime = CodexAppServerSessionRuntime(
@@ -339,6 +345,40 @@ extension ConversationDataFlowTests {
         }
         XCTAssertTrue(SessionStore.isCodexActiveWriterConflict(failureMessage))
         XCTAssertFalse(statuses.contains(.connected), "writer 冲突确认前不能把 Composer 误判为可发送")
+        guard exerciseDesktopQueue else { return }
+        let threadID = "thread-shared-open"
+        let baseline = await transport.sentMessages().count
+        let probe = Task { try await runtime.probeDesktopQueue(sessionID: threadID) }
+        let list = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list")
+        transportResponse(transport, id: list.id, result: #"{"data":[]}"#)
+        try await probe.value
+
+        let write = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile") }
+        let refresh = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: baseline)
+        XCTAssertEqual(refresh.params?["includeTurns"]?.boolValue, false)
+        transportResponse(transport, id: refresh.id, result: sharedIdleThreadJSON(id: threadID, cwd: project.path))
+        let add = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add")
+        let params = try XCTUnwrap(add.params?.objectValue)
+        XCTAssertEqual(Set(params.keys), ["threadId", "input", "clientUserMessageId"])
+        XCTAssertEqual(params["threadId"]?.stringValue, threadID)
+        XCTAssertEqual(params["clientUserMessageId"]?.stringValue, "mobile")
+        XCTAssertEqual(params["input"]?.arrayValue?.first?["text"]?.stringValue, "hello")
+        let duplicate = await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile")
+        XCTAssertEqual(duplicate, .rejected)
+        // 不匹配的回执不能当作失败，更不能再次提交。
+        transportResponse(transport, id: add.id, result: #"{"queuedSubmission":{"id":"q","clientUserMessageId":"other"}}"#)
+        let result = await write.value
+        XCTAssertEqual(result, .unconfirmed)
+        let offset = await transport.sentMessages().count
+        let check = Task { try await runtime.desktopDelivery(sessionID: threadID, id: "mobile") }
+        let checkList = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list", after: offset)
+        transportResponse(transport, id: checkList.id, result: #"{"data":[]}"#)
+        let items = try await waitForFakeAppServerRequest(transport, method: "thread/items/list", after: offset)
+        transportResponse(transport, id: items.id, result: #"{"data":[{"turnId":"t","item":{"type":"userMessage","clientId":"mobile"}}]}"#)
+        let status = try await check.value
+        XCTAssertEqual(status, .started)
+        let methods = await transport.sentMessages().dropFirst(baseline).compactMap { try? decodeAppServerRequest($0).method }
+        XCTAssertEqual(methods, ["thread/queue/list", "thread/read", "thread/queue/add", "thread/queue/list", "thread/items/list"])
     }
 
     func testSharedSSHResumeActiveThreadQueuesFirstPromptWithoutTurnStart() async throws {
