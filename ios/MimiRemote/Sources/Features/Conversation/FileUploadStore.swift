@@ -9,6 +9,7 @@ struct FileUploadResponse: Decodable, Hashable {
     let createdAt: Date
     let expiresAt: Date
     let downloadPath: String
+    let previewText: String?
 
     enum CodingKeys: String, CodingKey {
         case uploadID = "upload_id"
@@ -19,6 +20,33 @@ struct FileUploadResponse: Decodable, Hashable {
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case downloadPath = "download_path"
+        case previewText = "preview_text"
+    }
+
+    func attachment(for file: PreparedFileUpload) throws -> UploadedFileAttachment {
+        let text: String
+        if file.needsHostPreview {
+            guard name == file.name, size == file.size, contentType == file.contentType,
+                  let previewText, !previewText.isEmpty,
+                  previewText.utf8.count <= FileAttachmentPreparer.maximumExtractedTextBytes else {
+                throw FileAttachmentPreparationError.unsupported
+            }
+            text = previewText
+        } else {
+            text = file.extractedText
+        }
+        return UploadedFileAttachment(
+            uploadID: uploadID,
+            name: name,
+            contentType: contentType,
+            size: size,
+            sha256: sha256,
+            downloadPath: downloadPath,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            extractedText: text,
+            pageImageDataURLs: file.pageImageDataURLs
+        )
     }
 }
 
@@ -255,18 +283,7 @@ final class FileUploadStore: ObservableObject {
             guard ownsAttempt(id: id, attemptID: attemptID) else {
                 return
             }
-            let attachment = UploadedFileAttachment(
-                uploadID: response.uploadID,
-                name: response.name,
-                contentType: response.contentType,
-                size: response.size,
-                sha256: response.sha256,
-                downloadPath: response.downloadPath,
-                createdAt: response.createdAt,
-                expiresAt: response.expiresAt,
-                extractedText: prepared.extractedText,
-                pageImageDataURLs: prepared.pageImageDataURLs
-            )
+            let attachment = try response.attachment(for: prepared)
             context.completion(attachment, context.targetScope)
             prepared.removeStagingFiles()
             contexts.removeValue(forKey: id)
@@ -286,8 +303,6 @@ final class FileUploadStore: ObservableObject {
             updateJob(id: id) {
                 $0.phase = .failed
                 $0.errorMessage = failure.message
-                // 用户主动选择的 URL 在本次编辑期间仍然有效，预处理与网络失败都允许原地重试；
-                // 文件本身被电脑端拒收时，原样重试只会再失败一次。
                 $0.canRetry = failure.canRetry
             }
         }
@@ -296,6 +311,12 @@ final class FileUploadStore: ObservableObject {
     /// 电脑端对文件本身的拒收（过大、类型不支持或内容无效）要告诉用户换文件，
     /// 不能落到「请检查后重试」的通用分类。
     static func uploadFailure(for error: Error) -> (message: String, canRetry: Bool) {
+        if let failure = error as? FileAttachmentPreparationError {
+            return (failure.localizedDescription, failure == .unreadable)
+        }
+        if let failure = error as? ImageAttachmentEncodingError {
+            return (failure.localizedDescription, false)
+        }
         if case AgentAPIError.server(let status, _) = error {
             switch status {
             case 413:

@@ -704,9 +704,8 @@ extension SessionStore {
                 let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
                     ? confirmedGlobalIDs.contains(item.id)
                     : item.projectID == workspace.id
-                guard isListableSession(item),
-                      Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime,
-                      belongsToWorkspace
+                guard belongsToWorkspace, isListableSession(item),
+                      Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime
                 else {
                     return nil
                 }
@@ -820,12 +819,13 @@ extension SessionStore {
             var seen: Set<CanonicalSessionKey> = []
             var combined: [AgentSession] = []
             for item in sessions {
+                // 其他目录的普通会话无需规范化运行时。受控全局会话仍以各通道的目录确认为准。
+                let isControlled = controlledGlobalSessionIDs.contains(item.id)
+                guard isControlled || item.projectID == workspace.id else { continue }
                 let runtime = Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
                 guard normalizedProviders.contains(runtime) else { continue }
-                let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
-                    ? (confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true)
-                    : item.projectID == workspace.id
-                guard belongsToWorkspace, isListableSession(item) else { continue }
+                guard !isControlled || confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true,
+                      isListableSession(item) else { continue }
                 let key = CanonicalSessionKey(
                     hostScope: hostScope,
                     runtimeProvider: runtime,

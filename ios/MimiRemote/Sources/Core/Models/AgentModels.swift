@@ -1167,7 +1167,14 @@ enum ConversationImageItemProjection {
             source = result.flatMap(supportedImageSource) ?? firstNonEmptyPath(in: item, keys: ["savedPath", "saved_path"])
         case "imageView":
             title = L10n.text("ui.screenshot")
-            source = firstNonEmptyPath(in: item, keys: ["path"])
+            let path = firstNonEmptyPath(in: item, keys: ["path"])
+            if let media = item["historyMediaUrl"]?.stringValue, media.hasPrefix("agentd-history-media://") {
+                // 片段仅供客户端在短期缓存失效时回退，不能拼进历史媒体的请求 ID。
+                let fallback = path?.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+                source = media + (fallback.map { "#path=" + $0 } ?? "")
+            } else {
+                source = path
+            }
         default:
             return nil
         }

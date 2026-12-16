@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
@@ -66,6 +67,8 @@ struct WorkspaceDetailTimeBucket: Hashable {
 }
 
 struct WorkspaceDetailGroupingSnapshot {
+    // 缓存命中沿用同一版。跨过 12 小时边界、成员归属或未读变化都会重建快照。
+    let revision = UUID()
     let sections: [SessionFamilySection<WorkspaceSessionGroup>]
     let sectionCountsByGroup: [WorkspaceSessionGroup: Int]
     let identityFallback: SessionIndexRowIdentityFallback
@@ -285,6 +288,47 @@ final class WorkspaceDetailGroupingCache {
     }
 }
 
+/// 翻页时父级的选择、请求状态和工具栏可以连续变化。列表只依赖分组、布局与页内状态；
+/// 直接观察 Store，置顶、归档、前台活动与菜单即使不改变分组也会更新。
+private struct WorkspaceSessionSections<Content: View>: View, Equatable {
+    struct Input: Equatable {
+        let revision: UUID
+        let storeID: ObjectIdentifier
+        let host: HostScope
+        let scope: WorkspaceSessionBrowseScope
+        let density: SessionIndexRowDensity
+        let tokens: ThemeTokens
+        let actionFontSize: CGFloat
+        let calendar: Calendar
+        let locale: Locale
+        let timeZone: TimeZone
+        let canLoadMore: Bool
+        let isLoadingMore: Bool
+    }
+
+    @Environment(\.workspaceSessionRowsCovered) private var covered
+    @ObservedObject var store: SessionStore
+    @ObservedObject var appStore: AppStore
+    @ObservedObject var themeStore: ThemeStore
+    let input: Input
+    @ViewBuilder let content: () -> Content
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.input == rhs.input
+    }
+
+    var body: some View {
+        // Store 的独立发布也要遵循详情覆盖时冻结列表、返回时恢复刷新的规则。
+        SessionListRenderBoundary(store: store, scope: input.host, covered: covered, content: content)
+            .equatable()
+    }
+}
+
+private enum WorkspaceSessionListAction {
+    case open(AgentSession)
+    case loadMore
+}
+
 struct WorkspaceDetailView<StatusLine: View>: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -309,6 +353,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     /// 容器有实测值后优先使用，跨过 600pt 阈值才更新。
     @State private var measuredPrefersTableDensity: Bool?
     @State private var groupingCache = WorkspaceDetailGroupingCache()
+    // 复用分组视图时，由外层页面用当前的导航和分页回调处理点击。
+    @State private var listActions = PassthroughSubject<WorkspaceSessionListAction, Never>()
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -408,6 +454,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             if !hasBottomTabBar {
                 newSessionButton(tokens: tokens)
                     .padding(fabInsets)
+            }
+        }
+        .onReceive(listActions) { action in
+            switch action {
+            case .open(let session):
+                onOpenSession(session)
+            case .loadMore:
+                guard !isLoadingMoreSessions else { return }
+                isLoadingMoreSessions = true
+                Task {
+                    await onLoadMoreSessions()
+                    isLoadingMoreSessions = false
+                }
             }
         }
         .sessionActionSheets(
@@ -552,11 +611,28 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 ContentUnavailableView(L10n.text("ui.no_sessions_yet"), systemImage: "bubble.left.and.bubble.right", description: Text(L10n.text("ui.after_a_new_session_is_created_in_this")))
                     .frame(maxWidth: .infinity, minHeight: 150)
             } else {
-                groupedSessionSections(
-                    grouping: grouping,
-                    rowDensity: rowDensity,
-                    tokens: tokens
-                )
+                WorkspaceSessionSections(
+                    store: sessionStore,
+                    appStore: sessionStore.appStore,
+                    themeStore: themeStore,
+                    input: .init(
+                        revision: grouping.revision,
+                        storeID: ObjectIdentifier(sessionStore),
+                        host: sessionStore.appStore.activeHostScope,
+                        scope: browseScope,
+                        density: rowDensity,
+                        tokens: tokens,
+                        actionFontSize: compactActionFontSize,
+                        calendar: calendar,
+                        locale: locale,
+                        timeZone: timeZone,
+                        canLoadMore: canLoadMoreSessions,
+                        isLoadingMore: isLoadingMoreSessions
+                    )
+                ) {
+                    groupedSessionSections(grouping: grouping, rowDensity: rowDensity, tokens: tokens)
+                }
+                .equatable()
             }
         }
     }
@@ -698,7 +774,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
 
             Button {
-                onOpenSession(session)
+                listActions.send(.open(session))
             } label: {
                 // 单运行时筛选时隐藏重复的来源图标，「全部」视图保留每条会话的来源。
                 SessionIndexRow(
@@ -766,12 +842,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
     private func loadMoreButton(tokens: ThemeTokens) -> some View {
         Button {
-            guard !isLoadingMoreSessions else { return }
-            isLoadingMoreSessions = true
-            Task {
-                await onLoadMoreSessions()
-                isLoadingMoreSessions = false
-            }
+            listActions.send(.loadMore)
         } label: {
             HStack(spacing: 7) {
                 if isLoadingMoreSessions {

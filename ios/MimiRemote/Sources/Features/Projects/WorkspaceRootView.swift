@@ -195,6 +195,38 @@ private struct WorkspaceMergedAvailabilityReconcileScope: Equatable {
     let hasNoConfiguredHost: Bool
 }
 
+/// 手势来源只供触感和请求归因回调使用。开始拖动、停稳都无需重建整个分页。
+@MainActor
+private final class WorkspacePagerInteraction {
+    var isUserPaging = false
+    var pendingHapticID: String?
+    var suppressedHapticID: String?
+}
+
+/// 请求放行和撤回只改变下方任务的生命周期，不应使顶栏和已挂载的分页重新布局。
+@MainActor @Observable
+private final class WorkspaceFetchTargets {
+    var selected: String?
+    var prefetch: String?
+
+    init(selected: String?) {
+        self.selected = selected
+    }
+}
+
+/// 在独立的 body 中读取请求目标。目标变化时沿用上次传入的页面，列表仍由各自的数据源驱动。
+private struct WorkspaceRefreshTasks<Page: View, Results: View>: View {
+    let page: Page
+    let attach: (Page) -> Results
+
+    var body: some View { attach(page) }
+}
+
+private struct WorkspaceRuntimeRecheckScope: Equatable {
+    let hostScope: HostScope
+    let enabledRuntimes: [WorkspaceSessionRuntimeChoice]
+}
+
 /// Catalog 没有底层 single-flight；这里只隔离 View 调用的提交权，避免旧请求回写或把取消留成永久 loading。
 struct WorkspaceCatalogLoadCoordinator {
     private(set) var state: WorkspaceCatalogLoadState = .idle
@@ -322,8 +354,7 @@ struct WorkspaceRootView: View {
     @State private var selectedWorkspaceID: String?
     /// D3 = (c)：横滑满足「≥180ms 且 .idle」后才放行首屏请求，邻页预取再晚 300ms；
     /// 点胶囊、首次进入与目录恢复直接放行。
-    @State private var gatedFetchWorkspaceID: String?
-    @State private var gatedPrefetchWorkspaceID: String?
+    @State private var fetchTargets: WorkspaceFetchTargets
     @State private var swipeFetchGateController: WorkspaceSwipeFetchGateController
     @Binding private var browseScope: WorkspaceSessionBrowseScope
     @State private var catalogLoadState: WorkspaceCatalogLoadState = .idle
@@ -343,9 +374,7 @@ struct WorkspaceRootView: View {
     /// 整条胶囊行的容器宽。与 `workspaceStripViewportWidth` 不同，它不受行内控件增减影响，
     /// 因此可以安全地用来决定要不要把 Runtime 筛选器并进这一行。
     @State private var workspaceStripContainerWidth: CGFloat = 0
-    @State private var pagerSelectionIsUserDriven = false
-    @State private var pendingHapticWorkspaceID: String?
-    @State private var suppressedHapticWorkspaceID: String?
+    @State private var interaction = WorkspacePagerInteraction()
     @State private var dragSignpostTracker = WorkspacePagerDragSignpostTracker()
 
     init(
@@ -381,8 +410,7 @@ struct WorkspaceRootView: View {
         // 初值来自 Shell 记住的浏览选择（或预览、快照的固定值）：首帧分页就停在该工作区，
         // 不会先渲染第一页再跳转；它不在目录中时由 synchronizeSelection 回落。
         _selectedWorkspaceID = State(initialValue: initialWorkspaceID)
-        _gatedFetchWorkspaceID = State(initialValue: initialWorkspaceID)
-        _gatedPrefetchWorkspaceID = State(initialValue: nil)
+        _fetchTargets = State(initialValue: WorkspaceFetchTargets(selected: initialWorkspaceID))
         _swipeFetchGateController = State(
             initialValue: WorkspaceSwipeFetchGateController(initialWorkspaceID: initialWorkspaceID)
         )
@@ -451,34 +479,7 @@ struct WorkspaceRootView: View {
         )
         let runtimeAvailabilityHostScope = !isInNoHostEmptyState && sessionStore.canCheckRuntimeAvailability
             ? appStore.activeHostScope : nil
-        let gatedSelectedProject = gatedFetchWorkspaceID.flatMap { targetID in
-            sessionStore.sidebarProjects.first { $0.id == targetID }
-        }
-        let selectedSessionPresentationKey = browseScope.isAll
-            ? nil
-            : gatedSelectedProject.map(workspaceSessionPresentationKey(for:))
-        let sessionRefreshScope = WorkspaceSessionRefreshScope(
-            presentationKey: selectedSessionPresentationKey,
-            needsInitialLoad: selectedSessionPresentationKey.map {
-                runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
-            } ?? false,
-            hasNoConfiguredHost: isInNoHostEmptyState
-        )
-        let selectedMergedKey = browseScope.isAll
-            ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
-            : nil
-        let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
-            key: selectedMergedKey,
-            sessionStore: sessionStore,
-            hasNoConfiguredHost: isInNoHostEmptyState
-        )
-        let mergedAvailabilityReconcileScope = WorkspaceMergedAvailabilityReconcileScope(
-            key: mergedRefreshScope.key,
-            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
-            hasNoConfiguredHost: isInNoHostEmptyState
-        )
-
-        Group {
+        let page = Group {
             if embedsNavigationStack {
                 NavigationStack {
                     navigationContent(tokens: tokens)
@@ -489,6 +490,7 @@ struct WorkspaceRootView: View {
                 navigationContent(tokens: tokens)
             }
         }
+        WorkspaceRefreshTasks(page: page, attach: attachingRefreshTasks)
         .onAppear {
             sessionRefreshOwner.activate()
             if selectedWorkspaceID == nil, !sessionStore.sidebarProjects.isEmpty {
@@ -496,12 +498,8 @@ struct WorkspaceRootView: View {
             }
             swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
                 selectedWorkspaceID: selectedWorkspaceID ?? effectiveSelectedWorkspaceID,
-                onTargetCommit: {
-                    if gatedFetchWorkspaceID != $0 {
-                        gatedFetchWorkspaceID = $0
-                    }
-                },
-                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
             )
         }
         .task(id: catalogRefreshScope) {
@@ -520,8 +518,8 @@ struct WorkspaceRootView: View {
         .onChange(of: appStore.activeHostScope) { _, _ in
             sessionRefreshOwner.cancelAll(cause: .hostChange)
             swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
-            gatedFetchWorkspaceID = selectedWorkspaceID
-            gatedPrefetchWorkspaceID = nil
+            fetchTargets.selected = selectedWorkspaceID
+            fetchTargets.prefetch = nil
             tabReenterCoordinator.invalidateCatalogCooldown()
             tabReenterCoordinator.invalidatePositioning()
             cancelManualCatalogRefresh()
@@ -532,8 +530,8 @@ struct WorkspaceRootView: View {
             if hasNoHost {
                 sessionRefreshOwner.cancelAll(cause: .hostChange)
                 swipeFetchGateController.cancelAndReset(preservingSelectedID: nil)
-                gatedFetchWorkspaceID = nil
-                gatedPrefetchWorkspaceID = nil
+                fetchTargets.selected = nil
+                fetchTargets.prefetch = nil
                 tabReenterCoordinator.invalidateCatalogCooldown()
                 tabReenterCoordinator.invalidatePositioning()
                 tabReenterCoordinator.catalogLoad.reset()
@@ -546,18 +544,14 @@ struct WorkspaceRootView: View {
             if isSuspended {
                 sessionRefreshOwner.cancelAll(cause: .hostChange)
                 swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
-                gatedPrefetchWorkspaceID = nil
+                fetchTargets.prefetch = nil
                 tabReenterCoordinator.invalidateCatalogCooldown()
                 cancelManualCatalogRefresh()
             } else {
                 swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
                     selectedWorkspaceID: selectedWorkspaceID,
-                    onTargetCommit: {
-                        if gatedFetchWorkspaceID != $0 {
-                            gatedFetchWorkspaceID = $0
-                        }
-                    },
-                    onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+                    onTargetCommit: { fetchTargets.selected = $0 },
+                    onPrefetchCommit: { fetchTargets.prefetch = $0 }
                 )
             }
         }
@@ -580,13 +574,13 @@ struct WorkspaceRootView: View {
                     }
                     mergedCoordinator.cancelActiveRefresh(forWorkspaceID: cancelledWorkspaceID)
                 },
-                onTargetCommit: { gatedFetchWorkspaceID = $0 },
-                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
             )
             dragSignpostTracker.recordSelectionChange(
                 previousID: previousID, nextID: selectedID,
-                isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
-                isUserPaging: pagerSelectionIsUserDriven
+                isExplicitTap: selectedID != nil && interaction.pendingHapticID == selectedID,
+                isUserPaging: interaction.isUserPaging
             )
             tabReenterCoordinator.recordPositionedPagerSelection(
                 hostScope: appStore.activeHostScope,
@@ -594,16 +588,12 @@ struct WorkspaceRootView: View {
             )
             onWorkspaceSelectionChange?(selectedID)
         }
-        .onChange(of: mergedRefreshScope.key) { previousKey, _ in
-            if let previousKey {
-                mergedCoordinator.cancelActiveRefresh(for: previousKey)
-            }
-        }
         .onDisappear {
+            interaction.isUserPaging = false
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionStore.setWorkspaceHorizontalScrollActive(false)
             swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
-            gatedPrefetchWorkspaceID = nil
+            fetchTargets.prefetch = nil
             sessionRefreshOwner.deactivate()
             mergedCoordinator.cancelActiveRefresh()
             cancelManualCatalogRefresh()
@@ -622,76 +612,6 @@ struct WorkspaceRootView: View {
                 refreshRuntimeCapabilities: false,
                 now: now
             )
-        }
-        .task(id: sessionRefreshScope) {
-            guard !sessionRefreshScope.hasNoConfiguredHost,
-                  sessionRefreshScope.needsInitialLoad,
-                  let presentationKey = sessionRefreshScope.presentationKey,
-                  let project = sessionStore.sidebarProjects.first(where: {
-                      $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
-                  })
-            else { return }
-            let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: pagerSelectionIsUserDriven)
-            dragSignpostTracker.consumePendingTap(ifMatching: project.id)
-            await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
-        }
-        .task(id: mergedRefreshScope) {
-            guard !mergedRefreshScope.hasNoConfiguredHost,
-                  let mergedKey = mergedRefreshScope.key,
-                  mergedCoordinator.needsInitialPages(for: mergedKey),
-                  let project = sessionStore.sidebarProjects.first(where: {
-                      $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
-                  })
-            else { return }
-            let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: pagerSelectionIsUserDriven)
-            dragSignpostTracker.consumePendingTap(ifMatching: project.id)
-            await mergedCoordinator.refresh(
-                project: project,
-                key: mergedKey,
-                sessionStore: sessionStore,
-                reason: reason,
-                resumingMissingFirstPages: true
-            )
-        }
-        .task(id: mergedAvailabilityReconcileScope) {
-            guard !mergedAvailabilityReconcileScope.hasNoConfiguredHost,
-                  let mergedKey = mergedAvailabilityReconcileScope.key,
-                  let project = sessionStore.sidebarProjects.first(where: {
-                      $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
-                  })
-            else { return }
-            await mergedCoordinator.reconcileAvailableRuntimeProviders(
-                project: project,
-                key: mergedKey,
-                sessionStore: sessionStore
-            )
-            if Task.isCancelled {
-                WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .all, workspaceID: mergedKey.workspaceID, runtime: "all", cause: .scopeChange)
-            }
-        }
-        .task(id: neighborPrefetchScope) {
-            // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
-            // 避免首屏进入或紧接着下拉刷新时消耗网关 thread/list 预算。
-            guard !isInNoHostEmptyState,
-                  !browseScope.isAll,
-                  gatedPrefetchWorkspaceID != nil else { return }
-            // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
-            for project in neighborWorkspaceProjects {
-                guard !Task.isCancelled else { return }
-                let presentationKey = workspaceSessionPresentationKey(for: project)
-                // 全局工作区可能已由会话库加载，但当前 Runtime 仍没有独立首屏；
-                // 预取必须按 Host、路径和 Runtime 的完整 key 判断，不能复用全局完成状态。
-                guard WorkspaceSessionPresentation.needsFirstPagePrefetch(
-                    cachedPageState: runtimeSessionPagesByKey[presentationKey]
-                ) else {
-                    continue
-                }
-                await refreshWorkspaceSessions(
-                    project: project,
-                    presentationKey: presentationKey,
-                    reason: .prefetch
-                )
-            }
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             tabReenterCoordinator.invalidatePositioning()
@@ -729,6 +649,113 @@ struct WorkspaceRootView: View {
         }
         // 与侧栏 gutter、会话画布同底，宽屏下三块相邻面不出现同亮度色差。
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
+    }
+
+    private func attachingRefreshTasks<Page: View>(to page: Page) -> some View {
+        let isInNoHostEmptyState = appStore.hasNoConfiguredHost
+        let gatedSelectedProject = fetchTargets.selected.flatMap { targetID in
+            sessionStore.sidebarProjects.first { $0.id == targetID }
+        }
+        let selectedSessionPresentationKey = browseScope.isAll
+            ? nil
+            : gatedSelectedProject.map(workspaceSessionPresentationKey(for:))
+        let sessionRefreshScope = WorkspaceSessionRefreshScope(
+            presentationKey: selectedSessionPresentationKey,
+            needsInitialLoad: selectedSessionPresentationKey.map {
+                runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
+            } ?? false,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+        let selectedMergedKey = browseScope.isAll
+            ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
+            : nil
+        let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
+            key: selectedMergedKey,
+            sessionStore: sessionStore,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+        let mergedAvailabilityReconcileScope = WorkspaceMergedAvailabilityReconcileScope(
+            key: mergedRefreshScope.key,
+            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+            hasNoConfiguredHost: isInNoHostEmptyState
+        )
+
+        return page
+            .onChange(of: mergedRefreshScope.key) { previousKey, _ in
+                if let previousKey {
+                    mergedCoordinator.cancelActiveRefresh(for: previousKey)
+                }
+            }
+            .task(id: sessionRefreshScope) {
+                guard !sessionRefreshScope.hasNoConfiguredHost,
+                      sessionRefreshScope.needsInitialLoad,
+                      let presentationKey = sessionRefreshScope.presentationKey,
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
+                      })
+                else { return }
+                let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
+                dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+                await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
+            }
+            .task(id: mergedRefreshScope) {
+                guard !mergedRefreshScope.hasNoConfiguredHost,
+                      let mergedKey = mergedRefreshScope.key,
+                      mergedCoordinator.needsInitialPages(for: mergedKey),
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
+                      })
+                else { return }
+                let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
+                dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+                await mergedCoordinator.refresh(
+                    project: project,
+                    key: mergedKey,
+                    sessionStore: sessionStore,
+                    reason: reason,
+                    resumingMissingFirstPages: true
+                )
+            }
+            .task(id: mergedAvailabilityReconcileScope) {
+                guard !mergedAvailabilityReconcileScope.hasNoConfiguredHost,
+                      let mergedKey = mergedAvailabilityReconcileScope.key,
+                      let project = sessionStore.sidebarProjects.first(where: {
+                          $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
+                      })
+                else { return }
+                await mergedCoordinator.reconcileAvailableRuntimeProviders(
+                    project: project,
+                    key: mergedKey,
+                    sessionStore: sessionStore
+                )
+                if Task.isCancelled {
+                    WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .all, workspaceID: mergedKey.workspaceID, runtime: "all", cause: .scopeChange)
+                }
+            }
+            .task(id: neighborPrefetchScope) {
+                // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
+                // 避免首屏进入或紧接着下拉刷新时消耗网关 thread/list 预算。
+                guard !isInNoHostEmptyState,
+                      !browseScope.isAll,
+                      fetchTargets.prefetch != nil else { return }
+                // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
+                for project in neighborWorkspaceProjects {
+                    guard !Task.isCancelled else { return }
+                    let presentationKey = workspaceSessionPresentationKey(for: project)
+                    // 全局工作区可能已由会话库加载，但当前 Runtime 仍没有独立首屏；
+                    // 预取必须按 Host、路径和 Runtime 的完整 key 判断，不能复用全局完成状态。
+                    guard WorkspaceSessionPresentation.needsFirstPagePrefetch(
+                        cachedPageState: runtimeSessionPagesByKey[presentationKey]
+                    ) else {
+                        continue
+                    }
+                    await refreshWorkspaceSessions(
+                        project: project,
+                        presentationKey: presentationKey,
+                        reason: .prefetch
+                    )
+                }
+            }
     }
 
     private func migrateLegacyWorkspaceAppearance() {
@@ -832,6 +859,21 @@ struct WorkspaceRootView: View {
                 // 选中工作区的分支、Git 状态和活跃时间收进一行状态摘要。
                 projectPager()
             }
+            // 左右页共享同一台主机。只在浏览器出现、切换主机或更改启用项时自动复查，
+            // 避免 LazyHStack 预装相邻页时逐页重读配置并刷新所有会话行。
+            .task(id: WorkspaceRuntimeRecheckScope(
+                hostScope: appStore.activeHostScope,
+                enabledRuntimes: enabledWorkspaceRuntimes
+            )) {
+                let providers = sessionStore.confirmedRuntimeProviders
+                guard !providers.isEmpty else { return }
+                await WorkspaceSessionRuntimeChoice.recheckUnavailable(
+                    in: providers,
+                    enabledRuntimes: Set(enabledWorkspaceRuntimes)
+                ) { choice in
+                    await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
+                }
+            }
             .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         }
     }
@@ -905,18 +947,18 @@ struct WorkspaceRootView: View {
             dragSignpostTracker.handlePhaseChange(phaseTag, selectedID: selectedWorkspaceID, browseScope: browseScope.id)
             swipeFetchGateController.handleScrollPhaseChange(
                 phaseTag,
-                onTargetCommit: { gatedFetchWorkspaceID = $0 },
-                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+                onTargetCommit: { fetchTargets.selected = $0 },
+                onPrefetchCommit: { fetchTargets.prefetch = $0 }
             )
             switch phase {
             case .tracking, .interacting, .decelerating:
-                if !pagerSelectionIsUserDriven {
+                if !interaction.isUserPaging {
                     MimiHaptics.prepare(.snap)
                 }
-                pagerSelectionIsUserDriven = true
+                interaction.isUserPaging = true
                 sessionStore.setWorkspaceHorizontalScrollActive(true)
             case .idle:
-                pagerSelectionIsUserDriven = false
+                interaction.isUserPaging = false
                 sessionStore.setWorkspaceHorizontalScrollActive(false)
             case .animating:
                 // 系统分页可能在手势后进入动画阶段；保留来源直到真正停止。
@@ -1337,12 +1379,12 @@ struct WorkspaceRootView: View {
         swipeFetchGateController.markExplicitTap(workspaceID: id)
         if providesHaptic {
             dragSignpostTracker.markExplicitTap(id: id)
-            pendingHapticWorkspaceID = id
-            suppressedHapticWorkspaceID = nil
+            interaction.pendingHapticID = id
+            interaction.suppressedHapticID = nil
             MimiHaptics.prepare(.snap)
         } else {
-            pendingHapticWorkspaceID = nil
-            suppressedHapticWorkspaceID = id
+            interaction.pendingHapticID = nil
+            interaction.suppressedHapticID = id
         }
         withAnimation(workspaceSelectionAnimation) {
             selectedWorkspaceID = id
@@ -1352,12 +1394,12 @@ struct WorkspaceRootView: View {
         let shouldFire = WorkspaceSelectionHapticPolicy.shouldFire(
             previousID: previousID,
             selectedID: selectedID,
-            isExplicitSelection: pendingHapticWorkspaceID == selectedID,
-            isUserPaging: pagerSelectionIsUserDriven,
-            isSuppressed: suppressedHapticWorkspaceID == selectedID
+            isExplicitSelection: interaction.pendingHapticID == selectedID,
+            isUserPaging: interaction.isUserPaging,
+            isSuppressed: interaction.suppressedHapticID == selectedID
         )
-        pendingHapticWorkspaceID = nil
-        suppressedHapticWorkspaceID = nil
+        interaction.pendingHapticID = nil
+        interaction.suppressedHapticID = nil
         if shouldFire {
             MimiHaptics.fire(.snap)
         }
@@ -1366,8 +1408,8 @@ struct WorkspaceRootView: View {
     private func restoreWorkspaceSelection(_ id: String?) {
         guard selectedWorkspaceID != id else { return }
         swipeFetchGateController.markRestore(workspaceID: id)
-        pendingHapticWorkspaceID = nil
-        suppressedHapticWorkspaceID = id
+        interaction.pendingHapticID = nil
+        interaction.suppressedHapticID = id
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -1397,18 +1439,22 @@ struct WorkspaceRootView: View {
             )
         } else {
             let presentationKey = workspaceSessionPresentationKey(for: project)
-            let cachedPageState = runtimeSessionPagesByKey[presentationKey]
             // Store 已有首屏时先按当前 Runtime 投影，避免进入工作区或切换筛选后先退回骨架屏；
             // authoritative 请求仍会在后台刷新，并在返回后接管独立 cursor 与 hasMore。
-            let (storedRuntimeSessions, loadedSessions): ([AgentSession], [AgentSession]) = {
+            let projection: WorkspaceSingleRuntimeProjection = {
                 let token = WorkspaceSwipeSignpost.beginDetailProjection(workspaceID: project.id, mode: .single)
-                let stored = sessionStore.directoryScopedSessions(workspaceID: project.id, runtimeProvider: presentationKey.runtimeProvider)
-                let loaded = cachedPageState?.reconciledSessions(with: stored) ?? stored
-                WorkspaceSwipeSignpost.endDetailProjection(token, rawCount: stored.count, visibleCount: loaded.count)
-                return (stored, loaded)
+                let value = sessionStore.cachedSingleRuntimeProjection(
+                    workspaceID: project.id,
+                    runtimeProvider: presentationKey.runtimeProvider,
+                    pageState: runtimeSessionPagesByKey[presentationKey],
+                    visibleLimit: workspaceSessionVisibleLimit(for: presentationKey)
+                )
+                WorkspaceSwipeSignpost.endDetailProjection(
+                    token, rawCount: value.storedSessions.count, visibleCount: value.visibleSessions.count
+                )
+                return value
             }()
             let loadState = sessionLoadState(for: presentationKey)
-            let visibleLimit = workspaceSessionVisibleLimit(for: presentationKey)
             WorkspaceDetailView(
                 statusLine: WorkspaceUnavailableStatusLine(isUnavailable: showsStatusLine),
                 showsStatusLine: showsStatusLine,
@@ -1416,18 +1462,11 @@ struct WorkspaceRootView: View {
                 showsInlineRuntimePicker: usesInlineRuntimePicker,
                 // Store 保留全部已取回 root 作为预取缓冲；工作区详情按 20 条窗口逐步展开，
                 // 不能让一次超采样把首屏从 20 条直接放大到 50 条。
-                recentSessions: WorkspaceSessionPresentation.visibleSessions(
-                    loadedSessions,
-                    limit: visibleLimit
-                ),
+                recentSessions: projection.visibleSessions,
                 unreadHistorySessionIDs: sessionStore.unreadHistorySessionIDs,
                 sessionLoadState: loadState,
-                hasInitialSessionContent: cachedPageState?.hasLoadedFirstPage == true || !storedRuntimeSessions.isEmpty,
-                canLoadMoreSessions: WorkspaceSessionPresentation.canLoadMore(
-                    loadedCount: loadedSessions.count,
-                    visibleLimit: visibleLimit,
-                    remoteHasMore: cachedPageState?.hasMore == true
-                ),
+                hasInitialSessionContent: projection.hasInitialContent,
+                canLoadMoreSessions: projection.canLoadMore,
                 browseScope: $browseScope,
                 preferredRuntime: preferredRuntime,
                 confirmedRuntimeProviders: sessionStore.confirmedRuntimeProviders,
@@ -1551,7 +1590,7 @@ struct WorkspaceRootView: View {
     /// 只取紧邻的前后各一页，且只取当前浏览范围——不做整库预热。
     private var neighborWorkspaceProjects: [AgentProject] {
         let projects = sessionStore.sidebarProjects
-        guard let targetID = gatedPrefetchWorkspaceID,
+        guard let targetID = fetchTargets.prefetch,
               let index = projects.firstIndex(where: { $0.id == targetID }) else {
             return []
         }
@@ -1566,7 +1605,7 @@ struct WorkspaceRootView: View {
              appStore.hasNoConfiguredHost ? "no-host" : "host",
              browseScope.id,
              enabledRuntimesRawValue,
-             gatedPrefetchWorkspaceID ?? ""]
+             fetchTargets.prefetch ?? ""]
                 + neighborWorkspaceProjects.map(\.id)
         ).joined(separator: "|")
     }

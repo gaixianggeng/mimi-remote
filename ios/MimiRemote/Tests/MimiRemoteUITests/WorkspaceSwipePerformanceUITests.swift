@@ -340,6 +340,29 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertEqual(snapshot.activeIntervalCount, 0, "「全部」模式连滑静置后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
+    func testSwipeToLastWorkspaceBouncesAndReturns() throws {
+        launchFixture(mode: "all", pageState: "warm", pageDelayMs: 120)
+        try resetToFirstWorkspace()
+        let last = Self.workspaceCount - 1
+        let context = makePagerDragContext()
+
+        func assertPage(_ index: Int) {
+            XCTAssertTrue(waitUntilSelected(chipIndex: index, timeout: 6))
+            let row = descendant(identifier: String(format: "workspace.session.perf-ws-%02d-codex-root-00", index))
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            XCTAssertTrue(row.isHittable, "选中胶囊的会话行必须在当前页面可点击")
+        }
+
+        XCTAssertEqual(performSwipeSequence(steps: last, context: context), last)
+        assertPage(last)
+        dragPagerLeft(using: context)
+        assertPage(last)
+        context.end.press(forDuration: 0.05, thenDragTo: context.start)
+        assertPage(last - 1)
+        dragPagerLeft(using: context)
+        assertPage(last)
+    }
+
     // MARK: - 4. 静置窗口：Harness 关 vs 开（带 workspace_page_action=idle_hold）
 
     func testIdleHoldWithHarnessToggle() throws {

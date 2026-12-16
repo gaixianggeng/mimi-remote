@@ -394,7 +394,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		p.allowRelatedThreadsFromNotification(frame.Method, frame.Params)
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
-	observeHistoryGrants := false
+	var forwardedHistory *appServerGatewayPendingHistoryRequest
 	if strings.TrimSpace(frame.Method) == "" && frame.ID != nil {
 		claim := p.claimUpstreamResponse(payload, &frame)
 		if claim.dropReason != "" {
@@ -487,18 +487,23 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 						p.rememberHistoryContinuation(pending, frame.Result)
 					}
 				}
-				observeHistoryGrants = len(frame.Error) == 0 && p.enforcesInboundThreadAuthorization()
+				if len(frame.Error) == 0 && p.enforcesInboundThreadAuthorization() {
+					forwardedHistory = &pending
+				}
 			}
 		}
 	}
 	forwardPayload, forward, policyErr := p.finishUpstreamThreadResponse(payload, frame)
 	// 会话引用授权只能来自最终真正转发给客户端的历史：thread/read 作用域校验、
 	// list/search 裁剪都通过之后才登记，被拒绝或阻断的响应不能留下文件授权。
-	if observeHistoryGrants && forward && policyErr == nil {
+	var releasePins func(time.Duration)
+	if forwardedHistory != nil && forward && policyErr == nil {
+		forwardPayload, releasePins = p.restoreHistoryScreenshots(forwardPayload, *forwardedHistory)
 		p.router.observeAgentProducedFiles(forwardPayload)
 	}
 	return upstreamFrameDecision{
 		forwardPayload: forwardPayload,
+		releasePins:    releasePins,
 		forward:        forward,
 		policyErr:      policyErr,
 	}
