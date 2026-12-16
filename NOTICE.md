@@ -69,6 +69,8 @@ iOS 与 macOS 菜单栏中的 Codex 运行时标识使用 OpenAI 官方品牌资
 
 iOS 与 macOS 菜单栏中的 Claude 运行时标识取自 Simple Icons（https://github.com/simple-icons/simple-icons ，仓库按 CC0-1.0 发布）的 `icons/claude.svg`，图形路径与上游逐字节一致，仅按该项目元数据中登记的品牌色 `#D97757` 补充填充色并重新换行，未改动图形本身。CC0-1.0 覆盖的是路径数据，`Claude`、`Anthropic` 相关标识和商标仍归 Anthropic 所有，不代表 Anthropic 对本项目的赞助或背书。
 
+iOS 与 macOS 的 Antigravity 运行时标识使用 [Google Antigravity 官网提供的透明底 PNG 原件](https://antigravity.google/assets/image/antigravity-logo.png)，仅在显示时等比缩放，未裁切、改绘或改色。该标识仅用于识别用户自行安装的 Antigravity 运行时。相关标识和商标归 Google 所有，不代表 Google 对本项目的赞助或背书。
+
 iOS 中的 DeepSeek 运行时标识使用深度求索在其官方 API 文档站发布的矢量标记原件（https://api-docs.deepseek.com/img/favicon.svg ），未做裁切、改绘或改色。macOS 菜单栏中的 DeepSeek 标识取自 Simple Icons（https://github.com/simple-icons/simple-icons ，仓库按 CC0-1.0 发布）的 `icons/deepseek.svg`，图形路径与上游逐字节一致，仅按该项目元数据中登记的品牌色 `#5786FE` 补充填充色并重新换行，未改动图形本身。两处标识只用于帮助用户识别其自行安装运行的可选 DeepSeek Harness 运行时；Mimi Remote 不提供 DeepSeek 模型、账号或 API 服务。CC0-1.0 只覆盖 Simple Icons 的路径数据，`DeepSeek`、`深度求索` 相关标识和商标仍归其权利人所有，不代表其对本项目的赞助或背书。
 
 iOS 首次连接页使用 GitHub 官方 Brand Toolkit 提供的黑白 Invertocat 标识，仅用于链接本项目的公开 Release 页面。该标识及 GitHub 商标归 GitHub, Inc. 所有，不代表 GitHub 对本项目的赞助或背书。
