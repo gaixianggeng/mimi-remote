@@ -1027,6 +1027,7 @@ extension ConversationDataFlowTests {
             calendar: utcCalendar,
             timeZone: utc
         )
+        XCTAssertEqual(snap1.revision, snap2.revision)
         XCTAssertEqual(snap2.sections.map(\.key), [.needsAttention, .recent])
         XCTAssertEqual(cache.hitCount, 1)
         XCTAssertEqual(cache.missCount, 1)
@@ -1042,6 +1043,7 @@ extension ConversationDataFlowTests {
             calendar: utcCalendar,
             timeZone: utc
         )
+        XCTAssertNotEqual(snap2.revision, snap3.revision)
         XCTAssertEqual(snap3.sections.map(\.key), [.recent])
         XCTAssertEqual(snap3.sectionCountsByGroup[.recent], 3)
         XCTAssertNil(snap3.nextAttentionExpiry)
@@ -1058,6 +1060,7 @@ extension ConversationDataFlowTests {
             calendar: utcCalendar,
             timeZone: utc
         )
+        XCTAssertNotEqual(snap3.revision, snap4.revision)
         XCTAssertNil(snap4.recentFirstStaleIndex)
         XCTAssertEqual(cache.missCount, 3)
 
