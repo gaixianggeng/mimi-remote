@@ -216,6 +216,10 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/NewSessionBufferedReplyTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSessionStoreConsumesDirectAppServerEventsWithoutMobileProtocolConversion \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedLocalOpeningIdleThreadResumesToValidateWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDesktopQueueSendsTextOnceWhileAnotherProcessOwnsWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterYieldsOnceAndConfirmsDesktopBeforeSwitchingToQueue \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRapidSendWaitsForUnsubscribeThenResumesOnce \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRetriesFailedReleaseAndResumesBeforeCompaction \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedSSHOpeningIdleThreadResumesToValidateWriter \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testThreadResumeRestoresPlanModeWithoutWritingSharedMode \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedThreadResumeDoesNotPublishCollaborationMode \

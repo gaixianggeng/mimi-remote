@@ -5,6 +5,7 @@ enum DesktopQueueDelivery: Equatable {
 }
 
 protocol DesktopQueueClient {
+    func idleWriterStep(sessionID: SessionID) async throws -> IdleWriterStep
     func probeDesktopQueue(sessionID: SessionID) async throws
     func enqueueDesktopText(sessionID: SessionID, text: String, id: ClientMessageID) async -> DesktopQueueDelivery
     func desktopDelivery(sessionID: SessionID, id: ClientMessageID) async throws -> DesktopQueueDelivery

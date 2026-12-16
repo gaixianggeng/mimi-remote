@@ -278,6 +278,7 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	ReleaseWriterWhenIdle       bool `json:"release_writer_when_idle,omitempty"`
 	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
 	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
@@ -440,6 +441,7 @@ type appServerGatewayHistoryBudget struct {
 }
 
 type appServerGatewayValidatedParams struct {
+	releaseWriterWhenIdle      bool
 	cwd                        string
 	hasCWD                     bool
 	cwdScope                   gatewayScope
@@ -601,6 +603,7 @@ func (r *Router) appServerGatewayURLForRuntime(req *http.Request, runtimeID stri
 
 func (r *Router) codexAppServerChannel(req *http.Request, gatewayAvailable bool) appServerChannel {
 	codexSpec, _ := appServerRuntimeSpecFor(appServerRuntimeCodexID)
+	codexSpec.Capabilities.ReleaseWriterWhenIdle = r.supportsCodexIdleRelease()
 	return appServerChannel{
 		ID:               codexSpec.ID,
 		RuntimeID:        codexSpec.ID,

@@ -118,7 +118,8 @@ extension SessionStore {
         let hasLiveSocket = connectedSessionID == session.id
             && connectedHostScope == hostScope
             && webSocketStatus == .connected
-        return !hasLiveSocket
+        // 空闲退订后仍保留消息通道；确认桌面接管时，这条通道已不再推送当前线程的正文。
+        return !hasLiveSocket || hasActiveWriterConflict(sessionID: session.id)
     }
 
     func hasActiveExternalLiveSync(sessionID: SessionID) -> Bool {

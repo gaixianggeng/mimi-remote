@@ -5,6 +5,38 @@ import XCTest
 
 @MainActor
 final class WriterConflictForkStoreTests: XCTestCase {
+    func testIdleWriterKeepsCurrentConnectionAndIgnoresStaleObservations() async throws {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "test"
+        store.connectedHostScope = lease.hostScope
+        store.connectedSessionID = lease.sessionID
+        store.setWebSocketStatus(.connected)
+        let first = try XCTUnwrap(store.idleWriterObservation)
+        store.isAppInBackground = true
+        XCTAssertNil(store.idleWriterObservation)
+        store.isAppInBackground = false
+        store.queuedTurnAwaitingStartSessionIDs.insert(lease.sessionID)
+        XCTAssertNil(store.idleWriterObservation)
+        store.queuedTurnAwaitingStartSessionIDs.remove(lease.sessionID)
+        store.pendingApprovalDecisionIDsBySessionID[lease.sessionID] = ["approval"]
+        XCTAssertNil(store.idleWriterObservation)
+        store.pendingApprovalDecisionIDsBySessionID[lease.sessionID] = nil
+        store.webSocketConnectionGeneration += 1
+        try await store.checkIdleWriter(first)
+        XCTAssertFalse(store.hasActiveWriterConflict(sessionID: lease.sessionID))
+        try await store.checkIdleWriter(XCTUnwrap(store.idleWriterObservation))
+        XCTAssertNil(store.idleWriterObservation)
+        XCTAssertEqual(store.webSocketStatus, .connected)
+        XCTAssertEqual(store.desktopQueueLease, lease)
+        await store.prepareDesktopQueue(for: lease)
+        XCTAssertTrue(store.desktopQueues[lease]?.available == true)
+        XCTAssertTrue(queue.writes.isEmpty)
+    }
+
     func testDesktopQueueRequiresWriterConflictAndWaitsForMatchingHistory() async throws {
         let fixture = makeFixture(sourceStatus: "history")
         let store = fixture.store
@@ -1687,6 +1719,7 @@ private final class TestDesktopQueue: DesktopQueueClient {
     var writes: [String] = []
     var response = DesktopQueueDelivery.unconfirmed
     var checked = DesktopQueueDelivery.queued
+    func idleWriterStep(sessionID: SessionID) async throws -> IdleWriterStep { .desktop }
     func probeDesktopQueue(sessionID: SessionID) async throws {}
     func enqueueDesktopText(sessionID: SessionID, text: String, id: ClientMessageID) async -> DesktopQueueDelivery {
         writes.append(text)

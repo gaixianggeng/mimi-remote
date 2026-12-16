@@ -234,6 +234,9 @@ actor CodexAppServerSessionRuntime {
     // app-server 只向「在当前 gateway 连接上 resume/start 过」的 thread 推送 turn 事件；记录本连接已
     // 经绑定的 thread，断线重连后这个集合随新连接清空，确保再次发送时会先补一次 thread/resume。
     var threadsResumedOnConnection: Set<SessionID> = []
+    var idleWriterReleases: [SessionID: Task<Void, Error>] = [:]
+    var pendingIdleUnsubscribes: Set<SessionID> = []
+    var writerOperationCounts: [SessionID: Int] = [:]
     // thread/resume 等待响应时 actor 会继续处理 settings/updated。每次权威模式更新都换代，
     // 防止迟到的恢复快照覆盖恢复期间已经到达的新共享模式。
     var collaborationModeGenerationBySessionID: [SessionID: UInt64] = [:]
@@ -941,7 +944,7 @@ actor CodexAppServerSessionRuntime {
         try await requireThreadGoalSupport()
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
         let normalizedObjective = objective?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = try await sendRecoveringFromStaleInitialization(builder.threadGoalSet(
+        let result = try await sendThreadOperation(builder.threadGoalSet(
             threadID: threadID,
             objective: normalizedObjective?.isEmpty == false ? normalizedObjective : nil,
             status: status,
@@ -958,7 +961,7 @@ actor CodexAppServerSessionRuntime {
     func clearThreadGoal(threadID: SessionID) async throws {
         try await requireThreadGoalSupport()
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(builder.threadGoalClear(threadID: threadID))
+        _ = try await sendThreadOperation(builder.threadGoalClear(threadID: threadID))
         clearThreadGoalLocal(threadID: threadID)
         emit(.goalCleared(metadata(threadID: threadID, turnID: nil)))
     }
@@ -1011,6 +1014,14 @@ actor CodexAppServerSessionRuntime {
         // 不因旧 config 的方法清单不完整而关闭这条链路。
         let supportsThreadResume = true
         let usesThreadResume = !resumeID.isEmpty && supportsThreadResume
+        let usesIdleWriter = usesThreadResume && supportsIdleRelease(config)
+        if usesIdleWriter { writerOperationCounts[resumeID, default: 0] += 1 }
+        defer {
+            if usesIdleWriter { finishWriterOperation(resumeID) }
+        }
+        if usesIdleWriter {
+            try await waitForIdleWriterRelease(resumeID)
+        }
         let collaborationModeGeneration = usesThreadResume
             ? collaborationModeGenerationBySessionID[resumeID, default: 0]
             : nil
@@ -1046,7 +1057,9 @@ actor CodexAppServerSessionRuntime {
 
         let result: CodexAppServerJSONValue?
         do {
-            result = try await sendRecoveringFromStaleInitialization(spec, timeout: longRunningRequestTimeout)
+            result = try await sendRecoveringFromStaleInitialization(
+                configuringIdleRelease(spec, config: config), timeout: longRunningRequestTimeout
+            )
         } catch {
             guard usesThreadResume, shouldFallbackFromInitialTurnsPage(error) else {
                 throw error
@@ -1065,7 +1078,9 @@ actor CodexAppServerSessionRuntime {
                     options: threadOptions,
                     includeInitialTurnsPage: false
                 )
-            result = try await sendRecoveringFromStaleInitialization(fallback, timeout: longRunningRequestTimeout)
+            result = try await sendRecoveringFromStaleInitialization(
+                configuringIdleRelease(fallback, config: config), timeout: longRunningRequestTimeout
+            )
         }
         guard let thread = threadObject(from: result) else {
             throw AgentAPIError.invalidResponse
@@ -1094,6 +1109,7 @@ actor CodexAppServerSessionRuntime {
         if !turnPayload.isEmpty {
             // thread/start 后立刻 turn/start 仍沿用当前连接；但空会话没有立即 turn，
             // 后续监听/发送前必须补 thread/resume，否则真实 app-server 可能不回推事件。
+            pendingIdleUnsubscribes.remove(session.id)
             threadsResumedOnConnection.insert(session.id)
         }
 
@@ -1165,6 +1181,7 @@ actor CodexAppServerSessionRuntime {
             contextsBySessionID.removeValue(forKey: id)
             collaborationModeGenerationBySessionID.removeValue(forKey: id)
             pendingTurnStartObservationsBySessionID.removeValue(forKey: id)
+            pendingIdleUnsubscribes.remove(id)
             threadSubscriptionLeaseBySessionID.removeValue(forKey: id)
             cancelThreadUnsubscribeRetryTask(sessionID: id)
             cancelThreadResumeTask(sessionID: id)
@@ -1175,7 +1192,7 @@ actor CodexAppServerSessionRuntime {
 
     func setThreadName(threadID: SessionID, name: String) async throws {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(
+        _ = try await sendThreadOperation(
             try builder.threadSetName(threadID: threadID, name: name)
         )
         // thread/name/updated 会实时更新 Runtime 的 Session 投影；调用方仍可在弱网或
@@ -1184,7 +1201,7 @@ actor CodexAppServerSessionRuntime {
 
     func compactThread(threadID: SessionID) async throws {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(builder.threadCompactStart(threadID: threadID))
+        _ = try await sendThreadOperation(builder.threadCompactStart(threadID: threadID))
     }
 
     /// 必须由主机声明只接管空闲会话；旧主机的方法同名，但可能中断正在执行的任务。
@@ -1241,6 +1258,7 @@ actor CodexAppServerSessionRuntime {
         usingExistingConnectionOnly: Bool = false
     ) async throws -> CodexAppServerThreadUnsubscribeStatus? {
         let hadResumeBinding = threadsResumedOnConnection.contains(threadID)
+            || pendingIdleUnsubscribes.contains(threadID)
             || threadResumeTasksBySessionID[threadID] != nil
             || threadUnsubscribeRetryTasksBySessionID[threadID] != nil
         let existingConnection = connection
@@ -1254,6 +1272,7 @@ actor CodexAppServerSessionRuntime {
         // 在 RPC 发出前先清本地标记。若用户随即重新打开，新的 connectForEvents 必须真的
         // 发送 thread/resume，而不能被旧的“已 resume”缓存短路。
         threadsResumedOnConnection.remove(threadID)
+        pendingIdleUnsubscribes.remove(threadID)
         guard hadResumeBinding else {
             // 独立模式查看空闲历史时从未订阅上游。不要发送多余 unsubscribe，
             // 也不要让一次纯文件读取触发额外的写入路径。
@@ -1323,7 +1342,7 @@ actor CodexAppServerSessionRuntime {
         delivery: CodexAppServerReviewDelivery? = nil
     ) async throws -> CodexAppServerReviewStartResult {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        let result = try await sendRecoveringFromStaleInitialization(
+        let result = try await sendThreadOperation(
             try builder.reviewStart(threadID: threadID, target: target, delivery: delivery)
         )
         guard let object = result?.objectValue,
@@ -3020,6 +3039,7 @@ actor CodexAppServerSessionRuntime {
     func hasTurnSubmissionInFlight(sessionID: SessionID) -> Bool {
         turnStartTasksBySessionID[sessionID] != nil
             || sessionsStartingTurn.contains(sessionID)
+            || writerOperationCounts[sessionID] != nil
             || turnSteerSubmissionCountsBySessionID[sessionID] != nil
             || serverQueueSubmissionSessionIDs.contains(sessionID)
     }
@@ -3093,6 +3113,10 @@ actor CodexAppServerSessionRuntime {
         builder: CodexAppServerRequestBuilder,
         connection: CodexAppServerConnection
     ) async throws {
+        if idleWriterReleases[sessionID] != nil {
+            try await waitForIdleWriterRelease(sessionID)
+            guard self.connection === connection else { throw CancellationError() }
+        }
         guard !threadsResumedOnConnection.contains(sessionID) else {
             return
         }
@@ -3163,7 +3187,9 @@ actor CodexAppServerSessionRuntime {
                     cwd: cwd,
                     options: scopedPassiveResumeOptions
                 )
-            result = try await connection.send(request, timeout: longRunningRequestTimeout)
+            result = try await connection.send(
+                configuringIdleRelease(request, config: config), timeout: longRunningRequestTimeout
+            )
         } catch {
             if shouldFallbackFromInitialTurnsPage(error) {
                 let request = usesSharedServerQueue
@@ -3178,7 +3204,9 @@ actor CodexAppServerSessionRuntime {
                         options: scopedPassiveResumeOptions,
                         includeInitialTurnsPage: false
                     )
-                result = try await connection.send(request, timeout: longRunningRequestTimeout)
+                result = try await connection.send(
+                    configuringIdleRelease(request, config: config), timeout: longRunningRequestTimeout
+                )
             } else if isNoRolloutFoundError(error) {
                 // 刚 thread/start、还没跑过任何 turn 的新线程在上游没有 rollout 文件，thread/resume 会返回
                 // -32600 "no rollout found"。这类线程已经在本连接上被 thread/start 绑定，resume 只是冗余；
@@ -3217,6 +3245,7 @@ actor CodexAppServerSessionRuntime {
             }
         }
         try Task.checkCancellation()
+        pendingIdleUnsubscribes.remove(sessionID)
         threadsResumedOnConnection.insert(sessionID)
     }
 
@@ -3798,6 +3827,7 @@ actor CodexAppServerSessionRuntime {
         connection = nil
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
         for sessionID in affected.approvalSessionIDs {
             emitApprovalResolved(sessionID: sessionID)

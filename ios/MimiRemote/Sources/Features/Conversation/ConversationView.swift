@@ -177,6 +177,10 @@ struct ConversationView: View {
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
+            .task(id: sessionStore.idleWriterObservation) {
+                guard let observation = sessionStore.idleWriterObservation else { return }
+                await sessionStore.observeIdleWriter(observation)
+            }
             .task(id: eligibleNotificationOffer(model)) {
                 notificationOfferSession = nil
                 guard let id = eligibleNotificationOffer(model), !notificationOfferShown else { return }
