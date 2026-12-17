@@ -67,12 +67,21 @@ final class DefaultModelDisplayTests: XCTestCase {
             supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
             defaultReasoningEffort: "medium"
         )
+        let opus = CodexAppServerModelOption(
+            id: "claude-opus-4-6",
+            title: "Claude Opus 4.6",
+            provider: "anthropic",
+            runtimeProvider: "claude",
+            isDefault: true,
+            supportedReasoningEfforts: ["medium", "high", "xhigh", "max"],
+            defaultReasoningEffort: "high"
+        )
         let haiku = CodexAppServerModelOption(
             id: "claude-haiku-4-5",
             title: "Claude Haiku 4.5",
             provider: "anthropic",
             runtimeProvider: "claude",
-            isDefault: true,
+            isDefault: false,
             supportedReasoningEfforts: []
         )
 
@@ -89,18 +98,28 @@ final class DefaultModelDisplayTests: XCTestCase {
 
         let pinnedWithEffort = DefaultModelDisplay.overviewSummary(
             for: .codex,
-            modelOptionID: "gpt-6-luna",
+            modelOptionID: luna.id,
             reasoningEffortRawValue: "high",
             allOptions: [astra, luna],
             isRefreshing: false
         )
         XCTAssertEqual(pinnedWithEffort, "GPT-6 Luna · High")
 
+        let providerModelWithEffort = DefaultModelDisplay.overviewSummary(
+            for: .claude,
+            modelOptionID: "",
+            reasoningEffortRawValue: "",
+            allOptions: [opus, haiku],
+            isRefreshing: false
+        )
+        XCTAssertEqual(providerModelWithEffort, "Claude Opus 4.6 · High")
+        XCTAssertFalse(providerModelWithEffort.contains("anthropic"))
+
         let modelWithoutEfforts = DefaultModelDisplay.overviewSummary(
             for: .claude,
-            modelOptionID: "claude-haiku-4-5",
+            modelOptionID: haiku.id,
             reasoningEffortRawValue: "",
-            allOptions: [haiku],
+            allOptions: [opus, haiku],
             isRefreshing: false
         )
         XCTAssertEqual(modelWithoutEfforts, "Claude Haiku 4.5")

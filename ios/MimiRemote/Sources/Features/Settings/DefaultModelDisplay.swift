@@ -45,10 +45,10 @@ enum DefaultModelDisplay {
         let effortOption: CodexAppServerModelOption?
 
         if let pinnedOption {
-            modelTitle = pinnedOption.menuTitle
+            modelTitle = shortModelTitle(for: pinnedOption)
             effortOption = pinnedOption
         } else if let defaultOption = resolvedDefaultOption(for: runtime, allOptions: allOptions) {
-            modelTitle = defaultOption.menuTitle
+            modelTitle = shortModelTitle(for: defaultOption)
             effortOption = defaultOption
         } else if isRefreshing {
             return L10n.text("ui.default_model_loading")
@@ -130,6 +130,11 @@ enum DefaultModelDisplay {
             resolvedEffort,
             runtimeProvider: runtime.rawValue
         )
+    }
+
+    private static func shortModelTitle(for option: CodexAppServerModelOption) -> String {
+        let trimmed = option.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? option.model : trimmed
     }
 
     private static func isUnresolvedClaudeAlias(
