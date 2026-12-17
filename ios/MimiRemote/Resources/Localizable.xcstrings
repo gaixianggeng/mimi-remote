@@ -7841,18 +7841,19 @@
       }
     },
     "ui.computer_version": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "comment": "Version of Mimi running on the currently connected computer, including the build suffix.",
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Computer version"
+            "value": "Mimi on computer"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "电脑端版本"
+            "value": "电脑端 Mimi 版本"
           }
         }
       }
