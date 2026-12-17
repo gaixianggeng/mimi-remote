@@ -188,6 +188,7 @@ struct CompactSingleCanvasBody<ProjectLayer: View>: View {
                 )
                 .opacity(state.isProjectLayerVisible ? 1 : 0)
                 .allowsHitTesting(state.isProjectLayerVisible)
+                .zIndex(state.isProjectLayerVisible ? 1 : 0)
                 .accessibilityHidden(!state.isProjectLayerVisible)
 
             if let allSessionsOverlay {
@@ -195,6 +196,10 @@ struct CompactSingleCanvasBody<ProjectLayer: View>: View {
                     .environment(\.sessionListRenderCovered, state.isAllLayerFrozen)
                     .opacity(state.isAllLayerVisible ? 1 : 0)
                     .allowsHitTesting(state.isAllLayerVisible)
+                    .zIndex(state.isAllLayerVisible ? 1 : 0)
+                    // 隔离外层 `workspace.browser` 的 `.accessibilityIdentifier` 透传，
+                    // 防止全库层内的按钮与搜索控件（如 `sessions.newSession` / `sessions.search`）标识符被覆盖。
+                    .accessibilityElement(children: .contain)
                     .accessibilityHidden(!state.isAllLayerVisible)
             }
         }
