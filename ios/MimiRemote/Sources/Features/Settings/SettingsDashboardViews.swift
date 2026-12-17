@@ -56,6 +56,15 @@ struct ConnectionSettingsView: View {
                     navigation.push(.tailcat, usesDevicePath: isDevicesTab)
                 },
                 usesDevicePath: isDevicesTab,
+                notificationPresentation: showsAddComputerEntry
+                    ? DeviceNotificationRowPresentation.resolve(
+                        notificationsEnabled: lockScreenApprovalStore.notificationsEnabled,
+                        registeredProfileID: lockScreenApprovalStore.registeredProfileID,
+                        activeProfileID: appStore.activeConnectionProfileID,
+                        statusDescription: lockScreenApprovalStore.notificationStatusDescription,
+                        savedProfiles: appStore.connectionProfiles
+                    )
+                    : nil,
                 onPairingCompleted: { completion in
                     if isDevicesTab {
                         navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
@@ -65,36 +74,6 @@ struct ConnectionSettingsView: View {
                 },
                 probesRouteAutomatically: probesRouteAutomatically
             )
-
-            if showsAddComputerEntry {
-                let notificationPresentation = DeviceNotificationRowPresentation.resolve(
-                    notificationsEnabled: lockScreenApprovalStore.notificationsEnabled,
-                    registeredProfileID: lockScreenApprovalStore.registeredProfileID,
-                    activeProfileID: appStore.activeConnectionProfileID,
-                    statusDescription: lockScreenApprovalStore.notificationStatusDescription,
-                    savedProfiles: appStore.connectionProfiles
-                )
-                Section {
-                    NavigationLink(value: SettingsDestination.lockScreenApproval) {
-                        ConnectionRowLabel(
-                            title: notificationPresentation.title,
-                            value: notificationPresentation.value,
-                            systemImage: "bell"
-                        )
-                    }
-                    .settingsStandardListRow()
-                    .accessibilityIdentifier("settings.lockScreenApproval")
-                } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.notifications"))
-                } footer: {
-                    if let footer = notificationPresentation.footer {
-                        Text(footer)
-                            .settingsSectionFooterStyle()
-                            .accessibilityIdentifier("settings.lockScreenApproval.crossHostNotice")
-                    }
-                }
-                .settingsGroupRowStyle()
-            }
         }
         .modifier(
             ConditionalNavigationDestinationModifier(
@@ -277,6 +256,7 @@ struct DeviceNotificationRowPresentation: Equatable {
 /// 单独观察 `ConnectionSettingsDraft`，确保首次配对失败写入 `addComputerError` 时
 /// 导航栏右上角的「稍后连接」按钮能即时出现，且始终绑定 `@StateObject navigation` 的同一份草稿。
 private struct ConnectionSettingsExitToolbarModifier: ViewModifier {
+    @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
     @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
     @ObservedObject var draft: ConnectionSettingsDraft
     let isDevicesTab: Bool
@@ -286,12 +266,21 @@ private struct ConnectionSettingsExitToolbarModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.toolbar {
             if !isDevicesTab, let settingsSheetDismiss {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.text("ui.complete")) {
-                        settingsSheetDismiss()
+                if settingsUsesTranslucentSheet {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton(
+                            action: settingsSheetDismiss,
+                            identifier: "settings.close"
+                        )
                     }
-                    .accessibilityLabel(L10n.text("ui.close_settings"))
-                    .accessibilityIdentifier("settings.connection.close")
+                } else {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("ui.complete")) {
+                            settingsSheetDismiss()
+                        }
+                        .accessibilityLabel(L10n.text("ui.close_settings"))
+                        .accessibilityIdentifier("settings.connection.close")
+                    }
                 }
             } else if let enterWorkbenchFromInitialSetup,
                       ConnectionSettingsView.showsInitialSetupWorkbenchExit(
@@ -323,6 +312,7 @@ struct AddComputerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
+    @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var appStore: AppStore
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
@@ -361,12 +351,21 @@ struct AddComputerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let settingsSheetDismiss {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.text("ui.complete")) {
-                        settingsSheetDismiss()
+                if settingsUsesTranslucentSheet {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton(
+                            action: settingsSheetDismiss,
+                            identifier: "settings.addComputer.close"
+                        )
                     }
-                    .accessibilityLabel(L10n.text("ui.close_settings"))
-                    .accessibilityIdentifier("settings.addComputer.close")
+                } else {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("ui.complete")) {
+                            settingsSheetDismiss()
+                        }
+                        .accessibilityLabel(L10n.text("ui.close_settings"))
+                        .accessibilityIdentifier("settings.addComputer.close")
+                    }
                 }
             }
         }

@@ -372,6 +372,7 @@ struct CapabilitiesView: View {
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.ability"))
+        .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .task {
             if sessionStore.capabilityList == nil {
@@ -794,6 +795,7 @@ struct AppearanceView: View {
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.personalization"))
+        .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(resolvedColorScheme)
         .environment(\.colorScheme, resolvedColorScheme)
         .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
@@ -1505,6 +1507,17 @@ struct TailcatExperimentSettingsView: View {
                 )
                 .settingsRow()
                 .accessibilityIdentifier("settings.experimentalFeatures.status")
+
+                // 中转服务合并进「连接方式」二级页，不再在「电脑连接」一级页与「连接方式」重复并列。
+                NavigationLink(value: SettingsDestination.managedConnectionDevices) {
+                    ConnectionSingleLineRowLabel(
+                        title: L10n.text("ui.relay_service_title"),
+                        value: currentRelayTitle,
+                        systemImage: "network"
+                    )
+                }
+                .settingsStandardListRow()
+                .accessibilityIdentifier("settings.connection.managedConnection")
             } header: {
                 SettingsGroupHeader(showsDivider: false)
             } footer: {
@@ -1609,6 +1622,24 @@ struct TailcatExperimentSettingsView: View {
         )
     }
 
+    private var currentConnectionRoute: ConnectionProfileRoute? {
+        ManagedConnectionDevicesView.currentRoute(
+            profileRoute: appStore.activeConnectionProfile?.connectionRoute,
+            tailcatEnabled: controller.isEnabled,
+            tailcatState: controller.state,
+            fallbackRoute: appStore.savedFallbackConnectionRoute
+        )
+    }
+
+    private var currentRelayTitle: String {
+        let profileID = appStore.activeConnectionProfileID ?? ""
+        return ManagedConnectionDevicesView.currentRelayTitle(
+            route: currentConnectionRoute,
+            savedChoice: controller.relayServiceChoice(profileID: profileID),
+            freeChoice: controller.lastFreeRelayChoice(profileID: profileID)
+        )
+    }
+
     private var statusText: String {
         switch controller.state {
         case .disabled:
@@ -1674,16 +1705,25 @@ extension View {
 
 private struct SettingsCanvasBackgroundModifier: ViewModifier {
     @Environment(\.settingsUsesWorkbenchCanvas) private var settingsUsesWorkbenchCanvas
+    @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let tokens: ThemeTokens
 
     func body(content: Content) -> some View {
-        content.background(
-            (settingsUsesWorkbenchCanvas
-                ? tokens.workbenchCanvasBackground
-                : tokens.background
-            ).ignoresSafeArea()
-        )
+        if settingsUsesTranslucentSheet && !reduceTransparency && colorSchemeContrast != .increased {
+            content
+                .background(Color.clear)
+                .containerBackground(.clear, for: .navigation)
+        } else {
+            content.background(
+                (settingsUsesWorkbenchCanvas
+                    ? tokens.workbenchCanvasBackground
+                    : tokens.background
+                ).ignoresSafeArea()
+            )
+        }
     }
 }
 
