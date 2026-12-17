@@ -8,16 +8,16 @@
 | --- | --- |
 | 报告或处理问题、操作 Issue、分支、PR、完成交付 | [问题归档与执行](docs/operations/agent-guides/issues.md) |
 | 选择或执行验证、交付或 push 前 | [本地验证](CONTRIBUTING.md#本地验证)，先用 `bash ./scripts/verify-change.sh --plan` 查看计划，再按同一模式执行 quick 或 full |
-| 开 PR 或更新已有 PR 前 | [Mac Studio 预验证](docs/operations/apple-ci.md)，有适用的 Apple 任务时默认先在 Studio 跑 |
+| 开 PR 或更新已有 PR 前 | [Mac Studio 预验证](docs/operations/apple-ci.md)，有适用的 Apple 或根模块 Go 任务时默认先在 Studio 跑 |
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
 | 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |
 
-## Apple CI 默认先跑 Mac Studio
+## Apple 和 Go CI 默认先跑 Mac Studio
 
-1. 仅当 PR 由仓库所有者创建、改动已经审阅、来源为同仓库 `codex/` 分支且目标为 `main` 时，默认先跑 Studio。完成本地验证并提交后，用 `bash scripts/ci-pr-scope.sh --base origin/main --head HEAD` 确认范围。无 Apple 任务时走常规 PR。外部代码、CI 控制变更和不适用的任务走 GitHub 托管。
+1. 仅当 PR 由仓库所有者创建、改动已经审阅、来源为同仓库 `codex/` 分支且目标为 `main` 时，默认先跑 Studio。完成本地验证并提交后，用 `bash scripts/ci-pr-scope.sh --base origin/main --head HEAD` 确认范围。`go=true` 也要先跑 Studio。无 Apple 和 Go 任务时走常规 PR。外部代码、CI 控制变更和不适用的任务走 GitHub 托管。
 2. 新 PR 先推主题分支，暂不开 PR。更新已有 PR 时先推到独立的 `codex/` 预验证分支，避免提前触发原 PR 的托管任务。
 3. 在干净且与远端同步的可信 `main` 工作树，按[操作说明](docs/operations/apple-ci.md)运行 `python3 -I -B scripts/ci-apple-controller.py`。用 `git config --local --get mimi.studioHost` 读取本机已核实的 SSH 别名，传入刚推送的分支和完整 SHA，先 `--plan`，再 `--publish`。别名不写入仓库文件。
-4. 确认 `Studio Apple / <任务>` 成功状态已发布，再开 PR 或把原 PR 分支快进到同一提交。基线或提交变化须重新核验。Studio 不可用或证据不匹配时回退托管，测试失败先排查，不能手填成功状态。
+4. 确认适用的 `Studio Apple / <任务>` 和 `Studio Go / linux` 成功状态已发布，再开 PR 或把原 PR 分支快进到同一提交。基线或提交变化须重新核验。Studio 不可用或证据不匹配时回退托管，测试失败先排查，不能手填成功状态。
 5. 核对 GitHub 分流结果和最新 `PR Gate`。必需检查通过且获授权后用普通双亲合并，核对主线是否复用了同一份结果。
 
 ## 始终适用

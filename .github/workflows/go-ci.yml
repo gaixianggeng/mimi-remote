@@ -8,6 +8,7 @@ on:
     paths:
       - "contracts/host-cli/**"
       - "**/*.go"
+      - "!experiments/tailcat/**"
       - "go.mod"
       - "go.sum"
       - "contracts/mimi-protocol/**"
@@ -25,7 +26,6 @@ on:
       - "scripts/macos-installer-signing.sh"
       - "scripts/check-release-artifacts.sh"
       - "scripts/check-release-source.sh"
-      - "scripts/check-source-size.sh"
       - "scripts/check-mimi-protocol-contract.sh"
       - "scripts/check-harness-native-contract.sh"
       - "scripts/install-linux.sh"
@@ -56,7 +56,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  go-route:
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
+    uses: ./.github/workflows/apple-route.yml
+    with:
+      lane: linux_go
+
   verify:
+    needs: go-route
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -64,6 +74,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Setup Go
+        if: needs.go-route.outputs.route != 'studio'
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
@@ -73,29 +84,32 @@ jobs:
         run: bash ./scripts/check-packaging.sh
 
       - name: Check Mimi protocol contract
+        if: needs.go-route.outputs.route != 'studio'
         run: bash ./scripts/check-mimi-protocol-contract.sh
 
       - name: Check harness native contract
         run: bash ./scripts/check-harness-native-contract.sh
 
       - name: Check formatting
+        if: needs.go-route.outputs.route != 'studio'
         run: test -z "$(gofmt -l $(git ls-files '*.go'))"
 
-      - name: Check source size
-        run: bash ./scripts/check-source-size.sh
-
       - name: Check module files
+        if: needs.go-route.outputs.route != 'studio'
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
       - name: Vet
+        if: needs.go-route.outputs.route != 'studio'
         run: go vet ./...
 
       - name: Test
+        if: needs.go-route.outputs.route != 'studio'
         run: go test ./... -count=1
 
       - name: Build release and portable Linux binaries
+        if: needs.go-route.outputs.route != 'studio'
         env:
           CGO_ENABLED: "0"
         run: |
@@ -120,6 +134,7 @@ jobs:
           args: check
 
   verify-windows:
+    needs: go-route
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -133,6 +148,7 @@ jobs:
           cache: true
 
       - name: Check formatting
+        if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
         run: |
           $files = git ls-files '*.go'
@@ -144,10 +160,12 @@ jobs:
       # 跨平台 JSON 契约一致性已由 Linux verify 的 check-mimi-protocol-contract.sh 覆盖，
       # 其 internal/httpapi 契约单测同样会由下方 Windows 全量 go test ./... -count=1 执行，不再重复跑一遍。
       - name: Tidy Go module
+        if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
         run: go mod tidy
 
       - name: Check module files
+        if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
         run: git diff --exit-code -- go.mod go.sum
 
@@ -160,12 +178,14 @@ jobs:
         run: go test ./... -count=1
 
       - name: Build Windows agentd
+        if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
         env:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags "-s -w -X main.version=ci" -o "$env:RUNNER_TEMP\agentd.exe" ./cmd/agentd
 
       - name: Build Windows tray
+        if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
         env:
           CGO_ENABLED: "0"

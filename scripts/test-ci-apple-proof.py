@@ -92,6 +92,18 @@ class AppleProofTests(unittest.TestCase):
             self.expect("studio", lane)
         self.assertFalse(any("pulls?" in cmd[-1] for cmd in self.commands))
 
+    def test_linux_go_binds_targets_and_both_events(self):
+        self.status.update(context="Studio Go / linux",
+                           description=proof.description(BASE, HEAD, TREE, "linux_go"))
+        self.expect("studio", "linux_go")
+        self.expect("hosted", "darwin_go")
+        self.push()
+        self.expect("studio", "linux_go")
+        with patch.object(proof, "GO_TARGETS", "other"):
+            self.expect("hosted", "linux_go")
+        self.deltas[f"{BASE}...{HEAD}"] = b"scripts/ci-apple-go.sh\0"
+        self.expect("hosted", "linux_go")
+
     def test_only_exact_latest_success(self):
         self.statuses = [{"context": "other"}, self.status]
         self.expect("studio")

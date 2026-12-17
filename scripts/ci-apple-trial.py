@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Time Apple jobs in a clean, already reviewed merge checkout. Does not publish checks."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import fcntl
 import json
@@ -97,6 +98,8 @@ def plan(base, head):
     ])
     if not hosted_full and match_full(paths, trigger["pull_request"]["paths"]):
         jobs.append(("full", 4500, 'bash scripts/test-ios-full-suite.sh --result-dir "$RUNNER_TEMP/ios-full-suite"'))
+    if scope["go"] == "true":
+        jobs.append(("linux", 900, "bash scripts/ci-apple-go.sh"))
     if not jobs:
         raise ValueError("No Apple jobs apply")
     return jobs
@@ -208,6 +211,37 @@ def execute(command, timeout, name=None):
         return 124
 
 
+def run_stage(job, out):
+    name, timeout, command = job
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    print(started, name, "start", flush=True)
+    before = time.monotonic()
+    code = execute(command, timeout, name)
+    stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
+    if not code:
+        try:
+            stage["xctest"] = counts(out, name)
+        except (ValueError, KeyError, subprocess.CalledProcessError):
+            stage["evidence_error"] = True
+    return stage
+
+
+def run_stages(jobs, out, ids):
+    # Linux reads Git objects into a separate VM. Keep simulator and macOS
+    # builds serial, and preserve the original plan order in the evidence.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        linux = None
+        if jobs[-1][0] == "linux":
+            verify_checkout(*ids)
+            linux = pool.submit(run_stage, jobs[-1], out)
+        for job in jobs:
+            verify_checkout(*ids)
+            if job[0] == "linux":
+                yield linux.result()
+            else:
+                yield run_stage(job, out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("merge", "base", "head"):
@@ -250,23 +284,12 @@ def main():
             "required": [name for name, _, _ in jobs], "stages": [],
             "complete": False, "passed": False,
         }
-        for name, timeout, command in jobs:
-            verify_checkout(*ids)
-            started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            print(started, name, "start", flush=True)
-            before = time.monotonic()
-            code = execute(command, timeout, name)
-            stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
-            if not code:
-                try:
-                    stage["xctest"] = counts(out, name)
-                except (ValueError, KeyError, subprocess.CalledProcessError):
-                    stage["evidence_error"] = True
+        for stage in run_stages(jobs, out, ids):
             report["stages"].append(stage)
             (out / "summary.json").write_text(json.dumps(report, indent=2))
             print(json.dumps(stage), flush=True)
-            if code in (75, 124):
-                return code
+            if stage["exit"] in (75, 124):
+                return stage["exit"]
         verify_checkout(*ids)
         report["complete"] = True
         report["passed"] = not any(s["exit"] or s.get("evidence_error") for s in report["stages"])

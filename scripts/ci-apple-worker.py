@@ -38,7 +38,7 @@ def checkout(base, head, tree, branch):
     merge = git("hash-object", "-t", "commit", "-w", "--stdin", data=candidate(base, head, tree))
     git("checkout", "--quiet", "--no-overwrite-ignore", "--detach", merge)
     if git("diff", "--name-only", "--no-renames", base, "--", "scripts/ci-apple-trial.py",
-           "scripts/ios-device-gui-handoff-macos.sh"):
+           "scripts/ci-apple-go.sh", "scripts/ios-device-gui-handoff-macos.sh"):
         raise ValueError("Untrusted launch scripts")
     return merge
 

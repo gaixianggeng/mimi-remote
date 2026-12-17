@@ -33,10 +33,10 @@ class AppleTrialTests(unittest.TestCase):
     def test_plan(self):
         real = trial.read
 
-        def simulate(ios, mac, darwin, path):
+        def simulate(ios, mac, darwin, path, go="false"):
             def read(*args):
                 if args[0] == "bash":
-                    return f"ios={ios}\nmacos={mac}\ndarwin_go={darwin}"
+                    return f"ios={ios}\nmacos={mac}\ndarwin_go={darwin}\ngo={go}"
                 return real(*args)
 
             original = trial.subprocess.check_output
@@ -50,6 +50,9 @@ class AppleTrialTests(unittest.TestCase):
                 return [n for n, _, _ in trial.plan("b" * 40, "c" * 40)]
 
         ios = ["preflight", "localization", "core", "image"]
+        self.assertEqual(simulate("false", "false", "true", "internal/httpapi/router.go", "true"),
+                         ["darwin", "linux"])
+        self.assertEqual(simulate("false", "false", "false", "cmd/service_windows.go", "true"), ["linux"])
         self.assertEqual(simulate("true", "true", "false", "ios/MimiRemote/test.swift"), ios + ["mac"])
         self.assertEqual(simulate("true", "false", "true", "config/ios-tests/nightly-classes.txt"),
                          ["darwin"] + ios + ["full"])

@@ -17,6 +17,7 @@ STAGES = {
     "ios": ("preflight", "localization", "core", "image"),
     "macos": ("mac",),
     "full": ("full",),
+    "linux_go": ("linux",),
 }
 
 
@@ -112,7 +113,7 @@ def publish(report, base, head, tree, branch) -> list[str]:
     lanes = validate(report, base, head, tree)
     owner_id = check_remote(base, head, branch)
     for lane in lanes:
-        fields = {"state": "success", "context": f"Studio Apple / {lane}",
+        fields = {"state": "success", "context": proof.context(lane),
                   "description": proof.description(base, head, tree, lane)}
         status = api(REPOSITORY + "/statuses/" + head, **fields)
         creator = status.get("creator")

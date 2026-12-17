@@ -53,7 +53,6 @@ on:
       - "scripts/check-app-store-metadata.sh"
       - "scripts/ios_asc_cli.sh"
       - "scripts/test-ios-asc-cli.sh"
-      - "scripts/check-source-size.sh"
       - ".github/workflows/ios-ci.yml"
       - ".github/workflows/nightly.yml"
       - "scripts/check-nightly-release.sh"

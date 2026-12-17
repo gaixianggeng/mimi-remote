@@ -1,4 +1,4 @@
-# 在专用 Mac 上预先执行 Apple 测试
+# 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
 `codex/` 分支，目标为 `main`。外部贡献、未知来源或改动 CI 验证流程的 PR 走 GitHub 托管。
@@ -20,6 +20,26 @@
   使用没有个人数据、生产权限和发布凭据的专用账号或虚拟机。逐次审阅代码与依赖，
   不接收外部提交自动触发，也不给测试进程传 GitHub 写入身份。
 
+## 根模块 Go
+
+`go=true` 时复用下面的同一控制器。Studio 把合并树的 Git 对象传到独立的 Ubuntu 24.04 arm64 虚拟机，核对树哈希后运行格式、模块、协议、vet 和 `go test ./... -count=1`。只缓存依赖与编译产物。Linux 任务可与原有 macOS 任务并行，宿主的源码与签名目录不挂进虚拟机。测试代码仍须先审阅。
+
+用 Homebrew 安装 Lima 后，在执行端创建一次专用实例。已有实例不要重复创建。
+
+```bash
+limactl start --name=mimi-go --tty=false --vm-type=vz --cpus=6 --memory=8 --disk=24 \
+  --mount-none --containerd=none \
+  --set '.ssh.loadDotSSHPubKeys = false | .ssh.forwardAgent = false | .propagateProxyEnv = false | .portForwards = [{"guestPortRange":[1,65535],"ignore":true}]' \
+  template:ubuntu-24.04
+limactl shell --workdir=/tmp mimi-go
+```
+
+在虚拟机内安装 `build-essential`、Git、Ruby、Python 3 和 Go。将 [Go 官方下载](https://go.dev/dl/)的 `go1.25.0.linux-arm64.tar.gz` 校验 SHA-256 后解包至 `/opt/mimi-go`，确认 `/opt/mimi-go/bin/go version` 与根模块一致。升级时同步核对执行脚本和校验摘要。控制器会启动已停止的同名实例。没有可用实例或版本不匹配时走托管验证。
+
+- 有效的 `Studio Go / linux` 记录覆盖 Linux arm64 测试、Linux amd64 服务端与托盘、Linux arm64 托盘和 Windows amd64 两个二进制的交叉编译。托管回退在 Ubuntu x64 运行。交叉编译不执行目标二进制。
+- GitHub 始终运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。独立的 Tailcat 模块继续走 iOS 集成任务。
+- 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
+
 ## 开 PR 前
 
 先完成日常分层验证，审阅差异，推送主题分支。控制端在可信主线目录运行下列命令。
@@ -32,7 +52,7 @@ python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPI
 ```
 
 第一条只在专用副本准备合并并核对范围。第二条实际运行并在全部通过后逐项发布
-`Studio Apple / <任务>` 提交状态。省略两个可选开关时只测试，不写 GitHub。
+`Studio Apple / <任务>` 或 `Studio Go / linux` 提交状态。省略两个可选开关时只测试，不写 GitHub。
 执行端只通过匿名 HTTPS 拉取固定仓库，核对两端计算的合并树，串行复用缓存和模拟器。
 控制端只接受当前 SSH 调用的结果，复核阶段、测试计数、工具链、提交、两条远端分支和仓库所有者。
 失败时检查专用副本旁 `results` 下的私有汇总与测试结果包，不上传原始日志。
