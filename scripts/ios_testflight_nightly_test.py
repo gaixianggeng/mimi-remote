@@ -78,6 +78,7 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(agent["ProgramArguments"][-1], "--run")
         self.assertNotIn("RunAtLoad", agent)
         self.assertNotIn("KeepAlive", agent)
+        self.assertNotEqual(agent.get("ProcessType"), "Background")
 
     def test_check_only(self):
         nightly.run(True)
