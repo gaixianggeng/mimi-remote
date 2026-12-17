@@ -51,9 +51,6 @@ exception_reason() {
     ios/MimiRemote/Sources/State/SessionStoreConnection.swift)
       printf '%s' '会话连接、事件归并与本地状态兼容逻辑，后续按连接生命周期和状态职责拆分'
       ;;
-    ios/MimiRemote/Sources/State/SessionStoreHistory.swift)
-      printf '%s' '会话创建、历史加载与列表恢复逻辑，后续按历史分页、列表和恢复职责拆分'
-      ;;
     *) return 1 ;;
   esac
 }
