@@ -1609,11 +1609,11 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     func testCompactPhoneWorkspacesTabClearsBottomTabBarForBothSessionsAndSuggestions() async throws {
         let sessionGap = try await measureWorkspaceBottomGap(openedWorkspaces: true, lastElementID: "workspace.session.sess-18")
         let suggestionGap = try await measureWorkspaceBottomGap(openedWorkspaces: false, lastElementID: "workspace.suggestions.footer")
-        // The production phone shell leaves about 104 pt here. Allow safe-area differences without hiding a missing or doubled inset.
-        for (page, gap) in [("Sessions", sessionGap), ("Suggestions", suggestionGap)] {
-            XCTAssertGreaterThanOrEqual(gap, 80, "\(page): the bottom content must clear the tab bar with its normal inset")
-            XCTAssertLessThanOrEqual(gap, 128, "\(page): the bottom content should stay near the tab bar")
-        }
+        // 紧凑单画布取消底部 4 Tab 栏：会话列表为右下角浮起新建按钮让位（~106pt），候选目录仅留正常底部安全边距（~24pt），不再残留旧 118pt 底栏空洞。
+        XCTAssertGreaterThanOrEqual(sessionGap, 74, "Sessions: bottom content must clear the floating new-session button")
+        XCTAssertLessThanOrEqual(sessionGap, 160, "Sessions: bottom content should not leave excessive empty space")
+        XCTAssertGreaterThanOrEqual(suggestionGap, 12, "Suggestions: bottom content must keep readable bottom margin")
+        XCTAssertLessThanOrEqual(suggestionGap, 68, "Suggestions: removing the bottom tab bar must reclaim the old tab bar clearance")
     }
 
     @MainActor
@@ -1629,24 +1629,40 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
         defaults.set(false, forKey: browseDefaultKey)
         var route = WorkbenchRestorationRoute.workspaces
+        // 宽屏 iPad 保持「仅显示当前目录 · 查看全部会话」入口；紧凑单画布已由顶部固定「全部」承担。
         let root = makeWorkbenchShell(
             appStore: appStore, sessionStore: sessionStore, defaults: defaults,
-            route: Binding(get: { route }, set: { route = $0 })
+            route: Binding(get: { route }, set: { route = $0 }),
+            interfaceIdiom: .pad, sizeClass: .regular
         )
+        .environment(\.accessibilityEnabled, true)
 
-        let testWindow = makePhoneTestWindow(rootView: root)
-        defer { testWindow.tearDown() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let size = CGSize(width: 1_366, height: 1_024)
+        window.frame = CGRect(origin: .zero, size: size)
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
         let buttonID = "workspace.viewAllSessions"
         let showsScopeLink = await waitUntil(timeout: .seconds(4)) {
-            testWindow.enforcePhoneBoundsAndLayout()
-            return self.findAccessibilityElement(identifier: buttonID, in: testWindow.window) != nil
+            window.frame = CGRect(origin: .zero, size: size)
+            host.view.frame = window.bounds
+            window.layoutIfNeeded()
+            return self.findAccessibilityElement(identifier: buttonID, in: window) != nil
         }
         XCTAssertTrue(showsScopeLink)
-        XCTAssertNotNil(findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: testWindow.window))
+        XCTAssertNotNil(findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: window))
         sessionStore.sessionSearchQuery = "previous session filter"
-        XCTAssertTrue(activateAccessibilityElement(identifier: buttonID, in: testWindow.window))
+        XCTAssertTrue(activateAccessibilityElement(identifier: buttonID, in: window))
         let clearedFilters = await waitUntil(timeout: .seconds(4)) {
-            testWindow.enforcePhoneBoundsAndLayout()
+            window.layoutIfNeeded()
             return route == .sessions && sessionStore.sessionSearchQuery.isEmpty
         }
         XCTAssertTrue(clearedFilters)
@@ -1760,10 +1776,12 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         defer { testWindow.tearDown() }
         let window = testWindow.window
         var bottomGap: CGFloat?
+        var sawTabBar = false
         _ = await waitUntil(timeout: .seconds(4)) {
             testWindow.enforcePhoneBoundsAndLayout()
-            let views = self.allDescendantViews(in: window).filter { !$0.isHidden && $0.alpha > 0.01 }
-            guard let tabBar = views.compactMap({ $0 as? UITabBar }).first,
+            let views = self.allDescendantViews(in: window).filter { self.isEffectivelyVisible($0) }
+            sawTabBar = !views.compactMap({ $0 as? UITabBar }).isEmpty
+            guard !sawTabBar,
                   let scroll = views.compactMap({ $0 as? UIScrollView })
                     .filter({ $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height })
                     .max(by: { $0.contentSize.height < $1.contentSize.height }) else { return false }
@@ -1775,13 +1793,13 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             }
             guard let last = self.findAccessibilityElement(identifier: lastElementID, in: window),
                   last.accessibilityFrame.height > 0 else { return false }
-            let barFrame = tabBar.convert(tabBar.bounds, to: window)
-            guard barFrame.minY > 700 else { return false }
             let lastFrame = window.convert(last.accessibilityFrame, from: window.screen.coordinateSpace)
-            bottomGap = barFrame.minY - lastFrame.maxY
+            let safeBottomY = window.bounds.maxY - window.safeAreaInsets.bottom
+            bottomGap = safeBottomY - lastFrame.maxY
             return true
         }
-        return try XCTUnwrap(bottomGap, "Expected the phone tab bar and last workspace element: \(lastElementID)")
+        XCTAssertFalse(sawTabBar, "Compact single-canvas phone layout must not mount a bottom UITabBar")
+        return try XCTUnwrap(bottomGap, "Expected the last workspace element: \(lastElementID)")
     }
 
     @MainActor
@@ -1922,6 +1940,18 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         let handle = PhoneTestWindow(window: window, host: host, previousKeyWindow: previousKeyWindow)
         handle.enforcePhoneBoundsAndLayout()
         return handle
+    }
+
+    @MainActor
+    private func isEffectivelyVisible(_ view: UIView) -> Bool {
+        var current: UIView? = view
+        while let node = current {
+            if node.isHidden || node.alpha <= 0.01 {
+                return false
+            }
+            current = node.superview
+        }
+        return true
     }
 
     @MainActor

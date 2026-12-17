@@ -1,5 +1,116 @@
 import SwiftUI
 
+/// MeeGo / Harmattan 图标底板不是规则圆角矩形，也不是完全对称的超椭圆。
+/// 归一化 Bézier 控制点让上下边略平、左右边轻微收腰，并保留四角细微不同的饱满度。
+struct WorkspaceIconMeeGoShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(
+                x: rect.minX + rect.width * x,
+                y: rect.minY + rect.height * y
+            )
+        }
+
+        var path = Path()
+        path.move(to: point(0.27, 0.045))
+        path.addCurve(
+            to: point(0.75, 0.035),
+            control1: point(0.41, 0.018),
+            control2: point(0.61, 0.015)
+        )
+        path.addCurve(
+            to: point(0.955, 0.26),
+            control1: point(0.88, 0.045),
+            control2: point(0.945, 0.14)
+        )
+        path.addCurve(
+            to: point(0.95, 0.72),
+            control1: point(0.985, 0.40),
+            control2: point(0.98, 0.59)
+        )
+        path.addCurve(
+            to: point(0.71, 0.955),
+            control1: point(0.93, 0.85),
+            control2: point(0.84, 0.945)
+        )
+        path.addCurve(
+            to: point(0.26, 0.96),
+            control1: point(0.57, 0.985),
+            control2: point(0.40, 0.985)
+        )
+        path.addCurve(
+            to: point(0.045, 0.70),
+            control1: point(0.14, 0.945),
+            control2: point(0.055, 0.84)
+        )
+        path.addCurve(
+            to: point(0.055, 0.25),
+            control1: point(0.018, 0.57),
+            control2: point(0.025, 0.39)
+        )
+        path.addCurve(
+            to: point(0.27, 0.045),
+            control1: point(0.065, 0.13),
+            control2: point(0.15, 0.055)
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// 项目图标的唯一视觉实现。工作区胶囊、会话项目锚点和侧栏都复用它，
+/// 仅通过尺寸形成层级，不再各自维护底色、轮廓和 Emoji 比例。
+struct WorkspaceProjectIconTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let content: WorkspaceProjectIconContent
+    let size: CGFloat
+    let tokens: ThemeTokens
+
+    var body: some View {
+        Group {
+            switch content {
+            case let .character(character):
+                Image(character.assetName)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(WorkspaceIconMeeGoShape())
+            case let .emoji(emoji):
+                Text(emoji)
+                    .font(.system(size: size * 0.58))
+                    .frame(width: size, height: size)
+                    .background(
+                        emojiTint(emoji).opacity(colorScheme == .dark ? 0.30 : 0.18),
+                        in: WorkspaceIconMeeGoShape()
+                    )
+            }
+        }
+        .overlay {
+            WorkspaceIconMeeGoShape()
+                .stroke(
+                    tokens.border.opacity(colorScheme == .dark ? 0.72 : 0.42),
+                    lineWidth: size >= 20 ? 0.75 : 0.5
+                )
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func emojiTint(_ emoji: String) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.91, green: 0.63, blue: 0.48),
+            Color(red: 0.47, green: 0.67, blue: 0.78),
+            Color(red: 0.76, green: 0.64, blue: 0.42),
+            Color(red: 0.88, green: 0.72, blue: 0.34),
+            Color(red: 0.64, green: 0.70, blue: 0.48),
+            Color(red: 0.72, green: 0.53, blue: 0.72),
+        ]
+        return palette[WorkspaceAppearanceStore.tintIndex(for: emoji, count: palette.count)]
+    }
+}
+
 /// 仅在图标选择器真正打开时按需计算其他工作区已占用的图标集合，
 /// 避免顶部胶囊栏每次渲染都对全部项目做 O(N²) 集合构造。
 enum WorkspaceProjectChipIconExclusions {
@@ -53,7 +164,7 @@ enum WorkspaceProjectChipIconExclusions {
 ///   避免放入 `.background { Color.clear.workbenchGlassSurface(...) }` 时在 iOS 26/27 `GlassEffectContainer`
 ///   中被玻璃透镜覆盖导致头像与文字发灰模糊；
 /// - 其余静止非选中胶囊使用轻量底板（无模糊、无阴影），避免全顶栏 N 个玻璃离屏 pass。
-private struct WorkspaceProjectChipSurfaceModifier: ViewModifier {
+struct WorkspaceProjectChipSurfaceModifier: ViewModifier {
     let surfaceMode: WorkspaceStripChipChromePolicy.SurfaceMode
     let tintLevel: Double
     let tokens: ThemeTokens

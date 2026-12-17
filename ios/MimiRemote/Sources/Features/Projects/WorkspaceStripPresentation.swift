@@ -60,11 +60,12 @@ enum WorkspaceStripLayout {
         hasBottomTabBar: Bool,
         contentPadding: CGFloat = horizontalPadding,
         enabledRuntimeCount: Int = 2,
-        dynamicTypeSize: DynamicTypeSize = .large
+        dynamicTypeSize: DynamicTypeSize = .large,
+        isCompactSingleCanvas: Bool = false
     ) -> Bool {
-        // 底部 Tab 栏时新建按钮必须留在筛选行，横屏 iPhone 也不能切到 inline 布局。
-        // 辅助功能字号下多段控件会挤压工作区胶囊，退回弹窗筛选行保证可读性。
-        guard !hasBottomTabBar, !dynamicTypeSize.isAccessibilitySize else { return false }
+        // 紧凑单画布项目条承载左侧固定「全部」与项目切换，「全部」模式不含单项目 Runtime 筛选；
+        // 底部 Tab 栏时新建按钮必须留在筛选行；辅助功能字号下多段控件会挤压工作区胶囊。
+        guard !isCompactSingleCanvas, !hasBottomTabBar, !dynamicTypeSize.isAccessibilitySize else { return false }
 
         let availableContentWidth = minimumContentWidth(viewportWidth: viewportWidth, contentPadding: contentPadding)
         let minimumWidth = inlineRuntimePickerMinimumWidth(
@@ -74,32 +75,62 @@ enum WorkspaceStripLayout {
         return availableContentWidth >= minimumWidth
     }
 
+    /// 紧凑单画布下允许非选中相邻项目露出短名的项目上限与宽度预算。
+    static let compactFewProjectLimit: Int = 3
+    static let compactMinimumRestingNameWidth: CGFloat = 40
+    static let compactSelectedNameAllowance: CGFloat = 76
+
     /// 首帧只扣除固定的目录按钮和间距，之后使用已扣除全部控件的滚动区实测宽度。
-    /// 窄屏优先保留一至两个完整的相邻头像，更多项目可横滑查看。
+    /// 窄屏优先保留一至两个完整的相邻头像（或少项目时的短名预算），更多项目可横滑查看。
     static func compactNameWidthLimit(
         projectCount: Int,
         viewportWidth: CGFloat,
-        contentWidth: CGFloat
+        contentWidth: CGFloat,
+        restingNameDisclosure: CGFloat = 0
     ) -> CGFloat? {
         guard projectCount > 1 else { return nil }
         let control = WorkbenchChromeIconMetrics.minimumHitTarget + compactControlSpacing
         let width = viewportWidth > 0 ? viewportWidth : contentWidth - control
         guard width > 0 else { return 112 }
 
-        // 选中项两侧各比普通项多 4pt。
+        // 选中项两侧各比普通项多 4pt；相邻项如处于少项目短名露出态，同步计入其短名宽度避免挤出视口。
         let nameBudget = width - chipHeight - 8
-        let neighbor = chipHeight + chipSpacing
+        let neighbor = chipHeight + chipSpacing + restingNameWidth * min(max(restingNameDisclosure, 0), 1)
         let visibleNeighbors = min(projectCount - 1, nameBudget >= restingNameWidth + 2 * neighbor ? 2 : 1)
         return max(restingNameWidth, nameBudget - CGFloat(visibleNeighbors) * neighbor)
     }
 
     /// 使用胶囊滚动区的真实宽度，而不是设备宽度。浮动侧栏会持续改变详情区宽度，
     /// 因此这里同时受宽屏阈值和项目数量预算约束：空间不足时仍退回纯头像。
+    /// 紧凑单画布且项目数较少（≤ 3）且宽度富余时，允许非选中相邻项目露出短名；超多项目自动收成头像圆。
     static func restingNameDisclosure(
         viewportWidth: CGFloat,
-        projectCount: Int
+        projectCount: Int,
+        allowsCompactFewProjectDisclosure: Bool = false
     ) -> CGFloat {
-        guard viewportWidth > 0, projectCount > 1 else { return 0 }
+        guard viewportWidth > 0, projectCount > 0 else { return 0 }
+
+        if allowsCompactFewProjectDisclosure, projectCount <= compactFewProjectLimit {
+            if projectCount == 1 {
+                let remainingWidth = max(0, viewportWidth - chipHeight)
+                return remainingWidth >= compactMinimumRestingNameWidth
+                    ? min(1, remainingWidth / restingNameWidth)
+                    : 0
+            }
+            let collapsedWidth = CGFloat(projectCount) * chipHeight
+                + CGFloat(projectCount - 1) * chipSpacing
+                + 8
+            let remainingWidth = max(
+                0,
+                viewportWidth - collapsedWidth - compactSelectedNameAllowance
+            )
+            let perNeighborWidth = remainingWidth / CGFloat(projectCount - 1)
+            if perNeighborWidth >= compactMinimumRestingNameWidth {
+                return min(1, perNeighborWidth / restingNameWidth)
+            }
+        }
+
+        guard projectCount > 1 else { return 0 }
 
         let widthProgress = min(max((viewportWidth - 760) / 240, 0), 1)
         // 滚动区实测宽度已扣除固定的目录按钮，内部只计算项目和它们之间的间距。
@@ -378,8 +409,8 @@ enum WorkspaceProjectChipPresentation {
         }
         let restingNameWidth = min(
             measuredNameWidth,
-            WorkspaceStripLayout.restingNameWidth
-        ) * restingNameDisclosure
+            WorkspaceStripLayout.restingNameWidth * restingNameDisclosure
+        )
         return restingNameWidth + (measuredNameWidth - restingNameWidth) * selectionProgress
     }
 }
@@ -823,5 +854,157 @@ struct WorkspaceStripChipVisibilityProbe: View {
             } action: { onVisibilityChange($0) }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+enum WorkspaceSessionAgeBoundary {
+    static let staleInterval: TimeInterval = 12 * 60 * 60
+
+    static func firstStaleIndex(
+        in sessions: [AgentSession],
+        excludingSessionIDs: Set<SessionID> = [],
+        now: Date = Date()
+    ) -> Int? {
+        // 工作区会话已经按 SessionIndexStore.orderingDate 倒序排列；
+        // 置顶会话可以跨越时间分组，因此排除后再寻找普通会话的 12 小时边界。
+        sessions.firstIndex { session in
+            !excludingSessionIDs.contains(session.id) &&
+            now.timeIntervalSince(SessionIndexStore.orderingDate(for: session)) > staleInterval
+        }
+    }
+
+    /// 只有分界线上方确实有较新的会话时才值得画 12 小时分界。
+    static func showsBoundary(firstStaleIndex: Int?) -> Bool {
+        guard let firstStaleIndex else { return false }
+        return firstStaleIndex > 0
+    }
+}
+
+/// View 层只记录“哪次调用仍有资格回写”，真实请求复用继续由 SessionStore single-flight 决定。
+struct WorkspaceSessionLoadInvocationTokens {
+    private var latestByKey: [WorkspaceSessionPresentationKey: UUID] = [:]
+
+    @discardableResult
+    mutating func begin(for key: WorkspaceSessionPresentationKey) -> UUID {
+        let invocationID = UUID()
+        latestByKey[key] = invocationID
+        return invocationID
+    }
+
+    func isCurrent(_ invocationID: UUID, for key: WorkspaceSessionPresentationKey) -> Bool {
+        latestByKey[key] == invocationID
+    }
+
+    mutating func remove(where shouldRemove: (WorkspaceSessionPresentationKey) -> Bool) {
+        latestByKey = latestByKey.filter { !shouldRemove($0.key) }
+    }
+}
+
+enum WorkspaceCatalogLoadState: Equatable {
+    case idle
+    case loading
+    case loaded
+    case failed(String)
+}
+
+enum WorkspaceCatalogLoadResult: Equatable {
+    case loaded
+    case cancelled
+    case failed(String)
+}
+
+enum WorkspaceSessionLoadFailureDisposition: Equatable {
+    case cancelled
+    case failed(String)
+}
+
+/// Session 首屏和 catalog/open 使用同一套明确取消分类，避免 URL transport 取消落入用户错误态。
+func workspaceSessionLoadFailureDisposition(_ error: Error) -> WorkspaceSessionLoadFailureDisposition {
+    isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message)
+}
+
+struct WorkspaceCatalogRefreshScope: Equatable {
+    let hostScope: HostScope
+    let credentialsSuspended: Bool
+    var hasNoConfiguredHost: Bool = false
+}
+
+struct WorkspaceSessionRefreshScope: Equatable {
+    let presentationKey: WorkspaceSessionPresentationKey?
+    let needsInitialLoad: Bool
+    var hasNoConfiguredHost: Bool = false
+}
+
+/// Catalog 没有底层 single-flight；这里只隔离 View 调用的提交权，避免旧请求回写或把取消留成永久 loading。
+struct WorkspaceCatalogLoadCoordinator {
+    private(set) var state: WorkspaceCatalogLoadState = .idle
+    private var currentInvocationID: UUID?
+
+    @discardableResult
+    mutating func begin(showsLoadingState: Bool = true) -> UUID {
+        let invocationID = UUID()
+        currentInvocationID = invocationID
+        if showsLoadingState {
+            state = .loading
+        }
+        return invocationID
+    }
+
+    func isCurrent(_ invocationID: UUID) -> Bool {
+        currentInvocationID == invocationID
+    }
+
+    mutating func reset() {
+        currentInvocationID = nil
+        state = .idle
+    }
+
+    @discardableResult
+    mutating func complete(
+        _ invocationID: UUID,
+        result: WorkspaceCatalogLoadResult,
+        hasCachedProjects: Bool
+    ) -> Bool {
+        guard isCurrent(invocationID) else {
+            return false
+        }
+        switch result {
+        case .loaded:
+            state = .loaded
+        case .cancelled:
+            state = hasCachedProjects ? .loaded : .idle
+        case .failed(let message):
+            state = .failed(message)
+        }
+        return true
+    }
+}
+
+/// 统一计算工作区根页（候选项目列表与工作区会话详情）的滚动底部边距（#1108）。
+///
+/// 规则与 `SessionListView` / `SettingsView` 一致：
+/// - 紧凑导航显式传入 `bottomContentMargin` 时直接使用（iPhone 底部 Tab 栏为 118pt，iPadOS 26 顶部 Tab 为 24pt）；
+/// - 未显式传入且处于底部 Tab 栏时回落到环境 `workbenchBottomChromeClearance`；
+/// - 宽屏或顶部 Tab 栏不额外预留底部 Tab 高度，仅在存在右下角浮起新建按钮时补充 FAB 让位高度。
+enum WorkspaceBottomContentMarginPolicy {
+    static func resolvedMargin(
+        explicitMargin: CGFloat?,
+        hasCompactTabBar: Bool,
+        hasBottomTabBar: Bool,
+        environmentClearance: CGFloat,
+        includesFloatingActionButtonAllowance: Bool
+    ) -> CGFloat {
+        let baseMargin: CGFloat
+        if let explicitMargin {
+            baseMargin = explicitMargin
+        } else if hasCompactTabBar && hasBottomTabBar {
+            baseMargin = environmentClearance
+        } else {
+            baseMargin = WorkbenchPageLayout.regularPadding
+        }
+        let fabAllowance: CGFloat = (includesFloatingActionButtonAllowance && !hasBottomTabBar)
+            ? WorkspaceSessionFabMetrics.contentBottomAllowance
+            : 0
+        return baseMargin + fabAllowance
     }
 }

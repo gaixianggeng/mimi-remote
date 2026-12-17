@@ -345,6 +345,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workspaceSessionRowsCovered) private var workspaceSessionRowsCovered
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
@@ -527,7 +528,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(.bottom, 2)
             }
 
-            if browseScope.singleRuntimeChoice == .codex, let openAllSessions {
+            if CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: browseScope.singleRuntimeChoice == .codex,
+                hasOpenAllSessionsAction: openAllSessions != nil,
+                isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded
+            ), let openAllSessions {
                 WorkspaceDirectoryScopeRow(isPad: isPad, openAllSessions: openAllSessions)
                     .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }

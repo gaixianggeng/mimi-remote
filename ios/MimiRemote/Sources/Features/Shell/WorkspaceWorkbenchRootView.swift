@@ -149,6 +149,9 @@ struct WorkspaceWorkbenchRootView: View {
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
     let browseSelection: WorkspaceBrowseSelectionBox
+    var compactCanvasMode: Binding<CompactCanvasMode>? = nil
+    var hasCrossProjectAttention: Bool = false
+    var compactAllSessionsOverlay: (() -> AnyView)? = nil
 
     var body: some View {
         WorkspaceRootView(
@@ -166,7 +169,10 @@ struct WorkspaceWorkbenchRootView: View {
             onWorkspaceSelectionChange: {
                 browseSelection.record($0)
                 prioritizeSessionLibrary(workspaceID: $0)
-            }
+            },
+            compactCanvasMode: compactCanvasMode,
+            hasCrossProjectAttention: hasCrossProjectAttention,
+            compactAllSessionsOverlay: compactAllSessionsOverlay
         )
         .onAppear { prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID) }
         .onChange(of: browseScope) { _, _ in

@@ -1,0 +1,691 @@
+import SwiftUI
+import UIKit
+import XCTest
+@testable import MimiRemote
+
+final class CompactWorkspaceCanvasTests: XCTestCase {
+    // MARK: - CompactSingleCanvasPolicy 纯规则
+
+    func testCompactSingleCanvasPolicyGovernsStripAttentionScopeRowAndEmptyState() {
+        XCTAssertTrue(
+            CompactSingleCanvasPolicy.showsProjectStrip(
+                isCompactSingleCanvas: true,
+                hasNoConfiguredHost: false
+            )
+        )
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsProjectStrip(
+                isCompactSingleCanvas: true,
+                hasNoConfiguredHost: true
+            )
+        )
+
+        XCTAssertTrue(
+            CompactSingleCanvasPolicy.showsAllChipAttentionDot(
+                mode: .workspace,
+                hasCrossProjectAttention: true
+            )
+        )
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsAllChipAttentionDot(
+                mode: .workspace,
+                hasCrossProjectAttention: false
+            )
+        )
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsAllChipAttentionDot(
+                mode: .all,
+                hasCrossProjectAttention: true
+            ),
+            "已在「全部」画布时不再对「全部」胶囊重复显示跨项目提醒微点"
+        )
+
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: true,
+                hasOpenAllSessionsAction: true,
+                isCompactSingleCanvasEmbedded: true
+            ),
+            "紧凑单画布顶部已固定「全部」直达入口，单项目页隐藏两行目录作用域提示"
+        )
+        XCTAssertTrue(
+            CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: true,
+                hasOpenAllSessionsAction: true,
+                isCompactSingleCanvasEmbedded: false
+            ),
+            "宽屏 iPad 保持「仅显示当前目录 · 查看全部会话」入口"
+        )
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: false,
+                hasOpenAllSessionsAction: true,
+                isCompactSingleCanvasEmbedded: false
+            )
+        )
+
+        XCTAssertEqual(
+            CompactSingleCanvasPolicy.unpairedEmptyStateContext(compactCanvasMode: .all),
+            .sessions
+        )
+        XCTAssertEqual(
+            CompactSingleCanvasPolicy.unpairedEmptyStateContext(compactCanvasMode: .workspace),
+            .workspaces
+        )
+        XCTAssertEqual(
+            CompactSingleCanvasPolicy.unpairedEmptyStateContext(compactCanvasMode: nil),
+            .workspaces
+        )
+
+        let allActive = CompactSingleCanvasPolicy.layerState(mode: .all, hasAllSessionsOverlay: true)
+        XCTAssertEqual(
+            allActive,
+            .init(
+                isAllLayerVisible: true,
+                isAllLayerFrozen: false,
+                isProjectLayerVisible: false,
+                isProjectLayerFrozen: true
+            )
+        )
+        let workspaceActive = CompactSingleCanvasPolicy.layerState(mode: .workspace, hasAllSessionsOverlay: true)
+        XCTAssertEqual(
+            workspaceActive,
+            .init(
+                isAllLayerVisible: false,
+                isAllLayerFrozen: true,
+                isProjectLayerVisible: true,
+                isProjectLayerFrozen: false
+            )
+        )
+        let missingOverlayFallback = CompactSingleCanvasPolicy.layerState(mode: .all, hasAllSessionsOverlay: false)
+        XCTAssertTrue(missingOverlayFallback.isProjectLayerVisible)
+        XCTAssertFalse(missingOverlayFallback.isAllLayerVisible)
+    }
+
+    // MARK: - 少项目露短名 & 1:1 跟手过渡不跳宽
+
+    func testCompactFewProjectRestingNameDisclosureBalancesFewAndManyProjects() {
+        // 1 个项目在 iPhone 紧凑条（有效视口 230pt）：「全部」态未选中时仍露出短名，不退化成无名圆点。
+        XCTAssertEqual(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 230,
+                projectCount: 1,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            1,
+            accuracy: 0.0001
+        )
+
+        // 2 个项目在 iPhone 393pt（有效视口 230pt）：宽度富余，允许非选中相邻项目露出短名。
+        let twoProjectPhone = WorkspaceStripLayout.restingNameDisclosure(
+            viewportWidth: 230,
+            projectCount: 2,
+            allowsCompactFewProjectDisclosure: true
+        )
+        XCTAssertGreaterThan(twoProjectPhone, 0.7)
+        XCTAssertLessThan(twoProjectPhone, 1.0)
+
+        // 结合 compactNameWidthLimit 后，选中胶囊 + 间距 + 露出短名的相邻胶囊总宽不超过视口，零挤出。
+        let limit = WorkspaceStripLayout.compactNameWidthLimit(
+            projectCount: 2,
+            viewportWidth: 230,
+            contentWidth: 361,
+            restingNameDisclosure: twoProjectPhone
+        )
+        XCTAssertNotNil(limit)
+        if let limit {
+            let selectedChipWidth = WorkspaceStripLayout.chipHeight + 8 + limit
+            let restingNeighborWidth = WorkspaceStripLayout.chipHeight + WorkspaceStripLayout.restingNameWidth * twoProjectPhone
+            let totalWidth = selectedChipWidth + WorkspaceStripLayout.chipSpacing + restingNeighborWidth
+            XCTAssertLessThanOrEqual(totalWidth, 230.01)
+        }
+
+        // 极窄分屏（170pt）：宽度不足时退回头像圆，避免 1 字残截断。
+        XCTAssertEqual(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 170,
+                projectCount: 2,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            0
+        )
+
+        // 3 个项目在 iPhone 393pt（230pt）空间不足自动收成头像圆，在 iPad 紧凑分屏（340pt）则露出短名。
+        XCTAssertEqual(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 230,
+                projectCount: 3,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            0
+        )
+        XCTAssertGreaterThan(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 340,
+                projectCount: 3,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            0.75
+        )
+
+        // 超过 3 个项目（4 / 8 个）在紧凑宽度下按现版自动收成头像圆。
+        XCTAssertEqual(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 580,
+                projectCount: 4,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            0
+        )
+        XCTAssertEqual(
+            WorkspaceStripLayout.restingNameDisclosure(
+                viewportWidth: 580,
+                projectCount: 8,
+                allowsCompactFewProjectDisclosure: true
+            ),
+            0
+        )
+
+        // 紧凑单画布即使在 744pt iPad 竖屏宽度下也不把单项目 Runtime 筛选器挤进顶部项目条。
+        XCTAssertFalse(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: 744,
+                hasBottomTabBar: false,
+                isCompactSingleCanvas: true
+            )
+        )
+        XCTAssertTrue(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: 744,
+                hasBottomTabBar: false,
+                isCompactSingleCanvas: false
+            )
+        )
+    }
+
+    func testResolvedNameWidthAvoidsShortNameTruncationAndInterpolatesSmoothly() {
+        let disclosure: CGFloat = 0.78
+        // 预算约 49.9pt 时，本身仅 32pt 的短项目名不再被二次按比例截断。
+        let shortResting = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: 32,
+            restingNameDisclosure: disclosure,
+            selectionProgress: 0
+        )
+        XCTAssertEqual(shortResting ?? -1, 32, accuracy: 0.001)
+
+        // 长项目名在横滑期间单调平滑展开，无跳宽。
+        let start = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: 100,
+            restingNameDisclosure: disclosure,
+            selectionProgress: 0
+        ) ?? -1
+        let mid = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: 100,
+            restingNameDisclosure: disclosure,
+            selectionProgress: 0.5
+        ) ?? -1
+        let end = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: 100,
+            restingNameDisclosure: disclosure,
+            selectionProgress: 1
+        ) ?? -1
+        XCTAssertEqual(start, WorkspaceStripLayout.restingNameWidth * disclosure, accuracy: 0.001)
+        XCTAssertGreaterThan(mid, start)
+        XCTAssertLessThan(mid, end)
+        XCTAssertEqual(end, 100, accuracy: 0.001)
+    }
+
+    // MARK: - 紧凑单画布真实视图：固定「全部」+ 保活全库层 + 隐藏目录作用域行
+
+    @MainActor
+    func testCompactSingleCanvasAllChipAndProjectSwitchKeepOverlayAlive() async throws {
+        let (appStore, sessionStore, _) = makePairedStores(projectCount: 2, openedWorkspaces: true)
+        try await sessionStore.refreshWorkspaceCatalog()
+        await sessionStore.refreshAppServerModelOptions()
+
+        final class KeepAliveProbe: ObservableObject {
+            @Published var mode: CompactCanvasMode = .all
+            @Published var hasCrossProjectAttention = false
+            var overlayMountCount = 0
+            var latestOverlayCovered: Bool?
+            var latestOverlayEmbedded: Bool?
+            var overlayTokenHistory: [UUID] = []
+        }
+
+        struct KeepAliveOverlayStub: View {
+            @Environment(\.sessionListRenderCovered) private var covered
+            @Environment(\.compactSingleCanvasEmbedded) private var embedded
+            @State private var instanceToken = UUID()
+            let probe: KeepAliveProbe
+
+            var body: some View {
+                Color.clear
+                    .overlay {
+                        Text("All Sessions Overlay")
+                            .accessibilityIdentifier("test.compactAllOverlay")
+                    }
+                    .onAppear {
+                        probe.overlayMountCount += 1
+                        probe.overlayTokenHistory.append(instanceToken)
+                        probe.latestOverlayCovered = covered
+                        probe.latestOverlayEmbedded = embedded
+                    }
+                    .onChange(of: covered) { _, nextCovered in
+                        probe.latestOverlayCovered = nextCovered
+                    }
+            }
+        }
+
+        struct CompactCanvasHost: View {
+            @ObservedObject var probe: KeepAliveProbe
+            @State private var browseScope: WorkspaceSessionBrowseScope = .single(.codex)
+            @State private var browseSelection = WorkspaceBrowseSelectionBox()
+
+            var body: some View {
+                WorkspaceWorkbenchRootView(
+                    usesCompactNavigation: true,
+                    bottomContentMargin: 24,
+                    onConnectComputer: {},
+                    onOpenSession: { _ in },
+                    browseScope: $browseScope,
+                    preferredRuntime: .codex,
+                    browseSelection: browseSelection,
+                    compactCanvasMode: $probe.mode,
+                    hasCrossProjectAttention: probe.hasCrossProjectAttention,
+                    compactAllSessionsOverlay: {
+                        AnyView(KeepAliveOverlayStub(probe: probe))
+                    }
+                )
+                .environment(\.workbenchHasCompactTabBar, true)
+                .environment(\.workbenchHasBottomTabBar, false)
+                .environment(\.compactWorkspaceWidth, 390)
+                .environment(\.workspaceOpenAllSessions, {})
+            }
+        }
+
+        let probe = KeepAliveProbe()
+        let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "CompactCanvasHost.\(UUID().uuidString)")!)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: UserDefaults(suiteName: "CompactCanvasAppearance.\(UUID().uuidString)")!)
+        let rootView = CompactCanvasHost(probe: probe)
+            .environmentObject(appStore)
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+            .environmentObject(appearanceStore)
+
+        let testWindow = makePhoneWindow(rootView: rootView)
+        defer { testWindow.tearDown() }
+
+        // 1. 初始处于「全部」态：固定「全部」胶囊选中，全库层可见且未冻结，项目胶囊未选中。
+        let initialReady = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+                  let proj0 = self.findAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window),
+                  self.findAccessibilityElement(identifier: "test.compactAllOverlay", in: testWindow.window) != nil else {
+                return false
+            }
+            return allChip.accessibilityTraits.contains(.selected)
+                && !proj0.accessibilityTraits.contains(.selected)
+                && probe.latestOverlayCovered == false
+                && probe.latestOverlayEmbedded == true
+        }
+        XCTAssertTrue(initialReady, "紧凑单画布在「全部」态应展示固定全部胶囊并挂载全库保活层")
+        XCTAssertEqual(probe.overlayMountCount, 1)
+
+        // 2. 点击项目 0（即便 selectedWorkspaceID 已默认落到 proj-0）：必须切入 `.workspace` 并冻结全库层。
+        XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window))
+        let switchedToWorkspace = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard probe.mode == .workspace,
+                  let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+                  let proj0 = self.findAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window) else {
+                return false
+            }
+            return !allChip.accessibilityTraits.contains(.selected)
+                && proj0.accessibilityTraits.contains(.selected)
+                && probe.latestOverlayCovered == true
+                && self.findAccessibilityElement(identifier: "test.compactAllOverlay", in: testWindow.window) == nil
+        }
+        XCTAssertTrue(switchedToWorkspace, "点击项目胶囊应同步切入 .workspace 并隐藏/冻结全库层")
+        XCTAssertNil(
+            findAccessibilityElement(identifier: "workspace.viewAllSessions", in: testWindow.window),
+            "紧凑单画布单项目页应隐藏旧版「查看全部会话」作用域行"
+        )
+        XCTAssertNil(
+            findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: testWindow.window),
+            "紧凑单画布单项目页应隐藏旧版「仅显示当前目录」提示行"
+        )
+
+        // 3. 在单项目态开启跨项目待处理提醒：「全部」胶囊外显待处理语义。
+        probe.hasCrossProjectAttention = true
+        let attentionVisible = await waitUntil(timeout: .seconds(3)) {
+            testWindow.layout()
+            let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window)
+            return allChip?.accessibilityValue == L10n.text("ui.needs_you")
+        }
+        XCTAssertTrue(attentionVisible, "停留在项目态且存在跨项目待处理会话时，「全部」胶囊应展示待处理语义")
+
+        // 4. 点回「全部」胶囊：全库层恢复可见且未重建（mountCount 与 instanceToken 均保持唯一）。
+        XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window))
+        let returnedToAll = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard probe.mode == .all,
+                  let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window) else {
+                return false
+            }
+            return allChip.accessibilityTraits.contains(.selected)
+                && probe.latestOverlayCovered == false
+                && self.findAccessibilityElement(identifier: "test.compactAllOverlay", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(returnedToAll, "点回「全部」应恢复独立保活全库层")
+        XCTAssertEqual(probe.overlayMountCount, 1, "切回「全部」不得销毁重建全库层")
+        XCTAssertEqual(probe.overlayTokenHistory.count, 1)
+    }
+
+    // MARK: - 无电脑 / 忘记最后一台电脑兜底空态
+
+    @MainActor
+    func testCompactSingleCanvasUnpairedHostHidesStripAndShowsEmptyStateWithoutNetworkCalls() async throws {
+        let suite = "CompactCanvasUnpaired.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false
+        )
+        XCTAssertTrue(appStore.hasNoConfiguredHost)
+
+        var projectsRequestCount = 0
+        let client = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            projectsHandler: {
+                projectsRequestCount += 1
+                return []
+            }
+        )
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { client }
+        )
+        let themeStore = ThemeStore(defaults: defaults)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: defaults)
+
+        var connectTapCount = 0
+        let rootView = WorkspaceRootView(
+            browseScope: .constant(.single(.codex)),
+            onStartSession: { _, _ in },
+            onConnectComputer: { connectTapCount += 1 },
+            embedsNavigationStack: false,
+            appearanceStore: appearanceStore,
+            bottomContentMargin: 24,
+            compactCanvasMode: .constant(.all),
+            compactAllSessionsOverlay: { AnyView(Text("Should Not Render While Unpaired")) }
+        )
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(themeStore)
+        .environment(\.workbenchHasCompactTabBar, true)
+        .environment(\.workbenchHasBottomTabBar, false)
+
+        let testWindow = makePhoneWindow(rootView: rootView)
+        defer { testWindow.tearDown() }
+
+        let connectID = UnpairedHostEmptyStateContext.sessions.connectActionAccessibilityIdentifier
+        let emptyStateReady = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: connectID, in: testWindow.window) != nil
+        }
+        XCTAssertTrue(emptyStateReady, "无已配对电脑时紧凑单画布必须展示 UnpairedHostEmptyStateView")
+        XCTAssertNil(
+            findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+            "无已配对电脑时必须隐藏项目条"
+        )
+        XCTAssertNil(
+            findAccessibilityElement(identifier: "workspace.toolbar.openDirectory", in: testWindow.window),
+            "无已配对电脑时必须隐藏打开目录按钮"
+        )
+        XCTAssertTrue(activateAccessibilityElement(identifier: connectID, in: testWindow.window))
+        XCTAssertEqual(connectTapCount, 1)
+        XCTAssertEqual(projectsRequestCount, 0)
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
+    }
+
+    // MARK: - 已配对但无已打开目录时的空态链保留
+
+    @MainActor
+    func testCompactSingleCanvasPreservesEmptyWorkspaceChainWhenPairedWithoutOpenedProjects() async throws {
+        let (appStore, sessionStore, _) = makePairedStores(projectCount: 0, openedWorkspaces: false)
+        let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "CompactCanvasEmptyChain.\(UUID().uuidString)")!)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: UserDefaults(suiteName: "CompactCanvasEmptyChainApp.\(UUID().uuidString)")!)
+
+        let rootView = WorkspaceRootView(
+            browseScope: .constant(.single(.codex)),
+            onStartSession: { _, _ in },
+            onConnectComputer: {},
+            embedsNavigationStack: false,
+            appearanceStore: appearanceStore,
+            bottomContentMargin: 24,
+            compactCanvasMode: .constant(.workspace),
+            compactAllSessionsOverlay: { AnyView(Color.clear) }
+        )
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(themeStore)
+        .environment(\.workbenchHasCompactTabBar, true)
+        .environment(\.workbenchHasBottomTabBar, false)
+
+        let testWindow = makePhoneWindow(rootView: rootView)
+        defer { testWindow.tearDown() }
+
+        let emptyReady = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "workspace.emptyAction", in: testWindow.window) != nil
+                && self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(emptyReady, "已配对但无已打开目录时应保留顶部项目条与打开目录空态链")
+    }
+
+    // MARK: - Helpers
+
+    @MainActor
+    private func makePairedStores(
+        projectCount: Int,
+        openedWorkspaces: Bool
+    ) -> (AppStore, SessionStore, MockSessionStoreClient) {
+        let suite = "CompactWorkspaceCanvasTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()))
+        appStore.endpoint = "http://demo-mac.local:8787"
+        appStore.token = "test-token"
+
+        let projects = (0..<projectCount).map { index in
+            AgentProject(id: "proj-\(index)", name: "project-\(index)", path: "/Users/me/code/project-\(index)")
+        }
+        let now = Date()
+        let sessions: [AgentSession] = projects.first.map { project in
+            [
+                AgentSession(
+                    id: "sess-0",
+                    projectID: project.id,
+                    project: project.name,
+                    dir: project.path,
+                    title: "Session 0",
+                    status: SessionStatus.completed.rawValue,
+                    source: "codex",
+                    runtimeProvider: "codex",
+                    resumeID: "sess-0",
+                    createdAt: now.addingTimeInterval(-120),
+                    updatedAt: now.addingTimeInterval(-60)
+                )
+            ]
+        } ?? []
+        var projectSessions: [String: [AgentSession]] = [:]
+        var workspaceSessions: [String: [AgentSession]] = [:]
+        for (index, project) in projects.enumerated() {
+            let list = index == 0 ? sessions : []
+            projectSessions[project.id] = list
+            workspaceSessions[project.id] = list
+        }
+        let workspaces = openedWorkspaces
+            ? projects.enumerated().map { index, project in
+                AgentWorkspace(project: project, lastOpenedAt: now.addingTimeInterval(TimeInterval(-(index + 1) * 60)))
+            }
+            : []
+        let recentStore = makeRecentWorkspaceStore(workspaces: workspaces, endpoint: appStore.endpoint)
+        let client = MockSessionStoreClient(
+            projects: projects,
+            sessions: sessions,
+            projectSessions: projectSessions,
+            workspaceSessions: workspaceSessions,
+            runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { client }
+        )
+        sessionStore.reloadRecentWorkspaces()
+        sessionStore.projects = projects
+        sessionStore.sessions = sessions
+        sessionStore.availableRuntimeProviders = ["codex", "claude"]
+        return (appStore, sessionStore, client)
+    }
+
+    private struct PhoneWindowHandle {
+        static let bounds = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let window: UIWindow
+        let host: UIViewController
+        weak var previousKeyWindow: UIWindow?
+
+        @MainActor
+        func layout() {
+            if window.frame != Self.bounds { window.frame = Self.bounds }
+            if host.view.frame != Self.bounds { host.view.frame = Self.bounds }
+            window.setNeedsLayout()
+            window.layoutIfNeeded()
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        @MainActor
+        func tearDown() {
+            window.endEditing(true)
+            host.dismiss(animated: false)
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+    }
+
+    @MainActor
+    private func makePhoneWindow<Content: View>(rootView: Content) -> PhoneWindowHandle {
+        let host = UIHostingController(rootView: rootView.environment(\.accessibilityEnabled, true))
+        host.traitOverrides.userInterfaceIdiom = .phone
+        host.traitOverrides.horizontalSizeClass = .compact
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let previousKeyWindow = scene?.windows.first(where: \.isKeyWindow)
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: PhoneWindowHandle.bounds)
+        window.frame = PhoneWindowHandle.bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let handle = PhoneWindowHandle(window: window, host: host, previousKeyWindow: previousKeyWindow)
+        handle.layout()
+        return handle
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: Duration,
+        pollInterval: Duration = .milliseconds(25),
+        condition: () -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: pollInterval)
+        }
+        return condition()
+    }
+
+    @MainActor
+    private func activateAccessibilityElement(identifier: String, in root: UIView?) -> Bool {
+        findAccessibilityElement(identifier: identifier, in: root)?.accessibilityActivate() ?? false
+    }
+
+    @MainActor
+    private func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
+        guard let root else { return nil }
+        var visited = Set<ObjectIdentifier>()
+
+        func search(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if accessibilityIdentifier(of: object) == identifier {
+                return object
+            }
+            if let elements = object.accessibilityElements {
+                for element in elements {
+                    if let child = element as? NSObject, let match = search(child) {
+                        return match
+                    }
+                }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let match = search(child) {
+                        return match
+                    }
+                }
+            }
+            if object is UIScrollView {
+                let selector = NSSelectorFromString("accessibilityNodeForPlatformElement")
+                if object.responds(to: selector),
+                   let node = object.perform(selector)?.takeUnretainedValue() as? NSObject,
+                   let match = search(node) {
+                    return match
+                }
+            }
+            if let view = object as? UIView {
+                for subview in view.subviews {
+                    if let match = search(subview) {
+                        return match
+                    }
+                }
+            }
+            return nil
+        }
+
+        return search(root)
+    }
+
+    @MainActor
+    private func accessibilityIdentifier(of object: NSObject) -> String? {
+        if let identifiable = object as? UIAccessibilityIdentification,
+           let identifier = identifiable.accessibilityIdentifier,
+           !identifier.isEmpty {
+            return identifier
+        }
+        let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
+        guard object.responds(to: selector),
+              let rawValue = object.perform(selector)?.takeUnretainedValue() as? String,
+              !rawValue.isEmpty else {
+            return nil
+        }
+        return rawValue
+    }
+}

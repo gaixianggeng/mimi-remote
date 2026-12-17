@@ -458,6 +458,8 @@ struct SessionListView: View {
     /// 底部浮着 Tab 栏时新建留在顶栏，否则改用右下角浮起按钮。
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
+    @Environment(\.sessionListRenderCovered) private var externalRenderCovered
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -533,20 +535,25 @@ struct SessionListView: View {
             insets: fabInsets
         )
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
-        // 使用独立底栏的紧凑 iPad 将搜索和筛选放在同一行。
-        let usesTabletHeader = showsSessionChrome && usesCompactNavigation && !hasBottomTabBar
-            && !dynamicTypeSize.isAccessibilitySize
-        let usesPhoneSingleRowHeader = showsSessionChrome && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
-            usesCompactNavigation: usesCompactNavigation,
-            hasBottomTabBar: hasBottomTabBar,
-            isPhone: isPhone,
-            isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
+        // 使用独立底栏或紧凑单画布时，在列表上方内联单行搜索与筛选（AX 字号下同样避免系统导航栏顶出顶栏）。
+        let usesTabletHeader = showsSessionChrome && (
+            isCompactSingleCanvasEmbedded
+                || (usesCompactNavigation && !hasBottomTabBar && !dynamicTypeSize.isAccessibilitySize)
         )
+        let usesPhoneSingleRowHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
+            && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
+                usesCompactNavigation: usesCompactNavigation,
+                hasBottomTabBar: hasBottomTabBar,
+                isPhone: isPhone,
+                isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
+            )
 
         let usesSingleRowHeader = usesPhoneSingleRowHeader || usesTabletHeader
+        let hidesNavigationBar = usesSingleRowHeader || isCompactSingleCanvasEmbedded
+        let isRenderCovered = externalRenderCovered || (usesCompactNavigation && visibleSessionID != nil)
         VStack(spacing: 0) {
-            // 紧凑 iPad 与工作区一样让顶栏参与首帧排版。列表从搜索栏下方开始，
-            // 切回 Tab 时无需先从窗口顶端绘制，再靠滚动视图补齐顶部 inset。
+            // 紧凑 iPad 与单画布一样让顶栏参与首帧排版。列表从搜索栏下方开始，
+            // 切回全库时无需先从窗口顶端绘制，再靠滚动视图补齐顶部 inset。
             if usesTabletHeader {
                 sessionSingleRowHeader(tokens: tokens)
             }
@@ -560,8 +567,7 @@ struct SessionListView: View {
                 SessionListRenderBoundary(
                     store: sessionStore,
                     scope: appStore.activeHostScope,
-                    covered: usesCompactNavigation && UIDevice.current.userInterfaceIdiom == .phone
-                        && visibleSessionID != nil
+                    covered: isRenderCovered
                 ) {
                     List {
                         if hasActiveFilters {
@@ -679,7 +685,7 @@ struct SessionListView: View {
                         dismissSessionSearchKeyboard()
                     }
                 )
-                .focusable()
+                .focusable(!externalRenderCovered)
                 .focused($hasListKeyboardFocus)
                 .onKeyPress(keys: [.upArrow, .downArrow, .return]) { keyPress in
                     handleListKeyPress(keyPress)
@@ -719,7 +725,7 @@ struct SessionListView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(usesSingleRowHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(hidesNavigationBar ? .hidden : .automatic, for: .navigationBar)
         // iPhone 常规字号合为单行悬浮栏（搜索胶囊 + 新建），与工作区页、详情页同高对齐；
         // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -751,7 +757,7 @@ struct SessionListView: View {
             sessionListCenteredLoading(state: presentationState)
         }
         .toolbar {
-            if !usesSingleRowHeader {
+            if !hidesNavigationBar {
                 if showsToolbarSearchField {
                     if #available(iOS 26.0, *) {
                         ToolbarItem(placement: .topBarLeading) {
@@ -793,9 +799,10 @@ struct SessionListView: View {
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
+                let isEffectivelyVisible = !externalRenderCovered
                 sessionStore.updateNativeHarnessDirectoryVisibility(
-                    isListVisible: true,
-                    isForeground: scenePhase == .active
+                    isListVisible: isEffectivelyVisible,
+                    isForeground: isEffectivelyVisible && scenePhase == .active
                 )
             }
         }
@@ -805,6 +812,20 @@ struct SessionListView: View {
                 isListVisible: false,
                 isForeground: false
             )
+        }
+        .onChange(of: externalRenderCovered) { _, isCovered in
+            if isCovered {
+                dismissSessionSearchKeyboard()
+                sessionStore.updateNativeHarnessDirectoryVisibility(
+                    isListVisible: false,
+                    isForeground: false
+                )
+            } else if !appStore.hasNoConfiguredHost && nativeDirectoryVisibility.isVisible {
+                sessionStore.updateNativeHarnessDirectoryVisibility(
+                    isListVisible: true,
+                    isForeground: scenePhase == .active
+                )
+            }
         }
         .onChange(of: allSessionsRequestID, initial: true) { _, requestID in
             guard requestID != nil else { return }
@@ -818,7 +839,7 @@ struct SessionListView: View {
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
-                let isListVisible = nativeDirectoryVisibility.isVisible
+                let isListVisible = nativeDirectoryVisibility.isVisible && !externalRenderCovered
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: isListVisible,
                     isForeground: isListVisible && phase == .active
@@ -832,7 +853,7 @@ struct SessionListView: View {
                     isForeground: false
                 )
                 sessionStore.stopNativeHarnessDirectory()
-            } else if nativeDirectoryVisibility.isVisible {
+            } else if nativeDirectoryVisibility.isVisible && !externalRenderCovered {
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: true,
                     isForeground: scenePhase == .active
@@ -877,7 +898,11 @@ struct SessionListView: View {
             }
         }
         .padding(.horizontal, SessionListTopChromeLayout.phoneHeaderHorizontalPadding)
-        .frame(height: SessionListTopChromeLayout.phoneHeaderHeight)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 6 : 0)
+        .frame(
+            minHeight: SessionListTopChromeLayout.phoneHeaderHeight,
+            maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : SessionListTopChromeLayout.phoneHeaderHeight
+        )
     }
 
     @ViewBuilder
