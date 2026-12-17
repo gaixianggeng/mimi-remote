@@ -579,6 +579,120 @@ private struct SessionActionSheetsModifier: ViewModifier {
     }
 }
 
+/// 长按上下文菜单抬升预览卡的视觉规格。
+///
+/// 列表行本身使用透明底，系统默认抬升只能沿文字边缘投影；通过不透明高对比卡片
+/// 与明确圆角、描边及层次阴影，让「全部」与单项目页的长按选中行在压暗遮罩里清晰可辨。
+struct SessionRowContextMenuPreviewStyle: Equatable {
+    static let cornerRadius: CGFloat = 16
+    static let horizontalPadding: CGFloat = 6
+    static let verticalPadding: CGFloat = 6
+    static let horizontalWindowInset: CGFloat = 32
+    static let minPreviewWidth: CGFloat = 280
+    static let maxPreviewWidth: CGFloat = 420
+    static let fallbackPreviewWidth: CGFloat = 350
+
+    let backgroundColor: Color
+    let borderColor: Color
+    let borderWidth: CGFloat
+    let keyShadowColor: Color
+    let keyShadowRadius: CGFloat
+    let keyShadowYOffset: CGFloat
+    let ambientShadowColor: Color
+    let ambientShadowRadius: CGFloat
+    let ambientShadowYOffset: CGFloat
+
+    static func resolve(colorScheme: ColorScheme) -> Self {
+        switch colorScheme {
+        case .dark:
+            return Self(
+                backgroundColor: Color(red: 43.0 / 255.0, green: 40.0 / 255.0, blue: 50.0 / 255.0),
+                borderColor: Color.white.opacity(0.14),
+                borderWidth: 1,
+                keyShadowColor: Color.black.opacity(0.32),
+                keyShadowRadius: 5,
+                keyShadowYOffset: 2,
+                ambientShadowColor: Color.black.opacity(0.55),
+                ambientShadowRadius: 22,
+                ambientShadowYOffset: 12
+            )
+        case .light:
+            fallthrough
+        @unknown default:
+            return Self(
+                backgroundColor: Color.white,
+                borderColor: Color.black.opacity(0.10),
+                borderWidth: 1,
+                keyShadowColor: Color.black.opacity(0.10),
+                keyShadowRadius: 4,
+                keyShadowYOffset: 2,
+                ambientShadowColor: Color.black.opacity(0.24),
+                ambientShadowRadius: 18,
+                ambientShadowYOffset: 10
+            )
+        }
+    }
+
+    static func resolvedPreviewWidth(windowWidth: CGFloat?) -> CGFloat {
+        guard let windowWidth, windowWidth.isFinite, windowWidth > 0 else {
+            return fallbackPreviewWidth
+        }
+        let targetWidth = windowWidth - horizontalWindowInset
+        return min(max(targetWidth, minPreviewWidth), maxPreviewWidth)
+    }
+
+    @MainActor
+    static func currentWindowPreviewWidth() -> CGFloat {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = windowScenes.first { $0.activationState == .foregroundActive } ?? windowScenes.first
+        let keyWindowWidth = activeScene?.windows.first(where: \.isKeyWindow)?.bounds.width
+        let effectiveWidth = (keyWindowWidth ?? 0) > 0 ? keyWindowWidth : activeScene?.coordinateSpace.bounds.width
+        return resolvedPreviewWidth(windowWidth: effectiveWidth)
+    }
+}
+
+/// 长按上下文菜单触发时按需构建的抬升预览卡。
+///
+/// 仅在 `.contextMenu` 的 `preview` 闭包内实例化，避免给每条滚动列表行增加环境订阅或布局开销。
+private struct SessionRowContextMenuPreviewCard<RowContent: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let content: RowContent
+
+    init(@ViewBuilder content: () -> RowContent) {
+        self.content = content()
+    }
+
+    var body: some View {
+        let style = SessionRowContextMenuPreviewStyle.resolve(colorScheme: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
+
+        content
+            .allowsHitTesting(false)
+            .padding(.horizontal, SessionRowContextMenuPreviewStyle.horizontalPadding)
+            .padding(.vertical, SessionRowContextMenuPreviewStyle.verticalPadding)
+            .frame(width: SessionRowContextMenuPreviewStyle.currentWindowPreviewWidth(), alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(style.backgroundColor, in: shape)
+            .overlay {
+                shape.strokeBorder(style.borderColor, lineWidth: style.borderWidth)
+            }
+            .clipShape(shape)
+            .shadow(
+                color: style.keyShadowColor,
+                radius: style.keyShadowRadius,
+                x: 0,
+                y: style.keyShadowYOffset
+            )
+            .shadow(
+                color: style.ambientShadowColor,
+                radius: style.ambientShadowRadius,
+                x: 0,
+                y: style.ambientShadowYOffset
+            )
+    }
+}
+
 /// 行级轻量动作修饰符：仅消费页面传入的值类型快照与共享回调，
 /// 彻底移除每行的 `@EnvironmentObject sessionStore` 订阅与独立 `.sheet`。
 struct SessionRowSharedActionsModifier: ViewModifier {
@@ -588,8 +702,16 @@ struct SessionRowSharedActionsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .contentShape(
+                .contextMenuPreview,
+                RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
+            )
             .contextMenu {
                 SessionActionMenuBody(state: state, hostScope: hostScope, onAction: onAction)
+            } preview: {
+                SessionRowContextMenuPreviewCard {
+                    content
+                }
             }
             // 自定义动作与上下文菜单使用同一份快照与页面共享处理器；标签始终反映当前状态，
             // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。
@@ -643,49 +765,69 @@ struct SessionRowSharedSwipeActionsModifier: ViewModifier {
 
     let state: SessionRowActionState
     let tokens: ThemeTokens
+    var allowsTrailingSwipeActions: Bool = true
     let onAction: (SessionRowAction) -> Void
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if horizontalSizeClass == .compact {
-            content
-                // LTR 下从左向右滑动揭示 leading；显式禁止 full swipe，避免误提交状态。
-                .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                    Button {
-                        onAction(.togglePinned(state.session))
-                    } label: {
-                        Label(state.pinTitle, systemImage: state.pinSystemImage)
+            if allowsTrailingSwipeActions {
+                content
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        leadingSwipeActions
                     }
-                    .tint(state.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
-                    .disabled(!state.canChangePinState)
-
-                    if state.canChangeReadState {
-                        Button {
-                            onAction(.toggleReadState(state.session))
-                        } label: {
-                            Label(state.readTitle, systemImage: state.readSystemImage)
-                        }
-                        .tint(
-                            state.isUnread
-                                ? tokens.sessionMarkReadActionTint
-                                : tokens.sessionMarkUnreadActionTint
-                        )
+                    // LTR 下从右向左滑动揭示 trailing；永久删除、停止和取消不进入滑动入口。
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        trailingSwipeActions
                     }
-                }
-                // LTR 下从右向左滑动揭示 trailing；永久删除、停止和取消不进入滑动入口。
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if state.supportsArchive {
-                        Button(role: state.isArchived ? nil : .destructive) {
-                            onAction(.toggleArchived(state.session))
-                        } label: {
-                            Label(state.archiveTitle, systemImage: state.archiveSystemImage)
-                        }
-                        .tint(state.isArchived ? Color.blue : Color.red)
-                        .disabled(!state.canChangeArchiveState)
+            } else {
+                // 嵌入紧凑横向分页第 0 页时关闭 trailing 滑动，避免截胡右→左切往项目 1 的手势；
+                // 归档操作仍完整保留在长按菜单与无障碍自定义动作中。
+                content
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        leadingSwipeActions
                     }
-                }
+            }
         } else {
             content
+        }
+    }
+
+    @ViewBuilder
+    private var leadingSwipeActions: some View {
+        // LTR 下从左向右滑动揭示 leading；显式禁止 full swipe，避免误提交状态。
+        Button {
+            onAction(.togglePinned(state.session))
+        } label: {
+            Label(state.pinTitle, systemImage: state.pinSystemImage)
+        }
+        .tint(state.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
+        .disabled(!state.canChangePinState)
+
+        if state.canChangeReadState {
+            Button {
+                onAction(.toggleReadState(state.session))
+            } label: {
+                Label(state.readTitle, systemImage: state.readSystemImage)
+            }
+            .tint(
+                state.isUnread
+                    ? tokens.sessionMarkReadActionTint
+                    : tokens.sessionMarkUnreadActionTint
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var trailingSwipeActions: some View {
+        if state.supportsArchive {
+            Button(role: state.isArchived ? nil : .destructive) {
+                onAction(.toggleArchived(state.session))
+            } label: {
+                Label(state.archiveTitle, systemImage: state.archiveSystemImage)
+            }
+            .tint(state.isArchived ? Color.blue : Color.red)
+            .disabled(!state.canChangeArchiveState)
         }
     }
 }
@@ -696,13 +838,18 @@ private struct SessionRowSwipeActionsModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     let session: AgentSession
+    var allowsTrailingSwipeActions: Bool = true
 
     func body(content: Content) -> some View {
         let state = SessionRowActionState(session: session, sessionStore: sessionStore)
         let tokens = themeStore.tokens(for: colorScheme)
 
         content.modifier(
-            SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens) { action in
+            SessionRowSharedSwipeActionsModifier(
+                state: state,
+                tokens: tokens,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions
+            ) { action in
                 SessionRowActionDispatcher.perform(action, in: sessionStore) { _ in }
             }
         )
@@ -732,13 +879,29 @@ extension View {
     func sessionRowSwipeActions(
         state: SessionRowActionState,
         tokens: ThemeTokens,
+        allowsTrailingSwipeActions: Bool = true,
         onAction: @escaping (SessionRowAction) -> Void
     ) -> some View {
-        modifier(SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens, onAction: onAction))
+        modifier(
+            SessionRowSharedSwipeActionsModifier(
+                state: state,
+                tokens: tokens,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions,
+                onAction: onAction
+            )
+        )
     }
 
-    func sessionRowSwipeActions(_ session: AgentSession) -> some View {
-        modifier(SessionRowSwipeActionsModifier(session: session))
+    func sessionRowSwipeActions(
+        _ session: AgentSession,
+        allowsTrailingSwipeActions: Bool = true
+    ) -> some View {
+        modifier(
+            SessionRowSwipeActionsModifier(
+                session: session,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions
+            )
+        )
     }
 }
 

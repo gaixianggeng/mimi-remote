@@ -517,10 +517,98 @@ extension SessionArchiveReconciliationTests {
                 "行级共享动作修饰符不得再订阅 @EnvironmentObject SessionStore: \(childTypeNames)"
             )
             XCTAssertFalse(
+                childTypeNames.contains { $0.contains("EnvironmentObject<ThemeStore>") },
+                "行级共享动作修饰符不得订阅 @EnvironmentObject ThemeStore: \(childTypeNames)"
+            )
+            XCTAssertFalse(
                 childTypeNames.contains { $0.contains("State<Optional<SessionActionPresentation>>") },
                 "行级共享动作修饰符不得再持有每行独立 @State SessionActionPresentation: \(childTypeNames)"
             )
         }
+
+        let rowModifierChildTypes = Mirror(reflecting: rowModifier).children.map {
+            String(describing: type(of: $0.value))
+        }
+        XCTAssertFalse(
+            rowModifierChildTypes.contains { $0.contains("Environment<") },
+            "SessionRowSharedActionsModifier 应把色系读取延迟到长按 preview 卡片内，避免每行额外环境订阅: \(rowModifierChildTypes)"
+        )
+    }
+
+    func testContextMenuPreviewStyleResolvesDistinctLightAndDarkElevationAndClampsWidth() {
+        let lightStyle = SessionRowContextMenuPreviewStyle.resolve(colorScheme: .light)
+        let darkStyle = SessionRowContextMenuPreviewStyle.resolve(colorScheme: .dark)
+
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.cornerRadius, 16)
+        XCTAssertNotEqual(lightStyle, darkStyle)
+        XCTAssertNotEqual(lightStyle.backgroundColor, darkStyle.backgroundColor)
+        XCTAssertNotEqual(lightStyle.borderColor, darkStyle.borderColor)
+        XCTAssertGreaterThan(lightStyle.borderWidth, 0)
+        XCTAssertGreaterThan(darkStyle.borderWidth, 0)
+        XCTAssertGreaterThan(lightStyle.ambientShadowRadius, lightStyle.keyShadowRadius)
+        XCTAssertGreaterThan(darkStyle.ambientShadowRadius, darkStyle.keyShadowRadius)
+        XCTAssertGreaterThan(darkStyle.ambientShadowRadius, lightStyle.ambientShadowRadius)
+
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 260), 280)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 320), 288)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 393), 361)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 430), 398)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 1024), 420)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: nil), 350)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 0), 350)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: -20), 350)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: .nan), 350)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: .infinity), 350)
+    }
+
+    func testSharedSwipeActionsModifierDefaultsAndAllowsDisablingTrailingSwipe() {
+        let session = makeSession(
+            id: "swipe-row",
+            projectID: "swipe-project",
+            title: "滑动契约",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let state = SessionRowActionState(session: session)
+        let hostScope = HostScope(profileID: "swipe-profile", installationID: "swipe-installation", generation: 1)
+        let tokens = ThemeStore().tokens(for: .light)
+
+        let defaultModifier = SessionRowSharedSwipeActionsModifier(
+            state: state,
+            tokens: tokens,
+            onAction: { _ in }
+        )
+        XCTAssertTrue(defaultModifier.allowsTrailingSwipeActions)
+
+        let leadingOnlyModifier = SessionRowSharedSwipeActionsModifier(
+            state: state,
+            tokens: tokens,
+            allowsTrailingSwipeActions: false,
+            onAction: { _ in }
+        )
+        XCTAssertFalse(leadingOnlyModifier.allowsTrailingSwipeActions)
+
+        let hostView = List {
+            Text(session.title)
+                .sessionRowActions(state: state, hostScope: hostScope, onAction: { _ in })
+                .sessionRowSwipeActions(state: state, tokens: tokens, onAction: { _ in })
+
+            Text(session.title)
+                .sessionRowActions(state: state, hostScope: hostScope, onAction: { _ in })
+                .sessionRowSwipeActions(
+                    state: state,
+                    tokens: tokens,
+                    allowsTrailingSwipeActions: false,
+                    onAction: { _ in }
+                )
+        }
+        .environment(\.horizontalSizeClass, .compact)
+
+        let controller = UIHostingController(rootView: hostView)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 393, height: 300)
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(controller.view.bounds.width, 393)
     }
 
     func testSessionLibrarySessionsCacheHitsAndInvalidatesAcrossAllInputs() async throws {
