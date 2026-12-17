@@ -200,7 +200,6 @@ struct CompactSingleCanvasTopBar: View {
                 )
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.text("ui.devices"))
         .accessibilityValue(deviceState.accessibilityValue)
         .accessibilityIdentifier("compact.topBar.devices")
@@ -254,6 +253,7 @@ struct CompactSingleCanvasTopBar: View {
                     width: CompactSingleCanvasTopBarMetrics.capsuleStatusDotSize,
                     height: CompactSingleCanvasTopBarMetrics.capsuleStatusDotSize
                 )
+                .accessibilityHidden(true)
             Text(title)
                 .font(themeStore.uiFont(.subheadline, weight: .medium))
                 .foregroundStyle(titleColor)
@@ -323,6 +323,7 @@ struct CompactSingleCanvasTopBar: View {
                     width: CompactSingleCanvasTopBarMetrics.capsuleStatusDotSize,
                     height: CompactSingleCanvasTopBarMetrics.capsuleStatusDotSize
                 )
+                .accessibilityHidden(true)
         }
         .padding(.horizontal, CompactSingleCanvasTopBarMetrics.capsuleHorizontalPadding)
         .frame(minHeight: CompactSingleCanvasTopBarMetrics.controlVisualHeight)

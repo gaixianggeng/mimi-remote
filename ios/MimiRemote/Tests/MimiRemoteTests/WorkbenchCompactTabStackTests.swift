@@ -506,6 +506,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         )
         .frame(width: 744)
         .environment(\.horizontalSizeClass, .regular)
+        .environment(\.accessibilityEnabled, true)
         .defaultAppStorage(defaults)
         .environmentObject(appStore)
         .environmentObject(sessionStore)
@@ -555,13 +556,27 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             return own + controller.children.flatMap { navigationControllers(in: $0) }
         }
 
+        func accessibilityIdentifier(of object: NSObject) -> String? {
+            if let identifiable = object as? UIAccessibilityIdentification,
+               let identifier = identifiable.accessibilityIdentifier,
+               !identifier.isEmpty {
+                return identifier
+            }
+            let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
+            guard object.responds(to: selector),
+                  let rawValue = object.perform(selector)?.takeUnretainedValue() as? String,
+                  !rawValue.isEmpty else {
+                return nil
+            }
+            return rawValue
+        }
+
         func hasAccessibilityIdentifier(_ id: String, in root: UIView) -> Bool {
             var visited = Set<ObjectIdentifier>()
 
             func search(_ object: NSObject) -> Bool {
                 guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
-                if let identifiable = object as? UIAccessibilityIdentification,
-                   identifiable.accessibilityIdentifier == id {
+                if accessibilityIdentifier(of: object) == id {
                     return true
                 }
                 if let elements = object.accessibilityElements {
