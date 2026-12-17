@@ -119,6 +119,8 @@ struct SettingsView: View {
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
     @AppStorage(VoiceInputProvider.storageKey) private var voiceInputProviderRawValue = VoiceInputProvider.resolved(rawValue: nil).rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey) private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey) private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @AppStorage(ComposerPermissionMode.defaultStorageKey) private var defaultPermissionModeID = ComposerPermissionMode.defaultMode.rawValue
     @AppStorage(RunningTurnDelivery.defaultStorageKey) private var defaultRunningTurnDeliveryID = RunningTurnDelivery.fallbackDefault.rawValue
     @StateObject private var qrScannerPresentation: ConnectionQRCodeScannerPresentation
@@ -250,132 +252,71 @@ struct SettingsView: View {
                     && sessionStore.isRefreshingUsage(runtimeProvider: "agy")
             )
 
+        let hasCommunityContact = CommunityContact.bundled != nil
+
         return Form {
-            Section {
-                AccountTokenUsageCard(
-                    codexDisplay: codexUsage,
-                    claudeDisplay: claudeUsage,
-                    includesCodex: includesCodex,
-                    includesClaude: sessionStore.hasClaudeRuntimeChannel,
-                    agyDisplay: agyUsage,
-                    includesAgy: sessionStore.hasAgyRuntimeChannel,
-                    isRefreshing: isRefreshingQuota,
-                    onRefresh: refreshAccountUsage
-                )
-                // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
-                .listRowInsets(EdgeInsets())
-                .accessibilityIdentifier("settings.tokenUsage")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.token_usage"), showsDivider: false) {
-                    AccountUsageRefreshButton(
-                        isRefreshing: isRefreshingQuota,
-                        onRefresh: refreshAccountUsage
-                    )
-                }
-            }
-            .settingsGroupRowStyle()
-
-            Section {
-                NavigationLink(value: SettingsDestination.appearance) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.personalization"),
-                        value: themeStore.mode.title,
-                        systemImage: "circle.lefthalf.filled",
-                        symbolPointSize: 16
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.appearance")
-
-                NavigationLink(value: SettingsDestination.language) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.language"),
-                        value: languageSettingsSummary,
-                        systemImage: "globe"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.language")
-
-                // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
-                NavigationLink(value: SettingsDestination.defaultPermissions) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.default_permissions"),
-                        value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
-                        systemImage: "lock.shield"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.defaultPermissions")
-
-                // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
-                // 就地切换比推一整页合适，和「优先使用」那行同一套写法。
-                // 选中项的说明不上屏：带着说明，胶囊在 iPhone 上排不进标题那一行，
-                // 整行变成标题、说明、胶囊三行（#538）。说明交给旁白读。
-                SettingsChoiceRow(
-                    title: L10n.text("ui.default_send_method"),
-                    systemImage: "paperplane",
-                    options: RunningTurnDelivery.allCases,
-                    selection: Binding(
-                        get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
-                        set: { defaultRunningTurnDeliveryID = $0.rawValue }
-                    )
-                )
-                .settingsRow()
-                .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
-                .accessibilityIdentifier("settings.defaultSendMethod")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.my_preferences"))
-            }
-            .settingsGroupRowStyle()
-
-            if CommunityContact.bundled != nil {
-                Section {
-                    NavigationLink(value: SettingsDestination.community) {
-                        SettingsValueLabel(
-                            title: L10n.text("ui.join_user_group"),
-                            systemImage: "person.2"
+            ForEach(SettingsMeSection.orderedSections, id: \.self) { section in
+                switch section {
+                case .remainingQuota:
+                    Section {
+                        AccountTokenUsageCard(
+                            codexDisplay: codexUsage,
+                            claudeDisplay: claudeUsage,
+                            includesCodex: includesCodex,
+                            includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                            agyDisplay: agyUsage,
+                            includesAgy: sessionStore.hasAgyRuntimeChannel,
+                            isRefreshing: isRefreshingQuota,
+                            onRefresh: refreshAccountUsage
                         )
+                        // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.tokenUsage")
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey), showsDivider: false) {
+                            HStack(alignment: .center, spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
+                                if let computerName = quotaComputerDisplayName {
+                                    Text(computerName)
+                                        .settingsCaptionStyle()
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .accessibilityIdentifier("settings.tokenUsage.computerName")
+                                }
+                                AccountUsageRefreshButton(
+                                    isRefreshing: isRefreshingQuota,
+                                    onRefresh: refreshAccountUsage
+                                )
+                                .layoutPriority(1)
+                            }
+                        }
                     }
-                    .settingsStandardListRow()
-                    .accessibilityIdentifier("settings.community")
-                } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.feedback_and_community"))
+                    .settingsGroupRowStyle()
+
+                case .sessionPreferences:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    } footer: {
+                        Text(L10n.text("ui.session_preferences_footer"))
+                            .settingsSectionFooterStyle()
+                            .accessibilityIdentifier("settings.sessionPreferences.footer")
+                    }
+                    .settingsGroupRowStyle()
+
+                case .appPreferences, .more:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    }
+                    .settingsGroupRowStyle()
                 }
-                .settingsGroupRowStyle()
             }
-
-            Section {
-                NavigationLink(value: SettingsDestination.diagnostics) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.diagnostics")
-
-                NavigationLink(value: SettingsDestination.advanced) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.advanced_and_development"),
-                        systemImage: "hammer"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.advancedDevelopment")
-
-                NavigationLink(value: SettingsDestination.about) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.about_and_legal"),
-                        systemImage: "info.circle"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.aboutLegal")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.more"))
-            }
-            .settingsGroupRowStyle()
         }
         // 与 themedSettingsForm 同一套：画布自绘、标题不转大写；每个分组接
         // settingsGroupRowStyle()，和「设备」及各设置详情页一样每组一张卡片。
@@ -418,6 +359,107 @@ struct SettingsView: View {
             // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
             // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
             _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
+        }
+    }
+
+    @ViewBuilder
+    private func meItemRow(_ item: SettingsMeItem) -> some View {
+        switch item {
+        case .quota:
+            EmptyView()
+        case .defaultModels:
+            NavigationLink(value: SettingsDestination.defaultModels) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.assistants_and_default_models"),
+                    value: preferredRuntimeSummary,
+                    systemImage: "cpu"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultModels")
+        case .defaultPermissions:
+            // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
+            NavigationLink(value: SettingsDestination.defaultPermissions) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.default_permissions"),
+                    value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
+                    systemImage: "lock.shield"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultPermissions")
+        case .defaultSendMethod:
+            // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
+            // 就地切换比推一整页合适；含义解释统一放到分组 footer，行内保持单行轻胶囊（#538）。
+            SettingsChoiceRow(
+                title: L10n.text("ui.send_while_running"),
+                systemImage: "paperplane",
+                options: RunningTurnDelivery.allCases,
+                selection: Binding(
+                    get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
+                    set: { defaultRunningTurnDeliveryID = $0.rawValue }
+                )
+            )
+            .settingsRow()
+            .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
+            .accessibilityIdentifier("settings.defaultSendMethod")
+        case .appearance:
+            NavigationLink(value: SettingsDestination.appearance) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.personalization"),
+                    value: themeStore.mode.title,
+                    systemImage: "circle.lefthalf.filled",
+                    symbolPointSize: 16
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.appearance")
+        case .language:
+            NavigationLink(value: SettingsDestination.language) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.language_and_voice"),
+                    value: languageSettingsSummary,
+                    systemImage: "globe"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.language")
+        case .diagnostics:
+            NavigationLink(value: SettingsDestination.diagnostics) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.diagnosis_and_support"),
+                    systemImage: "stethoscope"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.diagnostics")
+        case .advanced:
+            NavigationLink(value: SettingsDestination.advanced) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.advanced_and_development"),
+                    systemImage: "hammer"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.advancedDevelopment")
+        case .about:
+            NavigationLink(value: SettingsDestination.about) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.about_and_legal"),
+                    systemImage: "info.circle"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.aboutLegal")
+        case .community:
+            NavigationLink(value: SettingsDestination.community) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.join_user_group"),
+                    systemImage: "person.2"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.community")
         }
     }
 
@@ -473,9 +515,28 @@ struct SettingsView: View {
         }
     }
 
-    private var currentMacDisplayName: String {
-        appStore.connectionProfileSettingsModel.current?.profile.displayName
-            ?? L10n.text("ui.current_mac")
+    /// 「剩余额度」分组标题右侧仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
+    static func quotaHeaderComputerName(
+        isConfigured: Bool,
+        currentProfileDisplayName: String?
+    ) -> String? {
+        guard isConfigured else { return nil }
+        let trimmed = currentProfileDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var quotaComputerDisplayName: String? {
+        Self.quotaHeaderComputerName(
+            isConfigured: appStore.isConfigured,
+            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.profile.displayName
+        )
+    }
+
+    private var preferredRuntimeSummary: String {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredRuntimeRawValue,
+            enabledRawValue: enabledRuntimesRawValue
+        ).choiceTitle
     }
 
     private var appLanguageSelection: Binding<AppLanguage> {
@@ -510,6 +571,64 @@ struct SettingsView: View {
         }
     }
 
+}
+
+/// 「我的」页分组与条目归属单一事实源：视图渲染与单元测试共用，避免信息架构重构后发生漂移。
+enum SettingsMeItem: Hashable {
+    case quota
+    case defaultModels
+    case defaultPermissions
+    case defaultSendMethod
+    case appearance
+    case language
+    case diagnostics
+    case advanced
+    case about
+    case community
+}
+
+enum SettingsMeSection: Hashable {
+    case remainingQuota
+    case sessionPreferences
+    case appPreferences
+    case more
+
+    static let orderedSections: [Self] = [
+        .remainingQuota,
+        .sessionPreferences,
+        .appPreferences,
+        .more,
+    ]
+
+    var titleKey: String {
+        switch self {
+        case .remainingQuota:
+            return "ui.remaining_quota"
+        case .sessionPreferences:
+            return "ui.session_preferences"
+        case .appPreferences:
+            return "ui.app_preferences"
+        case .more:
+            return "ui.more"
+        }
+    }
+
+    static func items(in section: Self, hasCommunityContact: Bool) -> [SettingsMeItem] {
+        switch section {
+        case .remainingQuota:
+            return [.quota]
+        case .sessionPreferences:
+            return [.defaultModels, .defaultPermissions, .defaultSendMethod]
+        case .appPreferences:
+            return [.appearance, .language]
+        case .more:
+            var result: [SettingsMeItem] = [.diagnostics, .advanced, .about]
+            if hasCommunityContact {
+                result.append(.community)
+            }
+            return result
+        }
+    }
 }
 
 /// 设置行：图标、标题，行尾可带一个值。

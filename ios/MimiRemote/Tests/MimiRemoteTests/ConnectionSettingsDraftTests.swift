@@ -670,4 +670,176 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         )
         XCTAssertNotEqual(presenting, dismissed)
     }
+
+    func testMeSettingsSectionsGroupSessionAppAndMoreEntries() {
+        XCTAssertEqual(
+            SettingsMeSection.orderedSections,
+            [.remainingQuota, .sessionPreferences, .appPreferences, .more]
+        )
+        XCTAssertEqual(SettingsMeSection.remainingQuota.titleKey, "ui.remaining_quota")
+        XCTAssertEqual(SettingsMeSection.sessionPreferences.titleKey, "ui.session_preferences")
+        XCTAssertEqual(SettingsMeSection.appPreferences.titleKey, "ui.app_preferences")
+        XCTAssertEqual(SettingsMeSection.more.titleKey, "ui.more")
+
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .remainingQuota, hasCommunityContact: true),
+            [.quota]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .sessionPreferences, hasCommunityContact: true),
+            [.defaultModels, .defaultPermissions, .defaultSendMethod]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .appPreferences, hasCommunityContact: true),
+            [.appearance, .language]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .more, hasCommunityContact: false),
+            [.diagnostics, .advanced, .about]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .more, hasCommunityContact: true),
+            [.diagnostics, .advanced, .about, .community]
+        )
+    }
+
+    func testQuotaHeaderComputerNameOnlyDisplaysWhenConfiguredWithNonEmptyName() {
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: false,
+                currentProfileDisplayName: "Studio Mac"
+            )
+        )
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: nil
+            )
+        )
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: "   \n  "
+            )
+        )
+        XCTAssertEqual(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: "  Studio Mac  "
+            ),
+            "Studio Mac"
+        )
+    }
+
+    func testDeviceNotificationRowPresentationShowsSourceAndCrossHostFooter() {
+        let studio = ConnectionProfile(
+            id: "mac-studio",
+            displayName: "工作室 Mac",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: Date(),
+            installationID: "inst-studio",
+            hostPlatform: .apple
+        )
+        let linux = ConnectionProfile(
+            id: "linux-box",
+            displayName: "Linux 工作站",
+            endpoint: "http://100.64.0.20:8787",
+            lastSuccessfulAt: Date(),
+            installationID: "inst-linux",
+            hostPlatform: .linux
+        )
+
+        // 未开启或关闭未完成时保持「消息通知」与状态文案，不显示跨机脚注。
+        let disabled = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: false,
+            registeredProfileID: studio.id,
+            activeProfileID: linux.id,
+            statusDescription: L10n.text("ui.push_disable_incomplete"),
+            savedProfiles: [studio, linux]
+        )
+        XCTAssertEqual(disabled.title, L10n.text("ui.push_lock_screen_approval"))
+        XCTAssertEqual(disabled.value, L10n.text("ui.push_disable_incomplete"))
+        XCTAssertNil(disabled.footer)
+
+        // 已开启但尚未绑定电脑时同样保持「消息通知」与状态文案。
+        let unbound = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: true,
+            registeredProfileID: nil,
+            activeProfileID: studio.id,
+            statusDescription: L10n.text("ui.push_status_waiting"),
+            savedProfiles: [studio, linux]
+        )
+        XCTAssertEqual(unbound.title, L10n.text("ui.push_lock_screen_approval"))
+        XCTAssertEqual(unbound.value, L10n.text("ui.push_status_waiting"))
+        XCTAssertNil(unbound.footer)
+
+        // 已开启且绑定当前电脑：外显「通知来源」与电脑名，无跨机提示。
+        let boundCurrent = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: true,
+            registeredProfileID: studio.id,
+            activeProfileID: studio.id,
+            statusDescription: L10n.text("ui.push_status_on"),
+            savedProfiles: [studio, linux]
+        )
+        XCTAssertEqual(boundCurrent.title, L10n.text("ui.push_notification_computer"))
+        XCTAssertEqual(boundCurrent.value, "工作室 Mac")
+        XCTAssertNil(boundCurrent.footer)
+
+        // 已开启但已切换到另一台电脑：外显「通知来源」并在分组脚注提醒跨机绑定。
+        let boundOther = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: true,
+            registeredProfileID: studio.id,
+            activeProfileID: linux.id,
+            statusDescription: L10n.text("ui.push_status_on"),
+            savedProfiles: [studio, linux]
+        )
+        XCTAssertEqual(boundOther.title, L10n.text("ui.push_notification_computer"))
+        XCTAssertEqual(boundOther.value, "工作室 Mac")
+        XCTAssertEqual(
+            boundOther.footer,
+            L10n.format("ui.device_notifications_cross_host_footer", "工作室 Mac")
+        )
+
+        // 已绑定档案已从本地列表删除时回退「之前连接的电脑」，同时保留跨机脚注。
+        let boundRemoved = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: true,
+            registeredProfileID: "deleted-host",
+            activeProfileID: linux.id,
+            statusDescription: L10n.text("ui.push_status_on"),
+            savedProfiles: [linux]
+        )
+        XCTAssertEqual(boundRemoved.title, L10n.text("ui.push_notification_computer"))
+        XCTAssertEqual(boundRemoved.value, L10n.text("ui.push_previous_computer"))
+        XCTAssertEqual(
+            boundRemoved.footer,
+            L10n.format("ui.device_notifications_cross_host_footer", L10n.text("ui.push_previous_computer"))
+        )
+
+        // 忘记当前电脑后 activeProfileID 为 nil，仍保留跨机提示。
+        let boundNoActive = DeviceNotificationRowPresentation.resolve(
+            notificationsEnabled: true,
+            registeredProfileID: studio.id,
+            activeProfileID: nil,
+            statusDescription: L10n.text("ui.push_status_on"),
+            savedProfiles: [studio]
+        )
+        XCTAssertEqual(
+            boundNoActive.footer,
+            L10n.format("ui.device_notifications_cross_host_footer", "工作室 Mac")
+        )
+    }
+
+    func testSettingsNavigationPushTargetsDeviceOrMePathWithoutDuplicates() {
+        let navigation = SettingsNavigationState()
+
+        navigation.push(.tailcat, usesDevicePath: true)
+        navigation.push(.tailcat, usesDevicePath: true)
+        XCTAssertEqual(navigation.devicePath, [.tailcat])
+        XCTAssertEqual(navigation.mePath, [])
+
+        navigation.push(.tailcat, usesDevicePath: false)
+        navigation.push(.tailcat, usesDevicePath: false)
+        XCTAssertEqual(navigation.devicePath, [.tailcat])
+        XCTAssertEqual(navigation.mePath, [.tailcat])
+    }
 }

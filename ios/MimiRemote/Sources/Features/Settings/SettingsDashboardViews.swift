@@ -10,10 +10,6 @@ struct ConnectionSettingsView: View {
     @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
     @EnvironmentObject private var lockScreenApprovalStore: LockScreenApprovalStore
     @EnvironmentObject private var themeStore: ThemeStore
-    @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
-    private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
-    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
-    private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     // 重命名 sheet 与扫码 Cover 同样必须由当前显示的连接页持有：紧凑布局把这一页
     // push 进导航栈后，设置根层已经不在被呈现的层级里，挂在那里的 presenter 不会呈现。
@@ -56,6 +52,9 @@ struct ConnectionSettingsView: View {
                         isPresentingAddComputerForManualConnection = true
                     }
                 },
+                onOpenConnectionRoute: {
+                    navigation.push(.tailcat, usesDevicePath: isDevicesTab)
+                },
                 usesDevicePath: isDevicesTab,
                 onPairingCompleted: { completion in
                     if isDevicesTab {
@@ -67,33 +66,32 @@ struct ConnectionSettingsView: View {
                 probesRouteAutomatically: probesRouteAutomatically
             )
 
-            if isDevicesTab || showsAddComputerEntry {
+            if showsAddComputerEntry {
+                let notificationPresentation = DeviceNotificationRowPresentation.resolve(
+                    notificationsEnabled: lockScreenApprovalStore.notificationsEnabled,
+                    registeredProfileID: lockScreenApprovalStore.registeredProfileID,
+                    activeProfileID: appStore.activeConnectionProfileID,
+                    statusDescription: lockScreenApprovalStore.notificationStatusDescription,
+                    savedProfiles: appStore.connectionProfiles
+                )
                 Section {
-                    if showsAddComputerEntry {
-                        NavigationLink(value: SettingsDestination.lockScreenApproval) {
-                            ConnectionRowLabel(
-                                title: L10n.text("ui.push_lock_screen_approval"),
-                                value: lockScreenApprovalStore.notificationStatusDescription,
-                                systemImage: "bell"
-                            )
-                        }
-                        .settingsStandardListRow()
-                        .accessibilityIdentifier("settings.lockScreenApproval")
-                    }
-
-                    // 模型启用开关、优先使用与各通道默认模型/推理强度已统一收进二级页面，
-                    // 首页仅保留单行入口并外显当前优先使用的模型摘要。
-                    NavigationLink(value: SettingsDestination.defaultModels) {
+                    NavigationLink(value: SettingsDestination.lockScreenApproval) {
                         ConnectionRowLabel(
-                            title: L10n.text("ui.default_model"),
-                            value: preferredRuntimeSummary,
-                            systemImage: "cpu"
+                            title: notificationPresentation.title,
+                            value: notificationPresentation.value,
+                            systemImage: "bell"
                         )
                     }
                     .settingsStandardListRow()
-                    .accessibilityIdentifier("settings.defaultModels")
+                    .accessibilityIdentifier("settings.lockScreenApproval")
                 } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.device_preferences"))
+                    SettingsGroupHeader(title: L10n.text("ui.notifications"))
+                } footer: {
+                    if let footer = notificationPresentation.footer {
+                        Text(footer)
+                            .settingsSectionFooterStyle()
+                            .accessibilityIdentifier("settings.lockScreenApproval.crossHostNotice")
+                    }
                 }
                 .settingsGroupRowStyle()
             }
@@ -219,13 +217,6 @@ struct ConnectionSettingsView: View {
         return showsAddComputerEntry ? "ui.mac_connection" : "ui.connect_computer"
     }
 
-    private var preferredRuntimeSummary: String {
-        WorkspaceSessionRuntimeChoice.resolvedPreferred(
-            preferredRawValue: preferredRuntimeRawValue,
-            enabledRawValue: enabledRuntimesRawValue
-        ).choiceTitle
-    }
-
     private var profileRenameRouteBinding: Binding<ConnectionProfileRenameRoute?> {
         Binding(
             get: { navigation.profileRenamePresentation.route },
@@ -235,6 +226,50 @@ struct ConnectionSettingsView: View {
                     navigation.profileRenamePresentation.dismiss()
                 }
             }
+        )
+    }
+}
+
+/// 设备页「通知」分组展示模型：开启且已绑定电脑时外显「通知来源」与绑定电脑名；
+/// 当绑定电脑与当前工作电脑不一致时给出跨机脚注提示。
+struct DeviceNotificationRowPresentation: Equatable {
+    let title: String
+    let value: String
+    let footer: String?
+
+    static func resolve(
+        notificationsEnabled: Bool,
+        registeredProfileID: String?,
+        activeProfileID: String?,
+        statusDescription: String,
+        savedProfiles: [ConnectionProfile]
+    ) -> Self {
+        guard notificationsEnabled,
+              let registeredProfileID,
+              !registeredProfileID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return Self(
+                title: L10n.text("ui.push_lock_screen_approval"),
+                value: statusDescription,
+                footer: nil
+            )
+        }
+
+        let matchedName = savedProfiles
+            .first { $0.id == registeredProfileID }?
+            .displayName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (matchedName?.isEmpty == false)
+            ? matchedName!
+            : L10n.text("ui.push_previous_computer")
+
+        let footer: String? = registeredProfileID != activeProfileID
+            ? L10n.format("ui.device_notifications_cross_host_footer", resolvedName)
+            : nil
+
+        return Self(
+            title: L10n.text("ui.push_notification_computer"),
+            value: resolvedName,
+            footer: footer
         )
     }
 }

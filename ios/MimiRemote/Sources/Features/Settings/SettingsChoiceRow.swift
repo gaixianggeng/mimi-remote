@@ -408,7 +408,7 @@ struct LanguageSettingsView: View {
         }
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
-        .navigationTitle(L10n.text("ui.language"))
+        .navigationTitle(L10n.text("ui.language_and_voice"))
         .navigationBarTitleDisplayMode(.inline)
     }
 

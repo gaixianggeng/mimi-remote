@@ -1,180 +1,6 @@
-import AVFoundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-
-/// 扫码 Cover 必须由当前真正显示的页面呈现；这个标识用来把同一个 presentation
-/// 对象绑定到唯一一个还在被呈现层级里的宿主，避免多个 Cover 同时抢呈现。
-enum ConnectionQRCodeScannerHost: String {
-    case connectionSettings
-    case addComputer
-    case managedConnection
-    case relaySubscription
-}
-
-@MainActor
-final class ConnectionQRCodeScannerPresentation: ObservableObject {
-    typealias SubmissionHandler = (
-        _ rawValue: String,
-        _ intent: ConnectionQRCodeScanIntent
-    ) async -> QRCodeScannerSubmissionResult
-
-    @Published var intent: ConnectionQRCodeScanIntent?
-    /// 真实 Cover 生命周期：从呈现开始到系统 `onDismiss` 回调完成为止保持为 true。
-    /// `dismiss()` 会立即清空 `intent` 以触发收起动画，但宿主视图必须等到 `didDismiss()` 后再切换。
-    @Published private(set) var isCoverPresented = false
-    @Published private(set) var isRequestingCameraAuthorization = false
-    @Published private(set) var host: ConnectionQRCodeScannerHost = .connectionSettings
-    @Published private(set) var managedConnectionHost: ConnectionQRCodeScannerHost?
-    private var pendingManagedConnectionHost: ConnectionQRCodeScannerHost?
-    private var pendingManagedConnectionAction: (() -> Void)?
-
-    private let cameraAuthorizationStatus: () -> AVAuthorizationStatus
-    private var submissionHandler: SubmissionHandler?
-    private var manualConnectionHandler: ((ConnectionQRCodeScanIntent) -> Void)?
-    private var dismissalHandler: (() -> Void)?
-
-    init(cameraAuthorizationStatus: @escaping () -> AVAuthorizationStatus = {
-        AVCaptureDevice.authorizationStatus(for: .video)
-    }) {
-        self.cameraAuthorizationStatus = cameraAuthorizationStatus
-    }
-
-    /// 只有 `host` 指向的宿主会真正呈现扫码页；其它页面拿到的绑定始终是 nil。
-    func presentationBinding(
-        for host: ConnectionQRCodeScannerHost
-    ) -> Binding<ConnectionQRCodeScanIntent?> {
-        Binding(
-            get: { [weak self] in
-                guard let self, self.host == host else {
-                    return nil
-                }
-                return self.intent
-            },
-            set: { [weak self] newValue in
-                guard let self, self.host == host else {
-                    return
-                }
-                // Cover 关闭时 SwiftUI 写回 nil；新的呈现只允许经 request(_:from:) 进入。
-                if newValue == nil {
-                    self.intent = nil
-                }
-            }
-        )
-    }
-
-    func request(
-        _ requestedIntent: ConnectionQRCodeScanIntent,
-        from host: ConnectionQRCodeScannerHost,
-        onSubmit: SubmissionHandler? = nil,
-        onChooseManualConnection: ((ConnectionQRCodeScanIntent) -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
-    ) {
-        guard !isCoverPresented, !isRequestingCameraAuthorization else {
-            return
-        }
-
-        self.host = host
-        submissionHandler = onSubmit
-        manualConnectionHandler = onChooseManualConnection
-        dismissalHandler = onDismiss
-        pendingManagedConnectionHost = nil
-        pendingManagedConnectionAction = nil
-
-        guard cameraAuthorizationStatus() == .notDetermined else {
-            intent = requestedIntent
-            isCoverPresented = true
-            return
-        }
-
-        // 这里必须由 SettingsView 持有的引用对象承接回调。系统权限弹窗期间 Form
-        // 可能重建 Section；若回调只写 Section 自己的 @State，结果会落到已经失效的
-        // 视图实例上，首次扫码便不会继续展示 Sheet。
-        isRequestingCameraAuthorization = true
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
-            // 权限回调会早于系统弹窗的 dismiss 动画结束。若同一帧设置 sheet item，
-            // UIKit 会拒绝新的 presenter，但绑定已经变成非 nil，SwiftUI 之后也不会
-            // 再尝试。留出一个很短的系统过渡窗口，再提交唯一一次呈现状态。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-                guard let self else {
-                    return
-                }
-                self.isRequestingCameraAuthorization = false
-                if self.intent == nil {
-                    self.intent = requestedIntent
-                    self.isCoverPresented = true
-                }
-            }
-        }
-    }
-
-    func dismiss() {
-        intent = nil
-    }
-
-    /// 扫码失败页的「开通托管连接」：关掉扫码页，由发起扫码的那一页推出开通页。
-    func openManagedConnection(onDismiss action: (() -> Void)? = nil) {
-        if let action {
-            pendingManagedConnectionAction = action
-            pendingManagedConnectionHost = nil
-        } else {
-            pendingManagedConnectionHost = host
-            pendingManagedConnectionAction = nil
-        }
-        intent = nil
-    }
-
-    /// 扫码成功后需要同栈推出中转页时，只登记目标而不提前清空 `intent`，
-    /// 让扫码页完整展示成功态并自然收起，在 `didDismiss()` 中再推出中转页。
-    func scheduleManagedConnectionOnDismiss() {
-        pendingManagedConnectionHost = host
-    }
-
-    /// 与扫码 Cover 同理，只让发起扫码的宿主页推出开通页。
-    func managedConnectionBinding(for host: ConnectionQRCodeScannerHost) -> Binding<Bool> {
-        Binding(
-            get: { [weak self] in self?.managedConnectionHost == host },
-            set: { [weak self] isPresented in
-                guard let self, !isPresented, self.managedConnectionHost == host else { return }
-                self.managedConnectionHost = nil
-            }
-        )
-    }
-
-    func chooseManualConnection(for intent: ConnectionQRCodeScanIntent) {
-        manualConnectionHandler?(intent)
-    }
-
-    func submit(
-        _ rawValue: String,
-        intent: ConnectionQRCodeScanIntent
-    ) async -> QRCodeScannerSubmissionResult {
-        guard let submissionHandler else {
-            return .rejected(L10n.text("ui.the_connection_was_not_completed_please_confirm_that"))
-        }
-        return await submissionHandler(rawValue, intent)
-    }
-
-    func didDismiss(from owner: ConnectionQRCodeScannerHost) {
-        guard host == owner, isCoverPresented else { return }
-        let finish = dismissalHandler
-        let openManaged = pendingManagedConnectionAction
-        let managedHost = pendingManagedConnectionHost
-        submissionHandler = nil
-        manualConnectionHandler = nil
-        dismissalHandler = nil
-        pendingManagedConnectionAction = nil
-        pendingManagedConnectionHost = nil
-        isCoverPresented = false
-        finish?()
-        // 关闭动画结束后才推出开通页；Cover 还在退场时推送，导航栈不会接受。
-        if let openManaged {
-            openManaged()
-        } else if let managedHost {
-            managedConnectionHost = managedHost
-        }
-    }
-}
 
 /// 设备链路拆成两页：设备首页负责日常管理，添加电脑是独立的一次性流程。
 /// 两页共用同一份连接草稿和回调，避免安装引导、连接配置和日常管理各自演进出一套状态。
@@ -296,6 +122,8 @@ struct InitialConnectionSettingsSections: View {
     let onRequestProfileRename: (ConnectionProfile) -> Void
     /// 手动表单只在添加电脑页渲染；设备首页上的扫码/重新配对回落到手动时，由外壳把那一页推出来。
     var onRequestManualConnection: (() -> Void)? = nil
+    /// 「连接线路」左侧点击跳转连接方式二级页，由外层决定推入设备 Tab 或独立设置 Sheet 的导航路径。
+    var onOpenConnectionRoute: (() -> Void)? = nil
     /// 配对或添加电脑提交成功后的导航收尾（由添加页自动返回上一层，或由独立设置 sheet 自动关闭）。
     var usesDevicePath = false
     var onPairingCompleted: ((PendingConnectionPairingCompletion) -> Void)? = nil
@@ -493,8 +321,8 @@ struct InitialConnectionSettingsSections: View {
                     .accessibilityIdentifier("settings.connection.computerVersion")
                     .settingsStandardListRow()
             }
-            routeStatusRow(tokens: tokens)
-            connectionMethodRows(tokens: tokens)
+            connectionRouteRow(tokens: tokens)
+            relayServiceRow
 
             NavigationLink(value: SettingsDestination.speedTest) {
                 ConnectionRowLabel(
@@ -512,18 +340,19 @@ struct InitialConnectionSettingsSections: View {
         }
     }
 
-    /// 线路行：切到这台电脑就能直接看到走哪条路、多少延迟，并原地刷新。
-    private func routeStatusRow(tokens: ThemeTokens) -> some View {
-        RouteStatusRow(
-            value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
+    /// 合并后的「连接线路」行：左侧展示连接方式与实时延迟并跳往连接方式页，右侧独立刷新探测。
+    private func connectionRouteRow(tokens: ThemeTokens) -> some View {
+        ConnectionRouteRow(
+            value: connectionRouteSummary,
             isFailed: !devicePresentation.isConnecting && routeProbeFailed,
             isBusy: !devicePresentation.isConnecting && (
                 usesLANDeviceProbe ? draft.isManuallyProbingRoute : draft.isProbingRoute
             ),
-            isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
-        ) {
-            Task { await refreshRouteProbe(reconnectIfNeeded: true) }
-        }
+            canOpenDetails: appStore.isConfigured && onOpenConnectionRoute != nil,
+            isRefreshEnabled: appStore.isConfigured && !devicePresentation.isConnecting,
+            onOpenDetails: { onOpenConnectionRoute?() },
+            onRefresh: { Task { await refreshRouteProbe(reconnectIfNeeded: true) } }
+        )
     }
 
     /// 只承认为当前电脑探测出的结果；持久化的 Tailcat 历史和上一台电脑的结果都不算。
@@ -547,21 +376,21 @@ struct InitialConnectionSettingsSections: View {
         return draft.fallbackRouteProbe.map { !$0.succeeded } ?? false
     }
 
-    /// 首页线路行只写「直连/中转 · 延迟」，保证放进一行；HTTP 耗时、DERP 区域和探测时间在「连接方式」页。
-    private var routeProbeSummary: String {
-        guard routeProbeBelongsToActiveProfile else {
-            return L10n.text("ui.route_not_probed")
-        }
+    private var connectionRouteSummary: String {
+        ConnectionRouteFormatting.connectionRouteSummary(
+            methodTitle: currentConnectionMethodTitle,
+            pendingTitle: devicePresentation.pendingRouteTitle,
+            probeDetail: currentRouteProbeDetail
+        )
+    }
+
+    /// 首页只拼接已确认属于当前电脑的紧凑探测明细；HTTP 耗时、DERP 区域和探测时间留在连接方式页。
+    private var currentRouteProbeDetail: String? {
+        guard routeProbeBelongsToActiveProfile else { return nil }
         if appStore.isTailcatExperimentModeEnabled {
-            guard let diagnostic = draft.tailcatRouteProbe else {
-                return L10n.text("ui.route_not_probed")
-            }
-            return ConnectionRouteFormatting.briefSummary(diagnostic)
+            return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.inlineProbeDetail)
         }
-        guard let probe = draft.fallbackRouteProbe else {
-            return L10n.text("ui.route_not_probed")
-        }
-        return ConnectionRouteFormatting.briefSummary(probe)
+        return draft.fallbackRouteProbe.flatMap(ConnectionRouteFormatting.inlineProbeDetail)
     }
 
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
@@ -849,23 +678,8 @@ struct InitialConnectionSettingsSections: View {
         .accessibilityLabel(L10n.format("ui.manage_value", item.profile.displayName))
     }
 
-    /// 连接方式在配对那一刻就由链接决定了（想换局域网就得用局域网链接重新配对），
-    /// 所以这里只展示当前方式，不提供切换；高级配置在行内导航的 Tailcat 页里。
-    @ViewBuilder
-    private func connectionMethodRows(tokens: ThemeTokens) -> some View {
-        // 先是连接方式，再是它下面的中转：中转只对内置连接有意义，顺序要体现这层从属关系。
-        if appStore.isConfigured {
-            NavigationLink(value: SettingsDestination.tailcat) {
-                ConnectionRowLabel(
-                    title: L10n.text("ui.connection_method"),
-                    value: currentConnectionMethodTitle,
-                    systemImage: "point.3.connected.trianglepath.dotted"
-                )
-            }
-            .settingsStandardListRow()
-            .accessibilityIdentifier("settings.connection.tailcat")
-        }
-
+    /// 中转服务位于「连接线路」之下，体现它从属于内置连接线路。
+    private var relayServiceRow: some View {
         NavigationLink(value: SettingsDestination.managedConnectionDevices) {
             ConnectionRowLabel(
                 title: L10n.text("ui.relay_service_title"),

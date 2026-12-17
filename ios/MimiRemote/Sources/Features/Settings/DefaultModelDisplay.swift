@@ -172,7 +172,7 @@ struct DefaultModelSettingsView: View {
         }
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
-        .navigationTitle(L10n.text("ui.default_model"))
+        .navigationTitle(L10n.text("ui.assistants_and_default_models"))
         .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .toolbar {

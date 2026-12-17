@@ -486,6 +486,88 @@ struct RouteStatusRow: View {
     }
 }
 
+/// 设备首页合并后的「连接线路」行：左侧主体进入连接方式二级页（带显式披露箭头），
+/// 右侧独立 44×44 原地刷新按钮触发线路重测。严禁在 NavigationLink 内嵌套刷新 Button。
+struct ConnectionRouteRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    let value: String
+    var isFailed = false
+    var isBusy = false
+    var canOpenDetails = true
+    var isRefreshEnabled = true
+    var navigationAccessibilityIdentifier = "settings.connection.tailcat"
+    var refreshAccessibilityIdentifier = "settings.connection.refreshRoute"
+    let onOpenDetails: () -> Void
+    let onRefresh: () -> Void
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+
+        HStack(spacing: 0) {
+            Button(action: onOpenDetails) {
+                HStack(spacing: SettingsLayoutMetrics.trailingAccessorySpacing) {
+                    ConnectionRowLabel(
+                        title: L10n.text("ui.connection_route"),
+                        value: value,
+                        systemImage: "antenna.radiowaves.left.and.right",
+                        valueTint: isFailed ? tokens.warning : nil
+                    )
+
+                    if canOpenDetails {
+                        SettingsTrailingAccessory(systemImage: "chevron.right")
+                    }
+                }
+                .padding(.trailing, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canOpenDetails)
+            .accessibilityIdentifier(navigationAccessibilityIdentifier)
+
+            Rectangle()
+                .fill(tokens.settingsRowSeparator)
+                .frame(width: 1 / max(displayScale, 1), height: 22)
+                .accessibilityHidden(true)
+
+            Button(action: onRefresh) {
+                SettingsTrailingAccessory(
+                    systemImage: "arrow.clockwise",
+                    isBusy: isBusy,
+                    isDecorative: false
+                )
+                .frame(width: 44, height: 44, alignment: .center)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isRefreshEnabled || isBusy ? 1 : 0.45)
+            .disabled(!isRefreshEnabled || isBusy)
+            .accessibilityLabel(
+                isBusy
+                    ? L10n.text("ui.refreshing_connection_route")
+                    : L10n.text("ui.refresh_connection_route")
+            )
+            .accessibilityIdentifier(refreshAccessibilityIdentifier)
+        }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in
+            SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing
+        }
+        .listRowInsets(
+            EdgeInsets(
+                top: 0,
+                leading: SettingsLayoutMetrics.rowHorizontalInset,
+                bottom: 0,
+                trailing: 4
+            )
+        )
+        .accessibilityElement(children: .contain)
+        .animation(reduceMotion ? nil : .default, value: isBusy)
+    }
+}
+
 /// 连接失败的归因提示：主文案说明应该排查手机网络、中转还是电脑端，
 /// 下面附一行轻量的三段链路检查状态（本机网络 → 中转服务 → 电脑端），不套娃卡片。
 struct ConnectionFailureDiagnosisView: View {
@@ -693,6 +775,56 @@ enum ConnectionRouteFormatting {
             return L10n.text("ui.tailscale_path_unknown")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// 首页「连接线路」单行摘要：合并连接方式与实时探测结果（如 `Tailscale · 直连 14 ms`、`局域网 · 12 ms`、`Tailscale`）。
+    /// 未探测时不附带「未检测」，保持行尾干净只展示方式名；连接中或失败则明确写出状态。
+    static func connectionRouteSummary(
+        methodTitle: String,
+        pendingTitle: String? = nil,
+        probeDetail: String? = nil
+    ) -> String {
+        let trimmedMethod = methodTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pending = pendingTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return trimmedMethod.isEmpty ? pending : "\(trimmedMethod) · \(pending)"
+        }
+        if let detail = probeDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            return trimmedMethod.isEmpty ? detail : "\(trimmedMethod) · \(detail)"
+        }
+        return trimmedMethod
+    }
+
+    /// 首页「连接线路」拼接在方式名之后的紧凑探测明细（路径与延迟用空格隔开，避免双中点过长）。
+    static func inlineProbeDetail(_ diagnostic: TailcatPathDiagnostic) -> String {
+        guard diagnostic.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(diagnostic.path)
+        if diagnostic.requestSucceeded == false {
+            return "\(pathText) · \(L10n.text("ui.tailcat_request_failed"))"
+        }
+        if let millis = diagnostic.latencyMillis ?? diagnostic.requestLatencyMillis {
+            return "\(pathText) \(latencyText(millis))"
+        }
+        return pathText
+    }
+
+    static func inlineProbeDetail(_ probe: FallbackRouteProbe) -> String? {
+        guard probe.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(probe.pathKind)
+        let latency = probe.httpMillis.map(latencyText)
+        switch (pathText, latency) {
+        case let (path?, ms?):
+            return "\(path) \(ms)"
+        case let (path?, nil):
+            return path
+        case let (nil, ms?):
+            return ms
+        case (nil, nil):
+            return nil
+        }
     }
 
     /// 「连接方式」页的完整摘要：路径 · 延迟 · HTTP 耗时 · 时间。数字只代表探测那一刻。

@@ -1,4 +1,178 @@
+import AVFoundation
 import SwiftUI
+
+/// 扫码 Cover 必须由当前真正显示的页面呈现；这个标识用来把同一个 presentation
+/// 对象绑定到唯一一个还在被呈现层级里的宿主，避免多个 Cover 同时抢呈现。
+enum ConnectionQRCodeScannerHost: String {
+    case connectionSettings
+    case addComputer
+    case managedConnection
+    case relaySubscription
+}
+
+@MainActor
+final class ConnectionQRCodeScannerPresentation: ObservableObject {
+    typealias SubmissionHandler = (
+        _ rawValue: String,
+        _ intent: ConnectionQRCodeScanIntent
+    ) async -> QRCodeScannerSubmissionResult
+
+    @Published var intent: ConnectionQRCodeScanIntent?
+    /// 真实 Cover 生命周期：从呈现开始到系统 `onDismiss` 回调完成为止保持为 true。
+    /// `dismiss()` 会立即清空 `intent` 以触发收起动画，但宿主视图必须等到 `didDismiss()` 后再切换。
+    @Published private(set) var isCoverPresented = false
+    @Published private(set) var isRequestingCameraAuthorization = false
+    @Published private(set) var host: ConnectionQRCodeScannerHost = .connectionSettings
+    @Published private(set) var managedConnectionHost: ConnectionQRCodeScannerHost?
+    private var pendingManagedConnectionHost: ConnectionQRCodeScannerHost?
+    private var pendingManagedConnectionAction: (() -> Void)?
+
+    private let cameraAuthorizationStatus: () -> AVAuthorizationStatus
+    private var submissionHandler: SubmissionHandler?
+    private var manualConnectionHandler: ((ConnectionQRCodeScanIntent) -> Void)?
+    private var dismissalHandler: (() -> Void)?
+
+    init(cameraAuthorizationStatus: @escaping () -> AVAuthorizationStatus = {
+        AVCaptureDevice.authorizationStatus(for: .video)
+    }) {
+        self.cameraAuthorizationStatus = cameraAuthorizationStatus
+    }
+
+    /// 只有 `host` 指向的宿主会真正呈现扫码页；其它页面拿到的绑定始终是 nil。
+    func presentationBinding(
+        for host: ConnectionQRCodeScannerHost
+    ) -> Binding<ConnectionQRCodeScanIntent?> {
+        Binding(
+            get: { [weak self] in
+                guard let self, self.host == host else {
+                    return nil
+                }
+                return self.intent
+            },
+            set: { [weak self] newValue in
+                guard let self, self.host == host else {
+                    return
+                }
+                // Cover 关闭时 SwiftUI 写回 nil；新的呈现只允许经 request(_:from:) 进入。
+                if newValue == nil {
+                    self.intent = nil
+                }
+            }
+        )
+    }
+
+    func request(
+        _ requestedIntent: ConnectionQRCodeScanIntent,
+        from host: ConnectionQRCodeScannerHost,
+        onSubmit: SubmissionHandler? = nil,
+        onChooseManualConnection: ((ConnectionQRCodeScanIntent) -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        guard !isCoverPresented, !isRequestingCameraAuthorization else {
+            return
+        }
+
+        self.host = host
+        submissionHandler = onSubmit
+        manualConnectionHandler = onChooseManualConnection
+        dismissalHandler = onDismiss
+        pendingManagedConnectionHost = nil
+        pendingManagedConnectionAction = nil
+
+        guard cameraAuthorizationStatus() == .notDetermined else {
+            intent = requestedIntent
+            isCoverPresented = true
+            return
+        }
+
+        // 这里必须由 SettingsView 持有的引用对象承接回调。系统权限弹窗期间 Form
+        // 可能重建 Section；若回调只写 Section 自己的 @State，结果会落到已经失效的
+        // 视图实例上，首次扫码便不会继续展示 Sheet。
+        isRequestingCameraAuthorization = true
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+            // 权限回调会早于系统弹窗的 dismiss 动画结束。若同一帧设置 sheet item，
+            // UIKit 会拒绝新的 presenter，但绑定已经变成非 nil，SwiftUI 之后也不会
+            // 再尝试。留出一个很短的系统过渡窗口，再提交唯一一次呈现状态。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                guard let self else {
+                    return
+                }
+                self.isRequestingCameraAuthorization = false
+                if self.intent == nil {
+                    self.intent = requestedIntent
+                    self.isCoverPresented = true
+                }
+            }
+        }
+    }
+
+    func dismiss() {
+        intent = nil
+    }
+
+    /// 扫码失败页的「开通托管连接」：关掉扫码页，由发起扫码的那一页推出开通页。
+    func openManagedConnection(onDismiss action: (() -> Void)? = nil) {
+        if let action {
+            pendingManagedConnectionAction = action
+            pendingManagedConnectionHost = nil
+        } else {
+            pendingManagedConnectionHost = host
+            pendingManagedConnectionAction = nil
+        }
+        intent = nil
+    }
+
+    /// 扫码成功后需要同栈推出中转页时，只登记目标而不提前清空 `intent`，
+    /// 让扫码页完整展示成功态并自然收起，在 `didDismiss()` 中再推出中转页。
+    func scheduleManagedConnectionOnDismiss() {
+        pendingManagedConnectionHost = host
+    }
+
+    /// 与扫码 Cover 同理，只让发起扫码的宿主页推出开通页。
+    func managedConnectionBinding(for host: ConnectionQRCodeScannerHost) -> Binding<Bool> {
+        Binding(
+            get: { [weak self] in self?.managedConnectionHost == host },
+            set: { [weak self] isPresented in
+                guard let self, !isPresented, self.managedConnectionHost == host else { return }
+                self.managedConnectionHost = nil
+            }
+        )
+    }
+
+    func chooseManualConnection(for intent: ConnectionQRCodeScanIntent) {
+        manualConnectionHandler?(intent)
+    }
+
+    func submit(
+        _ rawValue: String,
+        intent: ConnectionQRCodeScanIntent
+    ) async -> QRCodeScannerSubmissionResult {
+        guard let submissionHandler else {
+            return .rejected(L10n.text("ui.the_connection_was_not_completed_please_confirm_that"))
+        }
+        return await submissionHandler(rawValue, intent)
+    }
+
+    func didDismiss(from owner: ConnectionQRCodeScannerHost) {
+        guard host == owner, isCoverPresented else { return }
+        let finish = dismissalHandler
+        let openManaged = pendingManagedConnectionAction
+        let managedHost = pendingManagedConnectionHost
+        submissionHandler = nil
+        manualConnectionHandler = nil
+        dismissalHandler = nil
+        pendingManagedConnectionAction = nil
+        pendingManagedConnectionHost = nil
+        isCoverPresented = false
+        finish?()
+        // 关闭动画结束后才推出开通页；Cover 还在退场时推送，导航栈不会接受。
+        if let openManaged {
+            openManaged()
+        } else if let managedHost {
+            managedConnectionHost = managedHost
+        }
+    }
+}
 
 /// RootView 在第一帧就知道本场景即将恢复已配对电脑，不必等异步任务写入探测状态。
 enum DeviceConnectionPhase: EnvironmentKey {
@@ -136,6 +310,18 @@ final class SettingsNavigationState: ObservableObject {
             devicePath[devicePath.count - 1] = .managedConnection
         } else if devicePath.last != .managedConnection {
             devicePath.append(.managedConnection)
+        }
+    }
+
+    /// 设备 Tab 使用 `devicePath`，独立设置 Sheet 与首次连接使用 `mePath`；
+    /// 连续重复点按同一入口时不重复压栈。
+    func push(_ destination: SettingsDestination, usesDevicePath: Bool) {
+        if usesDevicePath {
+            guard devicePath.last != destination else { return }
+            devicePath.append(destination)
+        } else {
+            guard mePath.last != destination else { return }
+            mePath.append(destination)
         }
     }
 

@@ -111,7 +111,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     }
 
     func testLockScreenApprovalSettingsRemainReachableAcrossRotation() throws {
-        // 消息提醒与运行时选择同在设备页的「偏好设置」组。
+        // 消息通知位于设备页的「通知」分组。
         openDevices()
         let entry = element("settings.lockScreenApproval")
         scrollTo(entry)
@@ -225,10 +225,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     }
 
     func testDefaultModelsShowEffectiveNameAndHonestUnknownState() throws {
-        // 模型目录来自当前连接的电脑，入口在设备页的「设备偏好」里，「我的」页不再重复（#871）。
-        openMe()
-        XCTAssertFalse(element("settings.defaultModels").exists)
+        // 助手与默认模型已迁至「我的 → 会话偏好」，设备页不再重复显示。
         openDevices()
+        XCTAssertFalse(element("settings.defaultModels").exists)
+        openMe()
         let row = element("settings.defaultModels")
         scrollTo(row)
         row.tap()

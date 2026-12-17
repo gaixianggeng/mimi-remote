@@ -970,6 +970,139 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         )
     }
 
+    func testConnectionRouteSummaryMergesMethodAndCompactProbeDetail() {
+        let lanTitle = L10n.text("ui.local_network")
+        let builtInTitle = L10n.text("ui.relay_builtin")
+        let mimiTitle = L10n.text("ui.managed_subscription_title")
+
+        // 未探测时仅展示连接方式本身。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(methodTitle: "Tailscale"),
+            "Tailscale"
+        )
+        // 连接中拼接等待文案，不展示过期的探测明细。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                pendingTitle: L10n.text("ui.waiting"),
+                probeDetail: "\(L10n.text("ui.route_path_direct")) 14 ms"
+            ),
+            "Tailscale · \(L10n.text("ui.waiting"))"
+        )
+
+        let directTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .direct,
+            relayRegion: nil,
+            httpMillis: 14,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(directTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_direct")) 14 ms"
+        )
+
+        let relayTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .derp,
+            relayRegion: "sha",
+            httpMillis: 61,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(relayTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_relay")) 61 ms"
+        )
+
+        let lanProbe = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: 12,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(lanProbe)
+            ),
+            "\(lanTitle) · 12 ms"
+        )
+
+        let emptySuccessLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: true
+        )
+        XCTAssertNil(ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN))
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN)
+            ),
+            lanTitle
+        )
+
+        let failedLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: false
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(failedLAN)
+            ),
+            "\(lanTitle) · \(L10n.text("ui.route_probe_failed"))"
+        )
+
+        let tailcatDirect = makeDiagnostic(path: "direct", latencyMillis: 8, requestLatencyMillis: 40)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatDirect)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) 8 ms"
+        )
+
+        let mimiRelay = makeDiagnostic(path: "derp", latencyMillis: 42, derpRegionCode: "sha", requestLatencyMillis: 180)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: mimiTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(mimiRelay)
+            ),
+            "\(mimiTitle) · \(L10n.text("ui.route_path_relay")) 42 ms"
+        )
+
+        let tailcatHTTPFailed = makeDiagnostic(path: "direct", latencyMillis: 8, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatHTTPFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) · \(L10n.text("ui.tailcat_request_failed"))"
+        )
+
+        let tailcatFailed = makeDiagnostic(path: "failed", succeeded: false, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_probe_failed"))"
+        )
+    }
+
     func testConnectionFailureDiagnosisDistinguishesDeviceVPNRelayAndComputer() {
         let savedNotice = L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
 
