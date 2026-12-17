@@ -41,7 +41,6 @@ def plist():
         "StartCalendarInterval": {"Hour": 2, "Minute": 30},
         "StandardOutPath": str(ROOT / "events.log"),
         "StandardErrorPath": "/dev/null",
-        "ProcessType": "Background",
     }
 
 

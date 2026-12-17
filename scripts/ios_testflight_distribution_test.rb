@@ -20,10 +20,10 @@ class FakeASC
   end
 
   def post(path, body)
-    raise unless path == "/v1/betaGroups/group/relationships/builds"
-    raise unless body == { data: [{ type: "builds", id: "build" }] }
+    raise unless path == "/v1/builds/build/relationships/betaGroups"
+    raise unless body == { data: [{ type: "betaGroups", id: "group" }] }
     @posts += 1
-    raise AscClient::MissingBuild if @posts <= @missing
+    raise AscClient::AssociationNotReady if @posts <= @missing
   end
 end
 
@@ -49,6 +49,9 @@ begin
   distribute(client, group, "build", pause: pause)
   raise unless client.posts.zero?
   rejected { find_resource(FakeASC.new([page]), "/v1/apps/app/betaGroups", "group") }
+  client = FakeASC.new([empty, found])
+  distribute(client, group, "build", pause: pause)
+  raise unless client.posts == 1
   client = FakeASC.new([empty, empty, empty, found], missing: 1)
   distribute(client, group, "build", pause: pause)
   raise unless client.posts == 2

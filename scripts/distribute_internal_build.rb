@@ -47,7 +47,7 @@ def app_store_connect_token
 end
 
 class AscClient
-  class MissingBuild < StandardError; end
+  class AssociationNotReady < StandardError; end
 
   def initialize(&token_provider)
     @token_provider = token_provider
@@ -86,8 +86,8 @@ class AscClient
     return {} if response.body.to_s.empty? && (status.between?(200, 299) || allowed_statuses.include?(status))
 
     return JSON.parse(response.body) if status.between?(200, 299) || allowed_statuses.include?(status)
-    if status == 404 && method == "POST" && path.end_with?("/relationships/builds")
-      raise MissingBuild
+    if status == 404 && method == "POST" && path.end_with?("/relationships/betaGroups")
+      raise AssociationNotReady
     end
     abort_release("#{method} 请求返回 HTTP #{status}")
   end
@@ -128,11 +128,13 @@ def distribute(client, group, build_id, pause: -> { sleep 20 })
     return if find_resource(client, builds, build_id)
     next if posted || group.dig("attributes", "hasAccessToAllBuilds") == true
     begin
-      client.post("/v1/betaGroups/#{group_id}/relationships/builds", {
-        data: [{ type: "builds", id: build_id }]
+      # Apple can return 404 for group -> builds even when the build is VALID.
+      # Grant access from the build and verify membership from the group.
+      client.post("/v1/builds/#{build_id}/relationships/betaGroups", {
+        data: [{ type: "betaGroups", id: group_id }]
       })
       posted = true
-    rescue AscClient::MissingBuild
+    rescue AscClient::AssociationNotReady
       warn "内测组关联返回 HTTP 404，等待 Apple 同步后复核"
     end
   end
@@ -185,7 +187,8 @@ abort_release("App Store Connect 中找不到 #{expected_bundle_id}") unless app
 group = internal_group(client, app.fetch("id"), group_id)
 
 # 等待 Apple 完成处理；上传和处理速度不可控，但不会重复归档或重复上传。
-deadline = Time.now + 1_800
+# Studio can wait longer than the hosted job without repeating the upload.
+deadline = Time.now + (ENV["MIMI_NIGHTLY_STATE"].to_s.empty? ? 1_800 : 3_600)
 build = nil
 loop do
   result = client.get("/v1/builds", {
