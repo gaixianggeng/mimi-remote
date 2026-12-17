@@ -346,6 +346,20 @@ else
   TESTFLIGHT_BETA_GROUP_ID="$TESTFLIGHT_BETA_GROUP_ID" \
   TESTFLIGHT_WHATS_NEW="$TESTFLIGHT_WHATS_NEW" \
     ruby "$ROOT_DIR/scripts/distribute_internal_build.rb" "$ipa"
+
+  # Only the official manual Nightly fallback. Studio has its own receipt
+  # queue. Ordinary iOS dispatches and local uploads remain internal.
+  if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+        "${GITHUB_REPOSITORY:-}" == gaixianggeng/mimi-remote && "${GITHUB_REF:-}" == refs/heads/main &&
+        "${GITHUB_WORKFLOW_REF:-}" == gaixianggeng/mimi-remote/.github/workflows/nightly.yml@refs/heads/main ]]; then
+    if ! TESTFLIGHT_BETA_GROUP_ID="$TESTFLIGHT_BETA_GROUP_ID" TESTFLIGHT_WHATS_NEW="$TESTFLIGHT_WHATS_NEW" \
+      ruby "$ROOT_DIR/scripts/ios_testflight_external.rb" --submit "$marketing_version" "$build_number"; then
+      # The following workflow steps persist the successful upload evidence.
+      # Do not turn an external review issue into a duplicate binary upload.
+      echo "::warning::Nightly external distribution needs attention. Resume the existing build only."
+      echo "External TestFlight submission not confirmed for $marketing_version ($build_number). Check Apple before resuming." >> "$GITHUB_STEP_SUMMARY"
+    fi
+  fi
 fi
 
 echo "ios-testflight-ci ok: mode=$([[ "$IOS_TESTFLIGHT_UPLOAD" == "1" ]] && printf upload || printf validate) version=$marketing_version build=$build_number ipa=$ipa"

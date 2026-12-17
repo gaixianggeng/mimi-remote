@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Studio-only, main-only Internal TestFlight launch agent. No Actions runner."""
+"""Studio-only, main-only TestFlight launch agent. No Actions runner."""
 import argparse
 import datetime
 import fcntl
@@ -300,8 +300,58 @@ def release(state, mode):
     if mode != "check":
         version, build = receipt(state)
         require(verified, "missing distribution readback")
+        # Arm only new Nightlies. Existing internal receipts never imply consent
+        # to publish old builds. A stop after verification must not lose the work.
+        (state / "external").write_text("queued")
         (state / "verified").write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         event(f"verified {version} ({build})")
+
+
+def external(state, check):
+    version, number = receipt(state)
+    marker = state / "external"
+    last = marker.read_text()
+    require(last in ("queued", "pending"), "unexpected external receipt")
+    # A submission already seen at Apple may only be polled. No re-submission
+    # even if it is later withdrawn. Keep credentials entirely in this child.
+    readonly = check or last == "pending"
+    command = """
+        set -euo pipefail
+        set -a
+        source config/release/ios-testflight.local.env
+        source "$HOME/.config/ios-testflight/mimi/secrets.env"
+        set +a
+        TESTFLIGHT_WHATS_NEW="$(cat "$4")"
+        export TESTFLIGHT_WHATS_NEW
+        exec /usr/bin/ruby scripts/ios_testflight_external.rb "$1" "$2" "$3"
+    """
+    result = read("/bin/bash", "-c", command, "nightly", "--check" if readonly else "--submit",
+                  version, number, str(state / "notes"), timeout=600)
+    require(result in ("external=ready", "external=pending", "external=testing"), "external not verified")
+    event(f"{version} ({number}) {result}")
+    if not check:
+        require(result != "external=ready", "check previous submission")
+        tmp = state / "external.tmp"
+        tmp.write_text(result.split("=")[1])
+        tmp.replace(marker)
+
+
+def pending_external(sha, check):
+    complete = True
+    for state in sorted(RUNS.iterdir()):
+        marker = state / "external"
+        if not marker.is_file() or not (state / "verified").is_file() or marker.read_text() == "testing":
+            continue
+        require(re.fullmatch("[a-f0-9]{40}", state.name) and (state / "notes").is_file(),
+                "invalid external receipt")
+        git("merge-base", "--is-ancestor", state.name, sha)
+        try:
+            external(state, check)
+        except (RuntimeError, subprocess.SubprocessError):
+            # One rejected or stalled build must not starve subsequent releases.
+            event(f"{state.name} external needs attention")
+            complete = False
+    return complete
 
 
 def run(check):
@@ -310,11 +360,15 @@ def run(check):
     previous = hosted(sha)
     mode = decision(sha, previous)
     event(f"{sha} plan={mode}")
+    # Even on a backend-only day, resume the original build, never its replacement.
+    complete = pending_external(sha, check)
     if mode == "skip":
+        require(complete, "check previous external release")
         return
     state.mkdir(exist_ok=True)
     release(state, "check")
     if check:
+        require(complete, "check previous external release")
         return
     if mode == "upload":
         (state / "notes").write_text(notes(sha, previous))
@@ -325,6 +379,8 @@ def run(check):
     require(latest == previous and decision(sha, latest) == mode, "release state changed")
     trusted(sha)
     release(state, mode)
+    external(state, False)
+    require(complete, "check previous external release")
 
 
 def main():

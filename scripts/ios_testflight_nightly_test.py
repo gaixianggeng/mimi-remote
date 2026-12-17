@@ -69,6 +69,7 @@ class StudioTest(unittest.TestCase):
         replace("checkout", return_value=HEAD)
         replace("notes", return_value="internal")
         self.actions = replace("actions", return_value=[])
+        self.external = replace("external")
         self.release = replace("release")
         self.tests = replace("regressions")
         self.trust = replace("trusted")
@@ -94,6 +95,7 @@ class StudioTest(unittest.TestCase):
         nightly.run(False)
         self.tests.assert_called_once()
         self.assertEqual(self.release.call_count, 2)
+        self.external.assert_called_once_with(self.state, False)
 
     def test_failed_xctest_no_signing(self):
         self.tests.side_effect = ValueError()
@@ -120,8 +122,44 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(self.release.call_args_list, [call(self.state, "check"), call(self.state, "resume")])
         self.assertEqual((self.state / "notes").read_text(), "original")
         self.tests.assert_not_called()
+        self.external.assert_called_once_with(self.state, False)
         with self.assertRaisesRegex(RuntimeError, "pending"):
             nightly.decision(OLD, None)
+
+    def test_external_resume_after_main_moves(self):
+        old = self.root / OLD
+        old.mkdir()
+        (old / "accepted").write_text("1.0 123")
+        (old / "notes").write_text("original")
+        (old / "verified").write_text("done")
+        marker = old / "external"
+        marker.write_text("queued")
+        with patch.object(nightly, "git", return_value=f"{HEAD}\n{OLD}"), \
+                patch.object(nightly, "ios_changed", return_value=False):
+            nightly.run(True)
+            self.external.assert_called_once_with(old, True)
+            nightly.run(False)
+            self.external.assert_called_with(old, False)
+            marker.write_text("testing")
+            nightly.run(False)
+        self.assertEqual(self.external.call_count, 2)
+        self.release.assert_not_called()
+        self.tests.assert_not_called()
+
+    def test_failed_old_review_does_not_prevent_new_nightly(self):
+        old = self.root / OLD
+        old.mkdir()
+        (old / "accepted").write_text("1.0 123")
+        (old / "notes").write_text("original")
+        (old / "verified").write_text("done")
+        (old / "external").write_text("pending")
+        self.external.side_effect = [RuntimeError(), None]
+        with patch.object(nightly, "git", return_value=f"{HEAD}\n{OLD}"), \
+                patch.object(nightly, "ios_changed", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "previous external"):
+                nightly.run(False)
+        self.release.assert_called_with(self.state, "upload")
+        self.external.assert_called_with(self.state, False)
 
     def test_bad_receipt(self):
         (self.state / "accepted").write_text("incomplete")
@@ -190,6 +228,49 @@ class StudioTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "active"):
             nightly.run(False)
         self.release.assert_not_called()
+
+
+class ExternalTest(unittest.TestCase):
+    def test_only_submit_newly_verified_builds_and_poll_after_acceptance(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(nightly, "read") as command, \
+                patch.object(nightly, "event"):
+            state = Path(folder)
+            marker = state / "external"
+            (state / "accepted").write_text("1.0 123")
+            marker.write_text("queued")
+            command.return_value = "external=ready"
+            nightly.external(state, True)
+            self.assertEqual(command.call_args.args[-4:-1], ("--check", "1.0", "123"))
+            self.assertEqual(marker.read_text(), "queued")
+            command.return_value = "external=pending"
+            nightly.external(state, False)
+            self.assertEqual(command.call_args.args[-4:-1], ("--submit", "1.0", "123"))
+            self.assertEqual(marker.read_text(), "pending")
+            command.return_value = "external=ready"
+            with self.assertRaisesRegex(RuntimeError, "previous submission"):
+                nightly.external(state, False)
+            self.assertEqual(marker.read_text(), "pending")
+            command.return_value = "external=testing"
+            nightly.external(state, False)
+            self.assertEqual(command.call_args.args[-4], "--check")
+            self.assertEqual(marker.read_text(), "testing")
+
+    def test_only_verified_internal_distribution_queues_external(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(nightly.subprocess, "Popen") as child, \
+                patch.object(nightly, "event"):
+            state = Path(folder)
+            (state / "accepted").write_text("1.0 123")
+            (state / "notes").write_text("original")
+            proc = child.return_value.__enter__.return_value
+            proc.wait.return_value = 0
+            proc.stdout = []
+            with self.assertRaisesRegex(RuntimeError, "readback"):
+                nightly.release(state, "resume")
+            self.assertFalse((state / "external").exists())
+            proc.stdout = ["internalGroup=verified testers=1 whatsNew=verified"]
+            nightly.release(state, "resume")
+            self.assertTrue((state / "verified").exists())
+            self.assertEqual((state / "external").read_text(), "queued")
 
 
 class PayloadTest(unittest.TestCase):

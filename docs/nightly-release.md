@@ -2,7 +2,7 @@
 
 ## 目标
 
-每天北京时间 02:30，Studio 对比官方 `main` 与上次成功发布的 iOS 客户端构建输入。只有内容发生变化才自动发布 Internal TestFlight。正式发布仍由维护者明确触发。
+每天北京时间 02:30，Studio 对比官方 `main` 与上次成功发布的 iOS 客户端构建输入。只有内容发生变化才自动发布 TestFlight。内测验证后，Nightly 将同一构建提交给指定外测组，获批后由 Apple 自动通知。正式发布仍由维护者明确触发。
 
 ## Studio 定时发布
 
@@ -14,6 +14,13 @@
 4. 用本机已有的 [签名配置](local-testflight.md) 做只读预检。另起无签名环境的进程跑 Xcode 27.3 的 iOS 预检、本地化、会话回归和图片恢复 UI 回归，校验三份 xcresult。测试和签名仍使用同一 macOS 账户，因此只运行受信代码。
 5. 签名前复核远端 main、手动任务和本地回执。用固定 Xcode 26.6（17F113）及 iOS SDK 26.5（23F81a）签名。仅在 Apple 返回 VALID、内测组中可回读同一构建、组内有测试员且 What to Test 一致时记录成功。
 6. 在专用目录保留脱敏事件和按 SHA 保存的回执。相同 SHA 已验证则跳过。组关联返回 404 时先检查分页结果，再有限重试。成功关联过的构建只复查，不重复提交。
+
+### TestFlight 外测
+
+- 只处理新 Nightly。用回执中的版本、构建号和 iOS 平台定位原包，核实应用、内测状态及唯一的「咪咪 External」组。遇到组名重叠、其他外测对象、说明被人工改写等情况，停止写入并报告。不会追加测试员、创建公开链接或提交 App Store 正式审核。
+- 同一构建的内外测共享 What to Test。内测回读后，保留本地原始说明，按变更主题生成简短的中文测试提示，回读说明和自动通知设置，再关联目标组。只有 Apple 明确允许送审且没有审核记录才提交 TestFlight Beta 审核。
+- Studio 在 `runs/<SHA>/external` 单独记录进度。`queued` 等待分发，`pending` 已送审或等待可用，`testing` 已确认审核通过且外测可用。旧内测回执无此标记，不追溯送审。每天即使跳过新包，也会恢复未完成的外测，已送审的只查询状态。
+- 遇到 `external needs attention`，在 App Store Connect 按原版本和构建号核对审核状态、分组与说明。若已拒绝，按反馈处理，不能靠重传相同构建解决。旧包外测失败会报告错误，不阻止后续新包。查验单个构建时，在已加载本机发布配置的受信主线使用 `ruby scripts/ios_testflight_external.rb --check VERSION BUILD`，只读请求不会提交审核。
 
 ### 安装和排查
 
@@ -44,15 +51,15 @@ launchctl bootstrap "$domain" "$agent"
 - Nightly workflow 先在无签名凭证的步骤中确认官方仓库、`refs/heads/main`、事件 SHA、checkout 的 `HEAD` 与最新 `origin/main` 完全一致。
 - 同一 SHA 已有成功 Nightly 时，手动入口默认跳过。只有明确需要重发时才选择 `force_publish`。
 - 确定需要发布后，先在轻量 Ubuntu job 中只检查 ASC、主 App / Widget / 通知服务扩展 profile、分发证书与临时 Keychain Secrets 是否齐全；缺失配置会在启动 macOS Simulator 回归前失败。profile 内容、App Group、Team、Bundle ID、证书和签名身份仍由后续发布 job 完整校验。
-- 发布 job 复用 iOS CI 的归档、签名和 `ios_testflight_ci.sh`，成功后保存 `nightly-testflight-<SHA>` evidence artifact 30 天。
+- 手动接管的 Nightly 保留原工作流名称以识别历史上传记录。只有官方主线的 Nightly 手动任务在内测成功后按同一版本和构建号提交外测。若外测失败，任务告警并在摘要中提示恢复，仍保存 `nightly-testflight-<SHA>` 上传证据 30 天。此时工作流成功只证明内部上传，请核对摘要与原构建，使用原 `TESTFLIGHT_WHATS_NEW` 及受信配置执行 `ruby scripts/ios_testflight_external.rb --submit VERSION BUILD` 恢复。不要强制重发。普通手动 iOS 发布和本地内测不自动外发。
 - 正式 iOS 候选通过 iOS CI 的 `workflow_dispatch` 和 `publish_app_store` 手工触发。正式 Mac、Windows 与 agentd 由维护者从已经进入 `main` 的 commit 创建并推送 `vX.Y.Z` tag，再发送 `repository_dispatch:release` 并传入该 tag；tag push 本身不读取发布 Secret。GitHub 固定从默认分支加载 Release workflow，workflow 再在不读取 Secret 的轻量 job 中核对官方仓库、受信 main SHA、目标 tag 与 `origin/main` 可达性，最后才允许签名和发布 job 进入 `production-release` Environment。
 
 ## 实现
 
-Nightly 的 What to Test 根据上一成功 Nightly 与当前 source SHA 之间的可达变更范围生成：包含北京时间日期、短 SHA 范围和去重后的非 merge commit 标题，只保留真正进入 iOS App 或 Widget 产物的更新，并过滤 Mac/agentd、Web、纯 CI、文档、测试与发布控制噪音。首次 Nightly、找不到祖先基线或没有 TestFlight 产物变更时会给出明确的完整验证/无新增功能兜底，内容最多 4000 个 Unicode 字符。App 的 marketing version 与 host 的 `v*` 版本线独立；build number 继续由 App Store Connect 预检分配。Windows 签名和真实 Runtime 不属于 Nightly 的阻塞链路。
+Nightly 的内测原始说明根据上一成功 Nightly 与当前 source SHA 之间的可达变更范围生成：包含北京时间日期、短 SHA 范围和去重后的非 merge commit 标题，只保留真正进入 iOS App 或 Widget 产物的更新，并过滤 Mac/agentd、Web、纯 CI、文档、测试与发布控制噪音。首次 Nightly、找不到祖先基线或没有 TestFlight 产物变更时会给出明确的完整验证/无新增功能兜底，内容最多 4000 个 Unicode 字符。App 的 marketing version 与 host 的 `v*` 版本线独立；build number 继续由 App Store Connect 预检分配。Windows 签名和真实 Runtime 不属于 Nightly 的阻塞链路。
 
 ## 风险与优化
 
 - GitHub 手动任务由固定 concurrency 串行化。已有成功 Nightly run 时默认跳过。如果上传完成后 caller 的最终汇总因基础设施故障失败，也只接受同时绑定原 Nightly workflow run、head SHA 和 evidence JSON 的 artifact，不能仅凭同名 artifact 跳过。发布 Secret 缺失时只会输出缺失的变量名，不输出内容，也不会启动昂贵 iOS 回归；Apple 处理、profile 内容或签名凭证校验失败时，先核实 Apple 是否已收到构建。
 - Nightly 不会替代本地恢复入口；需要指定 commit 或离线排查时，继续使用 [`git testflight-push`](local-testflight.md)。
-- 当前不包含 App Store 审核、公开上架、rollback attestation 或额外 ASC 编排；真实需求出现后再单独评估。
+- 当前不包含 App Store 审核、公开上架或 rollback attestation；真实需求出现后再单独评估。
