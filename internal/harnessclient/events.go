@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -304,7 +305,7 @@ var streamIDReplacer = strings.NewReplacer("/", "-", "$", "")
 // 但日志本身不应打印 streamId 之外的会话标识。
 func newStreamID(endpoint string) string {
 	sanitized := streamIDReplacer.Replace(endpoint)
-	return fmt.Sprintf("%s-%d", sanitized, streamSequence.Add(1))
+	return sanitized + "-" + strconv.FormatUint(streamSequence.Add(1), 10)
 }
 
 // API 路径前缀。
