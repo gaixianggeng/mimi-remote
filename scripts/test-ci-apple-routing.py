@@ -15,6 +15,29 @@ def jobs(name):
 
 
 class AppleRouteTests(unittest.TestCase):
+    def test_linux_go_only_skips_attested_steps(self):
+        config = jobs("go-ci")
+        self.assertEqual(config["go-route"]["with"]["lane"], "linux_go")
+        self.assertEqual(config["go-route"]["permissions"],
+                         {"contents": "read", "statuses": "read", "pull-requests": "read"})
+        for job, reused, always in [
+            ("verify", {"Setup Go", "Check Mimi protocol contract", "Check formatting", "Check module files",
+                        "Vet", "Test", "Build release and portable Linux binaries"},
+             {"Checkout", "Check packaging sources", "Check harness native contract", "Check GoReleaser config"}),
+            ("verify-windows", {"Check formatting", "Tidy Go module", "Check module files",
+                                "Build Windows agentd", "Build Windows tray"},
+             {"Checkout", "Setup Go", "Vet", "Test", "Check Windows packaging policy"}),
+        ]:
+            self.assertNotIn("permissions", config[job])
+            steps = config[job]["steps"]
+            self.assertEqual({s["name"] for s in steps}, reused | always)
+            for step in steps:
+                self.assertNotIn("continue-on-error", step)
+                if step["name"] in reused:
+                    self.assertEqual(step["if"], "needs.go-route.outputs.route != 'studio'")
+                else:
+                    self.assertNotIn("if", step)
+
     def test_verdict(self):
         for workflow, lane, hosted in [
             ("ios-ci", "ios", ["conversation-regressions", "image-recovery-ui-regressions"]),

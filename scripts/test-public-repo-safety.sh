@@ -40,6 +40,7 @@ create_repository() {
   chmod +x "$repository/scripts/check-public-repo-safety.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-brand-identity.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-agent-rules.sh"
+  printf '#!/usr/bin/env bash\nset -euo pipefail\necho source-size-verified\n' > "$repository/scripts/check-source-size.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-pr-gate.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n[[ -z "${THIRD_PARTY_MARKER:-}" ]] || : > "$THIRD_PARTY_MARKER"\n' \
     > "$repository/scripts/check-third-party-notices.sh"
@@ -76,6 +77,7 @@ ordinary_output="$(cd "$repository" && THIRD_PARTY_MARKER="$third_party_marker" 
 [[ ! -e "$third_party_marker" ]] \
   || fail "普通源码 PR 不应执行第三方许可检查。"
 assert_contains "$ordinary_output" "PR 新增提交已扫描，third_party=false"
+assert_contains "$ordinary_output" "source-size-verified"
 
 git -C "$repository" switch -q -c intermediate-secret "$base_sha"
 printf -v fake_secret 'github_pat_%040d' 0

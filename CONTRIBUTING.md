@@ -143,7 +143,7 @@ bash ./scripts/test-conversation-regressions.sh
 
 - 始终执行 Codex 协议快照、公开仓库安全和 PR Gate 配置自检；
 - README、CONTRIBUTING 与 `docs/**` 只执行轻量文档静态门禁，检查安装、App Store 和 Nightly/Release 说明；
-- Go、Windows/Linux 打包或 Release 相关路径调用现有 Go CI；
+- Go、Windows/Linux 打包或 Release 相关路径调用 Go CI。符合条件时[先在 Studio 验证](docs/operations/apple-ci.md)，Windows 原生测试留在 GitHub。文件行数规则单独变化时只走静态检查。
 - Mac App 源码与 Xcode 工程路径调用独立 Mac App CI，使用无签名 build 运行现有 Scheme 单测；
 - iOS 源码、App Store/TestFlight 脚本或配置路径调用现有 iOS CI；
 - Cargo 或 `bridges/claude` 路径调用现有 Rust bridge CI；

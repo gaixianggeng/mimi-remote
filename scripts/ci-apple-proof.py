@@ -10,14 +10,20 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 REPO = "gaixianggeng/mimi-remote"
-LANES = ("ios", "macos", "darwin_go", "full")
+LANES = ("ios", "macos", "darwin_go", "full", "linux_go")
+GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
 SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def context(lane):
+    return "Studio Go / linux" if lane == "linux_go" else f"Studio Apple / {lane}"
 
 
 def description(base, head, tree, lane):
     if lane not in LANES or not all(SHA.fullmatch(x) for x in (base, head, tree)):
         raise ValueError("invalid proof input")
-    value = f"{REPO}|v1|{base}|{head}|{tree}|{lane}|27C47|26.2"
+    tools = GO_TARGETS if lane == "linux_go" else "27C47|26.2"
+    value = f"{REPO}|v1|{base}|{head}|{tree}|{lane}|{tools}"
     return "v1 " + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -135,15 +141,15 @@ def eligible(event, name, base, head, commit):
 
 
 def current_success(statuses, owner_id, lane, expected, now):
-    context = f"Studio Apple / {lane}"
+    wanted = context(lane)
     # GitHub returns newest first. A later failure or a foreign status invalidates
     # earlier successes. A missing context on the first page just costs a hosted run.
     for status in statuses:
-        if status["context"].casefold() != context.casefold():
+        if status["context"].casefold() != wanted.casefold():
             continue
         created = datetime.strptime(status["created_at"], "%Y-%m-%dT%H:%M:%SZ")
         age = now - created.replace(tzinfo=timezone.utc)
-        return (status["context"] == context and status["state"] == "success"
+        return (status["context"] == wanted and status["state"] == "success"
                 and status["creator"]["id"] == owner_id and status["description"] == expected
                 and timedelta(0) <= age <= timedelta(days=7))
     return False
@@ -186,7 +192,7 @@ def can_reuse(lane):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--lane", help="ios, macos, darwin_go or full")
+    mode.add_argument("--lane", help="ios, macos, darwin_go, full or linux_go")
     mode.add_argument("--digest", nargs=4, metavar=("BASE", "HEAD", "TREE", "LANE"))
     args = parser.parse_args(argv)
     if args.digest:

@@ -16,6 +16,7 @@ done
 
 for script_path in \
   scripts/ci-pr-scope.sh \
+  scripts/ci-apple-go.sh \
   scripts/check-docs-static.sh \
   scripts/check-agent-rules.sh \
   scripts/test-check-agent-rules.sh \
@@ -142,6 +143,10 @@ assert_scope tailcat_builder false true false false false scripts/build-tailcat-
 assert_scope tailcat_fixture false true false false false scripts/testdata/tailcat-mobile/fake-go.sh
 assert_scope docs_only false false false false true CONTRIBUTING.md
 assert_scope config_example false false false false true config.example.json
+assert_scope source_size_only false false false false false scripts/check-source-size.sh
+assert_scope ios_with_size false true false false false scripts/check-source-size.sh ios/MimiRemote/Sources/App/App.swift
+assert_scope go_with_size true false false false false scripts/check-source-size.sh internal/httpapi/router.go
+assert_scope studio_linux_control true true true true true scripts/ci-apple-go.sh
 assert_scope apple_control true true true true true scripts/ci-apple-proof.py
 assert_scope apple_tests true true true true true scripts/test-ci-apple-trial.py
 assert_scope workflow true true true true true .github/workflows/pr-gate.yml
@@ -815,6 +820,17 @@ if docs_script.match?(/\b(?:go test|cargo test|xcodebuild|ios-dev\.sh)\b/)
 end
 
 go_workflow = load_workflow(".github/workflows/go-ci.yml")
+go_route = go_workflow.fetch("jobs").fetch("go-route")
+unless go_route["uses"] == "./.github/workflows/apple-route.yml" && go_route["with"] == {"lane" => "linux_go"}
+  check_fail("Go 仅能复用受信基线验证的 Linux Go 记录。")
+end
+assert_no_if_or_continue_on_error(go_route, "Go 分流")
+hosted_go = "needs.go-route.outputs.route != 'studio'"
+%w[verify verify-windows].each do |name|
+  job = go_workflow.fetch("jobs").fetch(name)
+  check_fail("Go 检查必须依赖分流结果。") unless job["needs"] == "go-route"
+  assert_no_if_or_continue_on_error(job, name)
+end
 windows_go_steps = go_workflow.fetch("jobs").fetch("verify-windows").fetch("steps")
 # pwsh 步骤以最后一个原生命令的退出码结束，每条独立检查必须单独返回结果。
 required_windows_commands = [
@@ -828,16 +844,20 @@ required_windows_commands = [
 required_windows_commands.each do |command|
   step = windows_go_steps.find { |entry| command === entry["run"].to_s.strip }
   check_fail("Windows Go CI 缺少独立步骤 #{command}。") unless step
-  assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}")
+  native = ["go vet ./...", "go test ./... -count=1"].include?(command)
+  assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}", allow_if: native ? nil : hosted_go)
 end
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
 [go_workflow, ios_workflow].each do |workflow|
   push_paths = Array(triggers(workflow, "language workflow").dig("push", "paths"))
+  check_fail("行数脚本不应单独触发语言构建。") if push_paths.include?("scripts/check-source-size.sh")
   if push_paths.any? { |path| path == "README.md" || path == "README.zh-CN.md" || path.start_with?("docs/") }
     abort("PR Gate 自检失败：Go/iOS main push 不得再由纯文档路径触发。")
   end
 end
+check_fail("公开仓库门禁必须检查源码行数。") unless
+  File.readlines("scripts/check-public-repo-safety.sh", chomp: true).include?("bash ./scripts/check-source-size.sh")
 
 safety_path = ".github/workflows/public-repo-safety.yml"
 safety_workflow = load_workflow(safety_path)

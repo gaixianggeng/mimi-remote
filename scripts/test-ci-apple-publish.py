@@ -130,6 +130,16 @@ class ApplePublishTests(unittest.TestCase):
             {"state": "success", "context": f"Studio Apple / {lane}",
              "description": publisher.proof.description(BASE, HEAD, TREE, lane)} for lane in lanes])
 
+    def test_linux_and_darwin_publish_independent_statuses(self):
+        report = trial(["darwin", "linux"])
+        publisher.publish(report, BASE, HEAD, TREE, BRANCH)
+        self.assertEqual([w["context"] for w in self.writes], ["Studio Apple / darwin_go", "Studio Go / linux"])
+        self.writes.clear()
+        report["stages"][-1]["exit"] = 1
+        with self.assertRaises(ValueError):
+            publisher.publish(report, BASE, HEAD, TREE, BRANCH)
+        self.assertEqual(self.writes, [])
+
     def test_bad_response_stops_remaining_writes(self):
         self.result = {"creator": {"id": 789}}
         with self.assertRaises(ValueError):
