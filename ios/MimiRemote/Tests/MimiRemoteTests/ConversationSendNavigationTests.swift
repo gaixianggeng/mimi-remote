@@ -852,8 +852,8 @@ extension ConversationDataFlowTests {
 
     func testBeginCompactDraftSessionResolvesAndPersistsWorkspaceAndRuntimePreferences() async throws {
         let defaults = makeIsolatedDraftDefaults()
-        let projectA = AgentProject(id: "proj_draft_a", name: "Alpha", path: "/tmp/alpha")
-        let projectB = AgentProject(id: "proj_draft_b", name: "Beta", path: "/tmp/beta")
+        let projectA = AgentProject(id: "proj_draft_a", name: "Alpha", path: "/workspace/alpha")
+        let projectB = AgentProject(id: "proj_draft_b", name: "Beta", path: "/workspace/beta")
         let client = MockSessionStoreClient(projects: [projectA, projectB], sessions: [])
         let store = SessionStore(
             appStore: makeConfiguredDraftAppStore(),
@@ -902,7 +902,7 @@ extension ConversationDataFlowTests {
 
     func testBeginCompactDraftSessionCreatesPendingWorkspaceDraftAndBindsDirectoryLater() async throws {
         let defaults = makeIsolatedDraftDefaults()
-        let openedProject = AgentProject(id: "proj_draft_opened", name: "NewlyOpened", path: "/tmp/newly-opened")
+        let openedProject = AgentProject(id: "proj_draft_opened", name: "NewlyOpened", path: "/workspace/newly-opened")
         let client = MockSessionStoreClient(projects: [], sessions: [])
         let store = SessionStore(
             appStore: makeConfiguredDraftAppStore(),
@@ -959,8 +959,8 @@ extension ConversationDataFlowTests {
 
     func testUpdateLocalDraftSessionSwitchesProjectAndRuntimeInPlaceWithoutLosingComposerDraft() async throws {
         let defaults = makeIsolatedDraftDefaults()
-        let projectA = AgentProject(id: "proj_switch_a", name: "RepoA", path: "/tmp/repo-a")
-        let projectB = AgentProject(id: "proj_switch_b", name: "RepoB", path: "/tmp/repo-b")
+        let projectA = AgentProject(id: "proj_switch_a", name: "RepoA", path: "/workspace/repo-a")
+        let projectB = AgentProject(id: "proj_switch_b", name: "RepoB", path: "/workspace/repo-b")
         let client = MockSessionStoreClient(projects: [projectA, projectB], sessions: [])
         let store = SessionStore(
             appStore: makeConfiguredDraftAppStore(),
@@ -1017,8 +1017,8 @@ extension ConversationDataFlowTests {
 
     func testUpdateLocalDraftSessionLocksAfterConversionViaSendTurnAndStartGoalTurn() async throws {
         let defaults = makeIsolatedDraftDefaults()
-        let projectA = AgentProject(id: "proj_lock_a", name: "LockA", path: "/tmp/lock-a")
-        let projectB = AgentProject(id: "proj_lock_b", name: "LockB", path: "/tmp/lock-b")
+        let projectA = AgentProject(id: "proj_lock_a", name: "LockA", path: "/workspace/lock-a")
+        let projectB = AgentProject(id: "proj_lock_b", name: "LockB", path: "/workspace/lock-b")
         let convertedPlain = makeSession(
             id: "sess_converted_plain",
             projectID: projectA.id,
@@ -1108,7 +1108,7 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(unconfiguredStore.canSendInSelectedSession)
 
         // 2. 已配对电脑：连接失败 / 离线 / 终止态均阻断发送，恢复后解锁。
-        let project = AgentProject(id: "proj_gate", name: "GateRepo", path: "/tmp/gate-repo")
+        let project = AgentProject(id: "proj_gate", name: "GateRepo", path: "/workspace/gate-repo")
         let client = MockSessionStoreClient(
             projects: [project],
             sessions: [],
