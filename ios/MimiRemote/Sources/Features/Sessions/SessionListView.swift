@@ -460,6 +460,8 @@ struct SessionListView: View {
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @Environment(\.sessionListRenderCovered) private var externalRenderCovered
+    @Environment(\.compactSearchOverridesAllWorkspaces) private var overridesAllWorkspacesForSearch
+    @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -529,17 +531,16 @@ struct SessionListView: View {
         let lifecycleInput = projection.lifecycleInput
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
+        // 方案 B 紧凑单画布下搜索、筛选与新建 `+` 统一收拢到底部三段浮栏，彻底移除旧顶部搜索条与旧右下角 FAB。
+        let showsFloatingNewSessionFab = showsSessionChrome && !hasBottomTabBar && !isCompactSingleCanvasEmbedded
         let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
-            isFloating: showsSessionChrome && !hasBottomTabBar,
+            isFloating: showsFloatingNewSessionFab,
             density: usesCompactNavigation ? .compact : rowDensity,
             insets: fabInsets
         )
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
-        // 使用独立底栏或紧凑单画布时，在列表上方内联单行搜索与筛选（AX 字号下同样避免系统导航栏顶出顶栏）。
-        let usesTabletHeader = showsSessionChrome && (
-            isCompactSingleCanvasEmbedded
-                || (usesCompactNavigation && !hasBottomTabBar && !dynamicTypeSize.isAccessibilitySize)
-        )
+        let usesTabletHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
+            && usesCompactNavigation && !hasBottomTabBar && !dynamicTypeSize.isAccessibilitySize
         let usesPhoneSingleRowHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
             && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
                 usesCompactNavigation: usesCompactNavigation,
@@ -669,12 +670,12 @@ struct SessionListView: View {
                 .listRowSpacing(0)
                 .scrollContentBackground(.hidden)
                 // 与侧栏 gutter、会话画布同底，宽屏下三块相邻面不出现同亮度色差。
-                .workbenchClearBottomScrollEdge()
-                // 只有按钮真的浮在内容之上时才多让一段，最后一条会话才能滚到按钮之上被读到。
+                .workbenchCompactSingleCanvasScrollEdges(isEmbedded: isCompactSingleCanvasEmbedded)
+                // 只有旧右下角按钮真的浮在内容之上时才多让一段；紧凑单画布底部三段浮栏由 `.safeAreaInset` 让位。
                 .contentMargins(
                     .bottom,
                     bottomContentMargin
-                        + (hasBottomTabBar || fabClearance > 0 ? 0 : WorkspaceSessionFabMetrics.contentBottomAllowance),
+                        + (showsFloatingNewSessionFab && fabClearance == 0 ? WorkspaceSessionFabMetrics.contentBottomAllowance : 0),
                     for: .scrollContent
                 )
                 .scrollDismissesKeyboard(.interactively)
@@ -715,10 +716,24 @@ struct SessionListView: View {
             measuredContentWidth = newWidth
         }
         .padding(.bottom, fabClearance)
-        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // 与工作区页共用浮层边距；bottomContentMargin 仅给可滚动内容留位。
+        .background(
+            tokens.workbenchCanvasBackground.ignoresSafeArea(
+                edges: isCompactSingleCanvasEmbedded ? .bottom : .all
+            )
+        )
+        .background {
+            if isCompactSingleCanvasEmbedded, let bridge = compactSingleCanvasBridge {
+                CompactSessionListBridgeSyncView(
+                    bridge: bridge,
+                    selectedStatus: $selectedStatus,
+                    selectedWorkspaceID: $selectedWorkspaceID,
+                    onRefreshRequested: triggerLibraryRefresh
+                )
+            }
+        }
+        // 与工作区页共用浮层边距；紧凑单画布由底部三段浮栏统一提供新建入口。
         .overlay(alignment: .bottomTrailing) {
-            if showsSessionChrome && !hasBottomTabBar {
+            if showsFloatingNewSessionFab {
                 newSessionFab(tokens: tokens)
                     .padding(fabInsets)
             }
@@ -727,7 +742,7 @@ struct SessionListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(hidesNavigationBar ? .hidden : .automatic, for: .navigationBar)
         // iPhone 常规字号合为单行悬浮栏（搜索胶囊 + 新建），与工作区页、详情页同高对齐；
-        // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
+        // 方案 B 紧凑单画布彻底移除旧顶部搜索条；其余紧凑/大字号场景保留独立搜索行。
         .safeAreaInset(edge: .top, spacing: 0) {
             if usesPhoneSingleRowHeader {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
@@ -738,7 +753,7 @@ struct SessionListView: View {
                 ) == .liquidGlass
                 sessionSingleRowHeader(tokens: tokens)
                     .background(usesLiquidGlassInset ? Color.clear : tokens.workbenchCanvasBackground)
-            } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField {
+            } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField && !isCompactSingleCanvasEmbedded {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
                     reduceTransparency: reduceTransparency,
@@ -815,7 +830,11 @@ struct SessionListView: View {
         }
         .onChange(of: externalRenderCovered) { _, isCovered in
             if isCovered {
-                dismissSessionSearchKeyboard()
+                // 方案 B 紧凑单画布的搜索框位于外层共享底栏：在单项目态切换「仅当前项目 / 全部项目」
+                // 会切换全库层遮盖态，此时不能主动收起共享底栏键盘。
+                if !isCompactSingleCanvasEmbedded {
+                    dismissSessionSearchKeyboard()
+                }
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: false,
                     isForeground: false
@@ -829,8 +848,7 @@ struct SessionListView: View {
         }
         .onChange(of: allSessionsRequestID, initial: true) { _, requestID in
             guard requestID != nil else { return }
-            selectedWorkspaceID = "all"
-            selectedStatus = .all
+            clearLibraryFilters()
             sessionStore.sessionSearchQuery = ""
             // 请求只消费一次；宽屏返回列表重建时，不能再次清除用户后续设置的筛选。
             allSessionsRequestID = nil
@@ -1122,11 +1140,19 @@ struct SessionListView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private var effectiveSelectedWorkspaceID: String {
+        overridesAllWorkspacesForSearch ? "all" : selectedWorkspaceID
+    }
+
+    private var effectiveSelectedStatus: SessionLibraryStatusFilter {
+        overridesAllWorkspacesForSearch ? .all : selectedStatus
+    }
+
     private func resolvedProjection(now: Date) -> SessionListProjectionSnapshot {
         projectionCache.snapshot(
             sessionStore: sessionStore,
-            selectedWorkspaceID: selectedWorkspaceID,
-            selectedStatus: selectedStatus,
+            selectedWorkspaceID: effectiveSelectedWorkspaceID,
+            selectedStatus: effectiveSelectedStatus,
             usesWideIPadRow: usesWideIPadRow,
             visibleSessionID: visibleSessionID,
             coordinatorMembership: lifecycleCoordinator.hasObservedInput ? lifecycleCoordinator.membership : nil,
@@ -1183,13 +1209,15 @@ struct SessionListView: View {
             hasOpenedWorkspace: !sessionStore.sidebarProjects.isEmpty,
             isLoading: sessionStore.isLoading,
             isSearching: sessionStore.isSessionSearchActive && sessionStore.isSearchingRemoteSessionResults,
-            isFiltering: sessionStore.isSessionSearchActive || selectedWorkspaceID != "all" || selectedStatus != .all,
+            isFiltering: sessionStore.isSessionSearchActive
+                || effectiveSelectedWorkspaceID != "all"
+                || effectiveSelectedStatus != .all,
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             errorMessage: sessionStore.userFacingErrorMessage,
             connectionStatus: appStore.connectionStatus,
             hasLoadedWorkspaceCatalog: sessionStore.loadedWorkspaceCatalogScope == appStore.activeHostScope,
             isEstablishingConnection: sessionStore.isEstablishingConnection,
-            awaitsInitialSessionLibrary: selectedWorkspaceID == "all"
+            awaitsInitialSessionLibrary: effectiveSelectedWorkspaceID == "all"
                 && !skipsInitialLibraryGate
                 && !sessionStore.recentWorkspaces.isEmpty
                 && !sessionStore.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID)
@@ -1563,19 +1591,40 @@ struct SessionListView: View {
     }
 
     private var hasActiveFilters: Bool {
-        selectedWorkspaceID != "all" || selectedStatus != .all
+        effectiveSelectedWorkspaceID != "all" || effectiveSelectedStatus != .all
     }
 
     private var activeFilterTitle: String {
         var parts: [String] = []
-        if selectedWorkspaceID != "all",
-           let project = sessionStore.sidebarProjects.first(where: { $0.id == selectedWorkspaceID }) {
+        if effectiveSelectedWorkspaceID != "all",
+           let project = sessionStore.sidebarProjects.first(where: { $0.id == effectiveSelectedWorkspaceID }) {
             parts.append(project.name)
         }
-        if selectedStatus != .all {
-            parts.append(selectedStatus.title)
+        if effectiveSelectedStatus != .all {
+            parts.append(effectiveSelectedStatus.title)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func clearLibraryFilters() {
+        selectedWorkspaceID = "all"
+        selectedStatus = .all
+        if compactSingleCanvasBridge?.workspaceFilterID != "all" {
+            compactSingleCanvasBridge?.workspaceFilterID = "all"
+        }
+        if compactSingleCanvasBridge?.statusFilterRawValue != SessionLibraryStatusFilter.all.rawValue {
+            compactSingleCanvasBridge?.statusFilterRawValue = SessionLibraryStatusFilter.all.rawValue
+        }
+    }
+
+    private func triggerLibraryRefresh() {
+        guard !appStore.hasNoConfiguredHost else { return }
+        Task {
+            // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
+            // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
+            await sessionStore.refreshSelectedProjectSessions(showLoading: false)
+            await sessionStore.refreshSessionLibraryIndex(authoritative: true)
+        }
     }
 
     private func activeFilterChip(tokens: ThemeTokens) -> some View {
@@ -1585,8 +1634,7 @@ struct SessionListView: View {
                 .lineLimit(1)
 
             Button {
-                selectedWorkspaceID = "all"
-                selectedStatus = .all
+                clearLibraryFilters()
             } label: {
                 Image(systemName: "xmark")
                     .font(themeStore.uiFont(size: 9, weight: .bold))
@@ -1594,6 +1642,7 @@ struct SessionListView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.text("ui.clear"))
+            .accessibilityIdentifier("sessions.filter.clear")
         }
         .foregroundStyle(tokens.secondaryText)
         .padding(.leading, 10)
@@ -1623,15 +1672,7 @@ struct SessionListView: View {
 
     private func filterMenu(tokens: ThemeTokens, placement: FilterPlacement = .toolbar) -> some View {
         Menu {
-            Button {
-                guard !appStore.hasNoConfiguredHost else { return }
-                Task {
-                    // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
-                    // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
-                    await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-                    await sessionStore.refreshSessionLibraryIndex(authoritative: true)
-                }
-            } label: {
+            Button(action: triggerLibraryRefresh) {
                 Label(L10n.text("ui.refresh_session_library"), systemImage: "arrow.clockwise")
             }
 

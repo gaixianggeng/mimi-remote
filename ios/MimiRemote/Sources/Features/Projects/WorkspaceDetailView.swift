@@ -304,6 +304,9 @@ private struct WorkspaceSessionSections<Content: View>: View, Equatable {
         let timeZone: TimeZone
         let canLoadMore: Bool
         let isLoadingMore: Bool
+        let isWorkspaceSearchActive: Bool
+        let searchQuery: String
+        let remoteSearchRevision: UInt64
     }
 
     @Environment(\.workspaceSessionRowsCovered) private var covered
@@ -380,8 +383,29 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let onStartSession: (WorkspaceSessionRuntimeChoice) -> Void
     let onOpenSession: (AgentSession) -> Void
     var bottomContentMargin: CGFloat? = nil
+    var workspaceID: String? = nil
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    /// 紧凑单画布单项目页仅在 `sessionStore.isSessionSearchActive == true` 时接入统一搜索通道，
+    /// 常态严格短路走 `recentSessions` 与既有 `WorkspaceDetailGroupingCache`。
+    private var isWorkspaceSearchActive: Bool {
+        isCompactSingleCanvasEmbedded && workspaceID != nil && sessionStore.isSessionSearchActive
+    }
+
+    static func workspaceSearchSessions(
+        allWorkspaceSessions: [AgentSession],
+        browseScope: WorkspaceSessionBrowseScope
+    ) -> [AgentSession] {
+        switch browseScope {
+        case .all:
+            return allWorkspaceSessions
+        case let .single(choice):
+            return allWorkspaceSessions.filter {
+                SessionStore.normalizedRuntimeProvider($0.runtimeProvider ?? $0.source) == choice.runtimeProvider
+            }
+        }
+    }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -395,15 +419,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             dynamicTypeSize: dynamicTypeSize
         )
 
+        // 方案 B 紧凑单画布由底部三段浮栏统一承载新建入口，彻底隐藏旧右下角浮起 `+` 按钮。
+        let showsFloatingNewSessionButton = !hasBottomTabBar && !isCompactSingleCanvasEmbedded
         let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
-            isFloating: !hasBottomTabBar, density: rowDensity, insets: fabInsets
+            isFloating: showsFloatingNewSessionButton,
+            density: rowDensity,
+            insets: fabInsets
         )
         let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
             explicitMargin: bottomContentMargin,
             hasCompactTabBar: hasCompactTabBar,
             hasBottomTabBar: hasBottomTabBar,
             environmentClearance: bottomChromeClearance,
-            includesFloatingActionButtonAllowance: fabClearance == 0
+            includesFloatingActionButtonAllowance: showsFloatingNewSessionButton && fabClearance == 0
         )
 
         ScrollView {
@@ -424,13 +452,14 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     ? WorkbenchPageLayout.compactPadding
                     : WorkbenchPageLayout.regularPadding
             )
-            // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
+            // 手机顶部项目条与 Runtime 筛选器属于同一组，紧凑单画布在移除旧顶栏后留出 10pt 呼吸间距确保零裁切。
             // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
-            .padding(.top, hasCompactTabBar ? 8 : 16)
+            .padding(.top, isCompactSingleCanvasEmbedded ? 10 : (hasCompactTabBar ? 8 : 16))
             .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
         .onGeometryChange(for: Bool?.self) { proxy in
             WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
         } action: { newPrefersTable in
@@ -438,21 +467,22 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             measuredPrefersTableDensity = newPrefersTable
         }
         // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
-        // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
+        // 紧凑单画布由外层 `.safeAreaInset(edge: .bottom)` 承接三段浮栏，此处只留常规呼吸边距。
         .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
         .scrollIndicators(.hidden)
         .padding(.bottom, fabClearance)
-        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
-        // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
-        .workbenchClearBottomScrollEdge()
+        .background(
+            tokens.workbenchCanvasBackground.ignoresSafeArea(
+                edges: isCompactSingleCanvasEmbedded ? .bottom : .all
+            )
+        )
+        // 底部浮起的按钮与三段玻璃浮栏自己就是玻璃，关掉全宽柔化边缘避免雾带；
+        // 紧凑单画布同步关掉顶部自动 edge effect，防止首行助手筛选条顶部被遮挡裁切。
+        .workbenchCompactSingleCanvasScrollEdges(isEmbedded: isCompactSingleCanvasEmbedded)
         // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
-        // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-        // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
-        //
-        // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
+        // 宽屏 iPad 保留右下角浮起新建按钮；紧凑单画布已收拢到底部三段浮栏。
         .overlay(alignment: .bottomTrailing) {
-            if !hasBottomTabBar {
+            if showsFloatingNewSessionButton {
                 newSessionButton(tokens: tokens)
                     .padding(fabInsets)
             }
@@ -460,6 +490,14 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         .onReceive(listActions) { action in
             switch action {
             case .open(let session):
+                if isCompactSingleCanvasEmbedded {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
+                }
                 onOpenSession(session)
             case .loadMore:
                 guard !isLoadingMoreSessions else { return }
@@ -482,28 +520,46 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
+        let isSearchingWorkspace = isWorkspaceSearchActive
+        let displayedSessions: [AgentSession]
+        if isSearchingWorkspace, let workspaceID {
+            displayedSessions = Self.workspaceSearchSessions(
+                allWorkspaceSessions: sessionStore.sessionLibrarySessions(workspaceID: workspaceID),
+                browseScope: browseScope
+            )
+        } else {
+            displayedSessions = recentSessions
+        }
         let refreshDates = groupingCache.nextAttentionExpiry(
-            for: recentSessions,
+            for: displayedSessions,
             now: Date(),
             calendar: calendar,
             timeZone: timeZone
         )
         .map { [$0.addingTimeInterval(1)] } ?? []
         return TimelineView(.explicit(refreshDates)) { _ in
-            recentSessionsSectionContent(rowDensity: rowDensity, tokens: tokens, now: Date())
+            recentSessionsSectionContent(
+                displayedSessions: displayedSessions,
+                isSearchingWorkspace: isSearchingWorkspace,
+                rowDensity: rowDensity,
+                tokens: tokens,
+                now: Date()
+            )
         }
     }
 
     private func recentSessionsSectionContent(
+        displayedSessions: [AgentSession],
+        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens,
         now: Date
     ) -> some View {
         // 分组、派生家族、身份回退与 12h 分界统一经页面级缓存计算；
         // 输入未变化时直接命中缓存，避免每次 body 重算重复遍历与排序。
-        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: recentSessions.count)
+        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: displayedSessions.count)
         let grouping = groupingCache.snapshot(
-            recentSessions: recentSessions,
+            recentSessions: displayedSessions,
             pinnedSessionIDs: sessionStore.pinnedSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionNow: now,
@@ -537,13 +593,101 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }
 
-            if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
-                mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
-            } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
-                runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
+            if !isSearchingWorkspace {
+                if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
+                    mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
+                } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
+                    runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
+                }
             }
 
-            if sessionLoadState.isLoading, !hasInitialSessionContent {
+            if isSearchingWorkspace {
+                if displayedSessions.isEmpty {
+                    if sessionStore.isSearchingRemoteSessionResults {
+                        LoadingStateView(message: L10n.text("ui.searching_historical_conversations"))
+                            .frame(maxWidth: .infinity, minHeight: 150)
+                            .accessibilityIdentifier("workspace.search.initialLoading")
+                    } else {
+                        ContentUnavailableView {
+                            Label(L10n.text("ui.no_matching_session"), systemImage: "magnifyingglass")
+                        } description: {
+                            Text(L10n.text("ui.try_changing_keywords_or_filter_conditions"))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 150)
+                        .accessibilityIdentifier("workspace.search.noMatches")
+                    }
+                } else {
+                    let remoteSearchRevision = sessionStore
+                        .sessionLibraryProjectionRevisionSnapshot()
+                        .remoteSessionSearchResultsRevision
+                    WorkspaceSessionSections(
+                        store: sessionStore,
+                        appStore: sessionStore.appStore,
+                        themeStore: themeStore,
+                        input: .init(
+                            revision: grouping.revision,
+                            storeID: ObjectIdentifier(sessionStore),
+                            host: sessionStore.appStore.activeHostScope,
+                            scope: browseScope,
+                            density: rowDensity,
+                            tokens: tokens,
+                            actionFontSize: compactActionFontSize,
+                            calendar: calendar,
+                            locale: locale,
+                            timeZone: timeZone,
+                            canLoadMore: false,
+                            isLoadingMore: false,
+                            isWorkspaceSearchActive: true,
+                            searchQuery: sessionStore.sessionSearchQuery,
+                            remoteSearchRevision: remoteSearchRevision
+                        )
+                    ) {
+                        groupedSessionSections(
+                            grouping: grouping,
+                            isSearchingWorkspace: true,
+                            rowDensity: rowDensity,
+                            tokens: tokens
+                        )
+                    }
+                    .equatable()
+                }
+
+                if let notice = sessionStore.remoteSessionSearchNotice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(tokens.secondaryText)
+                        .padding(.horizontal, rowDensity.horizontalPadding)
+                        .padding(.top, 4)
+                        .accessibilityIdentifier("workspace.search.partialFailure")
+                }
+
+                if sessionStore.sessionSearchHasMore {
+                    Button {
+                        Task { await sessionStore.loadMoreSessionSearchResults() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if sessionStore.isLoadingMoreSessionSearchResults {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "magnifyingglass")
+                            }
+                            Text(
+                                sessionStore.isLoadingMoreSessionSearchResults
+                                    ? L10n.text("ui.searching_continues")
+                                    : L10n.text("ui.continue_searching")
+                            )
+                        }
+                        .font(themeStore.uiFont(.footnote, weight: .medium))
+                        .foregroundStyle(tokens.secondaryText)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sessionStore.isLoadingMoreSessionSearchResults)
+                    .accessibilityIdentifier("workspace.search.loadMore")
+                }
+            } else if sessionLoadState.isLoading, !hasInitialSessionContent {
                 // 首屏窗口还没凑满：稳定显示骨架屏，避免切换时先渲染欠填的半截列表再逐批变多。
                 recentSessionPlaceholders(rowDensity: rowDensity, tokens: tokens)
             } else if browseScope.isAll, recentSessions.isEmpty, mergedCompleteness == .allUnavailable {
@@ -632,10 +776,18 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         locale: locale,
                         timeZone: timeZone,
                         canLoadMore: canLoadMoreSessions,
-                        isLoadingMore: isLoadingMoreSessions
+                        isLoadingMore: isLoadingMoreSessions,
+                        isWorkspaceSearchActive: false,
+                        searchQuery: "",
+                        remoteSearchRevision: 0
                     )
                 ) {
-                    groupedSessionSections(grouping: grouping, rowDensity: rowDensity, tokens: tokens)
+                    groupedSessionSections(
+                        grouping: grouping,
+                        isSearchingWorkspace: false,
+                        rowDensity: rowDensity,
+                        tokens: tokens
+                    )
                 }
                 .equatable()
             }
@@ -647,6 +799,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ViewBuilder
     private func groupedSessionSections(
         grouping: WorkspaceDetailGroupingSnapshot,
+        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -674,7 +827,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     families: section.families,
                     firstStaleIndex: group == .recent ? grouping.recentFirstStaleIndex : nil,
                     identityFallback: identityFallback,
-                    showsLoadMore: group == lastSectionKey,
+                    showsLoadMore: !isSearchingWorkspace && group == lastSectionKey,
+                    isSearchingWorkspace: isSearchingWorkspace,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
@@ -706,6 +860,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         firstStaleIndex: Int?,
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
+        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -726,6 +881,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     families: currentFamilies,
                     identityFallback: identityFallback,
                     showsLoadMore: false,
+                    isSearchingWorkspace: isSearchingWorkspace,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
@@ -737,6 +893,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 families: staleFamilies,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
+                isSearchingWorkspace: isSearchingWorkspace,
                 rowDensity: rowDensity,
                 tokens: tokens
             )
@@ -745,6 +902,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 families: families,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
+                isSearchingWorkspace: isSearchingWorkspace,
                 rowDensity: rowDensity,
                 tokens: tokens
             )
@@ -760,6 +918,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         families: [SessionFamily],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
+        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -792,6 +951,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
+                    searchSnippet: isSearchingWorkspace ? sessionStore.sessionSearchSnippet(for: session.id) : nil,
                     identityFallback: identityFallback,
                     leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
                     showsSessionPreview: isPad && rowDensity == .table,
@@ -1291,7 +1451,8 @@ struct WorkspaceMergedDetailPageView: View {
                 onStartSession(project, runtimeChoice)
             },
             onOpenSession: onOpenSession,
-            bottomContentMargin: bottomContentMargin
+            bottomContentMargin: bottomContentMargin,
+            workspaceID: project.id
         )
         .onAppear {
             if loadState.isLoading {

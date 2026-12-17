@@ -100,6 +100,113 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         let missingOverlayFallback = CompactSingleCanvasPolicy.layerState(mode: .all, hasAllSessionsOverlay: false)
         XCTAssertTrue(missingOverlayFallback.isProjectLayerVisible)
         XCTAssertFalse(missingOverlayFallback.isAllLayerVisible)
+
+        let crossWorkspaceSearch = CompactSingleCanvasPolicy.layerState(
+            mode: .workspace,
+            hasAllSessionsOverlay: true,
+            isSessionSearchActive: true,
+            searchScope: .allWorkspaces
+        )
+        XCTAssertEqual(
+            crossWorkspaceSearch,
+            .init(
+                isAllLayerVisible: true,
+                isAllLayerFrozen: false,
+                isProjectLayerVisible: false,
+                isProjectLayerFrozen: true,
+                overridesAllOverlayFilters: true
+            ),
+            "单项目态搜索切到全部项目时应直接显示保活全库层并临时忽略单库筛选"
+        )
+
+        let currentWorkspaceSearch = CompactSingleCanvasPolicy.layerState(
+            mode: .workspace,
+            hasAllSessionsOverlay: true,
+            isSessionSearchActive: true,
+            searchScope: .currentWorkspace
+        )
+        XCTAssertEqual(
+            currentWorkspaceSearch,
+            .init(
+                isAllLayerVisible: false,
+                isAllLayerFrozen: true,
+                isProjectLayerVisible: true,
+                isProjectLayerFrozen: false,
+                overridesAllOverlayFilters: false
+            )
+        )
+    }
+
+    func testWorkspaceRuntimePopoverPickerDisambiguatesAllAssistantsInCompactSingleCanvas() {
+        XCTAssertEqual(
+            WorkspaceRuntimePopoverPicker.triggerTitle(for: .all, isCompactSingleCanvasEmbedded: true),
+            L10n.text("ui.workspace_runtime_all_assistants")
+        )
+        XCTAssertEqual(
+            WorkspaceRuntimePopoverPicker.triggerTitle(for: .all, isCompactSingleCanvasEmbedded: false),
+            L10n.text("ui.workspace_runtime_all")
+        )
+        XCTAssertEqual(
+            WorkspaceRuntimePopoverPicker.triggerTitle(for: .single(.codex), isCompactSingleCanvasEmbedded: true),
+            WorkspaceSessionRuntimeChoice.codex.listTitle
+        )
+        XCTAssertNotEqual(
+            WorkspaceRuntimePopoverPicker.allOptionTitle(isCompactSingleCanvasEmbedded: true),
+            L10n.text("ui.workspace_runtime_all"),
+            "紧凑单画布内「全部助手」必须与顶部固定「全部」区分文案，消除上下重名"
+        )
+    }
+
+    func testWorkspaceDetailUnifiedSearchFilteringMatchesBrowseScope() {
+        let now = Date()
+        let codexSession = AgentSession(
+            id: "s-codex",
+            projectID: "proj-0",
+            project: "project-0",
+            dir: "/Users/me/code/project-0",
+            title: "Codex Match",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-codex",
+            createdAt: now,
+            updatedAt: now
+        )
+        let claudeSession = AgentSession(
+            id: "s-claude",
+            projectID: "proj-0",
+            project: "project-0",
+            dir: "/Users/me/code/project-0",
+            title: "Claude Match",
+            status: SessionStatus.completed.rawValue,
+            source: "claude",
+            runtimeProvider: "claude",
+            resumeID: "s-claude",
+            createdAt: now,
+            updatedAt: now
+        )
+        let allMatches = [codexSession, claudeSession]
+        XCTAssertEqual(
+            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
+                allWorkspaceSessions: allMatches,
+                browseScope: .all
+            ).map(\.id),
+            ["s-codex", "s-claude"]
+        )
+        XCTAssertEqual(
+            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
+                allWorkspaceSessions: allMatches,
+                browseScope: .single(.codex)
+            ).map(\.id),
+            ["s-codex"]
+        )
+        XCTAssertEqual(
+            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
+                allWorkspaceSessions: allMatches,
+                browseScope: .single(.claude)
+            ).map(\.id),
+            ["s-claude"]
+        )
     }
 
     // MARK: - 少项目露短名 & 1:1 跟手过渡不跳宽
@@ -239,6 +346,17 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
 
     @MainActor
     func testCompactSingleCanvasAllChipAndProjectSwitchKeepOverlayAlive() async throws {
+        let enabledRuntimesKey = WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey
+        let previousEnabledRuntimes = UserDefaults.standard.string(forKey: enabledRuntimesKey)
+        UserDefaults.standard.set(WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue, forKey: enabledRuntimesKey)
+        defer {
+            if let previousEnabledRuntimes {
+                UserDefaults.standard.set(previousEnabledRuntimes, forKey: enabledRuntimesKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: enabledRuntimesKey)
+            }
+        }
+
         let (appStore, sessionStore, _) = makePairedStores(projectCount: 2, openedWorkspaces: true)
         try await sessionStore.refreshWorkspaceCatalog()
         await sessionStore.refreshAppServerModelOptions()
@@ -282,7 +400,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
 
         struct CompactCanvasHost: View {
             @ObservedObject var probe: KeepAliveProbe
-            @State private var browseScope: WorkspaceSessionBrowseScope = .single(.codex)
+            let bridge: CompactSingleCanvasBridge
+            @State private var browseScope: WorkspaceSessionBrowseScope = .all
             @State private var browseSelection = WorkspaceBrowseSelectionBox()
 
             var body: some View {
@@ -300,6 +419,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                         AnyView(KeepAliveOverlayStub(probe: probe))
                     }
                 )
+                .environment(\.compactSingleCanvasBridge, bridge)
                 .environment(\.workbenchHasCompactTabBar, true)
                 .environment(\.workbenchHasBottomTabBar, false)
                 .environment(\.compactWorkspaceWidth, 390)
@@ -308,9 +428,10 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         }
 
         let probe = KeepAliveProbe()
+        let bridge = CompactSingleCanvasBridge()
         let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "CompactCanvasHost.\(UUID().uuidString)")!)
         let appearanceStore = WorkspaceAppearanceStore(defaults: UserDefaults(suiteName: "CompactCanvasAppearance.\(UUID().uuidString)")!)
-        let rootView = CompactCanvasHost(probe: probe)
+        let rootView = CompactCanvasHost(probe: probe, bridge: bridge)
             .environmentObject(appStore)
             .environmentObject(sessionStore)
             .environmentObject(themeStore)
@@ -352,6 +473,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                 && self.findAccessibilityElement(identifier: "test.compactAllOverlay", in: testWindow.window) == nil
         }
         XCTAssertTrue(switchedToWorkspace, "点击项目胶囊应同步切入 .workspace 并隐藏/冻结全库层")
+        XCTAssertEqual(bridge.activeWorkspaceID, "proj-0", "切到项目画布应同步 activeWorkspaceID 到桥接盒供底部搜索占位符使用")
         XCTAssertNil(
             findAccessibilityElement(identifier: "workspace.viewAllSessions", in: testWindow.window),
             "紧凑单画布单项目页应隐藏旧版「查看全部会话」作用域行"
@@ -360,6 +482,32 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: testWindow.window),
             "紧凑单画布单项目页应隐藏旧版「仅显示当前目录」提示行"
         )
+        XCTAssertNil(
+            findAccessibilityElement(identifier: "workspace.sessions.newSession", in: testWindow.window),
+            "方案 B 紧凑单画布单项目页应隐藏旧右下角浮起新建按钮，避免与底部三段浮栏重复"
+        )
+
+        // 2b. 实机截图 Bug #1 & #2 防回归：顶部项目条不得遮挡下方助手筛选行，且 `.all` 显示为「全部助手」。
+        let runtimePickerReady = await waitUntil(timeout: .seconds(3)) {
+            testWindow.layout()
+            guard let picker = self.findAccessibilityElement(identifier: "workspace.sessions.runtimePicker", in: testWindow.window),
+                  !picker.accessibilityFrame.isEmpty else {
+                return false
+            }
+            return picker.accessibilityValue == L10n.text("ui.workspace_runtime_all_assistants")
+        }
+        XCTAssertTrue(runtimePickerReady, "紧凑单画布单项目页的助手筛选行应显示「全部助手」避免与顶条「全部」重名")
+        if let allChip = findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+           let picker = findAccessibilityElement(identifier: "workspace.sessions.runtimePicker", in: testWindow.window) {
+            let stripFrame = testWindow.window.convert(allChip.accessibilityFrame, from: testWindow.window.screen.coordinateSpace)
+            let pickerFrame = testWindow.window.convert(picker.accessibilityFrame, from: testWindow.window.screen.coordinateSpace)
+            XCTAssertGreaterThanOrEqual(
+                pickerFrame.minY,
+                stripFrame.maxY - 1,
+                "助手筛选行顶部（\(pickerFrame.minY)）不得被顶部项目条（\(stripFrame.maxY)）遮挡裁切"
+            )
+            XCTAssertGreaterThanOrEqual(pickerFrame.height, 44, "助手筛选行命中区高度应完整可见")
+        }
 
         // 3. 在单项目态开启跨项目待处理提醒：「全部」胶囊外显待处理语义。
         probe.hasCrossProjectAttention = true
@@ -497,12 +645,139 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         XCTAssertTrue(emptyReady, "已配对但无已打开目录时应保留顶部项目条与打开目录空态链")
     }
 
+    // MARK: - 方案 B 统一搜索通道与旧顶部搜索/FAB 移除
+
+    @MainActor
+    func testCompactSingleCanvasPlanBHidesLegacySessionChromeAndSupportsUnifiedWorkspaceSearch() async throws {
+        let (appStore, sessionStore, _) = makePairedStores(
+            projectCount: 2,
+            openedWorkspaces: true,
+            includeCrossProjectSession: true
+        )
+        try await sessionStore.refreshWorkspaceCatalog()
+        await sessionStore.refreshAppServerModelOptions()
+
+        final class SearchHostModel: ObservableObject {
+            @Published var mode: CompactCanvasMode = .all
+        }
+
+        struct SearchHost: View {
+            @ObservedObject var model: SearchHostModel
+            let bridge: CompactSingleCanvasBridge
+            @State private var browseScope: WorkspaceSessionBrowseScope = .all
+            @State private var browseSelection = WorkspaceBrowseSelectionBox()
+
+            var body: some View {
+                WorkspaceWorkbenchRootView(
+                    usesCompactNavigation: true,
+                    bottomContentMargin: 24,
+                    onConnectComputer: {},
+                    onOpenSession: { _ in },
+                    browseScope: $browseScope,
+                    preferredRuntime: .codex,
+                    browseSelection: browseSelection,
+                    compactCanvasMode: $model.mode,
+                    hasCrossProjectAttention: false,
+                    compactAllSessionsOverlay: {
+                        AnyView(
+                            SessionListView(
+                                isPhone: true,
+                                usesCompactNavigation: true,
+                                bottomContentMargin: 24
+                            )
+                        )
+                    }
+                )
+                .environment(\.compactSingleCanvasBridge, bridge)
+                .environment(\.workbenchHasCompactTabBar, true)
+                .environment(\.workbenchHasBottomTabBar, false)
+                .environment(\.compactWorkspaceWidth, 390)
+            }
+        }
+
+        let model = SearchHostModel()
+        let bridge = CompactSingleCanvasBridge()
+        let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "CompactPlanBSearch.\(UUID().uuidString)")!)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: UserDefaults(suiteName: "CompactPlanBSearchApp.\(UUID().uuidString)")!)
+        let rootView = SearchHost(model: model, bridge: bridge)
+            .environmentObject(appStore)
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+            .environmentObject(appearanceStore)
+
+        let testWindow = makePhoneWindow(rootView: rootView)
+        defer { testWindow.tearDown() }
+
+        // 1. 「全部」态下旧顶部搜索栏、筛选按钮与旧右下角 FAB 必须彻底隐藏，会话行正常展示。
+        let allModeReady = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "sessions.row.sess-0", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(allModeReady)
+        XCTAssertNil(findAccessibilityElement(identifier: "sessions.search", in: testWindow.window), "方案 B 全库页不应再渲染旧顶部搜索框")
+        XCTAssertNil(findAccessibilityElement(identifier: "sessions.filter", in: testWindow.window), "方案 B 全库页不应再渲染旧顶部筛选按钮")
+        XCTAssertNil(findAccessibilityElement(identifier: "sessions.newSession", in: testWindow.window), "方案 B 全库页不应再渲染旧右下角浮起新建按钮")
+
+        // 1b. 桥接盒写入状态筛选后，全库层同步生效并显示清除 chip，点清除回写桥接盒。
+        bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
+        let filterApplied = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "sessions.filter.clear", in: testWindow.window) != nil
+                && self.findAccessibilityElement(identifier: "sessions.row.sess-0", in: testWindow.window) == nil
+        }
+        XCTAssertTrue(filterApplied, "CompactSingleCanvasBridge 状态筛选应实时同步到保活全库层")
+        XCTAssertTrue(activateAccessibilityElement(identifier: "sessions.filter.clear", in: testWindow.window))
+        let filterCleared = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return bridge.statusFilterRawValue == SessionLibraryStatusFilter.all.rawValue
+                && self.findAccessibilityElement(identifier: "sessions.row.sess-0", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(filterCleared, "点击列表清除筛选 chip 应同步重置桥接盒筛选态")
+
+        // 2. 切到 proj-0 并在当前项目作用域下搜索无命中词：展示单项目无匹配态；切到全部项目作用域后展示跨项目命中，
+        // 即使全库层事先保存了单库筛选条件也不应干扰跨项目搜索结果，且不篡改原桥接筛选。
+        bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
+        XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window))
+        let enteredProject = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return model.mode == .workspace
+                && self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(enteredProject)
+
+        bridge.searchScope = .currentWorkspace
+        sessionStore.sessionSearchQuery = "Cross Project Needle"
+        let currentScopeNoMatch = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "workspace.search.noMatches", in: testWindow.window) != nil
+                && self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) == nil
+        }
+        XCTAssertTrue(currentScopeNoMatch, "单项目搜索作用域「仅当前项目」应按当前工作区过滤并展示无匹配态")
+
+        bridge.searchScope = .allWorkspaces
+        let allScopeMatch = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "sessions.row.sess-cross", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(allScopeMatch, "单项目搜索作用域切到「全部项目」时应切显保活全库层并展示跨项目搜索命中")
+        XCTAssertEqual(bridge.statusFilterRawValue, SessionLibraryStatusFilter.active.rawValue, "跨项目搜索临时忽略全库筛选不得篡改原保存的桥接筛选条件")
+
+        // 3. 清空搜索词后立即无损恢复当前项目原分页会话列表。
+        sessionStore.sessionSearchQuery = ""
+        let restoredWorkspace = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            return self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) != nil
+        }
+        XCTAssertTrue(restoredWorkspace, "清空搜索词后应立即无损恢复当前工作区会话列表")
+    }
+
     // MARK: - Helpers
 
     @MainActor
     private func makePairedStores(
         projectCount: Int,
-        openedWorkspaces: Bool
+        openedWorkspaces: Bool,
+        includeCrossProjectSession: Bool = false
     ) -> (AppStore, SessionStore, MockSessionStoreClient) {
         let suite = "CompactWorkspaceCanvasTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -518,7 +793,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             AgentProject(id: "proj-\(index)", name: "project-\(index)", path: "/Users/me/code/project-\(index)")
         }
         let now = Date()
-        let sessions: [AgentSession] = projects.first.map { project in
+        let firstProjectSessions: [AgentSession] = projects.first.map { project in
             [
                 AgentSession(
                     id: "sess-0",
@@ -535,10 +810,35 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                 )
             ]
         } ?? []
+        let secondProjectSessions: [AgentSession] = (includeCrossProjectSession && projects.count > 1)
+            ? [
+                AgentSession(
+                    id: "sess-cross",
+                    projectID: projects[1].id,
+                    project: projects[1].name,
+                    dir: projects[1].path,
+                    title: "Cross Project Needle",
+                    status: SessionStatus.completed.rawValue,
+                    source: "codex",
+                    runtimeProvider: "codex",
+                    resumeID: "sess-cross",
+                    createdAt: now.addingTimeInterval(-300),
+                    updatedAt: now.addingTimeInterval(-30)
+                )
+            ]
+            : []
+        let sessions = firstProjectSessions + secondProjectSessions
         var projectSessions: [String: [AgentSession]] = [:]
         var workspaceSessions: [String: [AgentSession]] = [:]
         for (index, project) in projects.enumerated() {
-            let list = index == 0 ? sessions : []
+            let list: [AgentSession]
+            if index == 0 {
+                list = firstProjectSessions
+            } else if index == 1 {
+                list = secondProjectSessions
+            } else {
+                list = []
+            }
             projectSessions[project.id] = list
             workspaceSessions[project.id] = list
         }

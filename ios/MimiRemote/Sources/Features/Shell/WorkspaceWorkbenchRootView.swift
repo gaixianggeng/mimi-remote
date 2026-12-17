@@ -141,6 +141,7 @@ final class WorkspaceBrowseSelectionBox {
 struct WorkspaceWorkbenchRootView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var workspaceAppearanceStore: WorkspaceAppearanceStore
+    @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
 
     let usesCompactNavigation: Bool
     var bottomContentMargin: CGFloat? = nil
@@ -168,13 +169,22 @@ struct WorkspaceWorkbenchRootView: View {
             bottomContentMargin: bottomContentMargin,
             onWorkspaceSelectionChange: {
                 browseSelection.record($0)
+                if compactSingleCanvasBridge?.activeWorkspaceID != $0 {
+                    compactSingleCanvasBridge?.activeWorkspaceID = $0
+                }
                 prioritizeSessionLibrary(workspaceID: $0)
             },
             compactCanvasMode: compactCanvasMode,
             hasCrossProjectAttention: hasCrossProjectAttention,
             compactAllSessionsOverlay: compactAllSessionsOverlay
         )
-        .onAppear { prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID) }
+        .onAppear {
+            if let workspaceID = browseSelection.workspaceID,
+               compactSingleCanvasBridge?.activeWorkspaceID != workspaceID {
+                compactSingleCanvasBridge?.activeWorkspaceID = workspaceID
+            }
+            prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID)
+        }
         .onChange(of: browseScope) { _, _ in
             prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID)
         }

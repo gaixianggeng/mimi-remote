@@ -1609,11 +1609,12 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     func testCompactPhoneWorkspacesTabClearsBottomTabBarForBothSessionsAndSuggestions() async throws {
         let sessionGap = try await measureWorkspaceBottomGap(openedWorkspaces: true, lastElementID: "workspace.session.sess-18")
         let suggestionGap = try await measureWorkspaceBottomGap(openedWorkspaces: false, lastElementID: "workspace.suggestions.footer")
-        // 紧凑单画布取消底部 4 Tab 栏：会话列表为右下角浮起新建按钮让位（~106pt），候选目录仅留正常底部安全边距（~24pt），不再残留旧 118pt 底栏空洞。
-        XCTAssertGreaterThanOrEqual(sessionGap, 74, "Sessions: bottom content must clear the floating new-session button")
-        XCTAssertLessThanOrEqual(sessionGap, 160, "Sessions: bottom content should not leave excessive empty space")
-        XCTAssertGreaterThanOrEqual(suggestionGap, 12, "Suggestions: bottom content must keep readable bottom margin")
-        XCTAssertLessThanOrEqual(suggestionGap, 68, "Suggestions: removing the bottom tab bar must reclaim the old tab bar clearance")
+        // 方案 B 紧凑单画布取消底部 4 Tab 栏并移除旧浮起 FAB，改为底部三段浮栏（.safeAreaInset ~64pt + 常规 24pt 留白）：
+        // 两类页面底部都应干净让开三段浮栏，且不再叠加旧底栏/FAB 双重空洞。
+        for (page, gap) in [("Sessions", sessionGap), ("Suggestions", suggestionGap)] {
+            XCTAssertGreaterThanOrEqual(gap, 60, "\(page): bottom content must clear the floating compact bottom dock")
+            XCTAssertLessThanOrEqual(gap, 140, "\(page): bottom content must not double-reserve legacy tab bar or FAB space")
+        }
     }
 
     @MainActor

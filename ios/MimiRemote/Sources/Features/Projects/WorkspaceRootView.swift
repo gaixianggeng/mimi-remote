@@ -612,6 +612,8 @@ struct WorkspaceRootView: View {
         } else if let compactCanvasMode {
             VStack(spacing: 0) {
                 workspaceStrip(tokens: tokens)
+                    .background(tokens.workbenchCanvasBackground.ignoresSafeArea(edges: .top))
+                    .zIndex(1)
 
                 CompactSingleCanvasBody(
                     mode: compactCanvasMode.wrappedValue,
@@ -736,7 +738,9 @@ struct WorkspaceRootView: View {
                     DispatchQueue.main.async {
                         guard appStore.activeHostScope == hostScope,
                               let currentTargetID = effectiveSelectedWorkspaceID else { return }
-                        proxy.scrollTo(currentTargetID, anchor: .center)
+                        // 使用 `.top`（水平居中 0.5、垂直顶对齐 0.0）：避免页面高度与视口短暂差值导致整页垂直居中上移、
+                        // 把首行助手筛选条顶进顶部项目条下方裁切。
+                        proxy.scrollTo(currentTargetID, anchor: .top)
                     }
                 }
         }
@@ -746,7 +750,7 @@ struct WorkspaceRootView: View {
         let projectCount = sessionStore.sidebarProjects.count
 
         return ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 0) {
+            LazyHStack(alignment: .top, spacing: 0) {
                 ForEach(sessionStore.sidebarProjects) { project in
                     // 状态行下沉进详情视图，与会话列表共用同一组内边距并紧贴列表：
                     // 它描述的是“这个列表属于哪个工作区”，悬在胶囊行下方会读成孤立的元数据。
@@ -767,7 +771,8 @@ struct WorkspaceRootView: View {
         }
         .scrollTargetBehavior(.paging)
         // 直接绑定唯一的选择来源：点胶囊会滚动分页，滑动分页会回写胶囊选中态。
-        .scrollPosition(id: $selectedWorkspaceID, anchor: .center)
+        // 锚点使用 `.top`（水平仍居中 0.5），杜绝纵向偏移裁切首行。
+        .scrollPosition(id: $selectedWorkspaceID, anchor: .top)
         .onScrollGeometryChange(for: CGFloat?.self) { geometry in
             WorkspacePagerTransition.pagePosition(
                 contentOffsetX: geometry.contentOffset.x,
@@ -1236,7 +1241,7 @@ struct WorkspaceRootView: View {
                 }
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, isCompactSingleCanvas ? 6 : 8)
         .padding(.trailing, isCompactSingleCanvas ? CompactSingleCanvasPolicy.trailingFadeWidth : 0)
     }
 
@@ -1390,7 +1395,8 @@ struct WorkspaceRootView: View {
                     onStartSession(project, runtimeChoice)
                 },
                 onOpenSession: onOpenSession,
-                bottomContentMargin: bottomContentMargin
+                bottomContentMargin: bottomContentMargin,
+                workspaceID: project.id
             )
         }
     }

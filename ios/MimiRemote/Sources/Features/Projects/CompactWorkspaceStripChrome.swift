@@ -1,19 +1,24 @@
 import SwiftUI
 
 extension EnvironmentValues {
-    /// 标识视图正嵌入在紧凑单画布容器内（iPhone 与紧凑分屏 iPad 无底部 4 Tab 栏形态）。
-    /// - `WorkspaceDetailView` 据此隐藏旧版两行「仅显示当前目录 / 查看全部会话」（顶部「全部」已固定一键直达）；
-    /// - `SessionListView` 据此始终隐藏系统导航栏并内联单行搜索/筛选栏，避免与 `CompactSingleCanvasTopBar` 冲突。
+    /// 标识视图正嵌入在紧凑单画布容器内（方案 B：彻底 1 层顶部项目条 + 底部三段浮栏）。
+    /// - `WorkspaceDetailView` 据此隐藏旧版两行目录作用域提示与旧右下角浮起 `+` 按钮，并接入统一搜索通道；
+    /// - `WorkspaceRuntimePopoverPicker` 据此将 `.all` 显示为「全部助手」避免与顶部「全部」重名；
+    /// - `SessionListView` 据此隐藏旧顶部搜索条、旧右下角 `+` 按钮并始终隐藏系统导航栏。
     @Entry var compactSingleCanvasEmbedded = false
 
     /// 紧凑单画布切到具体项目画布时冻结保活中的全库 `SessionListView` 渲染边界，
     /// 切回「全部」时零重载并保留原滚动位置。
     @Entry var sessionListRenderCovered = false
+
+    /// 单项目态下用户把底部搜索作用域切到「全部项目」时，临时让全库层忽略单库保存的筛选条件，
+    /// 退出跨项目搜索后无损恢复原筛选。
+    @Entry var compactSearchOverridesAllWorkspaces = false
 }
 
 /// 紧凑单画布项目条与双层保活画布的纯规则集合，方便单测直接覆盖所有状态组合。
 enum CompactSingleCanvasPolicy {
-    /// 与顶栏紧凑按钮对齐的左右外边距，为左侧固定「全部」与右侧固定「打开目录」留足中间项目滚动空间。
+    /// 与底部三段浮栏对齐的左右外边距，为左侧固定「全部」与右侧固定「打开目录」留足中间项目滚动空间。
     static let stripHorizontalPadding: CGFloat = SessionListTopChromeLayout.phoneHeaderHorizontalPadding
     static let dividerHeight: CGFloat = 20
     static let trailingFadeWidth: CGFloat = 12
@@ -24,6 +29,21 @@ enum CompactSingleCanvasPolicy {
         let isAllLayerFrozen: Bool
         let isProjectLayerVisible: Bool
         let isProjectLayerFrozen: Bool
+        let overridesAllOverlayFilters: Bool
+
+        init(
+            isAllLayerVisible: Bool,
+            isAllLayerFrozen: Bool,
+            isProjectLayerVisible: Bool,
+            isProjectLayerFrozen: Bool,
+            overridesAllOverlayFilters: Bool = false
+        ) {
+            self.isAllLayerVisible = isAllLayerVisible
+            self.isAllLayerFrozen = isAllLayerFrozen
+            self.isProjectLayerVisible = isProjectLayerVisible
+            self.isProjectLayerFrozen = isProjectLayerFrozen
+            self.overridesAllOverlayFilters = overridesAllOverlayFilters
+        }
     }
 
     /// 无已配对电脑时隐藏项目条，正文回落到 `UnpairedHostEmptyStateView`。
@@ -60,16 +80,23 @@ enum CompactSingleCanvasPolicy {
     }
 
     /// 双层 `ZStack` 的可见性与冻结态：两层同时挂载保活，绝不将全库列表塞入横向 `LazyHStack`。
+    /// 单项目态搜索且作用域切到 `.allWorkspaces` 时直接切显保活的全库层复用统一搜索结果与分页。
     static func layerState(
         mode: CompactCanvasMode,
-        hasAllSessionsOverlay: Bool
+        hasAllSessionsOverlay: Bool,
+        isSessionSearchActive: Bool = false,
+        searchScope: CompactSearchScope = .currentWorkspace
     ) -> LayerState {
-        let showAll = mode == .all && hasAllSessionsOverlay
+        let showsAllForCrossWorkspaceSearch = mode == .workspace
+            && isSessionSearchActive
+            && searchScope == .allWorkspaces
+        let showAll = (mode == .all || showsAllForCrossWorkspaceSearch) && hasAllSessionsOverlay
         return LayerState(
             isAllLayerVisible: showAll,
             isAllLayerFrozen: !showAll,
             isProjectLayerVisible: !showAll,
-            isProjectLayerFrozen: showAll
+            isProjectLayerFrozen: showAll,
+            overridesAllOverlayFilters: showsAllForCrossWorkspaceSearch
         )
     }
 }
@@ -167,8 +194,12 @@ struct CompactWorkspaceStripTrailingFadeModifier: ViewModifier {
 /// 紧凑单画布正文双层保活容器：
 /// - `projectLayer` 承载原生 `projectPager`（横滑仅在具体项目之间生效，完全不碰 D1/D3 门控）；
 /// - `allSessionsOverlay` 承载独立保活的全库 `SessionListView`，切到单项目时隐藏并经
-///   `SessionListRenderBoundary` 冻结，切回「全部」零重载且保留滚动位置。
+///   `SessionListRenderBoundary` 冻结，切回「全部」零重载且保留滚动位置；
+/// - 仅在 `.workspace` 且搜索激活时按需读取 `bridge.searchScope`，严守 `@Observable` 细粒度观察隔离，
+///   不把 `isSearchFocused` / `activeWorkspaceID` 扩散到上层 `WorkspaceRootView.body`。
 struct CompactSingleCanvasBody<ProjectLayer: View>: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
     @Environment(\.workspaceSessionRowsCovered) private var externalWorkspaceRowsCovered
 
     let mode: CompactCanvasMode
@@ -176,11 +207,17 @@ struct CompactSingleCanvasBody<ProjectLayer: View>: View {
     let allSessionsOverlay: (() -> AnyView)?
 
     var body: some View {
+        let isSearchActive = sessionStore.isSessionSearchActive
+        let effectiveSearchScope: CompactSearchScope = (mode == .workspace && isSearchActive)
+            ? (compactSingleCanvasBridge?.searchScope ?? .currentWorkspace)
+            : .currentWorkspace
         let state = CompactSingleCanvasPolicy.layerState(
             mode: mode,
-            hasAllSessionsOverlay: allSessionsOverlay != nil
+            hasAllSessionsOverlay: allSessionsOverlay != nil,
+            isSessionSearchActive: isSearchActive,
+            searchScope: effectiveSearchScope
         )
-        ZStack {
+        ZStack(alignment: .top) {
             projectLayer()
                 .environment(
                     \.workspaceSessionRowsCovered,
@@ -194,16 +231,67 @@ struct CompactSingleCanvasBody<ProjectLayer: View>: View {
             if let allSessionsOverlay {
                 allSessionsOverlay()
                     .environment(\.sessionListRenderCovered, state.isAllLayerFrozen)
+                    .environment(\.compactSearchOverridesAllWorkspaces, state.overridesAllOverlayFilters)
                     .opacity(state.isAllLayerVisible ? 1 : 0)
                     .allowsHitTesting(state.isAllLayerVisible)
                     .zIndex(state.isAllLayerVisible ? 1 : 0)
                     // 隔离外层 `workspace.browser` 的 `.accessibilityIdentifier` 透传，
-                    // 防止全库层内的按钮与搜索控件（如 `sessions.newSession` / `sessions.search`）标识符被覆盖。
+                    // 防止全库层内的按钮与列表控件标识符被覆盖。
                     .accessibilityElement(children: .contain)
                     .accessibilityHidden(!state.isAllLayerVisible)
             }
         }
         .environment(\.compactSingleCanvasEmbedded, true)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // 不在此处加 `.clipped()`：底部外层由 `.safeAreaInset(edge: .bottom)` 挂载 Liquid Glass 三段浮栏，
+        // 放开裁切才能让全库与工作区列表滚入浮栏后方产生玻璃折射；顶部由 `workspaceStrip` 的 `.zIndex(1)` 不透明画布底遮蔽。
+    }
+}
+
+/// 独立细粒度桥接观察者：只订阅 `CompactSingleCanvasBridge` 的筛选与刷新字段，
+/// 避免 `SessionListView.body` 订阅 `isSearchFocused` / `activeWorkspaceID` / `searchScope` 导致高频无效重算。
+struct CompactSessionListBridgeSyncView: View {
+    let bridge: CompactSingleCanvasBridge
+    @Binding var selectedStatus: SessionLibraryStatusFilter
+    @Binding var selectedWorkspaceID: String
+    let onRefreshRequested: () -> Void
+
+    var body: some View {
+        let statusRaw = bridge.statusFilterRawValue
+        let workspaceID = bridge.workspaceFilterID
+        let refreshToken = bridge.refreshRequestToken
+
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: statusRaw, initial: true) { _, nextRaw in
+                let resolved = SessionLibraryStatusFilter(rawValue: nextRaw) ?? .all
+                if selectedStatus != resolved {
+                    selectedStatus = resolved
+                }
+            }
+            .onChange(of: workspaceID, initial: true) { _, nextWorkspaceID in
+                if selectedWorkspaceID != nextWorkspaceID {
+                    selectedWorkspaceID = nextWorkspaceID
+                }
+            }
+            .onChange(of: refreshToken) { _, nextToken in
+                guard nextToken != nil else { return }
+                onRefreshRequested()
+            }
+    }
+}
+
+extension View {
+    /// 紧凑单画布项目条已直接提供顶部画布背景与裁切边界；在 iOS 26+ 关掉 ScrollView 默认的顶部自动
+    /// edge effect 避免首行助手筛选条被误加雾带或顶缘裁切，底部继续保持清晰供玻璃浮栏折射。
+    @ViewBuilder
+    func workbenchCompactSingleCanvasScrollEdges(isEmbedded: Bool) -> some View {
+        if isEmbedded, #available(iOS 26.0, *) {
+            scrollEdgeEffectHidden(true, for: [.top, .bottom])
+        } else {
+            workbenchClearBottomScrollEdge()
+        }
     }
 }
