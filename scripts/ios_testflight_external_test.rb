@@ -147,13 +147,35 @@ raise unless client.release == "pending" && client.writes.length == 2
   raise unless client.writes.empty?
 end
 
+# Exercise the exact post-upload block in a shell with a stubbed Ruby process.
+source = File.read(File.join(__dir__, "ios_testflight_ci.sh"))
+block = source.split('    ruby "$ROOT_DIR/scripts/distribute_internal_build.rb" "$ipa"').fetch(1).split("\nfi\n").first
+script = <<~SH
+  set -euo pipefail
+  ROOT_DIR=/test
+  TESTFLIGHT_BETA_GROUP_ID=internal
+  TESTFLIGHT_WHATS_NEW=original
+  marketing_version=1.0
+  build_number=42
+  ruby() { echo "$*"; return "${STUB_EXIT:-0}"; }
+  #{block}
+SH
+repo = "gaixianggeng/mimi-remote"
+nightly = { "GITHUB_ACTIONS" => "true", "GITHUB_REPOSITORY" => repo, "GITHUB_REF" => "refs/heads/main",
+            "GITHUB_EVENT_NAME" => "workflow_dispatch",
+            "GITHUB_WORKFLOW_REF" => "#{repo}/.github/workflows/nightly.yml@refs/heads/main" }
+shell = lambda do |env|
+  result, _, status = Open3.capture3(env, "/bin/bash", "-c", script, unsetenv_others: true)
+  raise "post-upload step failed" unless status.success?
+  result.strip
+end
+raise unless shell.call(nightly) == "/test/scripts/ios_testflight_external.rb --submit 1.0 42"
+raise unless shell.call({}).empty?
+nightly.each_key { |key| raise unless shell.call(nightly.merge(key => "wrong")).empty? }
+raise unless shell.call(nightly.merge("GITHUB_WORKFLOW_REF" => "#{repo}/.github/workflows/ios-ci.yml@refs/heads/main")).empty?
+Dir.mktmpdir do |dir|
+  summary = File.join(dir, "summary")
+  result = shell.call(nightly.merge("STUB_EXIT" => "1", "GITHUB_STEP_SUMMARY" => summary))
+  raise unless result.include?("::warning::") && File.read(summary).include?("1.0 (42)")
+end
 puts "Nightly external distribution tests passed"
-
-require "yaml"
-workflow = YAML.safe_load(File.read(File.expand_path("../.github/workflows/ios-ci.yml", __dir__)))
-steps = workflow.fetch("jobs").fetch("app-store-release").fetch("steps")
-external = steps.select { |step| step["run"].to_s.include?("ios_testflight_external.rb") }
-raise unless external.length == 1 && external.first["run"] == "ruby scripts/ios_testflight_external.rb --nightly-ipa"
-raise unless external.first["if"] == "inputs.publish_internal_testflight && github.workflow_ref == " \
-  "'gaixianggeng/mimi-remote/.github/workflows/nightly.yml@refs/heads/main'"
-raise unless steps.index(external.first) > steps.index { |step| step["name"] == "Upload Nightly TestFlight evidence" }

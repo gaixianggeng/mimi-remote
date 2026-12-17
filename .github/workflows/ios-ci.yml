@@ -685,12 +685,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # Preserve the internal upload evidence even when Apple defers external review.
-      - name: Submit Nightly for TestFlight beta review
-        if: inputs.publish_internal_testflight && github.workflow_ref == 'gaixianggeng/mimi-remote/.github/workflows/nightly.yml@refs/heads/main'
-        shell: bash
-        run: ruby scripts/ios_testflight_external.rb --nightly-ipa
-
   apple-verdict:
     if: always()
     runs-on: ubuntu-latest

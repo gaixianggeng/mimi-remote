@@ -164,15 +164,7 @@ return unless $PROGRAM_NAME == __FILE__
 
 begin
   mode, version, number = ARGV
-  if ARGV == ["--nightly-ipa"]
-    ipa = Dir.glob(File.join(ENV.fetch("RUNNER_TEMP"), "mimi-testflight", "*", "export", "*.ipa"))
-    raise ArgumentError unless ipa.length == 1
-    metadata = ipa_metadata(ipa.first)
-    raise ArgumentError unless metadata[:bundle_id] == "com.gaixianggeng.mimi"
-    version, number = metadata.values_at(:version, :build)
-  elsif ARGV.length != 3 || !%w[--check --submit].include?(mode)
-    raise ArgumentError
-  end
+  raise ArgumentError unless ARGV.length == 3 && %w[--check --submit].include?(mode)
   client = AscClient.new { app_store_connect_token }
   notes = mode == "--check" ? "" : required_env("TESTFLIGHT_WHATS_NEW")
   release = NightlyExternal.new(client, version, number, required_env("TESTFLIGHT_BETA_GROUP_ID"), notes)
