@@ -247,6 +247,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             @Published var mode: CompactCanvasMode = .all
             @Published var hasCrossProjectAttention = false
             var overlayMountCount = 0
+            var overlayTapCount = 0
             var latestOverlayCovered: Bool?
             var latestOverlayEmbedded: Bool?
             var overlayTokenHistory: [UUID] = []
@@ -259,20 +260,23 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             let probe: KeepAliveProbe
 
             var body: some View {
-                Color.clear
-                    .overlay {
-                        Text("All Sessions Overlay")
-                            .accessibilityIdentifier("test.compactAllOverlay")
+                VStack {
+                    Button("All Sessions Overlay") {
+                        probe.overlayTapCount += 1
                     }
-                    .onAppear {
-                        probe.overlayMountCount += 1
-                        probe.overlayTokenHistory.append(instanceToken)
-                        probe.latestOverlayCovered = covered
-                        probe.latestOverlayEmbedded = embedded
-                    }
-                    .onChange(of: covered) { _, nextCovered in
-                        probe.latestOverlayCovered = nextCovered
-                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("test.compactAllOverlay")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear {
+                    probe.overlayMountCount += 1
+                    probe.overlayTokenHistory.append(instanceToken)
+                    probe.latestOverlayCovered = covered
+                    probe.latestOverlayEmbedded = embedded
+                }
+                .onChange(of: covered) { _, nextCovered in
+                    probe.latestOverlayCovered = nextCovered
+                }
             }
         }
 
@@ -330,6 +334,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         }
         XCTAssertTrue(initialReady, "紧凑单画布在「全部」态应展示固定全部胶囊并挂载全库保活层")
         XCTAssertEqual(probe.overlayMountCount, 1)
+        XCTAssertTrue(activateAccessibilityElement(identifier: "test.compactAllOverlay", in: testWindow.window))
+        XCTAssertEqual(probe.overlayTapCount, 1, "「全部」态下全库层按钮应可正常响应交互")
 
         // 2. 点击项目 0（即便 selectedWorkspaceID 已默认落到 proj-0）：必须切入 `.workspace` 并冻结全库层。
         XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window))
