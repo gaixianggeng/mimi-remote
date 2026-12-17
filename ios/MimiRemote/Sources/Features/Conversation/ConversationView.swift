@@ -13,6 +13,8 @@ struct ConversationView: View {
     @Environment(\.taskNotificationOffer) private var taskNotificationOffer
     @State private var notificationOfferSession: SessionID?
     @AppStorage("messageNotifications.offerShown.v1") private var notificationOfferShown = false
+    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
+    private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -31,6 +33,11 @@ struct ConversationView: View {
     @State private var measuredContentWidth: CGFloat?
     @State private var measuredTopStatusHeight: CGFloat = 0
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
+    @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
+    @State private var pendingDraftIDForWorkspaceOpen: SessionID?
+    @State private var draftRuntimeRetryCount = 0
+    @State private var draftRuntimeCheck: (request: NewSessionRuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
+    @State private var hostConnectionSnapshot: LocalDraftHostConnectionSnapshot?
     private let initialGoalStatusExpanded: Bool
 
     init(initialGoalStatusExpanded: Bool = false) {
@@ -38,7 +45,10 @@ struct ConversationView: View {
     }
 
     var body: some View {
+        let _ = hostConnectionSnapshot
         let tokens = themeStore.tokens(for: colorScheme)
+        let draftCheckRequest = draftRuntimeCheckTaskID
+        let draftRuntimeState = resolvedLocalDraftRuntimeCheckState(for: draftCheckRequest)
         let model = ConversationScreenModel(
             selectedSession: sessionStore.selectedSession,
             selectedProject: sessionStore.selectedProject,
@@ -93,7 +103,17 @@ struct ConversationView: View {
                     // iPhone 悬浮胶囊顶栏也不叠全宽雾带：由居中玻璃胶囊直接折射后方滚过的内容，
                     // 两侧保持清澈以突出悬浮感。
                     deepensTopScrollEdge: usesCompactNavigation && !usesFloatingCapsuleHeader,
-                    hidesBottomScrollEdge: composerChromeUnderlay.hidesBottomScrollEdge
+                    hidesBottomScrollEdge: composerChromeUnderlay.hidesBottomScrollEdge,
+                    localDraftRuntimeCheckState: draftRuntimeState,
+                    onOpenDraftWorkspace: {
+                        presentOpenWorkspaceForCurrentDraft()
+                    },
+                    onRetryDraftRuntimeCheck: {
+                        draftRuntimeRetryCount += 1
+                    },
+                    onReconnectDraftHost: {
+                        await sessionStore.reconnectHostForCurrentDraft()
+                    }
                 )
                 .environment(\.presentConversationImageGallery) { presentation in
                     imageGalleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: sessionStore.appStore.activeHostScope)
@@ -139,6 +159,14 @@ struct ConversationView: View {
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
+            .background {
+                LocalDraftAppStoreObserver(appStore: sessionStore.appStore) { snapshot in
+                    hostConnectionSnapshot = snapshot
+                }
+            }
+            .task(id: draftCheckRequest) {
+                await checkDraftRuntimeAvailability(draftCheckRequest)
+            }
             .task(id: sessionStore.idleWriterObservation) {
                 guard let observation = sessionStore.idleWriterObservation else { return }
                 await sessionStore.observeIdleWriter(observation)
@@ -165,6 +193,13 @@ struct ConversationView: View {
                 }
                 .presentationBackground(.clear)
             }
+            .sheet(item: $openWorkspacePresenter.presentation) { presentation in
+                OpenWorkspaceSheet(model: presentation.model) { workspaceID in
+                    handleDraftWorkspaceOpened(workspaceID)
+                }
+                .environmentObject(sessionStore)
+                .environmentObject(themeStore)
+            }
         }
         // iPad 上切换会话后 SwiftUI 有时残留上一次的键盘高度，也可能只避开快捷栏。
         // 电脑执行输入框用当前窗口的停靠键盘范围避让，列表与回到底部按钮共享同一底边。
@@ -173,6 +208,94 @@ struct ConversationView: View {
 
     private var usesDesktopKeyboardInset: Bool {
         phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil
+    }
+
+    private var draftRuntimeCheckTaskID: NewSessionRuntimeCheckRequest? {
+        guard sessionStore.selectedSession?.isLocalDraft == true else { return nil }
+        return NewSessionRuntimeCheckRequest(
+            sessionStore: sessionStore,
+            retryCount: draftRuntimeRetryCount,
+            requiresOpenedWorkspace: false,
+            requiresConnectedHost: true
+        )
+    }
+
+    private func resolvedLocalDraftRuntimeCheckState(
+        for request: NewSessionRuntimeCheckRequest?
+    ) -> LocalDraftRuntimeCheckState {
+        guard let request, request.canCheck else {
+            return .idle
+        }
+        guard let check = draftRuntimeCheck, check.request == request else {
+            return LocalDraftRuntimeCheckState(
+                isChecking: true,
+                didFailCheck: false,
+                observedAvailability: [:],
+                allEnabledRuntimesObserved: false
+            )
+        }
+        switch check.result {
+        case .checked(let observation):
+            let observed = sessionStore.runtimeAvailability(since: observation)
+            let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
+            let allObserved = LocalDraftRuntimeAvailability.allEnabledRuntimesObserved(
+                observedAvailability: observed,
+                enabledRuntimes: enabled
+            )
+            return LocalDraftRuntimeCheckState(
+                isChecking: false,
+                didFailCheck: !allObserved,
+                observedAvailability: observed,
+                allEnabledRuntimesObserved: allObserved
+            )
+        case .failed:
+            return LocalDraftRuntimeCheckState(
+                isChecking: false,
+                didFailCheck: true,
+                observedAvailability: [:],
+                allEnabledRuntimesObserved: false
+            )
+        case .cancelledOrStale:
+            return .idle
+        }
+    }
+
+    private func checkDraftRuntimeAvailability(_ request: NewSessionRuntimeCheckRequest?) async {
+        guard let request else {
+            draftRuntimeCheck = nil
+            return
+        }
+        guard !Task.isCancelled, request == draftRuntimeCheckTaskID else { return }
+        draftRuntimeCheck = nil
+        guard request.canCheck else { return }
+        let result = await sessionStore.checkRuntimeAvailability(
+            expectedHostScope: request.hostScope,
+            now: Date()
+        )
+        guard !Task.isCancelled, request == draftRuntimeCheckTaskID else { return }
+        switch result {
+        case .cancelledOrStale:
+            break
+        case .failed, .checked:
+            draftRuntimeCheck = (request, result)
+        }
+    }
+
+    private func presentOpenWorkspaceForCurrentDraft() {
+        pendingDraftIDForWorkspaceOpen = sessionStore.selectedSession?.isLocalDraft == true
+            ? sessionStore.selectedSession?.id
+            : nil
+        openWorkspacePresenter.present()
+    }
+
+    private func handleDraftWorkspaceOpened(_ workspaceID: String) {
+        let targetDraftID = pendingDraftIDForWorkspaceOpen ?? sessionStore.selectedSession?.id
+        pendingDraftIDForWorkspaceOpen = nil
+        guard let targetDraftID else { return }
+        _ = sessionStore.bindLocalDraftWorkspaceAfterOpen(
+            sessionID: targetDraftID,
+            projectID: workspaceID
+        )
     }
 
     /// 顶部滚动边缘是设备无关的材质语义：iPhone、iPad 竖屏和 iPad 横屏共用同一条
@@ -213,8 +336,19 @@ struct ConversationView: View {
         notificationOfferSession = nil
     }
 
+    private var suppressesRedundantDraftErrorBanner: Bool {
+        guard sessionStore.selectedSession?.isLocalDraft == true else { return false }
+        switch sessionStore.selectedSendBlocker {
+        case .noConfiguredHost, .hostDisconnected:
+            return true
+        default:
+            return false
+        }
+    }
+
     private func hasStatusNotice(_ model: ConversationScreenModel) -> Bool {
-        model.errorPresentation != nil || model.historySavingsNotice != nil || model.quotaNotice != nil
+        let hasErrorBanner = model.errorPresentation != nil && !suppressesRedundantDraftErrorBanner
+        return hasErrorBanner || model.historySavingsNotice != nil || model.quotaNotice != nil
     }
 
     private func eligibleNotificationOffer(_ model: ConversationScreenModel) -> SessionID? {
@@ -261,7 +395,7 @@ struct ConversationView: View {
             if let notice = model.quotaNotice {
                 quotaLimitBanner(notice)
             }
-            if let presentation = model.errorPresentation {
+            if let presentation = model.errorPresentation, !suppressesRedundantDraftErrorBanner {
                 // 原先的红色「错误：…」胶囊会把 HTTP / WebSocket 原文直接铺出来，也没有关闭或重试入口。
                 ErrorPresentationBanner(
                     presentation: presentation,

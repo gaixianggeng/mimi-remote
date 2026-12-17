@@ -28,6 +28,28 @@ extension SessionStore {
         canControlSession(selectedSession)
             && !isAwaitingSessionCreation(selectedSession)
             && selectedQuotaNotice?.blocksSending != true
+            && selectedSendBlocker == nil
+    }
+
+    /// 在真正发出 `sendTurn` / `startGoalTurn` 前拦截主机断线、本地草稿缺目录与确认不可用的助手。
+    /// 未配对电脑已由 `canSendInSelectedSession` 在入口禁用，此处避免阻断依赖注入 mock client 的历史单测。
+    func submissionBlockerErrorMessage(for targetSession: AgentSession?) -> String? {
+        if isHostDisconnectedForSending {
+            return hostDisconnectedMessageForSending ?? L10n.text("ui.connection_failed")
+        }
+        guard let session = targetSession, session.isLocalDraft else {
+            return nil
+        }
+        if !localDraftHasValidWorkspace(session) {
+            return L10n.text("ui.please_select_the_project_first")
+        }
+        if isLocalDraftRuntimeConfirmedUnavailable(session) {
+            return LocalDraftRuntimeAvailability.unavailableMessage(
+                for: localDraftRuntimeProvider(session),
+                diagnosticsByProvider: runtimeChannelDiagnosticsByProvider
+            )
+        }
+        return nil
     }
 
     func isAwaitingSessionCreation(_ session: AgentSession?) -> Bool {

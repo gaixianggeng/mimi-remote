@@ -3,6 +3,14 @@ import Foundation
 import Network
 import UserNotifications
 
+/// 会话与本地草稿发送前的前置阻断原因，统一驱动输入区禁用态与草稿内联引导。
+enum ConversationSendBlocker: Equatable {
+    case noConfiguredHost
+    case hostDisconnected(message: String?)
+    case missingDraftWorkspace
+    case unavailableDraftRuntime(runtimeProvider: String, message: String)
+}
+
 extension SessionStore {
     var filteredSessions: [AgentSession] {
         let base: [AgentSession]
@@ -191,6 +199,103 @@ extension SessionStore {
             return true
         }
         return controlState(for: session).isControllable
+    }
+
+    /// 当前主机是否处于明确离线、凭据失效、终止或连接失败状态（启动预热窗口内不误报）。
+    var isHostDisconnectedForSending: Bool {
+        if isNetworkUnavailable
+            || connectionTermination != nil
+            || appStore.connectionTermination != nil
+            || appStore.requiresRePairing {
+            return true
+        }
+        if case .failed = appStore.connectionStatus, !isEstablishingConnection {
+            return true
+        }
+        if appStore.isTailcatExperimentModeEnabled,
+           appStore.tailcatExperimentEndpoint == nil,
+           !isEstablishingConnection {
+            return true
+        }
+        return false
+    }
+
+    var hostDisconnectedMessageForSending: String? {
+        if let termination = appStore.connectionTermination ?? connectionTermination {
+            return termination.message
+        }
+        if appStore.requiresRePairing {
+            return L10n.text("ui.access_code_verification_failed_please_pair_again_in")
+        }
+        if isNetworkUnavailable {
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        if case .failed(let message) = appStore.connectionStatus, !isEstablishingConnection {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L10n.text("ui.connection_failed") : UserFacingError(rawMessage: trimmed).message
+        }
+        if appStore.isTailcatExperimentModeEnabled,
+           appStore.tailcatExperimentEndpoint == nil,
+           !isEstablishingConnection {
+            return L10n.text("ui.connection_failed")
+        }
+        return nil
+    }
+
+    func localDraftHasValidWorkspace(_ session: AgentSession) -> Bool {
+        guard session.isLocalDraft else { return true }
+        let projectID = session.projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !projectID.isEmpty, !unavailableWorkspaceIDs.contains(projectID) else {
+            return false
+        }
+        if workspacesByID[projectID] != nil
+            || sidebarProjectsByID[projectID] != nil
+            || projectsByID[projectID] != nil {
+            return true
+        }
+        return !session.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func localDraftRuntimeProvider(_ session: AgentSession) -> String {
+        let explicit = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !explicit.isEmpty {
+            return Self.normalizedRuntimeProvider(explicit)
+        }
+        return "codex"
+    }
+
+    func isLocalDraftRuntimeConfirmedUnavailable(_ session: AgentSession) -> Bool {
+        guard session.isLocalDraft else { return false }
+        return confirmedUnavailableRuntimeProviders.contains(localDraftRuntimeProvider(session))
+    }
+
+    func sendBlocker(for session: AgentSession?) -> ConversationSendBlocker? {
+        if appStore.hasNoConfiguredHost {
+            return .noConfiguredHost
+        }
+        if isHostDisconnectedForSending {
+            return .hostDisconnected(message: hostDisconnectedMessageForSending)
+        }
+        if let session, session.isLocalDraft {
+            if !localDraftHasValidWorkspace(session) {
+                return .missingDraftWorkspace
+            }
+            if isLocalDraftRuntimeConfirmedUnavailable(session) {
+                let provider = localDraftRuntimeProvider(session)
+                return .unavailableDraftRuntime(
+                    runtimeProvider: provider,
+                    message: LocalDraftRuntimeAvailability.unavailableMessage(
+                        for: provider,
+                        diagnosticsByProvider: runtimeChannelDiagnosticsByProvider
+                    )
+                )
+            }
+        }
+        return nil
+    }
+
+    var selectedSendBlocker: ConversationSendBlocker? {
+        sendBlocker(for: selectedSession)
     }
 
     var selectedQuotaNotice: CodexQuotaNotice? {

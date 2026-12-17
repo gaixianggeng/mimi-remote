@@ -21,6 +21,10 @@ struct ConversationTimelineView: View {
     let allowsTopUnderlap: Bool
     let deepensTopScrollEdge: Bool
     let hidesBottomScrollEdge: Bool
+    let localDraftRuntimeCheckState: LocalDraftRuntimeCheckState
+    let onOpenDraftWorkspace: (() -> Void)?
+    let onRetryDraftRuntimeCheck: (() -> Void)?
+    let onReconnectDraftHost: (() async -> Void)?
     @State private var expandedActivityIDs: Set<String> = []
     @State private var expandedProcessMessageIDs: Set<UUID> = []
     @State private var collapsedProcessMessageIDs: Set<UUID> = []
@@ -44,13 +48,21 @@ struct ConversationTimelineView: View {
         sessionID: SessionID? = nil,
         allowsTopUnderlap: Bool = false,
         deepensTopScrollEdge: Bool = false,
-        hidesBottomScrollEdge: Bool = false
+        hidesBottomScrollEdge: Bool = false,
+        localDraftRuntimeCheckState: LocalDraftRuntimeCheckState = .idle,
+        onOpenDraftWorkspace: (() -> Void)? = nil,
+        onRetryDraftRuntimeCheck: (() -> Void)? = nil,
+        onReconnectDraftHost: (() async -> Void)? = nil
     ) {
         self.layout = layout
         explicitSessionID = sessionID
         self.allowsTopUnderlap = allowsTopUnderlap
         self.deepensTopScrollEdge = deepensTopScrollEdge
         self.hidesBottomScrollEdge = hidesBottomScrollEdge
+        self.localDraftRuntimeCheckState = localDraftRuntimeCheckState
+        self.onOpenDraftWorkspace = onOpenDraftWorkspace
+        self.onRetryDraftRuntimeCheck = onRetryDraftRuntimeCheck
+        self.onReconnectDraftHost = onReconnectDraftHost
     }
 
     private var displayedSessionID: SessionID? {
@@ -175,8 +187,10 @@ struct ConversationTimelineView: View {
                 List {
                     Section {
                         if timelineItems.isEmpty {
+                            let isLocalDraftEmpty = explicitSessionID == nil
+                                && sessionStore.selectedSession?.isLocalDraft == true
                             timelineEmptyState(isHistoryLoading: rowContext.isHistoryLoading)
-                                .padding(.top, 80)
+                                .padding(.top, isLocalDraftEmpty ? 32 : 80)
                                 .frame(maxWidth: .infinity)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(layout.messageRowInsets)
@@ -761,7 +775,18 @@ struct ConversationTimelineView: View {
 
     @ViewBuilder
     private func timelineEmptyState(isHistoryLoading: Bool) -> some View {
-        if isHistoryLoading {
+        if explicitSessionID == nil,
+           let draft = sessionStore.selectedSession,
+           draft.isLocalDraft {
+            LocalDraftEmptyStateView(
+                draft: draft,
+                layout: layout,
+                runtimeCheckState: localDraftRuntimeCheckState,
+                onOpenWorkspace: { onOpenDraftWorkspace?() },
+                onRetryRuntimeCheck: { onRetryDraftRuntimeCheck?() },
+                onReconnectHost: { await onReconnectDraftHost?() }
+            )
+        } else if isHistoryLoading {
             // 详情首屏只保留静态说明；列表页的加载圆环继续由 SessionListView 展示。
             // 状态仍留在时间线行里，避免历史到达时改变滚动锚点或贴底逻辑。
             Text(L10n.text("ui.loading_session_records"))

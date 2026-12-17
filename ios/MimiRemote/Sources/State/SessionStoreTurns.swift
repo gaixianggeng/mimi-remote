@@ -1063,6 +1063,11 @@ extension SessionStore {
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         let targetSession = submissionContext.session
         guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            threadGoalErrorsBySessionID[targetSession?.id] = blockerError
+            setErrorMessage(blockerError)
+            return false
+        }
         if let session = targetSession,
            isProtocolReadOnlySession(session) {
             threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
@@ -1138,8 +1143,9 @@ extension SessionStore {
 
         let localDraft = targetSession?.isLocalDraft == true ? targetSession : nil
         let resume = localDraft == nil ? targetSession : nil
-        let projectID = localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID
-        guard let projectID else {
+        let projectID = (localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let projectID, !projectID.isEmpty else {
             setErrorMessage(L10n.text("ui.please_select_the_project_first"))
             return false
         }
@@ -1182,6 +1188,10 @@ extension SessionStore {
         let targetSession = submissionContext.session
         guard !isAwaitingSessionCreation(targetSession) else { return false }
         guard !payload.isEmpty else {
+            return false
+        }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            setErrorMessage(blockerError)
             return false
         }
         let diagnosticCorrelation = targetSession.map {

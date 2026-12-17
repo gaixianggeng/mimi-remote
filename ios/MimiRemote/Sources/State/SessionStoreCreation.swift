@@ -1,7 +1,15 @@
 import Foundation
 
+/// 新会话与本地草稿共用的目标偏好键，保证宽屏弹窗与紧凑端直达草稿同步记忆最近项目和助手。
+enum NewSessionTargetPreferences {
+    static let lastWorkspaceIDKey = "newSession.lastWorkspaceID"
+    static let lastRuntimeIDKey = "newSession.lastRuntime"
+}
+
 // 创建会话、维护本地草稿，并在确认后迁移临时会话的活动状态。
 extension SessionStore {
+    /// 主机尚无已打开目录时，本地草稿用空字符串标识“待选目录”占位。
+    static let unassignedDraftProjectID = ""
     @discardableResult
     func createSession(
         projectID: String,
@@ -469,27 +477,291 @@ extension SessionStore {
         return "local:\(projectID):\(clientMessageID)"
     }
 
+    /// 紧凑端「新建」统一入口：直接创建单活 `local:*` 草稿并推进选择，不静默失败。
+    /// 当主机刚连上尚无打开目录（或未配对电脑）时创建“待选目录”本地草稿，交由草稿空态引导补选目录或连接电脑。
+    @discardableResult
+    func beginCompactDraftSession(
+        preferredProjectID: String? = nil,
+        preferredRuntimeProvider: String? = nil,
+        defaults: UserDefaults = .standard
+    ) -> SessionID? {
+        let selectionIntent = reserveSelectionIntent()
+        let resolvedProjectID = resolveCompactDraftProjectID(
+            preferredProjectID: preferredProjectID,
+            defaults: defaults
+        )
+        let resolvedRuntimeProvider = resolveCompactDraftRuntimeProvider(
+            preferredRuntimeProvider: preferredRuntimeProvider,
+            defaults: defaults
+        )
+        if let resolvedProjectID {
+            _ = ensureWorkspaceForKnownProjectID(resolvedProjectID)
+            defaults.set(resolvedProjectID, forKey: NewSessionTargetPreferences.lastWorkspaceIDKey)
+        }
+        defaults.set(resolvedRuntimeProvider, forKey: NewSessionTargetPreferences.lastRuntimeIDKey)
+        guard createLocalDraftSession(
+            optionalProjectID: resolvedProjectID,
+            runtimeProvider: resolvedRuntimeProvider,
+            ifCurrent: selectionIntent
+        ) else {
+            return nil
+        }
+        return selectedSessionID
+    }
+
+    /// 仅在本地草稿尚未发送首条消息前允许原地切换工作区与助手，保持同一个 `draft.id` 与输入草稿作用域不丢失已输入内容。
+    @discardableResult
+    func updateLocalDraftSession(
+        sessionID: SessionID,
+        projectID: String? = nil,
+        runtimeProvider: String? = nil,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard let existing = sessionsByID[sessionID],
+              let index = sessionIndexByID[sessionID],
+              existing.isLocalDraft,
+              !isAwaitingSessionCreation(existing),
+              !conversationStore.messages(for: sessionID).contains(where: {
+                  $0.role == .user && $0.sendStatus != .failed
+              }) else {
+            return false
+        }
+
+        var nextProjectID = existing.projectID
+        var nextProjectName = existing.project
+        var nextDir = existing.dir
+        var didUpdateProject = false
+        if let requestedProjectID = projectID {
+            let trimmed = requestedProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let workspace = ensureWorkspaceForKnownProjectID(trimmed) else {
+                return false
+            }
+            nextProjectID = workspace.id
+            nextProjectName = workspace.name
+            nextDir = workspace.path
+            didUpdateProject = true
+        }
+
+        var nextRuntimeProvider = existing.runtimeProvider
+        var didUpdateRuntime = false
+        if let requestedRuntime = runtimeProvider {
+            let trimmed = requestedRuntime.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return false
+            }
+            nextRuntimeProvider = Self.normalizedRuntimeProvider(trimmed)
+            didUpdateRuntime = true
+        }
+
+        guard didUpdateProject || didUpdateRuntime else {
+            return true
+        }
+
+        let updated = AgentSession(
+            id: existing.id,
+            projectID: nextProjectID,
+            project: nextProjectName,
+            dir: nextDir,
+            title: existing.title,
+            status: "draft",
+            source: Self.optimisticSessionSource,
+            runtimeProvider: nextRuntimeProvider,
+            resumeID: nil,
+            createdAt: existing.createdAt,
+            updatedAt: Date()
+        )
+        // 不走 `upsert` 里的 `alignSessionToKnownWorkspace`：原地切项目时旧 ID 仍映射旧工作区，
+        // 必须保留刚刚解析的新工作区并同步覆盖路由表。
+        let prepared = sessionPreparedForStorage(updated)
+        contextStore.upsert(from: prepared)
+        var nextSessions = sessions
+        nextSessions[index] = prepared
+        sessions = nextSessions
+        appStore.runtimeRoutesForActiveHost().remember(prepared)
+
+        if didUpdateProject, !nextProjectID.isEmpty {
+            defaults.set(nextProjectID, forKey: NewSessionTargetPreferences.lastWorkspaceIDKey)
+            insertExpandedProjectID(nextProjectID)
+            if selectedSessionID == sessionID {
+                setSelectedProjectID(nextProjectID)
+            }
+        }
+        if didUpdateRuntime, let runtime = nextRuntimeProvider {
+            defaults.set(runtime, forKey: NewSessionTargetPreferences.lastRuntimeIDKey)
+            if selectedSessionID == sessionID {
+                invalidateNativePromptSuggestion()
+            }
+        }
+        return true
+    }
+
+    /// 在本地草稿内通过「打开文件夹」新开工作区后，将该目录回填到原草稿并恢复选中（保留草稿文本与附件）。
+    @discardableResult
+    func bindLocalDraftWorkspaceAfterOpen(
+        sessionID: SessionID,
+        projectID: String,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard updateLocalDraftSession(
+            sessionID: sessionID,
+            projectID: projectID,
+            runtimeProvider: nil,
+            defaults: defaults
+        ) else {
+            return false
+        }
+        if selectedSessionID != sessionID {
+            let targetProjectID = sessionsByID[sessionID]?.projectID
+            let normalizedProjectID = targetProjectID?.isEmpty == false ? targetProjectID : nil
+            _ = commitSelection(
+                projectID: normalizedProjectID,
+                sessionID: sessionID,
+                reason: .userOpen
+            )
+        }
+        return true
+    }
+
+    /// 草稿断线态点击「重新连接」时先重验当前主机链路，连通后再刷新工作区与助手可用性，保留当前草稿上下文。
+    func reconnectHostForCurrentDraft() async {
+        guard !appStore.hasNoConfiguredHost else { return }
+        let hostScope = appStore.activeHostScope
+        if let controller = tailcatExperimentController,
+           appStore.isTailcatExperimentModeEnabled,
+           appStore.tailcatExperimentEndpoint == nil {
+            _ = await controller.recoverRouteFromForeground(appStore: appStore)
+        }
+        let connected = await appStore.preflightConnection(force: true)
+        guard appStore.activeHostScope == hostScope else { return }
+        if connected {
+            setErrorMessage(nil)
+            await refreshAll(autoAttach: false)
+            guard appStore.activeHostScope == hostScope else { return }
+            _ = await checkRuntimeAvailability(expectedHostScope: hostScope, now: Date())
+        }
+    }
+
+    private func resolveCompactDraftProjectID(
+        preferredProjectID: String?,
+        defaults: UserDefaults
+    ) -> String? {
+        guard !appStore.hasNoConfiguredHost else { return nil }
+        if let preferred = preferredProjectID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preferred.isEmpty,
+           !unavailableWorkspaceIDs.contains(preferred),
+           ensureWorkspaceForKnownProjectID(preferred) != nil {
+            return preferred
+        }
+        let availableProjects = sidebarProjects.filter { !unavailableWorkspaceIDs.contains($0.id) }
+        let candidates = availableProjects.isEmpty ? sidebarProjects : availableProjects
+        if let lastSaved = defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !lastSaved.isEmpty,
+           candidates.contains(where: { $0.id == lastSaved }) {
+            return lastSaved
+        }
+        if let selectedProjectID,
+           candidates.contains(where: { $0.id == selectedProjectID }) {
+            return selectedProjectID
+        }
+        return candidates.first?.id
+    }
+
+    private func resolveCompactDraftRuntimeProvider(
+        preferredRuntimeProvider: String?,
+        defaults: UserDefaults
+    ) -> String {
+        if let explicit = preferredRuntimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            let normalized = Self.normalizedRuntimeProvider(explicit)
+            if WorkspaceSessionRuntimeChoice(rawValue: normalized) != nil {
+                return normalized
+            }
+        }
+        let enabledRawValue = defaults.string(forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
+        let preferredRawValue = defaults.string(forKey: WorkspaceSessionRuntimeChoice.preferenceKey)
+        let lastRuntimeRawValue = defaults.string(forKey: NewSessionTargetPreferences.lastRuntimeIDKey)
+        let enabledRuntimes = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRawValue)
+        let lastChoice = lastRuntimeRawValue.flatMap(WorkspaceSessionRuntimeChoice.init(rawValue:))
+        let preferredChoice = WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredRawValue,
+            enabledRawValue: enabledRawValue
+        )
+
+        let confirmedAvailable = WorkspaceSessionRuntimeChoice.confirmedAvailable(
+            runtimeProviders: confirmedRuntimeProviders,
+            enabledRuntimes: enabledRuntimes
+        )
+        if !confirmedAvailable.isEmpty {
+            if let lastChoice, confirmedAvailable.contains(lastChoice) {
+                return lastChoice.runtimeProvider
+            }
+            if confirmedAvailable.contains(preferredChoice) {
+                return preferredChoice.runtimeProvider
+            }
+            return confirmedAvailable[0].runtimeProvider
+        }
+
+        let nonUnavailable = WorkspaceSessionRuntimeChoice.allCases.filter {
+            enabledRuntimes.contains($0) && !confirmedUnavailableRuntimeProviders.contains($0.runtimeProvider)
+        }
+        if !nonUnavailable.isEmpty {
+            if let lastChoice, nonUnavailable.contains(lastChoice) {
+                return lastChoice.runtimeProvider
+            }
+            if nonUnavailable.contains(preferredChoice) {
+                return preferredChoice.runtimeProvider
+            }
+            return nonUnavailable[0].runtimeProvider
+        }
+
+        if let lastChoice, enabledRuntimes.contains(lastChoice) {
+            return lastChoice.runtimeProvider
+        }
+        return preferredChoice.runtimeProvider
+    }
+
     @discardableResult
     func createLocalDraftSession(
         projectID: String,
         runtimeProvider: String?,
         ifCurrent selectionIntent: SessionSelectionLease
     ) -> Bool {
+        createLocalDraftSession(
+            optionalProjectID: projectID,
+            runtimeProvider: runtimeProvider,
+            ifCurrent: selectionIntent
+        )
+    }
+
+    @discardableResult
+    func createLocalDraftSession(
+        optionalProjectID: String?,
+        runtimeProvider: String?,
+        ifCurrent selectionIntent: SessionSelectionLease
+    ) -> Bool {
         guard isSelectionLeaseCurrent(selectionIntent) else {
             return false
         }
+        let normalizedProjectID = optionalProjectID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let draftProjectID = normalizedProjectID.isEmpty
+            ? Self.unassignedDraftProjectID
+            : normalizedProjectID
+        let draftIDPrefix = draftProjectID.isEmpty ? "pending-workspace" : draftProjectID
         // 单窗口只保留一个尚未发送的草稿。切换工作区或再次点击新建时直接丢弃旧草稿，
         // 避免侧栏积累永远无法从服务端恢复的 local:* 项。
         discardLocalDraftSessions()
         let draft = makeLocalDraftSession(
-            id: "local:\(projectID):\(UUID().uuidString)",
-            projectID: projectID,
+            id: "local:\(draftIDPrefix):\(UUID().uuidString)",
+            projectID: draftProjectID,
             runtimeProvider: runtimeProvider
         )
         upsert(draft)
         setSessionRecentActivityProjection(sessionID: draft.id, clientMessageID: nil)
         guard commitSelection(
-            projectID: projectID,
+            projectID: draftProjectID.isEmpty ? nil : draftProjectID,
             sessionID: draft.id,
             reason: .userOpen,
             ifCurrent: selectionIntent
@@ -497,7 +769,9 @@ extension SessionStore {
             discardLocalDraft(draft)
             return false
         }
-        insertExpandedProjectID(projectID)
+        if !draftProjectID.isEmpty {
+            insertExpandedProjectID(draftProjectID)
+        }
         disconnectWebSocket()
         setStatusMessage(L10n.text("ui.session_started"), presentation: .silent)
         setErrorMessage(nil)
@@ -505,11 +779,11 @@ extension SessionStore {
     }
 
     func makeLocalDraftSession(id: SessionID, projectID: String, runtimeProvider: String?) -> AgentSession {
-        let project = sidebarProjectsByID[projectID] ?? projectsByID[projectID]
+        let project = projectID.isEmpty ? nil : (sidebarProjectsByID[projectID] ?? projectsByID[projectID])
         return AgentSession(
             id: id,
             projectID: projectID,
-            project: project?.name ?? projectID,
+            project: projectID.isEmpty ? "" : (project?.name ?? projectID),
             dir: project?.path ?? "",
             title: L10n.text("ui.new_session"),
             status: "draft",
