@@ -718,14 +718,15 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         XCTAssertNil(findAccessibilityElement(identifier: "sessions.filter", in: testWindow.window), "方案 B 全库页不应再渲染旧顶部筛选按钮")
         XCTAssertNil(findAccessibilityElement(identifier: "sessions.newSession", in: testWindow.window), "方案 B 全库页不应再渲染旧右下角浮起新建按钮")
 
-        // 1b. 桥接盒写入状态筛选后，全库层同步生效并显示清除 chip，点清除回写桥接盒。
+        // 1b. 桥接盒写入状态筛选后，全库层同步生效、展示无匹配空态与清除 chip，点清除回写桥接盒。
         bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
         let filterApplied = await waitUntil(timeout: .seconds(4)) {
             testWindow.layout()
             return self.findAccessibilityElement(identifier: "sessions.filter.clear", in: testWindow.window) != nil
+                && self.findAccessibilityElement(identifier: "sessions.empty.noMatches", in: testWindow.window) != nil
                 && self.findAccessibilityElement(identifier: "sessions.row.sess-0", in: testWindow.window) == nil
         }
-        XCTAssertTrue(filterApplied, "CompactSingleCanvasBridge 状态筛选应实时同步到保活全库层")
+        XCTAssertTrue(filterApplied, "CompactSingleCanvasBridge 状态筛选应实时同步到保活全库层并切到无匹配空态")
         XCTAssertTrue(activateAccessibilityElement(identifier: "sessions.filter.clear", in: testWindow.window))
         let filterCleared = await waitUntil(timeout: .seconds(4)) {
             testWindow.layout()
@@ -937,8 +938,30 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         guard let root else { return nil }
         var visited = Set<ObjectIdentifier>()
 
+        func enclosingCollectionView(for cell: UICollectionViewCell) -> UICollectionView? {
+            var current = cell.superview
+            while let view = current {
+                if let collectionView = view as? UICollectionView {
+                    return collectionView
+                }
+                current = view.superview
+            }
+            return nil
+        }
+
         func search(_ object: NSObject) -> NSObject? {
             guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if let view = object as? UIView {
+                // 跳过不可见视图以及 UICollectionView 复用池里保留在 subviews 中的离屏旧 cell。
+                if view.isHidden || view.alpha <= 0.01 || view.accessibilityElementsHidden {
+                    return nil
+                }
+                if let cell = view as? UICollectionViewCell,
+                   let collectionView = enclosingCollectionView(for: cell),
+                   !collectionView.visibleCells.contains(cell) {
+                    return nil
+                }
+            }
             if accessibilityIdentifier(of: object) == identifier {
                 return object
             }
