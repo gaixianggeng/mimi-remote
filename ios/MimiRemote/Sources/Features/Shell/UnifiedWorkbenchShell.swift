@@ -1276,7 +1276,7 @@ struct UnifiedWorkbenchShell: View {
             navigationState.visibleSessionID(usesCompactNavigation: true) != nil
                 || compactCanvasMode?.wrappedValue == .all
         )
-        WorkspaceWorkbenchRootView(
+        return WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
             bottomContentMargin: bottomContentMargin,
             onConnectComputer: {
