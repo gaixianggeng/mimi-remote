@@ -51,6 +51,8 @@ class AppleProofTests(unittest.TestCase):
             if "diff" in args and "--no-renames" in args and "-z" in args:
                 return self.deltas.get(args[-2], b"ios/work.swift\0")
         if args[:6] == ("gh", "api", "--hostname", "github.com", "--method", "GET"):
+            if args[6] == f"/repos/{proof.REPO}/pulls/17":
+                return json.dumps(self.live_pr).encode()
             prefix = f"/repos/{proof.REPO}/commits/"
             if args[6] == prefix + HEAD + "/statuses?per_page=100":
                 return json.dumps(self.statuses).encode()
@@ -58,7 +60,7 @@ class AppleProofTests(unittest.TestCase):
                 return json.dumps(self.prs).encode()
         raise AssertionError("unexpected command")
 
-    def expect(self, route="hosted", lane="ios", error=None):
+    def expect(self, route="hosted", lane="ios", error=None, diagnostic=""):
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(proof.os.environ, self.env, clear=True), \
                 patch("builtins.open", mock_open(read_data=json.dumps(self.event))), \
@@ -66,7 +68,7 @@ class AppleProofTests(unittest.TestCase):
                 redirect_stdout(out), redirect_stderr(err):
             proof.main(["--lane", lane])
         self.assertEqual(out.getvalue(), f"route={route}\n")
-        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.getvalue(), diagnostic)
 
     def push(self):
         self.env["GITHUB_EVENT_NAME"] = "push"
@@ -129,6 +131,86 @@ class AppleProofTests(unittest.TestCase):
         self.expect("studio")
         self.parents = [MERGE, BASE, TREE]
         self.expect()
+
+    def stale_event(self):
+        self.pr["number"] = 17
+        self.live_pr = dict(self.pr)
+        self.event.update(action="synchronize", number=17)
+        self.pr["merge_commit_sha"] = "e" * 40
+
+    def test_synchronize_reconciles_stale_merge_using_fixed_repo(self):
+        self.stale_event()
+        self.pr["url"] = "https://example.invalid/ignored"
+        self.expect("studio")
+        self.assertEqual([cmd[-1] for cmd in self.commands if cmd[0] == "gh"], [
+            f"/repos/{proof.REPO}/pulls/17", f"/repos/{proof.REPO}/commits/{HEAD}/statuses?per_page=100"
+        ])
+        self.tree = BASE
+        self.expect()
+        self.tree = TREE
+        self.status["state"] = "failure"
+        self.expect()
+
+    def test_synchronize_rejects_changed_or_unavailable_live_pr(self):
+        self.stale_event()
+        original = self.live_pr
+        for change in ({"number": 18}, {"state": "closed"}, {"user": {"id": OWNER + 1}},
+                       {"merge_commit_sha": None}, {"merge_commit_sha": HEAD},
+                       {"base": dict(self.pr["base"], sha=TREE)},
+                       {"base": dict(self.pr["base"], ref="other")},
+                       {"head": dict(self.pr["head"], sha=TREE)},
+                       {"head": dict(self.pr["head"], repo=dict(REPO, id=42))}):
+            with self.subTest(change=change):
+                self.live_pr = dict(original, **change)
+                self.expect()
+        self.live_pr = []
+        self.expect()
+        self.assertFalse(any("statuses?" in cmd[-1] for cmd in self.commands))
+
+    def test_synchronize_never_uses_live_pr_to_override_invalid_event(self):
+        self.stale_event()
+        for update in ({"number": True}, {"number": "17"}, {"number": 18}, {"action": "opened"},
+                       {"pull_request": dict(self.pr, merge_commit_sha="invalid")},
+                       {"pull_request": dict(self.pr, user={"id": OWNER + 1})},
+                       {"pull_request": dict(self.pr, head=dict(self.pr["head"], sha=BASE))}):
+            with patch.dict(self.event, update):
+                self.expect()
+        self.parents = [MERGE, HEAD, BASE]
+        self.expect()
+        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
+
+    def test_actions_only_emits_fixed_diagnostics(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        self.stale_event()
+        self.expect("studio", diagnostic="Apple CI: refreshed-pr-match\n")
+        with patch.object(proof, "live_pr_matches", side_effect=OSError("private diagnostic")):
+            self.expect(diagnostic="Apple CI: pr-refresh-error\n")
+        self.live_pr["state"] = "closed"
+        self.expect(diagnostic="Apple CI: pr-refresh-mismatch\n")
+        self.pr["merge_commit_sha"] = MERGE
+        with patch.object(proof, "api", side_effect=ValueError("private diagnostic")):
+            self.expect(diagnostic="Apple CI: status-query-error\n")
+        self.statuses = []
+        self.expect(diagnostic="Apple CI: no-matching-status\n")
+        self.expect(error=OSError("private diagnostic"), diagnostic="Apple CI: verification-error\n")
+
+    def test_push_checks_real_merge_and_never_refreshes_an_event_pr(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        self.push()
+        with patch.object(proof, "live_pr_matches") as refresh:
+            self.expect("studio")
+            self.prs[0]["merge_commit_sha"] = HEAD
+            self.expect(diagnostic="Apple CI: no-matching-merged-pr\n")
+            with patch.object(proof, "api", side_effect=OSError("private diagnostic")):
+                self.expect(diagnostic="Apple CI: merged-pr-query-error\n")
+            refresh.assert_not_called()
+
+    def test_verified_event_cannot_bypass_protected_paths(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        self.stale_event()
+        self.deltas[f"{BASE}..{MERGE}"] = b"scripts/ci-apple-proof.py\0"
+        self.expect(diagnostic="Apple CI: protected-path\n")
+        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
 
     def test_snapshot_baselines_and_full_harness_need_hosted_full_only(self):
         self.statuses.append(dict(self.status, context="Studio Apple / full",

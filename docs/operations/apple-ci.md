@@ -41,6 +41,13 @@ python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPI
 
 确认状态已发布再开 PR。GitHub 在每个 Apple 任务启动前读取一次记录。
 已打开的 PR 推送新提交会立即触发 GitHub，迟到的记录不会取消在途任务。
+更新已有 PR 时，先在独立的同仓库 `codex/` 分支验证，确认状态后再将原分支快进到同一提交。
+若更新事件中的临时合并提交与实际检出值冲突，校验器仅向本仓库读取一次该 PR。
+当前 PR 必须仍然打开，且作者、仓库、目标分支、双亲与合并提交全部吻合，才能继续核验证据。
+如有回退，可查看 `apple-route / verify` 步骤日志中的 `Apple CI` 原因码。
+`pr-refresh-mismatch` 表示实时复核不符，`status-query-error` 表示无法读取提交状态，
+`no-matching-status` 表示没有可复用的成功记录。日志不包含事件正文或接口返回值。
+
 普通双亲合并到 main 后，只有实际合并内容和原 PR 对得上才复用。主线前移、
 squash、rebase、证据超过七天、后续失败、验证脚本或工作流变化都会回到托管测试。
 记录绑定的 Xcode 和模拟器策略更新时须同步升级版本摘要并重新验证。
