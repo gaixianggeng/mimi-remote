@@ -854,8 +854,9 @@ unless triggers(main, main_path) == {"push" => {"branches" => ["main"]}}
 end
 main_scope = main.fetch("jobs").fetch("scope")
 assert_no_if_or_continue_on_error(main_scope, "Main CI scope")
-unless main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
-       main_scope.dig("steps", 1) == {"id" => "scope", "run" => "python3 -I -B scripts/ci-main.py"}
+unless main_scope["permissions"] == {"contents" => "read", "actions" => "read", "statuses" => "read", "pull-requests" => "read"} &&
+       main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
+       main_scope.dig("steps", 1) == {"id" => "scope", "env" => {"GH_TOKEN" => "${{ github.token }}"}, "run" => "python3 -I -B scripts/ci-main.py"}
   check_fail("Main CI 必须核对合并双亲、树和 PR 结果。")
 end
 expected_calls.each do |job_id, workflow_path|

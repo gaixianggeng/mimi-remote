@@ -60,6 +60,28 @@ class MainChecks(unittest.TestCase):
                 patch.object(subprocess, "check_output", return_value=paths):
             return ci["plan"](self.event, MERGE)[:2]
 
+    def test_transient_query_and_empty_result(self):
+        path = f"commits/{MERGE}/pulls"
+        with patch.object(scope["time"], "sleep") as sleep, patch.object(
+                subprocess, "check_output", side_effect=[OSError(), b"[]", b"[{}]"]) as query:
+            self.assertEqual(ci["api"](path), [{}])
+            self.assertEqual([args[0][0] for args in sleep.call_args_list], [1, 3])
+            self.assertEqual(query.call_args.args[0], [
+                "gh", "api", "--hostname", "github.com", "--method", "GET",
+                f"/repos/{proof.REPO}/{path}"])
+
+    def test_query_exhaustion_redacts_and_runs_checks(self):
+        with patch.object(scope["time"], "sleep"), patch.object(
+                subprocess, "check_output", side_effect=OSError("private detail")) as query:
+            with self.assertRaisesRegex(ci["QueryError"], "^pulls-query-error$"):
+                ci["api"](f"commits/{MERGE}/pulls")
+            self.assertEqual(query.call_count, 3)
+
+        def unavailable(path):
+            raise ci["QueryError"]("pulls-query-error")
+
+        self.assertEqual(self.plan(api=unavailable), (self.all, set()))
+
     def test_exact_merge_and_partial_scope(self):
         self.assertEqual(self.plan(), (self.all, self.all))
         self.assertEqual(self.plan(affected={"ios"}), ({"protocol", "ios"}, {"protocol", "ios"}))

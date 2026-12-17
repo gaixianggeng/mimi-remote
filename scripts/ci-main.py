@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 spec = importlib.util.spec_from_file_location("proof", Path(__file__).with_name("ci-apple-proof.py"))
 proof = importlib.util.module_from_spec(spec)
@@ -37,11 +38,32 @@ GO_STEPS = {
 }
 
 
+class QueryError(ValueError):
+    pass
+
+
 def api(path):
-    # Public metadata only. No token, event-supplied URLs or redirects.
-    data = proof.output("curl", "-qfsS", "--max-time", "10", "--proto", "=https",
-                        f"https://api.github.com/repos/{proof.REPO}/{path}")
-    return json.loads(data)
+    # Fixed host and repository. Never log a response, URL or exception text.
+    kind = path.split("?")[0].split("/")[-1]
+    if kind not in ("pulls", "runs", "jobs", "statuses"):
+        kind = "merge"
+    for delay in (0, 1, 3):
+        if delay:
+            print(f"Main CI · retry {kind} · {reason}")
+            time.sleep(delay)
+        try:
+            raw = subprocess.check_output(
+                ["gh", "api", "--hostname", "github.com", "--method", "GET",
+                 f"/repos/{proof.REPO}/{path}"],
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+            data = json.loads(raw)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            reason = "query-error"
+            continue
+        if data and (kind != "runs" or data.get("workflow_runs")) and (kind != "jobs" or data.get("jobs")):
+            return data
+        reason = "empty-response"
+    raise QueryError(f"{kind}-{reason}")
 
 
 def require(condition):
@@ -50,9 +72,12 @@ def require(condition):
 
 
 def evidence(repo, commit, base, head, tree):
-    pr, = [pr for pr in api(f"commits/{commit}/pulls")
+    matches = [pr for pr in api(f"commits/{commit}/pulls")
            if pr["state"] == "closed" and pr["merged_at"] and pr["merge_commit_sha"] == commit
            and pr["head"]["ref"].startswith("codex/") and proof.owner_pr(pr, repo, head)]
+    if len(matches) != 1:
+        raise QueryError("merged-pr-mismatch")
+    pr, = matches
     number = pr["number"]
     require(type(number) is int and number > 0)
     # A later failed, cancelled or pending run must supersede an older success.
@@ -149,10 +174,12 @@ def plan(event, commit):
         try:
             reused, run_id = reuse(event, commit, *parents, tree, required)
             return required, reused, f"PR Gate run {run_id}"
+        except QueryError as error:
+            return required, set(), str(error)
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
             # No API response, malformed data or mismatched evidence: test normally.
-            pass
-    return required, set(), "no matching PR Gate"
+            return required, set(), "PR evidence mismatch"
+    return required, set(), "not a single merge"
 
 
 def main():
