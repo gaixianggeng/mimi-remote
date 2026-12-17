@@ -105,13 +105,97 @@ def hosted(sha):
     if matching:
         require(any(r["conclusion"] == "success" for r in matching), "inspect manual release first")
         return sha
-    return next((r["head_sha"] for r in runs if r["conclusion"] == "success"), None)
+    previous = next((r["head_sha"] for r in runs if r["conclusion"] == "success"), None)
+    return published_base(sha, previous, releases)
+
+
+def manual_upload(run, sha):
+    # A successful workflow_dispatch may have only run the simulator tests.
+    run_id = run["id"]
+    require(type(run_id) is int and run_id > 0, "bad release run")
+    url = f"https://api.github.com/repos/{PROJECT}/actions/runs/{run_id}/jobs?filter=all&per_page=100"
+    page = 1
+    while True:
+        jobs = json.loads(read("/usr/bin/curl", "-qfsS", "--max-time", "30", "--retry", "2",
+                               f"{url}&page={page}"))["jobs"]
+        for job in jobs:
+            if (job["run_id"] == run_id and job["head_sha"] == sha and job["name"] == "app-store-release"
+                    and any(step["name"] == "Archive, audit, upload, and distribute build"
+                            and step["conclusion"] == "success" for step in job.get("steps", []))):
+                return True
+        if len(jobs) < 100:
+            return False
+        page += 1
 
 
 def receipt(state):
     value = (state / "accepted").read_text().strip()
     require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2} [0-9]+", value), "bad receipt")
     return value.split()
+
+
+def published_base(sha, previous, releases=()):
+    # A plan, a failed test and an accepted-but-unverified upload are not releases.
+    if (RUNS / sha / "verified").is_file():
+        return sha
+    candidates = set()
+    for state in RUNS.iterdir():
+        if (state / "verified").is_file():
+            require(re.fullmatch("[a-f0-9]{40}", state.name), "invalid release directory")
+            receipt(state)
+            candidates.add(state.name)
+    if previous:
+        candidates.add(previous)
+    manual = {}
+    for run in releases:
+        if (run.get("head_branch") == "main" and run.get("event") == "workflow_dispatch"
+                and run.get("path") == ".github/workflows/ios-ci.yml"
+                and (run.get("head_repository") or {}).get("full_name") == PROJECT):
+            manual.setdefault(run["head_sha"], []).append(run)
+    if not candidates and not manual:
+        return None
+    for commit in git("rev-list", "--first-parent", sha).splitlines():
+        if commit in candidates or any(manual_upload(run, commit) for run in manual.get(commit, [])):
+            return commit
+    require(not candidates, "published build not in main history")
+    return None
+
+
+def ios_input(path):
+    # Archive inputs from MimiRemote/project.yml. Some documents outside ios/
+    # ship in the app. Conversely, Catalyst icons and StoreKit fixtures do not.
+    if path in {
+        "docs/privacy-policy.md", "docs/terms-of-use.md", "docs/support.md",
+        "LICENSE", "THIRD_PARTY_NOTICES.md", "scripts/build-tailcat-mobile.sh",
+        "experiments/tailcat/go.mod", "experiments/tailcat/go.sum",
+    }:
+        return True
+    if path.startswith(("experiments/tailcat/mobile/tailcatmobile/", "experiments/tailcat/internal/tunnel/",
+                        "experiments/tailcat/internal/privatefile/")):
+        return (not path.endswith(("_test.go", "_windows.go", "_linux.go", ".md"))
+                and "/testdata/" not in path and not path.endswith("/privatefile/acl_other.go"))
+    if not path.startswith("ios/MimiRemote/"):
+        return False
+    name = path[len("ios/MimiRemote/"):]
+    if "/.claude/" in name or name.endswith((".md", ".markdown")):
+        return False
+    if name.startswith(("Sources/", "WidgetExtension/", "NotificationServiceExtension/")):
+        return True
+    if name.startswith("Resources/Assets.xcassets/"):
+        return not name.startswith("Resources/Assets.xcassets/AppIconMac.appiconset/")
+    return name in {
+        "Resources/Info.plist", "Resources/Localizable.xcstrings", "Resources/MimiRemote.entitlements",
+        "Resources/PrivacyInfo.xcprivacy", "project.yml", "MimiRemote.xcodeproj/project.pbxproj",
+        "MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        "MimiRemote.xcodeproj/xcshareddata/xcschemes/MimiRemote.xcscheme",
+    } or (name.startswith("Resources/") and name.endswith(".lproj/InfoPlist.strings"))
+
+
+def ios_changed(base, sha):
+    # Compare the trees, not commit messages. Include deletions and both ends of moves.
+    paths = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames",
+                "-z", base, sha, "--")
+    return any(ios_input(path) for path in paths.split("\0") if path)
 
 
 def decision(sha, previous):
@@ -126,20 +210,19 @@ def decision(sha, previous):
         receipt(state)
         require((state / "notes").is_file(), "missing release notes")
         return "resume"
-    return "skip" if previous == sha else "upload"
+    if previous == sha:
+        return "skip"
+    if previous and not ios_changed(previous, sha):
+        event(f"unchanged iOS inputs since {previous}")
+        return "skip"
+    return "upload"
 
 
-def notes(sha, previous):
-    candidates = [p.name for p in RUNS.iterdir() if (p / "verified").exists()]
-    if previous:
-        candidates.append(previous)
+def notes(sha, base):
     args = ["ruby", "scripts/generate-nightly-what-to-test.rb", "--head-sha", sha,
             "--date", time.strftime("%Y-%m-%d")]
-    if candidates:
-        history = git("rev-list", "--first-parent", sha).splitlines()
-        base = next((s for s in history if s in candidates), None)
-        if base:
-            args.extend(["--base-sha", base])
+    if base:
+        args.extend(["--base-sha", base])
     value = read(*args)
     require(0 < len(value) <= 4000, "invalid release notes")
     return value
@@ -224,12 +307,12 @@ def release(state, mode):
 def run(check):
     sha = checkout()
     state = RUNS / sha
-    state.mkdir(exist_ok=True)
     previous = hosted(sha)
     mode = decision(sha, previous)
     event(f"{sha} plan={mode}")
     if mode == "skip":
         return
+    state.mkdir(exist_ok=True)
     release(state, "check")
     if check:
         return
@@ -238,7 +321,8 @@ def run(check):
         with (CI / "trial.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             regressions(state)
-    require(decision(sha, hosted(sha)) == mode, "release state changed")
+    latest = hosted(sha)
+    require(latest == previous and decision(sha, latest) == mode, "release state changed")
     trusted(sha)
     release(state, mode)
 
