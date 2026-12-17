@@ -1,15 +1,52 @@
 """Offline checks. Never invoke a real signer or external API."""
 import importlib.util
+import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 spec = importlib.util.spec_from_file_location("nightly", Path(__file__).with_name("ios_testflight_nightly.py"))
 nightly = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nightly)
 HEAD = "a" * 40
 OLD = "b" * 40
+
+
+class ReleasePlanTest(unittest.TestCase):
+    def test_release_only_english_smoke(self):
+        trial = runpy.run_path(str(Path(__file__).with_name("ci-apple-trial.py")))
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        with patch.dict(trial["workflow"].__globals__, WORKFLOWS=workflows):
+            jobs = nightly.release_jobs(trial)
+            self.assertNotIn("english", [j[0] for j in trial["ios_jobs"]()])
+            trial["extract_step"] = Mock(return_value="true")
+            with self.assertRaisesRegex(RuntimeError, "release smoke"):
+                nightly.release_jobs(trial)
+        self.assertEqual([j[0] for j in jobs], ["preflight", "localization", "core", "english", "image"])
+        self.assertEqual(jobs[3][2], "bash ./scripts/test-ios-localization-smoke.sh")
+
+    def test_failed_english_stops_before_signing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results").mkdir()
+            trial = {"configure": Mock(return_value={}), "execute": Mock(side_effect=[0, 1]),
+                     "counts": Mock(return_value=[])}
+            jobs = [("core", 60, "suite"), ("english", 60, "smoke"), ("image", 60, "ui")]
+            with patch.object(nightly, "CI", root), patch.object(nightly, "RUNS", root), \
+                    patch.object(nightly, "checkout", return_value=HEAD), \
+                    patch.object(nightly, "hosted", return_value=None), \
+                    patch.object(nightly, "notes", return_value="internal"), \
+                    patch.object(nightly, "release") as release, patch.object(nightly, "event"), \
+                    patch.object(nightly, "release_jobs", return_value=jobs), \
+                    patch.object(runpy, "run_path", return_value=trial):
+                with self.assertRaisesRegex(RuntimeError, "failed english"):
+                    nightly.run(False)
+            release.assert_called_once_with(root / HEAD, "check")
+            self.assertEqual(trial["execute"].call_args_list[-1], call("smoke", 60, "core"))
+            stages = json.loads((root / HEAD / "summary.json").read_text())["stages"]
+            self.assertEqual([(s["name"], s["exit"]) for s in stages], [("core", 0), ("english", 1)])
 
 
 class StudioTest(unittest.TestCase):

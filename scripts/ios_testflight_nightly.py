@@ -152,10 +152,19 @@ def save(state, data):
     tmp.replace(state / "summary.json")
 
 
-def regressions(state):
-    trial = runpy.run_path("scripts/ci-apple-trial.py")
+def release_jobs(trial):
     jobs = trial["ios_jobs"]()
     require([j[0] for j in jobs] == ["preflight", "localization", "core", "image"], "incomplete plan")
+    smoke = trial["extract_step"](trial["workflow"]("ios-ci.yml"), "conversation-regressions",
+                                  "Run English localization smoke")
+    require(smoke.strip() == "bash ./scripts/test-ios-localization-smoke.sh", "unexpected release smoke")
+    # Keep the warmed core simulator and its build products for this release-only test.
+    return jobs[:3] + [("english", 600, smoke)] + jobs[3:]
+
+
+def regressions(state):
+    trial = runpy.run_path("scripts/ci-apple-trial.py")
+    jobs = release_jobs(trial)
     out = Path(tempfile.mkdtemp(prefix="nightly-", dir=CI / "results"))
     saved = dict(os.environ)
     try:
@@ -167,7 +176,9 @@ def regressions(state):
         for name, timeout, command in jobs:
             event(f"test {name}")
             start = time.monotonic()
-            code = trial["execute"](command, timeout, name)
+            # The trial uses the core GUI handoff for simulator tests. The smoke
+            # script runs its own XCTest selection and does not replace the core results.
+            code = trial["execute"](command, timeout, "core" if name == "english" else name)
             stage = {"name": name, "exit": code, "seconds": round(time.monotonic() - start, 1)}
             report["stages"].append(stage)
             save(state, report)
