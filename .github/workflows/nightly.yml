@@ -1,11 +1,14 @@
 name: Nightly Internal TestFlight
 
 on:
-  schedule:
-    # 每天北京时间 02:30 运行一次；GitHub cron 使用 UTC。
-    - cron: "30 18 * * *"
+  # Studio owns the daily schedule. This manual fallback requires stopping it first.
   workflow_dispatch:
     inputs:
+      studio_paused:
+        description: "已确认 Studio 定时任务停止，且此提交没有已上传或待确认的构建"
+        type: boolean
+        required: true
+        default: false
       force_publish:
         description: "忽略同一 commit 的成功记录并重新上传 Internal TestFlight"
         required: true
@@ -42,8 +45,11 @@ jobs:
       # 只会由下游 reusable workflow 在同样的边界校验后读取。
       - name: Trust gate before deduplication API
         shell: bash
+        env:
+          STUDIO_PAUSED: ${{ inputs.studio_paused }}
         run: |
           set -euo pipefail
+          [[ "$STUDIO_PAUSED" == "true" ]] || { echo "请先暂停 Studio 并核对上传记录。" >&2; exit 1; }
           [[ "$GITHUB_REPOSITORY" == "gaixianggeng/mimi-remote" ]] \
             || { echo "Nightly 只允许在官方仓库运行。" >&2; exit 1; }
           [[ "$GITHUB_REF" == "refs/heads/main" ]] \

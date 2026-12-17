@@ -56,7 +56,7 @@ squash、rebase、证据超过七天、后续失败、验证脚本或工作流�
 
 `PR Gate` 仍是必需检查。iOS 核心与图片 UI 必须一起成功，Mac App、Darwin Go 和
 按路径触发的完整 XCTest 各自核验。Linux Tailcat、Windows、仓库安全和其他适用检查照常运行。
-手动触发、定时验证和签名发布始终走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
+[Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 GitHub 验证和正式发布仍走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
 Studio 对已有快照只读比对，不重录。改动快照基线、完整测试入口或测试清点脚本时，
 完整 XCTest 保留在托管 macOS 26 上运行并归档，其余符合条件的任务仍可复用。
 Studio 发现差异时不发布成功证据。需要重录时使用托管完整 XCTest 生成的失败快照。

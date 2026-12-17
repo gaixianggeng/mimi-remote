@@ -63,6 +63,18 @@ def match_full(paths, patterns):
     return False
 
 
+def ios_jobs():
+    ios = workflow("ios-ci.yml")
+    core = "conversation-regressions"
+    return [
+        ("preflight", 900, extract_step(ios, core, "Run iOS preflight checks in parallel")),
+        ("localization", 300, extract_step(ios, core, "Check iOS localization")),
+        ("core", 2100, 'bash scripts/test-conversation-regressions.sh --ios-only --result-dir "$RUNNER_TEMP/core"'),
+        ("image", 1500, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
+            ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
+    ]
+
+
 def plan(base, head):
     scope = dict(line.split("=", 1) for line in read(
         "bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", head,
@@ -76,15 +88,7 @@ def plan(base, head):
     if scope["darwin_go"] == "true":
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["ios"] == "true":
-        ios = workflow("ios-ci.yml")
-        core = "conversation-regressions"
-        jobs.extend([
-            ("preflight", 900, extract_step(ios, core, "Run iOS preflight checks in parallel")),
-            ("localization", 300, extract_step(ios, core, "Check iOS localization")),
-            ("core", 2100, 'bash scripts/test-conversation-regressions.sh --ios-only --result-dir "$RUNNER_TEMP/core"'),
-            ("image", 1500, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
-                ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
-        ])
+        jobs.extend(ios_jobs())
     if scope["macos"] == "true":
         jobs.append(("mac", 900, "bash scripts/test-macos-app.sh"))
     hosted_full = match_full(paths, [

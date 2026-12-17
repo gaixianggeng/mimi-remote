@@ -47,6 +47,8 @@ def app_store_connect_token
 end
 
 class AscClient
+  class MissingBuild < StandardError; end
+
   def initialize(&token_provider)
     @token_provider = token_provider
   end
@@ -83,11 +85,58 @@ class AscClient
     status = response.code.to_i
     return {} if response.body.to_s.empty? && (status.between?(200, 299) || allowed_statuses.include?(status))
 
-    parsed = JSON.parse(response.body)
-    return parsed if status.between?(200, 299) || allowed_statuses.include?(status)
-
-    abort_release("#{method} #{path} 返回 HTTP #{status}：#{JSON.pretty_generate(parsed)}")
+    return JSON.parse(response.body) if status.between?(200, 299) || allowed_statuses.include?(status)
+    if status == 404 && method == "POST" && path.end_with?("/relationships/builds")
+      raise MissingBuild
+    end
+    abort_release("#{method} 请求返回 HTTP #{status}")
   end
+end
+
+# Keep the API origin and resource fixed when following Apple's page cursor.
+def find_resource(client, path, id)
+  query = { "limit" => "200" }
+  seen = {}
+  loop do
+    page = client.get(path, query)
+    item = page.fetch("data").find { |entry| entry.fetch("id") == id }
+    return item if item
+    link = page.dig("links", "next")
+    return nil unless link
+    uri = URI.parse(link)
+    abort_release("分页地址无效") unless uri.is_a?(URI::HTTPS) && uri.host == "api.appstoreconnect.apple.com" &&
+      uri.path == path && uri.query && !seen[link]
+    seen[link] = true
+    query = URI.decode_www_form(uri.query).to_h
+  end
+end
+
+def internal_group(client, app_id, group_id)
+  group = find_resource(client, "/v1/apps/#{app_id}/betaGroups", group_id)
+  abort_release("目标组不属于当前应用") unless group
+  abort_release("目标组不是内部测试组") unless group.dig("attributes", "isInternalGroup") == true
+  group
+end
+
+def distribute(client, group, build_id, pause: -> { sleep 20 })
+  group_id = group.fetch("id")
+  builds = "/v1/betaGroups/#{group_id}/builds"
+  posted = false
+  10.times do |attempt|
+    pause.call unless attempt.zero?
+    # Re-read even after 404. A successful POST must never be repeated.
+    return if find_resource(client, builds, build_id)
+    next if posted || group.dig("attributes", "hasAccessToAllBuilds") == true
+    begin
+      client.post("/v1/betaGroups/#{group_id}/relationships/builds", {
+        data: [{ type: "builds", id: build_id }]
+      })
+      posted = true
+    rescue AscClient::MissingBuild
+      warn "内测组关联返回 HTTP 404，等待 Apple 同步后复核"
+    end
+  end
+  abort_release("无法回读内测组中的构建，请恢复分发") unless find_resource(client, builds, build_id)
 end
 
 def command_output(*args)
@@ -111,6 +160,8 @@ def ipa_metadata(ipa)
   end
 end
 
+return unless $PROGRAM_NAME == __FILE__
+
 expected_bundle_id = required_env("IOS_BUNDLE_ID")
 group_id = required_env("TESTFLIGHT_BETA_GROUP_ID")
 whats_new = required_env("TESTFLIGHT_WHATS_NEW")
@@ -131,6 +182,7 @@ abort_release("Bundle ID 不匹配：#{metadata[:bundle_id]}") unless metadata[:
 client = AscClient.new { app_store_connect_token }
 app = client.get("/v1/apps", { "filter[bundleId]" => expected_bundle_id, "limit" => "1" }).fetch("data").first
 abort_release("App Store Connect 中找不到 #{expected_bundle_id}") unless app
+group = internal_group(client, app.fetch("id"), group_id)
 
 # 等待 Apple 完成处理；上传和处理速度不可控，但不会重复归档或重复上传。
 deadline = Time.now + 1_800
@@ -176,17 +228,7 @@ else
   })
 end
 
-group = client.get("/v1/betaGroups/#{group_id}").fetch("data")
-abort_release("目标组不是内部测试组") unless group.dig("attributes", "isInternalGroup") == true
-group_builds = client.get("/v1/betaGroups/#{group_id}/builds", { "limit" => "200" }).fetch("data")
-unless group_builds.any? { |item| item.fetch("id") == build_id }
-  client.post("/v1/betaGroups/#{group_id}/relationships/builds", {
-    data: [{ type: "builds", id: build_id }]
-  })
-end
-
-verified = client.get("/v1/betaGroups/#{group_id}/builds", { "limit" => "200" }).fetch("data")
-abort_release("构建未成功关联内测组") unless verified.any? { |item| item.fetch("id") == build_id }
+distribute(client, group, build_id)
 
 # 发布成功不能只看组关联。继续回读测试员和 What to Test，避免产生“组里没有人”
 # 或测试说明写入失败但脚本仍报成功的半完成状态。
@@ -200,4 +242,4 @@ actual_whats_new = localization&.dig("attributes", "whatsNew").to_s
 abort_release("What to Test 回读不一致") unless actual_whats_new == whats_new
 
 puts "Mimi TestFlight 内测发布成功：#{metadata[:version]} (#{metadata[:build]}) " \
-     "build=#{build_id} group=#{group.dig('attributes', 'name')} testers=#{tester_count} whatsNew=verified"
+     "internalGroup=verified testers=#{tester_count} whatsNew=verified"
