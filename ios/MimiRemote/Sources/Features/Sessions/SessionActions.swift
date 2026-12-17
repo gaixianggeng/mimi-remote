@@ -581,12 +581,14 @@ private struct SessionActionSheetsModifier: ViewModifier {
 
 /// 长按上下文菜单抬升预览卡的视觉规格。
 ///
-/// 列表行本身使用透明底，系统默认抬升只能沿文字边缘投影；通过不透明高对比卡片
-/// 与明确圆角、描边及层次阴影，让「全部」与单项目页的长按选中行在压暗遮罩里清晰可辨。
+/// 列表行本身使用透明底，系统默认抬升只能沿文字边缘投影；通过填满 `preview:` 边界的
+/// 不透明高对比圆角卡片，让系统 `UIContextMenuInteraction` 自动投射完整立体的原生抬升阴影，
+/// 不在 `preview:` 外层额外套 `.shadow`（避免预览窗内部留白或被圆角裁断）。
 struct SessionRowContextMenuPreviewStyle: Equatable {
     static let cornerRadius: CGFloat = 16
-    static let horizontalPadding: CGFloat = 6
-    static let verticalPadding: CGFloat = 6
+    static let horizontalPadding: CGFloat = 16
+    static let verticalPadding: CGFloat = 14
+    static let minHeight: CGFloat = 56
     static let horizontalWindowInset: CGFloat = 32
     static let minPreviewWidth: CGFloat = 280
     static let maxPreviewWidth: CGFloat = 420
@@ -595,12 +597,12 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
     let backgroundColor: Color
     let borderColor: Color
     let borderWidth: CGFloat
-    let keyShadowColor: Color
-    let keyShadowRadius: CGFloat
-    let keyShadowYOffset: CGFloat
-    let ambientShadowColor: Color
-    let ambientShadowRadius: CGFloat
-    let ambientShadowYOffset: CGFloat
+    let primaryTextColor: Color
+    let secondaryTextColor: Color
+    let tertiaryTextColor: Color
+    let unreadAccentColor: Color
+    let warningColor: Color
+    let dangerColor: Color
 
     static func resolve(colorScheme: ColorScheme) -> Self {
         switch colorScheme {
@@ -609,12 +611,12 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
                 backgroundColor: Color(red: 43.0 / 255.0, green: 40.0 / 255.0, blue: 50.0 / 255.0),
                 borderColor: Color.white.opacity(0.14),
                 borderWidth: 1,
-                keyShadowColor: Color.black.opacity(0.32),
-                keyShadowRadius: 5,
-                keyShadowYOffset: 2,
-                ambientShadowColor: Color.black.opacity(0.55),
-                ambientShadowRadius: 22,
-                ambientShadowYOffset: 12
+                primaryTextColor: Color(red: 243.0 / 255.0, green: 241.0 / 255.0, blue: 246.0 / 255.0),
+                secondaryTextColor: Color(red: 174.0 / 255.0, green: 168.0 / 255.0, blue: 182.0 / 255.0),
+                tertiaryTextColor: Color(red: 132.0 / 255.0, green: 126.0 / 255.0, blue: 142.0 / 255.0),
+                unreadAccentColor: Color(red: 106.0 / 255.0, green: 168.0 / 255.0, blue: 255.0 / 255.0),
+                warningColor: Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0),
+                dangerColor: Color(red: 248.0 / 255.0, green: 113.0 / 255.0, blue: 113.0 / 255.0)
             )
         case .light:
             fallthrough
@@ -623,12 +625,12 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
                 backgroundColor: Color.white,
                 borderColor: Color.black.opacity(0.10),
                 borderWidth: 1,
-                keyShadowColor: Color.black.opacity(0.10),
-                keyShadowRadius: 4,
-                keyShadowYOffset: 2,
-                ambientShadowColor: Color.black.opacity(0.24),
-                ambientShadowRadius: 18,
-                ambientShadowYOffset: 10
+                primaryTextColor: Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0),
+                secondaryTextColor: Color(red: 102.0 / 255.0, green: 98.0 / 255.0, blue: 109.0 / 255.0),
+                tertiaryTextColor: Color(red: 142.0 / 255.0, green: 138.0 / 255.0, blue: 150.0 / 255.0),
+                unreadAccentColor: Color(red: 0.0 / 255.0, green: 122.0 / 255.0, blue: 255.0 / 255.0),
+                warningColor: Color(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0),
+                dangerColor: Color(red: 184.0 / 255.0, green: 33.0 / 255.0, blue: 31.0 / 255.0)
             )
         }
     }
@@ -653,43 +655,196 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
 
 /// 长按上下文菜单触发时按需构建的抬升预览卡。
 ///
-/// 仅在 `.contextMenu` 的 `preview` 闭包内实例化，避免给每条滚动列表行增加环境订阅或布局开销。
-private struct SessionRowContextMenuPreviewCard<RowContent: View>: View {
+/// 不透传 `ViewModifier.Content`（在 `.contextMenu` 独立 `UIHostingController` 中会退化为 0 高度空视图），
+/// 改为直接根据 `SessionRowActionState` 渲染真实的会话标题、运行时图标、未读/置顶标记与项目/状态信息，
+/// 且仅在长按预览闭包内读取轻量值类型环境键，零列表滚动开销。
+struct SessionRowContextMenuPreviewCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
 
-    let content: RowContent
+    let state: SessionRowActionState
+    var previewWidth: CGFloat? = nil
+    var currentDate: () -> Date = Date.init
 
-    init(@ViewBuilder content: () -> RowContent) {
-        self.content = content()
+    static func displayedTitle(for session: AgentSession) -> String {
+        SessionListPresentation.titleDisplayText(for: session)
+    }
+
+    static func displayedSubtitle(for session: AgentSession) -> String? {
+        let project = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty {
+            return project
+        }
+        let directory = SessionListPresentation.directoryDisplayText(for: session)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return directory.isEmpty ? nil : directory
     }
 
     var body: some View {
         let style = SessionRowContextMenuPreviewStyle.resolve(colorScheme: colorScheme)
         let shape = RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
+        let title = Self.displayedTitle(for: state.session)
+        let subtitle = Self.displayedSubtitle(for: state.session)
+        let displayStatus = state.session.displayStatus(foregroundActivity: nil)
+        let showsStatus = shouldShowStatus(displayStatus)
+        let timestamp = timestampText
+        let cardWidth = previewWidth ?? SessionRowContextMenuPreviewStyle.currentWindowPreviewWidth()
 
-        content
-            .allowsHitTesting(false)
-            .padding(.horizontal, SessionRowContextMenuPreviewStyle.horizontalPadding)
-            .padding(.vertical, SessionRowContextMenuPreviewStyle.verticalPadding)
-            .frame(width: SessionRowContextMenuPreviewStyle.currentWindowPreviewWidth(), alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(style.backgroundColor, in: shape)
-            .overlay {
-                shape.strokeBorder(style.borderColor, lineWidth: style.borderWidth)
+        HStack(alignment: .top, spacing: 10) {
+            leadingIcon(style: style)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if state.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(style.secondaryTextColor)
+                            .accessibilityHidden(true)
+                    }
+
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(style.primaryTextColor)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 8)
+
+                    if showsStatus {
+                        Text(displayStatus.title)
+                            .font(.footnote.weight(displayStatus.tone == .danger || displayStatus.tone == .warning ? .semibold : .medium))
+                            .foregroundStyle(statusColor(for: displayStatus, style: style))
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else if !timestamp.isEmpty {
+                        Text(timestamp)
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(style.tertiaryTextColor)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+
+                if let metadata = metadataLine(subtitle: subtitle, showsStatus: showsStatus, timestamp: timestamp) {
+                    Text(metadata)
+                        .font(.footnote)
+                        .foregroundStyle(style.secondaryTextColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .clipShape(shape)
-            .shadow(
-                color: style.keyShadowColor,
-                radius: style.keyShadowRadius,
-                x: 0,
-                y: style.keyShadowYOffset
-            )
-            .shadow(
-                color: style.ambientShadowColor,
-                radius: style.ambientShadowRadius,
-                x: 0,
-                y: style.ambientShadowYOffset
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, SessionRowContextMenuPreviewStyle.horizontalPadding)
+        .padding(.vertical, SessionRowContextMenuPreviewStyle.verticalPadding)
+        .frame(
+            minWidth: cardWidth,
+            idealWidth: cardWidth,
+            maxWidth: cardWidth,
+            minHeight: SessionRowContextMenuPreviewStyle.minHeight,
+            alignment: .leading
+        )
+        .fixedSize(horizontal: false, vertical: true)
+        .background(style.backgroundColor, in: shape)
+        .overlay {
+            shape.strokeBorder(style.borderColor, lineWidth: style.borderWidth)
+        }
+        .clipShape(shape)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilitySummary(title: title, subtitle: subtitle))
+    }
+
+    private func leadingIcon(style: SessionRowContextMenuPreviewStyle) -> some View {
+        VStack(spacing: 4) {
+            if let mark = SessionRuntimePresentation.listPresentation(for: state.session)?.brandMark {
+                RuntimeBrandMarkIcon(mark: mark, size: 16)
+            } else {
+                Image(systemName: "cpu")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(style.secondaryTextColor)
+                    .accessibilityHidden(true)
+            }
+
+            if state.isUnread {
+                Circle()
+                    .fill(style.unreadAccentColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: SessionIndexRowDensity.compact.stateGutterWidth, alignment: .center)
+    }
+
+    private func shouldShowStatus(_ status: AgentSessionDisplayStatus) -> Bool {
+        switch status.tone {
+        case .warning, .danger, .active:
+            return true
+        case .complete:
+            return false
+        case .neutral:
+            return status.staysVisibleInList || state.session.status != SessionStatus.history.rawValue
+        }
+    }
+
+    private func statusColor(
+        for status: AgentSessionDisplayStatus,
+        style: SessionRowContextMenuPreviewStyle
+    ) -> Color {
+        switch status.tone {
+        case .danger:
+            return style.dangerColor
+        case .warning:
+            return style.warningColor
+        case .active:
+            return style.secondaryTextColor
+        case .neutral where status.staysVisibleInList:
+            return style.primaryTextColor
+        case .complete, .neutral:
+            return style.tertiaryTextColor
+        }
+    }
+
+    private var timestampText: String {
+        SessionListPresentation.timestampText(
+            for: state.session.recencyAt ?? state.session.updatedAt ?? state.session.createdAt,
+            now: currentDate(),
+            calendar: resolvedCalendar,
+            locale: locale,
+            timeZone: timeZone
+        )
+    }
+
+    private var resolvedCalendar: Calendar {
+        var value = calendar
+        value.timeZone = timeZone
+        return value
+    }
+
+    private func metadataLine(subtitle: String?, showsStatus: Bool, timestamp: String) -> String? {
+        var parts: [String] = []
+        if let subtitle, !subtitle.isEmpty {
+            parts.append(subtitle)
+        }
+        if state.isArchived {
+            parts.append(L10n.text("ui.archived"))
+        }
+        if showsStatus, !timestamp.isEmpty {
+            parts.append(timestamp)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func accessibilitySummary(title: String, subtitle: String?) -> String {
+        if let subtitle, !subtitle.isEmpty {
+            return "\(title), \(subtitle)"
+        }
+        return title
     }
 }
 
@@ -709,9 +864,7 @@ struct SessionRowSharedActionsModifier: ViewModifier {
             .contextMenu {
                 SessionActionMenuBody(state: state, hostScope: hostScope, onAction: onAction)
             } preview: {
-                SessionRowContextMenuPreviewCard {
-                    content
-                }
+                SessionRowContextMenuPreviewCard(state: state)
             }
             // 自定义动作与上下文菜单使用同一份快照与页面共享处理器；标签始终反映当前状态，
             // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。

@@ -540,14 +540,15 @@ extension SessionArchiveReconciliationTests {
         let darkStyle = SessionRowContextMenuPreviewStyle.resolve(colorScheme: .dark)
 
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.cornerRadius, 16)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.horizontalPadding, 16)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.verticalPadding, 14)
+        XCTAssertEqual(SessionRowContextMenuPreviewStyle.minHeight, 56)
         XCTAssertNotEqual(lightStyle, darkStyle)
         XCTAssertNotEqual(lightStyle.backgroundColor, darkStyle.backgroundColor)
         XCTAssertNotEqual(lightStyle.borderColor, darkStyle.borderColor)
+        XCTAssertNotEqual(lightStyle.primaryTextColor, darkStyle.primaryTextColor)
         XCTAssertGreaterThan(lightStyle.borderWidth, 0)
         XCTAssertGreaterThan(darkStyle.borderWidth, 0)
-        XCTAssertGreaterThan(lightStyle.ambientShadowRadius, lightStyle.keyShadowRadius)
-        XCTAssertGreaterThan(darkStyle.ambientShadowRadius, darkStyle.keyShadowRadius)
-        XCTAssertGreaterThan(darkStyle.ambientShadowRadius, lightStyle.ambientShadowRadius)
 
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 260), 280)
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 320), 288)
@@ -559,6 +560,82 @@ extension SessionArchiveReconciliationTests {
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: -20), 350)
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: .nan), 350)
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: .infinity), 350)
+    }
+
+    func testContextMenuPreviewCardRendersNonEmptyContentAndPreservesSessionTitle() {
+        let session = makeSession(
+            id: "preview-card-row",
+            projectID: "mimi-remote",
+            title: "Design Review And Compact Polish",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: Date(timeIntervalSince1970: 1_785_105_600)
+        )
+        let state = SessionRowActionState(
+            session: session,
+            isPinned: true,
+            isUnread: true
+        )
+
+        XCTAssertEqual(
+            SessionRowContextMenuPreviewCard.displayedTitle(for: session),
+            "Design Review And Compact Polish"
+        )
+        XCTAssertEqual(
+            SessionRowContextMenuPreviewCard.displayedSubtitle(for: session),
+            session.project
+        )
+
+        let cardWidth: CGFloat = 361
+        let previewCard = SessionRowContextMenuPreviewCard(
+            state: state,
+            previewWidth: cardWidth,
+            currentDate: { Date(timeIntervalSince1970: 1_785_109_200) }
+        )
+
+        let childTypeNames = Mirror(reflecting: previewCard).children.map {
+            String(describing: type(of: $0.value))
+        }
+        XCTAssertFalse(
+            childTypeNames.contains { $0.contains("EnvironmentObject<") },
+            "抬升预览卡不得依赖任何 @EnvironmentObject，确保独立 UIHostingController 中安全渲染: \(childTypeNames)"
+        )
+
+        let controller = UIHostingController(rootView: previewCard)
+        let fittingSize = controller.sizeThatFits(
+            in: CGSize(width: cardWidth, height: UIView.layoutFittingCompressedSize.height)
+        )
+        XCTAssertGreaterThanOrEqual(fittingSize.width, cardWidth - 1)
+        XCTAssertGreaterThanOrEqual(
+            fittingSize.height,
+            48,
+            "长按预览卡必须渲染真实会话内容并满足最小高度，不能退化为空灰条: \(fittingSize)"
+        )
+
+        // 验证多行长标题能自然撑高，并检查深色模式同样无空条退化。
+        let longTitleSession = makeSession(
+            id: "preview-card-long",
+            projectID: "mimi-remote",
+            title: "这是一条非常长的会话标题用于验证在独立 UIHostingController 中能够正常换行显示而不会塌陷成空条",
+            status: "running",
+            source: "claude",
+            runtimeProvider: "claude",
+            updatedAt: Date(timeIntervalSince1970: 1_785_105_600)
+        )
+        let darkController = UIHostingController(
+            rootView: SessionRowContextMenuPreviewCard(
+                state: SessionRowActionState(session: longTitleSession),
+                previewWidth: cardWidth,
+                currentDate: { Date(timeIntervalSince1970: 1_785_109_200) }
+            )
+            .environment(\.colorScheme, .dark)
+        )
+        let darkFittingSize = darkController.sizeThatFits(
+            in: CGSize(width: cardWidth, height: UIView.layoutFittingCompressedSize.height)
+        )
+        XCTAssertGreaterThanOrEqual(darkFittingSize.height, fittingSize.height)
+        XCTAssertGreaterThanOrEqual(darkFittingSize.height, 64)
     }
 
     func testSharedSwipeActionsModifierDefaultsAndAllowsDisablingTrailingSwipe() {
