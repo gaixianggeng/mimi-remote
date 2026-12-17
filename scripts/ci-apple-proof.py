@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 REPO = "gaixianggeng/mimi-remote"
@@ -68,24 +69,69 @@ def owner_pr(pr, repo, head):
             and same_repo(pr["head"]["repo"]) and same_repo(pr["base"]["repo"]))
 
 
+def diagnostic(reason):
+    # Only constant reason codes. stdout is the route protocol consumed by the workflow.
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        print("Apple CI:", reason, file=sys.stderr)
+
+
+def live_pr_matches(number, repo, base, head, commit):
+    current = json.loads(output("gh", "api", "--hostname", "github.com", "--method", "GET",
+                                f"/repos/{REPO}/pulls/{number}"))
+    return (isinstance(current, dict) and current.get("number") == number
+            and current.get("state") == "open" and current.get("merge_commit_sha") == commit
+            and owner_pr(current, repo, head) and current["base"]["sha"] == base)
+
+
+def pr_matches(event, repo, base, head, commit):
+    pr = event["pull_request"]
+    if not owner_pr(pr, repo, head) or pr["base"]["sha"] != base:
+        diagnostic("pr-identity-mismatch")
+        return False
+    # The checkout and both parents must already match the Actions event.
+    reported = pr.get("merge_commit_sha")
+    if reported in (None, commit):
+        return True
+    # synchronize can carry the previous test merge. Only a fresh, exact match
+    # from the fixed repository can reconcile it. Never follow event URLs.
+    number = event.get("number")
+    if (event.get("action") != "synchronize" or type(number) is not int or number <= 0
+            or pr.get("number") != number or not isinstance(reported, str)
+            or not SHA.fullmatch(reported) or reported in (base, head)):
+        diagnostic("pr-merge-mismatch")
+        return False
+    try:
+        matches = live_pr_matches(number, repo, base, head, commit)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        diagnostic("pr-refresh-error")
+        return False
+    diagnostic("refreshed-pr-match" if matches else "pr-refresh-mismatch")
+    return matches
+
+
 def eligible(event, name, base, head, commit):
     repo = event["repository"]
     if (repo["full_name"] != REPO or os.getenv("GITHUB_REPOSITORY", REPO) != REPO
             or any(type(n) is not int or n <= 0 for n in (repo["id"], repo["owner"]["id"]))):
+        diagnostic("repository-mismatch")
         return False
     if name == "pull_request":
-        pr = event["pull_request"]
-        # The event may predate creation of the test merge. GITHUB_SHA and both
-        # parents were already checked against the actual checkout.
-        return (owner_pr(pr, repo, head) and pr["base"]["sha"] == base
-                and pr.get("merge_commit_sha") in (None, commit))
+        return pr_matches(event, repo, base, head, commit)
     if (name != "push" or event["ref"] != "refs/heads/main"
             or event["before"] != base or event["after"] != commit
             or any(event.get(flag) for flag in ("forced", "created", "deleted"))):
+        diagnostic("push-mismatch")
         return False
-    return any(pr.get("merged_at") and pr["state"] == "closed"
-               and pr["merge_commit_sha"] == commit and owner_pr(pr, repo, head)
-               for pr in api(commit, "pulls"))
+    try:
+        prs = api(commit, "pulls")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        diagnostic("merged-pr-query-error")
+        return False
+    matched = any(pr.get("merged_at") and pr["state"] == "closed"
+                  and pr["merge_commit_sha"] == commit and owner_pr(pr, repo, head) for pr in prs)
+    if not matched:
+        diagnostic("no-matching-merged-pr")
+    return matched
 
 
 def current_success(statuses, owner_id, lane, expected, now):
@@ -106,18 +152,35 @@ def current_success(statuses, owner_id, lane, expected, now):
 def can_reuse(lane):
     name = os.getenv("GITHUB_EVENT_NAME")
     if lane not in LANES or name not in ("pull_request", "push"):
+        diagnostic("unsupported-event-or-lane")
         return False
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
         event = json.load(stream)
-    commit, base, head = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+    parents = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+    if len(parents) != 3:
+        diagnostic("not-two-parent-merge")
+        return False
+    commit, base, head = parents
     if commit != os.environ["GITHUB_SHA"] or not SHA.fullmatch(commit) or base == head:
+        diagnostic("checkout-mismatch")
         return False
     tree = git("rev-parse", "--verify", "HEAD^{tree}").decode("ascii").strip()
     expected = description(base, head, tree, lane)
-    if changes_policy(base, head, commit, lane) or not eligible(event, name, base, head, commit):
+    if changes_policy(base, head, commit, lane):
+        diagnostic("protected-path")
         return False
-    return current_success(api(head, "statuses"), event["repository"]["owner"]["id"],
-                           lane, expected, datetime.now(timezone.utc))
+    if not eligible(event, name, base, head, commit):
+        return False
+    try:
+        statuses = api(head, "statuses")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        diagnostic("status-query-error")
+        return False
+    matched = current_success(statuses, event["repository"]["owner"]["id"],
+                              lane, expected, datetime.now(timezone.utc))
+    if not matched:
+        diagnostic("no-matching-status")
+    return matched
 
 
 def main(argv=None):
@@ -135,8 +198,8 @@ def main(argv=None):
     try:
         reuse = can_reuse(args.lane)
     except Exception:
-        # Treat all unavailable or malformed evidence as a cache miss. Do not
-        # print event data, API output, local paths or exception text in public CI.
+        # Do not print event data, API output, local paths or exception text.
+        diagnostic("verification-error")
         reuse = False
     print("route=studio" if reuse else "route=hosted")
 
