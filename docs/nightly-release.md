@@ -2,16 +2,18 @@
 
 ## 目标
 
-`main` 有新提交时，每天北京时间 02:30 自动给官方仓库生成一个 Internal TestFlight Nightly；正式发布仍由维护者明确触发。Nightly 只服务于内测，不代表 App Store 审核或公开上架。
+每天北京时间 02:30，Studio 对比官方 `main` 与上次成功发布的 iOS 客户端构建输入。只有内容发生变化才自动发布 Internal TestFlight。正式发布仍由维护者明确触发。
 
 ## Studio 定时发布
 
 只有 Mac Studio 的用户 LaunchAgent 负责每天的定时触发。系统时区须为北京时间，用户须保持图形会话登录。休眠可能延后执行，关机或退出登录可能错过当日任务。GitHub 只保留手动接管。Studio 无需注册 GitHub Runner，也无需仓库写入凭据。
 
 1. 只从官方公开仓库快进独立的干净 `main` 副本，拒绝其他来源、控制器漂移或并行发布。与 [PR 预验证](operations/apple-ci.md) 共用 Studio 排他锁。
-2. 用本机已有的 [签名配置](local-testflight.md) 做只读预检。另起无签名环境的进程跑 Xcode 27.3 的 iOS 预检、本地化、会话回归和图片恢复 UI 回归，校验三份 xcresult。测试和签名仍使用同一 macOS 账户，因此只运行受信代码。
-3. 签名前复核远端 main、手动任务和本地回执。用固定 Xcode 26.6（17F113）及 iOS SDK 26.5（23F81a）签名。仅在 Apple 返回 VALID、内测组中可回读同一构建、组内有测试员且 What to Test 一致时记录成功。
-4. 在专用目录保留脱敏事件和按 SHA 保存的回执。相同 SHA 已验证则跳过。组关联返回 404 时先检查分页结果，再有限重试。成功关联过的构建只复查，不重复提交。
+2. 先核对上传回执。结果不明则停止，已上传但尚未完成分发则按原构建恢复。其余情况从主线第一父提交历史选择最近的已验证 Studio 构建、成功的 GitHub Nightly 或有上传成功记录的手动 iOS 发布。首次没有基线时走完整发布流程，有发布记录但找不到可用祖先时停止核查。
+3. 比较两个版本的最终文件差异，包含删除和跨目录移动。主 App、Widget、通知扩展、iOS 资源与工程、随包说明和内嵌 Tailcat 的构建输入均计入。仅后端、CI、测试、非随包文档变化或客户端改动已全部撤销时，记录 `plan=skip`，不做签名预检、回归或归档，不更新发布基线。
+4. 用本机已有的 [签名配置](local-testflight.md) 做只读预检。另起无签名环境的进程跑 Xcode 27.3 的 iOS 预检、本地化、会话回归和图片恢复 UI 回归，校验三份 xcresult。测试和签名仍使用同一 macOS 账户，因此只运行受信代码。
+5. 签名前复核远端 main、手动任务和本地回执。用固定 Xcode 26.6（17F113）及 iOS SDK 26.5（23F81a）签名。仅在 Apple 返回 VALID、内测组中可回读同一构建、组内有测试员且 What to Test 一致时记录成功。
+6. 在专用目录保留脱敏事件和按 SHA 保存的回执。相同 SHA 已验证则跳过。组关联返回 404 时先检查分页结果，再有限重试。成功关联过的构建只复查，不重复提交。
 
 ### 安装和排查
 
@@ -31,7 +33,7 @@ plutil -lint "$agent"
 launchctl bootstrap "$domain" "$agent"
 ```
 
-`--check` 只同步来源和检查计划及本机配置。获授权的单次发布用 `launchctl kickstart "$domain/com.mimi.internal-nightly"`，不要强制中断在途任务。检查 `events.log`、`runs/<SHA>/summary.json` 和回执。保留整个状态目录。
+`--check` 只同步来源并检查计划，需发包时再预检本机配置。获授权的单次发布用 `launchctl kickstart "$domain/com.mimi.internal-nightly"`，不要强制中断在途任务。检查 `events.log`、`runs/<SHA>/summary.json` 和回执。保留整个状态目录。
 
 - `attempt` 表示上传结果不明，自动任务会停止。按其中版本和构建号核实 Apple 状态，已收到时将该文件重命名为 `accepted`。确认未收到时，先归档该文件再安排重试。
 - `accepted` 且没有 `verified` 时，同一 SHA 再执行仅恢复分发。主线已更新时先按原构建号和原测试说明手工恢复并核验，禁止再传包。
