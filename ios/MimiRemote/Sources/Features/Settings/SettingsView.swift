@@ -255,6 +255,42 @@ struct SettingsView: View {
         let hasCommunityContact = CommunityContact.bundled != nil
 
         return Form {
+            if showsDeviceEntry {
+                Section {
+                    if appStore.hasNoConfiguredHost {
+                        NavigationLink(value: SettingsDestination.connection) {
+                            SettingsValueLabel(
+                                title: L10n.text("ui.connect_computer"),
+                                value: L10n.text("ui.not_connected"),
+                                systemImage: "desktopcomputer",
+                                iconTint: tokens.warning
+                            )
+                        }
+                        .settingsStandardListRow()
+                        .accessibilityIdentifier("settings.deviceCard.unpaired")
+                    } else {
+                        Button {
+                            openDevices()
+                        } label: {
+                            SettingsConnectionCard(
+                                deviceName: settingsDeviceCardName,
+                                status: compactConnectionStatusText,
+                                savedDeviceCount: max(appStore.connectionProfiles.count, 1),
+                                statusTint: connectionStatusTone(tokens: tokens),
+                                warningText: connectionWarningText,
+                                hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.deviceCard")
+                    }
+                } header: {
+                    SettingsGroupHeader(title: L10n.text("ui.devices"), showsDivider: false)
+                }
+                .settingsGroupRowStyle()
+            }
+
             ForEach(SettingsMeSection.orderedSections, id: \.self) { section in
                 switch section {
                 case .remainingQuota:
@@ -273,7 +309,7 @@ struct SettingsView: View {
                         .listRowInsets(EdgeInsets())
                         .accessibilityIdentifier("settings.tokenUsage")
                     } header: {
-                        SettingsGroupHeader(title: L10n.text(section.titleKey), showsDivider: false) {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey), showsDivider: showsDeviceEntry) {
                             HStack(alignment: .center, spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
                                 if let computerName = quotaComputerDisplayName {
                                     Text(computerName)
@@ -476,31 +512,55 @@ struct SettingsView: View {
         _ = await (codexQuota, claudeQuota, agyQuota)
     }
 
+    private var settingsDeviceCardName: String {
+        let trimmed = appStore.activeConnectionProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? L10n.text("ui.current_mac") : trimmed
+    }
+
     private var compactConnectionStatusText: String {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.title
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.network_is_unavailable")
         }
-        if case .connected = appStore.connectionStatus {
-            return L10n.text("ui.connected")
+        if sessionStore.isEstablishingConnection {
+            return L10n.text("ui.connecting")
         }
-        return appStore.connectionStatus.title
+        switch appStore.connectionStatus {
+        case .connected:
+            return L10n.text("ui.connected")
+        case .failed:
+            return L10n.text("ui.connection_interrupted")
+        case .testing:
+            return L10n.text("ui.connecting")
+        case .idle:
+            return appStore.connectionStatus.title
+        }
     }
 
     private var connectionWarningText: String? {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.message
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been")
         }
+        if !sessionStore.isEstablishingConnection,
+           case .failed(let message) = appStore.connectionStatus {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L10n.text("ui.connection_failed") : trimmed
+        }
         return nil
     }
 
     private func connectionStatusTone(tokens: ThemeTokens) -> Color {
-        if appStore.connectionTermination != nil || sessionStore.isNetworkUnavailable {
+        if appStore.connectionTermination != nil
+            || sessionStore.connectionTermination != nil
+            || sessionStore.isNetworkUnavailable {
+            return tokens.warning
+        }
+        if sessionStore.isEstablishingConnection {
             return tokens.warning
         }
         switch appStore.connectionStatus {
@@ -567,7 +627,7 @@ struct SettingsView: View {
         if let onOpenDevices {
             onOpenDevices()
         } else {
-            navigation.mePath.append(.connection)
+            navigation.push(.connection, usesDevicePath: false)
         }
     }
 
@@ -1027,6 +1087,7 @@ struct SettingsConnectionCard: View {
     let savedDeviceCount: Int
     let statusTint: Color
     let warningText: String?
+    var hostPlatform: HostPlatformIconKind? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -1034,12 +1095,21 @@ struct SettingsConnectionCard: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 20, weight: .regular))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
-                    .frame(width: SettingsLayoutMetrics.iconSlot)
-                    .accessibilityHidden(true)
+                if let hostPlatform {
+                    HostPlatformGlyph(kind: hostPlatform, size: 22)
+                        .frame(
+                            width: SettingsLayoutMetrics.iconSlot,
+                            height: SettingsLayoutMetrics.iconSlot
+                        )
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 20, weight: .regular))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
+                        .frame(width: SettingsLayoutMetrics.iconSlot)
+                        .accessibilityHidden(true)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(deviceName)

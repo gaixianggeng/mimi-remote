@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -229,6 +230,80 @@ final class DeviceTabNavigationTests: XCTestCase {
         XCTAssertEqual(navigation.devicePath, [.tailcat])
         navigation.push(.tailcat, usesDevicePath: false)
         XCTAssertEqual(navigation.devicePath, [.tailcat], "重复点击不得重复压栈")
+    }
+
+    @MainActor
+    func testCompactSingleCanvasBridgeFiltersAndHostSwitchReset() {
+        let bridge = CompactSingleCanvasBridge()
+        XCTAssertEqual(bridge.statusFilterRawValue, "all")
+        XCTAssertEqual(bridge.workspaceFilterID, "all")
+        XCTAssertEqual(bridge.searchScope, .currentWorkspace)
+        XCTAssertFalse(bridge.isSearchFocused)
+        XCTAssertNil(bridge.activeWorkspaceID)
+        XCTAssertFalse(bridge.hasActiveAllSessionsFilters)
+
+        bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
+        XCTAssertTrue(bridge.hasActiveAllSessionsFilters)
+        bridge.statusFilterRawValue = "all"
+        bridge.workspaceFilterID = "proj-1"
+        XCTAssertTrue(bridge.hasActiveAllSessionsFilters)
+
+        bridge.resetAllSessionsFilters()
+        XCTAssertEqual(bridge.statusFilterRawValue, "all")
+        XCTAssertEqual(bridge.workspaceFilterID, "all")
+        XCTAssertFalse(bridge.hasActiveAllSessionsFilters)
+
+        bridge.statusFilterRawValue = SessionLibraryStatusFilter.needsAttention.rawValue
+        bridge.workspaceFilterID = "proj-2"
+        bridge.searchScope = .allWorkspaces
+        bridge.isSearchFocused = true
+        bridge.activeWorkspaceID = "proj-2"
+
+        bridge.resetForHostSwitch()
+        XCTAssertEqual(bridge.statusFilterRawValue, "all")
+        XCTAssertEqual(bridge.workspaceFilterID, "all")
+        XCTAssertEqual(bridge.searchScope, .currentWorkspace)
+        XCTAssertFalse(bridge.isSearchFocused)
+        XCTAssertNil(bridge.activeWorkspaceID)
+    }
+
+    @MainActor
+    func testSettingsConnectionCardRendersWithExplicitAndDefaultHostPlatform() throws {
+        let suite = "SettingsConnectionCardPlatformTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+
+        let defaultCard = SettingsConnectionCard(
+            deviceName: "Mac Studio",
+            status: L10n.text("ui.connected"),
+            savedDeviceCount: 2,
+            statusTint: tokens.success,
+            warningText: nil
+        )
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+
+        let platformCard = SettingsConnectionCard(
+            deviceName: "Mac Studio",
+            status: L10n.text("ui.connection_interrupted"),
+            savedDeviceCount: 2,
+            statusTint: tokens.warning,
+            warningText: L10n.text("ui.connection_interrupted"),
+            hostPlatform: .apple
+        )
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+
+        let defaultSize = UIHostingController(rootView: defaultCard)
+            .sizeThatFits(in: CGSize(width: 361, height: 200))
+        let platformSize = UIHostingController(rootView: platformCard)
+            .sizeThatFits(in: CGSize(width: 361, height: 240))
+        XCTAssertGreaterThan(defaultSize.height, 44)
+        XCTAssertGreaterThan(platformSize.height, defaultSize.height)
     }
 
     private func assertDevicesSurvivesCommit(

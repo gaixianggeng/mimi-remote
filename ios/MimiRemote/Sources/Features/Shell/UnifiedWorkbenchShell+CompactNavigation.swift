@@ -1,20 +1,24 @@
 import SwiftUI
 import UIKit
 
-/// 紧凑单画布导航与顶栏 Sheet 组装，独立于宽屏侧栏与会话状态处理。
+/// 紧凑单画布导航、底部三段浮栏与顶层 Sheet 组装，独立于宽屏侧栏与会话状态处理。
 extension UnifiedWorkbenchShell {
     func compactLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
-        // 紧凑单画布统一取消底部 4 Tab 栏：底部留白恢复正常安全区与常规边距，不再为旧底栏留 118pt 空洞。
-        let bottomChromeClearance = max(bottomSafeAreaInset, WorkbenchPageLayout.regularPadding)
+        // 底部三段浮栏通过 `.safeAreaInset(edge: .bottom)` 挂载，滚动容器已避让浮栏高度；
+        // `workbenchBottomChromeClearance` 暴露含浮栏的完整底边距，显式 `bottomContentMargin` 只保留常规呼吸间距。
+        let bottomChromeClearance = CompactBottomDockMetrics.bottomChromeClearance(
+            bottomSafeAreaInset: bottomSafeAreaInset
+        )
+        let scrollBreathingMargin = WorkbenchPageLayout.regularPadding
 
         return compactNavigationRoot(
             layout: layout,
             tokens: tokens,
-            bottomContentMargin: bottomChromeClearance
+            bottomContentMargin: scrollBreathingMargin
         )
         .environment(
             \.workspaceSessionFabInsets,
@@ -23,6 +27,7 @@ extension UnifiedWorkbenchShell {
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.workbenchHasCompactTabBar, true)
         .environment(\.workbenchHasBottomTabBar, false)
+        .environment(\.compactSingleCanvasBridge, singleCanvasBridge)
         .themedWorkbenchNavigationChrome(
             tokens: tokens,
             colorScheme: themeStore.resolvedColorScheme(for: colorScheme)
@@ -57,29 +62,33 @@ extension UnifiedWorkbenchShell {
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat
     ) -> some View {
-        VStack(spacing: 0) {
-            CompactSingleCanvasTopBar(
-                deviceState: compactTopBarDeviceState,
-                tokens: tokens,
-                onOpenMe: { open(.me, layout: layout) },
-                onOpenDevices: { open(.devices, layout: layout) }
-            )
-
-            workspaces(
-                layout: layout,
-                bottomContentMargin: bottomContentMargin,
-                compactCanvasMode: compactCanvasModeBinding(layout: layout),
-                hasCrossProjectAttention: compactHasCrossProjectAttention,
-                compactAllSessionsOverlay: {
-                    AnyView(
-                        sessionList(
-                            layout: layout,
-                            bottomContentMargin: bottomContentMargin
-                        )
+        // 方案 B：彻底 1 层顶部——移除顶部「我的 / 设备」顶栏，单行项目条紧贴状态栏下方；
+        // 「我的 / 搜索 / 新建 +」统一收到底部三段浮栏并经 `.safeAreaInset(edge: .bottom)` 天然避让键盘。
+        workspaces(
+            layout: layout,
+            bottomContentMargin: bottomContentMargin,
+            compactCanvasMode: compactCanvasModeBinding(layout: layout),
+            hasCrossProjectAttention: compactHasCrossProjectAttention,
+            compactAllSessionsOverlay: {
+                AnyView(
+                    sessionList(
+                        layout: layout,
+                        bottomContentMargin: bottomContentMargin
                     )
-                }
+                )
+            }
+        )
+        .environment(\.compactWorkspaceWidth, layout.containerWidth)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            CompactBottomDockBar(
+                mode: navigationState.compactCanvasMode,
+                tokens: tokens,
+                bridge: singleCanvasBridge,
+                fallbackWorkspaceID: { rememberedWorkspaceID },
+                onOpenMe: { open(.me, layout: layout) },
+                onOpenDevicesForReconnect: { openConnectionSettings(layout: layout) },
+                onCreateDraftSession: { beginCompactDraftSessionFromDock() }
             )
-            .environment(\.compactWorkspaceWidth, layout.containerWidth)
         }
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         .navigationTitle("")
@@ -87,18 +96,26 @@ extension UnifiedWorkbenchShell {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    var compactTopBarDeviceState: CompactTopBarDeviceState {
-        CompactTopBarDeviceState.resolve(
-            hasNoConfiguredHost: appStore.hasNoConfiguredHost,
-            savedHostCount: appStore.connectionProfiles.count,
-            activeProfileName: appStore.activeConnectionProfile?.displayName,
-            activeHostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
-            connectionStatus: appStore.connectionStatus,
-            isEstablishingConnection: sessionStore.isEstablishingConnection,
-            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
-            hasConnectionTermination: appStore.connectionTermination != nil
-                || sessionStore.connectionTermination != nil,
-            requiresRePairing: appStore.requiresRePairing
+    func beginCompactDraftSessionFromDock() {
+        let mode = navigationState.compactCanvasMode
+        let preferredProjectID: String?
+        let preferredRuntimeProvider: String?
+        if mode == .workspace {
+            preferredProjectID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+                current: singleCanvasBridge.activeWorkspaceID,
+                retainedCurrent: nil,
+                remembered: rememberedWorkspaceID,
+                activeProjectID: sessionStore.selectedProjectID,
+                projectIDs: sessionStore.sidebarProjects.map(\.id)
+            )
+            preferredRuntimeProvider = resolvedCompactWorkspaceRuntimeProvider
+        } else {
+            preferredProjectID = nil
+            preferredRuntimeProvider = nil
+        }
+        _ = sessionStore.beginCompactDraftSession(
+            preferredProjectID: preferredProjectID,
+            preferredRuntimeProvider: preferredRuntimeProvider
         )
     }
 
@@ -189,6 +206,7 @@ extension UnifiedWorkbenchShell {
             SettingsView(
                 isInitialSetup: false,
                 showsDoneButton: true,
+                showsDeviceEntry: true,
                 navigation: settingsNavigation,
                 qrScannerPresentation: settingsQRCodeScanner
             )
@@ -328,7 +346,11 @@ extension UnifiedWorkbenchShell {
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore, retry: true)
         }
         openConnectionSettings(layout: layout)
-        settingsNavigation.devicePath = [.managedConnection]
+        if layout.usesCompactNavigation {
+            settingsNavigation.mePath = [.connection, .managedConnection]
+        } else {
+            settingsNavigation.devicePath = [.managedConnection]
+        }
     }
 
     func applyPendingRelaySetup(layout: WorkbenchLayout) {
@@ -337,6 +359,10 @@ extension UnifiedWorkbenchShell {
         sessionStore.mimiRelaySetupProfileID = nil
         guard profileID == sessionStore.appStore.activeConnectionProfileID else { return }
         openConnectionSettings(layout: layout)
-        settingsNavigation.devicePath = [.managedConnection]
+        if layout.usesCompactNavigation {
+            settingsNavigation.mePath = [.connection, .managedConnection]
+        } else {
+            settingsNavigation.devicePath = [.managedConnection]
+        }
     }
 }

@@ -187,7 +187,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         }
 
         // 回到普通设置入口时，不应残留上一轮扫码 Cover。
-        let me = element("compact.topBar.me").exists ? element("compact.topBar.me") : element("sidebar.me")
+        let me = element("compact.dock.me").exists ? element("compact.dock.me") : element("sidebar.me")
         me.tap()
         XCTAssertFalse(element("qrScanner.close").exists)
     }
@@ -426,26 +426,29 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(element("settings.firstConnection.errorEnterWorkbench").waitForExistence(timeout: 5))
         capture("r2-02-lan-pairing-failed-with-exit")
 
-        // 点击「稍后连接」进入工作台，紧凑单画布顶栏呈现「我的 / 设备」入口，不再渲染底部 4 Tab 栏。
+        // 点击「稍后连接」进入工作台，紧凑单画布在未配对态仅左下保留「我的」入口，不再渲染底部 4 Tab 栏或旧顶栏。
         topExit.tap()
         if expectsCompactNavigation {
-            XCTAssertTrue(element("compact.topBar.me").waitForExistence(timeout: 10), "进入工作台后应显示顶栏「我的」按钮")
-            XCTAssertTrue(element("compact.topBar.devices").waitForExistence(timeout: 10), "进入工作台后应显示顶栏「设备」按钮")
+            XCTAssertTrue(element("compact.dock.me").waitForExistence(timeout: 10), "进入工作台后左下角应显示「我的」按钮")
+            XCTAssertFalse(element("compact.dock.search").exists, "未配对态底栏应隐藏搜索胶囊")
+            XCTAssertFalse(element("compact.dock.newSession").exists, "未配对态底栏应隐藏新建按钮")
+            XCTAssertFalse(element("compact.topBar.me").exists, "方案 B 不再渲染旧顶栏")
+            XCTAssertFalse(element("compact.topBar.devices").exists, "方案 B 不再渲染旧顶栏设备胶囊")
             for name in ["sessions", "workspaces", "devices", "me"] {
                 XCTAssertFalse(element("compactTab.\(name)").exists, "紧凑单画布不再渲染底部 \(name) Tab")
             }
         }
         capture("r2-03-exited-to-workbench-single-canvas")
 
-        // 打开「我的」Sheet 并关闭，验证单画布顶栏入口可持续往返。
+        // 打开「我的」Sheet（内含顶部未连接设备入口）并关闭，验证单画布底栏入口可持续往返。
         if expectsCompactNavigation {
-            element("compact.topBar.me").tap()
+            element("compact.dock.me").tap()
+            XCTAssertTrue(element("settings.deviceCard.unpaired").waitForExistence(timeout: 10))
             XCTAssertTrue(element("settings.tokenUsage").waitForExistence(timeout: 10))
             XCTAssertTrue(element("settings.close").waitForExistence(timeout: 5))
-            capture("r2-04-me-sheet-from-topbar")
+            capture("r2-04-me-sheet-from-dock")
             element("settings.close").tap()
-            XCTAssertTrue(element("compact.topBar.me").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("compact.topBar.devices").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("compact.dock.me").waitForExistence(timeout: 10))
         }
     }
 
@@ -498,7 +501,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
                 return
             }
             dismissCompactSheetIfPresented()
-            let meButton = element("compact.topBar.me")
+            let meButton = element("compact.dock.me")
             XCTAssertTrue(meButton.waitForExistence(timeout: 8))
             meButton.tap()
         }
@@ -523,16 +526,37 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
                 && element("settings.connection.close").exists {
                 return
             }
-            dismissCompactSheetIfPresented()
-            let devicesButton = element("compact.topBar.devices")
-            XCTAssertTrue(devicesButton.waitForExistence(timeout: 8))
-            devicesButton.tap()
+            if !element("settings.close").exists {
+                dismissCompactSheetIfPresented()
+                let meButton = element("compact.dock.me")
+                XCTAssertTrue(meButton.waitForExistence(timeout: 8))
+                meButton.tap()
+                XCTAssertTrue(element("settings.close").waitForExistence(timeout: 8))
+            }
+            let targetCard = scrollUpToDeviceCard()
+            targetCard.tap()
         } else {
             let devices = element("sidebar.devices")
             XCTAssertTrue(devices.waitForExistence(timeout: 8))
             devices.tap()
         }
         XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 10))
+    }
+
+    private func scrollUpToDeviceCard() -> XCUIElement {
+        let paired = element("settings.deviceCard")
+        let unpaired = element("settings.deviceCard.unpaired")
+        if paired.waitForExistence(timeout: 2), paired.isHittable { return paired }
+        if unpaired.exists, unpaired.isHittable { return unpaired }
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<6 {
+            if paired.exists, paired.isHittable { return paired }
+            if unpaired.exists, unpaired.isHittable { return unpaired }
+            if list.exists { list.swipeDown() } else { app.swipeDown() }
+        }
+        if unpaired.exists && unpaired.isHittable { return unpaired }
+        XCTAssertTrue(paired.exists && paired.isHittable, "应能向上滚动到 settings.deviceCard")
+        return paired
     }
 
     private func dismissCompactSheetIfPresented() {

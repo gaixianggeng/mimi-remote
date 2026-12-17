@@ -62,6 +62,8 @@ struct UnifiedWorkbenchShell: View {
     private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
     @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State private var compactSingleCanvasBridge = CompactSingleCanvasBridge()
+    @StateObject private var draftOpenWorkspacePresenter = OpenWorkspaceSheetPresenter()
     @State private var allSessionsRequestID: UUID?
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
@@ -158,6 +160,7 @@ struct UnifiedWorkbenchShell: View {
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
+                compactSingleCanvasBridge.resetForHostSwitch()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
                 sessionHistory = WorkbenchSessionHistory()
             }
@@ -246,6 +249,8 @@ struct UnifiedWorkbenchShell: View {
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
     var presentedHostSwitchNoticeIDBinding: Binding<UUID?> { $presentedHostSwitchNoticeID }
     var rememberedWorkspaceID: String? { workspaceBrowseSelection.workspaceID }
+    var singleCanvasBridge: CompactSingleCanvasBridge { compactSingleCanvasBridge }
+    var resolvedCompactWorkspaceRuntimeProvider: String? { resolvedWorkspaceScope.singleRuntimeChoice?.runtimeProvider }
 
     func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
         Binding(
@@ -286,7 +291,10 @@ struct UnifiedWorkbenchShell: View {
                     settingsNavigation.devicePath = []
                 }
             case .me:
-                settingsNavigation.mePath = []
+                if sessionStore.mimiRelaySetupProfileID == nil,
+                   managedConnectionEntitlementStore.pendingRoute == nil {
+                    settingsNavigation.mePath = []
+                }
             case .newSession, .settings, nil:
                 break
             }
@@ -1299,6 +1307,7 @@ struct UnifiedWorkbenchShell: View {
         .environment(\.workspaceSessionRowsCovered, isWorkspaceCovered)
         .environment(\.workspaceOpenAllSessions, {
             allSessionsRequestID = UUID()
+            compactSingleCanvasBridge.resetAllSessionsFilters()
             open(.sessions, layout: layout)
         })
     }
@@ -1390,6 +1399,13 @@ struct UnifiedWorkbenchShell: View {
         }
         .environment(\.conversationDetailedTranscript, detailedTranscript)
         .environment(\.workbenchUsesFloatingCapsuleHeader, usesFloatingCapsuleHeader)
+        .environment(\.workbenchHeaderEmbedsDraftTargetMenu, usesFloatingCapsuleHeader)
+        .environment(
+            \.conversationOpenDevices,
+            ConversationDeviceSettingsOpener {
+                openConnectionSettings(layout: layout)
+            }
+        )
 
         return Group {
             if usesFloatingCapsuleHeader {
@@ -1419,6 +1435,9 @@ struct UnifiedWorkbenchShell: View {
                                     lane: lane,
                                     layout: layout
                                 )
+                            },
+                            onOpenOtherWorkspaceForDraft: {
+                                draftOpenWorkspacePresenter.present()
                             },
                             moreMenuContent: {
                                 compactSessionMoreMenuContent(
@@ -1553,6 +1572,20 @@ struct UnifiedWorkbenchShell: View {
             isActiveDetail: isDetailActiveOnScreen
         ))
         .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
+        .sheet(item: $draftOpenWorkspacePresenter.presentation) { presentation in
+            OpenWorkspaceSheet(model: presentation.model) { workspaceID in
+                if let draftID = sessionStore.selectedSession?.isLocalDraft == true
+                    ? sessionStore.selectedSession?.id
+                    : detailSessionID {
+                    _ = sessionStore.bindLocalDraftWorkspaceAfterOpen(
+                        sessionID: draftID,
+                        projectID: workspaceID
+                    )
+                }
+            }
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+        }
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
@@ -1612,7 +1645,10 @@ struct UnifiedWorkbenchShell: View {
         if layout.usesCompactNavigation {
             switch destination {
             case .devices:
-                presentSheet(.devices)
+                if settingsNavigation.mePath.first != .connection {
+                    settingsNavigation.mePath = [.connection]
+                }
+                presentSheet(.me)
                 return
             case .me:
                 presentSheet(.me)
@@ -1734,14 +1770,18 @@ struct UnifiedWorkbenchShell: View {
                 return
             }
             if navigationState.selection == .me || navigationState.selection == .devices {
-                let sheetDestination: WorkbenchSheetDestination = navigationState.selection == .devices ? .devices : .me
-                // 宽屏切紧凑时把底层画布恢复到会话/工作区路由，再用独立 Sheet 承接同一份设置导航栈。
+                let wasDevices = navigationState.selection == .devices
+                if wasDevices {
+                    settingsNavigation.mePath = [.connection] + settingsNavigation.devicePath
+                    settingsNavigation.devicePath = []
+                }
+                // 宽屏切紧凑时把底层画布恢复到会话/工作区路由，再用「我的」Sheet 承接同一份设置导航栈。
                 applyNavigation(
                     .synchronize(navigationState.route, clearsGlobalSettings: true),
                     layout: layout,
                     origin: .layoutSynchronization
                 )
-                presentSheet(sheetDestination)
+                presentSheet(.me)
             } else {
                 synchronizeNavigation(for: layout)
             }
@@ -1755,14 +1795,19 @@ struct UnifiedWorkbenchShell: View {
 
         if let presentedDestination = sheetPresentationState.presentation?.destination,
            presentedDestination == .me || presentedDestination == .devices {
-            let wideDestination: AppDestination = presentedDestination == .devices ? .devices : .me
+            let migratesToDevices = presentedDestination == .devices
+                || settingsNavigation.mePath.first == .connection
             isMigratingSettingsSheetToWide = true
             updateSheetPresentation { $0.dismiss() }
-            open(
-                wideDestination,
-                layout: layout,
-                origin: .layoutSynchronization
-            )
+            if migratesToDevices {
+                if settingsNavigation.mePath.first == .connection {
+                    settingsNavigation.devicePath = Array(settingsNavigation.mePath.dropFirst())
+                    settingsNavigation.mePath = []
+                }
+                open(.devices, layout: layout, origin: .layoutSynchronization)
+            } else {
+                open(.me, layout: layout, origin: .layoutSynchronization)
+            }
         } else if navigationState.compactSelectedTab.isGlobalSettings {
             open(
                 navigationState.compactSelectedTab.destination,

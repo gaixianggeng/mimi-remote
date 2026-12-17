@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 enum AppDestination: Hashable {
@@ -106,6 +107,40 @@ enum CompactCanvasMode: String, Equatable, Hashable, CaseIterable, Sendable {
         case .workspaces:
             self = .workspace
         }
+    }
+}
+
+/// 紧凑单画布停在单项目时，底栏搜索的作用域切换。
+enum CompactSearchScope: String, Equatable, Hashable, Sendable {
+    case currentWorkspace
+    case allWorkspaces
+}
+
+/// 紧凑单画布底栏（`CompactBottomDockBar`）与列表/工作区画布之间的轻量状态桥接。
+/// 采用 Observation 细粒度订阅，避免搜索聚焦或筛选切换导致外层 `UnifiedWorkbenchShell.body` 重绘。
+@MainActor @Observable
+final class CompactSingleCanvasBridge {
+    var statusFilterRawValue: String = "all"
+    var workspaceFilterID: String = "all"
+    var searchScope: CompactSearchScope = .currentWorkspace
+    var isSearchFocused: Bool = false
+    var refreshRequestToken: UUID? = nil
+    var activeWorkspaceID: String? = nil
+
+    var hasActiveAllSessionsFilters: Bool {
+        statusFilterRawValue != "all" || workspaceFilterID != "all"
+    }
+
+    func resetAllSessionsFilters() {
+        statusFilterRawValue = "all"
+        workspaceFilterID = "all"
+    }
+
+    func resetForHostSwitch() {
+        resetAllSessionsFilters()
+        searchScope = .currentWorkspace
+        isSearchFocused = false
+        activeWorkspaceID = nil
     }
 }
 
@@ -1586,6 +1621,8 @@ extension EnvironmentValues {
         get { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] }
         set { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] = newValue }
     }
+
+    @Entry var compactSingleCanvasBridge: CompactSingleCanvasBridge? = nil
 }
 
 extension View {
