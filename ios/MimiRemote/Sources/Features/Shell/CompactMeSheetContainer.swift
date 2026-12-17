@@ -1,39 +1,40 @@
 import SwiftUI
 
-/// 紧凑单画布「我的」半高毛玻璃抽屉的尺寸与自适应 detent 规则。
+/// 紧凑单画布「我的」半高玻璃抽屉的尺寸与 detent 规则。
 enum CompactMeSheetMetrics {
     /// 默认半高比例：在 iPhone 标准/mini/Pro 视口下完整露出
     /// ① 连接的电脑 + ② 剩余额度（样式 A 三列进度条）+ ③ 完整「会话偏好」三行卡片，
     /// 同时上方保留约三分之一被模糊的主画布。
     static let defaultDetentFraction: CGFloat = 0.68
-    static let cornerRadius: CGFloat = 34
+    static let fallbackCornerRadius: CGFloat = 34
 
     static var defaultDetent: PresentationDetent {
         .fraction(defaultDetentFraction)
     }
 
-    static func initialDetent(mePathCount: Int) -> PresentationDetent {
-        mePathCount > 0 ? .large : defaultDetent
+    /// 始终以默认半高打开，用户可自行上拉到全高；推入或返回二级页全程保持当前高度不动，
+    /// 避免与导航横推动画叠加造成顿挫。
+    static func initialDetent(mePathCount _: Int = 0) -> PresentationDetent {
+        defaultDetent
     }
 
-    /// 推入任意二级页（设备/模型/权限/诊断等）时自动平滑展开到全高；
-    /// 返回根页时保持当前 detent，由用户自由拖拽半高或全高。
-    static func nextDetent(
+    static func detentAfterNavigationChange(
         current: PresentationDetent,
-        mePathCount: Int
+        mePathCount _: Int
     ) -> PresentationDetent {
-        mePathCount > 0 ? .large : current
+        current
     }
 }
 
 /// 紧凑单画布「我的」半高毛玻璃弹窗容器：
-/// 独立封装 `.presentationDetents`、`.presentationBackground(.ultraThinMaterial)` 与二级页自动全高逻辑，
-/// 避免撑大 `UnifiedWorkbenchShell.swift` 行数与壳层元数据栈预算。
+/// - iOS 26+：交还系统原生半高悬浮圆角 Liquid Glass 弹窗底（拉高自动贴边）；
+/// - iOS 18–25：回退 `.ultraThinMaterial` + 34pt 圆角；
+/// - 减少透明度/增强对比度：回退主题不透明背景。
+/// 独立封装在壳层外，避免撑大 `UnifiedWorkbenchShell.swift` 行数与壳层元数据栈预算。
 struct CompactMeSheetContainer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @EnvironmentObject private var themeStore: ThemeStore
 
@@ -42,29 +43,11 @@ struct CompactMeSheetContainer: View {
     let showsHostSwitchNotice: Binding<Bool>
     let presentedHostSwitchNoticeID: Binding<UUID?>
 
-    @State private var selectedDetent: PresentationDetent
-
-    init(
-        navigation: SettingsNavigationState,
-        qrScannerPresentation: ConnectionQRCodeScannerPresentation,
-        showsHostSwitchNotice: Binding<Bool>,
-        presentedHostSwitchNoticeID: Binding<UUID?>
-    ) {
-        self.navigation = navigation
-        self.qrScannerPresentation = qrScannerPresentation
-        self.showsHostSwitchNotice = showsHostSwitchNotice
-        self.presentedHostSwitchNoticeID = presentedHostSwitchNoticeID
-        _selectedDetent = State(
-            initialValue: CompactMeSheetMetrics.initialDetent(mePathCount: navigation.mePath.count)
-        )
-    }
+    @State private var selectedDetent: PresentationDetent = CompactMeSheetMetrics.defaultDetent
 
     var body: some View {
         let systemColorScheme = themeSystemColorScheme ?? colorScheme
         let tokens = themeStore.tokens(for: systemColorScheme)
-        let sheetBackground: AnyShapeStyle = (reduceTransparency || colorSchemeContrast == .increased)
-            ? AnyShapeStyle(tokens.background)
-            : AnyShapeStyle(.ultraThinMaterial)
 
         SettingsView(
             isInitialSetup: false,
@@ -83,21 +66,34 @@ struct CompactMeSheetContainer: View {
             selection: $selectedDetent
         )
         .presentationDragIndicator(.visible)
-        .presentationCornerRadius(CompactMeSheetMetrics.cornerRadius)
-        .presentationBackground(sheetBackground)
-        .onChange(of: navigation.mePath.count) { _, nextCount in
-            let target = CompactMeSheetMetrics.nextDetent(
-                current: selectedDetent,
-                mePathCount: nextCount
+        .modifier(
+            CompactMeSheetPresentationStyleModifier(
+                tokens: tokens,
+                reduceTransparency: reduceTransparency,
+                increasedContrast: colorSchemeContrast == .increased
             )
-            guard target != selectedDetent else { return }
-            if reduceMotion {
-                selectedDetent = target
-            } else {
-                withAnimation(.snappy(duration: 0.28)) {
-                    selectedDetent = target
-                }
-            }
+        )
+    }
+}
+
+private struct CompactMeSheetPresentationStyleModifier: ViewModifier {
+    let tokens: ThemeTokens
+    let reduceTransparency: Bool
+    let increasedContrast: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency || increasedContrast {
+            content
+                .presentationBackground(tokens.background)
+                .presentationCornerRadius(CompactMeSheetMetrics.fallbackCornerRadius)
+        } else if #available(iOS 26.0, *) {
+            // 交还 iOS 26 半高弹窗原生悬浮圆角 Liquid Glass，上拉至全高时由系统自然贴边。
+            content
+        } else {
+            content
+                .presentationBackground(.ultraThinMaterial)
+                .presentationCornerRadius(CompactMeSheetMetrics.fallbackCornerRadius)
         }
     }
 }

@@ -101,7 +101,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
-    @Environment(\.pixelLength) private var pixelLength
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
@@ -173,6 +172,7 @@ struct SettingsView: View {
             }
         }
         .environment(\.settingsUsesWorkbenchCanvas, !showsDoneButton)
+        .environment(\.settingsUsesTranslucentSheet, usesTranslucentSheetPresentation)
         .environment(\.settingsSheetDismiss, (!isInitialSetup && showsDoneButton) ? { dismiss() } : nil)
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)
     }
@@ -183,29 +183,22 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func settingsContent(tokens: ThemeTokens, resolvedColorScheme: ColorScheme) -> some View {
-        // 顶层“我的”与会话、工作区共用画布；独立设置 sheet 继续保留主题背景。
-        let canvasBackground = showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground
+        // 顶层“我的”与会话、工作区共用画布；半高毛玻璃弹窗透明透出系统玻璃；独立设置 sheet 保留主题背景。
+        let canvasBackground = usesTranslucentSheetPresentation
+            ? Color.clear
+            : (showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground)
 
         Group {
             if isInitialSetup {
                 ConnectionSettingsView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
-            } else if usesTranslucentSheetPresentation {
-                translucentSettingsRoot(tokens: tokens)
-                    .frame(maxWidth: 920)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .containerBackground(.clear, for: .navigation)
-                    .navigationTitle(L10n.text("ui.me"))
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar(.hidden, for: .navigationBar)
             } else {
                 settingsForm(tokens: tokens, canvasBackground: canvasBackground)
                     .frame(maxWidth: 920)
                     .frame(maxWidth: .infinity)
                     .background(canvasBackground.ignoresSafeArea())
-                    // 与「设备」页同一种居中小标题：Tab 标签虽已写着「我的」，页面顶部空着时
-                    // 两个相邻 Tab 一个有标题一个没有，读起来不是一套写法（#575）。
-                    // 独立设置 sheet 带「完成」按钮，标题写「设置」。
-                    .navigationTitle(L10n.text(showsDoneButton ? "ui.settings" : "ui.me"))
+                    .modifier(SettingsTranslucentNavigationContainerModifier(isEnabled: usesTranslucentSheetPresentation))
+                    // 根页与二级页全程使用同一个原生 inline 导航栏，彻底消除推入二级页的 44pt 往下顿挫。
+                    .navigationTitle(L10n.text((usesTranslucentSheetPresentation || !showsDoneButton) ? "ui.me" : "ui.settings"))
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
@@ -213,16 +206,23 @@ struct SettingsView: View {
         .environmentObject(qrScannerPresentation)
         .navigationDestination(for: SettingsDestination.self) { destination in
             SettingsDestinationView(navigation: navigation, qrScannerPresentation: qrScannerPresentation, destination: destination)
-                .toolbar(usesTranslucentSheetPresentation ? .visible : .automatic, for: .navigationBar)
         }
         .toolbar {
-            if !isInitialSetup && showsDoneButton && !usesTranslucentSheetPresentation {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.text("ui.complete")) {
-                        dismiss()
+            if !isInitialSetup && showsDoneButton {
+                if usesTranslucentSheetPresentation {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton {
+                            dismiss()
+                        }
                     }
-                    .accessibilityLabel(L10n.text("ui.close_settings"))
-                    .accessibilityIdentifier("settings.close")
+                } else {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("ui.complete")) {
+                            dismiss()
+                        }
+                        .accessibilityLabel(L10n.text("ui.close_settings"))
+                        .accessibilityIdentifier("settings.close")
+                    }
                 }
             }
         }
@@ -266,9 +266,44 @@ struct SettingsView: View {
             )
 
         let hasCommunityContact = CommunityContact.bundled != nil
+        let orderedSections = usesTranslucentSheetPresentation
+            ? SettingsMeSection.orderedSections.filter { $0 != .remainingQuota }
+            : SettingsMeSection.orderedSections
 
         return Form {
-            if showsDeviceEntry {
+            if usesTranslucentSheetPresentation {
+                Section {
+                    CompactMeHeroCard(
+                        isUnpaired: appStore.hasNoConfiguredHost,
+                        deviceName: settingsDeviceCardName,
+                        statusSummary: compactHeroStatusSummary,
+                        statusTint: connectionStatusTone(tokens: tokens),
+                        hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
+                        codexDisplay: codexUsage,
+                        claudeDisplay: claudeUsage,
+                        includesCodex: includesCodex,
+                        includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                        agyDisplay: agyUsage,
+                        includesAgy: sessionStore.hasAgyRuntimeChannel,
+                        isRefreshingQuota: isRefreshingQuota,
+                        onOpenDevices: openDevices,
+                        onRefreshQuota: refreshAccountUsage
+                    )
+                    .listRowInsets(
+                        appStore.hasNoConfiguredHost
+                            ? EdgeInsets(
+                                top: 0,
+                                leading: SettingsLayoutMetrics.rowHorizontalInset,
+                                bottom: 0,
+                                trailing: SettingsLayoutMetrics.rowHorizontalInset
+                            )
+                            : EdgeInsets()
+                    )
+                } header: {
+                    SettingsGroupHeader(title: nil, showsDivider: false)
+                }
+                .settingsGroupRowStyle()
+            } else if showsDeviceEntry {
                 Section {
                     if appStore.hasNoConfiguredHost {
                         NavigationLink(value: SettingsDestination.connection) {
@@ -304,7 +339,7 @@ struct SettingsView: View {
                 .settingsGroupRowStyle()
             }
 
-            ForEach(SettingsMeSection.orderedSections, id: \.self) { section in
+            ForEach(orderedSections, id: \.self) { section in
                 switch section {
                 case .remainingQuota:
                     Section {
@@ -374,15 +409,53 @@ struct SettingsView: View {
         .textCase(nil)
         .scrollContentBackground(.hidden)
         .background(canvasBackground.ignoresSafeArea())
-        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方。
+        .contentMargins(
+            .top,
+            usesTranslucentSheetPresentation ? 2 : nil,
+            for: .scrollContent
+        )
+        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方；半高弹窗无底栏，保留常规边距。
         .contentMargins(
             .bottom,
-            hasCompactTabBar ? bottomChromeClearance : WorkbenchPageLayout.regularPadding,
+            (hasCompactTabBar && !usesTranslucentSheetPresentation)
+                ? bottomChromeClearance
+                : WorkbenchPageLayout.regularPadding,
             for: .scrollContent
         )
         .task(id: settingsRefreshTaskID) {
             await refreshSettingsOnAppear()
         }
+    }
+
+    private var compactHeroStatusSummary: CompactMeHeroStatusSummary {
+        CompactMeHeroStatusSummary.resolve(
+            connectionStatus: appStore.connectionStatus,
+            isEstablishingConnection: sessionStore.isEstablishingConnection,
+            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
+            terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
+            requiresRePairing: appStore.requiresRePairing,
+            probeDetail: activeProfileSucceededProbeDetail,
+            routeTitle: appStore.activeConnectionProfile?.connectionRoute.title
+        )
+    }
+
+    private var activeProfileSucceededProbeDetail: String? {
+        guard navigation.connectionDraft.routeProbeProfileID == appStore.activeConnectionProfileID else {
+            return nil
+        }
+        if appStore.isTailcatExperimentModeEnabled {
+            guard let probe = navigation.connectionDraft.tailcatRouteProbe,
+                  probe.succeeded,
+                  probe.requestSucceeded != false else {
+                return nil
+            }
+            return ConnectionRouteFormatting.inlineProbeDetail(probe)
+        }
+        guard let probe = navigation.connectionDraft.fallbackRouteProbe,
+              probe.succeeded else {
+            return nil
+        }
+        return ConnectionRouteFormatting.inlineProbeDetail(probe)
     }
 
     private var settingsRefreshTaskID: String {
@@ -417,240 +490,6 @@ struct SettingsView: View {
         // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
         // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
         _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
-    }
-
-    private func translucentSettingsRoot(tokens: ThemeTokens) -> some View {
-        let codexUsage = sessionStore.accountCodexUsageWindowsDisplay
-        let claudeUsage = sessionStore.accountClaudeUsageWindowsDisplay
-        let agyUsage = sessionStore.accountAgyUsageWindowsDisplay
-        let includesCodex = sessionStore.hasCodexUsageChannel
-        let isRefreshingQuota = (
-                includesCodex && sessionStore.isRefreshingUsage(runtimeProvider: "codex")
-            )
-            || (
-                sessionStore.hasClaudeRuntimeChannel
-                    && sessionStore.isRefreshingUsage(runtimeProvider: "claude")
-            )
-            || (
-                sessionStore.hasAgyRuntimeChannel
-                    && sessionStore.isRefreshingUsage(runtimeProvider: "agy")
-            )
-        let hasCommunityContact = CommunityContact.bundled != nil
-        let badge = CompactMeHeroBadgeState.resolve(
-            connectionStatus: appStore.connectionStatus,
-            isEstablishingConnection: sessionStore.isEstablishingConnection,
-            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
-            terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
-            requiresRePairing: appStore.requiresRePairing,
-            routeTitle: appStore.activeConnectionProfile?.connectionRoute.title
-        )
-        let sections = SettingsMeSection.orderedSections.filter { $0 != .remainingQuota }
-
-        return VStack(spacing: 0) {
-            CompactMeSheetHeaderBar(onClose: { dismiss() })
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: CompactMeSheetSurfaceStyle.sectionSpacing) {
-                    CompactMeHeroCard(
-                        isUnpaired: appStore.hasNoConfiguredHost,
-                        deviceName: settingsDeviceCardName,
-                        statusText: compactConnectionStatusText,
-                        savedDeviceCount: max(appStore.connectionProfiles.count, 1),
-                        statusTint: connectionStatusTone(tokens: tokens),
-                        badge: badge,
-                        warningText: connectionWarningText,
-                        hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
-                        codexDisplay: codexUsage,
-                        claudeDisplay: claudeUsage,
-                        includesCodex: includesCodex,
-                        includesClaude: sessionStore.hasClaudeRuntimeChannel,
-                        agyDisplay: agyUsage,
-                        includesAgy: sessionStore.hasAgyRuntimeChannel,
-                        isRefreshingQuota: isRefreshingQuota,
-                        onOpenDevices: openDevices,
-                        onRefreshQuota: refreshAccountUsage
-                    )
-
-                    ForEach(sections, id: \.self) { section in
-                        translucentMeSection(
-                            section,
-                            hasCommunityContact: hasCommunityContact,
-                            tokens: tokens
-                        )
-                    }
-                }
-                .padding(.horizontal, CompactMeSheetSurfaceStyle.horizontalInset)
-                .padding(.top, 2)
-                .padding(.bottom, 28)
-            }
-            .scrollIndicators(.hidden)
-        }
-        .task(id: settingsRefreshTaskID) {
-            await refreshSettingsOnAppear()
-        }
-    }
-
-    private func translucentMeSection(
-        _ section: SettingsMeSection,
-        hasCommunityContact: Bool,
-        tokens: ThemeTokens
-    ) -> some View {
-        let items = SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact)
-
-        return VStack(alignment: .leading, spacing: CompactMeSheetSurfaceStyle.groupTitleBottomSpacing) {
-            Text(L10n.text(section.titleKey))
-                .font(themeStore.uiFont(size: 12, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText)
-                .padding(.leading, 6)
-
-            VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element) { index, item in
-                    if index > 0 {
-                        Rectangle()
-                            .fill(CompactMeSheetSurfaceStyle.dividerColor(colorScheme: colorScheme))
-                            .frame(height: pixelLength)
-                            .padding(
-                                .leading,
-                                SettingsLayoutMetrics.rowHorizontalInset
-                                    + SettingsLayoutMetrics.iconSlot
-                                    + SettingsLayoutMetrics.iconSpacing
-                            )
-                    }
-                    translucentMeItemRow(item, tokens: tokens)
-                }
-            }
-            .compactMeGlassCard(cornerRadius: CompactMeSheetSurfaceStyle.groupCornerRadius)
-
-            if section == .sessionPreferences {
-                Text(L10n.text("ui.session_preferences_footer"))
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 2)
-                    .accessibilityIdentifier("settings.sessionPreferences.footer")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func translucentMeItemRow(_ item: SettingsMeItem, tokens: ThemeTokens) -> some View {
-        switch item {
-        case .quota:
-            EmptyView()
-        case .defaultModels:
-            translucentNavigationRow(
-                destination: .defaultModels,
-                title: L10n.text("ui.assistants_and_default_models"),
-                value: preferredRuntimeSummary,
-                systemImage: "cpu",
-                tokens: tokens,
-                identifier: "settings.defaultModels"
-            )
-        case .defaultPermissions:
-            translucentNavigationRow(
-                destination: .defaultPermissions,
-                title: L10n.text("ui.default_permissions"),
-                value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
-                systemImage: "lock.shield",
-                tokens: tokens,
-                identifier: "settings.defaultPermissions"
-            )
-        case .defaultSendMethod:
-            SettingsChoiceRow(
-                title: L10n.text("ui.send_while_running"),
-                systemImage: "paperplane",
-                options: RunningTurnDelivery.allCases,
-                selection: Binding(
-                    get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
-                    set: { defaultRunningTurnDeliveryID = $0.rawValue }
-                )
-            )
-            .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
-            .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
-            .accessibilityIdentifier("settings.defaultSendMethod")
-        case .appearance:
-            translucentNavigationRow(
-                destination: .appearance,
-                title: L10n.text("ui.personalization"),
-                value: themeStore.mode.title,
-                systemImage: "circle.lefthalf.filled",
-                symbolPointSize: 16,
-                tokens: tokens,
-                identifier: "settings.appearance"
-            )
-        case .language:
-            translucentNavigationRow(
-                destination: .language,
-                title: L10n.text("ui.language_and_voice"),
-                value: languageSettingsSummary,
-                systemImage: "globe",
-                tokens: tokens,
-                identifier: "settings.language"
-            )
-        case .diagnostics:
-            translucentNavigationRow(
-                destination: .diagnostics,
-                title: L10n.text("ui.diagnosis_and_support"),
-                systemImage: "stethoscope",
-                tokens: tokens,
-                identifier: "settings.diagnostics"
-            )
-        case .advanced:
-            translucentNavigationRow(
-                destination: .advanced,
-                title: L10n.text("ui.advanced_and_development"),
-                systemImage: "hammer",
-                tokens: tokens,
-                identifier: "settings.advancedDevelopment"
-            )
-        case .about:
-            translucentNavigationRow(
-                destination: .about,
-                title: L10n.text("ui.about_and_legal"),
-                systemImage: "info.circle",
-                tokens: tokens,
-                identifier: "settings.aboutLegal"
-            )
-        case .community:
-            translucentNavigationRow(
-                destination: .community,
-                title: L10n.text("ui.join_user_group"),
-                systemImage: "person.2",
-                tokens: tokens,
-                identifier: "settings.community"
-            )
-        }
-    }
-
-    private func translucentNavigationRow(
-        destination: SettingsDestination,
-        title: String,
-        value: String? = nil,
-        systemImage: String,
-        symbolPointSize: CGFloat = SettingsLayoutMetrics.symbolPointSize,
-        tokens: ThemeTokens,
-        identifier: String
-    ) -> some View {
-        NavigationLink(value: destination) {
-            HStack(spacing: 8) {
-                SettingsValueLabel(
-                    title: title,
-                    value: value,
-                    systemImage: systemImage,
-                    symbolPointSize: symbolPointSize
-                )
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
     }
 
     @ViewBuilder
@@ -1035,6 +874,19 @@ struct SettingsValueLabel: View {
         dynamicTypeSize.isAccessibilitySize
             ? SettingsLayoutMetrics.accessibilityRowHeight
             : SettingsLayoutMetrics.standardRowHeight
+    }
+}
+
+private struct SettingsTranslucentNavigationContainerModifier: ViewModifier {
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.containerBackground(.clear, for: .navigation)
+        } else {
+            content
+        }
     }
 }
 

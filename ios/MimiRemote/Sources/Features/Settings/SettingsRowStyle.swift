@@ -97,6 +97,7 @@ private struct SettingsDetailPageModifier: ViewModifier {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.settingsUsesTranslucentSheet) private var usesTranslucentSheet
 
     let tokens: ThemeTokens
     let width: CGFloat
@@ -116,7 +117,9 @@ private struct SettingsDetailPageModifier: ViewModifier {
             .settingsCanvasBackground(tokens: tokens)
             .contentMargins(
                 .bottom,
-                hasCompactTabBar ? max(bottomChromeClearance, SettingsLayoutMetrics.sectionSpacing) : SettingsLayoutMetrics.sectionSpacing,
+                (hasCompactTabBar && !usesTranslucentSheet)
+                    ? max(bottomChromeClearance, SettingsLayoutMetrics.sectionSpacing)
+                    : SettingsLayoutMetrics.sectionSpacing,
                 for: .scrollContent
             )
     }
@@ -136,6 +139,8 @@ private struct SettingsDetailPageModifier: ViewModifier {
 /// 都设为 0（见 `dividedSettingsList()`）：系统分组标题至少约 28pt 高、内容垂直居中，
 /// 无标题的分组会被上下各垫十几点，带文字的标题却几乎不垫，两种组间距就不一样宽。
 struct SettingsGroupHeader<Accessory: View>: View {
+    @Environment(\.settingsUsesTranslucentSheet) private var usesTranslucentSheet
+
     private let title: String?
     private let showsDivider: Bool
     private let accessory: Accessory
@@ -151,6 +156,11 @@ struct SettingsGroupHeader<Accessory: View>: View {
     }
 
     var body: some View {
+        let titleSeparation = usesTranslucentSheet ? 16 : SettingsLayoutMetrics.groupTitleSeparation
+        let titleTopInset = usesTranslucentSheet ? 4 : SettingsLayoutMetrics.groupTitleTopInset
+        let titleBottomSpacing = usesTranslucentSheet ? 6 : SettingsLayoutMetrics.groupTitleBottomSpacing
+        let cardSpacing = usesTranslucentSheet ? 14 : SettingsLayoutMetrics.groupCardSpacing
+
         Group {
             if let title {
                 HStack(alignment: .center, spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
@@ -164,17 +174,13 @@ struct SettingsGroupHeader<Accessory: View>: View {
                 }
                 .padding(
                     .top,
-                    showsDivider
-                        ? SettingsLayoutMetrics.groupTitleSeparation
-                        : SettingsLayoutMetrics.groupTitleTopInset
+                    showsDivider ? titleSeparation : titleTopInset
                 )
-                .padding(.bottom, SettingsLayoutMetrics.groupTitleBottomSpacing)
+                .padding(.bottom, titleBottomSpacing)
             } else {
                 Color.clear
                     .frame(
-                        height: showsDivider
-                            ? SettingsLayoutMetrics.groupCardSpacing
-                            : SettingsLayoutMetrics.groupTitleTopInset
+                        height: showsDivider ? cardSpacing : titleTopInset
                     )
                     .accessibilityHidden(true)
             }
@@ -193,17 +199,60 @@ struct SettingsGroupHeader<Accessory: View>: View {
     }
 }
 
+/// 紧凑「我的」半高毛玻璃弹窗环境标识：根页与全部二级页据此统一透明玻璃底与半透明分组卡片，
+/// 不影响 iPad 侧栏与独立设置页既有视觉与快照。
+private struct SettingsUsesTranslucentSheetKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var settingsUsesTranslucentSheet: Bool {
+        get { self[SettingsUsesTranslucentSheetKey.self] }
+        set { self[SettingsUsesTranslucentSheetKey.self] = newValue }
+    }
+}
+
+/// 紧凑「我的」弹窗根页与全部二级页共用的原生玻璃关闭钮：
+/// iOS 26+ 使用 `Button(role: .close)` 呈现系统原生圆形玻璃 `✕`，iOS 18–25 回退 `xmark`。
+struct SettingsSheetCloseButton: View {
+    let action: () -> Void
+    var identifier: String = "settings.close"
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            Button(role: .close, action: action)
+                .accessibilityLabel(L10n.text("ui.close_settings"))
+                .accessibilityIdentifier(identifier)
+        } else {
+            Button(action: action) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .accessibilityLabel(L10n.text("ui.close_settings"))
+            .accessibilityIdentifier(identifier)
+        }
+    }
+}
+
 /// 设置分组的卡片底与卡内分隔线（#615）。卡片形状直接用系统 insetGrouped 分组：
-/// 圆角、左右边距和按下高亮都与系统设置一致，这里只换卡片底色和分隔线颜色。
+/// 圆角、左右边距和按下高亮都与系统设置一致；在半高玻璃弹窗内自动切换为通透玻璃分组底。
 private struct SettingsGroupCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.settingsUsesTranslucentSheet) private var usesTranslucentSheet
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @EnvironmentObject private var themeStore: ThemeStore
 
     func body(content: Content) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let usesGlassCard = usesTranslucentSheet && !reduceTransparency && colorSchemeContrast != .increased
+        let cardBackground: Color = usesGlassCard
+            ? (colorScheme == .dark ? Color.white.opacity(0.075) : Color.white.opacity(0.62))
+            : tokens.settingsGroupBackground
+
         content
-            .listRowBackground(tokens.settingsGroupBackground)
-            .listRowSeparatorTint(rowSeparatorTint)
+            .listRowBackground(cardBackground)
+            .listRowSeparatorTint(usesGlassCard ? translucentRowSeparatorTint : rowSeparatorTint)
     }
 
     /// 外观切换后系统列表不会给已有的行重新套用 `listRowSeparatorTint`：卡片底换成了深色，
@@ -214,6 +263,15 @@ private struct SettingsGroupCardModifier: ViewModifier {
         return Color(uiColor: UIColor { traits in
             let scheme: ColorScheme = traits.userInterfaceStyle == .dark ? .dark : .light
             return UIColor(themeStore.tokens(for: scheme).settingsRowSeparator)
+        })
+    }
+
+    private var translucentRowSeparatorTint: Color {
+        Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor.white.withAlphaComponent(0.09)
+            }
+            return UIColor(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0, alpha: 0.08)
         })
     }
 }

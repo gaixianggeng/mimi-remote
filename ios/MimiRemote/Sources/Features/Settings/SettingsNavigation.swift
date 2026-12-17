@@ -712,6 +712,8 @@ struct SettingsDestinationView: View {
     @EnvironmentObject private var appStore: AppStore
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     let destination: SettingsDestination
@@ -729,9 +731,30 @@ struct SettingsDestinationView: View {
         hasCompactTabBar && !hasBottomTabBar
     }
 
+    /// 半高玻璃弹窗内除 `.connection` / `.addComputer`（各自已有专属关闭钮）外的二级页，
+    /// 统一复用与根页一致的原生玻璃 `✕` 关闭钮。
+    private var showsUnifiedSheetCloseButton: Bool {
+        guard settingsUsesTranslucentSheet, settingsSheetDismiss != nil else {
+            return false
+        }
+        switch destination {
+        case .connection, .addComputer:
+            return false
+        default:
+            return true
+        }
+    }
+
     var body: some View {
         destinationContent
             .toolbar(hidesTopTabBar ? .hidden : .automatic, for: .tabBar)
+            .toolbar {
+                if showsUnifiedSheetCloseButton, let settingsSheetDismiss {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton(action: settingsSheetDismiss)
+                    }
+                }
+            }
     }
 
     @ViewBuilder

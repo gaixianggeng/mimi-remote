@@ -1,206 +1,42 @@
 import SwiftUI
 
-/// Spotify 质感半高毛玻璃「我的」弹窗共用的半透明卡片表面与描边度量。
+/// 「我的」原生玻璃弹窗顶部英雄卡与内嵌微格共用的色彩与尺寸度量。
 enum CompactMeSheetSurfaceStyle {
-    static let heroCornerRadius: CGFloat = 22
-    static let groupCornerRadius: CGFloat = 18
-    static let quotaTileCornerRadius: CGFloat = 13
-    static let quotaTrackHeight: CGFloat = 4.5
-    static let horizontalInset: CGFloat = 16
-    static let sectionSpacing: CGFloat = 14
-    static let groupTitleBottomSpacing: CGFloat = 6
-
-    static func cardFill(
-        colorScheme: ColorScheme,
-        reduceTransparency: Bool,
-        increasedContrast: Bool,
-        tokens: ThemeTokens
-    ) -> Color {
-        if reduceTransparency || increasedContrast {
-            return tokens.settingsGroupBackground
-        }
-        return colorScheme == .dark
-            ? Color.white.opacity(0.085)
-            : Color.white.opacity(0.66)
-    }
-
-    static func cardBorder(
-        colorScheme: ColorScheme,
-        reduceTransparency: Bool,
-        increasedContrast: Bool,
-        tokens: ThemeTokens
-    ) -> Color {
-        if reduceTransparency || increasedContrast {
-            return tokens.settingsRowSeparator
-        }
-        return colorScheme == .dark
-            ? Color.white.opacity(0.13)
-            : Color.white.opacity(0.82)
-    }
-
-    static func cardShadowColor(
-        colorScheme: ColorScheme,
-        reduceTransparency: Bool
-    ) -> Color {
-        guard !reduceTransparency else { return .clear }
-        return colorScheme == .dark
-            ? Color.black.opacity(0.28)
-            : Color(red: 28.0 / 255.0, green: 18.0 / 255.0, blue: 34.0 / 255.0).opacity(0.05)
-    }
+    static let hostGlyphTileSize: CGFloat = 42
+    static let hostGlyphCornerRadius: CGFloat = 13
+    static let quotaTileCornerRadius: CGFloat = 15
+    static let quotaTrackHeight: CGFloat = 4
 
     static func dividerColor(colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
             ? Color.white.opacity(0.09)
-            : Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0).opacity(0.075)
+            : Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0).opacity(0.08)
     }
 
-    static func quotaTileFill(
+    static func tileFill(
         colorScheme: ColorScheme,
         reduceTransparency: Bool
     ) -> Color {
         if colorScheme == .dark {
-            return Color.white.opacity(reduceTransparency ? 0.10 : 0.055)
+            return Color.white.opacity(reduceTransparency ? 0.11 : 0.06)
         }
-        return Color(red: 128.0 / 255.0, green: 128.0 / 255.0, blue: 140.0 / 255.0)
-            .opacity(reduceTransparency ? 0.12 : 0.07)
+        return Color(red: 120.0 / 255.0, green: 116.0 / 255.0, blue: 130.0 / 255.0)
+            .opacity(reduceTransparency ? 0.13 : 0.08)
     }
 
     static func quotaTrackFill(colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color.white.opacity(0.11)
-            : Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0).opacity(0.08)
+            ? Color.white.opacity(0.12)
+            : Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0).opacity(0.09)
     }
 }
 
-struct CompactMeGlassCardModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @EnvironmentObject private var themeStore: ThemeStore
-
-    let cornerRadius: CGFloat
-
-    func body(content: Content) -> some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-
-        content
-            .background(
-                shape.fill(
-                    CompactMeSheetSurfaceStyle.cardFill(
-                        colorScheme: colorScheme,
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: increasedContrast,
-                        tokens: tokens
-                    )
-                )
-            )
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(
-                    CompactMeSheetSurfaceStyle.cardBorder(
-                        colorScheme: colorScheme,
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: increasedContrast,
-                        tokens: tokens
-                    ),
-                    lineWidth: 0.5
-                )
-                .allowsHitTesting(false)
-            }
-            .shadow(
-                color: CompactMeSheetSurfaceStyle.cardShadowColor(
-                    colorScheme: colorScheme,
-                    reduceTransparency: reduceTransparency
-                ),
-                radius: colorScheme == .dark ? 10 : 8,
-                x: 0,
-                y: colorScheme == .dark ? 5 : 3
-            )
-    }
-}
-
-extension View {
-    func compactMeGlassCard(cornerRadius: CGFloat = CompactMeSheetSurfaceStyle.groupCornerRadius) -> some View {
-        modifier(CompactMeGlassCardModifier(cornerRadius: cornerRadius))
-    }
-}
-
-/// 紧凑「我的」半高弹窗根页顶部轻头部：左粗体「我的」+ 右圆形半透明玻璃关闭键，
-/// 避免全高系统导航栏抢占半高视口空间；push 进入二级页后由系统恢复原生导航栏。
-struct CompactMeSheetHeaderBar: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @EnvironmentObject private var themeStore: ThemeStore
-
-    let onClose: () -> Void
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        let increasedContrast = colorSchemeContrast == .increased
-
-        HStack(alignment: .center, spacing: 12) {
-            Text(L10n.text("ui.me"))
-                .font(themeStore.uiFont(size: 19, weight: .bold))
-                .foregroundStyle(tokens.primaryText)
-                .lineLimit(1)
-
-            Spacer(minLength: 0)
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryText)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        Circle().fill(
-                            CompactMeSheetSurfaceStyle.cardFill(
-                                colorScheme: colorScheme,
-                                reduceTransparency: reduceTransparency,
-                                increasedContrast: increasedContrast,
-                                tokens: tokens
-                            )
-                        )
-                    )
-                    .overlay {
-                        Circle().strokeBorder(
-                            CompactMeSheetSurfaceStyle.cardBorder(
-                                colorScheme: colorScheme,
-                                reduceTransparency: reduceTransparency,
-                                increasedContrast: increasedContrast,
-                                tokens: tokens
-                            ),
-                            lineWidth: 0.5
-                        )
-                    }
-                    .frame(width: 44, height: 44, alignment: .trailing)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.vertical, -7)
-            .accessibilityLabel(L10n.text("ui.close_settings"))
-            .accessibilityIdentifier("settings.close")
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 18)
-        .padding(.bottom, 8)
-    }
-}
-
-/// 合体英雄卡顶部状态/线路小胶囊的纯规则解析，便于单测覆盖在线、连接中与断线态。
-enum CompactMeHeroBadgeState: Equatable {
-    case online(String)
-    case connecting(String)
-    case warning(String)
-
-    var text: String {
-        switch self {
-        case let .online(label), let .connecting(label), let .warning(label):
-            return label
-        }
-    }
+/// 英雄卡主机名下方单行状态的纯规则解析：
+/// 状态只写一处，彻底消除「正在连接…」在胶囊和副标题里重复出现两遍的问题。
+struct CompactMeHeroStatusSummary: Equatable {
+    let text: String
+    let isWarning: Bool
+    let isConnecting: Bool
 
     static func resolve(
         connectionStatus: ConnectionStatus,
@@ -208,37 +44,59 @@ enum CompactMeHeroBadgeState: Equatable {
         isNetworkUnavailable: Bool,
         terminationTitle: String?,
         requiresRePairing: Bool,
+        probeDetail: String?,
         routeTitle: String?
     ) -> Self {
-        if let terminationTitle, !terminationTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .warning(terminationTitle)
+        if let terminationTitle {
+            let trimmed = terminationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return Self(text: trimmed, isWarning: true, isConnecting: false)
+            }
         }
         if isNetworkUnavailable {
-            return .warning(L10n.text("ui.network_is_unavailable"))
+            return Self(text: L10n.text("ui.network_is_unavailable"), isWarning: true, isConnecting: false)
         }
         if requiresRePairing {
-            return .warning(L10n.text("ui.connection_interrupted"))
+            return Self(text: L10n.text("ui.connection_interrupted"), isWarning: true, isConnecting: false)
         }
         if isEstablishingConnection || connectionStatus == .testing {
-            return .connecting(L10n.text("ui.connecting"))
+            return Self(text: L10n.text("ui.connecting"), isWarning: false, isConnecting: true)
         }
         switch connectionStatus {
         case .connected:
-            let trimmedRoute = routeTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return .online(trimmedRoute.isEmpty ? L10n.text("ui.connected") : trimmedRoute)
+            let connected = L10n.text("ui.connected")
+            if let probeDetail {
+                let trimmed = probeDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false)
+                }
+            }
+            if let routeTitle {
+                let trimmed = routeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false)
+                }
+            }
+            return Self(text: connected, isWarning: false, isConnecting: false)
         case .failed:
-            return .warning(L10n.text("ui.connection_interrupted"))
+            return Self(text: L10n.text("ui.connection_interrupted"), isWarning: true, isConnecting: false)
         case .testing:
-            return .connecting(L10n.text("ui.connecting"))
+            return Self(text: L10n.text("ui.connecting"), isWarning: false, isConnecting: true)
         case .idle:
-            let trimmedRoute = routeTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return .connecting(trimmedRoute.isEmpty ? connectionStatus.title : trimmedRoute)
+            if let routeTitle {
+                let trimmed = routeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return Self(text: trimmed, isWarning: false, isConnecting: false)
+                }
+            }
+            return Self(text: connectionStatus.title, isWarning: false, isConnecting: false)
         }
     }
 }
 
-/// 紧凑「我的」半高毛玻璃弹窗顶部的「设备 + 剩余额度」合体英雄卡（样式 A · 三列紧凑进度条）。
+/// 紧凑「我的」原生玻璃弹窗顶部的「设备 + 剩余额度」合体英雄卡（v4 · 左侧 42×42 彩色图标格 + 样式 A 三列进度条）。
 ///
+/// 嵌入系统原生 `Form` 的首组 `Section`（经 `.settingsGroupRowStyle()` 统一原生玻璃分组卡），
 /// 不改动既有 `SettingsConnectionCard` 与 `AccountTokenUsageCard`，确保现有宽屏「我的」页及快照测试零变化。
 struct CompactMeHeroCard: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -250,11 +108,8 @@ struct CompactMeHeroCard: View {
 
     let isUnpaired: Bool
     let deviceName: String
-    let statusText: String
-    let savedDeviceCount: Int
+    let statusSummary: CompactMeHeroStatusSummary
     let statusTint: Color
-    let badge: CompactMeHeroBadgeState
-    let warningText: String?
     let hostPlatform: HostPlatformIconKind
     let codexDisplay: CodexUsageWindowsDisplay
     let claudeDisplay: CodexUsageWindowsDisplay
@@ -282,7 +137,7 @@ struct CompactMeHeroCard: View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         if isUnpaired {
-            unpairedHeroCard(tokens: tokens)
+            unpairedHeroRow(tokens: tokens)
         } else {
             VStack(spacing: 0) {
                 pairedHostHeader(tokens: tokens)
@@ -290,114 +145,117 @@ struct CompactMeHeroCard: View {
                 Rectangle()
                     .fill(CompactMeSheetSurfaceStyle.dividerColor(colorScheme: colorScheme))
                     .frame(height: pixelLength)
-                    .padding(.horizontal, CompactMeSheetSurfaceStyle.horizontalInset)
+                    .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
 
                 quotaSection(tokens: tokens)
             }
-            .compactMeGlassCard(cornerRadius: CompactMeSheetSurfaceStyle.heroCornerRadius)
         }
     }
 
-    private func unpairedHeroCard(tokens: ThemeTokens) -> some View {
+    private func unpairedHeroRow(tokens: ThemeTokens) -> some View {
         NavigationLink(value: SettingsDestination.connection) {
             HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .center, spacing: 7) {
-                        Circle()
-                            .fill(tokens.warning)
-                            .frame(width: 8, height: 8)
-                            .accessibilityHidden(true)
-
-                        Text(L10n.text("ui.connect_computer"))
-                            .font(themeStore.uiFont(size: 18, weight: .bold))
-                            .foregroundStyle(tokens.primaryText)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                    }
-
-                    Text(L10n.text("ui.not_connected_to_mac_yet"))
-                        .font(themeStore.uiFont(size: 12.5))
-                        .foregroundStyle(tokens.secondaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 8) {
+                RoundedRectangle(
+                    cornerRadius: CompactMeSheetSurfaceStyle.hostGlyphCornerRadius,
+                    style: .continuous
+                )
+                .fill(
+                    CompactMeSheetSurfaceStyle.tileFill(
+                        colorScheme: colorScheme,
+                        reduceTransparency: reduceTransparency
+                    )
+                )
+                .frame(
+                    width: CompactMeSheetSurfaceStyle.hostGlyphTileSize,
+                    height: CompactMeSheetSurfaceStyle.hostGlyphTileSize
+                )
+                .overlay {
                     Image(systemName: "desktopcomputer")
-                        .font(.system(size: 22, weight: .regular))
+                        .font(.system(size: 20, weight: .regular))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(tokens.warning)
-                        .accessibilityHidden(true)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(tokens.tertiaryText)
-                        .accessibilityHidden(true)
                 }
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text("ui.connect_computer"))
+                        .font(themeStore.uiFont(size: 17, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+
+                    HStack(alignment: .center, spacing: 6) {
+                        Circle()
+                            .fill(tokens.warning)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+
+                        Text(L10n.text("ui.not_connected_to_mac_yet"))
+                            .font(themeStore.uiFont(size: 13))
+                            .foregroundStyle(tokens.secondaryText)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, CompactMeSheetSurfaceStyle.horizontalInset)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }
-        .buttonStyle(.plain)
-        .compactMeGlassCard(cornerRadius: CompactMeSheetSurfaceStyle.heroCornerRadius)
         .accessibilityIdentifier("settings.deviceCard.unpaired")
     }
 
     private func pairedHostHeader(tokens: ThemeTokens) -> some View {
-        let subtitle: String
-        if let warningText, !warningText.isEmpty {
-            subtitle = warningText
-        } else {
-            let saved = L10n.plural("ui.saved_macs_count", count: max(savedDeviceCount, 1))
-            subtitle = "\(statusText) · \(saved)"
-        }
-
-        return Button(action: onOpenDevices) {
+        Button(action: onOpenDevices) {
             HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .center, spacing: 7) {
-                        Text(deviceName)
-                            .font(themeStore.uiFont(size: 18, weight: .bold))
-                            .foregroundStyle(tokens.primaryText)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                            .truncationMode(.tail)
+                RoundedRectangle(
+                    cornerRadius: CompactMeSheetSurfaceStyle.hostGlyphCornerRadius,
+                    style: .continuous
+                )
+                .fill(
+                    CompactMeSheetSurfaceStyle.tileFill(
+                        colorScheme: colorScheme,
+                        reduceTransparency: reduceTransparency
+                    )
+                )
+                .frame(
+                    width: CompactMeSheetSurfaceStyle.hostGlyphTileSize,
+                    height: CompactMeSheetSurfaceStyle.hostGlyphTileSize
+                )
+                .overlay {
+                    HostPlatformGlyph(kind: hostPlatform, size: 26)
+                }
+                .accessibilityHidden(true)
 
-                        badgePill(tokens: tokens)
-                            .layoutPriority(1)
-                    }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(deviceName)
+                        .font(themeStore.uiFont(size: 17, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.tail)
 
-                    HStack(alignment: .center, spacing: 5) {
+                    HStack(alignment: .center, spacing: 6) {
                         Circle()
                             .fill(statusTint)
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
 
-                        Text(subtitle)
-                            .font(themeStore.uiFont(size: 12.5))
-                            .foregroundStyle(warningText != nil ? tokens.warning : tokens.secondaryText)
+                        Text(statusSummary.text)
+                            .font(themeStore.uiFont(size: 13))
+                            .foregroundStyle(statusSummary.isWarning ? tokens.warning : tokens.secondaryText)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
                             .truncationMode(.tail)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 8)
-
-                HStack(spacing: 8) {
-                    HostPlatformGlyph(kind: hostPlatform, size: 28)
-                        .accessibilityHidden(true)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(tokens.tertiaryText)
-                        .accessibilityHidden(true)
-                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tokens.tertiaryText)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, CompactMeSheetSurfaceStyle.horizontalInset)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
+            .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
+            .padding(.top, 13)
+            .padding(.bottom, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
@@ -406,41 +264,14 @@ struct CompactMeHeroCard: View {
         .accessibilityIdentifier("settings.deviceCard")
     }
 
-    private func badgePill(tokens: ThemeTokens) -> some View {
-        let foreground: Color
-        let background: Color
-        switch badge {
-        case .online:
-            foreground = tokens.success
-            background = tokens.success.opacity(colorScheme == .dark ? 0.18 : 0.14)
-        case .connecting:
-            foreground = tokens.secondaryText
-            background = tokens.tertiaryText.opacity(colorScheme == .dark ? 0.18 : 0.12)
-        case .warning:
-            foreground = tokens.warning
-            background = tokens.warning.opacity(colorScheme == .dark ? 0.20 : 0.16)
-        }
-
-        return Text(badge.text)
-            .font(themeStore.uiFont(size: 10.5, weight: .semibold))
-            .foregroundStyle(foreground)
-            .lineLimit(1)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(background)
-            )
-    }
-
     private func quotaSection(tokens: ThemeTokens) -> some View {
         let items = usageItems
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Text(L10n.text("ui.remaining_quota"))
-                    .font(themeStore.uiFont(size: 11.5, weight: .medium))
-                    .foregroundStyle(tokens.tertiaryText)
+                    .font(themeStore.uiFont(size: 12.5, weight: .medium))
+                    .foregroundStyle(tokens.secondaryText)
 
                 Spacer(minLength: 0)
 
@@ -471,9 +302,9 @@ struct CompactMeHeroCard: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("settings.tokenUsage.quota")
         }
-        .padding(.horizontal, CompactMeSheetSurfaceStyle.horizontalInset)
-        .padding(.top, 9)
-        .padding(.bottom, 11)
+        .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
+        .padding(.top, 10)
+        .padding(.bottom, 13)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.tokenUsage")
     }
@@ -482,24 +313,21 @@ struct CompactMeHeroCard: View {
         Button {
             Task { await onRefreshQuota() }
         } label: {
-            HStack(spacing: 4) {
+            Group {
                 if isRefreshingQuota {
                     ProgressView()
                         .controlSize(.mini)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(tokens.tertiaryText)
                 }
-                Text(L10n.text("ui.refresh"))
-                    .font(themeStore.uiFont(size: 11.5, weight: .medium))
             }
-            .foregroundStyle(tokens.secondaryText)
-            .padding(.leading, 10)
-            .padding(.vertical, 6)
+            .frame(width: 40, height: 32, alignment: .trailing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.vertical, -6)
+        .padding(.vertical, -8)
         .disabled(isRefreshingQuota)
         .accessibilityLabel(
             isRefreshingQuota
@@ -515,13 +343,13 @@ struct CompactMeHeroCard: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             Text("\(item.providerName) · \(item.window.label)")
-                .font(themeStore.uiFont(size: 11, weight: .medium))
+                .font(themeStore.uiFont(size: 11.5, weight: .medium))
                 .foregroundStyle(tokens.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
 
             Text(item.window.remainingPercentText ?? "—")
-                .font(themeStore.uiFont(size: 16, weight: .bold))
+                .font(themeStore.uiFont(size: 17, weight: .bold))
                 .monospacedDigit()
                 .foregroundStyle(item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText)
                 .lineLimit(1)
@@ -551,7 +379,7 @@ struct CompactMeHeroCard: View {
             .padding(.bottom, 4)
 
             Text(resetText)
-                .font(themeStore.uiFont(size: 10))
+                .font(themeStore.uiFont(size: 10.5))
                 .monospacedDigit()
                 .foregroundStyle(tokens.tertiaryText)
                 .lineLimit(1)
@@ -566,7 +394,7 @@ struct CompactMeHeroCard: View {
                 style: .continuous
             )
             .fill(
-                CompactMeSheetSurfaceStyle.quotaTileFill(
+                CompactMeSheetSurfaceStyle.tileFill(
                     colorScheme: colorScheme,
                     reduceTransparency: reduceTransparency
                 )

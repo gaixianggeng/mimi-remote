@@ -9464,6 +9464,23 @@
         }
       }
     },
+    "ui.connection_settings_section": {
+      "comment": "Section header for connection settings on the computer connection screen.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接设置"
+          }
+        }
+      }
+    },
     "ui.connection_speed_test": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -9511,6 +9528,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tailscale"
+          }
+        }
+      }
+    },
+    "ui.connection_stat_computer_version": {
+      "comment": "Label for host app version stat tile on the computer connection hero card.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host Version"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端版本"
+          }
+        }
+      }
+    },
+    "ui.connection_stat_latency": {
+      "comment": "Label for connection latency stat tile on the computer connection hero card.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latency"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "延迟"
           }
         }
       }
@@ -11347,6 +11398,23 @@
         }
       }
     },
+    "ui.default_assistant": {
+      "comment": "Row title for selecting the default agent in new sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认助手"
+          }
+        }
+      }
+    },
     "ui.default_model": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -11378,6 +11446,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能从这台电脑获取 %@ 的模型列表，点右上角刷新重试。"
+          }
+        }
+      }
+    },
+    "ui.default_model_follow_default": {
+      "comment": "Short summary label indicating a runtime inherits the host CLI default model.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随默认"
           }
         }
       }
@@ -11464,6 +11549,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "型号未确认"
+          }
+        }
+      }
+    },
+    "ui.default_models_footer": {
+      "comment": "Footer explaining model and reasoning effort selection in default model settings.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose model and reasoning effort on the next screen. \"Follow Default\" uses the computer CLI's current setting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型和推理强度在下一级选择；「跟随默认」使用电脑端 CLI 的当前设置。"
           }
         }
       }
@@ -13679,6 +13781,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "在 Mac 上开启"
+          }
+        }
+      }
+    },
+    "ui.enabled_assistants": {
+      "comment": "Section header for toggling enabled agents.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabled Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启的助手"
+          }
+        }
+      }
+    },
+    "ui.enabled_assistants_footer": {
+      "comment": "Footer explaining enabled agents appear in workspaces and new sessions with at least one required.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabled agents appear in workspaces and new sessions. Keep at least 1 enabled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启的助手会出现在工作区和新建会话里，至少保留 1 个。"
           }
         }
       }
@@ -27360,6 +27496,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "其他电脑"
+          }
+        }
+      }
+    },
+    "ui.other_computers_long_press_footer": {
+      "comment": "Footer explaining long press on other computers reveals rename or forget actions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Long press another computer to rename or forget it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按其他电脑可重命名或忘记。"
           }
         }
       }
@@ -53738,6 +53891,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "猪八戒"
+          }
+        }
+      }
+    },
+    "ui.workspace_combine_all_assistants": {
+      "comment": "Toggle title for combining all enabled agents in workspace view by default.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show All Agents in Workspaces"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区汇总全部助手"
+          }
+        }
+      }
+    },
+    "ui.workspace_combine_all_assistants_footer": {
+      "comment": "Footer explaining the combine all agents in workspaces toggle.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When enabled, opening a workspace merges sessions from all enabled agents by default."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，进入工作区默认合并展示所有已开启助手的会话。"
           }
         }
       }

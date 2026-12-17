@@ -264,95 +264,121 @@ final class DeviceTabNavigationTests: XCTestCase {
         XCTAssertNil(bridge.activeWorkspaceID)
     }
 
-    func testCompactMeSheetMetricsAutoExpandsForSubpagesAndKeepsHalfHeightDefault() {
+    func testCompactMeSheetMetricsPreservesCurrentDetentAcrossSubpageNavigation() {
         XCTAssertGreaterThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.64)
         XCTAssertLessThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.72)
         XCTAssertEqual(
             CompactMeSheetMetrics.initialDetent(mePathCount: 0),
             CompactMeSheetMetrics.defaultDetent
         )
-        XCTAssertEqual(CompactMeSheetMetrics.initialDetent(mePathCount: 1), .large)
         XCTAssertEqual(
-            CompactMeSheetMetrics.nextDetent(current: CompactMeSheetMetrics.defaultDetent, mePathCount: 1),
+            CompactMeSheetMetrics.initialDetent(mePathCount: 1),
+            CompactMeSheetMetrics.defaultDetent,
+            "v4 保持半高初始尺寸，不再自动拉高到全高"
+        )
+        XCTAssertEqual(
+            CompactMeSheetMetrics.detentAfterNavigationChange(
+                current: CompactMeSheetMetrics.defaultDetent,
+                mePathCount: 1
+            ),
+            CompactMeSheetMetrics.defaultDetent,
+            "推入二级页时保持当前半高，不与横推动画叠加顿挫"
+        )
+        XCTAssertEqual(
+            CompactMeSheetMetrics.detentAfterNavigationChange(current: .large, mePathCount: 1),
             .large
         )
         XCTAssertEqual(
-            CompactMeSheetMetrics.nextDetent(current: .large, mePathCount: 0),
+            CompactMeSheetMetrics.detentAfterNavigationChange(current: .large, mePathCount: 0),
             .large
-        )
-        XCTAssertEqual(
-            CompactMeSheetMetrics.nextDetent(current: CompactMeSheetMetrics.defaultDetent, mePathCount: 0),
-            CompactMeSheetMetrics.defaultDetent
         )
     }
 
-    func testCompactMeHeroBadgeStateCoversOnlineConnectingAndWarningStates() {
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .connected("ok"),
-                isEstablishingConnection: false,
-                isNetworkUnavailable: false,
-                terminationTitle: nil,
-                requiresRePairing: false,
-                routeTitle: "Tailscale"
-            ),
-            .online("Tailscale")
+    func testCompactMeHeroStatusSummaryEliminatesDuplicateConnectingTextAndFormatsOnlineLatency() {
+        let onlineWithProbe = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: "中转 101 ms",
+            routeTitle: "Mimi 中转"
         )
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .connected("ok"),
-                isEstablishingConnection: false,
-                isNetworkUnavailable: false,
-                terminationTitle: nil,
-                requiresRePairing: false,
-                routeTitle: nil
-            ),
-            .online(L10n.text("ui.connected"))
+        XCTAssertEqual(onlineWithProbe.text, "\(L10n.text("ui.connected")) · 中转 101 ms")
+        XCTAssertFalse(onlineWithProbe.isWarning)
+        XCTAssertFalse(onlineWithProbe.isConnecting)
+
+        let onlineWithRouteOnly = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: nil,
+            routeTitle: "Tailscale"
         )
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .testing,
-                isEstablishingConnection: true,
-                isNetworkUnavailable: false,
-                terminationTitle: nil,
-                requiresRePairing: false,
-                routeTitle: "Tailscale"
-            ),
-            .connecting(L10n.text("ui.connecting"))
+        XCTAssertEqual(onlineWithRouteOnly.text, "\(L10n.text("ui.connected")) · Tailscale")
+        XCTAssertFalse(onlineWithRouteOnly.isWarning)
+
+        let onlineBare = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: nil,
+            routeTitle: nil
         )
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .connected("ok"),
-                isEstablishingConnection: false,
-                isNetworkUnavailable: true,
-                terminationTitle: nil,
-                requiresRePairing: false,
-                routeTitle: "Tailscale"
-            ),
-            .warning(L10n.text("ui.network_is_unavailable"))
+        XCTAssertEqual(onlineBare.text, L10n.text("ui.connected"))
+
+        let connecting = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .testing,
+            isEstablishingConnection: true,
+            isNetworkUnavailable: false,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: "中转 101 ms",
+            routeTitle: "Tailscale"
         )
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .connected("ok"),
-                isEstablishingConnection: false,
-                isNetworkUnavailable: false,
-                terminationTitle: "Token expired",
-                requiresRePairing: false,
-                routeTitle: "Tailscale"
-            ),
-            .warning("Token expired")
+        XCTAssertEqual(connecting.text, L10n.text("ui.connecting"))
+        XCTAssertTrue(connecting.isConnecting)
+        XCTAssertFalse(connecting.isWarning)
+
+        let networkDown = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: true,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: nil,
+            routeTitle: "Tailscale"
         )
-        XCTAssertEqual(
-            CompactMeHeroBadgeState.resolve(
-                connectionStatus: .failed("timeout"),
-                isEstablishingConnection: false,
-                isNetworkUnavailable: false,
-                terminationTitle: nil,
-                requiresRePairing: false,
-                routeTitle: "Tailscale"
-            ),
-            .warning(L10n.text("ui.connection_interrupted"))
+        XCTAssertEqual(networkDown.text, L10n.text("ui.network_is_unavailable"))
+        XCTAssertTrue(networkDown.isWarning)
+
+        let terminated = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            terminationTitle: "Token expired",
+            requiresRePairing: false,
+            probeDetail: nil,
+            routeTitle: "Tailscale"
         )
+        XCTAssertEqual(terminated.text, "Token expired")
+        XCTAssertTrue(terminated.isWarning)
+
+        let failed = CompactMeHeroStatusSummary.resolve(
+            connectionStatus: .failed("timeout"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            terminationTitle: nil,
+            requiresRePairing: false,
+            probeDetail: nil,
+            routeTitle: "Tailscale"
+        )
+        XCTAssertEqual(failed.text, L10n.text("ui.connection_interrupted"))
+        XCTAssertTrue(failed.isWarning)
     }
 
     @MainActor
@@ -394,15 +420,16 @@ final class DeviceTabNavigationTests: XCTestCase {
             fallbackDisplayName: "Gemini"
         )
 
-        // 1. 已配对合体英雄卡（样式 A 三列进度条）高度应紧凑，不抢占半高弹窗空间。
+        // 1. 已配对合体英雄卡（左侧 42x42 彩色图标格 + 样式 A 三列进度条）高度应紧凑。
         let pairedHero = CompactMeHeroCard(
             isUnpaired: false,
             deviceName: "Mac Studio",
-            statusText: L10n.text("ui.connected"),
-            savedDeviceCount: 2,
+            statusSummary: CompactMeHeroStatusSummary(
+                text: "\(L10n.text("ui.connected")) · Tailscale 14 ms",
+                isWarning: false,
+                isConnecting: false
+            ),
             statusTint: tokens.success,
-            badge: .online("Tailscale"),
-            warningText: nil,
             hostPlatform: .apple,
             codexDisplay: codexDisplay,
             claudeDisplay: emptyClaudeDisplay,
@@ -423,33 +450,28 @@ final class DeviceTabNavigationTests: XCTestCase {
         XCTAssertLessThanOrEqual(heroSize.height, 215, "样式 A 合体英雄卡应保持紧凑高度以便半高视口完整展示会话偏好")
 
         let standardHalfHeight = floor(852 * CompactMeSheetMetrics.defaultDetentFraction)
-        let headerSize = UIHostingController(
-            rootView: CompactMeSheetHeaderBar(onClose: {})
-                .environmentObject(themeStore)
-                .environment(\.colorScheme, .light)
-        )
-        .sizeThatFits(in: CGSize(width: 393, height: 120))
-        let threeBlockEstimatedBottom = headerSize.height
-            + 2
+        let nativeSheetInlineNavBarHeight: CGFloat = 54
+        let threeBlockEstimatedBottom = nativeSheetInlineNavBarHeight
+            + 6
             + heroSize.height
-            + CompactMeSheetSurfaceStyle.sectionSpacing
-            + 22 // 「会话偏好」分组标题
+            + 38 // 「会话偏好」分组标题（16 top + 16 text + 6 bottom）
             + (SettingsLayoutMetrics.standardRowHeight * 3)
         XCTAssertLessThanOrEqual(
             threeBlockEstimatedBottom,
             standardHalfHeight - 34,
-            "带满 3 列额度条的合体英雄卡 + 完整「会话偏好」三行必须稳稳落在默认半高视口与安全区内：total=\(threeBlockEstimatedBottom), usable=\(standardHalfHeight - 34)"
+            "带原生导航栏 + 3 列额度条英雄卡 + 完整「会话偏好」三行必须稳稳落在默认半高视口与安全区内：total=\(threeBlockEstimatedBottom), usable=\(standardHalfHeight - 34)"
         )
 
         // 2. 未配对英雄卡不显示额度区，高度更紧凑。
         let unpairedHero = CompactMeHeroCard(
             isUnpaired: true,
             deviceName: "",
-            statusText: L10n.text("ui.not_connected"),
-            savedDeviceCount: 0,
+            statusSummary: CompactMeHeroStatusSummary(
+                text: L10n.text("ui.not_connected"),
+                isWarning: true,
+                isConnecting: false
+            ),
             statusTint: tokens.warning,
-            badge: .warning(L10n.text("ui.not_connected")),
-            warningText: nil,
             hostPlatform: .genericComputer,
             codexDisplay: CodexUsageWindowsDisplay.make(rateLimit: nil, now: now),
             claudeDisplay: emptyClaudeDisplay,
@@ -466,10 +488,10 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let unpairedSize = UIHostingController(rootView: unpairedHero)
             .sizeThatFits(in: CGSize(width: 361, height: 220))
-        XCTAssertGreaterThan(unpairedSize.height, 56)
+        XCTAssertGreaterThan(unpairedSize.height, 48)
         XCTAssertLessThan(unpairedSize.height, heroSize.height)
 
-        // 3. 验证半透明「我的」弹窗在标准 iPhone 默认半高（68% of 852pt）内同时完整露出
+        // 3. 验证原生导航栏 + 原生 Form 半透明「我的」弹窗在标准 iPhone 默认半高（68% of 852pt）内同时完整露出
         //    ① 主机卡 ② 剩余额度 ③ 完整「会话偏好」三行（末行 settings.defaultSendMethod）。
         let keychain = TestKeychainOperations()
         let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))

@@ -240,14 +240,17 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let claude = element("settings.defaultModels.model.claude")
         XCTAssertTrue(codex.waitForExistence(timeout: 8))
         XCTAssertTrue(claude.waitForExistence(timeout: 8))
-        XCTAssertTrue(
-            element("settings.defaultModels.refresh").waitForExistence(timeout: 30),
-            "页内应有刷新入口（加载中显示转圈，结束后出现按钮）"
+        XCTAssertFalse(
+            element("settings.defaultModels.refresh").exists,
+            "v4 改由下拉刷新与后台自动拉取，导航栏右上不再重复放置单独刷新按钮"
         )
-        XCTAssertEqual(codex.value as? String, "GPT-6 Astra（跟随默认）")
+        let codexValue = codex.value as? String ?? ""
+        XCTAssertTrue(codexValue.contains("GPT-6 Astra"), "Codex 摘要应展示生效模型名：actual=\(codexValue)")
         let claudeValue = claude.value as? String ?? ""
-        XCTAssertTrue(claudeValue.contains("型号未确认") || claudeValue.contains("正在加载模型…"))
-        XCTAssertTrue(claudeValue.contains("跟随默认"))
+        XCTAssertTrue(
+            claudeValue.contains("跟随默认") || claudeValue.contains("正在加载模型…"),
+            "未确认模型时应诚实展示单行「跟随默认」摘要：actual=\(claudeValue)"
+        )
         capture("default-model-resolved-display")
     }
 
@@ -324,6 +327,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
 
     /// 真机验收发现：从中转页进 Mimi 页后点「加入用户群」，新页面被插到 Mimi 页下面，要返回一次才看得到。
     func testTailcatRelayCommunityLinkOpensOnTopOfMimiPage() throws {
+        // v4 已将「中转服务」合并进「连接方式」二级页，先点连接方式再进中转服务。
+        let method = element("settings.connection.tailcat")
+        scrollTo(method)
+        method.tap()
         let relay = element("settings.connection.managedConnection")
         scrollTo(relay)
         relay.tap()
@@ -360,6 +367,9 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         capture("installer-windows-landscape")
         XCUIDevice.shared.orientation = .portrait
         returnToDeviceHome()
+        let method = element("settings.connection.tailcat")
+        scrollTo(method)
+        method.tap()
         let managed = element("settings.connection.managedConnection")
         scrollTo(managed)
         managed.tap()
@@ -371,6 +381,8 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertFalse(element("settings.relay.mimi").exists)
         XCTAssertFalse(element("settings.relay.scan").exists)
         capture("managed-connection-devices")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(element("settings.connection.managedConnection").waitForExistence(timeout: 8))
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 10))
     }
@@ -440,11 +452,11 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         }
         capture("r2-03-exited-to-workbench-single-canvas")
 
-        // 打开「我的」Sheet（内含顶部未连接设备入口）并关闭，验证单画布底栏入口可持续往返。
+        // 打开「我的」Sheet（内含顶部未连接设备引导卡，未配对态不显示额度区）并关闭，验证单画布底栏入口可持续往返。
         if expectsCompactNavigation {
             element("compact.dock.me").tap()
             XCTAssertTrue(element("settings.deviceCard.unpaired").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("settings.tokenUsage").waitForExistence(timeout: 10))
+            XCTAssertFalse(element("settings.tokenUsage").exists, "未配对态合体英雄卡不显示额度区")
             XCTAssertTrue(element("settings.close").waitForExistence(timeout: 5))
             capture("r2-04-me-sheet-from-dock")
             element("settings.close").tap()
