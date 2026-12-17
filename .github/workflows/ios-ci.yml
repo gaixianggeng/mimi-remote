@@ -18,50 +18,6 @@ on:
         required: false
         default: "Nightly Internal TestFlight"
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - "contracts/host-cli/**"
-      - "ios/MimiRemote/**"
-      - "experiments/tailcat/**"
-      - "contracts/mimi-protocol/**"
-      - "internal/protocolcontract/**"
-      - "scripts/ios-dev.sh"
-      - "scripts/build-tailcat-mobile.sh"
-      - "scripts/ios-device-lease.sh"
-      - "scripts/ios-build-evidence.sh"
-      - "scripts/ios-device-gui-handoff-macos.sh"
-      - "scripts/test-ios-device-management.sh"
-      - "scripts/test-ios-build-evidence.sh"
-      - "scripts/test-tailcat-mobile-build.sh"
-      - "scripts/test-ios-device-gui-handoff-macos.sh"
-      - "scripts/testdata/ios-device-management/**"
-      - "scripts/testdata/tailcat-mobile/**"
-      - "scripts/test-conversation-regressions.sh"
-      - "scripts/check-critical-regressions.sh"
-      - "scripts/ios-test-inventory.py"
-      - "scripts/check-ios-test-selectors.sh"
-      - "scripts/test-ios-test-inventory.sh"
-      - "scripts/test-ios-full-suite.sh"
-      - "config/ios-tests/**"
-      - "scripts/test-ios-localization-smoke.sh"
-      - "scripts/check-ios-localization.sh"
-      - "scripts/test-check-ios-localization.sh"
-      - "scripts/check-ios-network-security.sh"
-      - "scripts/check-ios-privacy-manifest.sh"
-      - "scripts/check-app-store-metadata.sh"
-      - "scripts/ios_asc_cli.sh"
-      - "scripts/test-ios-asc-cli.sh"
-      - ".github/workflows/ios-ci.yml"
-      - ".github/workflows/nightly.yml"
-      - "scripts/check-nightly-release.sh"
-      - "scripts/generate-nightly-what-to-test.rb"
-      - "scripts/check-pr-gate.sh"
-      - "scripts/ci-pr-scope.sh"
-      - "config/release/ios-asc-cli.env"
-      - "config/release/ios-testflight.local.env"
-      - ".xcodebuildmcp/config.yaml"
   workflow_dispatch:
     inputs:
       publish_app_store:

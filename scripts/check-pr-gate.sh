@@ -40,7 +40,7 @@ done
 bash ./scripts/test-verify-change.sh
 bash ./scripts/test-ios-test-inventory.sh
 python3 ./scripts/test-conversation-results.py
-for suite in scripts/test-ci-apple-*.py; do
+for suite in scripts/test-ci-apple-*.py scripts/test-ci-main.py; do
   python3 -B "$suite"
 done
 bash ./scripts/check-critical-regressions.sh
@@ -118,7 +118,7 @@ assert_scope mimi_contract_generator true true false false false internal/protoc
 assert_scope mimi_contract_checker true false false false false scripts/check-mimi-protocol-contract.sh
 assert_scope critical_runner true true false false false scripts/test-conversation-regressions.sh
 assert_scope critical_result_policy true true false false false scripts/test-conversation-results.py
-assert_scope critical_checker true true false false false scripts/check-critical-regressions.sh
+assert_scope critical_checker false false false false false scripts/check-critical-regressions.sh
 assert_scope ios_test_inventory false true false false false scripts/ios-test-inventory.py
 assert_scope ios_test_selector_checker false true false false false scripts/check-ios-test-selectors.sh
 assert_scope ios_test_inventory_selftest false true false false false scripts/test-ios-test-inventory.sh
@@ -146,17 +146,29 @@ assert_scope config_example false false false false true config.example.json
 assert_scope source_size_only false false false false false scripts/check-source-size.sh
 assert_scope ios_with_size false true false false false scripts/check-source-size.sh ios/MimiRemote/Sources/App/App.swift
 assert_scope go_with_size true false false false false scripts/check-source-size.sh internal/httpapi/router.go
-assert_scope studio_linux_control true true true true true scripts/ci-apple-go.sh
-assert_scope apple_control true true true true true scripts/ci-apple-proof.py
-assert_scope apple_tests true true true true true scripts/test-ci-apple-trial.py
-assert_scope workflow true true true true true .github/workflows/pr-gate.yml
+assert_scope studio_linux_control true false false false false scripts/ci-apple-go.sh
+assert_scope apple_control false false false false false scripts/ci-apple-proof.py
+assert_scope apple_tests false false false false false scripts/test-ci-apple-trial.py
+assert_scope workflow false false false false false .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh
+assert_scope main_control false false false false false .github/workflows/main-ci.yml scripts/ci-main.py
+assert_scope go_workflow true false false false false .github/workflows/go-ci.yml
+assert_scope mac_workflow false false false true false .github/workflows/macos-ci.yml
+assert_scope ios_workflow false true false false false .github/workflows/ios-ci.yml
+assert_scope rust_workflow false false true false false .github/workflows/claude-bridge-ci.yml
+assert_scope docs_workflow false false false false true .github/workflows/docs-ci.yml
+assert_scope darwin_workflow false false false false false .github/workflows/darwin-go.yml
+assert_scope unknown_workflow true true true true true .github/workflows/new.yml
+assert_scope shared_action true true true true true .github/actions/example/action.yml
+assert_scope mixed_control true true false false false scripts/check-pr-gate.sh internal/httpapi/router.go ios/MimiRemote/project.yml
+assert_scope docs_push false false false false true README.md README.zh-CN.md docs/example.md
 for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
   file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
   mux_carrier_fixture host_cli_contract host_cli_contract_ndjson phase0_accepted_fixture \
-  phase0_malformed_fixture history_sync_regression workflow; do
+  phase0_malformed_fixture history_sync_regression darwin_workflow unknown_workflow shared_action mixed_control; do
   grep -Fqx 'darwin_go=true' "$test_root/${case_name}.output" || fail "$case_name 缺少 Darwin Go。"
 done
-for case_name in windows_go_only docs_only codex_snapshot_docs tailcat_source ios_only; do
+for case_name in windows_go_only docs_only codex_snapshot_docs tailcat_source ios_only workflow apple_control \
+  main_control apple_tests studio_linux_control go_workflow mac_workflow ios_workflow rust_workflow docs_workflow; do
   grep -Fqx 'darwin_go=false' "$test_root/${case_name}.output" || fail "$case_name 不需要 Darwin Go。"
 done
 assert_scope mixed true true true false true \
@@ -182,6 +194,9 @@ assert_windows_scope true scripts/publish-windows-client.ps1
 assert_windows_scope true scripts/copy-windows-client-notices.ps1
 assert_windows_scope true contracts/host-cli/relay-cases.json
 assert_windows_scope false internal/httpapi/router.go
+assert_windows_scope true .github/workflows/windows-ci.yml
+assert_windows_scope true .github/workflows/new.yml
+assert_windows_scope false .github/workflows/go-ci.yml scripts/ci-apple-go.sh .github/workflows/pr-gate.yml
 
 # 用固定的包清单验证选包逻辑，让门禁自检无需下载 Go 依赖。
 mkdir "$test_root/bin"
@@ -754,15 +769,6 @@ end
 
 macos_path = ".github/workflows/macos-ci.yml"
 macos_workflow = load_workflow(macos_path)
-macos_triggers = triggers(macos_workflow, macos_path)
-macos_push_paths = Array(macos_triggers.dig("push", "paths"))
-unless macos_push_paths.include?("macos/MimiRemoteMac/**") &&
-       macos_push_paths.include?("scripts/test-macos-app.sh") &&
-       macos_push_paths.include?("scripts/build-macos-installer.sh") &&
-       macos_push_paths.include?("scripts/check-macos-installer.sh") &&
-       macos_push_paths.include?("scripts/test-macos-installer-signing.sh")
-  abort("PR Gate 自检失败：Mac App CI 的 main push paths 与 PR scope 不一致。")
-end
 macos_job = macos_workflow.fetch("jobs").fetch("build-and-test")
 unless macos_job["runs-on"] == "macos-26" && macos_job["timeout-minutes"] == 15
   abort("PR Gate 自检失败：Mac App CI 必须使用 macOS 26 runner 和 15 分钟超时。")
@@ -797,13 +803,6 @@ end
 
 docs_path = ".github/workflows/docs-ci.yml"
 docs_workflow = load_workflow(docs_path)
-docs_triggers = triggers(docs_workflow, docs_path)
-docs_push_paths = Array(docs_triggers.dig("push", "paths"))
-%w[README.md README.zh-CN.md CONTRIBUTING.md AGENTS.md docs/** scripts/check-docs-static.sh scripts/check-agent-rules.sh scripts/test-check-agent-rules.sh].each do |required_path|
-  unless docs_push_paths.include?(required_path)
-    abort("PR Gate 自检失败：Docs CI main push paths 缺少 #{required_path}。")
-  end
-end
 docs_job = docs_workflow.fetch("jobs").fetch("verify")
 unless docs_job["runs-on"] == "ubuntu-latest" && docs_job["timeout-minutes"] == 5 &&
        docs_job.to_s.include?("bash ./scripts/check-docs-static.sh")
@@ -848,12 +847,30 @@ required_windows_commands.each do |command|
   assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}", allow_if: native ? nil : hosted_go)
 end
 
-ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
-[go_workflow, ios_workflow].each do |workflow|
-  push_paths = Array(triggers(workflow, "language workflow").dig("push", "paths"))
-  check_fail("行数脚本不应单独触发语言构建。") if push_paths.include?("scripts/check-source-size.sh")
-  if push_paths.any? { |path| path == "README.md" || path == "README.zh-CN.md" || path.start_with?("docs/") }
-    abort("PR Gate 自检失败：Go/iOS main push 不得再由纯文档路径触发。")
+main_path = ".github/workflows/main-ci.yml"
+main = load_workflow(main_path)
+unless triggers(main, main_path) == {"push" => {"branches" => ["main"]}}
+  check_fail("Main CI 必须覆盖所有 main push。")
+end
+main_scope = main.fetch("jobs").fetch("scope")
+assert_no_if_or_continue_on_error(main_scope, "Main CI scope")
+unless main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
+       main_scope.dig("steps", 1) == {"id" => "scope", "run" => "python3 -I -B scripts/ci-main.py"}
+  check_fail("Main CI 必须核对合并双亲、树和 PR 结果。")
+end
+expected_calls.each do |job_id, workflow_path|
+  called = triggers(load_workflow(workflow_path), workflow_path)
+  if job_id == "repository-safety"
+    check_fail("完整历史安全门必须独立执行。") unless called["push"] == {"branches" => ["main"]}
+    next
+  end
+  check_fail("#{workflow_path} 不应重复监听 push。") if called.key?("push")
+  key = job_id == "codex-protocol" ? "protocol" : job_id
+  job = main.fetch("jobs").fetch(key)
+  assert_no_if_or_continue_on_error(job, key, allow_if: "needs.scope.outputs.#{key} != 'false'")
+  unless job["needs"] == "scope" && job["uses"] == workflow_path &&
+         main_scope.dig("outputs", key) == "${{ steps.scope.outputs.#{key} }}"
+    check_fail("Main CI #{key} 必须复用 PR 的工作流并核验对应结果。")
   end
 end
 check_fail("公开仓库门禁必须检查源码行数。") unless

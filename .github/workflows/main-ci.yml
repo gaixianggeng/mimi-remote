@@ -1,0 +1,76 @@
+name: Main CI
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    name: Verify merged PR checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      protocol: ${{ steps.scope.outputs.protocol }}
+      go: ${{ steps.scope.outputs.go }}
+      ios: ${{ steps.scope.outputs.ios }}
+      macos: ${{ steps.scope.outputs.macos }}
+      rust: ${{ steps.scope.outputs.rust }}
+      windows: ${{ steps.scope.outputs.windows }}
+      docs: ${{ steps.scope.outputs.docs }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        run: python3 -I -B scripts/ci-main.py
+
+  protocol:
+    needs: scope
+    if: needs.scope.outputs.protocol != 'false'
+    uses: ./.github/workflows/codex-protocol.yml
+
+  go:
+    needs: scope
+    if: needs.scope.outputs.go != 'false'
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
+    uses: ./.github/workflows/go-ci.yml
+
+  ios:
+    needs: scope
+    if: needs.scope.outputs.ios != 'false'
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
+    uses: ./.github/workflows/ios-ci.yml
+
+  macos:
+    needs: scope
+    if: needs.scope.outputs.macos != 'false'
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
+    uses: ./.github/workflows/macos-ci.yml
+
+  rust:
+    needs: scope
+    if: needs.scope.outputs.rust != 'false'
+    uses: ./.github/workflows/claude-bridge-ci.yml
+
+  windows:
+    needs: scope
+    if: needs.scope.outputs.windows != 'false'
+    uses: ./.github/workflows/windows-ci.yml
+
+  docs:
+    needs: scope
+    if: needs.scope.outputs.docs != 'false'
+    uses: ./.github/workflows/docs-ci.yml
