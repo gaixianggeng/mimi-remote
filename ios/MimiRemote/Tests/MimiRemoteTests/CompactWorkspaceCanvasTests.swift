@@ -654,6 +654,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             openedWorkspaces: true,
             includeCrossProjectSession: true
         )
+        appStore.connectionStatus = .connected("Connected")
         try await sessionStore.refreshWorkspaceCatalog()
         await sessionStore.refreshAppServerModelOptions()
 
