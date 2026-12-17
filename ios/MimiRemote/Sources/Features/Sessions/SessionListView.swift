@@ -1517,6 +1517,9 @@ struct SessionListView: View {
             .sessionRowSwipeActions(
                 state: actionState,
                 tokens: tokens,
+                // 方案 2：紧凑单画布第 0 页关闭尾部（右→左）归档滑动，让右→左滑 100% 切入项目 1；
+                // 左→右滑仍保留置顶/标已读，归档继续留在长按菜单与无障碍操作中。
+                allowsTrailingSwipeActions: !isCompactSingleCanvasEmbedded,
                 onAction: handleSessionRowAction
             )
             .listRowInsets(

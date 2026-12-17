@@ -238,6 +238,20 @@ final class WorkspaceChipTransitionSlot {
     }
 }
 
+/// 第 0 页「全部」画布的离散视口探入槽：仅当 `pagePosition < 0.999` 布尔值真正翻转时写入一次，
+/// 项目 1..N 之间 120Hz 横滑期间零失效，从项目 1 向右拖入「全部」的首帧立即解冻全库列表。
+@MainActor
+@Observable
+final class CompactAllPageVisibilitySlot {
+    fileprivate(set) var isPeeking = false
+
+    fileprivate func apply(isPeeking: Bool) {
+        if self.isPeeking != isPeeking {
+            self.isPeeking = isPeeking
+        }
+    }
+}
+
 /// 高频滚动几何只分发到受影响的胶囊槽，避免横滑每一帧都重算完整工作区会话列表或远端胶囊。
 /// 内部容器存储均标记为 `@ObservationIgnored`，读取 `slot(for:)` 不会让父视图订阅滚动帧。
 @MainActor
@@ -247,6 +261,7 @@ final class WorkspacePagerTransitionState {
     @ObservationIgnored private var currentMaxVisualDistance: CGFloat =
         WorkspacePagerTransition.maxEffectiveVisualDistance(restingNameDisclosure: 0)
     @ObservationIgnored private var slotsByIndex: [Int: WorkspaceChipTransitionSlot] = [:]
+    @ObservationIgnored let allPageVisibilitySlot = CompactAllPageVisibilitySlot()
 
     var pagePosition: CGFloat? {
         currentPagePosition
@@ -302,11 +317,12 @@ final class WorkspacePagerTransitionState {
         }
         guard currentPagePosition != pagePosition else { return }
         currentPagePosition = pagePosition
-        if !slotsByIndex.isEmpty {
-            // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
+        // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            allPageVisibilitySlot.apply(isPeeking: pagePosition.map { $0 < 0.999 } ?? false)
+            if !slotsByIndex.isEmpty {
                 syncSlots(for: pagePosition)
             }
         }

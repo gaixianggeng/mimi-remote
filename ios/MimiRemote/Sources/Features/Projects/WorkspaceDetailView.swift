@@ -304,9 +304,6 @@ private struct WorkspaceSessionSections<Content: View>: View, Equatable {
         let timeZone: TimeZone
         let canLoadMore: Bool
         let isLoadingMore: Bool
-        let isWorkspaceSearchActive: Bool
-        let searchQuery: String
-        let remoteSearchRevision: UInt64
     }
 
     @Environment(\.workspaceSessionRowsCovered) private var covered
@@ -383,29 +380,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let onStartSession: (WorkspaceSessionRuntimeChoice) -> Void
     let onOpenSession: (AgentSession) -> Void
     var bottomContentMargin: CGFloat? = nil
-    var workspaceID: String? = nil
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
-
-    /// 紧凑单画布单项目页仅在 `sessionStore.isSessionSearchActive == true` 时接入统一搜索通道，
-    /// 常态严格短路走 `recentSessions` 与既有 `WorkspaceDetailGroupingCache`。
-    private var isWorkspaceSearchActive: Bool {
-        isCompactSingleCanvasEmbedded && workspaceID != nil && sessionStore.isSessionSearchActive
-    }
-
-    static func workspaceSearchSessions(
-        allWorkspaceSessions: [AgentSession],
-        browseScope: WorkspaceSessionBrowseScope
-    ) -> [AgentSession] {
-        switch browseScope {
-        case .all:
-            return allWorkspaceSessions
-        case let .single(choice):
-            return allWorkspaceSessions.filter {
-                SessionStore.normalizedRuntimeProvider($0.runtimeProvider ?? $0.source) == choice.runtimeProvider
-            }
-        }
-    }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -520,18 +496,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let isSearchingWorkspace = isWorkspaceSearchActive
-        let displayedSessions: [AgentSession]
-        if isSearchingWorkspace, let workspaceID {
-            displayedSessions = Self.workspaceSearchSessions(
-                allWorkspaceSessions: sessionStore.sessionLibrarySessions(workspaceID: workspaceID),
-                browseScope: browseScope
-            )
-        } else {
-            displayedSessions = recentSessions
-        }
         let refreshDates = groupingCache.nextAttentionExpiry(
-            for: displayedSessions,
+            for: recentSessions,
             now: Date(),
             calendar: calendar,
             timeZone: timeZone
@@ -539,8 +505,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         .map { [$0.addingTimeInterval(1)] } ?? []
         return TimelineView(.explicit(refreshDates)) { _ in
             recentSessionsSectionContent(
-                displayedSessions: displayedSessions,
-                isSearchingWorkspace: isSearchingWorkspace,
                 rowDensity: rowDensity,
                 tokens: tokens,
                 now: Date()
@@ -549,17 +513,15 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func recentSessionsSectionContent(
-        displayedSessions: [AgentSession],
-        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens,
         now: Date
     ) -> some View {
         // 分组、派生家族、身份回退与 12h 分界统一经页面级缓存计算；
         // 输入未变化时直接命中缓存，避免每次 body 重算重复遍历与排序。
-        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: displayedSessions.count)
+        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: recentSessions.count)
         let grouping = groupingCache.snapshot(
-            recentSessions: displayedSessions,
+            recentSessions: recentSessions,
             pinnedSessionIDs: sessionStore.pinnedSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionNow: now,
@@ -593,101 +555,13 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }
 
-            if !isSearchingWorkspace {
-                if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
-                    mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
-                } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
-                    runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
-                }
+            if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
+                mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
+            } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
+                runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
             }
 
-            if isSearchingWorkspace {
-                if displayedSessions.isEmpty {
-                    if sessionStore.isSearchingRemoteSessionResults {
-                        LoadingStateView(message: L10n.text("ui.searching_historical_conversations"))
-                            .frame(maxWidth: .infinity, minHeight: 150)
-                            .accessibilityIdentifier("workspace.search.initialLoading")
-                    } else {
-                        ContentUnavailableView {
-                            Label(L10n.text("ui.no_matching_session"), systemImage: "magnifyingglass")
-                        } description: {
-                            Text(L10n.text("ui.try_changing_keywords_or_filter_conditions"))
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 150)
-                        .accessibilityIdentifier("workspace.search.noMatches")
-                    }
-                } else {
-                    let remoteSearchRevision = sessionStore
-                        .sessionLibraryProjectionRevisionSnapshot()
-                        .remoteSessionSearchResultsRevision
-                    WorkspaceSessionSections(
-                        store: sessionStore,
-                        appStore: sessionStore.appStore,
-                        themeStore: themeStore,
-                        input: .init(
-                            revision: grouping.revision,
-                            storeID: ObjectIdentifier(sessionStore),
-                            host: sessionStore.appStore.activeHostScope,
-                            scope: browseScope,
-                            density: rowDensity,
-                            tokens: tokens,
-                            actionFontSize: compactActionFontSize,
-                            calendar: calendar,
-                            locale: locale,
-                            timeZone: timeZone,
-                            canLoadMore: false,
-                            isLoadingMore: false,
-                            isWorkspaceSearchActive: true,
-                            searchQuery: sessionStore.sessionSearchQuery,
-                            remoteSearchRevision: remoteSearchRevision
-                        )
-                    ) {
-                        groupedSessionSections(
-                            grouping: grouping,
-                            isSearchingWorkspace: true,
-                            rowDensity: rowDensity,
-                            tokens: tokens
-                        )
-                    }
-                    .equatable()
-                }
-
-                if let notice = sessionStore.remoteSessionSearchNotice {
-                    Text(notice)
-                        .font(.caption)
-                        .foregroundStyle(tokens.secondaryText)
-                        .padding(.horizontal, rowDensity.horizontalPadding)
-                        .padding(.top, 4)
-                        .accessibilityIdentifier("workspace.search.partialFailure")
-                }
-
-                if sessionStore.sessionSearchHasMore {
-                    Button {
-                        Task { await sessionStore.loadMoreSessionSearchResults() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if sessionStore.isLoadingMoreSessionSearchResults {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "magnifyingglass")
-                            }
-                            Text(
-                                sessionStore.isLoadingMoreSessionSearchResults
-                                    ? L10n.text("ui.searching_continues")
-                                    : L10n.text("ui.continue_searching")
-                            )
-                        }
-                        .font(themeStore.uiFont(.footnote, weight: .medium))
-                        .foregroundStyle(tokens.secondaryText)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(sessionStore.isLoadingMoreSessionSearchResults)
-                    .accessibilityIdentifier("workspace.search.loadMore")
-                }
-            } else if sessionLoadState.isLoading, !hasInitialSessionContent {
+            if sessionLoadState.isLoading, !hasInitialSessionContent {
                 // 首屏窗口还没凑满：稳定显示骨架屏，避免切换时先渲染欠填的半截列表再逐批变多。
                 recentSessionPlaceholders(rowDensity: rowDensity, tokens: tokens)
             } else if browseScope.isAll, recentSessions.isEmpty, mergedCompleteness == .allUnavailable {
@@ -776,15 +650,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         locale: locale,
                         timeZone: timeZone,
                         canLoadMore: canLoadMoreSessions,
-                        isLoadingMore: isLoadingMoreSessions,
-                        isWorkspaceSearchActive: false,
-                        searchQuery: "",
-                        remoteSearchRevision: 0
+                        isLoadingMore: isLoadingMoreSessions
                     )
                 ) {
                     groupedSessionSections(
                         grouping: grouping,
-                        isSearchingWorkspace: false,
                         rowDensity: rowDensity,
                         tokens: tokens
                     )
@@ -799,7 +669,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ViewBuilder
     private func groupedSessionSections(
         grouping: WorkspaceDetailGroupingSnapshot,
-        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -827,8 +696,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     families: section.families,
                     firstStaleIndex: group == .recent ? grouping.recentFirstStaleIndex : nil,
                     identityFallback: identityFallback,
-                    showsLoadMore: !isSearchingWorkspace && group == lastSectionKey,
-                    isSearchingWorkspace: isSearchingWorkspace,
+                    showsLoadMore: group == lastSectionKey,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
@@ -860,7 +728,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         firstStaleIndex: Int?,
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
-        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -881,7 +748,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     families: currentFamilies,
                     identityFallback: identityFallback,
                     showsLoadMore: false,
-                    isSearchingWorkspace: isSearchingWorkspace,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
@@ -893,7 +759,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 families: staleFamilies,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
-                isSearchingWorkspace: isSearchingWorkspace,
                 rowDensity: rowDensity,
                 tokens: tokens
             )
@@ -902,7 +767,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 families: families,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
-                isSearchingWorkspace: isSearchingWorkspace,
                 rowDensity: rowDensity,
                 tokens: tokens
             )
@@ -918,7 +782,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         families: [SessionFamily],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
-        isSearchingWorkspace: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
@@ -951,7 +814,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
-                    searchSnippet: isSearchingWorkspace ? sessionStore.sessionSearchSnippet(for: session.id) : nil,
                     identityFallback: identityFallback,
                     leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
                     showsSessionPreview: isPad && rowDensity == .table,
@@ -1451,8 +1313,7 @@ struct WorkspaceMergedDetailPageView: View {
                 onStartSession(project, runtimeChoice)
             },
             onOpenSession: onOpenSession,
-            bottomContentMargin: bottomContentMargin,
-            workspaceID: project.id
+            bottomContentMargin: bottomContentMargin
         )
         .onAppear {
             if loadState.isLoading {

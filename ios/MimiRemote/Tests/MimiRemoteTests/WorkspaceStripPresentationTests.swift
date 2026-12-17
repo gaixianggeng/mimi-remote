@@ -1784,7 +1784,11 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             sawTabBar = !views.compactMap({ $0 as? UITabBar }).isEmpty
             guard !sawTabBar,
                   let scroll = views.compactMap({ $0 as? UIScrollView })
-                    .filter({ $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height })
+                    .filter({
+                        $0.bounds.height > 200
+                            && $0.contentSize.height > $0.bounds.height
+                            && window.bounds.intersection($0.convert($0.bounds, to: window)).width > 1
+                    })
                     .max(by: { $0.contentSize.height < $1.contentSize.height }) else { return false }
             let bottom = max(-scroll.adjustedContentInset.top,
                              scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
@@ -1795,6 +1799,8 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             guard let last = self.findAccessibilityElement(identifier: lastElementID, in: window),
                   last.accessibilityFrame.height > 0 else { return false }
             let lastFrame = window.convert(last.accessibilityFrame, from: window.screen.coordinateSpace)
+            // 紧凑单画布第 0 页为「全部」，等待分页定位到目标项目/候选页进入当前视口后再度量底距。
+            guard lastFrame.minX >= -1, lastFrame.maxX <= window.bounds.width + 1 else { return false }
             let safeBottomY = window.bounds.maxY - window.safeAreaInsets.bottom
             bottomGap = safeBottomY - lastFrame.maxY
             return true

@@ -101,14 +101,13 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         XCTAssertTrue(missingOverlayFallback.isProjectLayerVisible)
         XCTAssertFalse(missingOverlayFallback.isAllLayerVisible)
 
-        let crossWorkspaceSearch = CompactSingleCanvasPolicy.layerState(
+        let globalSearchFromWorkspace = CompactSingleCanvasPolicy.layerState(
             mode: .workspace,
             hasAllSessionsOverlay: true,
-            isSessionSearchActive: true,
-            searchScope: .allWorkspaces
+            isSessionSearchActive: true
         )
         XCTAssertEqual(
-            crossWorkspaceSearch,
+            globalSearchFromWorkspace,
             .init(
                 isAllLayerVisible: true,
                 isAllLayerFrozen: false,
@@ -116,24 +115,49 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                 isProjectLayerFrozen: true,
                 overridesAllOverlayFilters: true
             ),
-            "单项目态搜索切到全部项目时应直接显示保活全库层并临时忽略单库筛选"
+            "在项目页激活极简全局搜索时应切显第 0 页全库层并临时忽略单库筛选"
         )
 
-        let currentWorkspaceSearch = CompactSingleCanvasPolicy.layerState(
+        let peekingAllFromProject = CompactSingleCanvasPolicy.layerState(
             mode: .workspace,
             hasAllSessionsOverlay: true,
-            isSessionSearchActive: true,
-            searchScope: .currentWorkspace
+            isSessionSearchActive: false,
+            isAllPagePeeking: true
         )
         XCTAssertEqual(
-            currentWorkspaceSearch,
+            peekingAllFromProject,
             .init(
                 isAllLayerVisible: false,
-                isAllLayerFrozen: true,
+                isAllLayerFrozen: false,
                 isProjectLayerVisible: true,
                 isProjectLayerFrozen: false,
                 overridesAllOverlayFilters: false
-            )
+            ),
+            "从项目 1 向右拖入第 0 页首帧应提前解冻全库层，避免拖出旧快照"
+        )
+
+        XCTAssertTrue(CompactSingleCanvasPolicy.isAllPageID(CompactSingleCanvasPolicy.allPageID))
+        XCTAssertNil(CompactSingleCanvasPolicy.projectID(fromPagerSelection: CompactSingleCanvasPolicy.allPageID))
+        XCTAssertNil(CompactSingleCanvasPolicy.projectID(fromPagerSelection: CompactSingleCanvasPolicy.emptyWorkspacePageID))
+        XCTAssertEqual(CompactSingleCanvasPolicy.projectID(fromPagerSelection: "proj-0"), "proj-0")
+        XCTAssertEqual(CompactSingleCanvasPolicy.pageIndex(forProjectIndex: 0, includesAllPage: true), 1)
+        XCTAssertEqual(CompactSingleCanvasPolicy.pageIndex(forProjectIndex: 0, includesAllPage: false), 0)
+        XCTAssertEqual(CompactSingleCanvasPolicy.totalPageCount(projectCount: 3, includesAllPage: true), 4)
+        XCTAssertEqual(
+            CompactSingleCanvasPolicy.totalPageCount(
+                projectCount: 0,
+                includesAllPage: true,
+                includesEmptyWorkspaceFallbackPage: true
+            ),
+            2
+        )
+        XCTAssertFalse(
+            CompactSingleCanvasPolicy.showsAllChipAttentionDot(
+                mode: .workspace,
+                hasCrossProjectAttention: true,
+                isGlobalSearchOverrideActive: true
+            ),
+            "项目页激活全局搜索且已切显第 0 页时不再重复显示「全部」红点"
         )
     }
 
@@ -157,56 +181,108 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         )
     }
 
-    func testWorkspaceDetailUnifiedSearchFilteringMatchesBrowseScope() {
-        let now = Date()
-        let codexSession = AgentSession(
-            id: "s-codex",
-            projectID: "proj-0",
-            project: "project-0",
-            dir: "/Users/me/code/project-0",
-            title: "Codex Match",
-            status: SessionStatus.completed.rawValue,
-            source: "codex",
-            runtimeProvider: "codex",
-            resumeID: "s-codex",
-            createdAt: now,
-            updatedAt: now
+    @MainActor
+    func testCompactPagerLeadingSwipePolicyAndPageZeroTransitionSlots() {
+        // 方案 2 手势协同纯规则：仅第 0 页 + 前导水平拖动才让外层分页退让。
+        XCTAssertTrue(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: CGPoint(x: 16, y: 2),
+                velocity: .zero
+            ),
+            "第 0 页左→右滑应让外层分页退让给内层 List 置顶/已读手势"
         )
-        let claudeSession = AgentSession(
-            id: "s-claude",
-            projectID: "proj-0",
-            project: "project-0",
-            dir: "/Users/me/code/project-0",
-            title: "Claude Match",
-            status: SessionStatus.completed.rawValue,
-            source: "claude",
-            runtimeProvider: "claude",
-            resumeID: "s-claude",
-            createdAt: now,
-            updatedAt: now
+        XCTAssertFalse(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: CGPoint(x: -16, y: 2),
+                velocity: .zero
+            ),
+            "第 0 页右→左滑必须交给外层分页丝滑切到项目 1"
         )
-        let allMatches = [codexSession, claudeSession]
-        XCTAssertEqual(
-            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
-                allWorkspaceSessions: allMatches,
-                browseScope: .all
-            ).map(\.id),
-            ["s-codex", "s-claude"]
+        XCTAssertFalse(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: CGPoint(x: 4, y: 24),
+                velocity: .zero
+            ),
+            "垂直滚动不应触发外层水平退让"
         )
-        XCTAssertEqual(
-            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
-                allWorkspaceSessions: allMatches,
-                browseScope: .single(.codex)
-            ).map(\.id),
-            ["s-codex"]
+        XCTAssertFalse(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 390,
+                leadingInset: 0,
+                translation: CGPoint(x: 24, y: 0),
+                velocity: .zero
+            ),
+            "停在项目 1..N 时右滑直达「全部」绝不能被拦截"
         )
-        XCTAssertEqual(
-            WorkspaceDetailView<EmptyView>.workspaceSearchSessions(
-                allWorkspaceSessions: allMatches,
-                browseScope: .single(.claude)
-            ).map(\.id),
-            ["s-claude"]
+        XCTAssertTrue(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: .zero,
+                velocity: CGPoint(x: 240, y: 10)
+            ),
+            "首帧 translation 为 0 时应回退使用 velocity 判定前导方向"
         )
+        XCTAssertTrue(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: CGPoint(x: -18, y: 1),
+                velocity: .zero,
+                isRTL: true
+            ),
+            "RTL 布局下前导方向镜像为负 X"
+        )
+        XCTAssertFalse(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                translation: CGPoint(x: 18, y: 1),
+                velocity: .zero,
+                isEnabled: false
+            )
+        )
+
+        // 第 0 页「全部」与项目 1..N 共享同一套 1:1 槽位空间，且项目间横滑不翻转 isPeeking。
+        let transition = WorkspacePagerTransitionState()
+        let allSlot = transition.slot(for: 0)
+        let proj0Slot = transition.slot(for: 1)
+        let proj1Slot = transition.slot(for: 2)
+
+        transition.update(pagePosition: 0.0)
+        XCTAssertEqual(allSlot.selectionProgress ?? -1, 1.0, accuracy: 0.001)
+        XCTAssertEqual(proj0Slot.selectionProgress ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertTrue(transition.allPageVisibilitySlot.isPeeking)
+
+        transition.update(pagePosition: 0.5)
+        XCTAssertEqual(allSlot.selectionProgress ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(proj0Slot.selectionProgress ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(proj1Slot.selectionProgress ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertTrue(transition.allPageVisibilitySlot.isPeeking)
+
+        transition.update(pagePosition: 1.0)
+        XCTAssertEqual(allSlot.selectionProgress ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(proj0Slot.selectionProgress ?? -1, 1.0, accuracy: 0.001)
+        XCTAssertFalse(transition.allPageVisibilitySlot.isPeeking)
+
+        transition.update(pagePosition: 1.5)
+        XCTAssertEqual(allSlot.selectionProgress ?? -1, 0.0, accuracy: 0.001)
+        XCTAssertEqual(proj0Slot.selectionProgress ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(proj1Slot.selectionProgress ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertFalse(transition.allPageVisibilitySlot.isPeeking)
+
+        // 哨兵页 ID 绝不污染浏览选择盒。
+        var browseState = WorkspaceBrowseSelectionState()
+        browseState.record("proj-0")
+        browseState.record(CompactSingleCanvasPolicy.allPageID)
+        browseState.record(CompactSingleCanvasPolicy.emptyWorkspacePageID)
+        XCTAssertEqual(browseState.workspaceID, "proj-0")
     }
 
     // MARK: - 少项目露短名 & 1:1 跟手过渡不跳宽
@@ -736,8 +812,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         }
         XCTAssertTrue(filterCleared, "点击列表清除筛选 chip 应同步重置桥接盒筛选态")
 
-        // 2. 切到 proj-0 并在当前项目作用域下搜索无命中词：展示单项目无匹配态；切到全部项目作用域后展示跨项目命中，
-        // 即使全库层事先保存了单库筛选条件也不应干扰跨项目搜索结果，且不篡改原桥接筛选。
+        // 2. 切到 proj-0 后直接输入跨项目搜索词：极简全局搜索无缝切显第 0 页全局搜索结果并临时忽略已保存的全库筛选，
+        // 且不篡改原桥接筛选条件；清空搜索词后无损平滑还原回 proj-0。
         bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
         XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window))
         let enteredProject = await waitUntil(timeout: .seconds(4)) {
@@ -747,30 +823,26 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         }
         XCTAssertTrue(enteredProject)
 
-        bridge.searchScope = .currentWorkspace
         sessionStore.sessionSearchQuery = "Cross Project Needle"
-        let currentScopeNoMatch = await waitUntil(timeout: .seconds(4)) {
+        let globalSearchMatch = await waitUntil(timeout: .seconds(4)) {
             testWindow.layout()
-            return self.findAccessibilityElement(identifier: "workspace.search.noMatches", in: testWindow.window) != nil
-                && self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) == nil
+            guard let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window) else {
+                return false
+            }
+            return allChip.accessibilityTraits.contains(.selected)
+                && self.findAccessibilityElement(identifier: "sessions.row.sess-cross", in: testWindow.window) != nil
         }
-        XCTAssertTrue(currentScopeNoMatch, "单项目搜索作用域「仅当前项目」应按当前工作区过滤并展示无匹配态")
+        XCTAssertTrue(globalSearchMatch, "在项目页输入搜索词时应无缝切显第 0 页全局搜索结果")
+        XCTAssertEqual(bridge.statusFilterRawValue, SessionLibraryStatusFilter.active.rawValue, "全局搜索临时忽略全库筛选不得篡改原保存的桥接筛选条件")
 
-        bridge.searchScope = .allWorkspaces
-        let allScopeMatch = await waitUntil(timeout: .seconds(4)) {
-            testWindow.layout()
-            return self.findAccessibilityElement(identifier: "sessions.row.sess-cross", in: testWindow.window) != nil
-        }
-        XCTAssertTrue(allScopeMatch, "单项目搜索作用域切到「全部项目」时应切显保活全库层并展示跨项目搜索命中")
-        XCTAssertEqual(bridge.statusFilterRawValue, SessionLibraryStatusFilter.active.rawValue, "跨项目搜索临时忽略全库筛选不得篡改原保存的桥接筛选条件")
-
-        // 3. 清空搜索词后立即无损恢复当前项目原分页会话列表。
+        // 3. 清空搜索词后立即无损还原回原项目页。
         sessionStore.sessionSearchQuery = ""
         let restoredWorkspace = await waitUntil(timeout: .seconds(4)) {
             testWindow.layout()
-            return self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) != nil
+            return model.mode == .workspace
+                && self.findAccessibilityElement(identifier: "workspace.session.sess-0", in: testWindow.window) != nil
         }
-        XCTAssertTrue(restoredWorkspace, "清空搜索词后应立即无损恢复当前工作区会话列表")
+        XCTAssertTrue(restoredWorkspace, "清空搜索词后应立即无损恢复原项目页会话列表")
     }
 
     // MARK: - Helpers

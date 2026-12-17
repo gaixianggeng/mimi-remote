@@ -86,9 +86,11 @@ struct WorkspaceBrowseSelectionState: Equatable {
     private(set) var workspaceID: String?
 
     /// 目录暂时为空（重连、加载中）时根视图会把选择清成 nil，这不代表用户离开了该工作区；
-    /// 忽略 nil，目录恢复后仍能回到原来的工作区。
+    /// 忽略 nil 与紧凑分页哨兵页 ID，目录恢复后仍能回到原来的真实工作区。
     mutating func record(_ workspaceID: String?) {
-        guard let workspaceID else { return }
+        guard let workspaceID = CompactSingleCanvasPolicy.projectID(fromPagerSelection: workspaceID) else {
+            return
+        }
         self.workspaceID = workspaceID
     }
 
