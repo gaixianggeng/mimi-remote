@@ -1934,15 +1934,23 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             suiteName: "ConversationSnapshotTests.WorkspaceAppearance.\(UUID().uuidString)"
         )!
         let workspaceAppearanceStore = WorkspaceAppearanceStore(defaults: appearanceDefaults)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        func localDate(dayOffset: Int, hour: Int, minute: Int) -> Date {
+            let day = calendar.date(byAdding: .day, value: dayOffset, to: today) ?? today
+            return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
+        }
+        // 固定当天 22:00：与 08:42 失败样例相隔超过 12h，避免测试因运行时间落入「待你处理」窗口而漂移，
+        // 同时保持所有今日样例稳定归属「今天」日期分桶。
+        let snapshotNow = localDate(dayOffset: 0, hour: 22, minute: 0)
         let sessionStore = SessionStore(
             appStore: appStore,
             conversationStore: conversationStore,
-            logStore: LogStore()
+            logStore: LogStore(),
+            sessionListNow: { snapshotNow }
         )
         sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
         sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
         let project = AgentProject(
             id: "session-list-project",
             name: "codex-ipad-agent",
@@ -1953,11 +1961,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             name: "poster-studio",
             path: "/Users/me/code/xhs-poster-studio"
         )
-
-        func localDate(dayOffset: Int, hour: Int, minute: Int) -> Date {
-            let day = calendar.date(byAdding: .day, value: dayOffset, to: today) ?? today
-            return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
-        }
 
         workspaceAppearanceStore.setCustomEmoji(
             "🐱",

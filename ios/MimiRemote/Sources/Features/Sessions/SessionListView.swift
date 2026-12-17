@@ -36,22 +36,61 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// 会话生命周期是列表的第一层信息。保持输入顺序，只负责把仍在进行的任务和历史记录分开。
+/// 会话生命周期是列表的第一层信息。保持输入顺序，按「待你处理 → 进行中 → 已置顶 → 历史」分层并保证每条会话只出现一次。
 struct SessionListPartition: Equatable {
+    let attention: [AgentSession]
     let active: [AgentSession]
     let pinned: [AgentSession]
     let history: [AgentSession]
 
-    init(active: [AgentSession], pinned: [AgentSession] = [], history: [AgentSession]) {
-        self.active = active
-        self.pinned = pinned
-        self.history = history
+    init(
+        attention: [AgentSession] = [],
+        active: [AgentSession],
+        pinned: [AgentSession] = [],
+        history: [AgentSession]
+    ) {
+        // 按分区优先级去重，确保同一会话不会被重复渲染到两个分区。
+        var seenKeys: Set<String> = []
+        func unique(_ sessions: [AgentSession]) -> [AgentSession] {
+            sessions.filter { seenKeys.insert(SessionHierarchy.compositeKey($0)).inserted }
+        }
+        self.attention = unique(attention)
+        self.active = unique(active)
+        self.pinned = unique(pinned)
+        self.history = unique(history)
     }
 
-    init(sessions: [AgentSession]) {
-        active = sessions.filter(\.isRunning)
-        pinned = []
-        history = sessions.filter { !$0.isRunning }
+    init(
+        sessions: [AgentSession],
+        pinnedIDs: Set<SessionID> = [],
+        now: Date = Date(),
+        members: MemberActivityGroups = .init()
+    ) {
+        var attentionList: [AgentSession] = []
+        var activeList: [AgentSession] = []
+        var pinnedList: [AgentSession] = []
+        var historyList: [AgentSession] = []
+        var seenKeys: Set<String> = []
+
+        for session in sessions where seenKeys.insert(SessionHierarchy.compositeKey(session)).inserted {
+            if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
+                attentionList.append(session)
+            } else {
+                let state = session.activityState
+                if state.isRunning || state == .draft || members[session] == .working {
+                    activeList.append(session)
+                } else if pinnedIDs.contains(session.id) {
+                    pinnedList.append(session)
+                } else {
+                    historyList.append(session)
+                }
+            }
+        }
+
+        attention = attentionList
+        active = activeList
+        pinned = pinnedList
+        history = historyList
     }
 }
 
@@ -181,8 +220,10 @@ struct SessionListCalendarDayBucket: Hashable {
 struct SessionListProjectionSnapshot {
     let visibleSessions: [AgentSession]
     let projectLabels: [String: String]
+    let disambiguationSubtitles: [SessionID: String]
     let familyPartition: SessionListFamilyPartition
     let displayedMembership: SessionListMembership
+    let nextAttentionExpiry: Date?
     let lifecycleInput: SessionListLifecycleInput
     /// 仅在 `lifecycleInput` 真实发生变化时单调递增，避免 `.onChange(of:)` 逐帧整数组 `Equatable` 比对。
     let lifecycleRevision: UInt64
@@ -235,7 +276,7 @@ final class SessionListProjectionCache {
         let members: MemberActivityGroups
         let storeRevisions: SessionLibraryProjectionRevisionSnapshot
         let rawSearchQuery: String
-        let searchLanguage: AppLanguage?
+        let appLanguage: AppLanguage
         let selectedWorkspaceID: String
         let selectedStatus: SessionLibraryStatusFilter
         let usesWideIPadRow: Bool
@@ -274,7 +315,7 @@ final class SessionListProjectionCache {
             members: members,
             storeRevisions: storeRevisions,
             rawSearchQuery: sessionStore.sessionSearchQuery,
-            searchLanguage: storeRevisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
+            appLanguage: AppLanguage.stored(),
             selectedWorkspaceID: selectedWorkspaceID,
             selectedStatus: selectedStatus,
             usesWideIPadRow: usesWideIPadRow,
@@ -293,34 +334,23 @@ final class SessionListProjectionCache {
         missCount &+= 1
         let workspaceScoped = sessionStore.sessionLibrarySessions(workspaceID: selectedWorkspaceID)
         let visibleSessions: [AgentSession]
-        let attentionValidityWindow: AttentionValidityWindow
         if selectedStatus == .all {
             visibleSessions = workspaceScoped
-            attentionValidityWindow = AttentionValidityWindow(
-                exactDate: nil,
-                lowerExclusive: nil,
-                upperExclusive: nil
-            )
         } else {
             visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now, members: members) }
-            if selectedStatus == .needsAttention {
-                let failedTransitionDates: [Date] = workspaceScoped.compactMap { session in
-                    guard session.activityState == .failed else { return nil }
-                    return SessionIndexStore.orderingDate(for: session)
-                        .addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
-                }
-                attentionValidityWindow = AttentionValidityWindow.around(
-                    now,
-                    transitionDates: failedTransitionDates
-                )
-            } else {
-                attentionValidityWindow = AttentionValidityWindow(
-                    exactDate: nil,
-                    lowerExclusive: nil,
-                    upperExclusive: nil
-                )
-            }
         }
+        // 会话页顶部「待你处理」分区与 `.needsAttention` 筛选共用 12h 失败窗口；
+        // 对所有视图统一记录失败到期时刻，确保窗口内 O(1) 命中缓存、跨界瞬间精准失效。
+        let attentionSourceSessions = selectedStatus == .needsAttention ? workspaceScoped : visibleSessions
+        let failedTransitionDates: [Date] = attentionSourceSessions.compactMap { session in
+            guard session.activityState == .failed else { return nil }
+            return SessionIndexStore.orderingDate(for: session)
+                .addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
+        }
+        let attentionValidityWindow = AttentionValidityWindow.around(
+            now,
+            transitionDates: failedTransitionDates
+        )
 
         let projectLabels = SessionListPresentation.sessionLibraryProjectLabels(
             visibleSessions: visibleSessions,
@@ -328,10 +358,17 @@ final class SessionListProjectionCache {
             selectedWorkspaceID: selectedWorkspaceID,
             usesWideIPadRow: usesWideIPadRow
         )
+        let disambiguationSubtitles = SessionListPresentation.sessionLibraryDisambiguationSubtitles(
+            visibleSessions: visibleSessions,
+            workspaces: sessionStore.recentWorkspaces,
+            selectedWorkspaceID: selectedWorkspaceID,
+            usesWideIPadRow: usesWideIPadRow
+        )
 
         let latestMembership = SessionListMembership(
-            activeIDs: visibleSessions.filter { $0.isRunning || members[$0] != nil }.map(\.id),
-            historyIDs: visibleSessions.filter { !$0.isRunning && members[$0] == nil }.map(\.id)
+            sessions: visibleSessions,
+            now: now,
+            members: members
         )
         let membership = coordinatorMembership ?? latestMembership
         var latestByID: [SessionID: AgentSession] = [:]
@@ -339,17 +376,24 @@ final class SessionListProjectionCache {
         for session in visibleSessions {
             latestByID[session.id] = session
         }
-        let history = membership.historyIDs.compactMap { latestByID[$0] }
-        let pinned = history.filter { sessionStore.isSessionPinned($0.id) }
+        let attention = membership.attentionIDs.compactMap { latestByID[$0] }
+        let active = membership.activeIDs.compactMap { latestByID[$0] }
+        let historyCandidates = membership.historyIDs.compactMap { latestByID[$0] }
+        let pinned = historyCandidates.filter { sessionStore.isSessionPinned($0.id) }
         let sessionPartition = SessionListPartition(
-            active: membership.activeIDs.compactMap { latestByID[$0] },
+            attention: attention,
+            active: active,
             pinned: pinned,
-            history: history.filter { !sessionStore.isSessionPinned($0.id) }
+            history: historyCandidates.filter { !sessionStore.isSessionPinned($0.id) }
         )
         let familyPartition = SessionListFamilyPartition(
             sessionPartition,
             now: now,
             calendar: calendar
+        )
+        let nextAttentionExpiry = SessionAttentionPolicy.nextExpiry(
+            in: visibleSessions,
+            now: now
         )
 
         let lifecycleInput = SessionListLifecycleInput(
@@ -377,8 +421,10 @@ final class SessionListProjectionCache {
         let snapshot = SessionListProjectionSnapshot(
             visibleSessions: visibleSessions,
             projectLabels: projectLabels,
+            disambiguationSubtitles: disambiguationSubtitles,
             familyPartition: familyPartition,
             displayedMembership: membership,
+            nextAttentionExpiry: nextAttentionExpiry,
             lifecycleInput: lifecycleInput,
             lifecycleRevision: lifecycleRevision
         )
@@ -470,11 +516,13 @@ struct SessionListView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        // 同一轮 body 与无变更重算均复用页面级引用型投影缓存，避免每次切 Tab 或无关发布
+        // 读取 12h 失败到期信号；同一轮 body 与无变更重算均复用页面级引用型投影缓存，避免每次切 Tab 或无关发布
         // 触发全库 filter / sort / 日期分桶与生命周期观测数组重建。
-        let projection = resolvedProjection(now: Date())
+        let _ = lifecycleCoordinator.attentionExpiryTick
+        let projection = resolvedProjection(now: sessionStore.sessionListNow())
         let visibleSessions = projection.visibleSessions
         let projectLabels = projection.projectLabels
+        let disambiguationSubtitles = projection.disambiguationSubtitles
         let familyPartition = projection.familyPartition
         let lifecycleInput = projection.lifecycleInput
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
@@ -525,12 +573,23 @@ struct SessionListView: View {
                         }
 
                         if presentationState == .content {
+                            if !familyPartition.attention.isEmpty {
+                                sessionSection(
+                                    title: L10n.text("ui.needs_you"),
+                                    families: familyPartition.attention,
+                                    tokens: tokens,
+                                    projectLabels: projectLabels,
+                                    disambiguationSubtitles: disambiguationSubtitles
+                                )
+                            }
+
                             if !familyPartition.active.isEmpty {
                                 sessionSection(
                                     title: L10n.text("ui.in_progress"),
                                     families: familyPartition.active,
                                     tokens: tokens,
-                                    projectLabels: projectLabels
+                                    projectLabels: projectLabels,
+                                    disambiguationSubtitles: disambiguationSubtitles
                                 )
                             }
 
@@ -539,7 +598,8 @@ struct SessionListView: View {
                                     title: L10n.text("ui.pinned"),
                                     families: familyPartition.pinned,
                                     tokens: tokens,
-                                    projectLabels: projectLabels
+                                    projectLabels: projectLabels,
+                                    disambiguationSubtitles: disambiguationSubtitles
                                 )
                             }
 
@@ -548,7 +608,8 @@ struct SessionListView: View {
                                     title: dateBucketTitle(group.bucket),
                                     families: group.families,
                                     tokens: tokens,
-                                    projectLabels: projectLabels
+                                    projectLabels: projectLabels,
+                                    disambiguationSubtitles: disambiguationSubtitles
                                 )
                             }
                         } else if !presentationState.showsCenteredLoading {
@@ -780,6 +841,21 @@ struct SessionListView: View {
         }
         .onChange(of: projection.lifecycleRevision) { _, _ in
             synchronizeLifecycle(lifecycleInput)
+        }
+        // 页面常驻时在最早到期的失败会话跨过 12h 边界后安排一次单次刷新，准时将其移出「待你处理」。
+        .task(id: projection.nextAttentionExpiry) {
+            guard let expiry = projection.nextAttentionExpiry else { return }
+            while !Task.isCancelled {
+                let remaining = expiry.timeIntervalSince(sessionStore.sessionListNow()) + 1
+                if remaining <= 0 { break }
+                do {
+                    try await Task.sleep(for: .seconds(remaining))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            lifecycleCoordinator.bumpAttentionExpiryTick()
         }
     }
 
@@ -1287,13 +1363,15 @@ struct SessionListView: View {
         title: String,
         families: [SessionFamily],
         tokens: ThemeTokens,
-        projectLabels: [String: String]
+        projectLabels: [String: String],
+        disambiguationSubtitles: [SessionID: String]
     ) -> some View {
         Section {
             sessionRows(
                 families,
                 tokens: tokens,
-                projectLabels: projectLabels
+                projectLabels: projectLabels,
+                disambiguationSubtitles: disambiguationSubtitles
             )
         } header: {
             Text(title)
@@ -1316,7 +1394,8 @@ struct SessionListView: View {
     private func sessionRows(
         _ families: [SessionFamily],
         tokens: ThemeTokens,
-        projectLabels: [String: String]
+        projectLabels: [String: String],
+        disambiguationSubtitles: [SessionID: String]
     ) -> some View {
         let isSearching = sessionStore.isSessionSearchActive
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, previous in
@@ -1347,9 +1426,11 @@ struct SessionListView: View {
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
                     projectIdentity: showsProject ? projectLabel : nil,
+                    disambiguationSubtitle: disambiguationSubtitles[session.id],
                     leadingSlot: .runtimeIcon,
-                    // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
+                    // iPad 宽列保留普通摘要；窄屏仅在搜索命中或同名消歧时显示第二行。
                     showsSessionPreview: usesWideIPadRow,
+                    currentDate: sessionStore.sessionListNow,
                     memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
@@ -1410,7 +1491,7 @@ struct SessionListView: View {
 
     private var orderedVisibleSessions: [AgentSession] {
         // 键盘事件发生在 body 求值之外，直接复用页面级投影缓存。
-        let projection = resolvedProjection(now: Date())
+        let projection = resolvedProjection(now: sessionStore.sessionListNow())
         // 方向键顺序与屏幕上的行一致：收起的父会话跳过它的子会话。
         return SessionHierarchy.rows(
             projection.familyPartition.orderedFamilies,
@@ -1610,256 +1691,6 @@ struct SessionListView: View {
 private struct SessionListRefreshTaskID: Equatable {
     let hostScope: HostScope
     let hasNoConfiguredHost: Bool
-}
-
-private enum SessionReviewScope: String, CaseIterable, Identifiable {
-    case uncommittedChanges
-    case baseBranch
-    case commit
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .uncommittedChanges: return L10n.text("ui.changes_not_committed")
-        case .baseBranch: return L10n.text("ui.relative_base_branch")
-        case .commit: return L10n.text("ui.specify_submission")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .uncommittedChanges: return "pencil.and.list.clipboard"
-        case .baseBranch: return "arrow.triangle.branch"
-        case .commit: return "point.topleft.down.to.point.bottomright.curvepath"
-        }
-    }
-}
-
-struct SessionReviewSheet: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
-
-    let session: AgentSession
-    let hostScope: HostScope
-    @State private var scope: SessionReviewScope = .uncommittedChanges
-    @State private var baseBranch = ""
-    @State private var commitSHA = ""
-    @State private var isSubmitting = false
-    @State private var submissionError: String?
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-
-        NavigationStack {
-            Form {
-                Section(L10n.text("ui.review_goals")) {
-                    Picker(L10n.text("ui.target_type"), selection: $scope) {
-                        ForEach(SessionReviewScope.allCases) { option in
-                            Label(option.title, systemImage: option.systemImage)
-                                .tag(option)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                }
-
-                switch scope {
-                case .uncommittedChanges:
-                    Section {
-                        Label(L10n.text("ui.review_all_uncommitted_changes_in_the_current_workspace"), systemImage: "info.circle")
-                            .foregroundStyle(tokens.secondaryText)
-                    }
-                case .baseBranch:
-                    Section {
-                        TextField(L10n.text("ui.for_example_main"), text: $baseBranch)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .onSubmit(submit)
-                            .accessibilityIdentifier("sessions.review.baseBranch")
-                    } header: {
-                        Text(L10n.text("ui.base_branch"))
-                    } footer: {
-                        Text(normalizedBaseBranch.isEmpty ? L10n.text("ui.please_enter_a_non_empty_branch_name") : L10n.format("ui.the_current_branch_will_be_reviewed_for_differences", normalizedBaseBranch))
-                            .foregroundStyle(normalizedBaseBranch.isEmpty ? tokens.warning : tokens.tertiaryText)
-                    }
-                case .commit:
-                    Section {
-                        TextField(L10n.text("ui.commit_sha"), text: $commitSHA)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .onSubmit(submit)
-                            .accessibilityIdentifier("sessions.review.commit")
-                    } header: {
-                        Text(L10n.text("ui.submit"))
-                    } footer: {
-                        Text(normalizedCommitSHA.isEmpty ? L10n.text("ui.please_enter_a_non_empty_commit_sha") : L10n.format("ui.only_submission_value_will_be_reviewed", normalizedCommitSHA))
-                            .foregroundStyle(normalizedCommitSHA.isEmpty ? tokens.warning : tokens.tertiaryText)
-                    }
-                }
-
-                Section {
-                    Label(L10n.text("ui.review_is_always_executed_within_the_current_session"), systemImage: "lock.shield")
-                        .foregroundStyle(tokens.tertiaryText)
-                }
-
-                if let submissionError {
-                    Section {
-                        Label(submissionError, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(tokens.warning)
-                    }
-                }
-            }
-            .font(themeStore.uiFont(.body))
-            .scrollContentBackground(.hidden)
-            .background(tokens.background)
-            .navigationTitle(L10n.text("ui.start_code_review"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("ui.cancel")) { dismiss() }
-                        .disabled(isSubmitting)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(action: submit) {
-                        if isSubmitting {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text(L10n.text("ui.start"))
-                        }
-                    }
-                    .disabled(isSubmitting || session.isRunning || normalizedTarget == nil)
-                    .accessibilityIdentifier("sessions.review.submit")
-                }
-            }
-        }
-        .tint(tokens.primaryAction)
-        .interactiveDismissDisabled(isSubmitting)
-        .presentationDetents([.medium, .large])
-    }
-
-    private var normalizedBaseBranch: String {
-        baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var normalizedCommitSHA: String {
-        commitSHA.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var normalizedTarget: CodexAppServerReviewTarget? {
-        switch scope {
-        case .uncommittedChanges:
-            return .uncommittedChanges
-        case .baseBranch:
-            guard !normalizedBaseBranch.isEmpty else { return nil }
-            return .baseBranch(normalizedBaseBranch)
-        case .commit:
-            guard !normalizedCommitSHA.isEmpty else { return nil }
-            return .commit(sha: normalizedCommitSHA)
-        }
-    }
-
-    private func submit() {
-        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
-              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-        isSubmitting = true
-        submissionError = nil
-        Task {
-            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
-            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-            isSubmitting = false
-            if didStart {
-                dismiss()
-            } else {
-                submissionError = sessionStore.statusMessage ?? L10n.text("ui.review_failed_to_start_please_try_again_later")
-                // 失败原因已在弹窗内展示，收起顶部同一条提示，关掉弹窗后不再重复出现。
-                sessionStore.dismissOperationFeedback()
-            }
-        }
-    }
-}
-
-struct SessionRenameSheet: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @Environment(\.dismiss) private var dismiss
-
-    let session: AgentSession
-    let hostScope: HostScope
-    @State private var name: String
-    @State private var isSaving = false
-    /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
-    @State private var failure: OperationFeedback?
-
-    init(session: AgentSession, hostScope: HostScope) {
-        self.session = session
-        self.hostScope = hostScope
-        _name = State(initialValue: session.title)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField(L10n.text("ui.enter_name"), text: $name)
-                        .textInputAutocapitalization(.sentences)
-                        .submitLabel(.done)
-                        .onSubmit(save)
-                } header: {
-                    Text(L10n.text("ui.session_name"))
-                } footer: {
-                    if let failure {
-                        OperationFailureFootnote(feedback: failure)
-                    }
-                }
-            }
-            .onChange(of: name) { _, _ in
-                failure = nil
-            }
-            .navigationTitle(L10n.text("ui.rename_session"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("ui.cancel")) { dismiss() }
-                        .disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? L10n.text("ui.saving_6644f061") : L10n.text("ui.save"), action: save)
-                        .disabled(isSaving || normalizedName.isEmpty || normalizedName == session.title)
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-
-    private var normalizedName: String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func save() {
-        let name = normalizedName
-        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-        isSaving = true
-        Task {
-            let outcome = await sessionStore.renameSessionOutcome(session, name: name, hostScope: hostScope)
-            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-            isSaving = false
-            switch outcome {
-            case .renamed:
-                dismiss()
-            case .cancelled:
-                break
-            case .failed(let failure):
-                // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
-                self.failure = failure
-                sessionStore.dismissOperationFeedback(id: failure.id)
-                AccessibilityNotification.Announcement(failure.message).post()
-            }
-        }
-    }
 }
 
 enum SessionListTopChromeLayout {

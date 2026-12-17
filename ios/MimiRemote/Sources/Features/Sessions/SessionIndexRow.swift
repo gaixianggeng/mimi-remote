@@ -547,6 +547,8 @@ struct SessionIndexRow: View {
     var searchSnippet: String? = nil
     /// 会话库 iPad 宽列跨项目时才传入右轨标签；不改变工作区中的单项目行。
     var projectIdentity: String? = nil
+    /// 紧凑会话行仅在同屏同名冲突时传入的轻量消歧副标题；不与搜索命中和 iPad 项目右轨冲突。
+    var disambiguationSubtitle: String? = nil
     /// 详细行可选的 Git 分支；为 nil 时身份槽按调用方指定的规则回退。
     var branch: String? = nil
     /// 会话库默认回退项目名；目录身份仍可用于辅助技术说明 worktree。
@@ -838,6 +840,12 @@ struct SessionIndexRow: View {
         return !projectIdentity.isEmpty
     }
 
+    private var resolvedDisambiguationSubtitle: String? {
+        guard let disambiguationSubtitle else { return nil }
+        let trimmed = disambiguationSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     @ViewBuilder
     private func sessionLibraryPreviewLine(_ preview: String, tokens: ThemeTokens) -> some View {
         if showsProjectRail, let projectIdentity {
@@ -857,6 +865,13 @@ struct SessionIndexRow: View {
             }
         } else if !preview.isEmpty {
             libraryPreviewText(preview, tokens: tokens)
+        } else if let subtitle = resolvedDisambiguationSubtitle {
+            Text(subtitle)
+                .font(themeStore.uiFont(size: timestampPointSize))
+                .foregroundStyle(tokens.conversationTertiaryText)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         }
     }
 

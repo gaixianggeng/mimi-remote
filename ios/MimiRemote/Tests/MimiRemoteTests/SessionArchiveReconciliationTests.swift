@@ -849,4 +849,198 @@ extension SessionArchiveReconciliationTests {
             "不得再保留驱动 body 重算的 @State isNativeDirectoryListVisible: \(childDescriptions)"
         )
     }
+
+    func testSessionListProjectionCacheAllStatusInvalidatesAt12hBoundaryRestoresPinnedAndFreezesDuringScroll() async throws {
+        let project = makeProject(id: "all-attention-cache")
+        let baseDate = Date(timeIntervalSince1970: 1_785_110_400)
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let approval = makeSession(
+            id: "attn-approval",
+            projectID: project.id,
+            title: "等待审批",
+            status: SessionStatus.waitingForApproval.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate.addingTimeInterval(300)
+        )
+        let pinnedFailed = makeSession(
+            id: "attn-pinned-failed",
+            projectID: project.id,
+            title: "置顶的近期失败",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate
+        )
+        let running = makeSession(
+            id: "attn-running",
+            projectID: project.id,
+            title: "执行中",
+            status: SessionStatus.running.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate.addingTimeInterval(600)
+        )
+        let history = makeSession(
+            id: "attn-history",
+            projectID: project.id,
+            title: "历史",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate.addingTimeInterval(-3_600)
+        )
+        let (store, _, _) = try makeSharedActionsStore(
+            project: project,
+            sessions: [approval, pinnedFailed, running, history]
+        )
+        store.pinnedSessionIDs = [pinnedFailed.id]
+
+        let cache = SessionListProjectionCache()
+        let beforeExpiry = baseDate.addingTimeInterval(11 * 3_600)
+        let snapBefore1 = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: false,
+            visibleSessionID: nil,
+            coordinatorMembership: nil,
+            now: beforeExpiry,
+            calendar: utcCalendar
+        )
+        let snapBefore2 = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: false,
+            visibleSessionID: nil,
+            coordinatorMembership: nil,
+            now: beforeExpiry.addingTimeInterval(120),
+            calendar: utcCalendar
+        )
+        XCTAssertEqual(cache.missCount, 1)
+        XCTAssertEqual(cache.hitCount, 1, ".all 视图在 12h 失败窗口内必须命中投影缓存")
+        // sessionLibrarySessions 采用置顶优先 + 时间倒序，已置顶的待处理会话排在非置顶前。
+        XCTAssertEqual(snapBefore1.familyPartition.attention.map(\.root.id), [pinnedFailed.id, approval.id])
+        XCTAssertEqual(snapBefore1.familyPartition.active.map(\.root.id), [running.id])
+        XCTAssertTrue(snapBefore1.familyPartition.pinned.isEmpty, "在「待你处理」里的置顶失败会话不应重复出现在「已置顶」")
+        XCTAssertEqual(
+            snapBefore1.nextAttentionExpiry,
+            baseDate.addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
+        )
+        XCTAssertEqual(snapBefore2.lifecycleRevision, snapBefore1.lifecycleRevision)
+
+        // 跨过 12h 到期边界：.all 视图也必须自动失效缓存，把失败会话移回「已置顶」并推进 lifecycleRevision。
+        let afterExpiry = baseDate.addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow + 1)
+        let snapAfter = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: false,
+            visibleSessionID: nil,
+            coordinatorMembership: nil,
+            now: afterExpiry,
+            calendar: utcCalendar
+        )
+        XCTAssertEqual(cache.missCount, 2)
+        XCTAssertEqual(snapAfter.familyPartition.attention.map(\.root.id), [approval.id])
+        XCTAssertEqual(snapAfter.familyPartition.pinned.map(\.root.id), [pinnedFailed.id])
+        XCTAssertNil(snapAfter.nextAttentionExpiry)
+        XCTAssertGreaterThan(snapAfter.lifecycleRevision, snapBefore1.lifecycleRevision)
+
+        // 滚动期传入冻结 membership 时，即使已过 12h 到期边界，当前展示仍保持原分组不跳动，同时 lifecycleInput 已携带最新分组待 idle 落地。
+        let frozenSnap = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: false,
+            visibleSessionID: nil,
+            coordinatorMembership: snapBefore1.displayedMembership,
+            now: afterExpiry,
+            calendar: utcCalendar
+        )
+        XCTAssertEqual(frozenSnap.familyPartition.attention.map(\.root.id), [pinnedFailed.id, approval.id])
+        XCTAssertEqual(frozenSnap.lifecycleInput.membership.attentionIDs, [approval.id])
+    }
+
+    func testSessionListProjectionCacheExposesCompactDisambiguationSubtitlesWithoutAffectingWideIPad() async throws {
+        let projectA = AgentProject(id: "proj-a", name: "mimi-remote", path: "/tmp/work/mimi-remote")
+        let projectB = AgentProject(id: "proj-b", name: "poster-studio", path: "/tmp/work/poster-studio")
+        let baseDate = Date(timeIntervalSince1970: 1_785_110_400)
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let sessionA = AgentSession(
+            id: "dup-a",
+            projectID: projectA.id,
+            project: projectA.name,
+            dir: projectA.path,
+            title: "修复构建",
+            status: SessionStatus.history.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "dup-a",
+            createdAt: baseDate,
+            updatedAt: baseDate,
+            recencyAt: baseDate
+        )
+        let sessionB = AgentSession(
+            id: "dup-b",
+            projectID: projectB.id,
+            project: projectB.name,
+            dir: projectB.path,
+            title: "修复构建",
+            status: SessionStatus.history.rawValue,
+            source: "claude",
+            runtimeProvider: "claude",
+            resumeID: "dup-b",
+            createdAt: baseDate,
+            updatedAt: baseDate,
+            recencyAt: baseDate
+        )
+        let (store, _, _) = try makeSharedActionsStore(
+            project: projectA,
+            sessions: [sessionA, sessionB]
+        )
+        store.projects = [projectA, projectB]
+        store.recentWorkspaces = [
+            AgentWorkspace(project: projectA, lastOpenedAt: baseDate),
+            AgentWorkspace(project: projectB, lastOpenedAt: baseDate)
+        ]
+
+        let cache = SessionListProjectionCache()
+        let compactSnap = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: false,
+            visibleSessionID: nil,
+            coordinatorMembership: nil,
+            now: baseDate,
+            calendar: utcCalendar
+        )
+        XCTAssertEqual(
+            compactSnap.disambiguationSubtitles,
+            [
+                sessionA.id: "mimi-remote · \(L10n.text("ui.runtime_default"))",
+                sessionB.id: "poster-studio · \(L10n.text("ui.runtime_optional"))"
+            ]
+        )
+        XCTAssertTrue(compactSnap.projectLabels.isEmpty)
+
+        let wideSnap = cache.snapshot(
+            sessionStore: store,
+            selectedWorkspaceID: "all",
+            selectedStatus: .all,
+            usesWideIPadRow: true,
+            visibleSessionID: nil,
+            coordinatorMembership: nil,
+            now: baseDate,
+            calendar: utcCalendar
+        )
+        XCTAssertTrue(wideSnap.disambiguationSubtitles.isEmpty, "iPad 宽列已有摘要与项目右轨，不应叠加紧凑消歧副标题")
+        XCTAssertEqual(wideSnap.projectLabels, [projectA.id: "mimi-remote", projectB.id: "poster-studio"])
+    }
 }

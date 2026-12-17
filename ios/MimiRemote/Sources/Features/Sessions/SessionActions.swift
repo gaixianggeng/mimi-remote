@@ -741,3 +741,253 @@ extension View {
         modifier(SessionRowSwipeActionsModifier(session: session))
     }
 }
+
+private enum SessionReviewScope: String, CaseIterable, Identifiable {
+    case uncommittedChanges
+    case baseBranch
+    case commit
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .uncommittedChanges: return L10n.text("ui.changes_not_committed")
+        case .baseBranch: return L10n.text("ui.relative_base_branch")
+        case .commit: return L10n.text("ui.specify_submission")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .uncommittedChanges: return "pencil.and.list.clipboard"
+        case .baseBranch: return "arrow.triangle.branch"
+        case .commit: return "point.topleft.down.to.point.bottomright.curvepath"
+        }
+    }
+}
+
+struct SessionReviewSheet: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    let session: AgentSession
+    let hostScope: HostScope
+    @State private var scope: SessionReviewScope = .uncommittedChanges
+    @State private var baseBranch = ""
+    @State private var commitSHA = ""
+    @State private var isSubmitting = false
+    @State private var submissionError: String?
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+
+        NavigationStack {
+            Form {
+                Section(L10n.text("ui.review_goals")) {
+                    Picker(L10n.text("ui.target_type"), selection: $scope) {
+                        ForEach(SessionReviewScope.allCases) { option in
+                            Label(option.title, systemImage: option.systemImage)
+                                .tag(option)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+
+                switch scope {
+                case .uncommittedChanges:
+                    Section {
+                        Label(L10n.text("ui.review_all_uncommitted_changes_in_the_current_workspace"), systemImage: "info.circle")
+                            .foregroundStyle(tokens.secondaryText)
+                    }
+                case .baseBranch:
+                    Section {
+                        TextField(L10n.text("ui.for_example_main"), text: $baseBranch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit(submit)
+                            .accessibilityIdentifier("sessions.review.baseBranch")
+                    } header: {
+                        Text(L10n.text("ui.base_branch"))
+                    } footer: {
+                        Text(normalizedBaseBranch.isEmpty ? L10n.text("ui.please_enter_a_non_empty_branch_name") : L10n.format("ui.the_current_branch_will_be_reviewed_for_differences", normalizedBaseBranch))
+                            .foregroundStyle(normalizedBaseBranch.isEmpty ? tokens.warning : tokens.tertiaryText)
+                    }
+                case .commit:
+                    Section {
+                        TextField(L10n.text("ui.commit_sha"), text: $commitSHA)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit(submit)
+                            .accessibilityIdentifier("sessions.review.commit")
+                    } header: {
+                        Text(L10n.text("ui.submit"))
+                    } footer: {
+                        Text(normalizedCommitSHA.isEmpty ? L10n.text("ui.please_enter_a_non_empty_commit_sha") : L10n.format("ui.only_submission_value_will_be_reviewed", normalizedCommitSHA))
+                            .foregroundStyle(normalizedCommitSHA.isEmpty ? tokens.warning : tokens.tertiaryText)
+                    }
+                }
+
+                Section {
+                    Label(L10n.text("ui.review_is_always_executed_within_the_current_session"), systemImage: "lock.shield")
+                        .foregroundStyle(tokens.tertiaryText)
+                }
+
+                if let submissionError {
+                    Section {
+                        Label(submissionError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(tokens.warning)
+                    }
+                }
+            }
+            .font(themeStore.uiFont(.body))
+            .scrollContentBackground(.hidden)
+            .background(tokens.background)
+            .navigationTitle(L10n.text("ui.start_code_review"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("ui.cancel")) { dismiss() }
+                        .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(action: submit) {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(L10n.text("ui.start"))
+                        }
+                    }
+                    .disabled(isSubmitting || session.isRunning || normalizedTarget == nil)
+                    .accessibilityIdentifier("sessions.review.submit")
+                }
+            }
+        }
+        .tint(tokens.primaryAction)
+        .interactiveDismissDisabled(isSubmitting)
+        .presentationDetents([.medium, .large])
+    }
+
+    private var normalizedBaseBranch: String {
+        baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedCommitSHA: String {
+        commitSHA.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedTarget: CodexAppServerReviewTarget? {
+        switch scope {
+        case .uncommittedChanges:
+            return .uncommittedChanges
+        case .baseBranch:
+            guard !normalizedBaseBranch.isEmpty else { return nil }
+            return .baseBranch(normalizedBaseBranch)
+        case .commit:
+            guard !normalizedCommitSHA.isEmpty else { return nil }
+            return .commit(sha: normalizedCommitSHA)
+        }
+    }
+
+    private func submit() {
+        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
+              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+        isSubmitting = true
+        submissionError = nil
+        Task {
+            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+            isSubmitting = false
+            if didStart {
+                dismiss()
+            } else {
+                submissionError = sessionStore.statusMessage ?? L10n.text("ui.review_failed_to_start_please_try_again_later")
+                // 失败原因已在弹窗内展示，收起顶部同一条提示，关掉弹窗后不再重复出现。
+                sessionStore.dismissOperationFeedback()
+            }
+        }
+    }
+}
+
+struct SessionRenameSheet: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.dismiss) private var dismiss
+
+    let session: AgentSession
+    let hostScope: HostScope
+    @State private var name: String
+    @State private var isSaving = false
+    /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
+    @State private var failure: OperationFeedback?
+
+    init(session: AgentSession, hostScope: HostScope) {
+        self.session = session
+        self.hostScope = hostScope
+        _name = State(initialValue: session.title)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L10n.text("ui.enter_name"), text: $name)
+                        .textInputAutocapitalization(.sentences)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                } header: {
+                    Text(L10n.text("ui.session_name"))
+                } footer: {
+                    if let failure {
+                        OperationFailureFootnote(feedback: failure)
+                    }
+                }
+            }
+            .onChange(of: name) { _, _ in
+                failure = nil
+            }
+            .navigationTitle(L10n.text("ui.rename_session"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("ui.cancel")) { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? L10n.text("ui.saving_6644f061") : L10n.text("ui.save"), action: save)
+                        .disabled(isSaving || normalizedName.isEmpty || normalizedName == session.title)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var normalizedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func save() {
+        let name = normalizedName
+        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+        isSaving = true
+        Task {
+            let outcome = await sessionStore.renameSessionOutcome(session, name: name, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+            isSaving = false
+            switch outcome {
+            case .renamed:
+                dismiss()
+            case .cancelled:
+                break
+            case .failed(let failure):
+                // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
+                self.failure = failure
+                sessionStore.dismissOperationFeedback(id: failure.id)
+                AccessibilityNotification.Announcement(failure.message).post()
+            }
+        }
+    }
+}
