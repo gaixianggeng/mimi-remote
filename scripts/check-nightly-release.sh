@@ -227,11 +227,12 @@ fail_check("Nightly What to Test 生成器不存在") unless File.file?(generato
 generator = File.read(generator_path)
 
 nightly_triggers = triggers(nightly, nightly_path)
-fail_check("Nightly 只能由 schedule 和 workflow_dispatch 触发") unless
-  nightly_triggers.keys.sort == %w[schedule workflow_dispatch]
-fail_check("Nightly 必须有 UTC 18:30 schedule") unless
-  Array(nightly_triggers["schedule"]).any? { |entry| entry["cron"] == "30 18 * * *" }
+fail_check("Studio 负责定时发布，GitHub Nightly 只允许手动触发") unless
+  nightly_triggers.keys == %w[workflow_dispatch]
 dispatch = nightly_triggers["workflow_dispatch"]
+fail_check("手动接管需确认 Studio 已暂停") unless
+  dispatch.dig("inputs", "studio_paused", "type") == "boolean" &&
+  dispatch.dig("inputs", "studio_paused", "default") == false
 fail_check("Nightly 必须支持 force_publish bool dispatch") unless
   dispatch.is_a?(Hash) && dispatch.dig("inputs", "force_publish", "type") == "boolean" &&
   dispatch.dig("inputs", "force_publish", "default") == false
@@ -253,6 +254,9 @@ fail_check("Nightly trust gate 必须先于去重 API") unless trust_index < ded
 pretrust = steps(plan).take(trust_index)
 fail_check("Nightly trust gate 前不得读取 Secrets") if pretrust.any? { |item| item.to_s.include?("secrets.") }
 trust_run = steps(plan).fetch(trust_index).fetch("run")
+fail_check("手动接管需检查 Studio 状态") unless
+  steps(plan).fetch(trust_index).dig("env", "STUDIO_PAUSED") == '${{ inputs.studio_paused }}' &&
+  trust_run.include?('[[ "$STUDIO_PAUSED" == "true" ]] ||')
 [
   'gaixianggeng/mimi-remote', 'refs/heads/main', 'GITHUB_SHA',
   'git rev-parse HEAD', '+refs/heads/main:refs/remotes/origin/main',
@@ -696,6 +700,8 @@ RUBY
 }
 
 self_test() {
+  python3 -I -B "$ROOT_DIR/scripts/ios_testflight_nightly_test.py"
+  ruby "$ROOT_DIR/scripts/ios_testflight_distribution_test.rb"
   local test_root
   test_root="$(mktemp -d "${TMPDIR:-/tmp}/mimi-nightly-release-self-test.XXXXXX")"
   trap 'rm -rf "$test_root"' RETURN
@@ -889,7 +895,7 @@ RUBY
     fi
   }
 
-  ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("30 18 * * *", "00 00 * * *"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"
+  ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("on:\n", "on:\n  schedule:\n    - cron: \"30 18 * * *\"\n"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"
   expect_failure
   cp "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root/.github/workflows/nightly.yml"
   ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("actions: read", "actions: write"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"

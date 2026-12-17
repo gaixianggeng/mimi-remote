@@ -328,11 +328,20 @@ if [[ "$IOS_TESTFLIGHT_VALIDATE" == "1" ]]; then
     --p8-file-path "$APP_STORE_CONNECT_API_KEY_PATH"
 else
   echo "ios-testflight-ci: upload $IOS_BUNDLE_ID $marketing_version ($build_number)"
+  if [[ -n "${MIMI_NIGHTLY_STATE:-}" ]]; then
+    # A lost altool response is ambiguous. Never allocate a replacement build
+    # automatically, even if launchd or the host is restarted.
+    [[ ! -e "$MIMI_NIGHTLY_STATE/accepted" ]] || fail "upload already accepted"
+    (set -C; printf '%s %s\n' "$marketing_version" "$build_number" > "$MIMI_NIGHTLY_STATE/attempt")
+  fi
   xcrun altool --upload-app \
     --file "$ipa" \
     --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
     --apiIssuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
     --p8-file-path "$APP_STORE_CONNECT_API_KEY_PATH"
+  if [[ -n "${MIMI_NIGHTLY_STATE:-}" ]]; then
+    mv "$MIMI_NIGHTLY_STATE/attempt" "$MIMI_NIGHTLY_STATE/accepted"
+  fi
   IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
   TESTFLIGHT_BETA_GROUP_ID="$TESTFLIGHT_BETA_GROUP_ID" \
   TESTFLIGHT_WHATS_NEW="$TESTFLIGHT_WHATS_NEW" \
