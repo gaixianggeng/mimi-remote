@@ -8,6 +8,8 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         self.runtime = runtime
     }
 
+    func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { runtime }
+
     func projects() async throws -> [AgentProject] {
         try await runtime.projects()
     }
@@ -316,6 +318,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
     func prepareForegroundRuntime() async throws -> String? {
         try await bundle.prepareForegroundRuntime()
+    }
+
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? {
+        try bundle.runtime(forSessionID: sessionID)
     }
 
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }

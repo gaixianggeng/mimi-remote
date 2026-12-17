@@ -460,8 +460,7 @@ extension SessionStore {
             if activeWriterConflict {
                 setActiveWriterConflict(true, sessionID: sessionID)
             }
-            // 另一套 app-server 已持有 writer 时，同参数重连只会重复失败。停止重连并给出
-            // Desktop session sync 指引，避免把结构性冲突伪装成短暂网络波动。
+            // 电脑持有 writer 时改走原会话队列，同参数重连只会重复失败。
             let canReconnect = shouldAutoReconnectWebSocket(sessionID: sessionID)
                 && !policyRejected
                 && !activeWriterConflict
@@ -484,7 +483,7 @@ extension SessionStore {
             } else {
                 setWebSocketStatus(.failed(message))
                 if activeWriterConflict {
-                    setErrorMessage(L10n.text("ui.codex_active_writer_conflict"))
+                    setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
                     reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
@@ -2759,15 +2758,13 @@ extension SessionStore {
         statusMessage = value
     }
 
-    /// 谁写入了共享的 `errorMessage`。
-    ///
-    /// 这个通道同时承载「连接探测失败」和「用户刚点的发送/审批失败」两类结果。预热窗口
-    /// 只能压住前者：把后者一起吞掉，用户会看到点了发送却什么都没发生，比一闪而过的错误更糟。
     enum SessionErrorOrigin: Equatable {
         /// 用户主动操作的结果，任何时候都必须让用户看见。
         case userAction
         /// 连接/列表探测的失败，预热窗口内仍会自动重试，还不是给用户的结论。
         case connectionProbe
+        /// 电脑正在持有会话，能否继续发送由输入区的队列探测决定。
+        case writerConflict
     }
 
     func setErrorMessage(
@@ -2782,6 +2779,9 @@ extension SessionStore {
         let activeWriterConflict = value.map(Self.isCodexActiveWriterConflict) == true
         if activeWriterConflict, let errorSessionID = sessionID ?? selectedSessionID {
             setActiveWriterConflict(true, sessionID: errorSessionID)
+            if errorSessionID == selectedSessionID {
+                reconcileExternalLiveSyncForSelectedSession()
+            }
         }
         // 后台提交的业务错误属于原会话，不能借当前选择误禁用另一个会话或覆盖其提示。
         guard sessionID == nil || sessionID == selectedSessionID else { return }
@@ -2794,7 +2794,7 @@ extension SessionStore {
         // 来源要先于去重更新：同一条文案可能先由探测写入、随后由用户操作再次触发，
         // 此时它已经是用户在等的结果，不能继续按探测失败静默处理。
         // 只在值变化时写入，避免重复刷新清空错误时空发布 objectWillChange。
-        let nextOrigin: SessionErrorOrigin = userFacingValue == nil ? .userAction : origin
+        let nextOrigin: SessionErrorOrigin = activeWriterConflict ? .writerConflict : (value == nil ? .userAction : origin)
         if errorMessageOrigin != nextOrigin { errorMessageOrigin = nextOrigin }
         let nextPresentation = resolvedErrorPresentation(
             for: userFacingValue, isActiveWriterConflict: activeWriterConflict, explicit: presentation
@@ -2838,6 +2838,7 @@ extension SessionStore {
         }
         // endpoint 切换后 session/project ID 可能重复；旧 Mac 的草稿不能恢复到新连接。
         clearFileUploadsForConnectionChange()
+        desktopQueues.removeAll()
         composerDraftCache.removeAll()
         invalidateNativePromptSuggestion()
         composerModelSelectionCache.removeAll()
@@ -2877,7 +2878,6 @@ extension SessionStore {
         worktreeErrorMessage = nil
         isCreatingWorktree = false
         duplicatingSessionIDs = []
-        clearAllWriterConflictForkState()
         isRefreshingWorktreeBranches = false
         isRefreshingWorktrees = false
         isDeletingWorktree = false

@@ -30,8 +30,6 @@ struct ConversationView: View {
     // 内容真实排版宽度才是唯一可信来源，提案算术只用于测量到达前的首帧。
     @State private var measuredContentWidth: CGFloat?
     @State private var measuredTopStatusHeight: CGFloat = 0
-    @State private var showingWriterConflictSharedGuide = false
-    @State private var writerConflictSharedGuideOriginLease: HostSessionLease?
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     private let initialGoalStatusExpanded: Bool
 
@@ -49,15 +47,7 @@ struct ConversationView: View {
             historySavingsNotice: sessionStore.selectedHistorySavingsNotice,
             quotaNotice: sessionStore.selectedQuotaNotice,
             webSocketStatus: sessionStore.webSocketStatus,
-            // writer 冲突在输入区提供唯一恢复入口；顶部不再重复一条泛化错误。
-            // 预热窗口只压住连接探测的失败：那一轮还会自动重试，冷启动直接恢复到会话页时
-            // 不该先弹一条随后自己消失的错误条。用户主动发送、审批、重试的失败走同一个
-            // errorMessage 通道，必须照常展示，否则点了发送却什么都不显示。
-            errorMessage: sessionStore.selectedSessionHasActiveWriterConflict
-                || (sessionStore.isEstablishingConnection
-                    && sessionStore.errorMessageOrigin == .connectionProbe)
-                ? nil
-                : sessionStore.errorMessage,
+            errorMessage: sessionStore.visibleConversationError,
             errorPresentation: sessionStore.errorPresentation
         )
 
@@ -125,35 +115,9 @@ struct ConversationView: View {
                 HStack {
                     Spacer(minLength: 0)
                     Group {
-                        if sessionStore.selectedSessionShowsWriterConflictCard {
-                            WriterConflictCard(
-                                sourceIsRunning: sessionStore.selectedSession?.isRunning == true,
-                                availability: sessionStore.selectedWriterConflictForkAvailability,
-                                errorMessage: sessionStore.selectedWriterConflictForkErrorMessage,
-                                isDuplicating: sessionStore.isDuplicatingSelectedWriterConflictSession,
-                                isRetrying: sessionStore.isRetryingSelectedWriterConflict,
-                                hostPlatform: sessionStore.activeHostPlatform,
-                                onFork: {
-                                    Task { await sessionStore.duplicateSelectedWriterConflictSession() }
-                                },
-                                onRecheck: {
-                                    Task {
-                                        await sessionStore.prepareSelectedWriterConflictForkAvailability(
-                                            force: true
-                                        )
-                                    }
-                                },
-                                onRetry: {
-                                    Task { await sessionStore.retrySelectedSessionWriterAccess() }
-                                },
-                                onOpenSharedGuide: {
-                                    writerConflictSharedGuideOriginLease = sessionStore.selectedWriterConflictLease
-                                    showingWriterConflictSharedGuide = true
-                                }
-                            )
-                            .task(id: sessionStore.selectedWriterConflictForkPreparationID) {
-                                await sessionStore.prepareSelectedWriterConflictForkAvailability()
-                            }
+                        if let lease = sessionStore.selectedWriterConflictLease {
+                            DesktopQueueContainer(lease: lease)
+                                .id(lease)
                         } else {
                             ComposerView(
                                 availableWidth: composerWidth,
@@ -175,6 +139,10 @@ struct ConversationView: View {
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
+            .task(id: sessionStore.idleWriterObservation) {
+                guard let observation = sessionStore.idleWriterObservation else { return }
+                await sessionStore.observeIdleWriter(observation)
+            }
             .task(id: eligibleNotificationOffer(model)) {
                 notificationOfferSession = nil
                 guard let id = eligibleNotificationOffer(model), !notificationOfferShown else { return }
@@ -191,19 +159,6 @@ struct ConversationView: View {
                 guard isPhoneDetailActive else { return }
                 await sessionStore.warmSelectedClaudeAuthentication()
             }
-            .sheet(
-                isPresented: $showingWriterConflictSharedGuide,
-                onDismiss: { writerConflictSharedGuideOriginLease = nil }
-            ) {
-                WriterConflictSharedGuideSheet(
-                    sourceIsRunning: sessionStore.selectedSession?.isRunning == true,
-                    availability: sessionStore.selectedWriterConflictForkAvailability,
-                    status: sessionStore.writerConflictSharedGuideStatus(
-                        originLease: writerConflictSharedGuideOriginLease
-                    ),
-                    hostPlatform: sessionStore.activeHostPlatform
-                )
-            }
             .fullScreenCover(item: $imageGalleryPresentation) { presentation in
                 ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {
                     imageGalleryPresentation = nil
@@ -211,6 +166,13 @@ struct ConversationView: View {
                 .presentationBackground(.clear)
             }
         }
+        // iPad 上切换会话后 SwiftUI 有时残留上一次的键盘高度，也可能只避开快捷栏。
+        // 电脑执行输入框用当前窗口的停靠键盘范围避让，列表与回到底部按钮共享同一底边。
+        .ignoresSafeArea(.keyboard, edges: usesDesktopKeyboardInset ? .bottom : [])
+    }
+
+    private var usesDesktopKeyboardInset: Bool {
+        phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil
     }
 
     /// 顶部滚动边缘是设备无关的材质语义：iPhone、iPad 竖屏和 iPad 横屏共用同一条

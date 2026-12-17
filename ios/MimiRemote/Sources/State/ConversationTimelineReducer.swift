@@ -72,7 +72,11 @@ struct ConversationTimelineReducer {
             } else {
                 candidates = []
             }
-            if let match = candidates.first(where: { !consumedCurrentIndices.contains($0) }) {
+            if let match = candidates.first(where: { index in
+                let local = current[index]
+                return !consumedCurrentIndices.contains(index)
+                    && (local.userDelivery != .desktopQueued || (item.role == .user && item.clientMessageID == local.clientMessageID))
+            }) {
                 matchedCurrentBySnapshotIndex[snapshotIndex] = match
                 consumedCurrentIndices.insert(match)
             }
@@ -146,6 +150,7 @@ struct ConversationTimelineReducer {
         if matchedCurrentBySnapshotIndex.count < snapshot.count {
             for index in current.indices where !consumedCurrentIndices.contains(index) {
                 let local = current[index]
+                guard local.userDelivery != .desktopQueued else { continue }
                 if local.sendStatus != .confirmed || (local.role == .user && local.clientMessageID != nil) {
                     echoIndices[local.role, default: []].append(index)
                 }

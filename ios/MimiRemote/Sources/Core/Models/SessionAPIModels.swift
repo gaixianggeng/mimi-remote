@@ -375,7 +375,6 @@ struct HistoryMessagesPage: Equatable {
     let notice: String?
     let authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>]
     let itemContinuations: [HistoryTurnItemsContinuation]
-    let latestForkableTurnID: TurnID?
     let turnStates: [HistoryTurnState]
     /// 本次首屏建立了新的读取上下文，分页状态须按本页重建；正文仍可合并保留。
     var resetsPaginationContext: Bool
@@ -390,7 +389,6 @@ struct HistoryMessagesPage: Equatable {
         self.notice = nil
         self.authoritativeCompletedTurnItems = [:]
         self.itemContinuations = []
-        self.latestForkableTurnID = nil
         self.turnStates = []
         self.resetsPaginationContext = false
     }
@@ -405,7 +403,6 @@ struct HistoryMessagesPage: Equatable {
         notice: String? = nil,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
         itemContinuations: [HistoryTurnItemsContinuation] = [],
-        latestForkableTurnID: TurnID? = nil,
         turnStates: [HistoryTurnState] = [],
         resetsPaginationContext: Bool = false
     ) {
@@ -418,7 +415,6 @@ struct HistoryMessagesPage: Equatable {
         self.notice = notice
         self.authoritativeCompletedTurnItems = authoritativeCompletedTurnItems
         self.itemContinuations = itemContinuations
-        self.latestForkableTurnID = latestForkableTurnID
         self.turnStates = turnStates
         self.resetsPaginationContext = resetsPaginationContext
     }

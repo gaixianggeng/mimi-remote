@@ -25,8 +25,14 @@ import (
 const (
 	gatewayLocalImageMaxBytes             int64 = 20 << 20
 	gatewayLocalImageMaxPixels            int64 = 50_000_000
+	gatewayReleaseWriterWhenIdleParam           = "mimiReleaseWriterWhenIdle"
 	gatewayPreserveThreadPermissionsParam       = "mimiPreserveThreadPermissions"
 )
+
+func (r *Router) supportsCodexIdleRelease() bool {
+	return strings.EqualFold(strings.TrimSpace(r.cfg.AppServer.Transport), "local") &&
+		strings.TrimSpace(r.cfg.AppServer.SharedCodexHome) == ""
+}
 
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {
 	validated := appServerGatewayValidatedParams{}
@@ -36,6 +42,14 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			r.releaseManagedWorktreePendingUse(validated.pendingManagedWorktreePath)
 		}
 	}()
+	if value, exists := params[gatewayReleaseWriterWhenIdleParam]; exists {
+		optIn, _ := value.(bool)
+		if !optIn || runtimeID != appServerRuntimeCodexID || !r.supportsCodexIdleRelease() ||
+			(method != "thread/start" && method != "thread/resume") {
+			return validated, fmt.Errorf("%s 仅允许本机 Codex thread/start 或 thread/resume 使用 true", gatewayReleaseWriterWhenIdleParam)
+		}
+		validated.releaseWriterWhenIdle = true
+	}
 	if value, exists := params[gatewayPreserveThreadPermissionsParam]; exists {
 		preserve, ok := value.(bool)
 		allowedCodex := runtimeID == appServerRuntimeCodexID && (method == "thread/resume" || method == "thread/fork" || method == "turn/start")

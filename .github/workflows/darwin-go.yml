@@ -1,0 +1,56 @@
+name: Darwin Go CI
+
+on:
+  workflow_call:
+
+jobs:
+  apple-route:
+    uses: ./.github/workflows/apple-route.yml
+    with:
+      lane: darwin_go
+
+  test:
+    needs: apple-route
+    if: needs.apple-route.outputs.route == 'hosted'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: Test affected macOS backend packages
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            git diff --name-only -z --no-renames "$BASE_SHA...$HEAD_SHA" |
+              python3 scripts/test-darwin-go.py
+          else
+            python3 scripts/test-darwin-go.py --all
+          fi
+
+  apple-verdict:
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs: [apple-route, test]
+    steps:
+      - name: Require trusted evidence or all hosted tests
+        env:
+          ROUTE: ${{ needs.apple-route.outputs.route }}
+          VERIFIED: ${{ needs.apple-route.result }}
+          RESULTS: ${{ needs.test.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED" == success ]] || exit 1
+          case "$ROUTE" in
+            hosted) [[ "$RESULTS" == "success" ]] ;;
+            studio) [[ "$RESULTS" == "skipped" ]] ;;
+            *) exit 1 ;;
+          esac

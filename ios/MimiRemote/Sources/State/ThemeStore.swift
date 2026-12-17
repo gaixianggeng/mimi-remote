@@ -549,8 +549,7 @@ extension ThemeTokens {
     /// 青草深色是例外：它的主操作是鼠尾草绿 #6FAF86，白字只有 2.6:1，连图形控件的
     /// 3:1 都不到（新建会话的悬浮按钮就是这一处）。而且压暗按钮救不回来——白字要到
     /// 4.5:1 得把亮度压到 0.18，那时主操作自身压深色底只剩 4.1:1，又破了另一条门槛。
-    /// 所以改前景而不是改填充：黑字压它有 8.2:1，与冲突卡的
-    /// `writerConflictPrimaryActionForeground` 同一处置。
+    /// 所以改前景而不是改填充：黑字压它有 8.2:1。
     ///
     /// 默认深色的浅灰主操作配纯黑图标（约 17:1）。
     var primaryActionForeground: Color {
@@ -572,57 +571,6 @@ extension ThemeTokens {
             return primaryAction.opacity(0.34)
         case (_, .light):
             return primaryAction.opacity(0.28)
-        }
-    }
-
-    /// Writer 冲突卡必须在所有主题中保持可读。部分主题的次级文字和原始 warning
-    /// 是为大面积背景校准的，放到 elevatedSurface 上会低于文字对比度要求。
-    /// 这里提供卡片局部语义色，避免为了一个状态卡改动全局主题。
-    var writerConflictBodyText: Color {
-        switch (preset, resolvedScheme) {
-        case (.codex, .light), (.github, .dark), (.xcode, .dark):
-            return primaryText
-        default:
-            return secondaryText
-        }
-    }
-
-    var writerConflictWarningIcon: Color {
-        switch (preset, resolvedScheme) {
-        case (.xcode, .light):
-            return Color(red: 0.68, green: 0.47, blue: 0.03)
-        case (.gruvbox, .light):
-            return Color(red: 0.72, green: 0.35, blue: 0.00)
-        default:
-            return warning
-        }
-    }
-
-    var writerConflictErrorText: Color {
-        switch (preset, resolvedScheme) {
-        case (.codex, .light):
-            return Color(red: 0.62, green: 0.34, blue: 0.00)
-        case (.xcode, .light):
-            return Color(red: 0.53, green: 0.36, blue: 0.00)
-        case (.gruvbox, .light):
-            return Color(red: 0.55, green: 0.26, blue: 0.00)
-        case (.gruvbox, .dark):
-            return Color(red: 1.00, green: 0.59, blue: 0.28)
-        default:
-            return warning
-        }
-    }
-
-    /// 各主题的主色明度不同，固定白字会在亮蓝和亮橙按钮上失去可读性。
-    /// 只为本卡片选择经过校准的黑白前景，不改变其它主操作。
-    var writerConflictPrimaryActionForeground: Color {
-        switch (preset, resolvedScheme) {
-        case (.codex, .light), (.github, .light), (.gruvbox, .light), (.meadow, .light):
-            return .white
-        case (.codex, .dark), (.github, .dark), (.xcode, _), (.gruvbox, .dark), (.meadow, .dark):
-            // 青草深色的主操作是鼠尾草绿，白字只有约 3.6:1，黑字约 5.8:1；
-            // 默认深色的主操作是浅灰，同样只能配黑字。
-            return .black
         }
     }
 

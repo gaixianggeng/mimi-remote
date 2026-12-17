@@ -466,6 +466,20 @@ final class ConversationStore: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func removeUnconfirmedLocalUser(clientMessageID: ClientMessageID, sessionID: String) -> Bool {
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        guard var list = messagesByScopedSessionID[scopedSessionID],
+              let index = messageIndexByClientMessageIDBySessionID[scopedSessionID]?[clientMessageID],
+              list[index].role == .user,
+              list[index].sendStatus != .confirmed else {
+            return false
+        }
+        list.remove(at: index)
+        replaceMessagesWithoutEquivalenceCheck(list, scopedSessionID: scopedSessionID, rebuildIndexes: true)
+        return true
+    }
+
     func compactTurnPayloadAfterSendAccepted(clientMessageID: ClientMessageID, sessionID: String) {
         guard var list = messagesByScopedSessionID[scopedSessionID(for: sessionID)],
               let index = messageIndex(clientMessageID: clientMessageID, sessionID: sessionID),
@@ -753,6 +767,9 @@ final class ConversationStore: ObservableObject {
             return index
         }
         let matchingStableIndex = messageIndex(stableID: stableID, sessionID: sessionID).flatMap { index -> Int? in
+            if list[index].userDelivery == .desktopQueued && list[index].clientMessageID != clientMessageID {
+                return nil
+            }
             guard clientMessageID != nil,
                   list[index].clientMessageID == clientMessageID,
                   let boundTurnID = list[index].turnID,
@@ -860,7 +877,7 @@ final class ConversationStore: ObservableObject {
         let incomingCreatedAt = message.createdAt ?? eventCreatedAt ?? Date()
         let candidates = list.indices.filter { index in
             let local = list[index]
-            guard local.role == .user,
+            guard local.role == .user, local.userDelivery != .desktopQueued,
                   local.clientMessageID != nil,
                   local.turnID?.isEmpty != false,
                   local.sendStatus != .confirmed,

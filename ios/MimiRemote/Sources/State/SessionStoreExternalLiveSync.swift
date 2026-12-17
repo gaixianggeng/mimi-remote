@@ -105,7 +105,7 @@ extension SessionStore {
               selectedSessionID == session.id,
               !session.isLocalDraft,
               session.cwdMissing != true,
-              session.isExternallyHeldOnComputer
+              (session.isExternallyHeldOnComputer || hasActiveWriterConflict(sessionID: session.id))
         else {
             return false
         }
@@ -118,7 +118,8 @@ extension SessionStore {
         let hasLiveSocket = connectedSessionID == session.id
             && connectedHostScope == hostScope
             && webSocketStatus == .connected
-        return !hasLiveSocket
+        // 空闲退订后仍保留消息通道；确认桌面接管时，这条通道已不再推送当前线程的正文。
+        return !hasLiveSocket || hasActiveWriterConflict(sessionID: session.id)
     }
 
     func hasActiveExternalLiveSync(sessionID: SessionID) -> Bool {
@@ -262,7 +263,7 @@ extension SessionStore {
         }
     }
 
-    /// 释放/解锁后做一次终态增量对齐并平滑解锁输入框（AGY/Claude 恢复可写、Codex 解除冲突卡）。
+    /// 电脑释放会话后做一次终态增量对齐，恢复普通输入框。
     private func handleExternalSessionReleased(
         sessionID: SessionID,
         previous: AgentSession?,
@@ -274,8 +275,7 @@ extension SessionStore {
             if hadWriterConflict {
                 setActiveWriterConflict(false, sessionID: sessionID)
             }
-            if selectedSessionID == sessionID,
-               errorMessage == L10n.text("ui.codex_active_writer_conflict") {
+            if selectedSessionID == sessionID, errorMessageOrigin == .writerConflict {
                 setErrorMessage(nil)
             }
             if webSocketStatusLease == HostSessionLease(hostScope: hostScope, sessionID: sessionID),
@@ -375,6 +375,12 @@ extension SessionStore {
         )
         externalLiveSyncState.trackersBySessionID[sessionID] = tracker
         return tracker
+    }
+
+    func refreshDesktopQueueHistory(for lease: HostSessionLease) {
+        guard desktopQueueLease == lease else { return }
+        _ = ensureExternalLiveSyncTracker(sessionID: lease.sessionID, hostScope: lease.hostScope)
+        requestEventDrivenExternalSync(sessionID: lease.sessionID, targetRevision: nil)
     }
 
     private func requestEventDrivenExternalSync(
@@ -662,40 +668,72 @@ extension SessionStore {
         }
     }
 
-    private func performReleaseAlignmentSync(sessionID: SessionID, hostScope: HostScope) async {
+    private func canAlignIdleHistory(_ observation: IdleWriterObservation) -> Bool {
+        let lease = observation.lease
+        return selectedSessionID == lease.sessionID && !isAppInBackground && !isNetworkUnavailable
+            && connectionTermination == nil && !appStore.requiresRePairing
+            && isCurrentWebSocketConnection(
+                sessionID: lease.sessionID, generation: observation.connectionGeneration, hostScope: lease.hostScope
+            )
+    }
+
+    // updatedAt 只表示已观察到变化。直到历史实际合并成功，保留同连接的一次待对齐请求。
+    func scheduleIdleHistoryAlignment(_ observation: IdleWriterObservation) {
+        guard canAlignIdleHistory(observation) else { return }
+        idleHistoryAlignmentPending = true
+        guard idleHistoryAlignmentTask == nil else { return }
+        idleHistoryAlignmentTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.webSocketConnectionGeneration == observation.connectionGeneration {
+                    self?.idleHistoryAlignmentTask = nil
+                }
+            }
+            var failures = 0
+            while !Task.isCancelled, let self, self.canAlignIdleHistory(observation), self.idleHistoryAlignmentPending {
+                self.idleHistoryAlignmentPending = false
+                let outcome = await self.performReleaseAlignmentSync(
+                    sessionID: observation.lease.sessionID, hostScope: observation.lease.hostScope
+                )
+                guard !Task.isCancelled, self.canAlignIdleHistory(observation) else { break }
+                if case .retry(let delay) = outcome {
+                    self.idleHistoryAlignmentPending = true
+                    let steps = self.externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds
+                    let fallback = steps.isEmpty ? 5_000_000_000 : steps[min(failures, steps.count - 1)]
+                    failures += 1
+                    do { try await Task.sleep(nanoseconds: max(delay ?? fallback, 1_000_000)) } catch { break }
+                } else {
+                    failures = 0
+                }
+            }
+        }
+    }
+
+    private enum AlignmentOutcome {
+        case complete, retry(UInt64?)
+    }
+
+    @discardableResult
+    private func performReleaseAlignmentSync(sessionID: SessionID, hostScope: HostScope) async -> AlignmentOutcome {
         do {
             let outcome = try await fetchAndMergeLatestExternalTurn(
                 sessionID: sessionID,
                 hostScope: hostScope,
                 expectedGeneration: nil
             )
-            // 释放终态对齐若存在未补齐的跨轮缺口或非限流导致的 item 未拉齐，静默回退完整历史加载以保终态完整。
-            let shouldFallbackToFullHistory = outcome.hasUnbridgedTurnGap
-                || (outcome.hasRetryableItemError && outcome.itemsRateLimitBackoffNanoseconds == nil)
-            if shouldFallbackToFullHistory, let latest = sessionsByID[sessionID] {
-                _ = await loadHistory(
-                    for: latest,
-                    quiet: true,
-                    loadMode: .full,
-                    force: true,
-                    reason: .automatic
-                )
-            }
-        } catch is CancellationError {
-            return
+            if let delay = outcome.itemsRateLimitBackoffNanoseconds { return .retry(delay) }
+            guard outcome.hasUnbridgedTurnGap || outcome.hasRetryableItemError else { return .complete }
         } catch CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable(_) {
-            if let latest = sessionsByID[sessionID] {
-                _ = await loadHistory(
-                    for: latest,
-                    quiet: true,
-                    loadMode: .full,
-                    force: true,
-                    reason: .automatic
-                )
-            }
+            // 旧服务端没有分页接口，回退完整历史。
         } catch {
-            // 终态对齐弱网/限流失败保持静默，不弹红条。
+            if let policy = historyPolicyFailure(from: error) {
+                return .retry(policy.retryAfterNanoseconds ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds)
+            }
+            return .retry(nil)
         }
+        guard !Task.isCancelled, appStore.activeHostScope == hostScope, selectedSessionID == sessionID,
+              let latest = sessionsByID[sessionID] else { return .retry(nil) }
+        let loaded = await loadHistory(for: latest, quiet: true, loadMode: .full, force: true, reason: .automatic)
+        return loaded ? .complete : .retry(nil)
     }
 
     private struct ExternalTurnFetchOutcome {
@@ -810,7 +848,6 @@ extension SessionStore {
             notice: page.notice,
             authoritativeCompletedTurnItems: filteredAuthoritative,
             itemContinuations: filteredContinuations,
-            latestForkableTurnID: page.latestForkableTurnID,
             turnStates: filteredTurnStates,
             resetsPaginationContext: page.resetsPaginationContext
         )
@@ -1003,6 +1040,11 @@ extension SessionStore {
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
         )
+        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+        if let latestTurnID, desktopQueues[lease]?.latestTurnID != latestTurnID {
+            desktopQueues[lease]?.latestTurnID = latestTurnID
+        }
+        reconcileDesktopQueueHistory(for: lease)
         return ExternalTurnFetchOutcome(
             didMutate: didMutate,
             latestTurnID: latestTurnID,

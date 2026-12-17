@@ -234,9 +234,6 @@ final class SessionStore: ObservableObject {
     @Published var claudeSlashCommandCatalogs: [ClaudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogState] = [:]
     @Published var isCreatingWorktree = false
     @Published var duplicatingSessionIDs: Set<SessionID> = []
-    @Published var writerConflictForkAvailabilityByLease: [HostSessionLease: WriterConflictForkAvailability] = [:]
-    @Published var writerConflictForkErrorByLease: [HostSessionLease: String] = [:]
-    @Published var writerConflictForkPreparationRevision: UInt64 = 0
     @Published var worktreeBranchesByPath: [String: WorktreeBranchListResponse] = [:]
     @Published var worktreeBranchErrorByPath: [String: String] = [:]
     @Published var isRefreshingWorktreeBranches = false
@@ -263,6 +260,7 @@ final class SessionStore: ObservableObject {
     @Published var contextWindowUsageBySessionID: [SessionID: ContextWindowUsage] = [:]
     @Published var dismissedContextWindowNoticeSessionIDs: Set<SessionID> = []
     @Published var sessionControlStateByID: [SessionID: SessionControlState] = [:]
+    @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
     /// 仅记录 App Server 明确返回的单 writer 冲突。不能从 thread/list 的 idle/notLoaded
     /// 推断写权限，否则只读打开历史也会被误判为可写或被另一端占用。
     @Published var activeWriterConflictLeases: Set<HostSessionLease> = []
@@ -428,8 +426,13 @@ final class SessionStore: ObservableObject {
         }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
+    var idleHistoryAlignmentTask: Task<Void, Never>?
+    var idleHistoryAlignmentPending = false
     var webSocketConnectionGeneration = 0 {
         didSet {
+            idleHistoryAlignmentTask?.cancel()
+            idleHistoryAlignmentTask = nil
+            idleHistoryAlignmentPending = false
             preparedRecoverySocket = nil
             if openingTimeline != nil { openingTimeline = nil }
         }
