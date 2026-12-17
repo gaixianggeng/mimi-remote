@@ -10,6 +10,11 @@ permissions:
 jobs:
   scope:
     name: Verify merged PR checks
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -26,6 +31,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/ci-main.py
 
   protocol:
