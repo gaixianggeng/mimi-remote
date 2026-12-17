@@ -16,6 +16,17 @@ enum NewSessionPresentationSource: String, CaseIterable, Hashable {
 enum WorkbenchSheetDestination: String, Hashable {
     case newSession
     case settings
+    case me
+    case devices
+
+    var isSettingsFamily: Bool {
+        switch self {
+        case .newSession:
+            return false
+        case .settings, .me, .devices:
+            return true
+        }
+    }
 }
 
 /// Sheet identity 同时记录目标、来源和本次转场，避免来源或辅助功能变化污染展示生命周期。

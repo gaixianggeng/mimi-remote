@@ -54,6 +54,61 @@ final class WorkbenchNavigationBindingScheduler {
     }
 }
 
+/// 紧凑单画布工作台（iPhone 与窄窗 / 分屏 iPad）的根画布模式。
+/// 与 `CompactWorkbenchTab` / `WorkbenchRootPage` 保持双向平滑映射，
+/// 避免破坏既有的恢复路由、通知直达与宽窄布局互切逻辑。
+enum CompactCanvasMode: String, Equatable, Hashable, CaseIterable, Sendable {
+    case all
+    case workspace
+
+    var compactTab: CompactWorkbenchTab {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    var rootPage: WorkbenchRootPage {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    var rootDestination: AppDestination {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    init(compactTab: CompactWorkbenchTab, fallbackRootPage: WorkbenchRootPage = .sessions) {
+        switch compactTab {
+        case .sessions:
+            self = .all
+        case .workspaces:
+            self = .workspace
+        case .devices, .me:
+            self = fallbackRootPage == .workspaces ? .workspace : .all
+        }
+    }
+
+    init(rootPage: WorkbenchRootPage) {
+        switch rootPage {
+        case .sessions:
+            self = .all
+        case .workspaces:
+            self = .workspace
+        }
+    }
+}
+
 enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case sessions
     case workspaces
@@ -61,6 +116,17 @@ enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case me
 
     var isGlobalSettings: Bool { self == .me || self == .devices }
+
+    var compactCanvasMode: CompactCanvasMode? {
+        switch self {
+        case .sessions:
+            return .all
+        case .workspaces:
+            return .workspace
+        case .devices, .me:
+            return nil
+        }
+    }
 
     var destination: AppDestination {
         switch self {
@@ -113,7 +179,11 @@ struct WorkbenchNavigationCommit {
 
 enum WorkbenchNavigationEvent: Equatable {
     case open(AppDestination, source: WorkbenchRootPage?)
-    case synchronize(WorkbenchRestorationRoute, preferredCompactTab: CompactWorkbenchTab? = nil)
+    case synchronize(
+        WorkbenchRestorationRoute,
+        preferredCompactTab: CompactWorkbenchTab? = nil,
+        clearsGlobalSettings: Bool = false
+    )
     case selectionCommitted(SessionSelectionCommit)
     case compactPathChanged(tab: CompactWorkbenchTab, path: [AppDestination])
     case compactTabChanged(CompactWorkbenchTab)
@@ -170,6 +240,20 @@ struct WorkbenchNavigationState: Equatable {
                 compactWorkspacePath = [destination]
             }
         }
+    }
+
+    /// 紧凑单画布当前的根模式（`.all` 对应全部会话，`.workspace` 对应工作区浏览）。
+    var compactCanvasMode: CompactCanvasMode {
+        CompactCanvasMode(compactTab: compactSelectedTab, fallbackRootPage: route.rootPage)
+    }
+
+    /// 紧凑单画布单一 `NavigationStack` 使用的聚合路径。
+    /// 任意时刻最多只有一路详情栈非空（见 `alignCompactPathsWithRoute()`）。
+    var compactSingleCanvasPath: [AppDestination] {
+        if !compactSessionPath.isEmpty {
+            return compactSessionPath
+        }
+        return compactWorkspacePath
     }
 
     /// selectedSessionID 可能在“我的”或列表页继续保留，不能据此判断会话是否真的可见。
@@ -248,8 +332,10 @@ struct WorkbenchNavigationState: Equatable {
                 selectedSessionID: selectedSessionID
             )
 
-        case .synchronize(let restoredRoute, let preferredCompactTab):
-            let preservedGlobalTab = globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
+        case .synchronize(let restoredRoute, let preferredCompactTab, let clearsGlobalSettings):
+            let preservedGlobalTab = clearsGlobalSettings
+                ? nil
+                : globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
             let preservedPendingSessionID = restoredRoute.detailSessionID == pendingSessionSelectionID
                 ? pendingSessionSelectionID
                 : nil
@@ -266,7 +352,8 @@ struct WorkbenchNavigationState: Equatable {
             if let preservedGlobalTab {
                 compactSelectedTab = preservedGlobalTab
                 selection = preservedGlobalTab.destination
-            } else if usesPhoneIntegratedBottomChrome, let preferredCompactTab {
+            } else if let preferredCompactTab,
+                      usesPhoneIntegratedBottomChrome || restoredRoute.detailSessionID == nil {
                 restorePreferredCompactTabOnLaunch(preferredCompactTab)
             }
             return nil

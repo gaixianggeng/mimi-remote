@@ -130,7 +130,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         // 演示电脑不连接真实服务；这里验证切换失败时的旧设备和全局页面保护。
         element("settings.profile.switch.debug-store-secondary").tap()
         XCTAssertTrue(element("settings.connection.error").waitForExistence(timeout: 15))
-        if expectsCompactNavigation { XCTAssertTrue(tab("devices").isSelected) }
+        if expectsCompactNavigation { XCTAssertTrue(element("settings.devices.page").exists) }
         XCTAssertTrue(element("settings.profile.switch.debug-store-secondary").exists)
         XCTAssertFalse(element("settings.profile.switch.debug-store-primary").exists)
         capture("unavailable-device")
@@ -158,6 +158,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     }
 
     func testRepairPairingBannerPresentsScannerTwice() throws {
+        // 紧凑单画布在关闭「设备」Sheet 后才露出工作台横幅，验证两次重新配对与返回。
+        if expectsCompactNavigation && element("settings.connection.close").exists {
+            element("settings.connection.close").tap()
+        }
         let repair = element("connection.repairPairing")
         XCTAssertTrue(repair.waitForExistence(timeout: 10))
 
@@ -171,7 +175,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             XCTAssertTrue(closeScanner.waitForExistence(timeout: 15))
             closeScanner.tap()
             XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 8))
-            // 工作台背后也有一层「Mac 连接」导航栏；按画面中的 sheet 位置选返回键。
+            // 工作台背后也有一层导航栏；按画面中的 sheet 位置选返回键。
             let sheetBack = app.navigationBars.buttons.allElementsBoundByIndex.first {
                 $0.frame.minY > app.frame.height * 0.2 && $0.frame.minX < app.frame.width * 0.4
             }
@@ -183,7 +187,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         }
 
         // 回到普通设置入口时，不应残留上一轮扫码 Cover。
-        let me = element("compactTab.me").exists ? element("compactTab.me") : element("sidebar.me")
+        let me = element("compact.topBar.me").exists ? element("compact.topBar.me") : element("sidebar.me")
         me.tap()
         XCTAssertFalse(element("qrScanner.close").exists)
     }
@@ -422,23 +426,26 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(element("settings.firstConnection.errorEnterWorkbench").waitForExistence(timeout: 5))
         capture("r2-02-lan-pairing-failed-with-exit")
 
-        // 点击「稍后连接」进入工作台，底部 4 个 Tab 栏完整呈现。
+        // 点击「稍后连接」进入工作台，紧凑单画布顶栏呈现「我的 / 设备」入口，不再渲染底部 4 Tab 栏。
         topExit.tap()
         if expectsCompactNavigation {
+            XCTAssertTrue(element("compact.topBar.me").waitForExistence(timeout: 10), "进入工作台后应显示顶栏「我的」按钮")
+            XCTAssertTrue(element("compact.topBar.devices").waitForExistence(timeout: 10), "进入工作台后应显示顶栏「设备」按钮")
             for name in ["sessions", "workspaces", "devices", "me"] {
-                XCTAssertTrue(tab(name).waitForExistence(timeout: 10), "进入工作台后应显示底部 \(name) Tab")
+                XCTAssertFalse(element("compactTab.\(name)").exists, "紧凑单画布不再渲染底部 \(name) Tab")
             }
         }
-        capture("r2-03-exited-to-workbench-tabbar")
+        capture("r2-03-exited-to-workbench-single-canvas")
 
-        // 切到「我的」Tab，验证进入工作台后可自由切换所有 Tab 且底部栏持续保留。
+        // 打开「我的」Sheet 并关闭，验证单画布顶栏入口可持续往返。
         if expectsCompactNavigation {
-            tab("me").tap()
+            element("compact.topBar.me").tap()
             XCTAssertTrue(element("settings.tokenUsage").waitForExistence(timeout: 10))
-            for name in ["sessions", "workspaces", "devices", "me"] {
-                XCTAssertTrue(tab(name).waitForExistence(timeout: 5))
-            }
-            capture("r2-04-me-tab-keeps-tabbar")
+            XCTAssertTrue(element("settings.close").waitForExistence(timeout: 5))
+            capture("r2-04-me-sheet-from-topbar")
+            element("settings.close").tap()
+            XCTAssertTrue(element("compact.topBar.me").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("compact.topBar.devices").waitForExistence(timeout: 5))
         }
     }
 
@@ -465,9 +472,12 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     private func assertDeviceNavigation() {
         XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 12))
         if expectsCompactNavigation {
+            XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 8))
+            XCTAssertTrue(element("settings.connection.close").waitForExistence(timeout: 8))
             for name in ["sessions", "workspaces", "devices", "me"] {
-                XCTAssertTrue(tab(name).waitForExistence(timeout: 8))
+                XCTAssertFalse(element("compactTab.\(name)").exists)
             }
+            XCTAssertFalse(element("compactTabletTabBar").exists)
             XCTAssertFalse(element("settings.devices.backToMe").exists)
         } else {
             XCTAssertTrue(element("sidebar.me").waitForExistence(timeout: 8))
@@ -479,9 +489,19 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
 
     private func openMe() {
         let back = element("settings.devices.backToMe")
-        if back.exists { back.tap() }
-        else if element("sidebar.me").exists { element("sidebar.me").tap() }
-        else { tab("me").tap() }
+        if back.exists {
+            back.tap()
+        } else if element("sidebar.me").exists {
+            element("sidebar.me").tap()
+        } else {
+            if element("settings.tokenUsage").exists && element("settings.close").exists {
+                return
+            }
+            dismissCompactSheetIfPresented()
+            let meButton = element("compact.topBar.me")
+            XCTAssertTrue(meButton.waitForExistence(timeout: 8))
+            meButton.tap()
+        }
     }
 
     /// 添加电脑是「其他电脑」组的末行；扫码、粘贴、安装说明和手动地址都在添加电脑页。
@@ -498,8 +518,16 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     }
 
     private func openDevices() {
-        if expectsCompactNavigation { tab("devices").tap() }
-        else {
+        if expectsCompactNavigation {
+            if element("settings.profile.debug-store-primary").exists
+                && element("settings.connection.close").exists {
+                return
+            }
+            dismissCompactSheetIfPresented()
+            let devicesButton = element("compact.topBar.devices")
+            XCTAssertTrue(devicesButton.waitForExistence(timeout: 8))
+            devicesButton.tap()
+        } else {
             let devices = element("sidebar.devices")
             XCTAssertTrue(devices.waitForExistence(timeout: 8))
             devices.tap()
@@ -507,11 +535,14 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 10))
     }
 
-    private func tab(_ name: String) -> XCUIElement {
-        let byID = element("compactTab.\(name)")
-        if byID.exists { return byID }
-        let labels = ["sessions": "会话", "workspaces": "工作区", "devices": "设备", "me": "我的"]
-        return app.buttons[labels[name]!].firstMatch
+    private func dismissCompactSheetIfPresented() {
+        for identifier in ["settings.connection.close", "settings.addComputer.close", "settings.close"] {
+            let close = element(identifier)
+            if close.exists && close.isHittable {
+                close.tap()
+                return
+            }
+        }
     }
 
     private func element(_ identifier: String) -> XCUIElement {

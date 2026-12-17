@@ -474,8 +474,8 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
     }
 
     @MainActor
-    func testNarrowIPadWorkbenchPlacesNativeTabBarAtBottomAndSwitchesTabs() throws {
-        let suite = "CompactTabletTabBarTests.\(UUID().uuidString)"
+    func testNarrowIPadWorkbenchUsesSingleCanvasWithoutBottomTabBar() throws {
+        let suite = "CompactSingleCanvasShellTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let keychain = TestKeychainOperations()
@@ -494,14 +494,6 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
         ])
         sessionStore.applyDebugWorkbenchUISeedIfNeeded()
-        let projectID = try XCTUnwrap(sessionStore.sessions.first?.projectID)
-        sessionStore.sessions += (0..<48).map { index in
-            makeSession(
-                id: "scroll-\(index)", projectID: projectID, title: "回到会话列表查看位置 \(index)",
-                status: SessionStatus.history.rawValue, source: "codex", preview: "列表长于一屏",
-                recencyAt: Date().addingTimeInterval(-Double(index + 1) * 180)
-            )
-        }
         sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
         sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
         let theme = ThemeStore(defaults: defaults)
@@ -558,267 +550,317 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             (controller as? UITabBarController).map { [$0] } ?? controller.children.flatMap { tabControllers(in: $0) }
         }
 
-        func waitForSelection(_ tab: CompactWorkbenchTab) throws -> UITabBar {
-            let index = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: tab))
-            let deadline = Date().addingTimeInterval(3)
-            repeat {
-                host.view.layoutIfNeeded()
-                let bars = visibleTabBars(in: host.view)
-                let systemTabs = tabControllers(in: host)
-                if systemTabs.allSatisfy(\.isTabBarHidden),
-                   systemTabs.contains(where: { controller in
-                       guard controller.selectedIndex == index,
-                             let page = controller.selectedViewController,
-                             page.viewIfLoaded?.window === window else { return false }
-                       // 等离开的页面完成切换，避免立即反向切换打断上一次转场。
-                       return controller.transitionCoordinator == nil && page.transitionCoordinator == nil
-                   }),
-                   bars.count == 1,
-                   let bar = bars.first,
-                   bar.accessibilityIdentifier == "compactTabletTabBar",
-                   bar.selectedItem?.accessibilityIdentifier == tab.accessibilityIdentifier {
-                    return bar
-                }
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            } while Date() < deadline
-            return try XCTUnwrap(nil, "找不到当前页唯一的底部原生标签栏：\(tab)")
-        }
-
-        var bar = try waitForSelection(.sessions)
-        let frame = bar.convert(bar.bounds, to: host.view)
-        XCTAssertEqual(frame.midX, host.view.bounds.midX, accuracy: 1)
-        // 原生栏可能比 SwiftUI 给定的高度稍高，按标签中心比较下移量。
-        let safeBottom = host.view.safeAreaInsets.bottom
-        let drop = WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: safeBottom)
-        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 25), 10)
-        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 15), 5)
-        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 0), 0)
-        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 300), 0)
-        let expectedCenterY = host.view.safeAreaLayoutGuide.layoutFrame.maxY
-            - WorkbenchPageLayout.compactTabBarVisualHeight / 2 + drop
-        XCTAssertEqual(frame.midY, expectedCenterY, accuracy: 1)
-        let lowerItemPoint = CGPoint(x: bar.bounds.width * 3 / 8, y: bar.bounds.maxY - 12)
-        let itemHit = try XCTUnwrap(bar.hitTest(lowerItemPoint, with: nil))
-        XCTAssertFalse(itemHit === bar)
-        let windowHit = window.hitTest(bar.convert(lowerItemPoint, to: window), with: nil)
-        XCTAssertTrue(windowHit === itemHit, "下移后的标签仍应接收到靠近底沿的点击")
-        XCTAssertEqual(
-            bar.items?.map(\.accessibilityIdentifier),
-            CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
-        )
-
-        let sessionsIndex = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: .sessions))
-        let probe = SessionTabMotionProbe(window: window) {
-            // 转场中可能同时存在两个列表，只在已选中的会话页查找搜索框和首行。
-            tabControllers(in: host).first {
-                $0.selectedIndex == sessionsIndex && $0.selectedViewController?.viewIfLoaded?.window === window
-            }?.selectedViewController?.viewIfLoaded
-        }
-        let display = CADisplayLink(target: probe, selector: #selector(SessionTabMotionProbe.tick(_:)))
-        display.add(to: .main, forMode: .common)
-        defer { display.invalidate() }
-        var previous: CompactWorkbenchTab = .sessions
-        for tab in [CompactWorkbenchTab.devices, .sessions, .me, .sessions, .workspaces, .sessions] {
-            if tab == .sessions { probe.start() }
-            let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
-            bar.delegate?.tabBar?(bar, didSelect: item)
-            bar = try waitForSelection(tab)
-            if tab == .sessions {
-                // 从点击前开始保留每一帧，按首个有效呈现帧计算覆盖时长，避免慢速 CI 空采。
-                let deadline = CACurrentMediaTime() + 4
-                while !probe.hasCoverage && CACurrentMediaTime() < deadline {
-                    RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
-                }
-                probe.stop()
-                let frames = probe.samples
-                guard probe.hasCoverage else {
-                    XCTFail("从 \(previous) 返回会话的可见帧不足：\(probe.diagnostics)")
-                    return
-                }
-                let minClearance = try XCTUnwrap(frames.map(\.clearance).min())
-                XCTAssertGreaterThanOrEqual(minClearance, -1, "切回会话时列表视口不能延伸到搜索框后面")
-                let first = try XCTUnwrap(frames.first)
-                XCTAssertTrue(frames.allSatisfy { abs($0.rowTop - first.rowTop) <= 1 },
-                              "从 \(previous) 返回时首行出现位移：\(frames.map(\.rowTop))")
-            }
-            previous = tab
-            if tab == .me {
-                settingsNavigation.mePath = [.language]
-                let deadline = Date().addingTimeInterval(3)
-                while !visibleTabBars(in: host.view).isEmpty && Date() < deadline {
-                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                }
-                XCTAssertTrue(visibleTabBars(in: host.view).isEmpty, "设置详情应隐藏底栏")
-                XCTAssertTrue(tabControllers(in: host).allSatisfy(\.isTabBarHidden))
-                settingsNavigation.mePath = []
-                bar = try waitForSelection(.me)
-            }
-        }
-
-        // 选中项的玻璃指示器在 UIKit 完成转场后才会到达目标位置。
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        let screenshot = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: screenshot)
-        attachment.name = "iPad 底部主导航"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
-    @MainActor
-    func testNarrowIPadReturningFromSettingsDetailKeepsSystemTabBarHidden() throws {
-        let suite = "CompactTabletTabBarReturnTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let keychain = TestKeychainOperations()
-        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
-        let conversationStore = ConversationStore()
-        let logStore = LogStore()
-        let tailcat = TailcatExperimentController(appStore: appStore)
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: logStore,
-            tailcatExperimentController: tailcat
-        )
-        appStore.enterDebugWorkbenchWithoutPairing()
-        appStore.replaceConnectionProfiles([
-            ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
-        ])
-        sessionStore.applyDebugWorkbenchUISeedIfNeeded()
-        let settingsNavigation = SettingsNavigationState()
-        let root = UnifiedWorkbenchShell(
-            showingInspector: .constant(false),
-            restorationRoute: .constant(.sessions),
-            settingsNavigation: settingsNavigation
-        )
-        .frame(width: 744)
-        .environment(\.horizontalSizeClass, .regular)
-        .defaultAppStorage(defaults)
-        .environmentObject(appStore)
-        .environmentObject(sessionStore)
-        .environmentObject(conversationStore)
-        .environmentObject(logStore)
-        .environmentObject(SessionContextStore())
-        .environmentObject(ThemeStore(defaults: defaults))
-        .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
-        .environmentObject(SessionNotificationResponseAdapter())
-        .environmentObject(HostStatusStore())
-        .environmentObject(tailcat)
-        .environmentObject(LockScreenApprovalStore(
-            defaults: defaults,
-            ticketStore: PushTicketStore(keychain: keychain),
-            identityStore: PushInstallationIdentityStore(keychain: keychain)
-        ))
-        .environmentObject(ManagedConnectionEntitlementStore(
-            storeKit: LiveManagedConnectionStoreKitClient(),
-            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
-        ))
-
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousKeyWindow = scene.keyWindow
-        let window = UIWindow(windowScene: scene)
-        let host = UIHostingController(rootView: root)
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
-            previousKeyWindow?.makeKey()
-        }
-
-        func visibleTabBars(in view: UIView) -> [UITabBar] {
-            guard !view.isHidden, view.alpha > 0.01 else { return [] }
-            if let bar = view as? UITabBar, !bar.bounds.isEmpty { return [bar] }
-            return view.subviews.flatMap { visibleTabBars(in: $0) }
-        }
-
-        func tabControllers(in controller: UIViewController) -> [UITabBarController] {
-            (controller as? UITabBarController).map { [$0] } ?? controller.children.flatMap { tabControllers(in: $0) }
-        }
-
         func navigationControllers(in controller: UIViewController) -> [UINavigationController] {
             let own = (controller as? UINavigationController).map { [$0] } ?? []
             return own + controller.children.flatMap { navigationControllers(in: $0) }
         }
 
-        func waitUntil(timeout: TimeInterval = 3, condition: () -> Bool) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                host.view.layoutIfNeeded()
-                if condition() { return true }
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        func hasAccessibilityIdentifier(_ id: String, in root: UIView) -> Bool {
+            var visited = Set<ObjectIdentifier>()
+
+            func search(_ object: NSObject) -> Bool {
+                guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
+                if let identifiable = object as? UIAccessibilityIdentification,
+                   identifiable.accessibilityIdentifier == id {
+                    return true
+                }
+                if let elements = object.accessibilityElements {
+                    for element in elements {
+                        if let child = element as? NSObject, search(child) {
+                            return true
+                        }
+                    }
+                }
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound && count > 0 {
+                    for index in 0..<count {
+                        if let child = object.accessibilityElement(at: index) as? NSObject,
+                           search(child) {
+                            return true
+                        }
+                    }
+                }
+                if let view = object as? UIView {
+                    for subview in view.subviews where search(subview) {
+                        return true
+                    }
+                }
+                return false
             }
+
+            return search(root)
+        }
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
             host.view.layoutIfNeeded()
-            return condition()
+            if hasAccessibilityIdentifier("compact.topBar.me", in: host.view),
+               hasAccessibilityIdentifier("compact.topBar.devices", in: host.view),
+               !navigationControllers(in: host).isEmpty {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
+        host.view.layoutIfNeeded()
 
-        func selectTab(_ tab: CompactWorkbenchTab) throws {
-            let index = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: tab))
-            XCTAssertTrue(waitUntil {
-                visibleTabBars(in: host.view).contains { $0.accessibilityIdentifier == "compactTabletTabBar" }
-            })
-            let bar = try XCTUnwrap(
-                visibleTabBars(in: host.view).first { $0.accessibilityIdentifier == "compactTabletTabBar" }
+        XCTAssertTrue(visibleTabBars(in: host.view).isEmpty, "紧凑单画布不得渲染底部 Tab 栏")
+        XCTAssertTrue(tabControllers(in: host).isEmpty, "紧凑单画布不再嵌套 UITabBarController")
+        XCTAssertEqual(navigationControllers(in: host).count, 1, "紧凑单画布应由单一 NavigationStack 承载")
+        XCTAssertTrue(hasAccessibilityIdentifier("compact.topBar.me", in: host.view), "顶栏应暴露「我的」入口")
+        XCTAssertTrue(hasAccessibilityIdentifier("compact.topBar.devices", in: host.view), "顶栏应暴露「设备」入口")
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 25), 10)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 15), 5)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 0), 0)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 300), 0)
+    }
+
+    func testCompactTopBarDeviceStateCoversAllHostAndConnectionStates() {
+        let unpaired = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: true,
+            savedHostCount: 0,
+            activeProfileName: nil,
+            activeHostPlatform: .genericComputer,
+            connectionStatus: .idle,
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(unpaired, .unpaired)
+        XCTAssertEqual(unpaired.accessibilityValue, L10n.text("ui.not_connected"))
+
+        let networkDownDuringWarmUp = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: false,
+            savedHostCount: 1,
+            activeProfileName: "Mac Studio",
+            activeHostPlatform: .apple,
+            connectionStatus: .testing,
+            isEstablishingConnection: true,
+            isNetworkUnavailable: true,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(networkDownDuringWarmUp, .disconnected(hostName: "Mac Studio"))
+        XCTAssertTrue(networkDownDuringWarmUp.accessibilityValue.contains(L10n.text("ui.connection_interrupted")))
+
+        let failed = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: false,
+            savedHostCount: 2,
+            activeProfileName: "Linux Box",
+            activeHostPlatform: .linuxTux,
+            connectionStatus: .failed("timeout"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(failed, .disconnected(hostName: "Linux Box"))
+
+        let warmingUpMultiHost = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: false,
+            savedHostCount: 2,
+            activeProfileName: "Mac Studio",
+            activeHostPlatform: .apple,
+            connectionStatus: .failed("preflight"),
+            isEstablishingConnection: true,
+            isNetworkUnavailable: false,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(
+            warmingUpMultiHost,
+            .connecting(hostName: "Mac Studio", platform: .apple, isMultiHost: true),
+            "预热窗口期间不提前误报「连接中断」"
+        )
+
+        let multiOnline = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: false,
+            savedHostCount: 2,
+            activeProfileName: "Work PC",
+            activeHostPlatform: .windows11,
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(
+            multiOnline,
+            .multiHostOnline(hostName: "Work PC", platform: .windows11, isConnected: true)
+        )
+
+        let singleOnline = CompactTopBarDeviceState.resolve(
+            hasNoConfiguredHost: false,
+            savedHostCount: 1,
+            activeProfileName: "MacBook Pro",
+            activeHostPlatform: .apple,
+            connectionStatus: .connected("ok"),
+            isEstablishingConnection: false,
+            isNetworkUnavailable: false,
+            hasConnectionTermination: false,
+            requiresRePairing: false
+        )
+        XCTAssertEqual(
+            singleOnline,
+            .singleHostOnline(hostName: "MacBook Pro", isConnected: true)
+        )
+    }
+
+    func testCompactCrossProjectAttentionOnlyLightsUpInWorkspaceModeForOtherProjects() {
+        let now = Date(timeIntervalSince1970: 1_782_900_000)
+        let currentWaiting = makeSession(
+            id: "s-current-wait",
+            projectID: "proj-a",
+            title: "Current approval",
+            status: SessionStatus.waitingForApproval.rawValue,
+            source: "codex",
+            recencyAt: now
+        )
+        let otherWaiting = makeSession(
+            id: "s-other-wait",
+            projectID: "proj-b",
+            title: "Other input",
+            status: SessionStatus.waitingForInput.rawValue,
+            source: "codex",
+            recencyAt: now
+        )
+        let otherStaleFailed = makeSession(
+            id: "s-other-old-fail",
+            projectID: "proj-b",
+            title: "Old fail",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            recencyAt: now.addingTimeInterval(-(SessionAttentionPolicy.failedAttentionWindow + 60))
+        )
+        let otherRecentFailed = makeSession(
+            id: "s-other-recent-fail",
+            projectID: "proj-b",
+            title: "Recent fail",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            recencyAt: now.addingTimeInterval(-300)
+        )
+
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .all,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherWaiting],
+                now: now
+            ),
+            "已在「全部」模式下不需要跨项目提醒点"
+        )
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: true,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherWaiting],
+                now: now
             )
-            let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
-            bar.delegate?.tabBar?(bar, didSelect: item)
-            XCTAssertTrue(waitUntil {
-                let systemTabs = tabControllers(in: host)
-                return !systemTabs.isEmpty
-                    && systemTabs.allSatisfy(\.isTabBarHidden)
-                    && systemTabs.contains { $0.selectedIndex == index }
-                    && visibleTabBars(in: host.view).count == 1
-            }, "切到 \(tab) 后应仅显示底部独立标签栏")
+        )
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [currentWaiting, otherStaleFailed],
+                now: now
+            ),
+            "仅当前项目待处理或其他项目已过 12h 失败窗口时不亮红点"
+        )
+        XCTAssertTrue(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [currentWaiting, otherWaiting],
+                now: now
+            )
+        )
+        XCTAssertTrue(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherRecentFailed],
+                now: now
+            )
+        )
+    }
+
+    @MainActor
+    func testCompactSingleCanvasTopBarRendersAllDeviceStatesWithinCompactHeight() throws {
+        let suite = "CompactSingleCanvasTopBarTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+
+        let states: [CompactTopBarDeviceState] = [
+            .unpaired,
+            .disconnected(hostName: "Mac Studio"),
+            .connecting(hostName: "Mac Studio", platform: .apple, isMultiHost: false),
+            .connecting(hostName: "Mac Studio", platform: .apple, isMultiHost: true),
+            .multiHostOnline(hostName: "Mac Studio with a very long host display name", platform: .apple, isConnected: true),
+            .singleHostOnline(hostName: "Mac mini", isConnected: true)
+        ]
+
+        for state in states {
+            let bar = CompactSingleCanvasTopBar(
+                deviceState: state,
+                tokens: tokens,
+                onOpenMe: {},
+                onOpenDevices: {}
+            )
+            .environmentObject(themeStore)
+            .environment(\.colorScheme, .light)
+
+            let size = UIHostingController(rootView: bar)
+                .sizeThatFits(in: CGSize(width: 393, height: 120))
+            XCTAssertGreaterThanOrEqual(size.height, CompactSingleCanvasTopBarMetrics.hitTargetHeight, "state=\(state)")
+            XCTAssertLessThanOrEqual(size.height, 64, "顶栏应保持单行紧凑高度：state=\(state)")
         }
+    }
 
-        // 场景 1：设备页 -> 连接方式（.tailcat） -> 模拟返回按钮 pop 回设备根页。
-        try selectTab(.devices)
-        settingsNavigation.devicePath = [.tailcat]
-        XCTAssertTrue(waitUntil {
-            visibleTabBars(in: host.view).isEmpty
-                && navigationControllers(in: host).contains { $0.viewControllers.count >= 2 }
-        }, "进入连接方式后应隐藏底部标签栏并完成推入")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    func testCompactSingleCanvasPathAggregatesActiveSessionOrSubagentStack() {
+        var state = WorkbenchNavigationState(route: .sessions)
+        XCTAssertEqual(state.compactCanvasMode, .all)
+        XCTAssertTrue(state.compactSingleCanvasPath.isEmpty)
 
-        let deviceNav = try XCTUnwrap(navigationControllers(in: host).first { $0.viewControllers.count >= 2 })
-        _ = deviceNav.popViewController(animated: true)
-        XCTAssertTrue(waitUntil { settingsNavigation.devicePath.isEmpty }, "返回后设备路由应清空")
-        // 等待 UIKit pop 动画完全结算，不能在动画尚未恢复系统顶栏前提前断言。
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-        host.view.layoutIfNeeded()
+        _ = state.reduce(.open(.workspaces, source: nil), usesCompactNavigation: true, selectedSessionID: nil)
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+        XCTAssertTrue(state.compactSingleCanvasPath.isEmpty)
 
-        XCTAssertTrue(
-            tabControllers(in: host).allSatisfy(\.isTabBarHidden),
-            "从设备连接方式返回后，系统顶部 Tab 栏必须保持隐藏"
+        _ = state.reduce(
+            .open(.session("ws-1"), source: .workspaces),
+            usesCompactNavigation: true,
+            selectedSessionID: nil
         )
-        let barsAfterDeviceReturn = visibleTabBars(in: host.view)
-        XCTAssertEqual(barsAfterDeviceReturn.count, 1, "从设备连接方式返回后只能保留一个底部 Tab 栏")
-        XCTAssertEqual(barsAfterDeviceReturn.first?.accessibilityIdentifier, "compactTabletTabBar")
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("ws-1")])
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
 
-        // 场景 2：我的页 -> 语言设置（.language） -> 模拟返回按钮 pop 回我的根页。
-        try selectTab(.me)
-        settingsNavigation.mePath = [.language]
-        XCTAssertTrue(waitUntil {
-            visibleTabBars(in: host.view).isEmpty
-                && navigationControllers(in: host).contains { $0.viewControllers.count >= 2 }
-        }, "进入我的二级页后应隐藏底部标签栏并完成推入")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-
-        let meNav = try XCTUnwrap(navigationControllers(in: host).first { $0.viewControllers.count >= 2 })
-        _ = meNav.popViewController(animated: true)
-        XCTAssertTrue(waitUntil { settingsNavigation.mePath.isEmpty }, "返回后我的路由应清空")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-        host.view.layoutIfNeeded()
-
-        XCTAssertTrue(
-            tabControllers(in: host).allSatisfy(\.isTabBarHidden),
-            "从我的二级页返回后，系统顶部 Tab 栏必须保持隐藏"
+        _ = state.reduce(
+            .open(.subagent(parentID: "ws-1", childID: "child-1"), source: .workspaces),
+            usesCompactNavigation: true,
+            selectedSessionID: "ws-1"
         )
-        let barsAfterMeReturn = visibleTabBars(in: host.view)
-        XCTAssertEqual(barsAfterMeReturn.count, 1, "从我的二级页返回后只能保留一个底部 Tab 栏")
-        XCTAssertEqual(barsAfterMeReturn.first?.accessibilityIdentifier, "compactTabletTabBar")
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("ws-1"), .subagent(parentID: "ws-1", childID: "child-1")])
+        XCTAssertEqual(state.visibleSessionID(usesCompactNavigation: true), "child-1")
+
+        _ = state.reduce(
+            .selectionCommitted(SessionSelectionCommit(
+                sequence: 2,
+                projectID: "proj",
+                sessionID: "notif-1",
+                reason: .notification
+            )),
+            usesCompactNavigation: true,
+            selectedSessionID: "notif-1"
+        )
+        XCTAssertEqual(state.compactCanvasMode, .all)
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("notif-1")])
     }
 
     @MainActor
@@ -1728,66 +1770,5 @@ private struct ReadOnlySubagentTabBarHost: View {
                 onClose: {}
             )
         }
-    }
-}
-
-/// 测量已呈现的视图层。选中 Tab 后控制器和 cell 都可能被替换，每帧重新寻找同一行。
-@MainActor
-private final class SessionTabMotionProbe: NSObject {
-    private let window: UIWindow
-    private let sessionPage: () -> UIView?
-    private var recording = false
-    private var ticks = 0
-    private(set) var samples: [(timestamp: CFTimeInterval, clearance: CGFloat, rowTop: CGFloat)] = []
-
-    init(window: UIWindow, sessionPage: @escaping () -> UIView?) {
-        self.window = window
-        self.sessionPage = sessionPage
-    }
-
-    private var duration: CFTimeInterval {
-        guard let first = samples.first, let last = samples.last else { return 0 }
-        return last.timestamp - first.timestamp
-    }
-
-    var hasCoverage: Bool { samples.count >= 2 && duration >= 0.55 }
-    var diagnostics: String { "回调 \(ticks) 次，可见 \(samples.count) 帧，覆盖 \(duration) 秒" }
-
-    func start() {
-        samples.removeAll(keepingCapacity: true)
-        ticks = 0
-        recording = true
-    }
-
-    func stop() {
-        recording = false
-    }
-
-    @objc func tick(_ display: CADisplayLink) {
-        guard recording else { return }
-        ticks += 1
-        guard let page = sessionPage(), let target = window.layer.presentation() else { return }
-        var search: UITextField?
-        var list: UICollectionView?
-        func visit(_ view: UIView) {
-            guard !view.isHidden, view.alpha > 0.01, search == nil || list == nil else { return }
-            if let field = view as? UITextField { search = field }
-            if let collection = view as? UICollectionView, collection.bounds.height > window.bounds.height / 2 {
-                list = collection
-                return
-            }
-            for child in view.subviews { visit(child) }
-        }
-        visit(page)
-        guard let search = search?.layer.presentation(), let list,
-              let viewport = list.layer.presentation(),
-              let section = (0..<list.numberOfSections).first(where: { list.numberOfItems(inSection: $0) > 0 }),
-              let row = list.cellForItem(at: IndexPath(item: 0, section: section))?.layer.presentation() else { return }
-        let bottom = search.convert(search.bounds, to: target).maxY
-        samples.append((
-            timestamp: display.timestamp,
-            clearance: viewport.convert(viewport.bounds, to: target).minY - bottom,
-            rowTop: row.convert(row.bounds, to: target).minY
-        ))
     }
 }

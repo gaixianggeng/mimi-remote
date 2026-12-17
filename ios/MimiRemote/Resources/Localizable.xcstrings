@@ -9274,6 +9274,23 @@
         }
       }
     },
+    "ui.connection_interrupted": {
+      "comment": "Compact single-canvas top bar warning pill label when the host connection is disconnected or failed.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接中断"
+          }
+        }
+      }
+    },
     "ui.connection_failure_guidance_custom_tailcat": {
       "comment": "Connection failure guidance when a built-in or self-hosted Tailcat route cannot reach the computer.",
       "localizations": {

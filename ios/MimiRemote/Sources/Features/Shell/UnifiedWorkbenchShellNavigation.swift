@@ -905,8 +905,8 @@ extension UnifiedWorkbenchShell {
         if restorationRoute != commit.state.route {
             restorationRoute = commit.state.route
         }
-        if layout.usesPhoneIntegratedBottomChrome {
-            compactSelectedTabStorage.record(commit.state.compactSelectedTab)
+        if layout.usesCompactNavigation {
+            compactSelectedTabStorage.record(commit.state.compactCanvasMode.compactTab)
         }
 
         switch commit.effect {

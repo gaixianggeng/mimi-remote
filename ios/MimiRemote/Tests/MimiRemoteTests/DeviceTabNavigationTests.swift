@@ -169,6 +169,68 @@ final class DeviceTabNavigationTests: XCTestCase {
 #endif
     }
 
+    func testCompactCanvasModeMapsBidirectionallyWithTabsAndRootPages() {
+        XCTAssertEqual(CompactCanvasMode.all.compactTab, .sessions)
+        XCTAssertEqual(CompactCanvasMode.workspace.compactTab, .workspaces)
+        XCTAssertEqual(CompactCanvasMode.all.rootPage, .sessions)
+        XCTAssertEqual(CompactCanvasMode.workspace.rootPage, .workspaces)
+        XCTAssertEqual(CompactCanvasMode.all.rootDestination, .sessions)
+        XCTAssertEqual(CompactCanvasMode.workspace.rootDestination, .workspaces)
+
+        XCTAssertEqual(CompactWorkbenchTab.sessions.compactCanvasMode, .all)
+        XCTAssertEqual(CompactWorkbenchTab.workspaces.compactCanvasMode, .workspace)
+        XCTAssertNil(CompactWorkbenchTab.devices.compactCanvasMode)
+        XCTAssertNil(CompactWorkbenchTab.me.compactCanvasMode)
+
+        XCTAssertEqual(CompactCanvasMode(compactTab: .devices, fallbackRootPage: .workspaces), .workspace)
+        XCTAssertEqual(CompactCanvasMode(compactTab: .me, fallbackRootPage: .sessions), .all)
+    }
+
+    func testSynchronizeClearingGlobalSettingsRestoresUnderlyingCanvasRouteForCompactSheetMigration() {
+        var state = devicesState(usesCompactNavigation: false)
+        XCTAssertEqual(state.selection, .devices)
+        XCTAssertEqual(state.route, .session(id: "original-session", source: .workspaces))
+
+        _ = state.reduce(
+            .synchronize(state.route, clearsGlobalSettings: true),
+            usesCompactNavigation: true,
+            selectedSessionID: "original-session"
+        )
+
+        XCTAssertEqual(state.compactSelectedTab, .workspaces)
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+        XCTAssertEqual(state.selection, .session("original-session"))
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("original-session")])
+        XCTAssertEqual(state.visibleSessionID(usesCompactNavigation: true), "original-session")
+    }
+
+    func testMeAndDevicesSheetDestinationsNeverInheritNewSessionZoomSource() {
+        for destination in [WorkbenchSheetDestination.me, .devices, .settings] {
+            var sheetState = WorkbenchSheetPresentationState()
+            sheetState.present(destination, source: .sidebarNewSession)
+            XCTAssertTrue(destination.isSettingsFamily)
+            XCTAssertEqual(sheetState.presentation?.destination, destination)
+            XCTAssertNil(sheetState.presentation?.source)
+            XCTAssertEqual(sheetState.presentation?.transition, .systemSheet)
+        }
+        XCTAssertFalse(WorkbenchSheetDestination.newSession.isSettingsFamily)
+    }
+
+    @MainActor
+    func testDevicesSheetRoutesRouteLinkPushToDevicePath() {
+        let navigation = SettingsNavigationState()
+
+        navigation.push(.tailcat, usesDevicePath: false)
+        XCTAssertEqual(navigation.mePath, [.tailcat])
+        XCTAssertTrue(navigation.devicePath.isEmpty)
+
+        navigation.isPresentingDevicesSheet = true
+        navigation.push(.tailcat, usesDevicePath: false)
+        XCTAssertEqual(navigation.devicePath, [.tailcat])
+        navigation.push(.tailcat, usesDevicePath: false)
+        XCTAssertEqual(navigation.devicePath, [.tailcat], "重复点击不得重复压栈")
+    }
+
     private func assertDevicesSurvivesCommit(
         reason: SessionSelectionCommit.Reason,
         sessionID: SessionID?,

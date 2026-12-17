@@ -24,7 +24,6 @@ struct UnifiedWorkbenchShell: View {
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
     @State private var isLandscapeWindow = false
-    @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
     /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
@@ -42,6 +41,8 @@ struct UnifiedWorkbenchShell: View {
     /// 横幅的「重新配对」打开设置 sheet 时，要直接落到设备页并弹出扫码页（#554）。
     /// 只对那一次呈现出 true，sheet 关闭时复位，普通打开设置不受影响。
     @State private var settingsSheetOpensRepair = false
+    @State private var isMigratingSettingsSheetToWide = false
+    @State private var lastPresentedSheetDestination: WorkbenchSheetDestination?
     @State private var inspectorPresentationState = InspectorPresentationState()
     @State private var sessionActionPresentation: SessionActionPresentation?
     @State private var transcriptPresentation = ConversationTranscriptPresentation()
@@ -117,28 +118,12 @@ struct UnifiedWorkbenchShell: View {
                 item: sheetPresentationBinding,
                 onDismiss: dismissSheet
             ) { presentation in
-                switch presentation.destination {
-                case .newSession:
-                    newSessionSheet(
-                        presentation: presentation,
-                        layout: layout
-                    )
-                case .settings:
-                    SettingsView(
-                        isInitialSetup: false,
-                        opensConnectionForRepair: settingsSheetOpensRepair
-                    )
-                    .hostSwitchToastsInSettingsSheet(
-                        showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
-                        presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
-                    )
-                }
+                workbenchSheetBox(
+                    presentation: presentation,
+                    layout: layout
+                )
             }
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
-            .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
-                // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
-                settingsModalHasCompactWidth = presented ? horizontalSizeClass == .compact : nil
-            }
             .sheet(isPresented: $isSessionJumpPanelPresented) {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),
@@ -258,9 +243,13 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
+    var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
+    var presentedHostSwitchNoticeIDBinding: Binding<UUID?> { $presentedHostSwitchNoticeID }
+    var rememberedWorkspaceID: String? { workspaceBrowseSelection.workspaceID }
+
+    func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
         Binding(
-            get: { (sheetPresentationState.presentation?.destination == .settings) == inSettingsSheet },
+            get: { (sheetPresentationState.presentation?.destination.isSettingsFamily == true) == inSettingsSheet },
             set: { _ in }
         )
     }
@@ -276,15 +265,32 @@ struct UnifiedWorkbenchShell: View {
         _ destination: WorkbenchSheetDestination,
         source: NewSessionPresentationSource? = nil
     ) {
+        isMigratingSettingsSheetToWide = false
         updateSheetPresentation {
             $0.present(destination, source: source, reduceMotion: reduceMotion)
         }
     }
 
     private func dismissSheet() {
+        let dismissedDestination = lastPresentedSheetDestination
         // 关闭后必须清空来源，下一次键盘、恢复或程序化展示才能安全走 fallback。
         settingsSheetOpensRepair = false
         updateSheetPresentation { $0.dismiss() }
+        if isMigratingSettingsSheetToWide {
+            isMigratingSettingsSheetToWide = false
+        } else if sheetPresentationState.presentation == nil {
+            switch dismissedDestination {
+            case .devices:
+                if sessionStore.mimiRelaySetupProfileID == nil,
+                   managedConnectionEntitlementStore.pendingRoute == nil {
+                    settingsNavigation.devicePath = []
+                }
+            case .me:
+                settingsNavigation.mePath = []
+            case .newSession, .settings, nil:
+                break
+            }
+        }
     }
 
     private func updateSheetPresentation(_ update: (inout WorkbenchSheetPresentationState) -> Void) {
@@ -292,7 +298,13 @@ struct UnifiedWorkbenchShell: View {
         var next = previous
         update(&next)
         guard next != previous else { return }
-        if (previous.presentation?.destination == .settings) != (next.presentation?.destination == .settings) {
+        if let destination = next.presentation?.destination {
+            lastPresentedSheetDestination = destination
+        }
+        settingsNavigation.isPresentingDevicesSheet = (next.presentation?.destination == .devices)
+        let previousIsSettings = previous.presentation?.destination.isSettingsFamily == true
+        let nextIsSettings = next.presentation?.destination.isSettingsFamily == true
+        if previousIsSettings != nextIsSettings {
             // 只结束旧宿主已显示的提示。关闭后的 onDismiss 和迟到的旧计时器都不能清掉新通知。
             if let id = presentedHostSwitchNoticeID {
                 OperationFeedbackToastHost.dismissHostSwitchNotice(id: id, in: sessionStore)
@@ -303,7 +315,7 @@ struct UnifiedWorkbenchShell: View {
     }
 
     @ViewBuilder
-    private func newSessionSheet(
+    func newSessionSheet(
         presentation: WorkbenchSheetPresentation,
         layout: WorkbenchLayout
     ) -> some View {
@@ -1255,8 +1267,15 @@ struct UnifiedWorkbenchShell: View {
 
     func workspaces(
         layout: WorkbenchLayout,
-        bottomContentMargin: CGFloat? = nil
+        bottomContentMargin: CGFloat? = nil,
+        compactCanvasMode: Binding<CompactCanvasMode>? = nil,
+        hasCrossProjectAttention: Bool = false,
+        compactAllSessionsOverlay: (() -> AnyView)? = nil
     ) -> some View {
+        let isWorkspaceCovered = layout.usesCompactNavigation && (
+            navigationState.visibleSessionID(usesCompactNavigation: true) != nil
+                || compactCanvasMode?.wrappedValue == .all
+        )
         WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
             bottomContentMargin: bottomContentMargin,
@@ -1272,13 +1291,12 @@ struct UnifiedWorkbenchShell: View {
                 set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
             preferredRuntime: preferredWorkspaceRuntime,
-            browseSelection: workspaceBrowseSelection
+            browseSelection: workspaceBrowseSelection,
+            compactCanvasMode: compactCanvasMode,
+            hasCrossProjectAttention: hasCrossProjectAttention,
+            compactAllSessionsOverlay: compactAllSessionsOverlay
         )
-        .environment(
-            \.workspaceSessionRowsCovered,
-            layout.isPhone && layout.usesCompactNavigation
-                && navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation) != nil
-        )
+        .environment(\.workspaceSessionRowsCovered, isWorkspaceCovered)
         .environment(\.workspaceOpenAllSessions, {
             allSessionsRequestID = UUID()
             open(.sessions, layout: layout)
@@ -1330,8 +1348,8 @@ struct UnifiedWorkbenchShell: View {
         let detailSessionID = destinationSessionID ?? navigationState.route.detailSessionID
         let hidesTabBarForRelatedSession: Bool
         if layout.usesPhoneIntegratedBottomChrome,
-           case .subagent(let parentID, _) = compactPath(for: navigationState.compactSelectedTab).last {
-            // 父详情仍留在栈内，Tab 栏可见性也要跟随当前的子页路由。
+           case .subagent(let parentID, _) = navigationState.compactSingleCanvasPath.last {
+            // 父详情仍留在栈内，子页路由激活时同步隐藏可能残留的底栏修饰。
             hidesTabBarForRelatedSession = parentID == detailSessionID
         } else {
             hidesTabBarForRelatedSession = false
@@ -1392,7 +1410,7 @@ struct UnifiedWorkbenchShell: View {
                             layout: layout,
                             tokens: tokens,
                             onBack: {
-                                let activeTab = navigationState.compactSelectedTab
+                                let activeTab = navigationState.compactCanvasMode.compactTab
                                 let lane: WorkbenchNavigationBindingScheduler.Lane = activeTab == .workspaces
                                     ? .compactWorkspacesPath
                                     : .compactSessionsPath
@@ -1585,80 +1603,24 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    func compactPathBinding(
-        for tab: CompactWorkbenchTab,
-        layout: WorkbenchLayout
-    ) -> Binding<[AppDestination]> {
-        Binding(
-            get: {
-                compactPath(for: tab)
-            },
-            set: { path in
-                guard !tab.isGlobalSettings,
-                      tab == navigationState.compactSelectedTab else { return }
-                let expectedPath = compactPath(for: tab)
-                guard path != expectedPath else { return }
-                if case .subagent = expectedPath.last,
-                   !path.contains(where: {
-                       if case .subagent = $0 { return true }
-                       return false
-                   }) {
-                    closeRelatedSubagent(keepInspectorVisible: false)
-                }
-                let lane: WorkbenchNavigationBindingScheduler.Lane = tab == .workspaces
-                    ? .compactWorkspacesPath
-                    : .compactSessionsPath
-                applyInteractiveNavigation(
-                    .compactPathChanged(tab: tab, path: path),
-                    lane: lane,
-                    layout: layout
-                )
-            }
-        )
-    }
-
-    func compactTabBinding(layout: WorkbenchLayout) -> Binding<CompactWorkbenchTab> {
-        Binding(
-            get: { navigationState.compactSelectedTab },
-            set: { tab in
-                let expectedTab = navigationState.compactSelectedTab
-                if tab == expectedTab {
-                    guard layout.usesPhoneIntegratedBottomChrome,
-                          !tab.isGlobalSettings,
-                          !compactPath(for: tab).isEmpty else { return }
-                    applyInteractiveNavigation(
-                        .compactTabChanged(tab),
-                        lane: .compactTab,
-                        layout: layout
-                    )
-                    return
-                }
-                applyInteractiveNavigation(
-                    .compactTabChanged(tab),
-                    lane: .compactTab,
-                    layout: layout
-                )
-            }
-        )
-    }
-
-    private func compactPath(for tab: CompactWorkbenchTab) -> [AppDestination] {
-        switch tab {
-        case .sessions:
-            return navigationState.compactSessionPath
-        case .workspaces:
-            return navigationState.compactWorkspacePath
-        case .me, .devices:
-            return []
-        }
-    }
-
     func open(
         _ destination: AppDestination,
         source: WorkbenchRootPage? = nil,
         layout: WorkbenchLayout,
         origin: WorkbenchNavigationOrigin = .user
     ) {
+        if layout.usesCompactNavigation {
+            switch destination {
+            case .devices:
+                presentSheet(.devices)
+                return
+            case .me:
+                presentSheet(.me)
+                return
+            default:
+                break
+            }
+        }
         if case .subagent = destination {
             // 由 openRelatedSubagent 先保存展示元数据。
         } else if selectedRelatedSubagent != nil {
@@ -1683,10 +1645,12 @@ struct UnifiedWorkbenchShell: View {
         for layout: WorkbenchLayout,
         restoresCompactTab: Bool = false
     ) {
-        let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
+        let preferredCompactTab = restoresCompactTab
+            && layout.usesCompactNavigation
+            && restorationRoute.detailSessionID == nil
             ? compactSelectedTabStorage.restoredTab(
                 legacyRawValue: legacySceneStoredCompactTabRawValue
-            )
+            )?.compactCanvasMode?.compactTab
             : nil
         applyNavigation(
             .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
@@ -1770,12 +1734,14 @@ struct UnifiedWorkbenchShell: View {
                 return
             }
             if navigationState.selection == .me || navigationState.selection == .devices {
-                let tab: CompactWorkbenchTab = navigationState.selection == .devices ? .devices : .me
+                let sheetDestination: WorkbenchSheetDestination = navigationState.selection == .devices ? .devices : .me
+                // 宽屏切紧凑时把底层画布恢复到会话/工作区路由，再用独立 Sheet 承接同一份设置导航栈。
                 applyNavigation(
-                    .compactTabChanged(tab),
+                    .synchronize(navigationState.route, clearsGlobalSettings: true),
                     layout: layout,
                     origin: .layoutSynchronization
                 )
+                presentSheet(sheetDestination)
             } else {
                 synchronizeNavigation(for: layout)
             }
@@ -1787,7 +1753,17 @@ struct UnifiedWorkbenchShell: View {
             showingInspector = true
         }
 
-        if navigationState.compactSelectedTab.isGlobalSettings {
+        if let presentedDestination = sheetPresentationState.presentation?.destination,
+           presentedDestination == .me || presentedDestination == .devices {
+            let wideDestination: AppDestination = presentedDestination == .devices ? .devices : .me
+            isMigratingSettingsSheetToWide = true
+            updateSheetPresentation { $0.dismiss() }
+            open(
+                wideDestination,
+                layout: layout,
+                origin: .layoutSynchronization
+            )
+        } else if navigationState.compactSelectedTab.isGlobalSettings {
             open(
                 navigationState.compactSelectedTab.destination,
                 layout: layout,
@@ -1850,7 +1826,7 @@ struct UnifiedWorkbenchShell: View {
         }
     }
 
-    private func closeRelatedSubagent(keepInspectorVisible: Bool) {
+    func closeRelatedSubagent(keepInspectorVisible: Bool) {
         if let childID = selectedRelatedSubagent?.id {
             sessionStore.stopRelatedSessionObservation(sessionID: childID)
         }
@@ -1886,6 +1862,11 @@ struct UnifiedWorkbenchShell: View {
         _ commit: SessionSelectionCommit,
         layout: WorkbenchLayout
     ) {
+        if layout.usesCompactNavigation,
+           commit.reason == .notification,
+           sheetPresentationState.presentation?.destination.isSettingsFamily == true {
+            updateSheetPresentation { $0.dismiss() }
+        }
         recordSessionHistory(commit)
         applyNavigation(.selectionCommitted(commit), layout: layout)
     }
