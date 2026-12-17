@@ -2,50 +2,6 @@ name: Go CI
 
 on:
   workflow_call:
-  push:
-    branches:
-      - main
-    paths:
-      - "contracts/host-cli/**"
-      - "**/*.go"
-      - "!experiments/tailcat/**"
-      - "go.mod"
-      - "go.sum"
-      - "contracts/mimi-protocol/**"
-      - "contracts/harness-native/**"
-      - ".goreleaser.yml"
-      - "packaging/**"
-      - "scripts/check-packaging.sh"
-      - "scripts/check-critical-regressions.sh"
-      - "scripts/test-conversation-regressions.sh"
-      - "scripts/check-macos-release-signing.sh"
-      - "scripts/build-macos-installer.sh"
-      - "scripts/check-macos-installer.sh"
-      - "scripts/test-macos-installer-signing.sh"
-      - "scripts/macos-installer-publish.py"
-      - "scripts/macos-installer-signing.sh"
-      - "scripts/check-release-artifacts.sh"
-      - "scripts/check-release-source.sh"
-      - "scripts/check-mimi-protocol-contract.sh"
-      - "scripts/check-harness-native-contract.sh"
-      - "scripts/install-linux.sh"
-      - "scripts/test-install-linux.sh"
-      - "scripts/install-linux-tray.sh"
-      - "scripts/test-install-linux-tray.sh"
-      - "scripts/build-windows-installer.ps1"
-      - "scripts/check-windows-installer.ps1"
-      - "scripts/test-windows-install.ps1"
-      - "scripts/sign-agentd-dev-macos.sh"
-      - "scripts/restart-agentd-dev-macos.sh"
-      - "scripts/restart-agentd-dev-handoff-macos.sh"
-      - "scripts/verify-release.sh"
-      - "scripts/check-nightly-release.sh"
-      - "scripts/generate-nightly-what-to-test.rb"
-      - "scripts/check-pr-gate.sh"
-      - "scripts/ci-pr-scope.sh"
-      - ".github/workflows/go-ci.yml"
-      - ".github/workflows/nightly.yml"
-      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:

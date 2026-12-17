@@ -233,11 +233,12 @@ full_runtime="$(grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*' "$f
 
 grep -Fq 'bash ./scripts/check-critical-regressions.sh' scripts/check-pr-gate.sh \
   || fail "PR Gate 自检没有调用关键链路映射检查。"
-grep -Fq 'scripts/test-conversation-regressions.sh|scripts/check-critical-regressions.sh' scripts/ci-pr-scope.sh \
-  || fail "路径分类没有把关键链路 runner/checker 共同映射到 Go 与 iOS。"
-grep -Fq '"scripts/check-critical-regressions.sh"' .github/workflows/go-ci.yml \
-  || fail "Go CI 的 push 路径缺少关键链路 checker。"
-grep -Fq '"scripts/check-critical-regressions.sh"' .github/workflows/ios-ci.yml \
-  || fail "iOS CI 的 push 路径缺少关键链路 checker。"
+scope_paths="$(mktemp)"
+trap 'rm -f "$scope_paths"' EXIT
+printf '%s\0' scripts/test-conversation-regressions.sh > "$scope_paths"
+regression_scope="$(bash scripts/ci-pr-scope.sh --paths-file "$scope_paths")"
+for lane in go ios; do
+  grep -Fxq "$lane=true" <<<"$regression_scope" || fail "关键链路 runner 缺少 $lane 检查。"
+done
 
 echo "关键链路回归映射检查通过：12 类风险、4 个 Go 包、3 组托管订阅测试、${#harness_native_test_groups[@]} 组原生 Harness 测试和 ${#critical_swift_tests[@]} 个高价值 iOS 测试均已接入。"

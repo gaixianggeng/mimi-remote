@@ -147,11 +147,13 @@ bash ./scripts/test-conversation-regressions.sh
 - Mac App 源码与 Xcode 工程路径调用独立 Mac App CI，使用无签名 build 运行现有 Scheme 单测；
 - iOS 源码、App Store/TestFlight 脚本或配置路径调用现有 iOS CI；
 - Cargo 或 `bridges/claude` 路径调用现有 Rust bridge CI；
-- `.github/workflows`、`.github/actions` 或 Gate 分类脚本变化时执行全部语言检查。
+- 工作流的任务变化只触发对应平台。仅修改主线触发路径、分流脚本或分类规则时，由仓库安全门执行编排和回退测试。未知工作流、共享 Action 仍触发全部语言。混合提交取各路径的并集。
 
 仓库所有者可以在开 PR 前[在专用 Mac 上验证 Apple 测试](docs/operations/apple-ci.md)。
 只有合并基线、分支提交、合并树和测试任务都匹配时，才复用该任务的成功记录。
 GitHub 继续运行其余门禁，缺少可信记录时自动执行原有托管测试。
+合并后由 Main CI 统一检查原 PR 的实际受检树和任务结果，单独补跑缺少证据的适用工作流。
+公开仓库的完整历史扫描独立执行。
 
 本地统一入口会按变化范围选择上述门禁；不需要再手工重复一遍。要预览 PR 的语言
 scope，可运行：

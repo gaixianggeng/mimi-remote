@@ -2,20 +2,6 @@ name: Claude Bridge CI
 
 on:
   workflow_call:
-  push:
-    branches:
-      - main
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "bridges/appserver-kit/**"
-      - "bridges/claude/**"
-      - "bridges/claude-sdk/**"
-      - "bridges/agy-acp/**"
-      - "scripts/check-claude-sdk-adapter.sh"
-      - "scripts/check-agy-acp-adapter.sh"
-      - "scripts/test-claude-adapter-windows.ps1"
-      - ".github/workflows/claude-bridge-ci.yml"
   workflow_dispatch:
 
 permissions:

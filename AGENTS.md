@@ -18,7 +18,7 @@
 2. 新 PR 先推主题分支，暂不开 PR。更新已有 PR 时先推到独立的 `codex/` 预验证分支，避免提前触发原 PR 的托管任务。
 3. 在干净且与远端同步的可信 `main` 工作树，按[操作说明](docs/operations/apple-ci.md)运行 `python3 -I -B scripts/ci-apple-controller.py`。用 `git config --local --get mimi.studioHost` 读取本机已核实的 SSH 别名，传入刚推送的分支和完整 SHA，先 `--plan`，再 `--publish`。别名不写入仓库文件。
 4. 确认适用的 `Studio Apple / <任务>` 和 `Studio Go / linux` 成功状态已发布，再开 PR 或把原 PR 分支快进到同一提交。基线或提交变化须重新核验。Studio 不可用或证据不匹配时回退托管，测试失败先排查，不能手填成功状态。
-5. 核对 GitHub 分流结果和最新 `PR Gate`。必需检查通过且获授权后用普通双亲合并，核对主线是否复用了同一份结果。
+5. 核对 GitHub 分流结果和最新 `PR Gate`。必需检查通过且获授权后用普通双亲合并，核对 `Main CI` 摘要中的复用项、补跑项和独立的完整历史安全检查。
 
 ## 始终适用
 

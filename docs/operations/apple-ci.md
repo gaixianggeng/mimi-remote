@@ -37,7 +37,7 @@ limactl shell --workdir=/tmp mimi-go
 在虚拟机内安装 `build-essential`、Git、Ruby、Python 3 和 Go。将 [Go 官方下载](https://go.dev/dl/)的 `go1.25.0.linux-arm64.tar.gz` 校验 SHA-256 后解包至 `/opt/mimi-go`，确认 `/opt/mimi-go/bin/go version` 与根模块一致。升级时同步核对执行脚本和校验摘要。控制器会启动已停止的同名实例。没有可用实例或版本不匹配时走托管验证。
 
 - 有效的 `Studio Go / linux` 记录覆盖 Linux arm64 测试、Linux amd64 服务端与托盘、Linux arm64 托盘和 Windows amd64 两个二进制的交叉编译。托管回退在 Ubuntu x64 运行。交叉编译不执行目标二进制。
-- GitHub 始终运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。独立的 Tailcat 模块继续走 iOS 集成任务。
+- PR Gate 在 GitHub 上运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。独立的 Tailcat 模块继续走 iOS 集成任务。
 - 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
 
 ## 开 PR 前
@@ -68,9 +68,14 @@ python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPI
 `pr-refresh-mismatch` 表示实时复核不符，`status-query-error` 表示无法读取提交状态，
 `no-matching-status` 表示没有可复用的成功记录。日志不包含事件正文或接口返回值。
 
-普通双亲合并到 main 后，只有实际合并内容和原 PR 对得上才复用。主线前移、
-squash、rebase、证据超过七天、后续失败、验证脚本或工作流变化都会回到托管测试。
-记录绑定的 Xcode 和模拟器策略更新时须同步升级版本摘要并重新验证。
+## 合入 main 后的核验
+
+普通双亲合并后，`Main CI` 先按主线实际差异计算范围，再通过 GitHub 公开只读接口核对同仓库所有者的 `codex/` PR。仅使用最新且七天内成功的 `PR Gate`，读取可复用工作流实际使用的临时合并提交，核对原 PR 编号、两个父提交和完整文件树。不会仅凭 PR 标题、分支名或汇总绿灯跳过测试。
+
+- 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go 仍只在 PR Gate 内按需运行。
+- 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
+- 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
+- PR 自身修改 CI 校验逻辑时不接受 Studio 自证。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 

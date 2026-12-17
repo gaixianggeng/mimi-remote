@@ -76,6 +76,36 @@ if [[ -n "$base_sha" || -n "$head_sha" ]]; then
 fi
 [[ "$mode_count" -eq 1 ]] || fail "必须且只能选择 --all、--paths-file 或 --base/--head。"
 
+# Only a literal push filter may be removed from the comparison. A path list,
+# new workflow, changed job, permission or reusable input keeps the lane enabled.
+only_push_filter_changed() {
+  [[ -n "$base_sha" ]] || return 1
+  python3 -I -B - "$base_sha" "$head_sha" "$1" <<'PY'
+import re
+import subprocess
+import sys
+
+def git(*args):
+    return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
+
+base, head, path = sys.argv[1:]
+try:
+    start = git("merge-base", base, head).decode().strip()
+    old, new = (git("show", f"{ref}:{path}") for ref in (start, head))
+except subprocess.CalledProcessError:
+    sys.exit(1)
+def without_push(data):
+    trigger = re.search(rb"(?m)^on:\n(?:  [^\n]*\n)+", data)
+    if not trigger:
+        return data
+    block = re.sub(rb"(?m)^  push:\n    branches:\n      - main\n(?:    paths:\n(?:      - [^\n]+\n)+)?",
+                   b"", trigger.group(), count=1)
+    return data[:trigger.start()] + block + data[trigger.end():]
+
+sys.exit(0 if old != new and without_push(old) == without_push(new) else 1)
+PY
+}
+
 temporary_paths=""
 if [[ "$run_all" -eq 1 ]]; then
   go_scope=true
@@ -120,9 +150,31 @@ else
       continue
     fi
 
-    # CI 编排或分类规则本身变化时执行全部语言门禁，避免分类器修改静默缩小覆盖面。
+    # 仓库安全门始终执行 Gate、自检和路径用例。每个路径独立分类，
+    # 同时改动产品源码时继续叠加对应的编译和测试。
     case "$changed_path" in
-      .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/ci-apple-*.py|scripts/ci-apple-go.sh|scripts/test-ci-apple-*.py|scripts/check-pr-gate.sh)
+      .github/workflows/pr-gate.yml|.github/workflows/main-ci.yml|.github/workflows/pr-metadata.yml|\
+      .github/workflows/apple-route.yml|.github/workflows/codex-protocol.yml|.github/workflows/public-repo-safety.yml|\
+      scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/check-critical-regressions.sh|\
+      scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|\
+      scripts/ci-apple-controller.py|scripts/ci-apple-proof.py|scripts/ci-apple-publish.py|scripts/ci-apple-trial.py|scripts/ci-apple-worker.py)
+        continue ;;
+      scripts/ci-apple-go.sh) go_scope=true; continue ;;
+      .github/workflows/go-ci.yml) only_push_filter_changed "$changed_path" || go_scope=true; continue ;;
+      .github/workflows/darwin-go.yml) darwin_go_scope=true; continue ;;
+      .github/workflows/ios-ci.yml) only_push_filter_changed "$changed_path" || ios_scope=true; continue ;;
+      .github/workflows/macos-ci.yml) only_push_filter_changed "$changed_path" || macos_scope=true; continue ;;
+      .github/workflows/windows-ci.yml) only_push_filter_changed "$changed_path" || windows_scope=true; continue ;;
+      .github/workflows/claude-bridge-ci.yml) only_push_filter_changed "$changed_path" || rust_scope=true; continue ;;
+      .github/workflows/docs-ci.yml) only_push_filter_changed "$changed_path" || docs_scope=true; continue ;;
+      .github/workflows/ios-full-tests.yml|.github/workflows/nightly.yml) ios_scope=true; continue ;;
+      .github/workflows/release.yml)
+        go_scope=true
+        rust_scope=true
+        macos_scope=true
+        windows_scope=true
+        continue ;;
+      .github/workflows/*|.github/actions/*|scripts/ci-apple-*.py)
         go_scope=true
         darwin_go_scope=true
         ios_scope=true
@@ -182,7 +234,7 @@ else
       *.go|go.mod|go.sum|.goreleaser.yml|SKILL.md|packaging/*|packaging/**/*|contracts/mimi-protocol/*|contracts/mimi-protocol/**/*|contracts/harness-native/*|contracts/harness-native/**/*|contracts/file-references/*|contracts/file-references/**/*)
         go_scope=true
         ;;
-      scripts/test-conversation-regressions.sh|scripts/check-critical-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-packaging.sh|scripts/check-mimi-protocol-contract.sh|scripts/check-harness-native-contract.sh|scripts/check-macos-*|scripts/check-release-*|scripts/build-macos-installer.sh|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh|scripts/build-windows-installer.ps1|scripts/check-windows-installer.ps1|scripts/test-windows-install.ps1|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/package-skill.sh|scripts/sign-agentd-dev-macos.sh|scripts/restart-agentd-dev-macos.sh|scripts/restart-agentd-dev-handoff-macos.sh|scripts/verify-release.sh)
+      scripts/test-conversation-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-packaging.sh|scripts/check-mimi-protocol-contract.sh|scripts/check-harness-native-contract.sh|scripts/check-macos-*|scripts/check-release-*|scripts/build-macos-installer.sh|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh|scripts/build-windows-installer.ps1|scripts/check-windows-installer.ps1|scripts/test-windows-install.ps1|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/package-skill.sh|scripts/sign-agentd-dev-macos.sh|scripts/restart-agentd-dev-macos.sh|scripts/restart-agentd-dev-handoff-macos.sh|scripts/verify-release.sh)
         go_scope=true
         ;;
     esac
@@ -191,7 +243,7 @@ else
       ios/MimiRemote/*|ios/MimiRemote/**/*|.xcodebuildmcp/*|.xcodebuildmcp/**/*|contracts/mimi-protocol/*|contracts/mimi-protocol/**/*|internal/protocolcontract/*|internal/protocolcontract/**/*|contracts/harness-native/*|contracts/harness-native/**/*|contracts/file-references/*|contracts/file-references/**/*)
         ios_scope=true
         ;;
-      scripts/ios-dev.sh|scripts/build-tailcat-mobile.sh|scripts/ios-device-lease.sh|scripts/ios-build-evidence.sh|scripts/ios-device-gui-handoff-macos.sh|scripts/test-ios-device-management.sh|scripts/test-ios-build-evidence.sh|scripts/test-tailcat-mobile-build.sh|scripts/test-ios-device-gui-handoff-macos.sh|scripts/testdata/ios-device-management/*|scripts/testdata/ios-device-management/**/*|scripts/testdata/tailcat-mobile/*|scripts/testdata/tailcat-mobile/**/*|scripts/ios_testflight_ci.sh|scripts/ios_testflight_local.sh|scripts/ios_asc_*|scripts/test-ios-asc-cli.sh|scripts/distribute_internal_build.rb|scripts/generate-nightly-what-to-test.rb|scripts/git-testflight-push|scripts/test-conversation-regressions.sh|scripts/check-critical-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/test-ios-localization-smoke.sh|scripts/test-check-ios-localization.sh|scripts/check-ios-*|scripts/check-app-store-metadata.sh|scripts/deploy-ipad.sh|config/release/ios-asc-cli.env|config/release/ios-testflight.local.env|config/ios-tests/*|scripts/ios-test-inventory.py|scripts/test-ios-test-inventory.sh|scripts/test-ios-full-suite.sh)
+      scripts/ios-dev.sh|scripts/build-tailcat-mobile.sh|scripts/ios-device-lease.sh|scripts/ios-build-evidence.sh|scripts/ios-device-gui-handoff-macos.sh|scripts/test-ios-device-management.sh|scripts/test-ios-build-evidence.sh|scripts/test-tailcat-mobile-build.sh|scripts/test-ios-device-gui-handoff-macos.sh|scripts/testdata/ios-device-management/*|scripts/testdata/ios-device-management/**/*|scripts/testdata/tailcat-mobile/*|scripts/testdata/tailcat-mobile/**/*|scripts/ios_testflight_ci.sh|scripts/ios_testflight_local.sh|scripts/ios_asc_*|scripts/test-ios-asc-cli.sh|scripts/distribute_internal_build.rb|scripts/generate-nightly-what-to-test.rb|scripts/git-testflight-push|scripts/test-conversation-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/test-ios-localization-smoke.sh|scripts/test-check-ios-localization.sh|scripts/check-ios-*|scripts/check-app-store-metadata.sh|scripts/deploy-ipad.sh|config/release/ios-asc-cli.env|config/release/ios-testflight.local.env|config/ios-tests/*|scripts/ios-test-inventory.py|scripts/test-ios-test-inventory.sh|scripts/test-ios-full-suite.sh)
         ios_scope=true
         ;;
     esac
@@ -211,7 +263,7 @@ else
     # Windows 原生 App 与它的宿主检查：C#/XAML 工程、宿主 PE 门禁和
     # windows-ci 工作流都只由 Windows Gate 覆盖。
     case "$changed_path" in
-      windows/*|windows/**/*|packaging/windows/*|scripts/build-windows-installer.ps1|scripts/publish-windows-client.ps1|scripts/copy-windows-client-notices.ps1|scripts/check-windows-*.ps1|scripts/test-windows-*.ps1|.github/workflows/windows-ci.yml)
+      windows/*|windows/**/*|packaging/windows/*|scripts/build-windows-installer.ps1|scripts/publish-windows-client.ps1|scripts/copy-windows-client-notices.ps1|scripts/check-windows-*.ps1|scripts/test-windows-*.ps1)
         windows_scope=true
         ;;
     esac
