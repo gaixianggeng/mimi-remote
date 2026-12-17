@@ -7840,6 +7840,24 @@
         }
       }
     },
+    "ui.computer_version": {
+      "comment": "Version of Mimi running on the currently connected computer, including the build suffix.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi on computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端 Mimi 版本"
+          }
+        }
+      }
+    },
     "ui.computer_waiting_input_message": {
       "extractionState": "manual",
       "localizations": {

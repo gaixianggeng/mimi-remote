@@ -410,7 +410,7 @@ struct InitialConnectionSettingsSections: View {
         await refreshRouteProbe()
     }
 
-    /// 设备首页只回答三个问题：连的是哪台电脑、是否正常、走哪条线路。
+    /// 设备首页显示当前电脑、运行版本、连接状态和线路。
     /// 一台都没存过时这一页就是添加流程本身，不让新用户先去找右上角的加号。
     @ViewBuilder
     private func deviceHomeSections(tokens: ThemeTokens) -> some View {
@@ -462,13 +462,20 @@ struct InitialConnectionSettingsSections: View {
     }
 
     /// 当前电脑、连接状态和连接方式过去是三个分组，回答的却是同一个问题。
-    /// 这里合成一组：首行只做设备识别，其下是线路、配置与诊断三条单行入口。
+    /// 首行只做设备识别，其下显示电脑报告的版本、线路、配置与诊断。
     private func currentComputerSection(
         _ item: ConnectionProfileSettingsItem,
         tokens: ThemeTokens
     ) -> some View {
         connectionPresentationSection {
             currentComputerRow(item)
+                .task(id: automaticRouteProbeState) {
+                    guard probesRouteAutomatically, devicePresentation.status.isConnected,
+                          !automaticRouteProbeState.waitsForConnection else { return }
+                    await draft.refreshComputerVersion(in: appStore) {
+                        try await appStore.client().version(timeout: 3)
+                    }
+                }
 
             if copiedConnectionProfileID == item.id {
                 // 访问码提醒只在真正复制的那一刻出现，不再常驻设备首页。
@@ -481,6 +488,11 @@ struct InitialConnectionSettingsSections: View {
 
             connectionDiagnosisRow(displayErrorDiagnosis, tokens: tokens)
 
+            if devicePresentation.status.isConnected, let version = draft.displayedComputerVersion(in: appStore) {
+                ConnectionRowLabel(title: L10n.text("ui.computer_version"), value: version, systemImage: "info.circle")
+                    .accessibilityIdentifier("settings.connection.computerVersion")
+                    .settingsStandardListRow()
+            }
             routeStatusRow(tokens: tokens)
             connectionMethodRows(tokens: tokens)
 

@@ -5,6 +5,66 @@ import XCTest
 /// 会话通道连上就是「已连接」，首页线路行只写直连/中转和延迟。
 @MainActor
 final class ConnectionStatusReconciliationTests: XCTestCase {
+    func testComputerVersionOnlyDisplaysMatchingHostAndNonemptyVersion() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        func displayed(_ version: String, host: String?) async -> String? {
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: version, installationID: host)
+            }
+            return draft.displayedComputerVersion(in: store)
+        }
+
+        let reported = await displayed(" 1.1.20+mac.53 ", host: "HOST-A")
+        XCTAssertEqual(reported, "1.1.20+mac.53")
+        for (version, host) in [("1.1.19", "host-b"), ("1.1.19", nil), ("  ", "host-a")] {
+            let ignored = await displayed(version, host: host)
+            XCTAssertNil(ignored)
+        }
+        await draft.refreshComputerVersion(in: store) {
+            try JSONDecoder().decode(VersionResponse.self, from: Data(#"{"name":"agentd","installation_id":"host-a"}"#.utf8))
+        }
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+    }
+
+    func testComputerVersionDropsPreviousHostAndItsLateResponse() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        let first = VersionResponse(name: "agentd", version: "1.0", installationID: "host-a")
+        await draft.refreshComputerVersion(in: store) { first }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "1.0")
+
+        // 在 A 的版本请求返回前切到 B，并先收到 B 的响应。
+        await draft.refreshComputerVersion(in: store) {
+            try await self.connectComputer("host-b", port: 8788, in: store)
+            XCTAssertNil(draft.displayedComputerVersion(in: store))
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: "2.0", installationID: "host-b")
+            }
+            return first
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "2.0")
+        try await connectComputer("host-c", port: 8789, in: store)
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        await draft.refreshComputerVersion(in: store) {
+            VersionResponse(name: "agentd", version: "3.0", installationID: "host-c")
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "3.0")
+        store.markCredentialsInvalid()
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+    }
+
+    private func connectComputer(_ id: String, port: Int, in store: AppStore) async throws {
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:\(port)", token: UUID().uuidString,
+            profileTarget: .newProfile(id: id, displayName: id), installationID: id
+        ))
+    }
+
     func testDeviceStatusTracksStartupAndForegroundWithoutADeadline() throws {
         let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

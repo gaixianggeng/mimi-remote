@@ -328,6 +328,31 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published var addComputerOnboardingError: MappedPairingError?
     @Published var copyingConnectionProfileID: String?
     @Published var copiedConnectionProfileID: String?
+
+    // 同一档案可能重连到新的安装实例。旧请求既不能覆盖新结果，也不能在切换那一帧显示。
+    @Published private var computerVersion: (scope: ConnectionProbeScope, value: String)?
+
+    func displayedComputerVersion(in store: AppStore) -> String? {
+        guard let computerVersion, computerVersion.scope.canVerify(store) else { return nil }
+        return computerVersion.value
+    }
+
+    func refreshComputerVersion(
+        in store: AppStore,
+        fetch: () async throws -> VersionResponse
+    ) async {
+        guard !Task.isCancelled else { return }
+        let scope = ConnectionProbeScope(store)
+        computerVersion = nil
+        guard scope.canVerify(store), let profile = store.activeConnectionProfile,
+              scope.host.profileID == profile.id, let expected = AppStore.normalizedInstallationID(profile.installationID),
+              let response = try? await fetch(), !Task.isCancelled, scope.canVerify(store),
+              AppStore.normalizedInstallationID(response.installationID) == expected else { return }
+        let value = response.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !value.contains(where: \.isNewline) else { return }
+        computerVersion = (scope, value)
+    }
+
     // 设备首页线路行的探测状态放草稿里，Section 重建或旋转都不丢。
     // 结果记着属于哪台电脑：切换后不能拿 A 的路径和延迟冒充 B 的。
     @Published private(set) var activeRouteProbeID: UUID?
