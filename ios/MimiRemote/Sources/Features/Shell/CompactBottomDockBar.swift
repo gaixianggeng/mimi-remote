@@ -11,8 +11,6 @@ enum CompactBottomDockMetrics {
     static let meIconSize: CGFloat = 20
     static let plusIconSize: CGFloat = 22
     static let warningDotSize: CGFloat = 8
-    static let scopePillHeight: CGFloat = 32
-    static let scopePillBottomSpacing: CGFloat = 6
     static let dockClearanceExtra: CGFloat = 72
 
     /// 供 `workbenchBottomChromeClearance` 环境值使用，确保列表末行能完整滚到三段浮栏上方。
@@ -50,16 +48,9 @@ enum CompactDockMeAttentionPolicy {
 
 /// 紧凑单画布底栏文案与控件显隐纯规则，便于单测直接覆盖所有状态组合。
 enum CompactDockLayoutPolicy {
-    static func searchPlaceholder(
-        mode: CompactCanvasMode,
-        currentProjectName: String?
-    ) -> String {
-        if mode == .workspace,
-           let trimmed = currentProjectName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmed.isEmpty {
-            return L10n.format("ui.search_workspace_placeholder", trimmed)
-        }
-        return L10n.text("ui.search_session")
+    /// 全局唯一搜索：无论停在「全部」还是任意项目，搜索框统一展示「搜索会话」。
+    static func searchPlaceholder(mode _: CompactCanvasMode) -> String {
+        L10n.text("ui.search_session")
     }
 
     static func showsFilterMenu(
@@ -67,21 +58,6 @@ enum CompactDockLayoutPolicy {
         isSearchFocused: Bool
     ) -> Bool {
         mode == .all && !isSearchFocused
-    }
-
-    static func showsWorkspaceScopeToggle(
-        mode: CompactCanvasMode,
-        isSearchFocused: Bool,
-        isSearchActive: Bool,
-        currentProjectName: String?
-    ) -> Bool {
-        guard mode == .workspace,
-              isSearchFocused || isSearchActive,
-              let trimmed = currentProjectName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return false
-        }
-        return true
     }
 }
 
@@ -112,10 +88,10 @@ enum CompactCrossProjectAttentionPolicy {
     }
 }
 
-/// 紧凑单画布底部三段浮栏（方案 B）：
+/// 紧凑单画布底部三段浮栏（方案 B 精修 · 极简全局搜索）：
 /// - 未配对态：隐藏搜索与 `+`，仅左下保留带警告微点的 `👤` 玻璃圆钮；
-/// - 已配对常态：左 `👤` 玻璃圆钮 + 中弹性搜索玻璃胶囊（`.all` 内嵌筛选菜单）+ 右品牌主色 `+` 圆钮；
-/// - 搜索聚焦态：收起左右两钮、右侧露出「取消」，单项目态在上方露出轻量作用域切换胶囊（`仅 <项目>` ↔ `全部项目`）。
+/// - 已配对常态：左 `👤` 玻璃圆钮 + 中弹性全局搜索玻璃胶囊（仅 `.all` 态内嵌筛选菜单）+ 右品牌主色 `+` 圆钮；
+/// - 搜索聚焦态：收起左右两钮、右侧露出「取消」，不弹多余作用域浮条，直接全局搜索会话。
 ///
 /// 对 `sessionStore.sessionSearchQuery`、`bridge` 和 `@FocusState` 的读取全部收敛在本视图内部，
 /// 避免搜索打字、键盘起落或筛选切换触发外层 `UnifiedWorkbenchShell.body` 重绘。
@@ -134,7 +110,6 @@ struct CompactBottomDockBar: View {
     let mode: CompactCanvasMode
     let tokens: ThemeTokens
     let bridge: CompactSingleCanvasBridge
-    let fallbackWorkspaceID: () -> String?
     let onOpenMe: () -> Void
     let onOpenDevicesForReconnect: () -> Void
     let onCreateDraftSession: () -> Void
@@ -151,63 +126,28 @@ struct CompactBottomDockBar: View {
         )
     }
 
-    private var resolvedCurrentProjectName: String? {
-        guard mode == .workspace, !appStore.hasNoConfiguredHost else { return nil }
-        let candidateID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
-            current: bridge.activeWorkspaceID,
-            retainedCurrent: nil,
-            remembered: fallbackWorkspaceID(),
-            activeProjectID: sessionStore.selectedProjectID,
-            projectIDs: sessionStore.sidebarProjects.map(\.id)
-        )
-        guard let candidateID else { return nil }
-        let name = (sessionStore.sidebarProjectsByID[candidateID]?.name
-            ?? sessionStore.projectsByID[candidateID]?.name)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (name?.isEmpty == false) ? name : nil
-    }
-
     private var dockAnimation: Animation? {
         reduceMotion ? nil : .snappy(duration: 0.22)
     }
 
     var body: some View {
-        VStack(spacing: CompactBottomDockMetrics.scopePillBottomSpacing) {
-            if !appStore.hasNoConfiguredHost,
-               CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                   mode: mode,
-                   isSearchFocused: bridge.isSearchFocused,
-                   isSearchActive: sessionStore.isSessionSearchActive,
-                   currentProjectName: resolvedCurrentProjectName
-               ),
-               let projectName = resolvedCurrentProjectName {
-                workspaceSearchScopeToggle(projectName: projectName)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+        dockRowContainer
+            .padding(.horizontal, CompactBottomDockMetrics.horizontalPadding)
+            .padding(.top, CompactBottomDockMetrics.topPadding)
+            .padding(.bottom, CompactBottomDockMetrics.bottomPadding)
+            .animation(dockAnimation, value: bridge.isSearchFocused)
+            .onChange(of: isSearchFieldFocused) { _, focused in
+                if bridge.isSearchFocused != focused {
+                    bridge.isSearchFocused = focused
+                }
             }
-
-            dockRowContainer
-        }
-        .padding(.horizontal, CompactBottomDockMetrics.horizontalPadding)
-        .padding(.top, CompactBottomDockMetrics.topPadding)
-        .padding(.bottom, CompactBottomDockMetrics.bottomPadding)
-        .animation(dockAnimation, value: bridge.isSearchFocused)
-        .onChange(of: isSearchFieldFocused) { _, focused in
-            if bridge.isSearchFocused != focused {
-                bridge.isSearchFocused = focused
+            .onChange(of: bridge.isSearchFocused) { _, focused in
+                if isSearchFieldFocused != focused {
+                    isSearchFieldFocused = focused
+                }
             }
-        }
-        .onChange(of: bridge.isSearchFocused) { _, focused in
-            if isSearchFieldFocused != focused {
-                isSearchFieldFocused = focused
-            }
-        }
-        .onChange(of: mode) { _, nextMode in
-            if nextMode == .all, bridge.searchScope != .currentWorkspace {
-                bridge.searchScope = .currentWorkspace
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("compact.dock")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("compact.dock")
     }
 
     @ViewBuilder
@@ -297,10 +237,7 @@ struct CompactBottomDockBar: View {
     }
 
     private var searchCapsule: some View {
-        let placeholder = CompactDockLayoutPolicy.searchPlaceholder(
-            mode: mode,
-            currentProjectName: resolvedCurrentProjectName
-        )
+        let placeholder = CompactDockLayoutPolicy.searchPlaceholder(mode: mode)
         let showsFilter = CompactDockLayoutPolicy.showsFilterMenu(
             mode: mode,
             isSearchFocused: bridge.isSearchFocused
@@ -417,7 +354,6 @@ struct CompactBottomDockBar: View {
     private var cancelSearchButton: some View {
         Button {
             sessionStore.sessionSearchQuery = ""
-            bridge.searchScope = .currentWorkspace
             dismissSearchKeyboard()
         } label: {
             Text(L10n.text("ui.cancel"))
@@ -478,62 +414,6 @@ struct CompactBottomDockBar: View {
         .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
         .accessibilityValue(isDisconnected ? L10n.text("ui.connection_interrupted") : "")
         .accessibilityIdentifier("compact.dock.newSession")
-    }
-
-    private func workspaceSearchScopeToggle(projectName: String) -> some View {
-        HStack(spacing: 2) {
-            scopeSegmentButton(
-                title: L10n.format("ui.search_scope_current_project", projectName),
-                isSelected: bridge.searchScope == .currentWorkspace,
-                identifier: "compact.dock.scope.current"
-            ) {
-                bridge.searchScope = .currentWorkspace
-            }
-
-            scopeSegmentButton(
-                title: L10n.text("ui.search_scope_all_projects"),
-                isSelected: bridge.searchScope == .allWorkspaces,
-                identifier: "compact.dock.scope.all"
-            ) {
-                bridge.searchScope = .allWorkspaces
-            }
-        }
-        .padding(3)
-        .workbenchGlassSurface(shape: Capsule(), tokens: tokens, interactive: true)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("compact.dock.scope")
-    }
-
-    private func scopeSegmentButton(
-        title: String,
-        isSelected: Bool,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(themeStore.uiFont(.footnote, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? tokens.primaryText : tokens.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, 12)
-                .frame(height: CompactBottomDockMetrics.scopePillHeight)
-                .background {
-                    if isSelected {
-                        Capsule()
-                            .fill(
-                                WorkbenchChromeMaterial<Capsule>.selectionTint(
-                                    tokens: tokens,
-                                    reduceTransparency: reduceTransparency
-                                )
-                            )
-                    }
-                }
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier(identifier)
     }
 
     private func dismissSearchKeyboard() {

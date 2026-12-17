@@ -84,7 +84,6 @@ extension UnifiedWorkbenchShell {
                 mode: navigationState.compactCanvasMode,
                 tokens: tokens,
                 bridge: singleCanvasBridge,
-                fallbackWorkspaceID: { rememberedWorkspaceID },
                 onOpenMe: { open(.me, layout: layout) },
                 onOpenDevicesForReconnect: { openConnectionSettings(layout: layout) },
                 onCreateDraftSession: { beginCompactDraftSessionFromDock() }
@@ -203,14 +202,9 @@ extension UnifiedWorkbenchShell {
                 presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
             )
         case .me:
-            SettingsView(
-                isInitialSetup: false,
-                showsDoneButton: true,
-                showsDeviceEntry: true,
+            CompactMeSheetContainer(
                 navigation: settingsNavigation,
-                qrScannerPresentation: settingsQRCodeScanner
-            )
-            .hostSwitchToastsInSettingsSheet(
+                qrScannerPresentation: settingsQRCodeScanner,
                 showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
                 presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
             )

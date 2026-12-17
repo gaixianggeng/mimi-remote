@@ -36681,40 +36681,6 @@
         }
       }
     },
-    "ui.search_scope_all_projects": {
-      "comment": "Compact bottom dock search scope pill option to search across all projects.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All Projects"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部项目"
-          }
-        }
-      }
-    },
-    "ui.search_scope_current_project": {
-      "comment": "Compact bottom dock search scope pill option limiting search to the current project name.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅 %@"
-          }
-        }
-      }
-    },
     "ui.search_session": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -36779,23 +36745,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索工作区"
-          }
-        }
-      }
-    },
-    "ui.search_workspace_placeholder": {
-      "comment": "Compact bottom dock search field placeholder when viewing a specific workspace.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索 %@"
           }
         }
       }

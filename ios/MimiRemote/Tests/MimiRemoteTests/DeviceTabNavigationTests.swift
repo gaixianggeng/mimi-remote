@@ -237,7 +237,6 @@ final class DeviceTabNavigationTests: XCTestCase {
         let bridge = CompactSingleCanvasBridge()
         XCTAssertEqual(bridge.statusFilterRawValue, "all")
         XCTAssertEqual(bridge.workspaceFilterID, "all")
-        XCTAssertEqual(bridge.searchScope, .currentWorkspace)
         XCTAssertFalse(bridge.isSearchFocused)
         XCTAssertNil(bridge.activeWorkspaceID)
         XCTAssertFalse(bridge.hasActiveAllSessionsFilters)
@@ -255,16 +254,353 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         bridge.statusFilterRawValue = SessionLibraryStatusFilter.needsAttention.rawValue
         bridge.workspaceFilterID = "proj-2"
-        bridge.searchScope = .allWorkspaces
         bridge.isSearchFocused = true
         bridge.activeWorkspaceID = "proj-2"
 
         bridge.resetForHostSwitch()
         XCTAssertEqual(bridge.statusFilterRawValue, "all")
         XCTAssertEqual(bridge.workspaceFilterID, "all")
-        XCTAssertEqual(bridge.searchScope, .currentWorkspace)
         XCTAssertFalse(bridge.isSearchFocused)
         XCTAssertNil(bridge.activeWorkspaceID)
+    }
+
+    func testCompactMeSheetMetricsAutoExpandsForSubpagesAndKeepsHalfHeightDefault() {
+        XCTAssertGreaterThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.64)
+        XCTAssertLessThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.72)
+        XCTAssertEqual(
+            CompactMeSheetMetrics.initialDetent(mePathCount: 0),
+            CompactMeSheetMetrics.defaultDetent
+        )
+        XCTAssertEqual(CompactMeSheetMetrics.initialDetent(mePathCount: 1), .large)
+        XCTAssertEqual(
+            CompactMeSheetMetrics.nextDetent(current: CompactMeSheetMetrics.defaultDetent, mePathCount: 1),
+            .large
+        )
+        XCTAssertEqual(
+            CompactMeSheetMetrics.nextDetent(current: .large, mePathCount: 0),
+            .large
+        )
+        XCTAssertEqual(
+            CompactMeSheetMetrics.nextDetent(current: CompactMeSheetMetrics.defaultDetent, mePathCount: 0),
+            CompactMeSheetMetrics.defaultDetent
+        )
+    }
+
+    func testCompactMeHeroBadgeStateCoversOnlineConnectingAndWarningStates() {
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                terminationTitle: nil,
+                requiresRePairing: false,
+                routeTitle: "Tailscale"
+            ),
+            .online("Tailscale")
+        )
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                terminationTitle: nil,
+                requiresRePairing: false,
+                routeTitle: nil
+            ),
+            .online(L10n.text("ui.connected"))
+        )
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .testing,
+                isEstablishingConnection: true,
+                isNetworkUnavailable: false,
+                terminationTitle: nil,
+                requiresRePairing: false,
+                routeTitle: "Tailscale"
+            ),
+            .connecting(L10n.text("ui.connecting"))
+        )
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: true,
+                terminationTitle: nil,
+                requiresRePairing: false,
+                routeTitle: "Tailscale"
+            ),
+            .warning(L10n.text("ui.network_is_unavailable"))
+        )
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                terminationTitle: "Token expired",
+                requiresRePairing: false,
+                routeTitle: "Tailscale"
+            ),
+            .warning("Token expired")
+        )
+        XCTAssertEqual(
+            CompactMeHeroBadgeState.resolve(
+                connectionStatus: .failed("timeout"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                terminationTitle: nil,
+                requiresRePairing: false,
+                routeTitle: "Tailscale"
+            ),
+            .warning(L10n.text("ui.connection_interrupted"))
+        )
+    }
+
+    @MainActor
+    func testCompactMeHeroCardAndTranslucentMeSheetFitThreeBlocksInHalfHeightViewport() throws {
+        let suite = "CompactMeHeroCardTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date(timeIntervalSince1970: 1_782_900_000)
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+        let codexDisplay = CodexUsageWindowsDisplay.make(
+            rateLimit: RateLimitSummary(
+                limitID: "codex",
+                limitName: "Codex",
+                primaryUsedPercent: 30,
+                secondaryUsedPercent: 64,
+                primaryWindowDurationMins: 300,
+                secondaryWindowDurationMins: 10_080
+            ),
+            now: now
+        )
+        let emptyClaudeDisplay = CodexUsageWindowsDisplay.make(
+            rateLimit: nil,
+            now: now,
+            fallbackDisplayName: "Claude"
+        )
+        let agyDisplay = CodexUsageWindowsDisplay.make(
+            rateLimit: RateLimitSummary(
+                limitID: "agy",
+                limitName: "Gemini",
+                primaryUsedPercent: 22,
+                secondaryUsedPercent: 43,
+                primaryWindowDurationMins: 300,
+                secondaryWindowDurationMins: 10_080
+            ),
+            now: now,
+            fallbackDisplayName: "Gemini"
+        )
+
+        // 1. 已配对合体英雄卡（样式 A 三列进度条）高度应紧凑，不抢占半高弹窗空间。
+        let pairedHero = CompactMeHeroCard(
+            isUnpaired: false,
+            deviceName: "Mac Studio",
+            statusText: L10n.text("ui.connected"),
+            savedDeviceCount: 2,
+            statusTint: tokens.success,
+            badge: .online("Tailscale"),
+            warningText: nil,
+            hostPlatform: .apple,
+            codexDisplay: codexDisplay,
+            claudeDisplay: emptyClaudeDisplay,
+            includesCodex: true,
+            includesClaude: false,
+            agyDisplay: agyDisplay,
+            includesAgy: true,
+            isRefreshingQuota: false,
+            onOpenDevices: {},
+            onRefreshQuota: {}
+        )
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+
+        let heroSize = UIHostingController(rootView: pairedHero)
+            .sizeThatFits(in: CGSize(width: 361, height: 320))
+        XCTAssertGreaterThan(heroSize.height, 120)
+        XCTAssertLessThanOrEqual(heroSize.height, 215, "样式 A 合体英雄卡应保持紧凑高度以便半高视口完整展示会话偏好")
+
+        let standardHalfHeight = floor(852 * CompactMeSheetMetrics.defaultDetentFraction)
+        let headerSize = UIHostingController(
+            rootView: CompactMeSheetHeaderBar(onClose: {})
+                .environmentObject(themeStore)
+                .environment(\.colorScheme, .light)
+        )
+        .sizeThatFits(in: CGSize(width: 393, height: 120))
+        let threeBlockEstimatedBottom = headerSize.height
+            + 2
+            + heroSize.height
+            + CompactMeSheetSurfaceStyle.sectionSpacing
+            + 22 // 「会话偏好」分组标题
+            + (SettingsLayoutMetrics.standardRowHeight * 3)
+        XCTAssertLessThanOrEqual(
+            threeBlockEstimatedBottom,
+            standardHalfHeight - 34,
+            "带满 3 列额度条的合体英雄卡 + 完整「会话偏好」三行必须稳稳落在默认半高视口与安全区内：total=\(threeBlockEstimatedBottom), usable=\(standardHalfHeight - 34)"
+        )
+
+        // 2. 未配对英雄卡不显示额度区，高度更紧凑。
+        let unpairedHero = CompactMeHeroCard(
+            isUnpaired: true,
+            deviceName: "",
+            statusText: L10n.text("ui.not_connected"),
+            savedDeviceCount: 0,
+            statusTint: tokens.warning,
+            badge: .warning(L10n.text("ui.not_connected")),
+            warningText: nil,
+            hostPlatform: .genericComputer,
+            codexDisplay: CodexUsageWindowsDisplay.make(rateLimit: nil, now: now),
+            claudeDisplay: emptyClaudeDisplay,
+            includesCodex: false,
+            includesClaude: false,
+            agyDisplay: CodexUsageWindowsDisplay.make(rateLimit: nil, now: now, fallbackDisplayName: "Gemini"),
+            includesAgy: false,
+            isRefreshingQuota: false,
+            onOpenDevices: {},
+            onRefreshQuota: {}
+        )
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+
+        let unpairedSize = UIHostingController(rootView: unpairedHero)
+            .sizeThatFits(in: CGSize(width: 361, height: 220))
+        XCTAssertGreaterThan(unpairedSize.height, 56)
+        XCTAssertLessThan(unpairedSize.height, heroSize.height)
+
+        // 3. 验证半透明「我的」弹窗在标准 iPhone 默认半高（68% of 852pt）内同时完整露出
+        //    ① 主机卡 ② 剩余额度 ③ 完整「会话偏好」三行（末行 settings.defaultSendMethod）。
+        let keychain = TestKeychainOperations()
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "me-sheet-test", displayName: "Mac Studio", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore()
+        )
+        let settingsView = SettingsView(
+            isInitialSetup: false,
+            showsDoneButton: true,
+            showsDeviceEntry: true,
+            usesTranslucentSheetPresentation: true
+        )
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(themeStore)
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+        .defaultAppStorage(defaults)
+        .environment(\.colorScheme, .light)
+        .environment(\.accessibilityEnabled, true)
+
+        let halfHeight = floor(852 * CompactMeSheetMetrics.defaultDetentFraction)
+        let bounds = CGRect(x: 0, y: 0, width: 393, height: halfHeight)
+        let host = UIHostingController(rootView: settingsView)
+        let window: UIWindow
+        let previousKeyWindow: UIWindow?
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            previousKeyWindow = scene.keyWindow
+            window = UIWindow(windowScene: scene)
+            window.frame = bounds
+        } else {
+            previousKeyWindow = nil
+            window = UIWindow(frame: bounds)
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+        host.view.frame = bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        host.view.layoutIfNeeded()
+
+        for id in [
+            "settings.close",
+            "settings.deviceCard",
+            "settings.tokenUsage",
+            "settings.tokenUsage.refresh",
+            "settings.defaultModels",
+            "settings.defaultPermissions",
+            "settings.defaultSendMethod",
+        ] {
+            XCTAssertNotNil(
+                accessibilityFrame(forIdentifier: id, in: host.view),
+                "半高「我的」弹窗应暴露 \(id)"
+            )
+        }
+        if let thirdRowFrame = accessibilityFrame(forIdentifier: "settings.defaultSendMethod", in: host.view),
+           thirdRowFrame.height > 0 {
+            XCTAssertLessThanOrEqual(
+                thirdRowFrame.maxY,
+                halfHeight - 24,
+                "默认半高弹窗必须完整露出「会话偏好」末行（运行中发送），不能截断在视口外：frame=\(thirdRowFrame), halfHeight=\(halfHeight)"
+            )
+        }
+    }
+
+    private func accessibilityFrame(forIdentifier id: String, in root: UIView) -> CGRect? {
+        var visited = Set<ObjectIdentifier>()
+
+        func extractIdentifier(of object: NSObject) -> String? {
+            if let identifiable = object as? UIAccessibilityIdentification,
+               let identifier = identifiable.accessibilityIdentifier,
+               !identifier.isEmpty {
+                return identifier
+            }
+            let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
+            guard object.responds(to: selector),
+                  let rawValue = object.perform(selector)?.takeUnretainedValue() as? String,
+                  !rawValue.isEmpty else {
+                return nil
+            }
+            return rawValue
+        }
+
+        func search(_ object: NSObject) -> CGRect? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if extractIdentifier(of: object) == id {
+                if let view = object as? UIView {
+                    return view.convert(view.bounds, to: root)
+                }
+                return root.convert(object.accessibilityFrame, from: nil)
+            }
+            if let elements = object.accessibilityElements {
+                for element in elements {
+                    if let child = element as? NSObject, let found = search(child) {
+                        return found
+                    }
+                }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let found = search(child) {
+                        return found
+                    }
+                }
+            }
+            if let view = object as? UIView {
+                for subview in view.subviews {
+                    if let found = search(subview) {
+                        return found
+                    }
+                }
+            }
+            return nil
+        }
+
+        return search(root)
     }
 
     @MainActor

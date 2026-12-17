@@ -731,64 +731,20 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         )
     }
 
-    func testCompactDockLayoutPolicyCoversPlaceholdersFiltersAndScopeToggle() {
+    func testCompactDockLayoutPolicyCoversGlobalSearchPlaceholderAndFilterMenu() {
         XCTAssertEqual(
-            CompactDockLayoutPolicy.searchPlaceholder(mode: .all, currentProjectName: "Mimi"),
+            CompactDockLayoutPolicy.searchPlaceholder(mode: .all),
             L10n.text("ui.search_session")
         )
         XCTAssertEqual(
-            CompactDockLayoutPolicy.searchPlaceholder(mode: .workspace, currentProjectName: "Mimi"),
-            L10n.format("ui.search_workspace_placeholder", "Mimi")
-        )
-        XCTAssertEqual(
-            CompactDockLayoutPolicy.searchPlaceholder(mode: .workspace, currentProjectName: "   "),
+            CompactDockLayoutPolicy.searchPlaceholder(mode: .workspace),
             L10n.text("ui.search_session")
         )
 
         XCTAssertTrue(CompactDockLayoutPolicy.showsFilterMenu(mode: .all, isSearchFocused: false))
         XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .all, isSearchFocused: true))
         XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .workspace, isSearchFocused: false))
-
-        XCTAssertFalse(
-            CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                mode: .all,
-                isSearchFocused: true,
-                isSearchActive: true,
-                currentProjectName: "Mimi"
-            )
-        )
-        XCTAssertFalse(
-            CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                mode: .workspace,
-                isSearchFocused: false,
-                isSearchActive: false,
-                currentProjectName: "Mimi"
-            )
-        )
-        XCTAssertTrue(
-            CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                mode: .workspace,
-                isSearchFocused: true,
-                isSearchActive: false,
-                currentProjectName: "Mimi"
-            )
-        )
-        XCTAssertTrue(
-            CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                mode: .workspace,
-                isSearchFocused: false,
-                isSearchActive: true,
-                currentProjectName: "Mimi"
-            )
-        )
-        XCTAssertFalse(
-            CompactDockLayoutPolicy.showsWorkspaceScopeToggle(
-                mode: .workspace,
-                isSearchFocused: true,
-                isSearchActive: true,
-                currentProjectName: nil
-            )
-        )
+        XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .workspace, isSearchFocused: true))
     }
 
     func testCompactCrossProjectAttentionOnlyLightsUpInWorkspaceModeForOtherProjects() {
@@ -898,7 +854,6 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
                 mode: mode,
                 tokens: tokens,
                 bridge: bridge,
-                fallbackWorkspaceID: { nil },
                 onOpenMe: {},
                 onOpenDevicesForReconnect: {},
                 onCreateDraftSession: {}
@@ -939,22 +894,19 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
         }
 
-        // 3. 已配对态 `.workspace` 聚焦搜索：收起左右两钮、显示取消与单行作用域切换胶囊。
+        // 3. 已配对态 `.workspace` 聚焦搜索：收起左右两钮、显示取消，不再弹多余作用域浮条。
         bridge.activeWorkspaceID = sessionStore.sidebarProjects.first?.id
         bridge.isSearchFocused = true
         sessionStore.sessionSearchQuery = "review"
         let focusedWorkspaceView = makeDock(mode: .workspace)
         let focusedSize = UIHostingController(rootView: focusedWorkspaceView)
-            .sizeThatFits(in: CGSize(width: 393, height: 180))
-        XCTAssertGreaterThanOrEqual(
-            focusedSize.height,
-            CompactBottomDockMetrics.controlSize + CompactBottomDockMetrics.scopePillHeight
-        )
-        XCTAssertLessThanOrEqual(focusedSize.height, 140)
-        try withHostedView(focusedWorkspaceView, size: CGSize(width: 393, height: 140)) { rootView in
+            .sizeThatFits(in: CGSize(width: 393, height: 140))
+        XCTAssertGreaterThanOrEqual(focusedSize.height, CompactBottomDockMetrics.controlSize)
+        XCTAssertLessThanOrEqual(focusedSize.height, 80, "极简全局搜索聚焦态仍为单行浮栏，不得额外撑高")
+        try withHostedView(focusedWorkspaceView, size: CGSize(width: 393, height: 100)) { rootView in
             XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.search", in: rootView))
             XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.searchCancel", in: rootView))
-            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.scope", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.scope", in: rootView))
             XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.me", in: rootView))
             XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
         }
@@ -974,7 +926,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
 
             var body: some View {
                 let _ = (counter.childEvaluations += 1)
-                let summary = "\(bridge.statusFilterRawValue)-\(bridge.workspaceFilterID)-\(bridge.searchScope)-\(bridge.isSearchFocused)-\(bridge.activeWorkspaceID ?? "")-\(bridge.refreshRequestToken?.uuidString ?? "")"
+                let summary = "\(bridge.statusFilterRawValue)-\(bridge.workspaceFilterID)-\(bridge.isSearchFocused)-\(bridge.activeWorkspaceID ?? "")-\(bridge.refreshRequestToken?.uuidString ?? "")"
                 Text(summary)
             }
         }
@@ -999,7 +951,6 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             let baselineChild = counter.childEvaluations
 
             bridge.isSearchFocused = true
-            bridge.searchScope = .allWorkspaces
             bridge.activeWorkspaceID = "proj-a"
             bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
             bridge.workspaceFilterID = "proj-a"
