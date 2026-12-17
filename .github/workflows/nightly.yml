@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       studio_paused:
-        description: "已确认 Studio 定时任务停止，且此提交没有已上传或待确认的构建"
+        description: "已暂停 Studio 并确认无重复上传。本次 Nightly 会自动提交指定外测组的 Beta 审核"
         type: boolean
         required: true
         default: false
       force_publish:
-        description: "忽略同一 commit 的成功记录并重新上传 Internal TestFlight"
+        description: "忽略同一 commit 的成功记录并重新上传及分发到内外测组"
         required: true
         default: false
         type: boolean
@@ -378,8 +378,7 @@ jobs:
     with:
       source_ref: ${{ needs.plan.outputs.source_sha }}
       publish_internal_testflight: true
-      # Nightly 只进内部组，默认带 Mimi 中转入口，测试者自动更新也不会丢入口（#997）。
-      # 带入口的构建不得提交 App Store 审核（#887）；提交审核走 ios-ci 手动 dispatch，默认不带入口。
+      # 内测凭证保存后，使用同一个 IPA 提交 TestFlight Beta 审核。
       what_to_test: ${{ needs.plan.outputs.what_to_test }}
     secrets: inherit
 
@@ -409,7 +408,7 @@ jobs:
             [[ "$RELEASE_SECRETS_RESULT" == "success" ]] \
               || { echo "Nightly 发布凭据预检失败，拒绝启动 iOS 回归与上传。" >&2; exit 1; }
             [[ "$PUBLISH_RESULT" == "success" ]] \
-              || { echo "Nightly 应发布但 Internal TestFlight 未成功。" >&2; exit 1; }
+              || { echo "Nightly 未完成，请先核对上传凭证和外测状态。" >&2; exit 1; }
           else
             [[ "$RELEASE_SECRETS_RESULT" == "skipped" ]] \
               || { echo "Nightly 去重分支不得执行发布凭据预检。" >&2; exit 1; }

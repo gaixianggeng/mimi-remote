@@ -72,3 +72,5 @@ ensure
   $stderr = original
 end
 puts "Internal distribution tests passed"
+
+require_relative "ios_testflight_external_test"
