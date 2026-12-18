@@ -40,7 +40,6 @@ class AppleRouteTests(unittest.TestCase):
 
     def test_verdict(self):
         for workflow, lane, hosted in [
-            ("ios-ci", "ios", ["conversation-regressions", "image-recovery-ui-regressions"]),
             ("macos-ci", "macos", ["build-and-test"]),
             ("ios-full-tests", "full", ["full-xctest"]),
             ("darwin-go", "darwin_go", ["test"]),
@@ -80,6 +79,43 @@ class AppleRouteTests(unittest.TestCase):
                         })
                         self.assertEqual(run.returncode == 0, all(r == expected for r in result),
                                          (workflow, route, verified, result))
+
+    def test_ios_requires_static_ui_and_core_or_full(self):
+        config = jobs("ios-ci")
+        self.assertEqual(config["apple-route"]["with"]["lane"],
+                         "${{ github.event_name == 'pull_request' && inputs.core_in_full && 'ios_ui' || 'ios' }}")
+        hosted = "needs.apple-route.outputs.route == 'hosted'"
+        for name in ["ios-preflight", "conversation-regressions", "image-recovery-ui-regressions"]:
+            job = config[name]
+            self.assertEqual(job["needs"], ["ios-static", "apple-route"])
+            self.assertEqual(job["runs-on"], "macos-26")
+            self.assertNotIn("continue-on-error", job)
+            conditional = " && (github.event_name != 'pull_request' || !inputs.core_in_full)"
+            self.assertEqual(job["if"], hosted + (conditional if name == "conversation-regressions" else ""))
+        verdict = config["apple-verdict"]
+        self.assertEqual(verdict["if"], "always()")
+        self.assertEqual(set(verdict["needs"]), {"ios-static", "apple-route", "ios-preflight",
+            "conversation-regressions", "image-recovery-ui-regressions", "tailcat-integration"})
+        step, = verdict["steps"]
+        self.assertEqual(step["env"]["PROJECTED"], "${{ github.event_name == 'pull_request' && inputs.core_in_full }}")
+        self.assertEqual(step["env"]["CORE"], "${{ needs.conversation-regressions.result }}")
+        self.assertEqual(step["env"]["RESULTS"], "${{ needs.ios-preflight.result }} ${{ needs.image-recovery-ui-regressions.result }}")
+        for route, projected in product(("studio", "hosted"), ("true", "false")):
+            test = "skipped" if route == "studio" else "success"
+            expected = dict(ROUTE=route, VERIFIED="success", STATIC="success", RELEASE="false", TAILCAT="success",
+                            PROJECTED=projected, RESULTS=f"{test} {test}",
+                            CORE="skipped" if projected == "true" else test)
+            def passes(**updates):
+                return subprocess.run(["bash", "-c", step["run"]], env={**expected, **updates}).returncode == 0
+            self.assertTrue(passes())
+            for key in ("STATIC", "TAILCAT", "VERIFIED", "CORE"):
+                for invalid in ("failure", "cancelled", "", "skipped", "success"):
+                    self.assertEqual(passes(**{key: invalid}), expected[key] == invalid, (key, invalid))
+            for invalid in ("success", "skipped", "failure", "cancelled", ""):
+                self.assertEqual(passes(RESULTS=f"{invalid} {test}"), invalid == test)
+                self.assertEqual(passes(RESULTS=f"{test} {invalid}"), invalid == test)
+            self.assertFalse(passes(ROUTE=""))
+            self.assertFalse(passes(PROJECTED=""))
 
     def test_only_verifier_runs_and_only_from_base(self):
         job = jobs("apple-route")["verify"]

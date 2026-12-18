@@ -142,12 +142,14 @@ bash ./scripts/test-conversation-regressions.sh
 门禁并行执行以下检查：
 
 - 始终执行 Codex 协议快照、公开仓库安全和 PR Gate 配置自检；
-- README、CONTRIBUTING 与 `docs/**` 只执行轻量文档静态门禁，检查安装、App Store 和 Nightly/Release 说明；
+- README、CONTRIBUTING、`docs/**` 和 `web/**` 只执行轻量文档静态门禁，检查安装、App Store 和 Nightly/Release 说明；
 - Go、Windows/Linux 打包或 Release 相关路径调用 Go CI。符合条件时[先在 Studio 验证](docs/operations/apple-ci.md)，Windows 原生测试留在 GitHub。文件行数规则单独变化时只走静态检查。
 - Mac App 源码与 Xcode 工程路径调用独立 Mac App CI，使用无签名 build 运行现有 Scheme 单测；
 - iOS 源码、App Store/TestFlight 脚本或配置路径调用现有 iOS CI；
+- 快照、测试归属、隔离清单、全量脚本或共享模拟器准备有变化时，`ios_full=true`。PR Gate 等待完整 XCTest，并从同一结果核对每个核心用例的首轮执行。普通 PR 只跑核心。两组 UI 在同一次启动中逐项核对。
+- Tailcat 模块、Linux 打包配对脚本、夹具或桌面工作流变化时，`tailcat=true`。原生检查覆盖 macOS、Windows 和 Linux 的权限与构建，Linux 还需证明打包配对用例通过一次。
 - Cargo 或 `bridges/claude` 路径调用现有 Rust bridge CI；
-- 工作流的任务变化只触发对应平台。仅修改主线触发路径、分流脚本或分类规则时，由仓库安全门执行编排和回退测试。未知工作流、共享 Action 仍触发全部语言。混合提交取各路径的并集。
+- 工作流的任务变化只触发对应平台。仅修改主线触发路径、分流脚本或分类规则时，由仓库安全门执行编排和回退测试。未知工作流和未单独分类的共享 Action 仍触发全部语言。混合提交取各路径的并集。
 
 仓库所有者可以在开 PR 前[在专用 Mac 上验证 Apple 测试](docs/operations/apple-ci.md)。
 只有合并基线、分支提交、合并树和测试任务都匹配时，才复用该任务的成功记录。
@@ -168,6 +170,9 @@ Release/打包改动仍可用下面的专项检查定位问题：
 ```bash
 bash ./scripts/check-packaging.sh
 ```
+
+外部 GitHub Actions 固定完整提交，Dependabot 每周汇总工作流依赖更新。升级后复核上游标签、签名来源检查和各平台结果。
+评估提速时分别记录 Studio 开始到结束、PR 触发到首次通过和主线复用的耗时。重跑需保留首次失败和排队时间，不能把单次预验证当成整体通过率。
 
 `PR Gate` 红灯时先打开失败的子 job；最终聚合 job 只负责判断必需检查是否成功，
 真正的错误日志保留在 `Go and release`、`iOS`、`Rust bridge`、`Mac App`、

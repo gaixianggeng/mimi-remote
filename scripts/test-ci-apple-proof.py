@@ -86,7 +86,7 @@ class AppleProofTests(unittest.TestCase):
                 proof.description(*bad)
 
     def test_positive_pr_and_each_lane(self):
-        for lane in ("ios", "darwin_go", "macos", "full"):
+        for lane in ("ios", "ios_ui", "darwin_go", "macos", "full", "tailcat"):
             self.status["context"] = "Studio Apple / " + lane
             self.status["description"] = proof.description(BASE, HEAD, TREE, lane)
             self.expect("studio", lane)
@@ -245,7 +245,7 @@ class AppleProofTests(unittest.TestCase):
     def test_protected_paths_in_either_delta(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
             for path in (b".github/workflows/ios.yml", b"scripts/ci-apple-proof.py",
-                         b"scripts/studio-run", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
+                         b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
                          b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py", b".GITHUB/action"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect()

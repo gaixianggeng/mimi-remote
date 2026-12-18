@@ -10,7 +10,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 REPO = "gaixianggeng/mimi-remote"
-LANES = ("ios", "macos", "darwin_go", "full", "linux_go")
+LANES = ("ios", "ios_ui", "macos", "darwin_go", "full", "tailcat", "linux_go")
 GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -59,7 +59,8 @@ def changes_policy(base, head, commit, lane=None):
                 # Baseline changes require the hosted renderer and its archived results.
                 return True
             if (path in (b".github", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ci-main.py", b"scripts/test-ci-main.py", b"scripts/ios-device-gui-handoff-macos.sh")
+                         b"scripts/ci-main.py", b"scripts/test-ci-main.py", b"scripts/ci-ios-cache-keys.sh",
+                         b"scripts/ios-device-gui-handoff-macos.sh")
                     or path.startswith((b".github/", b"scripts/ci-apple", b"scripts/test-ci-apple", b"scripts/studio"))):
                 return True
     return False
@@ -192,7 +193,7 @@ def can_reuse(lane):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--lane", help="ios, macos, darwin_go, full or linux_go")
+    mode.add_argument("--lane", help="ios, ios_ui, macos, darwin_go, full, tailcat or linux_go")
     mode.add_argument("--digest", nargs=4, metavar=("BASE", "HEAD", "TREE", "LANE"))
     args = parser.parse_args(argv)
     if args.digest:
