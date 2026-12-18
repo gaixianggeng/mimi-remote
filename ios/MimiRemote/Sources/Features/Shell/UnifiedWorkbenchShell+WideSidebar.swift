@@ -358,7 +358,7 @@ extension UnifiedWorkbenchShell {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.text("ui.open_folder"))
+                        .accessibilityLabel(L10n.text("ui.open_directory"))
                         .accessibilityIdentifier("sidebar.openWorkspace")
                     }
                     .padding(.horizontal, 8)
