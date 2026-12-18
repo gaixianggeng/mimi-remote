@@ -47,9 +47,17 @@ def api(commit, resource):
 
 
 def changes_policy(base, head, commit, lane=None):
-    # GitHub loads this verifier from base main. Snapshot baselines are compared
-    # on Studio with the pinned Xcode 27.3 toolchain. The trusted worker still
-    # refuses a candidate that replaces the launch scripts.
+    # GitHub loads this verifier from base main. Studio runs the reviewed merge
+    # tree, but it does not execute workflow job configuration. Keep workflow
+    # and action changes on hosted validation. Snapshot baselines and CI
+    # verification scripts can reuse a matching Studio result. The trusted
+    # worker still refuses a candidate that replaces the launch scripts.
+    for revision in (f"{base}...{head}", f"{base}..{commit}"):
+        paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                    "--ignore-submodules=none", "--name-only", "-z", revision, "--")
+        for path in paths.lower().split(b"\0"):
+            if path == b".github" or path.startswith(b".github/"):
+                return True
     return False
 
 

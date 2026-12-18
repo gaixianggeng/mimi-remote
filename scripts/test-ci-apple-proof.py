@@ -241,11 +241,14 @@ class AppleProofTests(unittest.TestCase):
         self.tree = BASE
         self.expect()
 
-    def test_ci_verification_paths_in_either_delta_can_reuse_studio(self):
+    def test_workflow_changes_stay_hosted_and_ci_scripts_can_reuse_studio(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
-            for path in (b".github/workflows/ios.yml", b"scripts/ci-apple-proof.py",
+            for path in (b".github/workflows/ios.yml", b".GITHUB/action", b".github"):
+                self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
+                self.expect()
+            for path in (b"scripts/ci-apple-proof.py",
                          b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py", b".GITHUB/action"):
+                         b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect("studio")
 
