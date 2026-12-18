@@ -40,7 +40,7 @@ done
 bash ./scripts/test-verify-change.sh
 bash ./scripts/test-ios-test-inventory.sh
 python3 ./scripts/test-conversation-results.py
-for suite in scripts/test-ci-apple-*.py scripts/test-ci-main.py; do
+for suite in scripts/test-ci-apple-*.py scripts/test-ci-main.py scripts/test-ci-queue.py; do
   python3 -B "$suite"
 done
 bash ./scripts/check-critical-regressions.sh
