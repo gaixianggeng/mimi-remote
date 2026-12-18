@@ -1237,10 +1237,24 @@ struct WorkbenchSidebarContainer<
 /// 真正浮层没有 NavigationSplitView 自动提供的“显示边栏”按钮，这里用磨砂圆与 SF Symbol 补回入口。
 struct WorkbenchFloatingSidebarRevealButton: View {
     let tokens: ThemeTokens
+    var showsAttentionBadge: Bool = false
     let action: () -> Void
 
     var body: some View {
         WorkbenchFloatingSidebarToggleButton(tokens: tokens, action: action)
+            .overlay(alignment: .topTrailing) {
+                if showsAttentionBadge {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.42, blue: 0.42))
+                        .frame(width: 9, height: 9)
+                        .overlay {
+                            Circle()
+                                .stroke(tokens.workbenchCanvasBackground, lineWidth: 1.8)
+                        }
+                        .offset(x: -5, y: 5)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityLabel(L10n.text("ui.show_sidebar"))
             .accessibilityIdentifier("sidebar.show")
     }

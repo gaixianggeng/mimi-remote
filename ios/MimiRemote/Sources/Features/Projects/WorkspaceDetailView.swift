@@ -714,7 +714,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(WorkspaceSessionRowMetrics.sectionHeaderInsets(
                 rowDensity: rowDensity,
-                showsRuntime: browseScope.isAll,
+                showsRuntime: true,
                 isPhone: UIDevice.current.userInterfaceIdiom == .phone,
                 isFirst: isFirst
             ))
@@ -785,12 +785,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let hierarchyGuideX = browseScope.isAll
-            ? rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2
-            : rowDensity.horizontalPadding + 4
-        let hierarchyContentInset = browseScope.isAll
-            ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-            : rowDensity.horizontalPadding
+        let hierarchyGuideX = rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2
+        let hierarchyContentInset = rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
 
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
@@ -803,7 +799,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             Button {
                 listActions.send(.open(session))
             } label: {
-                // 单运行时筛选时隐藏重复的来源图标，「全部」视图保留每条会话的来源。
+                // 每条会话统一显示专属数学几何线框图标；单助手筛选时隐藏尾部重复的助手标签，给标题留出更多宽度。
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
@@ -815,7 +811,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isUnread: isUnread,
                     density: rowDensity,
                     identityFallback: identityFallback,
-                    leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: browseScope.isAll,
                     showsSessionPreview: isPad && rowDensity == .table,
                     showsWorkspacePin: true,
                     currentDate: currentDate,
@@ -847,7 +844,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
                 guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset - (isUnread && !browseScope.isAll ? SessionIndexRowDensity.unreadInset : 0)
+                contentInset: hierarchyContentInset
             )
         }
 

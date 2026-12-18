@@ -1,0 +1,490 @@
+import SwiftUI
+
+/// 宽屏 iPad 统一会话列表顶部栏配置：由 `UnifiedWorkbenchShell` 注入当前工作区上下文与助手筛选范围。
+/// 使用引用类型避免撑大 `SessionListView` 值结构触及 `WorkbenchShellMetadataBudgetTests` 1024B 栈预算。
+final class WideSessionListContext {
+    let selectedWorkspaceID: String
+    let selectedProject: AgentProject?
+    let projectIcon: WorkspaceProjectIconContent?
+    let browseScope: Binding<WorkspaceSessionBrowseScope>
+    let enabledRuntimes: [WorkspaceSessionRuntimeChoice]
+    let onOpenGitChanges: ((AgentProject) -> Void)?
+    let onCustomizeWorkspaceIcon: ((AgentProject) -> Void)?
+    let onRemoveWorkspace: ((AgentProject) -> Void)?
+
+    init(
+        selectedWorkspaceID: String,
+        selectedProject: AgentProject?,
+        projectIcon: WorkspaceProjectIconContent?,
+        browseScope: Binding<WorkspaceSessionBrowseScope>,
+        enabledRuntimes: [WorkspaceSessionRuntimeChoice],
+        onOpenGitChanges: ((AgentProject) -> Void)?,
+        onCustomizeWorkspaceIcon: ((AgentProject) -> Void)?,
+        onRemoveWorkspace: ((AgentProject) -> Void)?
+    ) {
+        self.selectedWorkspaceID = selectedWorkspaceID
+        self.selectedProject = selectedProject
+        self.projectIcon = projectIcon
+        self.browseScope = browseScope
+        self.enabledRuntimes = enabledRuntimes
+        self.onOpenGitChanges = onOpenGitChanges
+        self.onCustomizeWorkspaceIcon = onCustomizeWorkspaceIcon
+        self.onRemoveWorkspace = onRemoveWorkspace
+    }
+
+    var isAllWorkspaces: Bool {
+        selectedWorkspaceID == "all" || selectedProject == nil
+    }
+
+    var scopeTitle: String {
+        selectedProject?.name ?? L10n.text("ui.workspace_runtime_all")
+    }
+}
+
+extension WorkspaceSessionRuntimeChoice {
+    /// 宽屏顶栏分段胶囊用的精简短名，保证 3–4 个助手在 iPad 横屏顶栏一行舒适排下。
+    var compactFilterTitle: String {
+        switch self {
+        case .codex: "Codex"
+        case .claude: "Claude"
+        case .agy: "Agy"
+        case .deepseek: "DeepSeek"
+        }
+    }
+
+    /// 语义微点色，与深浅色主题的几何线框和运行时品牌调性保持克制呼应。
+    func filterAccentColor(colorScheme: ColorScheme) -> Color {
+        let isDark = colorScheme == .dark
+        switch self {
+        case .codex:
+            return isDark ? Color(red: 0.66, green: 0.74, blue: 1.0) : Color(red: 0.24, green: 0.44, blue: 0.86)
+        case .claude:
+            return isDark ? Color(red: 0.89, green: 0.65, blue: 0.44) : Color(red: 0.74, green: 0.42, blue: 0.16)
+        case .agy:
+            return isDark ? Color(red: 0.94, green: 0.54, blue: 0.42) : Color(red: 0.82, green: 0.34, blue: 0.24)
+        case .deepseek:
+            return isDark ? Color(red: 0.46, green: 0.76, blue: 0.96) : Color(red: 0.14, green: 0.48, blue: 0.78)
+        }
+    }
+
+    func matches(_ session: AgentSession) -> Bool {
+        guard let presentation = SessionRuntimePresentation.listPresentation(for: session) else {
+            return false
+        }
+        switch (self, presentation.kind) {
+        case (.codex, .codex), (.claude, .claude), (.agy, .antigravity), (.deepseek, .deepSeek):
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// 宽屏自适应助手筛选控件：
+/// 1. 仅启用 1 个助手时自动隐身，不占顶栏空间；
+/// 2. 水平空间充足时直出自然宽度的一体式 Liquid Glass 分段胶囊，一次点击切换；
+/// 3. 启用多个助手或空间较紧（如 iPad mini 横屏）时保留分段胶囊并支持内部左右滑动，同时自动滚动选中项入视野；
+/// 4. 极窄分屏下（不足最小滑动宽度）经 `ViewThatFits(in: .horizontal)` 无抖动退回紧凑下拉胶囊。
+struct AdaptiveRuntimeFilterControl: View {
+    static let minimumScrollableWidth: CGFloat = 132
+
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Binding var browseScope: WorkspaceSessionBrowseScope
+    let enabledRuntimes: [WorkspaceSessionRuntimeChoice]
+    let tokens: ThemeTokens
+
+    private var selectedSegmentID: String {
+        browseScope.singleRuntimeChoice?.rawValue ?? "all"
+    }
+
+    var body: some View {
+        if enabledRuntimes.count > 1 {
+            ViewThatFits(in: .horizontal) {
+                segmentedControl
+                scrollableSegmentedControl
+                compactDropdownMenu
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    private var segmentButtonsRow: some View {
+        HStack(spacing: 2) {
+            segmentButton(
+                title: L10n.text("ui.workspace_runtime_all"),
+                accentDot: nil,
+                isSelected: browseScope.isAll,
+                identifier: "sessions.runtimeFilter.all"
+            ) {
+                setScope(.all)
+            }
+            .id("all")
+
+            ForEach(enabledRuntimes) { choice in
+                segmentButton(
+                    title: choice.compactFilterTitle,
+                    accentDot: choice.filterAccentColor(colorScheme: colorScheme),
+                    isSelected: browseScope == .single(choice),
+                    identifier: "sessions.runtimeFilter.\(choice.rawValue)"
+                ) {
+                    setScope(.single(choice))
+                }
+                .id(choice.rawValue)
+            }
+        }
+    }
+
+    private var segmentedControl: some View {
+        segmentButtonsRow
+            .padding(3)
+            .background(capsuleBackground)
+            .overlay(capsuleBorder)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var scrollableSegmentedControl: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                segmentButtonsRow
+                    .padding(3)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.03),
+                        .init(color: .black, location: 0.92),
+                        .init(color: .clear, location: 1.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .onAppear {
+                if !browseScope.isAll {
+                    proxy.scrollTo(selectedSegmentID, anchor: .center)
+                }
+            }
+            .onChange(of: selectedSegmentID) { _, newID in
+                if reduceMotion {
+                    proxy.scrollTo(newID, anchor: .center)
+                } else {
+                    withAnimation(.snappy(duration: 0.22, extraBounce: 0.02)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(height: 34)
+        .background(capsuleBackground)
+        .clipShape(Capsule(style: .continuous))
+        .overlay(capsuleBorder)
+        .frame(minWidth: Self.minimumScrollableWidth, idealWidth: Self.minimumScrollableWidth, maxWidth: .infinity)
+        .accessibilityIdentifier("sessions.runtimeFilter.scrollable")
+    }
+
+    private var capsuleBackground: some View {
+        Capsule(style: .continuous)
+            .fill(tokens.elevatedSurface.opacity(colorScheme == .dark ? 0.65 : 0.85))
+    }
+
+    private var capsuleBorder: some View {
+        Capsule(style: .continuous)
+            .stroke(tokens.border.opacity(colorScheme == .dark ? 0.85 : 0.75), lineWidth: 1)
+    }
+
+    private func segmentButton(
+        title: String,
+        accentDot: Color?,
+        isSelected: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let accentDot {
+                    Circle()
+                        .fill(accentDot)
+                        .frame(width: 6, height: 6)
+                        .opacity(isSelected ? 1 : 0.8)
+                }
+                Text(title)
+                    .font(themeStore.uiFont(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? tokens.primaryText : tokens.secondaryText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background {
+                if isSelected {
+                    Capsule(style: .continuous)
+                        .fill(tokens.selectionFill)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(tokens.primaryText.opacity(colorScheme == .dark ? 0.14 : 0.10), lineWidth: 1)
+                        )
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var compactDropdownMenu: some View {
+        let isFiltered = !browseScope.isAll
+        let title = browseScope.singleRuntimeChoice?.compactFilterTitle
+            ?? L10n.text("ui.workspace_runtime_all")
+        return Menu {
+            Button {
+                setScope(.all)
+            } label: {
+                Label(
+                    L10n.text("ui.workspace_runtime_all"),
+                    systemImage: browseScope.isAll ? "checkmark" : "square.grid.2x2"
+                )
+            }
+            ForEach(enabledRuntimes) { choice in
+                Button {
+                    setScope(.single(choice))
+                } label: {
+                    Label(
+                        choice.compactFilterTitle,
+                        systemImage: browseScope == .single(choice) ? "checkmark" : choice.actionSystemImage
+                    )
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let activeChoice = browseScope.singleRuntimeChoice {
+                    Circle()
+                        .fill(activeChoice.filterAccentColor(colorScheme: colorScheme))
+                        .frame(width: 6, height: 6)
+                } else {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+                Text(title)
+                    .font(themeStore.uiFont(size: 13, weight: isFiltered ? .semibold : .medium))
+                    .foregroundStyle(isFiltered ? tokens.primaryText : tokens.secondaryText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tokens.tertiaryText)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isFiltered ? tokens.selectionFill : tokens.elevatedSurface.opacity(0.75))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(
+                        isFiltered ? tokens.primaryText.opacity(0.18) : tokens.border.opacity(0.85),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier("sessions.runtimeFilter.dropdown")
+    }
+
+    private func setScope(_ scope: WorkspaceSessionBrowseScope) {
+        guard browseScope != scope else { return }
+        if reduceMotion {
+            browseScope = scope
+        } else {
+            withAnimation(.snappy(duration: 0.22, extraBounce: 0.04)) {
+                browseScope = scope
+            }
+        }
+    }
+}
+
+/// 宽屏 iPad 统一顶栏：作用域标题（含工作区图标）+ 自适应助手分段栏 + 搜索 + 顶栏玻璃 `+ 新会话` + `···` 菜单。
+struct WideSessionListHeaderBar<MoreMenu: View>: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    let context: WideSessionListContext
+    let visibleCount: Int
+    @Binding var searchQuery: String
+    let tokens: ThemeTokens
+    let newSessionPresentationNamespace: Namespace.ID?
+    let onClearSearch: () -> Void
+    let onSubmitSearch: () -> Void
+    let onNewSession: (NewSessionPresentationSource?) -> Void
+    @ViewBuilder let moreMenu: () -> MoreMenu
+
+    var body: some View {
+        HStack(spacing: 10) {
+            scopeTitleGroup
+                .layoutPriority(2)
+
+            AdaptiveRuntimeFilterControl(
+                browseScope: context.browseScope,
+                enabledRuntimes: context.enabledRuntimes,
+                tokens: tokens
+            )
+            .layoutPriority(1)
+
+            Spacer(minLength: 6)
+
+            searchField
+                .frame(minWidth: 128, idealWidth: 156, maxWidth: 184)
+                .layoutPriority(1.5)
+
+            newSessionPill
+                .layoutPriority(2)
+
+            moreMenu()
+                .layoutPriority(2)
+        }
+        .padding(.horizontal, WorkbenchPageLayout.regularPadding)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(tokens.border.opacity(0.55))
+                .frame(height: 1)
+                .padding(.horizontal, WorkbenchPageLayout.regularPadding)
+        }
+    }
+
+    private var scopeTitleGroup: some View {
+        HStack(spacing: 8) {
+            if let projectIcon = context.projectIcon, !context.isAllWorkspaces {
+                WorkspaceProjectIconTile(content: projectIcon, size: 28, tokens: tokens)
+            }
+
+            Text(context.scopeTitle)
+                .font(themeStore.uiFont(size: 21, weight: .semibold))
+                .foregroundStyle(tokens.primaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
+
+            if visibleCount > 0 && !dynamicTypeSize.isAccessibilitySize {
+                Text("\(visibleCount)")
+                    .font(themeStore.uiFont(size: 12, weight: .medium))
+                    .foregroundStyle(tokens.tertiaryText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(tokens.elevatedSurface.opacity(0.75))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(tokens.border.opacity(0.7), lineWidth: 1)
+                    )
+                    .fixedSize()
+            }
+        }
+    }
+
+    static func searchPlaceholder(isAllWorkspaces: Bool, scopeTitle: String) -> String {
+        isAllWorkspaces
+            ? L10n.text("ui.search_session")
+            : L10n.format("ui.search_query", scopeTitle)
+    }
+
+    private var searchField: some View {
+        let placeholder = Self.searchPlaceholder(
+            isAllWorkspaces: context.isAllWorkspaces,
+            scopeTitle: context.scopeTitle
+        )
+        return HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(tokens.tertiaryText)
+                .accessibilityHidden(true)
+
+            TextField(
+                placeholder,
+                text: $searchQuery,
+                prompt: Text(placeholder).foregroundColor(tokens.tertiaryText)
+            )
+            .font(themeStore.uiFont(size: 13.5))
+            .foregroundStyle(tokens.primaryText)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.search)
+            .onSubmit(onSubmitSearch)
+            .accessibilityIdentifier("sessions.search")
+
+            if !searchQuery.isEmpty {
+                Button(action: onClearSearch) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(tokens.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("ui.clear_search"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .background(
+            Capsule(style: .continuous)
+                .fill(tokens.elevatedSurface.opacity(colorScheme == .dark ? 0.65 : 0.85))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(tokens.border.opacity(0.85), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var newSessionPill: some View {
+        if let newSessionPresentationNamespace, #available(iOS 26.0, *) {
+            newSessionPillButton(source: .sessionsToolbar(hasNamespace: true))
+                .matchedTransitionSource(
+                    id: NewSessionPresentationSource.sessionsToolbarNewSession.transitionSourceID,
+                    in: newSessionPresentationNamespace
+                )
+        } else {
+            newSessionPillButton(source: .sessionsToolbar(hasNamespace: false))
+        }
+    }
+
+    private func newSessionPillButton(source: NewSessionPresentationSource?) -> some View {
+        Button {
+            onNewSession(source)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(L10n.text("ui.new_session_3da224c4"))
+                    .font(themeStore.uiFont(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(tokens.primaryText)
+            .padding(.horizontal, 13)
+            .frame(height: 34)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tokens.selectionFill)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(tokens.primaryText.opacity(colorScheme == .dark ? 0.18 : 0.12), lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
+        .accessibilityIdentifier("sessions.newSession")
+    }
+}
