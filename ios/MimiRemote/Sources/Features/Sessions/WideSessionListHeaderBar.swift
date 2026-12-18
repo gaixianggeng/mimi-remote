@@ -309,7 +309,7 @@ struct AdaptiveRuntimeFilterControl: View {
     }
 }
 
-/// 宽屏 iPad 统一顶栏：作用域标题（含工作区图标）+ 自适应助手分段栏 + 搜索 + 顶栏玻璃 `+ 新会话` + `···` 菜单。
+/// 宽屏 iPad 统一顶栏：工作区、助手筛选、搜索、新建和更多菜单。
 struct WideSessionListHeaderBar<MoreMenu: View>: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -344,7 +344,7 @@ struct WideSessionListHeaderBar<MoreMenu: View>: View {
                 .frame(minWidth: 128, idealWidth: 156, maxWidth: 184)
                 .layoutPriority(1.5)
 
-            newSessionPill
+            newSessionButton
                 .layoutPriority(2)
 
             moreMenu()
@@ -446,44 +446,28 @@ struct WideSessionListHeaderBar<MoreMenu: View>: View {
     }
 
     @ViewBuilder
-    private var newSessionPill: some View {
+    private var newSessionButton: some View {
         if let newSessionPresentationNamespace, #available(iOS 26.0, *) {
-            newSessionPillButton(source: .sessionsToolbar(hasNamespace: true))
+            newSessionButton(source: .sessionsToolbar(hasNamespace: true))
                 .matchedTransitionSource(
                     id: NewSessionPresentationSource.sessionsToolbarNewSession.transitionSourceID,
                     in: newSessionPresentationNamespace
                 )
         } else {
-            newSessionPillButton(source: .sessionsToolbar(hasNamespace: false))
+            newSessionButton(source: .sessionsToolbar(hasNamespace: false))
         }
     }
 
-    private func newSessionPillButton(source: NewSessionPresentationSource?) -> some View {
+    private func newSessionButton(source: NewSessionPresentationSource?) -> some View {
         Button {
             onNewSession(source)
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(L10n.text("ui.new_session_3da224c4"))
-                    .font(themeStore.uiFont(size: 13.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(tokens.primaryText)
-            .padding(.horizontal, 13)
-            .frame(height: 34)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(tokens.selectionFill)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(tokens.primaryText.opacity(colorScheme == .dark ? 0.18 : 0.12), lineWidth: 1)
-            )
-            .contentShape(Capsule())
+            WorkbenchChromeIcon(systemName: "plus")
+                .foregroundStyle(tokens.primaryText)
+                .workbenchChromeCircle(tokens: tokens)
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize()
         .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
         .accessibilityIdentifier("sessions.newSession")
     }

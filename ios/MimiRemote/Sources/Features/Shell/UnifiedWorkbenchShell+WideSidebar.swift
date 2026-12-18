@@ -452,11 +452,11 @@ extension UnifiedWorkbenchShell {
                         }
                     }
 
-                    // 3. 跨项目「最近」快捷会话
+                    // 3. 跨项目「最近会话」快捷列表
                     if !buckets.recentRows.isEmpty {
                         wideSidebarHairline(tokens: tokens)
 
-                        Text(SessionSidebarSectionKind.recent.localizedTitle)
+                        Text(L10n.text("ui.recent_conversations"))
                             .font(themeStore.uiFont(size: 12, weight: .semibold))
                             .foregroundStyle(tokens.tertiaryText)
                             .padding(.horizontal, 8)

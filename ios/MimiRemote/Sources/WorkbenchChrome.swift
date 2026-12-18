@@ -1640,8 +1640,7 @@ extension View {
 /// 设置页和工作台侧栏共用的额度窗口模型。集中选择规则后，两个入口不会因为
 /// 服务端 primary / secondary 槽位变化而展示不同的三个圆环。
 struct CombinedUsageItem: Identifiable {
-    /// Codex 用低饱和墨蓝，Claude 两个窗口用陶土色深浅，Gemini 两个窗口用玉青色深浅，与梅子紫热力图和暖白底同温。
-    /// 深色外观整体提亮一档，否则墨蓝和玉青会沉进 #1F1F1F 的卡片底。
+    /// 长窗口沿用顶栏助手的色系，短窗口单独配色，便于在小尺寸圆环上区分。
     private struct Palette {
         let codex: Color
         let claudeLong: Color
@@ -1651,19 +1650,19 @@ struct CombinedUsageItem: Identifiable {
     }
 
     private static let lightPalette = Palette(
-        codex: Color(red: 62.0 / 255.0, green: 92.0 / 255.0, blue: 128.0 / 255.0),
-        claudeLong: Color(red: 200.0 / 255.0, green: 100.0 / 255.0, blue: 63.0 / 255.0),
-        claudeShort: Color(red: 232.0 / 255.0, green: 165.0 / 255.0, blue: 135.0 / 255.0),
-        geminiLong: Color(red: 58.0 / 255.0, green: 134.0 / 255.0, blue: 112.0 / 255.0),
-        geminiShort: Color(red: 126.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0)
+        codex: Color(red: 59.0 / 255.0, green: 112.0 / 255.0, blue: 224.0 / 255.0),
+        claudeLong: Color(red: 214.0 / 255.0, green: 126.0 / 255.0, blue: 50.0 / 255.0),
+        claudeShort: Color(red: 238.0 / 255.0, green: 174.0 / 255.0, blue: 110.0 / 255.0),
+        geminiLong: Color(red: 222.0 / 255.0, green: 96.0 / 255.0, blue: 78.0 / 255.0),
+        geminiShort: Color(red: 132.0 / 255.0, green: 108.0 / 255.0, blue: 230.0 / 255.0)
     )
 
     private static let darkPalette = Palette(
-        codex: Color(red: 143.0 / 255.0, green: 169.0 / 255.0, blue: 200.0 / 255.0),
-        claudeLong: Color(red: 224.0 / 255.0, green: 135.0 / 255.0, blue: 106.0 / 255.0),
-        claudeShort: Color(red: 242.0 / 255.0, green: 192.0 / 255.0, blue: 168.0 / 255.0),
-        geminiLong: Color(red: 112.0 / 255.0, green: 188.0 / 255.0, blue: 165.0 / 255.0),
-        geminiShort: Color(red: 164.0 / 255.0, green: 214.0 / 255.0, blue: 198.0 / 255.0)
+        codex: Color(red: 132.0 / 255.0, green: 168.0 / 255.0, blue: 255.0 / 255.0),
+        claudeLong: Color(red: 235.0 / 255.0, green: 168.0 / 255.0, blue: 102.0 / 255.0),
+        claudeShort: Color(red: 245.0 / 255.0, green: 204.0 / 255.0, blue: 152.0 / 255.0),
+        geminiLong: Color(red: 242.0 / 255.0, green: 136.0 / 255.0, blue: 114.0 / 255.0),
+        geminiShort: Color(red: 172.0 / 255.0, green: 152.0 / 255.0, blue: 250.0 / 255.0)
     )
 
     let runtimeProvider: String
@@ -1826,10 +1825,13 @@ struct CombinedUsageRingsGraphic: View {
         ZStack {
             ForEach(0..<ringCount, id: \.self) { index in
                 let ringDiameter = diameter - CGFloat(index) * ringStep
+                let trackColor: Color = index < items.count
+                    ? items[index].tint.opacity(colorScheme == .dark ? 0.22 : 0.16)
+                    : tokens.tertiaryText.opacity(0.18)
 
                 ZStack {
                     Circle()
-                        .stroke(tokens.tertiaryText.opacity(0.18), lineWidth: lineWidth)
+                        .stroke(trackColor, lineWidth: lineWidth)
 
                     if index < items.count,
                        let progress = items[index].window.remainingProgress {

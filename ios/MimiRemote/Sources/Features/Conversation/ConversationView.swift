@@ -73,6 +73,12 @@ struct ConversationView: View {
                 safeAreaInsets: proxy.safeAreaInsets
             )
             let composerWidth = min(layout.composerAvailableWidth, layout.composerMaxWidth)
+            let composerBottomPadding = phoneKeyboardVisible.map { visible in
+                PhoneComposerPresentation.dockBottomPadding(
+                    bottomSafeAreaInset: proxy.safeAreaInsets.bottom,
+                    isKeyboardVisible: visible
+                )
+            } ?? layout.composerBottomPadding
             let hasTopStatusStrip = hasStatusNotice(model) || notificationOfferSession != nil
             // 将详情容器扣除顶部状态条后的实测可用高度传给输入区，由输入区再扣除自身实测高度计算审批卡限高。
             let phoneAvailableDetailHeight: CGFloat? = phoneKeyboardVisible == nil
@@ -152,7 +158,7 @@ struct ConversationView: View {
                 }
                 .padding(.horizontal, layout.composerHorizontalInset)
                 .padding(.top, layout.composerTopPadding)
-                .padding(.bottom, phoneKeyboardVisible.map { $0 ? 6 : 8 } ?? layout.composerBottomPadding)
+                .padding(.bottom, composerBottomPadding)
                 .background {
                     composerReadabilityBackdrop(tokens: tokens)
                 }

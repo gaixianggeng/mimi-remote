@@ -420,6 +420,18 @@ enum PhoneComposerPresentation {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
     }
 
+    /// 右滑返回时输入框和列表搜索框同时可见；只有收起键盘后才能借用底部安全区。
+    static func dockBottomPadding(
+        bottomSafeAreaInset: CGFloat,
+        isKeyboardVisible: Bool
+    ) -> CGFloat {
+        guard !isKeyboardVisible else { return 6 }
+        return CompactBottomDockMetrics.resolvedBottomPadding(
+            bottomSafeAreaInset: bottomSafeAreaInset,
+            isSearchFocused: false
+        )
+    }
+
     static func showsSingleLine(
         keyboardVisible: Bool?, isEditing: Bool, isComposing: Bool, draft: ComposerState,
         requiresAttention: Bool = false

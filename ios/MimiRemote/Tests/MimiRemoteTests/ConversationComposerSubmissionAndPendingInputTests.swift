@@ -224,12 +224,26 @@ extension ConversationDataFlowTests {
     }
 
     func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
-        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 56)
-        XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 56)
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 48)
+        XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 48)
         XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
             keyboardVisible: false, isEditing: false, isComposing: false,
             draft: ComposerState(), requiresAttention: true
         ))
+    }
+
+    func testPhoneComposerAlignsWithSearchBarUntilKeyboardAppears() {
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), CompactBottomDockMetrics.controlSize)
+        for (inset, margin): (CGFloat, CGFloat) in [(0, 8), (20, 21), (34, 21), (65, 73)] {
+            let padding = PhoneComposerPresentation.dockBottomPadding(
+                bottomSafeAreaInset: inset, isKeyboardVisible: false
+            )
+            XCTAssertEqual(inset + padding, margin)
+        }
+        XCTAssertEqual(
+            PhoneComposerPresentation.dockBottomPadding(bottomSafeAreaInset: 320, isKeyboardVisible: true),
+            6
+        )
     }
 
     func testPhoneComposerShowsSingleLineOnlyWhenIdleAndKeyboardIsHidden() {

@@ -32016,12 +32016,11 @@
     },
     "ui.recent_conversations": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "extractionState": "stale",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "recent conversations"
+            "value": "Recent Sessions"
           }
         },
         "zh-Hans": {
