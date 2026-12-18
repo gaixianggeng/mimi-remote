@@ -223,14 +223,14 @@ class AppleProofTests(unittest.TestCase):
         self.deltas[f"{BASE}..{MERGE}"] = b"scripts/ci-apple-proof.py\0"
         self.expect("studio", diagnostic="Apple CI: refreshed-pr-match\n")
 
-    def test_snapshot_baselines_and_full_harness_need_hosted_full_only(self):
+    def test_snapshot_baselines_and_full_harness_can_reuse_studio_full(self):
         self.statuses.append(dict(self.status, context="Studio Apple / full",
                                   description=proof.description(BASE, HEAD, TREE, "full")))
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
             for path in (b"ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                          b"scripts/ios-test-inventory.py", b"scripts/test-ios-full-suite.sh"):
                 self.deltas = {revision: path + b"\0"}
-                self.expect(lane="full")
+                self.expect("studio", "full")
                 self.expect("studio", "ios")
 
     def test_non_merge_reversed_parents_and_tree_mismatch(self):

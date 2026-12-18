@@ -87,9 +87,6 @@ def plan(base, head):
     ).splitlines())
     if scope["ios_full"] == "true" and scope["ios"] != "true":
         raise ValueError("Full tests require iOS checks")
-    paths = subprocess.check_output(
-        ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"]
-    ).decode().split("\0")
     jobs = []
     if scope["darwin_go"] == "true":
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
@@ -99,11 +96,7 @@ def plan(base, head):
                     if job[0] != "core" or scope["ios_full"] != "true")
     if scope["macos"] == "true":
         jobs.append(("mac", 900, "bash scripts/test-development-cache.sh\nbash scripts/test-macos-app.sh"))
-    hosted_full = match_full(paths, [
-        "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
-        "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
-    ])
-    if not hosted_full and scope["ios_full"] == "true":
+    if scope["ios_full"] == "true":
         jobs.append(("full", 4500,
                      'dir="$RUNNER_TEMP/ios-full-suite"\n'
                      'bash scripts/test-ios-full-suite.sh --result-dir "$dir"\n'

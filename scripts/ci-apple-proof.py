@@ -47,20 +47,9 @@ def api(commit, resource):
 
 
 def changes_policy(base, head, commit, lane=None):
-    # Check both the proposed delta and the actual merge, including removed paths.
-    for revision in (f"{base}...{head}", f"{base}..{commit}"):
-        paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                    "--ignore-submodules=none", "--name-only", "-z", revision, "--")
-        for path in paths.lower().split(b"\0"):
-            if lane == "full" and (
-                path in (b"scripts/test-ios-full-suite.sh", b"scripts/ios-test-inventory.py")
-                or path.startswith(b"ios/mimiremote/tests/mimiremotetests/__snapshots__/")
-            ):
-                # Baseline changes require the hosted renderer and its archived results.
-                return True
-            # CI verification changes are checked by the verifier loaded from base main.
-            # Studio runs the trusted controller and worker; the worker still refuses
-            # a candidate that replaces the launch scripts.
+    # GitHub loads this verifier from base main. Snapshot baselines are compared
+    # on Studio with the pinned Xcode 27.3 toolchain. The trusted worker still
+    # refuses a candidate that replaces the launch scripts.
     return False
 
 

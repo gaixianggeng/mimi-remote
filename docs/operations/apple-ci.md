@@ -114,8 +114,9 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 
 [Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 GitHub 验证和正式发布仍走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
 Studio 对已有快照只读比对，不重录。改动快照基线、完整测试入口或测试清点脚本时，
-完整 XCTest 保留在托管 macOS 26 上运行并归档，其余符合条件的任务仍可复用。
-Studio 发现差异时不发布成功证据。需要重录时使用托管完整 XCTest 生成的失败快照。
+Studio 仍用固定的 Xcode 27.3 和 iOS 26.2 跑完整 XCTest，通过后发布 `Studio Apple / full`。
+Studio 发现差异时不发布成功证据，也不在 Studio 上重录。
+需要重录时，仍用托管完整 XCTest 的 `--record-failed-snapshots` 生成失败快照。
 
 停用预验证只需停止使用 `--publish`。对尚未开 PR 的同一提交，需重验时先在相同上下文撤销
 成功状态或提交新版本。已启动的 workflow 不会自动撤销，等待最新检查实际通过再合并。

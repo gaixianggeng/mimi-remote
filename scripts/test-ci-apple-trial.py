@@ -61,7 +61,7 @@ class AppleTrialTests(unittest.TestCase):
         for path in ("ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                      "scripts/ios-test-inventory.py", "scripts/test-ios-full-suite.sh"):
             self.assertEqual(simulate("true", "false", "false", path),
-                             ["preflight", "localization", "image"])
+                             ["preflight", "localization", "image", "full"])
         self.assertEqual(simulate("false", "false", "false", "scripts/testdata/linux-tailcat/foo"), ["tailcat"])
         with self.assertRaises(ValueError):
             simulate("false", "false", "false", "config/ios-tests/nightly-classes.txt")
