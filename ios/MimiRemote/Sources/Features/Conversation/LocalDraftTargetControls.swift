@@ -194,6 +194,50 @@ struct LocalDraftRuntimeCheckState: Equatable {
         observedAvailability: [:],
         allEnabledRuntimesObserved: false
     )
+
+    @MainActor
+    static func resolve(
+        request: NewSessionRuntimeCheckRequest?,
+        completedCheck: (request: NewSessionRuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?,
+        sessionStore: SessionStore,
+        enabledRuntimesRawValue: String
+    ) -> Self {
+        guard let request, request.canCheck else {
+            return .idle
+        }
+        guard let completedCheck, completedCheck.request == request else {
+            return Self(
+                isChecking: true,
+                didFailCheck: false,
+                observedAvailability: [:],
+                allEnabledRuntimesObserved: false
+            )
+        }
+        switch completedCheck.result {
+        case .checked(let observation):
+            let observed = sessionStore.runtimeAvailability(since: observation)
+            let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
+            let allObserved = LocalDraftRuntimeAvailability.allEnabledRuntimesObserved(
+                observedAvailability: observed,
+                enabledRuntimes: enabled
+            )
+            return Self(
+                isChecking: false,
+                didFailCheck: !allObserved,
+                observedAvailability: observed,
+                allEnabledRuntimesObserved: allObserved
+            )
+        case .failed:
+            return Self(
+                isChecking: false,
+                didFailCheck: true,
+                observedAvailability: [:],
+                allEnabledRuntimesObserved: false
+            )
+        case .cancelledOrStale:
+            return .idle
+        }
+    }
 }
 
 /// 仅观察 `AppStore` 与连接闸门相关的状态变化，让不注入 `@EnvironmentObject AppStore` 的预览/快照同样安全运行。

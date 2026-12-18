@@ -223,41 +223,12 @@ struct ConversationView: View {
     private func resolvedLocalDraftRuntimeCheckState(
         for request: NewSessionRuntimeCheckRequest?
     ) -> LocalDraftRuntimeCheckState {
-        guard let request, request.canCheck else {
-            return .idle
-        }
-        guard let check = draftRuntimeCheck, check.request == request else {
-            return LocalDraftRuntimeCheckState(
-                isChecking: true,
-                didFailCheck: false,
-                observedAvailability: [:],
-                allEnabledRuntimesObserved: false
-            )
-        }
-        switch check.result {
-        case .checked(let observation):
-            let observed = sessionStore.runtimeAvailability(since: observation)
-            let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
-            let allObserved = LocalDraftRuntimeAvailability.allEnabledRuntimesObserved(
-                observedAvailability: observed,
-                enabledRuntimes: enabled
-            )
-            return LocalDraftRuntimeCheckState(
-                isChecking: false,
-                didFailCheck: !allObserved,
-                observedAvailability: observed,
-                allEnabledRuntimesObserved: allObserved
-            )
-        case .failed:
-            return LocalDraftRuntimeCheckState(
-                isChecking: false,
-                didFailCheck: true,
-                observedAvailability: [:],
-                allEnabledRuntimesObserved: false
-            )
-        case .cancelledOrStale:
-            return .idle
-        }
+        LocalDraftRuntimeCheckState.resolve(
+            request: request,
+            completedCheck: draftRuntimeCheck,
+            sessionStore: sessionStore,
+            enabledRuntimesRawValue: enabledRuntimesRawValue
+        )
     }
 
     private func checkDraftRuntimeAvailability(_ request: NewSessionRuntimeCheckRequest?) async {
@@ -274,9 +245,7 @@ struct ConversationView: View {
         )
         guard !Task.isCancelled, request == draftRuntimeCheckTaskID else { return }
         switch result {
-        case .cancelledOrStale:
-            break
-        case .failed, .checked:
+        case .cancelledOrStale, .failed, .checked:
             draftRuntimeCheck = (request, result)
         }
     }

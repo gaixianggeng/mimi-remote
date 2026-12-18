@@ -108,6 +108,15 @@ enum CompactSingleCanvasPolicy {
         isCodexSingleRuntime && hasOpenAllSessionsAction && !isCompactSingleCanvasEmbedded
     }
 
+    /// 仅当紧凑导航顶部压入会话详情时才冻结外层整块画布；
+    /// 停留在 `.all` 态时仅由 `WorkspaceRootView` 冻结项目页，避免误将第 0 页「全部」列表自身冻结。
+    static func isOuterCanvasCovered(
+        usesCompactNavigation: Bool,
+        visibleSessionID: SessionID?
+    ) -> Bool {
+        usesCompactNavigation && visibleSessionID != nil
+    }
+
     /// 紧凑单画布无电脑空态按当前画布模式保留语义与既有无障碍标识。
     static func unpairedEmptyStateContext(
         compactCanvasMode: CompactCanvasMode?
@@ -193,6 +202,51 @@ struct CompactWorkspaceAllChip: View {
         .accessibilityValue(showsAttentionDot ? L10n.text("ui.needs_you") : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("workspace.strip.all")
+    }
+}
+
+/// 紧凑单画布顶部固定「全部」胶囊宿主：直接根据当前实时 `currentWorkspaceID` 与 `sessionStore.sessions`
+/// 计算跨项目待处理红点，避免依赖外层非发布 `WorkspaceBrowseSelectionBox` 导致横滑切页后红点滞后。
+struct CompactWorkspaceAllChipHost: View {
+    @EnvironmentObject private var appStore: AppStore
+    @EnvironmentObject private var sessionStore: SessionStore
+
+    let mode: CompactCanvasMode
+    let isSelected: Bool
+    let isGlobalSearchOverrideActive: Bool
+    let currentWorkspaceID: String?
+    let explicitHasCrossProjectAttention: Bool?
+    var transitionSlot: WorkspaceChipTransitionSlot? = nil
+    let tokens: ThemeTokens
+    let action: () -> Void
+
+    private var hasCrossProjectAttention: Bool {
+        if let explicitHasCrossProjectAttention {
+            return explicitHasCrossProjectAttention
+        }
+        return CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+            mode: mode,
+            hasNoConfiguredHost: appStore.hasNoConfiguredHost,
+            currentWorkspaceID: currentWorkspaceID,
+            sessions: sessionStore.sessions,
+            isListable: sessionStore.isListableSession(_:),
+            now: sessionStore.sessionListNow(),
+            members: appStore.memberIndex.groups
+        )
+    }
+
+    var body: some View {
+        CompactWorkspaceAllChip(
+            isSelected: isSelected,
+            showsAttentionDot: CompactSingleCanvasPolicy.showsAllChipAttentionDot(
+                mode: mode,
+                hasCrossProjectAttention: hasCrossProjectAttention,
+                isGlobalSearchOverrideActive: isGlobalSearchOverrideActive
+            ),
+            transitionSlot: transitionSlot,
+            tokens: tokens,
+            action: action
+        )
     }
 }
 

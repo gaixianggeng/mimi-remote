@@ -75,7 +75,7 @@ struct WorkspaceRootView: View {
     private let onWorkspaceSelectionChange: ((String?) -> Void)?
     private let preferredRuntime: WorkspaceSessionRuntimeChoice
     private let compactCanvasMode: Binding<CompactCanvasMode>?
-    private let hasCrossProjectAttention: Bool
+    private let hasCrossProjectAttention: Bool?
     private let compactAllSessionsOverlay: (() -> AnyView)?
 
     @State private var selectedWorkspaceID: String?
@@ -127,7 +127,7 @@ struct WorkspaceRootView: View {
         onCatalogRefreshEvent: ((UUID, Bool) -> Void)? = nil,
         currentDate: @escaping () -> Date = Date.init,
         compactCanvasMode: Binding<CompactCanvasMode>? = nil,
-        hasCrossProjectAttention: Bool = false,
+        hasCrossProjectAttention: Bool? = nil,
         compactAllSessionsOverlay: (() -> AnyView)? = nil
     ) {
         self.onStartSession = onStartSession
@@ -183,7 +183,7 @@ struct WorkspaceRootView: View {
         onCatalogRefreshEvent: ((UUID, Bool) -> Void)? = nil,
         currentDate: @escaping () -> Date = Date.init,
         compactCanvasMode: Binding<CompactCanvasMode>? = nil,
-        hasCrossProjectAttention: Bool = false,
+        hasCrossProjectAttention: Bool? = nil,
         compactAllSessionsOverlay: (() -> AnyView)? = nil
     ) {
         self.init(
@@ -945,13 +945,12 @@ struct WorkspaceRootView: View {
 
         return HStack(spacing: hasCompactTabBar ? WorkspaceStripLayout.compactControlSpacing : 8) {
             if let compactCanvasMode {
-                CompactWorkspaceAllChip(
+                CompactWorkspaceAllChipHost(
+                    mode: compactCanvasMode.wrappedValue,
                     isSelected: isCompactAllSelected,
-                    showsAttentionDot: CompactSingleCanvasPolicy.showsAllChipAttentionDot(
-                        mode: compactCanvasMode.wrappedValue,
-                        hasCrossProjectAttention: hasCrossProjectAttention,
-                        isGlobalSearchOverrideActive: isCompactGlobalSearchOverrideActive
-                    ),
+                    isGlobalSearchOverrideActive: isCompactGlobalSearchOverrideActive,
+                    currentWorkspaceID: effectiveSelectedWorkspaceID,
+                    explicitHasCrossProjectAttention: hasCrossProjectAttention,
                     transitionSlot: includesCompactAllPage ? pagerTransitionState.slot(for: 0) : nil,
                     tokens: tokens,
                     action: selectCompactAllCanvas

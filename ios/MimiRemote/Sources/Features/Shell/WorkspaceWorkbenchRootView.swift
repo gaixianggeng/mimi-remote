@@ -153,7 +153,7 @@ struct WorkspaceWorkbenchRootView: View {
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
     let browseSelection: WorkspaceBrowseSelectionBox
     var compactCanvasMode: Binding<CompactCanvasMode>? = nil
-    var hasCrossProjectAttention: Bool = false
+    var hasCrossProjectAttention: Bool? = nil
     var compactAllSessionsOverlay: (() -> AnyView)? = nil
 
     var body: some View {

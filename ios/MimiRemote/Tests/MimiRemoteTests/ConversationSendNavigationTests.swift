@@ -1260,6 +1260,44 @@ extension ConversationDataFlowTests {
             NewSessionSheet.runtimeTitle(for: .claude)
         )
     }
+
+    @MainActor
+    func testLocalDraftRuntimeCheckStateSettlesToIdleWhenCancelledOrStale() {
+        let appStore = makeConfiguredDraftAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+
+        let request = NewSessionRuntimeCheckRequest(
+            sessionStore: store,
+            retryCount: 0,
+            requiresOpenedWorkspace: false,
+            requiresConnectedHost: true
+        )
+        XCTAssertTrue(request.canCheck)
+
+        let checkingState = LocalDraftRuntimeCheckState.resolve(
+            request: request,
+            completedCheck: nil,
+            sessionStore: store,
+            enabledRuntimesRawValue: WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+        )
+        XCTAssertTrue(checkingState.isChecking)
+
+        let cancelledState = LocalDraftRuntimeCheckState.resolve(
+            request: request,
+            completedCheck: (request: request, result: .cancelledOrStale),
+            sessionStore: store,
+            enabledRuntimesRawValue: WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+        )
+        XCTAssertEqual(cancelledState, LocalDraftRuntimeCheckState.idle)
+        XCTAssertFalse(cancelledState.isChecking)
+        XCTAssertFalse(cancelledState.didFailCheck)
+    }
 }
 
 @MainActor

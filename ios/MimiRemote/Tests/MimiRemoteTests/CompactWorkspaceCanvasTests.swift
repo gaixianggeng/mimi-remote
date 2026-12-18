@@ -440,6 +440,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         final class KeepAliveProbe: ObservableObject {
             @Published var mode: CompactCanvasMode = .all
             @Published var hasCrossProjectAttention = false
+            @Published var visibleSessionID: SessionID? = nil
             var overlayMountCount = 0
             var overlayTapCount = 0
             var latestOverlayCovered: Bool?
@@ -494,6 +495,13 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                     compactAllSessionsOverlay: {
                         AnyView(KeepAliveOverlayStub(probe: probe))
                     }
+                )
+                .environment(
+                    \.workspaceSessionRowsCovered,
+                    CompactSingleCanvasPolicy.isOuterCanvasCovered(
+                        usesCompactNavigation: true,
+                        visibleSessionID: probe.visibleSessionID
+                    )
                 )
                 .environment(\.compactSingleCanvasBridge, bridge)
                 .environment(\.workbenchHasCompactTabBar, true)
@@ -609,6 +617,113 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         XCTAssertTrue(returnedToAll, "点回「全部」应恢复独立保活全库层")
         XCTAssertEqual(probe.overlayMountCount, 1, "切回「全部」不得销毁重建全库层")
         XCTAssertEqual(probe.overlayTokenHistory.count, 1)
+
+        // 5. 详情页压盖整块画布时，第 0 页「全部」列表才应进入冻结态；退回后恢复活跃。
+        probe.visibleSessionID = "session-detail-1"
+        let frozenByDetail = await waitUntil(timeout: .seconds(3)) {
+            testWindow.layout()
+            return probe.latestOverlayCovered == true
+        }
+        XCTAssertTrue(frozenByDetail, "压入会话详情时应冻结第 0 页全库层")
+
+        probe.visibleSessionID = nil
+        let unfrozenAfterDetailPop = await waitUntil(timeout: .seconds(3)) {
+            testWindow.layout()
+            return probe.latestOverlayCovered == false
+        }
+        XCTAssertTrue(unfrozenAfterDetailPop, "返回「全部」根画布时应立即解除全库层冻结")
+    }
+
+    @MainActor
+    func testCompactSingleCanvasLiveCrossProjectAttentionDotUpdatesOnWorkspaceSwitch() async throws {
+        let (appStore, sessionStore, _) = makePairedStores(
+            projectCount: 2,
+            openedWorkspaces: true,
+            firstProjectStatus: .failed
+        )
+        try await sessionStore.refreshWorkspaceCatalog()
+        await sessionStore.refreshSessions(forProjectID: "proj-0", showLoading: false)
+
+        final class ModeBox: ObservableObject {
+            @Published var mode: CompactCanvasMode = .workspace
+        }
+
+        struct LiveAttentionHost: View {
+            @ObservedObject var modeBox: ModeBox
+            let bridge: CompactSingleCanvasBridge
+            @State private var browseScope: WorkspaceSessionBrowseScope = .all
+            @State private var browseSelection = WorkspaceBrowseSelectionBox()
+
+            var body: some View {
+                WorkspaceWorkbenchRootView(
+                    usesCompactNavigation: true,
+                    bottomContentMargin: 24,
+                    onConnectComputer: {},
+                    onOpenSession: { _ in },
+                    browseScope: $browseScope,
+                    preferredRuntime: .codex,
+                    browseSelection: browseSelection,
+                    compactCanvasMode: $modeBox.mode,
+                    compactAllSessionsOverlay: { AnyView(Color.clear) }
+                )
+                .environment(\.compactSingleCanvasBridge, bridge)
+                .environment(\.workbenchHasCompactTabBar, true)
+                .environment(\.workbenchHasBottomTabBar, false)
+                .environment(\.compactWorkspaceWidth, 390)
+                .environment(\.workspaceOpenAllSessions, {})
+            }
+        }
+
+        let modeBox = ModeBox()
+        let bridge = CompactSingleCanvasBridge()
+        let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "LiveAttention.\(UUID().uuidString)")!)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: UserDefaults(suiteName: "LiveAttentionAppear.\(UUID().uuidString)")!)
+        let rootView = LiveAttentionHost(modeBox: modeBox, bridge: bridge)
+            .environmentObject(appStore)
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+            .environmentObject(appearanceStore)
+
+        let testWindow = makePhoneWindow(rootView: rootView)
+        defer { testWindow.tearDown() }
+
+        // 停在 proj-0（待处理会话就在当前项目）：「全部」胶囊不亮红点。
+        let onProj0WithoutDot = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+                  let proj0 = self.findAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window) else {
+                return false
+            }
+            return proj0.accessibilityTraits.contains(.selected)
+                && (allChip.accessibilityValue ?? "").isEmpty
+        }
+        XCTAssertTrue(onProj0WithoutDot, "待处理会话在当前项目 proj-0 时，「全部」胶囊不应亮跨项目红点")
+
+        // 切到 proj-1（外层父状态未变更）：「全部」胶囊应实时亮起跨项目待处理红点。
+        XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-1", in: testWindow.window))
+        let onProj1WithDot = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+                  let proj1 = self.findAccessibilityElement(identifier: "workspace.card.proj-1", in: testWindow.window) else {
+                return false
+            }
+            return proj1.accessibilityTraits.contains(.selected)
+                && allChip.accessibilityValue == L10n.text("ui.needs_you")
+        }
+        XCTAssertTrue(onProj1WithDot, "切到 proj-1 后，「全部」胶囊应立即感知 proj-0 的待处理会话并亮起红点")
+
+        // 切回 proj-0：红点立即熄灭。
+        XCTAssertTrue(activateAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window))
+        let backOnProj0NoDot = await waitUntil(timeout: .seconds(4)) {
+            testWindow.layout()
+            guard let allChip = self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window),
+                  let proj0 = self.findAccessibilityElement(identifier: "workspace.card.proj-0", in: testWindow.window) else {
+                return false
+            }
+            return proj0.accessibilityTraits.contains(.selected)
+                && (allChip.accessibilityValue ?? "").isEmpty
+        }
+        XCTAssertTrue(backOnProj0NoDot, "切回 proj-0 后跨项目待处理红点应立即熄灭")
     }
 
     // MARK: - 无电脑 / 忘记最后一台电脑兜底空态
@@ -851,7 +966,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
     private func makePairedStores(
         projectCount: Int,
         openedWorkspaces: Bool,
-        includeCrossProjectSession: Bool = false
+        includeCrossProjectSession: Bool = false,
+        firstProjectStatus: SessionStatus = .completed
     ) -> (AppStore, SessionStore, MockSessionStoreClient) {
         let suite = "CompactWorkspaceCanvasTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -875,7 +991,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                     project: project.name,
                     dir: project.path,
                     title: "Session 0",
-                    status: SessionStatus.completed.rawValue,
+                    status: firstProjectStatus.rawValue,
                     source: "codex",
                     runtimeProvider: "codex",
                     resumeID: "sess-0",

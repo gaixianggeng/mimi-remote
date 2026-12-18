@@ -68,7 +68,6 @@ extension UnifiedWorkbenchShell {
             layout: layout,
             bottomContentMargin: bottomContentMargin,
             compactCanvasMode: compactCanvasModeBinding(layout: layout),
-            hasCrossProjectAttention: compactHasCrossProjectAttention,
             compactAllSessionsOverlay: {
                 AnyView(
                     sessionList(
@@ -115,25 +114,6 @@ extension UnifiedWorkbenchShell {
         _ = sessionStore.beginCompactDraftSession(
             preferredProjectID: preferredProjectID,
             preferredRuntimeProvider: preferredRuntimeProvider
-        )
-    }
-
-    var compactHasCrossProjectAttention: Bool {
-        let currentWorkspaceID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
-            current: rememberedWorkspaceID,
-            retainedCurrent: nil,
-            remembered: rememberedWorkspaceID,
-            activeProjectID: sessionStore.selectedProjectID,
-            projectIDs: sessionStore.sidebarProjects.map(\.id)
-        )
-        return CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
-            mode: navigationState.compactCanvasMode,
-            hasNoConfiguredHost: appStore.hasNoConfiguredHost,
-            currentWorkspaceID: currentWorkspaceID,
-            sessions: sessionStore.sessions,
-            isListable: sessionStore.isListableSession(_:),
-            now: sessionStore.sessionListNow(),
-            members: appStore.memberIndex.groups
         )
     }
 

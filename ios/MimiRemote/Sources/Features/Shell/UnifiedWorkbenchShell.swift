@@ -1277,12 +1277,14 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil,
         compactCanvasMode: Binding<CompactCanvasMode>? = nil,
-        hasCrossProjectAttention: Bool = false,
+        hasCrossProjectAttention: Bool? = nil,
         compactAllSessionsOverlay: (() -> AnyView)? = nil
     ) -> some View {
-        let isWorkspaceCovered = layout.usesCompactNavigation && (
-            navigationState.visibleSessionID(usesCompactNavigation: true) != nil
-                || compactCanvasMode?.wrappedValue == .all
+        // 仅在会话详情压盖整块画布时标记外层遮盖；停留在 `.all` 态时由 `WorkspaceRootView`
+        // 单独冻结项目页，绝不能经此环境键把第 0 页「全部」列表自身也冻住。
+        let isWorkspaceCovered = CompactSingleCanvasPolicy.isOuterCanvasCovered(
+            usesCompactNavigation: layout.usesCompactNavigation,
+            visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: true)
         )
         return WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
