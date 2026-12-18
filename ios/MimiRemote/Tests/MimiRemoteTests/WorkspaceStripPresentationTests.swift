@@ -1618,10 +1618,12 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testCodexDirectoryScopeLinkOpensUnfilteredSessions() async throws {
+    func testWidePadSidebarSwitchesDirectoryScopeWithoutChangingRuntimePreferences() async throws {
         let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        appStore.connectionStatus = .connected("fixture")
         try await sessionStore.refreshWorkspaceCatalog()
         await sessionStore.refreshAppServerModelOptions()
+        await sessionStore.refreshSessionLibraryIndex()
         let suite = "WorkspaceDirectoryScopeTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1630,7 +1632,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
         defaults.set(false, forKey: browseDefaultKey)
         var route = WorkbenchRestorationRoute.workspaces
-        // 宽屏 iPad 保持「仅显示当前目录 · 查看全部会话」入口；紧凑单画布已由顶部固定「全部」承担。
+        // 宽屏 iPad 通过统一侧栏切换工作区范围，右侧始终使用同一份会话列表。
         let root = makeWorkbenchShell(
             appStore: appStore, sessionStore: sessionStore, defaults: defaults,
             route: Binding(get: { route }, set: { route = $0 }),
@@ -1651,22 +1653,47 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
-        let buttonID = "workspace.viewAllSessions"
-        let showsScopeLink = await waitUntil(timeout: .seconds(4)) {
+        let allID = "sidebar.sessions"
+        let directoryID = "sidebar.workspace.proj-1"
+        let firstSessionID = "sessions.row.sess-0"
+        let secondSessionID = "sessions.row.sess-1"
+        let showsAllSessions = await waitUntil(timeout: .seconds(4)) {
             window.frame = CGRect(origin: .zero, size: size)
             host.view.frame = window.bounds
             window.layoutIfNeeded()
-            return self.findAccessibilityElement(identifier: buttonID, in: window) != nil
+            return self.findAccessibilityElement(identifier: allID, in: window)?.accessibilityTraits.contains(.selected) == true
+                && self.findAccessibilityElement(identifier: directoryID, in: window) != nil
+                && self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
+                && self.findAccessibilityElement(identifier: secondSessionID, in: window) != nil
         }
-        XCTAssertTrue(showsScopeLink)
-        XCTAssertNotNil(findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: window))
-        sessionStore.sessionSearchQuery = "previous session filter"
-        XCTAssertTrue(activateAccessibilityElement(identifier: buttonID, in: window))
-        let clearedFilters = await waitUntil(timeout: .seconds(4)) {
+        XCTAssertTrue(showsAllSessions)
+        // proj-1 没有会话，选择它必须隐藏另一个项目的两条记录。
+        XCTAssertTrue(activateAccessibilityElement(identifier: directoryID, in: window))
+        let showsDirectoryScope = await waitUntil(timeout: .seconds(4)) {
             window.layoutIfNeeded()
-            return route == .sessions && sessionStore.sessionSearchQuery.isEmpty
+            return route == .sessions
+                && self.findAccessibilityElement(identifier: directoryID, in: window)?.accessibilityTraits.contains(.selected) == true
+                && self.findAccessibilityElement(identifier: "sessions.empty.noMatches", in: window) != nil
         }
-        XCTAssertTrue(clearedFilters)
+        XCTAssertTrue(showsDirectoryScope)
+        // 目录范围与搜索相互独立，切换到「全部」保留查询，仅解除目录筛选。
+        sessionStore.sessionSearchQuery = "Session Row 0"
+        XCTAssertTrue(activateAccessibilityElement(identifier: allID, in: window))
+        let showsFilteredAllSessions = await waitUntil(timeout: .seconds(4)) {
+            window.layoutIfNeeded()
+            return self.findAccessibilityElement(identifier: allID, in: window)?.accessibilityTraits.contains(.selected) == true
+                && sessionStore.sessionSearchQuery == "Session Row 0"
+                && self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
+                && self.findAccessibilityElement(identifier: secondSessionID, in: window) == nil
+        }
+        XCTAssertTrue(showsFilteredAllSessions)
+        sessionStore.sessionSearchQuery = ""
+        let showsUnfilteredAllSessions = await waitUntil(timeout: .seconds(4)) {
+            window.layoutIfNeeded()
+            return self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
+                && self.findAccessibilityElement(identifier: secondSessionID, in: window) != nil
+        }
+        XCTAssertTrue(showsUnfilteredAllSessions)
         XCTAssertEqual(defaults.string(forKey: preferenceKey), WorkspaceSessionRuntimeChoice.codex.rawValue)
         XCTAssertEqual(defaults.object(forKey: browseDefaultKey) as? Bool, false)
     }
@@ -1708,7 +1735,8 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                 host.view.frame = window.bounds
                 window.layoutIfNeeded()
                 guard self.findAccessibilityElement(identifier: "sidebar.devices", in: window) != nil,
-                      self.findAccessibilityElement(identifier: "workspace.toolbar.openDirectory", in: window) != nil
+                      self.findAccessibilityElement(identifier: "sidebar.openWorkspace", in: window) != nil,
+                      self.findAccessibilityElement(identifier: "sidebar.sessions", in: window) != nil
                 else { return false }
                 let menu = self.findAccessibilityElement(identifier: "hostSwitcher.sidebar.menu", in: window)
                 return (menu != nil) == expectsMenu

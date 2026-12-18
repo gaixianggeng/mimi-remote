@@ -534,7 +534,7 @@ final class DeviceTabNavigationTests: XCTestCase {
             "settings.defaultSendMethod",
         ] {
             XCTAssertNotNil(
-                accessibilityFrame(forIdentifier: id, in: host.view),
+                accessibilityFrame(forIdentifier: id, in: window),
                 "半高「我的」弹窗应暴露 \(id)"
             )
         }
@@ -573,6 +573,15 @@ final class DeviceTabNavigationTests: XCTestCase {
                     return view.convert(view.bounds, to: root)
                 }
                 return root.convert(object.accessibilityFrame, from: nil)
+            }
+            // 原生 inline 导航栏的关闭钮可能由 UIBarButtonItem 承载，
+            // 它并不一定作为独立 UIView 出现在 SwiftUI 的无障碍子树里。
+            if let bar = object as? UINavigationBar,
+               bar.window != nil, !bar.isHidden, bar.alpha > 0.01, !bar.bounds.isEmpty,
+               let items = bar.topItem?.rightBarButtonItems {
+                for item in items {
+                    if let found = search(item) { return found }
+                }
             }
             if let elements = object.accessibilityElements {
                 for element in elements {
