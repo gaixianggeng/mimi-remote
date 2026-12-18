@@ -8,6 +8,10 @@ enum CompactBottomDockMetrics {
     static let interItemSpacing: CGFloat = 10
     static let topPadding: CGFloat = 8
     static let bottomPadding: CGFloat = 8
+    static let keyboardBottomPadding: CGFloat = 8
+    static let minimumBottomScreenMargin: CGFloat = 21
+    static let maxSafeAreaBorrow: CGFloat = 13
+    static let safeAreaBorrowThreshold: CGFloat = 64
     static let meIconSize: CGFloat = 20
     static let plusIconSize: CGFloat = 22
     static let warningDotSize: CGFloat = 8
@@ -16,6 +20,22 @@ enum CompactBottomDockMetrics {
     /// 供 `workbenchBottomChromeClearance` 环境值使用，确保列表末行能完整滚到三段浮栏上方。
     static func bottomChromeClearance(bottomSafeAreaInset: CGFloat) -> CGFloat {
         max(bottomSafeAreaInset, 16) + dockClearanceExtra
+    }
+
+    /// 紧凑单画布底部浮栏在安全区上方的实际底边距：
+    /// - 常规 Face ID / 灵动岛安全区（如 34pt）适度借用上沿，将浮栏底边沉至距物理屏底约 21pt（距 Home Indicator 约 8pt），
+    ///   贴合 iOS 26/27 原生 Liquid Glass 浮栏高度，避免整体悬空偏高；
+    /// - 搜索聚焦弹出键盘、无底部安全区或存在较大底部遮挡（> 64pt）时保持完整 8pt 正间距。
+    static func resolvedBottomPadding(
+        bottomSafeAreaInset: CGFloat,
+        isSearchFocused: Bool
+    ) -> CGFloat {
+        guard !isSearchFocused else { return keyboardBottomPadding }
+        guard bottomSafeAreaInset > 0, bottomSafeAreaInset <= safeAreaBorrowThreshold else {
+            return bottomPadding
+        }
+        let targetPadding = minimumBottomScreenMargin - bottomSafeAreaInset
+        return max(-maxSafeAreaBorrow, min(bottomPadding, targetPadding))
     }
 }
 
@@ -111,12 +131,18 @@ struct CompactBottomDockBar: View {
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldGlyphSize: CGFloat = 14
     @FocusState private var isSearchFieldFocused: Bool
 
-    let mode: CompactCanvasMode
+    /// 显式模式仅用于单测直接构造；正式壳层传 `nil`，由 `@Observable` 的 `bridge.activeCanvasMode` 细粒度驱动。
+    var mode: CompactCanvasMode? = nil
     let tokens: ThemeTokens
     let bridge: CompactSingleCanvasBridge
+    var bottomSafeAreaInset: CGFloat = 0
     let onOpenMe: () -> Void
     let onOpenDevicesForReconnect: () -> Void
     let onCreateDraftSession: () -> Void
+
+    private var effectiveMode: CompactCanvasMode {
+        mode ?? bridge.activeCanvasMode
+    }
 
     private var showsMeWarningDot: Bool {
         CompactDockMeAttentionPolicy.showsWarningDot(
@@ -140,7 +166,13 @@ struct CompactBottomDockBar: View {
         dockRowContainer
             .padding(.horizontal, CompactBottomDockMetrics.horizontalPadding)
             .padding(.top, CompactBottomDockMetrics.topPadding)
-            .padding(.bottom, CompactBottomDockMetrics.bottomPadding)
+            .padding(
+                .bottom,
+                CompactBottomDockMetrics.resolvedBottomPadding(
+                    bottomSafeAreaInset: bottomSafeAreaInset,
+                    isSearchFocused: bridge.isSearchFocused
+                )
+            )
             .animation(dockAnimation, value: bridge.isSearchFocused)
             .onChange(of: isSearchFieldFocused) { _, focused in
                 if bridge.isSearchFocused != focused {
@@ -243,9 +275,10 @@ struct CompactBottomDockBar: View {
     }
 
     private var searchCapsule: some View {
-        let placeholder = CompactDockLayoutPolicy.searchPlaceholder(mode: mode)
+        let currentMode = effectiveMode
+        let placeholder = CompactDockLayoutPolicy.searchPlaceholder(mode: currentMode)
         let showsFilter = CompactDockLayoutPolicy.showsFilterMenu(
-            mode: mode,
+            mode: currentMode,
             isSearchFocused: bridge.isSearchFocused
         )
 

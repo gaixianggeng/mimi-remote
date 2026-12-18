@@ -632,6 +632,26 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         XCTAssertFalse(hasAccessibilityIdentifier("compact.topBar.devices", in: host.view))
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 0), 88)
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 34), 106)
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
+            -13
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 20, isSearchFocused: false),
+            1
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 0, isSearchFocused: false),
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: true),
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 300, isSearchFocused: false),
+            8
+        )
         XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 25), 10)
         XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 15), 5)
         XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 0), 0)

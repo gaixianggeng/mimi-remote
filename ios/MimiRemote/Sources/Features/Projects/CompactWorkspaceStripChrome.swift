@@ -147,65 +147,130 @@ enum CompactSingleCanvasPolicy {
     }
 }
 
-/// 紧凑单画布项目条左侧固定的「全部」胶囊：
-/// - 通过专属 `WorkspaceChipTransitionSlot`（第 0 页槽位）随横滑 1:1 平滑渐变玻璃高光；
-/// - 停留在单项目且存在跨项目待处理会话时在标签右上角叠加轻量警告微点（不引发胶囊跳宽）。
+/// 紧凑单画布顶部胶囊条第 0 位的「全部」芯片：
+/// - 与 `WorkspaceProjectChip` 共用完全一致的 44pt 胶囊结构、28pt MeeGo 图标底板、1:1 名称展开/收起曲线与玻璃材质；
+/// - 停留在单项目且存在跨项目待处理会话时在图标右上角叠加轻量警告微点，无论展开或收起成圆形都清晰可见。
 struct CompactWorkspaceAllChip: View {
     @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let isSelected: Bool
     let showsAttentionDot: Bool
+    var restingNameDisclosure: CGFloat = 0
     var transitionSlot: WorkspaceChipTransitionSlot? = nil
     let tokens: ThemeTokens
     let action: () -> Void
 
+    @State private var measuredNameWidth: CGFloat = 0
+
     var body: some View {
-        let selectionProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+        let progress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
             reduceMotion: reduceMotion,
             slotProgress: transitionSlot?.selectionProgress,
             isSelected: isSelected
         )
-        let surfaceMode = WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: selectionProgress)
+        let resolvedNameWidth = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: measuredNameWidth,
+            restingNameDisclosure: restingNameDisclosure,
+            selectionProgress: progress
+        )
+        let restingNameOpacity = min(1, restingNameDisclosure * 1.6)
+        let nameOpacity = restingNameOpacity + (1 - restingNameOpacity) * progress
+        let surfaceMode = WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: progress)
+        let title = L10n.text("ui.workspace_runtime_all")
 
         Button(action: action) {
-            Text(L10n.text("ui.workspace_runtime_all"))
-                .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                .foregroundStyle(selectionProgress >= 0.5 ? tokens.primaryText : tokens.secondaryText)
-                .lineLimit(1)
-                .overlay(alignment: .topTrailing) {
-                    if showsAttentionDot {
-                        Circle()
-                            .fill(tokens.warning)
-                            .frame(
-                                width: CompactSingleCanvasPolicy.attentionDotSize,
-                                height: CompactSingleCanvasPolicy.attentionDotSize
-                            )
-                            .offset(x: 6, y: -3)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(minWidth: WorkspaceStripLayout.chipHeight, minHeight: WorkspaceStripLayout.chipHeight)
-                .frame(height: WorkspaceStripLayout.chipHeight)
-                .contentShape(Capsule())
-                .modifier(
-                    WorkspaceProjectChipSurfaceModifier(
-                        surfaceMode: surfaceMode,
-                        tintLevel: selectionProgress,
-                        tokens: tokens
+            HStack(spacing: 0) {
+                iconTile
+
+                Text(title)
+                    .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                    .foregroundStyle(
+                        tokens.secondaryText.mix(
+                            with: tokens.primaryText,
+                            by: Double(progress)
+                        )
                     )
+                    .lineLimit(1)
+                    .padding(.leading, 8)
+                    .fixedSize()
+                    .frame(width: resolvedNameWidth, alignment: .leading)
+                    .clipped()
+                    .opacity(Double(nameOpacity))
+                    .background {
+                        Text(title)
+                            .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.leading, 8)
+                            .hidden()
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.width
+                            } action: { width in
+                                guard width > 0, measuredNameWidth != width else { return }
+                                measuredNameWidth = width
+                            }
+                    }
+            }
+            .padding(.horizontal, 8 + 4 * progress)
+            .frame(height: WorkspaceStripLayout.chipHeight)
+            .contentShape(Capsule())
+            .modifier(
+                WorkspaceProjectChipSurfaceModifier(
+                    surfaceMode: surfaceMode,
+                    tintLevel: Double(progress),
+                    tokens: tokens
                 )
+            )
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.workspace_runtime_all"))
+        .accessibilityLabel(title)
         .accessibilityValue(showsAttentionDot ? L10n.text("ui.needs_you") : "")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("workspace.strip.all")
     }
+
+    private var iconTile: some View {
+        Image(systemName: "square.grid.2x2.fill")
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(tokens.accent)
+            .frame(
+                width: WorkspaceStripLayout.chipIconSize,
+                height: WorkspaceStripLayout.chipIconSize
+            )
+            .background(
+                tokens.accent.opacity(colorScheme == .dark ? 0.24 : 0.14),
+                in: WorkspaceIconMeeGoShape()
+            )
+            .overlay {
+                WorkspaceIconMeeGoShape()
+                    .stroke(
+                        tokens.border.opacity(colorScheme == .dark ? 0.72 : 0.42),
+                        lineWidth: 0.75
+                    )
+            }
+            .overlay(alignment: .topTrailing) {
+                if showsAttentionDot {
+                    Circle()
+                        .fill(tokens.warning)
+                        .frame(
+                            width: CompactSingleCanvasPolicy.attentionDotSize,
+                            height: CompactSingleCanvasPolicy.attentionDotSize
+                        )
+                        .overlay {
+                            Circle()
+                                .stroke(tokens.workbenchCanvasBackground, lineWidth: 1.25)
+                        }
+                        .offset(x: 3, y: -3)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityHidden(true)
+    }
 }
 
-/// 紧凑单画布顶部固定「全部」胶囊宿主：直接根据当前实时 `currentWorkspaceID` 与 `sessionStore.sessions`
+/// 紧凑单画布顶部「全部」芯片宿主：直接根据当前实时 `currentWorkspaceID` 与 `sessionStore.sessions`
 /// 计算跨项目待处理红点，避免依赖外层非发布 `WorkspaceBrowseSelectionBox` 导致横滑切页后红点滞后。
 struct CompactWorkspaceAllChipHost: View {
     @EnvironmentObject private var appStore: AppStore
@@ -216,6 +281,7 @@ struct CompactWorkspaceAllChipHost: View {
     let isGlobalSearchOverrideActive: Bool
     let currentWorkspaceID: String?
     let explicitHasCrossProjectAttention: Bool?
+    var restingNameDisclosure: CGFloat = 0
     var transitionSlot: WorkspaceChipTransitionSlot? = nil
     let tokens: ThemeTokens
     let action: () -> Void
@@ -243,26 +309,11 @@ struct CompactWorkspaceAllChipHost: View {
                 hasCrossProjectAttention: hasCrossProjectAttention,
                 isGlobalSearchOverrideActive: isGlobalSearchOverrideActive
             ),
+            restingNameDisclosure: restingNameDisclosure,
             transitionSlot: transitionSlot,
             tokens: tokens,
             action: action
         )
-    }
-}
-
-/// 固定「全部」胶囊与可横向滚动项目胶囊之间的 1px 细竖分隔线。
-struct CompactWorkspaceStripDivider: View {
-    @Environment(\.displayScale) private var displayScale
-    let tokens: ThemeTokens
-
-    var body: some View {
-        Rectangle()
-            .fill(tokens.border.opacity(0.75))
-            .frame(
-                width: 1 / max(displayScale, 1),
-                height: CompactSingleCanvasPolicy.dividerHeight
-            )
-            .accessibilityHidden(true)
     }
 }
 
@@ -290,9 +341,9 @@ struct CompactWorkspaceStripTrailingFadeModifier: ViewModifier {
 }
 
 /// 紧凑单画布横向分页第 0 页（「全部」）宿主容器：
-/// - 直接挂载在 `projectPagerScrollView()` `LazyHStack` 的第 0 页，实现左右横滑与点胶囊 1:1 同源物理动画；
+/// - 直接挂载在 `projectPagerScrollView()` `LazyHStack` 的第 0 页，与项目页共享同一纯 SwiftUI 横滑与点胶囊物理动画；
 /// - 独立订阅 `CompactAllPageVisibilitySlot`（仅进出视口边界时单次翻转），项目 1..N 横滑期间零失效、完全冻结；
-/// - 挂载 `CompactPagerLeadingSwipeBridge` 协同左→右行滑动与右→左分页切换；
+/// - 嵌入态已取消行右滑快捷方式（操作统一收拢在长按预览菜单），彻底去除 UIKit 手势仲裁；
 /// - 用 `.accessibilityElement(children: .contain)` 隔离外层 `workspace.browser` 标识符透传。
 struct CompactPagerAllPageHost: View {
     @Environment(\.workspaceSessionRowsCovered) private var externalRowsCovered
@@ -309,12 +360,6 @@ struct CompactPagerAllPageHost: View {
             .environment(\.sessionListRenderCovered, isFrozen)
             .environment(\.compactSearchOverridesAllWorkspaces, overridesAllOverlayFilters)
             .environment(\.compactSingleCanvasEmbedded, true)
-            .background {
-                CompactPagerLeadingSwipeBridge(isEnabled: true)
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
             .accessibilityElement(children: .contain)
             .accessibilityHidden(!isAllActive)
     }

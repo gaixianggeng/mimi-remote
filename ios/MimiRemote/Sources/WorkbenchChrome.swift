@@ -119,6 +119,9 @@ final class CompactSingleCanvasBridge {
     var isSearchFocused: Bool = false
     var refreshRequestToken: UUID? = nil
     var activeWorkspaceID: String? = nil
+    /// 当前紧凑单画布实际停留的根模式，由分页视图实时更新，供底栏筛选按钮与新建草稿细粒度订阅，
+    /// 避免每次「全部 ↔ 项目」切页都立刻触发外层 `UnifiedWorkbenchShell.body` 整树重绘。
+    var activeCanvasMode: CompactCanvasMode = .all
 
     var hasActiveAllSessionsFilters: Bool {
         statusFilterRawValue != "all" || workspaceFilterID != "all"

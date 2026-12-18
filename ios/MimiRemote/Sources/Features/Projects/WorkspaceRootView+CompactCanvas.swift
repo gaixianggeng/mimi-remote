@@ -10,8 +10,16 @@ extension WorkspaceRootView {
         compactCanvasMode != nil && compactAllSessionsOverlay != nil
     }
 
+    var effectiveCompactCanvasMode: CompactCanvasMode {
+        compactCanvasMode != nil ? localCompactCanvasMode : .workspace
+    }
+
     var isCompactAllMode: Bool {
-        compactCanvasMode?.wrappedValue == .all
+        compactCanvasMode != nil && localCompactCanvasMode == .all
+    }
+
+    var totalStripChipCount: Int {
+        sessionStore.sidebarProjects.count + (compactCanvasMode != nil ? 1 : 0)
     }
 
     var isCompactGlobalSearchOverrideActive: Bool {
@@ -61,7 +69,7 @@ extension WorkspaceRootView {
     var resolvedRestingNameDisclosure: CGFloat {
         WorkspaceStripLayout.restingNameDisclosure(
             viewportWidth: effectiveProjectStripViewportWidth(rawWidth: workspaceStripViewportWidth),
-            projectCount: sessionStore.sidebarProjects.count,
+            projectCount: totalStripChipCount,
             allowsCompactFewProjectDisclosure: isCompactSingleCanvas
         )
     }
@@ -194,7 +202,7 @@ extension WorkspaceRootView {
                         )
                         .environment(
                             \.workspaceSessionRowsCovered,
-                            externalWorkspaceRowsCovered || isCompactAllOverlayVisible
+                            externalWorkspaceRowsCovered
                         )
                         .refreshable {
                             await refreshWorkspaceContent(projectID: project.id)
@@ -251,6 +259,7 @@ extension WorkspaceRootView {
             case .idle:
                 interaction.isUserPaging = false
                 sessionStore.setWorkspaceHorizontalScrollActive(false)
+                flushPendingExternalCanvasMode()
             case .animating:
                 // 系统分页可能在手势后进入动画阶段；保留来源直到真正停止。
                 break
@@ -269,14 +278,49 @@ extension WorkspaceRootView {
         return motion.allowsSpatialMotion ? motion.animation : nil
     }
 
-    func selectCompactAllCanvas() {
-        guard let compactCanvasMode else { return }
-        if searchReturnWorkspaceID != nil {
-            searchReturnWorkspaceID = nil
-            compactCanvasMode.wrappedValue = .all
+    /// 更新本地紧凑画布模式并立刻同步到 `@Observable` 桥接盒（供底栏筛选按钮与新建按钮实时响应），
+    /// 同时在横滑/点选动画期间延迟写回外层 `compactCanvasMode` 绑定，避免动画第 1 帧整树重建 `UnifiedWorkbenchShell`。
+    func applyLocalCompactCanvasMode(
+        _ mode: CompactCanvasMode,
+        commitImmediately: Bool = false
+    ) {
+        if localCompactCanvasMode != mode {
+            localCompactCanvasMode = mode
+        }
+        if let bridge = compactSingleCanvasBridge, bridge.activeCanvasMode != mode {
+            bridge.activeCanvasMode = mode
+        }
+        guard compactCanvasMode != nil else { return }
+        if commitImmediately || workspaceSelectionAnimation == nil {
+            flushPendingExternalCanvasMode()
             return
         }
-        guard compactCanvasMode.wrappedValue != .all
+        pendingExternalCanvasModeTask?.cancel()
+        pendingExternalCanvasModeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            flushPendingExternalCanvasMode()
+        }
+    }
+
+    func flushPendingExternalCanvasMode() {
+        pendingExternalCanvasModeTask?.cancel()
+        pendingExternalCanvasModeTask = nil
+        guard let compactCanvasMode else { return }
+        let mode = localCompactCanvasMode
+        if compactCanvasMode.wrappedValue != mode {
+            compactCanvasMode.wrappedValue = mode
+        }
+    }
+
+    func selectCompactAllCanvas() {
+        guard compactCanvasMode != nil else { return }
+        if searchReturnWorkspaceID != nil {
+            searchReturnWorkspaceID = nil
+            applyLocalCompactCanvasMode(.all, commitImmediately: true)
+            return
+        }
+        guard localCompactCanvasMode != .all
                 || (includesCompactAllPage && compactPagerPositionID != CompactSingleCanvasPolicy.allPageID) else {
             return
         }
@@ -285,7 +329,7 @@ extension WorkspaceRootView {
         interaction.suppressedAnimationID = nil
         MimiHaptics.prepare(.snap)
         withAnimation(workspaceSelectionAnimation) {
-            compactCanvasMode.wrappedValue = .all
+            applyLocalCompactCanvasMode(.all)
             if includesCompactAllPage {
                 compactPagerPositionID = CompactSingleCanvasPolicy.allPageID
             }
@@ -315,7 +359,7 @@ extension WorkspaceRootView {
                 interaction.suppressedHapticID = id
             }
             withAnimation(workspaceSelectionAnimation) {
-                compactCanvasMode?.wrappedValue = .workspace
+                applyLocalCompactCanvasMode(.workspace)
                 if includesCompactAllPage {
                     compactPagerPositionID = id
                 }
@@ -335,7 +379,7 @@ extension WorkspaceRootView {
         }
         withAnimation(workspaceSelectionAnimation) {
             if switchesFromAllCanvas {
-                compactCanvasMode?.wrappedValue = .workspace
+                applyLocalCompactCanvasMode(.workspace)
             }
             selectedWorkspaceID = id
             if includesCompactAllPage {
@@ -349,11 +393,11 @@ extension WorkspaceRootView {
         if nextID == CompactSingleCanvasPolicy.allPageID {
             let isExplicitAllSelection = interaction.pendingHapticID == CompactSingleCanvasPolicy.allPageID
             let isUserDrivenAllTransition = interaction.isUserPaging || isExplicitAllSelection
-            if searchReturnWorkspaceID == nil, compactCanvasMode?.wrappedValue != .all {
+            if searchReturnWorkspaceID == nil, localCompactCanvasMode != .all {
                 // 首帧 LazyHStack 在 x=0 布局时系统会回写第 0 页 ID；若当前应处于 `.workspace` 且非用户主动滑动/点击，
                 // 绝不把外部 `.workspace` 路由误改写为 `.all`。
                 guard isUserDrivenAllTransition else { return }
-                compactCanvasMode?.wrappedValue = .all
+                applyLocalCompactCanvasMode(.all)
             }
             // 滑到或点回第 0 页「全部」：取消上一项目在途刷新，绝不触发任何工作区 RPC 或 Git 探测。
             swipeFetchGateController.handleSelectionChange(
@@ -372,8 +416,8 @@ extension WorkspaceRootView {
             if isCompactGlobalSearchActive || searchReturnWorkspaceID != nil {
                 exitCompactGlobalSearchIfNeeded()
             }
-            if compactCanvasMode?.wrappedValue != .workspace {
-                compactCanvasMode?.wrappedValue = .workspace
+            if localCompactCanvasMode != .workspace {
+                applyLocalCompactCanvasMode(.workspace)
             }
             handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: nextID)
             return
@@ -382,8 +426,8 @@ extension WorkspaceRootView {
         if isCompactGlobalSearchActive || searchReturnWorkspaceID != nil {
             exitCompactGlobalSearchIfNeeded()
         }
-        if compactCanvasMode?.wrappedValue != .workspace {
-            compactCanvasMode?.wrappedValue = .workspace
+        if localCompactCanvasMode != .workspace {
+            applyLocalCompactCanvasMode(.workspace)
         }
         if selectedWorkspaceID != nextProjectID {
             selectedWorkspaceID = nextProjectID
@@ -408,6 +452,14 @@ extension WorkspaceRootView {
     }
 
     func syncCompactPagerToExternalMode(_ nextMode: CompactCanvasMode) {
+        if localCompactCanvasMode != nextMode {
+            pendingExternalCanvasModeTask?.cancel()
+            pendingExternalCanvasModeTask = nil
+            localCompactCanvasMode = nextMode
+        }
+        if let bridge = compactSingleCanvasBridge, bridge.activeCanvasMode != nextMode {
+            bridge.activeCanvasMode = nextMode
+        }
         guard !isCompactGlobalSearchOverrideActive else { return }
         let targetID: String
         switch nextMode {
@@ -441,7 +493,7 @@ extension WorkspaceRootView {
         guard isCompactGlobalSearchActive != isActive else { return }
         isCompactGlobalSearchActive = isActive
         if isActive {
-            guard compactCanvasMode?.wrappedValue == .workspace else {
+            guard localCompactCanvasMode == .workspace else {
                 searchReturnWorkspaceID = nil
                 return
             }

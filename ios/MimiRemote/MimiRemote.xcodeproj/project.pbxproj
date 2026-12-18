@@ -656,7 +656,6 @@
 		DAB589733CF6881574D0A45C /* TailcatMimiRelayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2E8D5A7D2FA497CBB750ABE /* TailcatMimiRelayTests.swift */; };
 		DAF89EB953E1D2438E4AF4E9 /* ConversationMessageDeliveryReconciler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCBCEEF3A7D3D84A709984E8 /* ConversationMessageDeliveryReconciler.swift */; };
 		DB58B65E9E0190A7CF71FC57 /* HarnessMemberReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 128297A1D2137BF42D666A20 /* HarnessMemberReaderTests.swift */; };
-		DBC5BCB06067868AFE7DFAC0 /* CompactPagerLeadingSwipeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D92AD2CA54CC61FBA7A993 /* CompactPagerLeadingSwipeBridge.swift */; };
 		DC2F420929F4E30D3B6AC6DE /* ConnectionProfileModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C6C8F9B82DA43620543124E /* ConnectionProfileModels.swift */; };
 		DCA69858AE8460ED28C1F969 /* FirstConnectionGuideViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA24FBE8C5130B0C22607A45 /* FirstConnectionGuideViews.swift */; };
 		DD650812886F88DB19E09581 /* NotificationRoutingGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8635B22B5C31FBE8A72768A2 /* NotificationRoutingGateTests.swift */; };
@@ -1120,7 +1119,6 @@
 		62EF5C12067114B2EBC4FE68 /* testSessionLibraryDensityAndAccessibilityLayouts.ipad-pro-1366-dark-contrast.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "testSessionLibraryDensityAndAccessibilityLayouts.ipad-pro-1366-dark-contrast.png"; sourceTree = "<group>"; };
 		631F9153EA8E12A1BB76BE0A /* HarnessSessionWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessSessionWebSocketClient.swift; sourceTree = "<group>"; };
 		631FFD5B7BC3D08E7E40A362 /* CodexAppServerBufferedEventReplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexAppServerBufferedEventReplay.swift; sourceTree = "<group>"; };
-		63D92AD2CA54CC61FBA7A993 /* CompactPagerLeadingSwipeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompactPagerLeadingSwipeBridge.swift; sourceTree = "<group>"; };
 		63E91A3B76FCCF8A9F43DC25 /* CompactWorkspaceCanvasTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompactWorkspaceCanvasTests.swift; sourceTree = "<group>"; };
 		640F92290AC3DAED201E1CD0 /* ProjectSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSidebarView.swift; sourceTree = "<group>"; };
 		64DC35FAFF3D8C5F20ACA3D8 /* ComposerPromptSuggestion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerPromptSuggestion.swift; sourceTree = "<group>"; };
@@ -1586,7 +1584,6 @@
 		07334FBA823A35EA493A64E6 /* Projects */ = {
 			isa = PBXGroup;
 			children = (
-				63D92AD2CA54CC61FBA7A993 /* CompactPagerLeadingSwipeBridge.swift */,
 				579506BFBAB9AF85AD616127 /* CompactWorkspaceStripChrome.swift */,
 				3D48AD441D66A5A465D5EE24 /* OpenWorkspaceSheet.swift */,
 				640F92290AC3DAED201E1CD0 /* ProjectSidebarView.swift */,
@@ -3502,7 +3499,6 @@
 				A132B44C3E051C5E1698FB5D /* CompactBottomDockBar.swift in Sources */,
 				C4012E1883E6FFBBD0A6D913 /* CompactMeHeroCard.swift in Sources */,
 				BA8CA5E825A1E211ACE49533 /* CompactMeSheetContainer.swift in Sources */,
-				DBC5BCB06067868AFE7DFAC0 /* CompactPagerLeadingSwipeBridge.swift in Sources */,
 				40E8EC1AC0C4A3C1D15E4526 /* CompactWorkspaceStripChrome.swift in Sources */,
 				68866953DD2F089F41188EAA /* ComposerAttachmentActions.swift in Sources */,
 				E4C5AB826686611C3468FAB8 /* ComposerAttachmentViews.swift in Sources */,

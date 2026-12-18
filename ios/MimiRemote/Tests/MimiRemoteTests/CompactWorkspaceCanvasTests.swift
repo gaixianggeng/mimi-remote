@@ -182,89 +182,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
     }
 
     @MainActor
-    func testCompactPagerLeadingSwipePolicyAndPageZeroTransitionSlots() {
-        // 方案 2 手势协同纯规则：仅第 0 页 + 前导水平拖动才让外层分页退让。
-        XCTAssertTrue(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: CGPoint(x: 16, y: 2),
-                velocity: .zero
-            ),
-            "第 0 页左→右滑应让外层分页退让给内层 List 置顶/已读手势"
-        )
-        XCTAssertFalse(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: CGPoint(x: -16, y: 2),
-                velocity: .zero
-            ),
-            "第 0 页右→左滑必须交给外层分页丝滑切到项目 1"
-        )
-        XCTAssertFalse(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: CGPoint(x: 4, y: 24),
-                velocity: .zero
-            ),
-            "垂直滚动不应触发外层水平退让"
-        )
-        XCTAssertFalse(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 390,
-                leadingInset: 0,
-                translation: CGPoint(x: 24, y: 0),
-                velocity: .zero
-            ),
-            "停在项目 1..N 时右滑直达「全部」绝不能被拦截"
-        )
-        XCTAssertTrue(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: .zero,
-                velocity: CGPoint(x: 240, y: 10)
-            ),
-            "首帧 translation 为 0 时应回退使用 velocity 判定前导方向"
-        )
-        XCTAssertTrue(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: CGPoint(x: -18, y: 1),
-                velocity: .zero,
-                isRTL: true
-            ),
-            "RTL 布局下前导方向镜像为负 X"
-        )
-        XCTAssertTrue(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 780,
-                leadingInset: 0,
-                trailingInset: 0,
-                contentWidth: 1170,
-                boundsWidth: 390,
-                translation: CGPoint(x: -18, y: 1),
-                velocity: .zero,
-                isRTL: true
-            ),
-            "RTL 带完整容器宽度时第 0 页位于最右 maxOffsetX，负 X 拖动应退让外层分页"
-        )
-        XCTAssertFalse(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                trailingInset: 0,
-                contentWidth: 1170,
-                boundsWidth: 390,
-                translation: CGPoint(x: -18, y: 1),
-                velocity: .zero,
-                isRTL: true
-            ),
-            "RTL 停在末尾项目页（x=0）时不应误把该页当成第 0 页退让外层分页"
-        )
+    func testCompactPageZeroTransitionSlotsAndDockAttentionPolicy() {
         XCTAssertTrue(
             CompactDockMeAttentionPolicy.showsWarningDot(
                 hasNoConfiguredHost: false,
@@ -288,15 +206,6 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
                 isMissingTailcatEndpoint: true
             ),
             "连接建立预热窗口内不因暂缺 Tailcat endpoint 提前误报警告微点"
-        )
-        XCTAssertFalse(
-            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
-                contentOffsetX: 0,
-                leadingInset: 0,
-                translation: CGPoint(x: 18, y: 1),
-                velocity: .zero,
-                isEnabled: false
-            )
         )
 
         // 第 0 页「全部」与项目 1..N 共享同一套 1:1 槽位空间，且项目间横滑不翻转 isPeeking。

@@ -55,6 +55,7 @@ struct WorkspaceRootView: View {
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
     @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.workspaceSessionRowsCovered) var externalWorkspaceRowsCovered
+    @Environment(\.compactSingleCanvasBridge) var compactSingleCanvasBridge
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
@@ -81,6 +82,10 @@ struct WorkspaceRootView: View {
     let compactAllSessionsOverlay: (() -> AnyView)?
 
     @State var selectedWorkspaceID: String?
+    /// 本地紧凑单画布根模式，驱动分页与顶部条实时状态；
+    /// 避免每次「全部 ↔ 项目」切页动画第 1 帧就写回外层 `compactCanvasMode` 导致 `UnifiedWorkbenchShell.body` 整树重建。
+    @State var localCompactCanvasMode: CompactCanvasMode
+    @State var pendingExternalCanvasModeTask: Task<Void, Never>?
     /// 紧凑单画布统一水平分页的真实当前页 ID（第 0 页为 `CompactSingleCanvasPolicy.allPageID`，
     /// 其余页为真实项目 ID 或空工作区兜底哨兵 ID），与 `selectedWorkspaceID` 解耦以防哨兵 ID 污染 RPC/预取/浏览选择。
     @State var compactPagerPositionID: String?
@@ -154,17 +159,19 @@ struct WorkspaceRootView: View {
         // 不会先渲染第一页再跳转；它不在目录中时由 synchronizeSelection 回落。
         let normalizedInitialWorkspaceID = CompactSingleCanvasPolicy.projectID(fromPagerSelection: initialWorkspaceID)
         let includesAllPage = compactCanvasMode != nil && compactAllSessionsOverlay != nil
+        let initialMode = compactCanvasMode?.wrappedValue ?? .workspace
         let initialPagerID: String?
         if includesAllPage {
-            initialPagerID = compactCanvasMode?.wrappedValue == .all
+            initialPagerID = initialMode == .all
                 ? CompactSingleCanvasPolicy.allPageID
                 : (normalizedInitialWorkspaceID ?? CompactSingleCanvasPolicy.emptyWorkspacePageID)
         } else {
             initialPagerID = normalizedInitialWorkspaceID
         }
         _selectedWorkspaceID = State(initialValue: normalizedInitialWorkspaceID)
+        _localCompactCanvasMode = State(initialValue: initialMode)
         _compactPagerPositionID = State(initialValue: initialPagerID)
-        let initialFetchID = (includesAllPage && compactCanvasMode?.wrappedValue == .all) ? nil : normalizedInitialWorkspaceID
+        let initialFetchID = (includesAllPage && initialMode == .all) ? nil : normalizedInitialWorkspaceID
         _fetchTargets = State(initialValue: WorkspaceFetchTargets(selected: initialFetchID))
         _swipeFetchGateController = State(
             initialValue: WorkspaceSwipeFetchGateController(initialWorkspaceID: initialFetchID)
@@ -358,7 +365,13 @@ struct WorkspaceRootView: View {
             guard includesCompactAllPage, let nextMode else { return }
             syncCompactPagerToExternalMode(nextMode)
         }
+        .onAppear {
+            if includesCompactAllPage, let bridge = compactSingleCanvasBridge, bridge.activeCanvasMode != localCompactCanvasMode {
+                bridge.activeCanvasMode = localCompactCanvasMode
+            }
+        }
         .onDisappear {
+            flushPendingExternalCanvasMode()
             interaction.isUserPaging = false
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionStore.setWorkspaceHorizontalScrollActive(false)
@@ -677,7 +690,12 @@ struct WorkspaceRootView: View {
     }
 
     private var workspaceStripTarget: WorkspaceStripPositioning.Target? {
-        guard !isCompactAllSelected else { return nil }
+        if includesCompactAllPage, isCompactAllSelected {
+            return WorkspaceStripPositioning.Target(
+                hostScope: appStore.activeHostScope,
+                workspaceID: CompactSingleCanvasPolicy.allPageID
+            )
+        }
         return effectiveSelectedWorkspaceID.map {
             WorkspaceStripPositioning.Target(hostScope: appStore.activeHostScope, workspaceID: $0)
         }
@@ -692,23 +710,6 @@ struct WorkspaceRootView: View {
             : (hasCompactTabBar ? WorkbenchPageLayout.compactPadding : stripContentPadding)
 
         return HStack(spacing: hasCompactTabBar ? WorkspaceStripLayout.compactControlSpacing : 8) {
-            if let compactCanvasMode {
-                CompactWorkspaceAllChipHost(
-                    mode: compactCanvasMode.wrappedValue,
-                    isSelected: isCompactAllSelected,
-                    isGlobalSearchOverrideActive: isCompactGlobalSearchOverrideActive,
-                    currentWorkspaceID: effectiveSelectedWorkspaceID,
-                    explicitHasCrossProjectAttention: hasCrossProjectAttention,
-                    transitionSlot: includesCompactAllPage ? pagerTransitionState.slot(for: 0) : nil,
-                    tokens: tokens,
-                    action: selectCompactAllCanvas
-                )
-                .fixedSize()
-
-                CompactWorkspaceStripDivider(tokens: tokens)
-                    .padding(.horizontal, 2)
-            }
-
             WorkspaceStripScrollReader(selection: { workspaceStripTarget }) { proxy, positioning in
                 // 收缩成头像是一种压缩手法：只有横向真的放不下时才该发生，
                 // 而且必须渐进——只有“全展开”和“只展开选中项”两档时，
@@ -737,25 +738,29 @@ struct WorkspaceRootView: View {
                     pagerTransitionState.update(
                         restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
                             viewportWidth: effectiveProjectStripViewportWidth(rawWidth: width),
-                            projectCount: sessionStore.sidebarProjects.count,
+                            projectCount: totalStripChipCount,
                             allowsCompactFewProjectDisclosure: isCompactSingleCanvas
                         )
                     )
                 }
                 .onChange(of: selectedWorkspaceID) { previousID, selectedID in
                     handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: selectedID)
-                    guard let selectedID else { return }
+                    guard !includesCompactAllPage, let selectedID else { return }
                     // 首次恢复选择直接定位，避免页面刚出现就自行滑动；后续切换与正文分页
                     // 共用同一个临界阻尼 token，快速反向点击或连续横滑时顶栏实时跟手联动。
                     withAnimation(previousID == nil ? nil : workspaceSelectionAnimation) {
                         proxy.scrollTo(selectedID, anchor: .center)
                     }
                 }
-                .onChange(of: compactCanvasMode?.wrappedValue) { previousMode, nextMode in
-                    guard previousMode == .all, nextMode == .workspace,
-                          let targetID = effectiveSelectedWorkspaceID else { return }
-                    withAnimation(workspaceSelectionAnimation) {
-                        proxy.scrollTo(targetID, anchor: .center)
+                .onChange(of: compactPagerPositionID) { previousID, nextID in
+                    guard includesCompactAllPage,
+                          let nextID,
+                          nextID != CompactSingleCanvasPolicy.emptyWorkspacePageID else { return }
+                    let animation = (previousID == nil || interaction.suppressedAnimationID == nextID)
+                        ? nil
+                        : workspaceSelectionAnimation
+                    withAnimation(animation) {
+                        proxy.scrollTo(nextID, anchor: .center)
                     }
                 }
             }
@@ -868,6 +873,30 @@ struct WorkspaceRootView: View {
         // 否则选中项展开时宽度动画会因为懒加载复用而跳变。
         return chipStripGlassContainer {
             HStack(spacing: WorkspaceStripLayout.chipSpacing) {
+                if compactCanvasMode != nil {
+                    CompactWorkspaceAllChipHost(
+                        mode: effectiveCompactCanvasMode,
+                        isSelected: isCompactAllSelected,
+                        isGlobalSearchOverrideActive: isCompactGlobalSearchOverrideActive,
+                        currentWorkspaceID: effectiveSelectedWorkspaceID,
+                        explicitHasCrossProjectAttention: hasCrossProjectAttention,
+                        restingNameDisclosure: restingNameDisclosure,
+                        transitionSlot: includesCompactAllPage ? pagerTransitionState.slot(for: 0) : nil,
+                        tokens: tokens,
+                        action: selectCompactAllCanvas
+                    )
+                    .background {
+                        if let selectedTarget, selectedTarget.workspaceID == CompactSingleCanvasPolicy.allPageID {
+                            WorkspaceStripChipVisibilityProbe { isVisible in
+                                guard workspaceStripTarget == selectedTarget else { return }
+                                positioning.recordVisibility(isVisible, for: selectedTarget)
+                            }
+                            .id(selectedTarget)
+                        }
+                    }
+                    .id(CompactSingleCanvasPolicy.allPageID)
+                }
+
                 if (catalogLoadState == .loading || sessionStore.isEstablishingConnection)
                     && projects.isEmpty {
                     WorkspaceStripPlaceholderChips(

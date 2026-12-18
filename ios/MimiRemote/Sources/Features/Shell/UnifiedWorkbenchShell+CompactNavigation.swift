@@ -18,7 +18,8 @@ extension UnifiedWorkbenchShell {
         return compactNavigationRoot(
             layout: layout,
             tokens: tokens,
-            bottomContentMargin: scrollBreathingMargin
+            bottomContentMargin: scrollBreathingMargin,
+            bottomSafeAreaInset: bottomSafeAreaInset
         )
         .environment(
             \.workspaceSessionFabInsets,
@@ -38,13 +39,15 @@ extension UnifiedWorkbenchShell {
     func compactNavigationRoot(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
-        bottomContentMargin: CGFloat
+        bottomContentMargin: CGFloat,
+        bottomSafeAreaInset: CGFloat
     ) -> some View {
         NavigationStack(path: compactSingleCanvasPathBinding(layout: layout)) {
             compactSingleCanvasRoot(
                 layout: layout,
                 tokens: tokens,
-                bottomContentMargin: bottomContentMargin
+                bottomContentMargin: bottomContentMargin,
+                bottomSafeAreaInset: bottomSafeAreaInset
             )
             .navigationDestination(for: AppDestination.self) { destination in
                 compactDestination(
@@ -60,7 +63,8 @@ extension UnifiedWorkbenchShell {
     func compactSingleCanvasRoot(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
-        bottomContentMargin: CGFloat
+        bottomContentMargin: CGFloat,
+        bottomSafeAreaInset: CGFloat
     ) -> some View {
         // 方案 B：彻底 1 层顶部——移除顶部「我的 / 设备」顶栏，单行项目条紧贴状态栏下方；
         // 「我的 / 搜索 / 新建 +」统一收到底部三段浮栏并经 `.safeAreaInset(edge: .bottom)` 天然避让键盘。
@@ -80,9 +84,9 @@ extension UnifiedWorkbenchShell {
         .environment(\.compactWorkspaceWidth, layout.containerWidth)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             CompactBottomDockBar(
-                mode: navigationState.compactCanvasMode,
                 tokens: tokens,
                 bridge: singleCanvasBridge,
+                bottomSafeAreaInset: bottomSafeAreaInset,
                 onOpenMe: { open(.me, layout: layout) },
                 onOpenDevicesForReconnect: { openConnectionSettings(layout: layout) },
                 onCreateDraftSession: { beginCompactDraftSessionFromDock() }
@@ -95,7 +99,7 @@ extension UnifiedWorkbenchShell {
     }
 
     func beginCompactDraftSessionFromDock() {
-        let mode = navigationState.compactCanvasMode
+        let mode = singleCanvasBridge.activeCanvasMode
         let preferredProjectID: String?
         let preferredRuntimeProvider: String?
         if mode == .workspace {
