@@ -102,7 +102,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 - 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
-- PR 自身修改 CI 校验逻辑时不接受 Studio 自证。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
+- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。其余 CI 校验改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 

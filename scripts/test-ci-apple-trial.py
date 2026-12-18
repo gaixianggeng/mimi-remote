@@ -26,7 +26,7 @@ class AppleTrialTests(unittest.TestCase):
         correct = " ".join((m, b, h))
         with patch.object(trial, "read", side_effect=[correct, "", ""]):
             trial.verify_checkout(m, b, h)
-        for data in [[" ".join((m, h, b))], [correct, " M changed"], [correct, "", "workflow"]]:
+        for data in [[" ".join((m, h, b))], [correct, " M changed"]]:
             with self.assertRaises(ValueError), patch.object(trial, "read", side_effect=data):
                 trial.verify_checkout(m, b, h)
 

@@ -58,11 +58,9 @@ def changes_policy(base, head, commit, lane=None):
             ):
                 # Baseline changes require the hosted renderer and its archived results.
                 return True
-            if (path in (b".github", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ci-main.py", b"scripts/test-ci-main.py", b"scripts/ci-ios-cache-keys.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh")
-                    or path.startswith((b".github/", b"scripts/ci-apple", b"scripts/test-ci-apple", b"scripts/studio"))):
-                return True
+            # CI verification changes are checked by the verifier loaded from base main.
+            # Studio runs the trusted controller and worker; the worker still refuses
+            # a candidate that replaces the launch scripts.
     return False
 
 

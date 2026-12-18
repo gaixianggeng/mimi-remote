@@ -33,10 +33,8 @@ def verify_checkout(merge, base, head):
         raise ValueError("Unexpected checkout or merge parents")
     if read("git", "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Dirty checkout")
-    if read("git", "diff", "--name-only", base, merge, "--", ".github", "scripts/ci-pr-scope.sh",
-            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/ci-ios-cache-keys.sh", "scripts/check-pr-gate.sh",
-            "scripts/ci-main.py", "scripts/test-ci-main.py", "scripts/ios-device-gui-handoff-macos.sh"):
-        raise ValueError("Workflow changes need separate review and hosted validation")
+    # Launch scripts are refused by the trusted worker when the candidate changes them.
+    # Other CI verification changes still run here; GitHub loads the verifier from base main.
 
 
 def workflow(name):

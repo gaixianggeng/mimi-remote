@@ -102,7 +102,7 @@ class AppleProofTests(unittest.TestCase):
         with patch.object(proof, "GO_TARGETS", "other"):
             self.expect("hosted", "linux_go")
         self.deltas[f"{BASE}...{HEAD}"] = b"scripts/ci-apple-go.sh\0"
-        self.expect("hosted", "linux_go")
+        self.expect("studio", "linux_go")
 
     def test_only_exact_latest_success(self):
         self.statuses = [{"context": "other"}, self.status]
@@ -217,12 +217,11 @@ class AppleProofTests(unittest.TestCase):
                 self.expect(diagnostic="Apple CI: merged-pr-query-error\n")
             refresh.assert_not_called()
 
-    def test_verified_event_cannot_bypass_protected_paths(self):
+    def test_ci_verification_changes_can_reuse_studio_status(self):
         self.env["GITHUB_ACTIONS"] = "true"
         self.stale_event()
         self.deltas[f"{BASE}..{MERGE}"] = b"scripts/ci-apple-proof.py\0"
-        self.expect(diagnostic="Apple CI: protected-path\n")
-        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
+        self.expect("studio", diagnostic="Apple CI: refreshed-pr-match\n")
 
     def test_snapshot_baselines_and_full_harness_need_hosted_full_only(self):
         self.statuses.append(dict(self.status, context="Studio Apple / full",
@@ -242,14 +241,13 @@ class AppleProofTests(unittest.TestCase):
         self.tree = BASE
         self.expect()
 
-    def test_protected_paths_in_either_delta(self):
+    def test_ci_verification_paths_in_either_delta_can_reuse_studio(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
             for path in (b".github/workflows/ios.yml", b"scripts/ci-apple-proof.py",
                          b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
                          b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py", b".GITHUB/action"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
-                self.expect()
-        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
+                self.expect("studio")
 
     def test_merged_push_and_unrelated_pr(self):
         self.push()
