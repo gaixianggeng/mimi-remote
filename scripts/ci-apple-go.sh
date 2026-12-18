@@ -37,8 +37,7 @@ test -z "$(git status --porcelain --untracked-files=all)"
 test "$(awk '$1=="go"{print $2}' go.mod)" = 1.25.0
 stage() { printf 'go-stage %s %s\n' "$1" "$SECONDS"; }
 stage format
-git ls-files -z -- '*.go' | xargs -0 gofmt -l >"$root/unformatted"
-test ! -s "$root/unformatted"
+bash ./scripts/ci-apple-go-format.sh
 go mod tidy
 git diff --exit-code --quiet -- go.mod go.sum
 test -z "$(git status --porcelain --untracked-files=all -- go.mod go.sum)"

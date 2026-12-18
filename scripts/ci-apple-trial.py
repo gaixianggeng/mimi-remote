@@ -34,7 +34,7 @@ def verify_checkout(merge, base, head):
     if read("git", "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Dirty checkout")
     if read("git", "diff", "--name-only", base, merge, "--", ".github", "scripts/ci-pr-scope.sh",
-            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/check-pr-gate.sh",
+            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/ci-ios-cache-keys.sh", "scripts/check-pr-gate.sh",
             "scripts/ci-main.py", "scripts/test-ci-main.py", "scripts/ios-device-gui-handoff-macos.sh"):
         raise ValueError("Workflow changes need separate review and hosted validation")
 
@@ -64,14 +64,21 @@ def match_full(paths, patterns):
     return False
 
 
-def ios_jobs():
+def ios_jobs(release=True):
     ios = workflow("ios-ci.yml")
-    core = "conversation-regressions"
+    preflight = extract_step(ios, "ios-preflight", "Run iOS preflight checks in parallel")
+    if release:
+        # Studio Nightly has no Linux static job. Keep these checks before signing.
+        static = [extract_step(ios, "ios-static", name) for name in (
+            "Check localization fixtures and App Store metadata",
+            "Check source size and test inventory outside PR Gate",
+        )]
+        preflight = "\n".join([*static, preflight])
     return [
-        ("preflight", 900, extract_step(ios, core, "Run iOS preflight checks in parallel")),
-        ("localization", 300, extract_step(ios, core, "Check iOS localization")),
-        ("core", 2100, 'bash scripts/test-conversation-regressions.sh --ios-only --result-dir "$RUNNER_TEMP/core"'),
-        ("image", 1500, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
+        ("preflight", 900, preflight),
+        ("localization", 300, extract_step(ios, "ios-preflight", "Check iOS localization")),
+        ("core", 2100, extract_step(ios, "conversation-regressions", "Run core regressions")),
+        ("image", 1800, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
             ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
     ]
 
@@ -80,8 +87,8 @@ def plan(base, head):
     scope = dict(line.split("=", 1) for line in read(
         "bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", head,
     ).splitlines())
-    full = workflow("ios-full-tests.yml")
-    trigger = full.get("on", full.get("true"))
+    if scope["ios_full"] == "true" and scope["ios"] != "true":
+        raise ValueError("Full tests require iOS checks")
     paths = subprocess.check_output(
         ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"]
     ).decode().split("\0")
@@ -89,15 +96,25 @@ def plan(base, head):
     if scope["darwin_go"] == "true":
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["ios"] == "true":
-        jobs.extend(ios_jobs())
+        # A separate ios_ui proof cannot replace a normal core run.
+        jobs.extend(job for job in ios_jobs(release=False)
+                    if job[0] != "core" or scope["ios_full"] != "true")
     if scope["macos"] == "true":
-        jobs.append(("mac", 900, "bash scripts/test-macos-app.sh"))
+        jobs.append(("mac", 900, "bash scripts/test-development-cache.sh\nbash scripts/test-macos-app.sh"))
     hosted_full = match_full(paths, [
         "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
         "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
     ])
-    if not hosted_full and match_full(paths, trigger["pull_request"]["paths"]):
-        jobs.append(("full", 4500, 'bash scripts/test-ios-full-suite.sh --result-dir "$RUNNER_TEMP/ios-full-suite"'))
+    if not hosted_full and scope["ios_full"] == "true":
+        jobs.append(("full", 4500,
+                     'dir="$RUNNER_TEMP/ios-full-suite"\n'
+                     'bash scripts/test-ios-full-suite.sh --result-dir "$dir"\n'
+                     'python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" --from-full'))
+    if scope["tailcat"] == "true":
+        jobs.append(("tailcat", 900,
+                     'cd experiments/tailcat\n'
+                     'go test -count=1 ./internal/privatefile\n'
+                     'CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/sidecar" ./cmd/mimi-tailcat-experiment'))
     if scope["go"] == "true":
         jobs.append(("linux", 900, "bash scripts/ci-apple-go.sh"))
     if not jobs:
@@ -155,7 +172,7 @@ def counts(out, name):
         "image": [out / "conversation-image-recovery.xcresult"],
         "full": [out / "ios-full-suite/full.xcresult"],
     }[name]
-    if len(paths) != (2 if name == "core" else 1):
+    if len(paths) != 1:
         raise ValueError("Missing XCTest result bundles")
     results = []
     for path in sorted(paths):
@@ -165,8 +182,8 @@ def counts(out, name):
         devices = data.get("devicesAndConfigurations", [])
         if not devices or any(d["device"]["osVersion"] != "26.2" for d in devices):
             raise ValueError("Unexpected XCTest runtime")
-        if name == "image" and (data["totalTestCount"] != 5 or data["passedTests"] != 5):
-            raise ValueError("Expected all five image UI tests")
+        if name == "image" and (data["totalTestCount"] != 8 or data["passedTests"] != 8):
+            raise ValueError("Expected all eight image and desktop queue UI tests")
         if data["passedTests"] < 1 or data["failedTests"] or data["result"] != "Passed":
             raise ValueError("Missing or failed XCTest results")
         results.append({k: data[k] for k in ("totalTestCount", "passedTests", "skippedTests", "failedTests")})

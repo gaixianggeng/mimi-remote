@@ -27,11 +27,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
         if: needs.go-route.outputs.route != 'studio'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -48,7 +48,7 @@ jobs:
 
       - name: Check formatting
         if: needs.go-route.outputs.route != 'studio'
-        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+        run: bash ./scripts/ci-apple-go-format.sh
 
       - name: Check module files
         if: needs.go-route.outputs.route != 'studio'
@@ -95,23 +95,18 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Check formatting
         if: needs.go-route.outputs.route != 'studio'
-        shell: pwsh
-        run: |
-          $files = git ls-files '*.go'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $unformatted = gofmt -l $files
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($unformatted) { throw "Unformatted Go files:`n$($unformatted -join "`n")" }
+        shell: bash
+        run: bash ./scripts/ci-apple-go-format.sh
 
       # 跨平台 JSON 契约一致性已由 Linux verify 的 check-mimi-protocol-contract.sh 覆盖，
       # 其 internal/httpapi 契约单测同样会由下方 Windows 全量 go test ./... -count=1 执行，不再重复跑一遍。

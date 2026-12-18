@@ -11,8 +11,8 @@ spec = importlib.util.spec_from_file_location("proof", Path(__file__).with_name(
 proof = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proof)
 
-# These are the workflows that previously listened for main pushes. Darwin Go
-# remains PR-only. The separate full-history safety scan is never deduplicated.
+# These are the workflows that previously listened for main pushes. Darwin Go,
+# conditional full and desktop Tailcat checks are PR-only. The separate full-history safety scan is never deduplicated.
 WORKFLOWS = {
     "protocol": ("codex-protocol", "Codex protocol", ["check"]),
     "docs": ("docs-ci", "Docs and static policy", ["verify"]),
@@ -21,11 +21,11 @@ WORKFLOWS = {
         "verify (ubuntu-latest)", "verify (windows-latest)", "sdk-adapter", "sdk-adapter-windows",
     ]),
     "go": ("go-ci", "Go and release", ["go-route / verify", "verify", "verify-windows"]),
-    "ios": ("ios-ci", "iOS", ["apple-route / verify", "apple-verdict", "Tailcat integration (Linux)"]),
+    "ios": ("ios-ci", "iOS", ["apple-route / verify", "apple-verdict", "iOS static checks", "Tailcat integration (Linux)"]),
     "macos": ("macos-ci", "Mac App", ["apple-route / verify", "apple-verdict"]),
 }
 APPLE_TESTS = {
-    "ios": ["conversation-regressions", "Image recovery UI regressions"],
+    "ios": ["conversation-regressions", "ios-preflight", "Image recovery UI regressions"],
     "macos": ["build-and-test"],
 }
 GO_STEPS = {
@@ -102,6 +102,9 @@ def evidence(repo, commit, base, head, tree):
     workflows = {key for key, (file, _, _) in WORKFLOWS.items()
                  if f"{proof.REPO}/.github/workflows/{file}.yml@{tested}" in paths}
 
+    if f"{proof.REPO}/.github/workflows/ios-full-tests.yml@{tested}" in paths:
+        workflows.add("ios_full")
+
     run_id = run["id"]
     require(type(run_id) is int and run_id > 0)
     response = api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")
@@ -115,7 +118,7 @@ def evidence(repo, commit, base, head, tree):
     return workflows, jobs, run_id
 
 
-def verified(key, jobs, studio):
+def verified(key, jobs, studio, projected=False):
     _, prefix, required = WORKFLOWS[key]
 
     def result(job):
@@ -123,6 +126,18 @@ def verified(key, jobs, studio):
 
     if not all(result(job) == "success" for job in required):
         return False
+    if key == "ios" and projected:
+        full = "iOS Full Tests / "
+        if not all(jobs.get(full + step, {}).get("conclusion") == "success"
+                   for step in ("apple-route / verify", "apple-verdict")):
+            return False
+        suite = jobs.get(full + "Full MimiRemoteTests", {}).get("conclusion")
+        if suite != "success" and not (suite == "skipped" and studio("full")):
+            return False
+        if result("conversation-regressions") != "skipped":
+            return False
+        states = {result(job) for job in ("ios-preflight", "Image recovery UI regressions")}
+        return states == {"success"} or (states == {"skipped"} and studio("ios_ui"))
     if key in APPLE_TESTS:
         states = {result(job) for job in APPLE_TESTS[key]}
         return states == {"success"} or (states == {"skipped"} and studio(key))
@@ -138,7 +153,7 @@ def verified(key, jobs, studio):
     return True
 
 
-def reuse(event, commit, base, head, tree, required):
+def reuse(event, commit, base, head, tree, required, projected):
     repo = event["repository"]
     require(repo["full_name"] == proof.REPO and event["ref"] == "refs/heads/main"
             and event["before"] == base and event["after"] == commit and base != head
@@ -155,7 +170,9 @@ def reuse(event, commit, base, head, tree, required):
         expected = proof.description(base, head, tree, lane)
         return proof.current_success(statuses, repo["owner"]["id"], lane, expected, datetime.now(timezone.utc))
 
-    return {k for k in required & workflows if verified(k, jobs, studio)}, run_id
+    if projected and "ios_full" not in workflows:
+        workflows.discard("ios")
+    return {k for k in required & workflows if verified(k, jobs, studio, projected)}, run_id
 
 
 def plan(event, commit):
@@ -172,7 +189,7 @@ def plan(event, commit):
     required = {k for k in WORKFLOWS if scopes.get(k) != "false"}
     if len(parents) == 2 and parents[0] == base:
         try:
-            reused, run_id = reuse(event, commit, *parents, tree, required)
+            reused, run_id = reuse(event, commit, *parents, tree, required, scopes.get("ios_full") == "true")
             return required, reused, f"PR Gate run {run_id}"
         except QueryError as error:
             return required, set(), str(error)

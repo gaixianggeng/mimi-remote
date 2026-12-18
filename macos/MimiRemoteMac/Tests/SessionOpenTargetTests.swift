@@ -325,6 +325,27 @@ final class SessionOpenTargetTests: XCTestCase {
 }
 
 final class CodexSharedSetupStatusTests: XCTestCase {
+    // Both local and hosted XCTest can exhaust the inherited file limit
+    // before launching ssh -G. Xcode starts its own test process, so a shell
+    // ulimit is unreliable. Only adjust this test process's soft limit.
+    override class func setUp() {
+        super.setUp()
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else {
+            XCTFail("Unable to read XCTest file limit (errno \(errno))")
+            return
+        }
+        let target = min(rlim_t(8192), limit.rlim_max)
+        guard limit.rlim_cur < target else { return }
+        let previous = limit.rlim_cur
+        limit.rlim_cur = target
+        guard setrlimit(RLIMIT_NOFILE, &limit) == 0 else {
+            XCTFail("Unable to raise XCTest file limit (errno \(errno))")
+            return
+        }
+        print("Mac XCTest open files \(previous) -> \(target)")
+    }
+
     func testSharedDesktopMarksEveryStepDone() {
         let status = CodexSharedSetupStatus.make(desktop: .shared, remoteLogin: false, passwordless: false)
         XCTAssertTrue(status.allDone, "桌面版已经经本机 SSH 连上，前两步必然已做好")

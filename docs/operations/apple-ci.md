@@ -37,7 +37,8 @@ limactl shell --workdir=/tmp mimi-go
 在虚拟机内安装 `build-essential`、Git、Ruby、Python 3 和 Go。将 [Go 官方下载](https://go.dev/dl/)的 `go1.25.0.linux-arm64.tar.gz` 校验 SHA-256 后解包至 `/opt/mimi-go`，确认 `/opt/mimi-go/bin/go version` 与根模块一致。升级时同步核对执行脚本和校验摘要。控制器会启动已停止的同名实例。没有可用实例或版本不匹配时走托管验证。
 
 - 有效的 `Studio Go / linux` 记录覆盖 Linux arm64 测试、Linux amd64 服务端与托盘、Linux arm64 托盘和 Windows amd64 两个二进制的交叉编译。托管回退在 Ubuntu x64 运行。交叉编译不执行目标二进制。
-- PR Gate 在 GitHub 上运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。独立的 Tailcat 模块继续走 iOS 集成任务。
+- PR Gate 在 GitHub 上运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。Tailcat 的完整模块集成测试仍在 Linux 运行。
+- `tailcat=true` 时，Studio 在 macOS 验证原生文件权限并构建桌面程序，发布 `Studio Apple / tailcat`。GitHub 继续验证 Linux 和 Windows 的原生权限、构建及 Linux 本地配对。没有可信的 Mac 结果时矩阵补跑 macOS。
 - 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
 
 ## 开 PR 前
@@ -98,15 +99,19 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 
 普通双亲合并后，`Main CI` 先按主线实际差异计算范围，再通过 GitHub 公开只读接口核对同仓库所有者的 `codex/` PR。仅使用最新且七天内成功的 `PR Gate`，读取可复用工作流实际使用的临时合并提交，核对原 PR 编号、两个父提交和完整文件树。不会仅凭 PR 标题、分支名或汇总绿灯跳过测试。
 
-- 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go 仍只在 PR Gate 内按需运行。
+- 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
 - PR 自身修改 CI 校验逻辑时不接受 Studio 自证。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 
-`PR Gate` 仍是必需检查。iOS 核心与图片 UI 必须一起成功，Mac App、Darwin Go 和
-按路径触发的完整 XCTest 各自核验。Linux Tailcat、Windows、仓库安全和其他适用检查照常运行。
+`PR Gate` 仍是必需检查。所有命中任务都要成功。范围标记缺失、测试失败、取消或无凭证跳过会阻止合并。
+
+- 普通 iOS 改动使用 `Studio Apple / ios`，覆盖预检、核心和两组 UI。UI 一次启动，按方法核验图片恢复 5 项和桌面队列 3 项。
+- `ios_full=true` 时，PR Gate 调用 `iOS Full Tests`。Studio 用 `ios_ui` 单独证明预检和 UI，核心由同一份全量结果核对。只有 `full` 的有效凭证或托管全量通过后，才能合并。两种 iOS 凭证不可互换。
+- 托管回退共用 M5 模拟器准备步骤，按 Git 模块树、构建脚本、依赖锁和工具链取缓存。只有 main 推送的核心回归通过后才保存模拟器缓存。
+
 [Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 GitHub 验证和正式发布仍走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
 Studio 对已有快照只读比对，不重录。改动快照基线、完整测试入口或测试清点脚本时，
 完整 XCTest 保留在托管 macOS 26 上运行并归档，其余符合条件的任务仍可复用。

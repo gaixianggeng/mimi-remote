@@ -53,6 +53,7 @@ class MainChecks(unittest.TestCase):
         checkout = " ".join([MERGE, TREE, *parents]).encode()
         affected = self.all if affected is None else affected
         paths = "".join(f"{key}={str(key in affected).lower()}\n" for key in self.all - {"protocol"})
+        paths += "ios_full=" + str("ios_full" in affected).lower() + "\n"
         with patch.dict(scope, api=api or self.api_data.__getitem__), \
                 patch.object(proof, "git", return_value=checkout), \
                 patch.object(proof, "changes_policy", return_value=False), \
@@ -85,6 +86,36 @@ class MainChecks(unittest.TestCase):
     def test_exact_merge_and_partial_scope(self):
         self.assertEqual(self.plan(), (self.all, self.all))
         self.assertEqual(self.plan(affected={"ios"}), ({"protocol", "ios"}, {"protocol", "ios"}))
+
+    def test_full_reuse_requires_both_workflows_and_all_evidence(self):
+        def reused():
+            return "ios" in self.plan(affected={"ios", "ios_full"})[1]
+        self.jobs["iOS / conversation-regressions"]["conclusion"] = "skipped"
+        self.assertFalse(reused())
+        full = []
+        for name in ("apple-route / verify", "apple-verdict", "Full MimiRemoteTests"):
+            job = dict(self.jobs["PR Gate"], name=f"iOS Full Tests / {name}")
+            full.append(job)
+            self.api_data["actions/runs/45/jobs?filter=latest&per_page=100"]["jobs"].append(job)
+            self.api_data["actions/runs/45/jobs?filter=latest&per_page=100"]["total_count"] += 1
+        self.assertFalse(reused())
+        self.run_info["referenced_workflows"].append(dict(
+            ref="refs/pull/4/merge", sha=TESTED,
+            path=f"{proof.REPO}/.github/workflows/ios-full-tests.yml@{TESTED}"))
+        self.assertTrue(reused())
+        for job in full:
+            for result in ("failure", "skipped", "cancelled", ""):
+                with patch.dict(job, conclusion=result):
+                    self.assertFalse(reused())
+        for job in ci["APPLE_TESTS"]["ios"]:
+            self.jobs[f"iOS / {job}"]["conclusion"] = "skipped"
+        full[-1]["conclusion"] = "skipped"
+        for lane in ("ios", "ios_ui", "full"):
+            self.assertFalse(reused())
+            self.statuses.append(dict(context=proof.context(lane), creator=REPO["owner"],
+                                      created_at=self.now, state="success",
+                                      description=proof.description(BASE, HEAD, TREE, lane)))
+        self.assertTrue(reused())
 
     def test_ineligible_or_unavailable(self):
         for target, key, invalid in [

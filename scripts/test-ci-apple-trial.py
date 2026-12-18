@@ -36,7 +36,9 @@ class AppleTrialTests(unittest.TestCase):
         def simulate(ios, mac, darwin, path, go="false"):
             def read(*args):
                 if args[0] == "bash":
-                    return f"ios={ios}\nmacos={mac}\ndarwin_go={darwin}\ngo={go}"
+                    full = str(path.startswith(("config/ios-tests/", "ios/MimiRemote/Tests/", "scripts/ios-test-inventory", "scripts/test-ios-full"))).lower()
+                    tailcat = str(path.startswith("scripts/testdata/linux-tailcat/")).lower()
+                    return f"ios={ios}\nmacos={mac}\ndarwin_go={darwin}\ngo={go}\nios_full={full}\ntailcat={tailcat}"
                 return real(*args)
 
             original = trial.subprocess.check_output
@@ -55,10 +57,18 @@ class AppleTrialTests(unittest.TestCase):
         self.assertEqual(simulate("false", "false", "false", "cmd/service_windows.go", "true"), ["linux"])
         self.assertEqual(simulate("true", "true", "false", "ios/MimiRemote/test.swift"), ios + ["mac"])
         self.assertEqual(simulate("true", "false", "true", "config/ios-tests/nightly-classes.txt"),
-                         ["darwin"] + ios + ["full"])
+                         ["darwin", "preflight", "localization", "image", "full"])
         for path in ("ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                      "scripts/ios-test-inventory.py", "scripts/test-ios-full-suite.sh"):
-            self.assertEqual(simulate("true", "false", "false", path), ios)
+            self.assertEqual(simulate("true", "false", "false", path),
+                             ["preflight", "localization", "image"])
+        self.assertEqual(simulate("false", "false", "false", "scripts/testdata/linux-tailcat/foo"), ["tailcat"])
+        with self.assertRaises(ValueError):
+            simulate("false", "false", "false", "config/ios-tests/nightly-classes.txt")
+        self.assertIn("test-ios-test-inventory.sh", trial.ios_jobs()[0][2])
+        self.assertNotIn("test-ios-test-inventory.sh", trial.ios_jobs(release=False)[0][2])
+        self.assertIn("verify-pr core", trial.ios_jobs()[2][2])
+        self.assertIn("verify-pr ui", trial.ios_jobs()[3][2])
         self.assertEqual(simulate("false", "true", "false", "macos/MimiRemoteMac/file"), ["mac"])
         self.assertFalse(trial.match_full(["config/ios-tests-extra/more"], ["config/ios-tests/**"]))
         with self.assertRaises(ValueError):
@@ -68,11 +78,11 @@ class AppleTrialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 trial.counts(Path(directory), "core")
-            good = {"result": "Passed", "passedTests": 5, "totalTestCount": 5,
+            good = {"result": "Passed", "passedTests": 8, "totalTestCount": 8,
                     "skippedTests": 0, "failedTests": 0,
                     "devicesAndConfigurations": [{"device": {"osVersion": "26.2"}}]}
             with patch.object(trial, "read", return_value=json.dumps(good)):
-                self.assertEqual(trial.counts(Path(directory), "image")[0]["passedTests"], 5)
+                self.assertEqual(trial.counts(Path(directory), "image")[0]["passedTests"], 8)
             for overrides in [{"passedTests": 0}, {"failedTests": 1}, {"result": "Failed"},
                               {"devicesAndConfigurations": []}]:
                 with patch.object(trial, "read", return_value=json.dumps({**good, **overrides})):
