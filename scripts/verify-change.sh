@@ -426,7 +426,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/*|.github/actions/*|.github/dependabot.yml|scripts/ci-ios-cache-keys.sh|scripts/ci-pr-scope.sh|scripts/ci-main.py|scripts/test-ci-main.py|scripts/ci-apple-*.py|scripts/ci-apple-go.sh|scripts/test-ci-apple-*.py|scripts/check-pr-gate.sh|scripts/test-darwin-go.py)
+    .github/workflows/*|.github/actions/*|.github/dependabot.yml|scripts/ci-ios-cache-keys.sh|scripts/ci-pr-scope.sh|scripts/ci-main.py|scripts/test-ci-main.py|scripts/ci-apple-*.py|scripts/ci-apple-go.sh|scripts/ci-apple-go-format.sh|scripts/test-ci-apple-*.py|scripts/check-pr-gate.sh|scripts/test-darwin-go.py)
       has_gate_control=true
       ;;
   esac

@@ -179,7 +179,7 @@ else
       scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|\
       scripts/ci-apple-controller.py|scripts/ci-apple-proof.py|scripts/ci-apple-publish.py|scripts/ci-apple-trial.py|scripts/ci-apple-worker.py)
         continue ;;
-      scripts/ci-apple-go.sh) go_scope=true; continue ;;
+      scripts/ci-apple-go.sh|scripts/ci-apple-go-format.sh) go_scope=true; continue ;;
       .github/workflows/go-ci.yml) only_push_filter_changed "$changed_path" || go_scope=true; continue ;;
       .github/workflows/darwin-go.yml) darwin_go_scope=true; continue ;;
       .github/workflows/ios-ci.yml) only_push_filter_changed "$changed_path" || ios_scope=true; continue ;;

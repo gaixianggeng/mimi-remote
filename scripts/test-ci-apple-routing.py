@@ -2,7 +2,11 @@
 """Execute the workflow verdicts with synthetic Actions results."""
 from itertools import product
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -37,6 +41,48 @@ class AppleRouteTests(unittest.TestCase):
                     self.assertEqual(step["if"], "needs.go-route.outputs.route != 'studio'")
                 else:
                     self.assertNotIn("if", step)
+
+    def test_format_batches_preserve_paths_and_failures(self):
+        script = Path("scripts/ci-apple-go-format.sh")
+        command = f"bash ./{script}"
+        for name in ("verify", "verify-windows"):
+            step, = [s for s in jobs("go-ci")[name]["steps"] if s["name"] == "Check formatting"]
+            self.assertEqual(step["run"], command)
+        self.assertIn(command, Path("scripts/ci-apple-go.sh").read_text().splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy(script, root / script)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "gofmt").write_text("""#!/usr/bin/env bash
+set -eu
+[[ $1 == -l && $2 == -- && $# -le 66 ]] || exit 9
+shift 2
+for file in "$@"; do
+  [[ -f "$file" ]] || exit 9
+  echo "$file" >> visited
+  if [[ "$file" == "0000 file.go" ]]; then
+    case "$TEST_MODE" in
+      bad) echo "$file" ;;
+      error) exit 2 ;;
+    esac
+  fi
+done
+""")
+            (root / "gofmt").chmod(0o700)
+
+            def attempt(mode):
+                return subprocess.run(["bash", str(script)], cwd=root, capture_output=True,
+                                      env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TEST_MODE=mode))
+            self.assertNotEqual(attempt("ok").returncode, 0)
+            paths = ["0000 file.go"] + [f"file {idx:04d} {'x' * 60}.go" for idx in range(600)]
+            for path in paths:
+                (root / path).touch()
+            subprocess.run(["git", "add", "-f", "--", "*.go"], cwd=root, check=True)
+            self.assertEqual(attempt("ok").returncode, 0)
+            self.assertEqual((root / "visited").read_text().splitlines(), paths)
+            for reason in ("error", "bad"):
+                self.assertNotEqual(attempt(reason).returncode, 0)
 
     def test_verdict(self):
         for workflow, lane, hosted in [

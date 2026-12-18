@@ -18,6 +18,7 @@ for script_path in \
   scripts/ci-pr-scope.sh \
   scripts/ci-ios-cache-keys.sh \
   scripts/ci-apple-go.sh \
+  scripts/ci-apple-go-format.sh \
   scripts/check-docs-static.sh \
   scripts/check-agent-rules.sh \
   scripts/test-check-agent-rules.sh \
@@ -176,6 +177,7 @@ assert_scope config_example false false false false true config.example.json
 assert_scope source_size_only false false false false false scripts/check-source-size.sh
 assert_scope ios_with_size false true false false false scripts/check-source-size.sh ios/MimiRemote/Sources/App/App.swift
 assert_scope go_with_size true false false false false scripts/check-source-size.sh internal/httpapi/router.go
+assert_scope studio_format true false false false false scripts/ci-apple-go-format.sh
 assert_scope studio_linux_control true false false false false scripts/ci-apple-go.sh
 assert_scope apple_control false false false false false scripts/ci-apple-proof.py
 assert_scope apple_tests false false false false false scripts/test-ci-apple-trial.py
