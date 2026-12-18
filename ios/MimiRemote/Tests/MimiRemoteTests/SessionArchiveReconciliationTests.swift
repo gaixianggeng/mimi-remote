@@ -550,6 +550,19 @@ extension SessionArchiveReconciliationTests {
         XCTAssertGreaterThan(lightStyle.borderWidth, 0)
         XCTAssertGreaterThan(darkStyle.borderWidth, 0)
 
+        let gruvboxLight = SessionRowContextMenuPreviewStyle.resolve(
+            colorScheme: .light,
+            preset: .gruvbox
+        )
+        let increasedLight = SessionRowContextMenuPreviewStyle.resolve(
+            colorScheme: .light,
+            preset: .codex,
+            colorSchemeContrast: .increased
+        )
+        XCTAssertNotEqual(lightStyle.backgroundColor, gruvboxLight.backgroundColor)
+        XCTAssertGreaterThan(increasedLight.borderWidth, lightStyle.borderWidth)
+        XCTAssertNotEqual(increasedLight.borderColor, lightStyle.borderColor)
+
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 260), 280)
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 320), 288)
         XCTAssertEqual(SessionRowContextMenuPreviewStyle.resolvedPreviewWidth(windowWidth: 393), 361)

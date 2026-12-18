@@ -654,6 +654,7 @@ struct MimiRemoteApp: App {
                 .environmentObject(contextStore)
                 .environmentObject(themeStore)
                 .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
+                .environment(\.themePreset, themeStore.preset)
                 .environmentObject(workspaceAppearanceStore)
                 .environmentObject(notificationResponseAdapter)
                 .environmentObject(hostStatusStore)

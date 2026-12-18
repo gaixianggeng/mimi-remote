@@ -604,35 +604,35 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
     let warningColor: Color
     let dangerColor: Color
 
-    static func resolve(colorScheme: ColorScheme) -> Self {
-        switch colorScheme {
-        case .dark:
-            return Self(
-                backgroundColor: Color(red: 43.0 / 255.0, green: 40.0 / 255.0, blue: 50.0 / 255.0),
-                borderColor: Color.white.opacity(0.14),
-                borderWidth: 1,
-                primaryTextColor: Color(red: 243.0 / 255.0, green: 241.0 / 255.0, blue: 246.0 / 255.0),
-                secondaryTextColor: Color(red: 174.0 / 255.0, green: 168.0 / 255.0, blue: 182.0 / 255.0),
-                tertiaryTextColor: Color(red: 132.0 / 255.0, green: 126.0 / 255.0, blue: 142.0 / 255.0),
-                unreadAccentColor: Color(red: 106.0 / 255.0, green: 168.0 / 255.0, blue: 255.0 / 255.0),
-                warningColor: Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0),
-                dangerColor: Color(red: 248.0 / 255.0, green: 113.0 / 255.0, blue: 113.0 / 255.0)
-            )
-        case .light:
-            fallthrough
-        @unknown default:
-            return Self(
-                backgroundColor: Color.white,
-                borderColor: Color.black.opacity(0.10),
-                borderWidth: 1,
-                primaryTextColor: Color(red: 24.0 / 255.0, green: 23.0 / 255.0, blue: 28.0 / 255.0),
-                secondaryTextColor: Color(red: 102.0 / 255.0, green: 98.0 / 255.0, blue: 109.0 / 255.0),
-                tertiaryTextColor: Color(red: 142.0 / 255.0, green: 138.0 / 255.0, blue: 150.0 / 255.0),
-                unreadAccentColor: Color(red: 0.0 / 255.0, green: 122.0 / 255.0, blue: 255.0 / 255.0),
-                warningColor: Color(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0),
-                dangerColor: Color(red: 184.0 / 255.0, green: 33.0 / 255.0, blue: 31.0 / 255.0)
-            )
-        }
+    static func resolve(
+        colorScheme: ColorScheme,
+        preset: ThemePreset = .codex,
+        colorSchemeContrast: ColorSchemeContrast = .standard
+    ) -> Self {
+        let tokens = ThemeStore.tokens(preset: preset, colorScheme: colorScheme)
+        let isDark = colorScheme == .dark
+        let isIncreasedContrast = colorSchemeContrast == .increased
+        let backgroundColor: Color = isDark
+            ? tokens.elevatedSurface
+            : (preset == .codex ? Color.white : tokens.elevatedSurface)
+        let borderColor: Color = isIncreasedContrast
+            ? tokens.primaryText.opacity(isDark ? 0.36 : 0.28)
+            : (isDark ? Color.white.opacity(0.14) : tokens.border)
+        let dangerColor: Color = (preset == .codex && !isDark)
+            ? Color(red: 0.72, green: 0.13, blue: 0.12)
+            : .red
+
+        return Self(
+            backgroundColor: backgroundColor,
+            borderColor: borderColor,
+            borderWidth: isIncreasedContrast ? 1.5 : 1,
+            primaryTextColor: tokens.primaryText,
+            secondaryTextColor: tokens.secondaryText,
+            tertiaryTextColor: tokens.tertiaryText,
+            unreadAccentColor: tokens.sessionUnreadAccent,
+            warningColor: tokens.warning,
+            dangerColor: dangerColor
+        )
     }
 
     static func resolvedPreviewWidth(windowWidth: CGFloat?) -> CGFloat {
@@ -660,6 +660,8 @@ struct SessionRowContextMenuPreviewStyle: Equatable {
 /// 且仅在长按预览闭包内读取轻量值类型环境键，零列表滚动开销。
 struct SessionRowContextMenuPreviewCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.themePreset) private var themePreset
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var timeZone
@@ -683,7 +685,11 @@ struct SessionRowContextMenuPreviewCard: View {
     }
 
     var body: some View {
-        let style = SessionRowContextMenuPreviewStyle.resolve(colorScheme: colorScheme)
+        let style = SessionRowContextMenuPreviewStyle.resolve(
+            colorScheme: colorScheme,
+            preset: themePreset,
+            colorSchemeContrast: colorSchemeContrast
+        )
         let shape = RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
         let title = Self.displayedTitle(for: state.session)
         let subtitle = Self.displayedSubtitle(for: state.session)

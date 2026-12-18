@@ -284,7 +284,15 @@ struct DefaultModelSettingsView: View {
                     )
                 }
             } header: {
-                SettingsGroupHeader(title: L10n.text("ui.default_model"), showsDivider: true)
+                SettingsGroupHeader(title: L10n.text("ui.default_model"), showsDivider: true) {
+                    DefaultModelCatalogRefreshButton(
+                        isRefreshing: isRefreshing,
+                        tokens: tokens,
+                        action: {
+                            Task { await loadCatalog(force: true) }
+                        }
+                    )
+                }
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(runtimes) { runtime in
@@ -439,6 +447,8 @@ private struct DefaultModelCatalogLoadKey: Equatable {
 
 /// 一级模型行：单行展示助手图标、名称和当前生效的默认模型/推理强度摘要，点击进入详情页配置。
 private struct DefaultModelRuntimeOverviewRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let runtime: DefaultModelRuntime
     let allOptions: [CodexAppServerModelOption]
     let isRefreshing: Bool
@@ -482,27 +492,45 @@ private struct DefaultModelRuntimeOverviewRow: View {
                 onRefreshCatalog: onRefreshCatalog
             )
         } label: {
-            HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            HStack(
+                alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+                spacing: SettingsLayoutMetrics.iconSpacing
+            ) {
                 RuntimeBrandMarkIcon(mark: runtime.brandMark, size: 18)
                     .frame(
                         width: SettingsLayoutMetrics.iconSlot,
                         height: SettingsLayoutMetrics.iconSlot
                     )
 
-                Text(runtime.settingsTitle)
-                    .settingsTitleFont()
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(runtime.settingsTitle)
+                            .settingsTitleFont()
+                            .foregroundStyle(tokens.primaryText)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                Spacer(minLength: 8)
+                        Text(overviewSummary)
+                            .settingsDetailFont()
+                            .foregroundStyle(tokens.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(runtime.settingsTitle)
+                        .settingsTitleFont()
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
 
-                Text(overviewSummary)
-                    .settingsDetailFont()
-                    .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    Spacer(minLength: 8)
+
+                    Text(overviewSummary)
+                        .settingsDetailFont()
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
         }
         .settingsRow(.standard)
@@ -526,6 +554,7 @@ private struct DefaultModelRuntimeOverviewRow: View {
 /// 二级模型与推理强度配置页：用户先选择该通道下的具体默认模型，下方推理强度随之联动切换。
 private struct DefaultRuntimeModelDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @EnvironmentObject private var sessionStore: SessionStore
@@ -587,7 +616,15 @@ private struct DefaultRuntimeModelDetailView: View {
                     .accessibilityIdentifier("settings.defaultModels.option.\(runtime.rawValue).\(option.id)")
                 }
             } header: {
-                SettingsGroupHeader(title: L10n.text("ui.model"), showsDivider: false)
+                SettingsGroupHeader(title: L10n.text("ui.model"), showsDivider: false) {
+                    DefaultModelCatalogRefreshButton(
+                        isRefreshing: effectiveIsRefreshing,
+                        tokens: tokens,
+                        action: {
+                            Task { await onRefreshCatalog() }
+                        }
+                    )
+                }
             } footer: {
                 if isCatalogUnavailable {
                     Text(L10n.format("ui.default_model_catalog_unavailable", runtime.settingsTitle))
@@ -603,7 +640,7 @@ private struct DefaultRuntimeModelDetailView: View {
                         LabeledContent(L10n.text("ui.reasoning_effort")) {
                             Text(L10n.text("ui.no_reasoning_effort_available"))
                                 .foregroundStyle(tokens.secondaryText)
-                                .lineLimit(1)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                                 .truncationMode(.tail)
                         }
                         .accessibilityIdentifier(
@@ -686,13 +723,13 @@ private struct DefaultRuntimeModelDetailView: View {
                     Text(title)
                         .settingsTitleFont(weight: isSelected ? .semibold : .regular)
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         .truncationMode(.tail)
                     if let trimmedSubtitle, !trimmedSubtitle.isEmpty {
                         Text(trimmedSubtitle)
                             .settingsDetailFont()
                             .foregroundStyle(tokens.secondaryText)
-                            .lineLimit(2)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     }
                 }
 
@@ -806,6 +843,36 @@ private struct DefaultRuntimeModelDetailView: View {
             },
             set: { reasoningEffortRawValue = $0 }
         )
+    }
+}
+
+/// 分组头右侧轻量模型目录刷新钮：半高弹窗内提供不与下滑手势冲突的 44×44 点击入口，
+/// 避免占据导航栏右上角与原生关闭钮争位。
+private struct DefaultModelCatalogRefreshButton: View {
+    let isRefreshing: Bool
+    let tokens: ThemeTokens
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+            }
+            .frame(width: 44, height: 44, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -12)
+        .disabled(isRefreshing)
+        .accessibilityLabel(L10n.text("ui.refresh_model_list"))
+        .accessibilityIdentifier("settings.defaultModels.catalogRefresh")
     }
 }
 

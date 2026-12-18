@@ -27,7 +27,8 @@ enum CompactDockMeAttentionPolicy {
         isEstablishingConnection: Bool,
         isNetworkUnavailable: Bool,
         hasConnectionTermination: Bool,
-        requiresRePairing: Bool
+        requiresRePairing: Bool,
+        isMissingTailcatEndpoint: Bool = false
     ) -> Bool {
         if hasNoConfiguredHost {
             return true
@@ -38,6 +39,9 @@ enum CompactDockMeAttentionPolicy {
         }
         if isEstablishingConnection || connectionStatus == .testing {
             return false
+        }
+        if isMissingTailcatEndpoint {
+            return true
         }
         if case .failed = connectionStatus {
             return true
@@ -122,7 +126,9 @@ struct CompactBottomDockBar: View {
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             hasConnectionTermination: appStore.connectionTermination != nil
                 || sessionStore.connectionTermination != nil,
-            requiresRePairing: appStore.requiresRePairing
+            requiresRePairing: appStore.requiresRePairing,
+            isMissingTailcatEndpoint: appStore.isTailcatExperimentModeEnabled
+                && appStore.tailcatExperimentEndpoint == nil
         )
     }
 

@@ -100,6 +100,8 @@ extension View {
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
@@ -183,8 +185,12 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func settingsContent(tokens: ThemeTokens, resolvedColorScheme: ColorScheme) -> some View {
-        // 顶层“我的”与会话、工作区共用画布；半高毛玻璃弹窗透明透出系统玻璃；独立设置 sheet 保留主题背景。
-        let canvasBackground = usesTranslucentSheetPresentation
+        // 顶层“我的”与会话、工作区共用画布；半高毛玻璃弹窗在未开启“降低透明度/提高对比度”时透明透出系统玻璃；
+        // 否则回退到不透明主题底色，与 SettingsCanvasBackgroundModifier 保持一致。
+        let usesEffectiveTranslucentSheet = usesTranslucentSheetPresentation
+            && !reduceTransparency
+            && colorSchemeContrast != .increased
+        let canvasBackground = usesEffectiveTranslucentSheet
             ? Color.clear
             : (showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground)
 
@@ -196,7 +202,7 @@ struct SettingsView: View {
                     .frame(maxWidth: 920)
                     .frame(maxWidth: .infinity)
                     .background(canvasBackground.ignoresSafeArea())
-                    .modifier(SettingsTranslucentNavigationContainerModifier(isEnabled: usesTranslucentSheetPresentation))
+                    .modifier(SettingsTranslucentNavigationContainerModifier(isEnabled: usesEffectiveTranslucentSheet))
                     // 根页与二级页全程使用同一个原生 inline 导航栏，彻底消除推入二级页的 44pt 往下顿挫。
                     .navigationTitle(L10n.text((usesTranslucentSheetPresentation || !showsDoneButton) ? "ui.me" : "ui.settings"))
                     .navigationBarTitleDisplayMode(.inline)

@@ -113,6 +113,10 @@ private struct ThemeInterfaceStyleKey: EnvironmentKey {
     static let defaultValue: ThemeInterfaceStyle = .glass
 }
 
+private struct ThemePresetKey: EnvironmentKey {
+    static let defaultValue: ThemePreset = .codex
+}
+
 extension EnvironmentValues {
     var themeSystemColorScheme: ColorScheme? {
         get { self[ThemeSystemColorSchemeKey.self] }
@@ -122,6 +126,11 @@ extension EnvironmentValues {
     var themeInterfaceStyle: ThemeInterfaceStyle {
         get { self[ThemeInterfaceStyleKey.self] }
         set { self[ThemeInterfaceStyleKey.self] = newValue }
+    }
+
+    var themePreset: ThemePreset {
+        get { self[ThemePresetKey.self] }
+        set { self[ThemePresetKey.self] = newValue }
     }
 }
 
@@ -850,7 +859,17 @@ final class ThemeStore: ObservableObject {
         tokens(resolvedScheme: .dark)
     }
 
+    /// 无 `@EnvironmentObject` 场景（如长按上下文菜单独立 `UIHostingController` 预览）按预设与色系直接取视觉 token。
+    nonisolated static func tokens(preset: ThemePreset = .codex, colorScheme: ColorScheme) -> ThemeTokens {
+        let scheme: ThemeResolvedScheme = colorScheme == .dark ? .dark : .light
+        return tokens(preset: preset, resolvedScheme: scheme)
+    }
+
     private func tokens(resolvedScheme scheme: ThemeResolvedScheme) -> ThemeTokens {
+        Self.tokens(preset: preset, resolvedScheme: scheme)
+    }
+
+    private nonisolated static func tokens(preset: ThemePreset, resolvedScheme scheme: ThemeResolvedScheme) -> ThemeTokens {
         // 主题只产出视觉 token，不读写消息或 session 数据，保证外观切换不影响会话状态。
         switch (preset, scheme) {
         case (.codex, .light):

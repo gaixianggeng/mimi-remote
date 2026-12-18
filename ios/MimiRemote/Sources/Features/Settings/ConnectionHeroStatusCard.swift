@@ -245,11 +245,11 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
                         }
                     }
                     .frame(width: 22, height: 22, alignment: .trailing)
-                    .padding(6)
+                    .padding(11)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(-6)
+                .padding(-11)
                 .opacity(isRefreshLatencyEnabled || isProbingLatency ? 1 : 0.45)
                 .disabled(!isRefreshLatencyEnabled || isProbingLatency)
                 .accessibilityLabel(
@@ -330,6 +330,7 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
                         }
                     }
                     .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
                     .accessibilityLabel(L10n.text("ui.connection_stat_computer_version"))
                     .accessibilityValue(didCopyVersion ? L10n.text("ui.managed_transfer_copied") : copyableVersion)
                     .accessibilityAction(named: Text(L10n.text("ui.copy"))) {

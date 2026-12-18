@@ -12,6 +12,8 @@ private final class WorkspacePagerInteraction {
     var isUserPaging = false
     var pendingHapticID: String?
     var suppressedHapticID: String?
+    /// 仅在首次定位或非用户发起的目录恢复时关闭滚动动画，避免与静音触感标志耦合。
+    var suppressedAnimationID: String?
 }
 
 /// 请求放行和撤回只改变下方任务的生命周期，不应使顶栏和已挂载的分页重新布局。
@@ -752,7 +754,11 @@ struct WorkspaceRootView: View {
                           !interaction.isUserPaging else { return }
                     // 程序化切页（点顶栏胶囊、外部路由、全局搜索进出）：同步驱动 ScrollViewReader，
                     // 避免 LazyHStack 尚未构建目标页时仅改 scrollPosition 绑定落空。
-                    let animation = interaction.suppressedHapticID == nextID ? nil : workspaceSelectionAnimation
+                    let disablesAnimation = interaction.suppressedAnimationID == nextID
+                    if disablesAnimation {
+                        interaction.suppressedAnimationID = nil
+                    }
+                    let animation = disablesAnimation ? nil : workspaceSelectionAnimation
                     withAnimation(animation) {
                         proxy.scrollTo(nextID, anchor: .top)
                     }
@@ -785,6 +791,7 @@ struct WorkspaceRootView: View {
                   currentTargetID != CompactSingleCanvasPolicy.allPageID else { return }
             if includesCompactAllPage, compactPagerPositionID != currentTargetID {
                 interaction.suppressedHapticID = currentTargetID
+                interaction.suppressedAnimationID = currentTargetID
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
@@ -1210,6 +1217,7 @@ struct WorkspaceRootView: View {
         }
         interaction.pendingHapticID = CompactSingleCanvasPolicy.allPageID
         interaction.suppressedHapticID = nil
+        interaction.suppressedAnimationID = nil
         MimiHaptics.prepare(.snap)
         withAnimation(workspaceSelectionAnimation) {
             compactCanvasMode.wrappedValue = .all
@@ -1448,6 +1456,7 @@ struct WorkspaceRootView: View {
             if compactPagerPositionID != nextPagerID {
                 interaction.pendingHapticID = nil
                 interaction.suppressedHapticID = nextPagerID
+                interaction.suppressedAnimationID = nextPagerID
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {

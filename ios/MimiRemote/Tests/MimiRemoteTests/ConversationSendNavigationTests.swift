@@ -1259,6 +1259,24 @@ extension ConversationDataFlowTests {
             LocalDraftRuntimeAvailability.runtimeTitle(for: .claude),
             NewSessionSheet.runtimeTitle(for: .claude)
         )
+        XCTAssertEqual(
+            LocalDraftRuntimeAvailability.runtimeTitle(for: .deepseek),
+            "DeepSeek"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.switch_to_runtime", language: .english),
+                arguments: ["Codex"]
+            ),
+            "Switch to Codex"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.switch_to_runtime", language: .simplifiedChinese),
+                arguments: ["Codex"]
+            ),
+            "切换至 Codex"
+        )
     }
 
     @MainActor

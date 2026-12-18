@@ -49,7 +49,7 @@ enum LocalDraftRuntimeAvailability {
         case .codex: "Codex"
         case .claude: "Claude Code"
         case .agy: "Antigravity"
-        case .deepseek: "DeepSeek Harness"
+        case .deepseek: "DeepSeek"
         }
     }
 
@@ -722,8 +722,13 @@ struct LocalDraftEmptyStateView: View {
                                 runtimeProvider: alternative.runtimeProvider
                             )
                         } label: {
-                            Text("\(L10n.text("ui.switch_computer")) \(LocalDraftRuntimeAvailability.runtimeTitle(for: alternative))")
-                                .frame(minHeight: 36)
+                            Text(
+                                L10n.format(
+                                    "ui.switch_to_runtime",
+                                    LocalDraftRuntimeAvailability.runtimeTitle(for: alternative)
+                                )
+                            )
+                            .frame(minHeight: 36)
                         }
                         .buttonStyle(.borderedProminent)
                         .foregroundStyle(tokens.primaryActionForeground)

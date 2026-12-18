@@ -41899,6 +41899,23 @@
         }
       }
     },
+    "ui.switch_to_runtime": {
+      "comment": "Button label to switch a local draft session to another available assistant runtime.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至 %@"
+          }
+        }
+      }
+    },
     "ui.synchronization_and_reconnection_have_been_paused_it_will": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {

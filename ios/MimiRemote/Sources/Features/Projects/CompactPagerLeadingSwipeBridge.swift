@@ -2,24 +2,35 @@ import SwiftUI
 import UIKit
 
 /// 第 0 页「全部」手势协同纯规则（方案 2）：
-/// - 当外层水平分页 `UIScrollView` 位于最左第 0 页（`contentOffsetX + leadingInset <= 1`）
+/// - 当外层水平分页 `UIScrollView` 位于前导第 0 页（LTR 为最左 `contentOffsetX + leadingInset <= 1`，
+///   RTL 具备容器宽度时为最右 `maxOffsetX - contentOffsetX <= 1`）
 ///   且用户水平向内容前导方向拖动（LTR 为左→右 `dx > 0`，RTL 为右→左 `dx < 0`）时，
 ///   让外层分页退让，把该手势完整交给内层 `UICollectionView` 呼出行的置顶/已读 leading swipeActions；
-/// - 反向拖动（LTR 右→左 `dx < 0`）或停留在项目页（`offset > 1`）时绝不退让，保持原生 1:1 物理分页。
+/// - 反向拖动（LTR 右→左 `dx < 0`）或停留在项目页时绝不退让，保持原生 1:1 物理分页。
 enum CompactPagerLeadingSwipePolicy {
     static let leadingEdgeTolerance: CGFloat = 1.0
 
     static func shouldDeferOuterPager(
         contentOffsetX: CGFloat,
         leadingInset: CGFloat,
+        trailingInset: CGFloat = 0,
+        contentWidth: CGFloat? = nil,
+        boundsWidth: CGFloat? = nil,
         translation: CGPoint,
         velocity: CGPoint,
         isRTL: Bool = false,
         isEnabled: Bool = true
     ) -> Bool {
         guard isEnabled else { return false }
-        let normalizedOffset = contentOffsetX + leadingInset
-        guard normalizedOffset <= leadingEdgeTolerance else { return false }
+        let isAtLeadingPage: Bool
+        if isRTL, let contentWidth, let boundsWidth {
+            let maxOffsetX = max(-leadingInset, contentWidth - boundsWidth + trailingInset)
+            isAtLeadingPage = (maxOffsetX - contentOffsetX) <= leadingEdgeTolerance
+        } else {
+            let normalizedOffset = contentOffsetX + leadingInset
+            isAtLeadingPage = normalizedOffset <= leadingEdgeTolerance
+        }
+        guard isAtLeadingPage else { return false }
 
         let primaryX = abs(translation.x) > 0.001 ? translation.x : velocity.x
         let primaryY = abs(translation.x) > 0.001 ? translation.y : velocity.y
@@ -78,8 +89,14 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var isEnabled: Bool
+        var isEnabled: Bool {
+            didSet {
+                edgeDeferRecognizer?.isEnabled = isEnabled
+            }
+        }
         private weak var pagerScrollView: UIScrollView?
+        private weak var cachedPageContainer: UIView?
+        private weak var cachedCollectionView: UICollectionView?
         private var edgeDeferRecognizer: UIPanGestureRecognizer?
         private let linkedSwipeRecognizers = NSHashTable<UIGestureRecognizer>.weakObjects()
 
@@ -88,22 +105,30 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
             super.init()
         }
 
-        deinit {
-            if let pagerScrollView, let edgeDeferRecognizer {
-                pagerScrollView.removeGestureRecognizer(edgeDeferRecognizer)
-            }
-        }
-
         func attachIfNeeded(from anchor: UIView) {
-            guard anchor.window != nil else { return }
+            edgeDeferRecognizer?.isEnabled = isEnabled
+            guard isEnabled, anchor.window != nil else { return }
 
             if pagerScrollView == nil, let foundPager = Self.enclosingPagerScrollView(from: anchor) {
                 installEdgeDeferRecognizer(on: foundPager)
             }
 
-            if let pagerScrollView,
-               let pageContainer = Self.pageRootContainer(from: anchor, below: pagerScrollView) {
-                linkCollectionSwipeRecognizers(in: pageContainer, outerPager: pagerScrollView)
+            guard let pagerScrollView else { return }
+            if let cachedCollectionView, cachedCollectionView.window != nil {
+                linkSwipeRecognizers(on: cachedCollectionView, outerPager: pagerScrollView)
+                return
+            }
+
+            let pageContainer: UIView?
+            if let cachedPageContainer, cachedPageContainer.superview === pagerScrollView {
+                pageContainer = cachedPageContainer
+            } else {
+                pageContainer = Self.pageRootContainer(from: anchor, below: pagerScrollView)
+                cachedPageContainer = pageContainer
+            }
+            if let pageContainer, let collectionView = Self.firstCollectionView(in: pageContainer) {
+                cachedCollectionView = collectionView
+                linkSwipeRecognizers(on: collectionView, outerPager: pagerScrollView)
             }
         }
 
@@ -113,6 +138,8 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
             }
             edgeDeferRecognizer = nil
             pagerScrollView = nil
+            cachedPageContainer = nil
+            cachedCollectionView = nil
             linkedSwipeRecognizers.removeAllObjects()
         }
 
@@ -122,14 +149,14 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
             recognizer.cancelsTouchesInView = false
             recognizer.delaysTouchesBegan = false
             recognizer.delaysTouchesEnded = false
+            recognizer.isEnabled = isEnabled
             recognizer.delegate = self
             scrollView.addGestureRecognizer(recognizer)
             pagerScrollView = scrollView
             edgeDeferRecognizer = recognizer
         }
 
-        private func linkCollectionSwipeRecognizers(in root: UIView, outerPager: UIScrollView) {
-            guard let collectionView = Self.firstCollectionView(in: root) else { return }
+        private func linkSwipeRecognizers(on collectionView: UICollectionView, outerPager: UIScrollView) {
             for recognizer in collectionView.gestureRecognizers ?? [] {
                 guard let pan = recognizer as? UIPanGestureRecognizer,
                       pan !== collectionView.panGestureRecognizer,
@@ -144,7 +171,8 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
         // MARK: - UIGestureRecognizerDelegate
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard gestureRecognizer === edgeDeferRecognizer,
+            guard isEnabled,
+                  gestureRecognizer === edgeDeferRecognizer,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let scrollView = pagerScrollView else {
                 return false
@@ -152,6 +180,9 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
             return CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
                 contentOffsetX: scrollView.contentOffset.x,
                 leadingInset: scrollView.adjustedContentInset.left,
+                trailingInset: scrollView.adjustedContentInset.right,
+                contentWidth: scrollView.contentSize.width,
+                boundsWidth: scrollView.bounds.width,
                 translation: pan.translation(in: scrollView),
                 velocity: pan.velocity(in: scrollView),
                 isRTL: scrollView.effectiveUserInterfaceLayoutDirection == .rightToLeft,
@@ -163,7 +194,8 @@ struct CompactPagerLeadingSwipeBridge: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard gestureRecognizer === edgeDeferRecognizer,
+            guard isEnabled,
+                  gestureRecognizer === edgeDeferRecognizer,
                   let scrollView = pagerScrollView else {
                 return false
             }

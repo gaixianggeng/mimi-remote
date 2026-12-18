@@ -239,6 +239,56 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             ),
             "RTL 布局下前导方向镜像为负 X"
         )
+        XCTAssertTrue(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 780,
+                leadingInset: 0,
+                trailingInset: 0,
+                contentWidth: 1170,
+                boundsWidth: 390,
+                translation: CGPoint(x: -18, y: 1),
+                velocity: .zero,
+                isRTL: true
+            ),
+            "RTL 带完整容器宽度时第 0 页位于最右 maxOffsetX，负 X 拖动应退让外层分页"
+        )
+        XCTAssertFalse(
+            CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
+                contentOffsetX: 0,
+                leadingInset: 0,
+                trailingInset: 0,
+                contentWidth: 1170,
+                boundsWidth: 390,
+                translation: CGPoint(x: -18, y: 1),
+                velocity: .zero,
+                isRTL: true
+            ),
+            "RTL 停在末尾项目页（x=0）时不应误把该页当成第 0 页退让外层分页"
+        )
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .connected("mac"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false,
+                isMissingTailcatEndpoint: true
+            ),
+            "Tailcat 缺少 endpoint 且非连接建立中时，我的圆钮应与发送断线判定一致亮警告微点"
+        )
+        XCTAssertFalse(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .connected("mac"),
+                isEstablishingConnection: true,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false,
+                isMissingTailcatEndpoint: true
+            ),
+            "连接建立预热窗口内不因暂缺 Tailcat endpoint 提前误报警告微点"
+        )
         XCTAssertFalse(
             CompactPagerLeadingSwipePolicy.shouldDeferOuterPager(
                 contentOffsetX: 0,

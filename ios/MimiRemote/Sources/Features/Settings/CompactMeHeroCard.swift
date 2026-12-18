@@ -323,11 +323,11 @@ struct CompactMeHeroCard: View {
                         .foregroundStyle(tokens.tertiaryText)
                 }
             }
-            .frame(width: 40, height: 32, alignment: .trailing)
+            .frame(width: 44, height: 44, alignment: .trailing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.vertical, -8)
+        .padding(.vertical, -14)
         .disabled(isRefreshingQuota)
         .accessibilityLabel(
             isRefreshingQuota
