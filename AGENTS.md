@@ -20,6 +20,12 @@
 4. 确认适用的 `Studio Apple / <任务>` 和 `Studio Go / linux` 成功状态已发布，再开 PR 或把原 PR 分支快进到同一提交。基线或提交变化须重新核验。Studio 不可用或证据不匹配时回退托管，测试失败先排查，不能手填成功状态。
 5. 核对 GitHub 分流结果和最新 `PR Gate`。必需检查通过且获授权后用普通双亲合并，核对 `Main CI` 摘要中的复用项、补跑项和独立的完整历史安全检查。
 
+## 托管 Runner 排队熔断与分流
+
+- 等待 GitHub CI 或发布时，在可信主线用 `python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"` 只读跟踪。未分配机器满 5 分钟先报告并评估分流，保留在途任务。恢复等待和退出码见[排队处置](docs/operations/apple-ci.md#托管-runner-排队熔断与分流)。
+- **首次确认托管 Runner 分配超时就停止原样重跑**，不用等其他任务结束。主动告知用户运行链接、受影响任务、实际等待时长、测试是否启动及下一步。优先评估拆分独立改动或先在 Studio 验证。必须托管时说明原因，保留已通过的结果。普通取消、测试失败和监听中断单独排查，不能绕过必需检查。
+- [定时 Nightly](docs/nightly-release.md) 有成功发布基线时，仅 iOS 客户端构建输入的最终内容变化才发 TestFlight 新包。纯后端、CI 或非随包文档改动跳过。待分发的旧包按原回执恢复，上传结果不明先核实。
+
 ## 始终适用
 
 - GitHub Issues 唯一账本是 `gaixianggeng/mimi-remote`，不创建或同步 Linear 问题。
