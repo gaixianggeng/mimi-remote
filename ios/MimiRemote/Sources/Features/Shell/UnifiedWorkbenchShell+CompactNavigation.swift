@@ -188,15 +188,6 @@ extension UnifiedWorkbenchShell {
                 showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
                 presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
             )
-        case .devices:
-            WorkbenchDevicesSheetView(
-                navigation: settingsNavigation,
-                qrScannerPresentation: settingsQRCodeScanner
-            )
-            .hostSwitchToastsInSettingsSheet(
-                showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
-                presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
-            )
         }
     }
 }

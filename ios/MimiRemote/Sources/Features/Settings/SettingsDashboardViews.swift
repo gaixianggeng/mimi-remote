@@ -52,9 +52,6 @@ struct ConnectionSettingsView: View {
                         isPresentingAddComputerForManualConnection = true
                     }
                 },
-                onOpenConnectionRoute: {
-                    navigation.push(.tailcat, usesDevicePath: isDevicesTab)
-                },
                 usesDevicePath: isDevicesTab,
                 notificationPresentation: showsAddComputerEntry
                     ? DeviceNotificationRowPresentation.resolve(

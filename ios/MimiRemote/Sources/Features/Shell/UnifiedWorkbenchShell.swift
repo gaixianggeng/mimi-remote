@@ -285,11 +285,6 @@ struct UnifiedWorkbenchShell: View {
             isMigratingSettingsSheetToWide = false
         } else if sheetPresentationState.presentation == nil {
             switch dismissedDestination {
-            case .devices:
-                if sessionStore.mimiRelaySetupProfileID == nil,
-                   managedConnectionEntitlementStore.pendingRoute == nil {
-                    settingsNavigation.devicePath = []
-                }
             case .me:
                 if sessionStore.mimiRelaySetupProfileID == nil,
                    managedConnectionEntitlementStore.pendingRoute == nil {
@@ -309,7 +304,6 @@ struct UnifiedWorkbenchShell: View {
         if let destination = next.presentation?.destination {
             lastPresentedSheetDestination = destination
         }
-        settingsNavigation.isPresentingDevicesSheet = (next.presentation?.destination == .devices)
         let previousIsSettings = previous.presentation?.destination.isSettingsFamily == true
         let nextIsSettings = next.presentation?.destination.isSettingsFamily == true
         if previousIsSettings != nextIsSettings {
@@ -1795,17 +1789,13 @@ struct UnifiedWorkbenchShell: View {
             showingInspector = true
         }
 
-        if let presentedDestination = sheetPresentationState.presentation?.destination,
-           presentedDestination == .me || presentedDestination == .devices {
-            let migratesToDevices = presentedDestination == .devices
-                || settingsNavigation.mePath.first == .connection
+        if sheetPresentationState.presentation?.destination == .me {
+            let migratesToDevices = settingsNavigation.mePath.first == .connection
             isMigratingSettingsSheetToWide = true
             updateSheetPresentation { $0.dismiss() }
             if migratesToDevices {
-                if settingsNavigation.mePath.first == .connection {
-                    settingsNavigation.devicePath = Array(settingsNavigation.mePath.dropFirst())
-                    settingsNavigation.mePath = []
-                }
+                settingsNavigation.devicePath = Array(settingsNavigation.mePath.dropFirst())
+                settingsNavigation.mePath = []
                 open(.devices, layout: layout, origin: .layoutSynchronization)
             } else {
                 open(.me, layout: layout, origin: .layoutSynchronization)

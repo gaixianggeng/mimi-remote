@@ -199,6 +199,20 @@ struct SettingsGroupHeader<Accessory: View>: View {
     }
 }
 
+/// 设置链路内嵌信息微格（我的弹窗英雄卡、电脑连接状态大卡等）共用的表面填充色。
+enum SettingsSurfaceStyle {
+    static func tileFill(
+        colorScheme: ColorScheme,
+        reduceTransparency: Bool
+    ) -> Color {
+        if colorScheme == .dark {
+            return Color.white.opacity(reduceTransparency ? 0.11 : 0.06)
+        }
+        return Color(red: 120.0 / 255.0, green: 116.0 / 255.0, blue: 130.0 / 255.0)
+            .opacity(reduceTransparency ? 0.13 : 0.08)
+    }
+}
+
 /// 紧凑「我的」半高毛玻璃弹窗环境标识：根页与全部二级页据此统一透明玻璃底与半透明分组卡片，
 /// 不影响 iPad 侧栏与独立设置页既有视觉与快照。
 private struct SettingsUsesTranslucentSheetKey: EnvironmentKey {

@@ -17,13 +17,12 @@ enum WorkbenchSheetDestination: String, Hashable {
     case newSession
     case settings
     case me
-    case devices
 
     var isSettingsFamily: Bool {
         switch self {
         case .newSession:
             return false
-        case .settings, .me, .devices:
+        case .settings, .me:
             return true
         }
     }

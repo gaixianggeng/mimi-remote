@@ -11,19 +11,6 @@ enum CompactMeSheetMetrics {
     static var defaultDetent: PresentationDetent {
         .fraction(defaultDetentFraction)
     }
-
-    /// 始终以默认半高打开，用户可自行上拉到全高；推入或返回二级页全程保持当前高度不动，
-    /// 避免与导航横推动画叠加造成顿挫。
-    static func initialDetent(mePathCount _: Int = 0) -> PresentationDetent {
-        defaultDetent
-    }
-
-    static func detentAfterNavigationChange(
-        current: PresentationDetent,
-        mePathCount _: Int
-    ) -> PresentationDetent {
-        current
-    }
 }
 
 /// 紧凑单画布「我的」半高毛玻璃弹窗容器：

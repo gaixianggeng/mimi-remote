@@ -205,8 +205,8 @@ final class DeviceTabNavigationTests: XCTestCase {
         XCTAssertEqual(state.visibleSessionID(usesCompactNavigation: true), "original-session")
     }
 
-    func testMeAndDevicesSheetDestinationsNeverInheritNewSessionZoomSource() {
-        for destination in [WorkbenchSheetDestination.me, .devices, .settings] {
+    func testMeAndSettingsSheetDestinationsNeverInheritNewSessionZoomSource() {
+        for destination in [WorkbenchSheetDestination.me, .settings] {
             var sheetState = WorkbenchSheetPresentationState()
             sheetState.present(destination, source: .sidebarNewSession)
             XCTAssertTrue(destination.isSettingsFamily)
@@ -218,17 +218,16 @@ final class DeviceTabNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testDevicesSheetRoutesRouteLinkPushToDevicePath() {
+    func testSettingsNavigationPushRoutesByTargetPathAndDeduplicates() {
         let navigation = SettingsNavigationState()
 
         navigation.push(.tailcat, usesDevicePath: false)
         XCTAssertEqual(navigation.mePath, [.tailcat])
         XCTAssertTrue(navigation.devicePath.isEmpty)
 
-        navigation.isPresentingDevicesSheet = true
-        navigation.push(.tailcat, usesDevicePath: false)
+        navigation.push(.tailcat, usesDevicePath: true)
         XCTAssertEqual(navigation.devicePath, [.tailcat])
-        navigation.push(.tailcat, usesDevicePath: false)
+        navigation.push(.tailcat, usesDevicePath: true)
         XCTAssertEqual(navigation.devicePath, [.tailcat], "重复点击不得重复压栈")
     }
 
@@ -264,33 +263,12 @@ final class DeviceTabNavigationTests: XCTestCase {
         XCTAssertNil(bridge.activeWorkspaceID)
     }
 
-    func testCompactMeSheetMetricsPreservesCurrentDetentAcrossSubpageNavigation() {
+    func testCompactMeSheetMetricsUsesHalfHeightDefaultDetentFraction() {
         XCTAssertGreaterThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.64)
         XCTAssertLessThanOrEqual(CompactMeSheetMetrics.defaultDetentFraction, 0.72)
         XCTAssertEqual(
-            CompactMeSheetMetrics.initialDetent(mePathCount: 0),
-            CompactMeSheetMetrics.defaultDetent
-        )
-        XCTAssertEqual(
-            CompactMeSheetMetrics.initialDetent(mePathCount: 1),
             CompactMeSheetMetrics.defaultDetent,
-            "v4 保持半高初始尺寸，不再自动拉高到全高"
-        )
-        XCTAssertEqual(
-            CompactMeSheetMetrics.detentAfterNavigationChange(
-                current: CompactMeSheetMetrics.defaultDetent,
-                mePathCount: 1
-            ),
-            CompactMeSheetMetrics.defaultDetent,
-            "推入二级页时保持当前半高，不与横推动画叠加顿挫"
-        )
-        XCTAssertEqual(
-            CompactMeSheetMetrics.detentAfterNavigationChange(current: .large, mePathCount: 1),
-            .large
-        )
-        XCTAssertEqual(
-            CompactMeSheetMetrics.detentAfterNavigationChange(current: .large, mePathCount: 0),
-            .large
+            .fraction(CompactMeSheetMetrics.defaultDetentFraction)
         )
     }
 

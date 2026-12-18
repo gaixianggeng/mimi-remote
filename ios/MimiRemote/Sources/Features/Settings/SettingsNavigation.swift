@@ -285,9 +285,6 @@ final class SettingsNavigationState: ObservableObject {
         didSet { clearErrorWhenEnteringAddComputer(from: oldValue, to: devicePath) }
     }
     @Published var profileRenamePresentation = ConnectionProfileRenamePresentationState()
-    /// 紧凑单画布以独立 Sheet 呈现设备页（`isDevicesTab: false`）但继续共享 `devicePath`；
-    /// 此时 `push(_:usesDevicePath: false)`（如「连接线路」）仍须写入 `devicePath`。
-    var isPresentingDevicesSheet = false
     let connectionDraft = ConnectionSettingsDraft()
     let transientPreferences = SettingsTransientPreferences()
 
@@ -316,10 +313,10 @@ final class SettingsNavigationState: ObservableObject {
         }
     }
 
-    /// 设备 Tab 与紧凑设备 Sheet 使用 `devicePath`，独立设置 Sheet 与首次连接使用 `mePath`；
+    /// 设备 Tab 使用 `devicePath`，独立设置 Sheet 与首次连接使用 `mePath`；
     /// 连续重复点按同一入口时不重复压栈。
     func push(_ destination: SettingsDestination, usesDevicePath: Bool) {
-        if usesDevicePath || isPresentingDevicesSheet {
+        if usesDevicePath {
             guard devicePath.last != destination else { return }
             devicePath.append(destination)
         } else {
@@ -863,52 +860,6 @@ struct WorkbenchSettingsPage: View {
         }
         .environmentObject(qrScannerPresentation)
         .environment(\.settingsUsesWorkbenchCanvas, true)
-    }
-}
-
-/// 紧凑单画布顶栏「设备」入口弹出的独立 Sheet。
-/// 复用 `settingsNavigation.devicePath` 与 `settingsQRCodeScanner`，保留右上角「完成」与配对完成自动收起，
-/// 同时在宽窄布局切换时与宽屏设备页共享导航栈与草稿。
-struct WorkbenchDevicesSheetView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
-    @EnvironmentObject private var themeStore: ThemeStore
-    @ObservedObject var navigation: SettingsNavigationState
-    @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
-
-    var body: some View {
-        let systemColorScheme = themeSystemColorScheme ?? colorScheme
-        let resolvedColorScheme = themeStore.resolvedColorScheme(for: systemColorScheme)
-        let tokens = themeStore.tokens(for: systemColorScheme)
-
-        NavigationStack(path: $navigation.devicePath) {
-            ConnectionSettingsView(
-                qrScannerPresentation: qrScannerPresentation,
-                navigation: navigation,
-                isDevicesTab: false
-            )
-            .navigationDestination(for: SettingsDestination.self) { destination in
-                SettingsDestinationView(
-                    navigation: navigation,
-                    qrScannerPresentation: qrScannerPresentation,
-                    destination: destination,
-                    usesDevicePath: false
-                )
-            }
-        }
-        .environmentObject(qrScannerPresentation)
-        .environment(\.settingsUsesWorkbenchCanvas, false)
-        .environment(\.settingsSheetDismiss, { dismiss() })
-        .tint(tokens.accent)
-        .preferredColorScheme(resolvedColorScheme)
-        .environment(\.colorScheme, resolvedColorScheme)
-        .onAppear {
-            navigation.isPresentingDevicesSheet = true
-        }
-        .onDisappear {
-            navigation.isPresentingDevicesSheet = false
-        }
     }
 }
 

@@ -120,8 +120,6 @@ struct InitialConnectionSettingsSections: View {
     let onRequestProfileRename: (ConnectionProfile) -> Void
     /// 手动表单只在添加电脑页渲染；设备首页上的扫码/重新配对回落到手动时，由外壳把那一页推出来。
     var onRequestManualConnection: (() -> Void)? = nil
-    /// 「连接线路」左侧点击跳转连接方式二级页，由外层决定推入设备 Tab 或独立设置 Sheet 的导航路径。
-    var onOpenConnectionRoute: (() -> Void)? = nil
     /// 配对或添加电脑提交成功后的导航收尾（由添加页自动返回上一层，或由独立设置 sheet 自动关闭）。
     var usesDevicePath = false
     /// 由外壳传入的通知来源展示模型，并入「连接设置」分组单行呈现。

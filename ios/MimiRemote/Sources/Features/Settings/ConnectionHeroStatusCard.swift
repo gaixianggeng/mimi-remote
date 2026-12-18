@@ -135,7 +135,7 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let tileFill = Self.tileFill(
+        let tileFill = SettingsSurfaceStyle.tileFill(
             colorScheme: colorScheme,
             reduceTransparency: reduceTransparency
         )
@@ -401,14 +401,6 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
         case .neutral:
             return tokens.secondaryText
         }
-    }
-
-    static func tileFill(colorScheme: ColorScheme, reduceTransparency: Bool) -> Color {
-        if colorScheme == .dark {
-            return Color.white.opacity(reduceTransparency ? 0.10 : 0.06)
-        }
-        return Color(red: 120.0 / 255.0, green: 116.0 / 255.0, blue: 130.0 / 255.0)
-            .opacity(reduceTransparency ? 0.12 : 0.08)
     }
 }
 

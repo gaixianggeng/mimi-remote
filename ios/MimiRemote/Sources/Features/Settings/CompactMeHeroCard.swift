@@ -17,11 +17,10 @@ enum CompactMeSheetSurfaceStyle {
         colorScheme: ColorScheme,
         reduceTransparency: Bool
     ) -> Color {
-        if colorScheme == .dark {
-            return Color.white.opacity(reduceTransparency ? 0.11 : 0.06)
-        }
-        return Color(red: 120.0 / 255.0, green: 116.0 / 255.0, blue: 130.0 / 255.0)
-            .opacity(reduceTransparency ? 0.13 : 0.08)
+        SettingsSurfaceStyle.tileFill(
+            colorScheme: colorScheme,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     static func quotaTrackFill(colorScheme: ColorScheme) -> Color {
