@@ -59,7 +59,9 @@ class SubmitTests(unittest.TestCase):
                     return ""
                 if args == ("rev-parse", "HEAD"):
                     return BASE if Path(cwd) == main_dir else HEAD
-                if args == ("rev-parse", "origin/main"):
+                if args == ("rev-parse", "refs/heads/codex/gh-7-partial"):
+                    return HEAD
+                if args in (("rev-parse", "refs/remotes/origin/main"), ("merge-base", BASE, HEAD)):
                     return BASE
                 if args == ("merge-tree", "--write-tree", BASE, HEAD):
                     return TREE
@@ -68,7 +70,8 @@ class SubmitTests(unittest.TestCase):
                 return ""
 
             with patch.object(submit, "git", side_effect=fake_git), \
-                    patch.object(submit, "find_main_worktree", return_value=main_dir), \
+                    patch.object(submit, "find_worktree", return_value=main_dir), \
+                    patch.object(submit, "remote_main", return_value=BASE), \
                     patch.object(submit, "scoped_lanes", return_value=(["ios", "linux_go"], [])), \
                     patch.object(submit, "owner_id", return_value=OWNER_ID), \
                     patch.object(submit, "missing_lanes", return_value=["linux_go"]), \
@@ -146,7 +149,9 @@ class SubmitTests(unittest.TestCase):
                     return ""
                 if args == ("rev-parse", "HEAD"):
                     return BASE if Path(cwd) == main_dir else HEAD
-                if args == ("rev-parse", "origin/main"):
+                if args == ("rev-parse", "refs/heads/codex/gh-7-fast"):
+                    return HEAD
+                if args in (("rev-parse", "refs/remotes/origin/main"), ("merge-base", BASE, HEAD)):
                     return BASE
                 if args == ("merge-tree", "--write-tree", BASE, HEAD):
                     return TREE
@@ -158,7 +163,8 @@ class SubmitTests(unittest.TestCase):
                 ctrl_calls.append((branch, head, flag))
 
             with patch.object(submit, "git", side_effect=fake_git), \
-                    patch.object(submit, "find_main_worktree", return_value=main_dir), \
+                    patch.object(submit, "find_worktree", return_value=main_dir), \
+                    patch.object(submit, "remote_main", return_value=BASE), \
                     patch.object(submit, "scoped_lanes", return_value=(["ios"], [])), \
                     patch.object(submit, "owner_id", return_value=OWNER_ID), \
                     patch.object(submit, "missing_lanes", return_value=["ios"]), \

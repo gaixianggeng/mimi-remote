@@ -77,11 +77,93 @@ def parse_worktrees(porcelain):
     return entries
 
 
-def find_main_worktree(cwd):
-    for path, branch in parse_worktrees(git(cwd, "worktree", "list", "--porcelain")):
-        if branch == "refs/heads/main":
+def find_worktree(cwd, branch):
+    for path, ref in parse_worktrees(git(cwd, "worktree", "list", "--porcelain")):
+        if ref == f"refs/heads/{branch}":
             return path
-    raise RuntimeError("未找到指向 main 的 worktree；请传入 --main-dir 指定干净的 main 目录。")
+    return None
+
+
+def main_worktree(cwd, explicit):
+    if not explicit:
+        path = find_worktree(cwd, "main")
+        if not path:
+            raise RuntimeError("请先在独立工作树检出 main。")
+        return path
+    path = explicit.resolve()
+    # 新合并提交尚未推送，控制器必须能从同一 Git 对象库读取它。
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if (Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
+            or Path(git(path, *common)).resolve() != Path(git(cwd, *common)).resolve()):
+        raise RuntimeError("--main-dir 必须是同一仓库的 main 工作树根目录。")
+    return path
+
+
+def check_checkout(path, branch, expected):
+    if (git(path, "symbolic-ref", "--short", "HEAD", check=False) != branch
+            or git(path, "rev-parse", "HEAD") != expected):
+        raise RuntimeError(f"{branch} 工作树的分支或提交已变化，请重新核对。")
+    if git(path, "status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError(f"{branch} 工作树有未提交改动，请先处理。")
+
+
+def remote_main():
+    ref = gh_api("git/ref/heads/main")
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if (not isinstance(obj, dict) or ref.get("ref") != "refs/heads/main"
+            or obj.get("type") != "commit" or not publisher.valid_sha(obj.get("sha"))):
+        raise RuntimeError("无法核实远端 main。")
+    return obj["sha"]
+
+
+def sync_main(main_dir, dry_run):
+    current = git(main_dir, "rev-parse", "HEAD")
+    check_checkout(main_dir, "main", current)
+    if not dry_run:
+        git(main_dir, "fetch", "--quiet", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main")
+    base = remote_main()
+    if dry_run and current != base:
+        print(f"[dry-run] 将尝试快进 main {current[:12]} -> {base[:12]}，再按最新范围判断是否合入主题分支。")
+        return None
+    if not dry_run and git(main_dir, "rev-parse", "refs/remotes/origin/main") != base:
+        raise RuntimeError("origin/main 与 GitHub 主线不一致，请核对远端后重新提交。")
+    check_checkout(main_dir, "main", current)
+    if current != base:
+        if git(main_dir, "merge-base", current, base) != current:
+            raise RuntimeError("本地 main 领先或已分叉，无法自动快进。")
+        git(main_dir, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", base)
+        check_checkout(main_dir, "main", base)
+        print(f"已快进 main {current[:12]} -> {base[:12]}")
+    return base
+
+
+def candidate_tree(main_dir, base, head):
+    try:
+        tree = git(main_dir, "merge-tree", "--write-tree", base, head)
+    except RuntimeError:
+        raise RuntimeError("无法预合并，请检查主题分支与 main 的冲突及提交是否可用。") from None
+    if not publisher.valid_sha(tree):
+        raise RuntimeError("无法核实合并树。")
+    return tree
+
+
+def merge_main(topic_dir, branch, head, base, tree):
+    # 不改写已推送的提交。只允许把刚才预合并过的固定基线并入已审阅的分支尖端。
+    check_checkout(topic_dir, branch, head)
+    git(topic_dir, "merge", "--no-ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
+        "-m", f"Merge main into {branch} for Studio validation", base)
+    merged = git(topic_dir, "rev-parse", "HEAD")
+    check_checkout(topic_dir, branch, merged)
+    if git(topic_dir, "show", "-s", "--format=%P %T", merged) != f"{head} {base} {tree}":
+        raise RuntimeError("实际合并的父提交或文件树与预检不符，请重新审阅。")
+    print(f"已将 main {base[:12]} 合入 {branch}，待验证提交 {head[:12]} -> {merged[:12]}")
+    return merged
+
+
+def check_candidate(cwd, main_dir, branch, base, head):
+    check_checkout(main_dir, "main", base)
+    if git(cwd, "rev-parse", f"refs/heads/{branch}") != head or remote_main() != base:
+        raise RuntimeError("主题分支或远端 main 已变化，请重新审阅并提交，不能沿用旧证明。")
 
 
 def validate_branch(branch):
@@ -225,9 +307,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="Studio SSH 别名；默认读取 git config --local mimi.studioHost")
     parser.add_argument("--branch", help="待提交的 codex/ 分支；默认使用当前分支")
-    parser.add_argument("--head", help="待提交完整 SHA；默认取目标分支 HEAD")
-    parser.add_argument("--main-dir", type=Path, help="干净且同步的 main worktree 路径；默认自动查找")
-    parser.add_argument("--dry-run", action="store_true", help="仅展示计划，不推送、不执行 Studio、不改动远端")
+    parser.add_argument("--head", help="同步前已审阅的主题分支完整 SHA，默认取该分支尖端")
+    parser.add_argument("--main-dir", type=Path, help="干净的 main 工作树，自动查找并仅允许快进")
+    parser.add_argument("--dry-run", action="store_true", help="仅展示计划，不同步分支、不推送、不执行 Studio")
     parser.add_argument("--no-rescue", action="store_true", help="发布证明后不自动取消并重跑已在排队的托管 PR Gate")
     parser.add_argument("--rescue-only", action="store_true", help="仅检查并重跑已抢跑托管队列的 PR Gate")
     args = parser.parse_args(argv)
@@ -237,56 +319,56 @@ def main(argv=None):
     branch = args.branch or current_branch
     validate_branch(branch)
 
-    if args.head:
-        head = args.head
-    elif current_branch == branch:
-        if git(cwd, "status", "--porcelain", "--untracked-files=all"):
-            raise RuntimeError("当前工作树有未提交改动，请先提交后再运行。")
-        head = git(cwd, "rev-parse", "HEAD")
-    else:
-        head = git(cwd, "rev-parse", f"refs/heads/{branch}")
+    head = args.head or git(cwd, "rev-parse", f"refs/heads/{branch}")
     if not publisher.valid_sha(head):
         raise RuntimeError(f"无效的完整提交 SHA：{head}")
 
-    main_dir = args.main_dir.resolve() if args.main_dir else find_main_worktree(cwd)
-    if git(main_dir, "symbolic-ref", "--short", "HEAD") != "main":
-        raise RuntimeError(f"{main_dir} 不在 main 分支上。")
-    if git(main_dir, "status", "--porcelain", "--untracked-files=all"):
-        raise RuntimeError(f"main worktree 不干净：{main_dir}")
+    if args.rescue_only:
+        if current_branch == branch and not args.head:
+            check_checkout(cwd, branch, head)
+        rescued = rescue_hosted_runs(head, dry_run=args.dry_run)
+        print("已重路由运行:", rescued if rescued else "(无抢跑托管任务)")
+        return 0
 
-    if not args.dry_run:
-        git(main_dir, "fetch", "--quiet", "--no-tags", "origin", "main")
-    base = git(main_dir, "rev-parse", "HEAD")
-    origin_main = git(main_dir, "rev-parse", "origin/main")
-    if base != origin_main:
-        raise RuntimeError(f"本地 main ({base[:12]}) 与 origin/main ({origin_main[:12]}) 不一致，请先同步 main。")
+    if args.head and git(cwd, "rev-parse", f"refs/heads/{branch}") != head:
+        raise RuntimeError("--head 必须与同步前已审阅的主题分支尖端一致。")
+    topic_dir = cwd if current_branch == branch else find_worktree(cwd, branch)
+    if topic_dir:
+        check_checkout(topic_dir, branch, head)
+    main_dir = main_worktree(cwd, args.main_dir)
+    base = sync_main(main_dir, args.dry_run)
+    if base is None:
+        return 0
 
-    tree = git(main_dir, "merge-tree", "--write-tree", base, head)
-    if not publisher.valid_sha(tree):
-        raise RuntimeError("合并树计算失败，可能存在与 main 的冲突。")
-
+    tree = candidate_tree(main_dir, base, head)
     eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+    if eligible:
+        host = args.host or git(main_dir, "config", "--local", "--get", "mimi.studioHost", check=False)
+        if not host and not args.dry_run:
+            raise RuntimeError("未提供 --host 且本地未配置 git config --local mimi.studioHost。")
+    if eligible and git(main_dir, "merge-base", base, head) != base:
+        if not topic_dir:
+            raise RuntimeError(f"请先在干净的工作树检出 {branch}，再自动合入 main。")
+        if args.dry_run:
+            print(f"[dry-run] 将把 main {base[:12]} 合入 {branch}，按新提交重新核对范围与 Studio 证明。")
+            return 0
+        head = merge_main(topic_dir, branch, head, base, tree)
+        tree = candidate_tree(main_dir, base, head)
+        eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+
     print(f"提交 {head[:12]} -> {branch} (base {base[:12]}, tree {tree[:12]})")
     print("Studio 可承接 lane:", ", ".join(eligible) if eligible else "(无)")
     if deferred:
         print("保持托管验证 lane:", ", ".join(deferred))
 
-    if args.rescue_only:
-        rescued = rescue_hosted_runs(head, dry_run=args.dry_run)
-        print("已重路由运行:", rescued if rescued else "(无抢跑托管任务)")
-        return 0
-
     if not eligible:
         if args.dry_run:
             print(f"[dry-run] 无需 Studio 证明，直接推送 {head[:12]} -> origin/{branch}")
             return 0
+        check_candidate(cwd, main_dir, branch, base, head)
         git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
         print(f"已推送 {branch}（无需 Studio 证明）。")
         return 0
-
-    host = args.host or git(main_dir, "config", "--local", "--get", "mimi.studioHost", check=False)
-    if not host:
-        raise RuntimeError("未提供 --host 且本地未配置 git config --local mimi.studioHost。")
 
     uid = owner_id()
     missing = missing_lanes(uid, base, head, tree, eligible)
@@ -297,6 +379,7 @@ def main(argv=None):
         if args.dry_run:
             print(f"[dry-run] 将确认推送 {head[:12]} -> origin/{branch}")
         else:
+            check_candidate(cwd, main_dir, branch, base, head)
             git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
         if not args.no_rescue:
             rescue_hosted_runs(head, dry_run=args.dry_run)
@@ -318,6 +401,7 @@ def main(argv=None):
             print(f"[dry-run] 尚未开 PR：先推 {branch}，在 Studio 跑 --plan 与 --publish，完成后即可开 PR")
         return 0
 
+    check_candidate(cwd, main_dir, branch, base, head)
     if pr_num:
         # 已有打开的 PR：先推临时分支避免提前触发原 PR 的托管排队。
         git(cwd, "push", "--force", "origin", f"{head}:refs/heads/{pre_branch}")
@@ -332,6 +416,7 @@ def main(argv=None):
             # 无论成功失败都尽量清理临时预验证分支，避免远端残留。
             git(cwd, "push", "origin", f":refs/heads/{pre_branch}", check=False)
 
+    check_candidate(cwd, main_dir, branch, base, head)
     if pr_num:
         git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
         print(f"Studio 证明已发布并已更新 PR #{pr_num} 分支 {branch}。")
