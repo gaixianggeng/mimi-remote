@@ -1,9 +1,8 @@
 name: iOS Full Tests
 
 on:
-  schedule:
-    # 每天北京时间 03:40 运行（UTC 19:40），与 02:30 的 Nightly Internal TestFlight 错开。
-    - cron: "40 19 * * *"
+  # 每日 03:40 定时全量已迁至 Mac Studio LaunchAgent（scripts/ci-apple-daily-full.py）。
+  # GitHub 保留手动触发（用于重录托管基线快照或人工回归）以及 PR Gate 按路径调用。
   workflow_dispatch:
   # PR 由 PR Gate 按路径调用并等待，避免同一提交启动两次全量。
   workflow_call:
