@@ -59,6 +59,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let appearance = element("settings.appearance")
         scrollTo(appearance)
         XCTAssertEqual(appearance.frame.height, 52, accuracy: 1)
+        if expectsCompactNavigation {
+            closeSettingsSheet()
+            XCTAssertTrue(element("compact.dock.me").waitForExistence(timeout: 8))
+        }
     }
 
     func testPreferenceDetailAndSelectionSurviveRotation() throws {
@@ -160,9 +164,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     func testRepairPairingBannerPresentsScannerTwice() throws {
         // 紧凑单画布在关闭「设备」Sheet 后才露出工作台横幅，验证两次重新配对与返回。
         if expectsCompactNavigation {
-            let close = element("settings.close")
-            XCTAssertTrue(close.waitForExistence(timeout: 8))
-            close.tap()
+            closeSettingsSheet()
         }
         let repair = element("connection.repairPairing")
         XCTAssertTrue(repair.waitForExistence(timeout: 10))
@@ -183,8 +185,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             }
             XCTAssertNotNil(sheetBack)
             sheetBack?.tap()
-            XCTAssertTrue(element("settings.close").waitForExistence(timeout: 8))
-            element("settings.close").tap()
+            closeSettingsSheet()
             XCTAssertTrue(repair.waitForExistence(timeout: 8))
         }
 
@@ -571,6 +572,14 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         if unpaired.exists && unpaired.isHittable { return unpaired }
         XCTAssertTrue(paired.exists && paired.isHittable, "应能向上滚动到 settings.deviceCard")
         return paired
+    }
+
+    private func closeSettingsSheet() {
+        let close = element("settings.close")
+        XCTAssertTrue(close.waitForExistence(timeout: 8))
+        XCTAssertTrue(close.isHittable)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 8))
     }
 
     private func dismissCompactSheetIfPresented() {

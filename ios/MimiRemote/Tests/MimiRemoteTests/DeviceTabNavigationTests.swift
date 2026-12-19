@@ -566,10 +566,19 @@ final class DeviceTabNavigationTests: XCTestCase {
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
-        // SwiftUI 分别提交 Form 和原生工具栏。等待同一帧出现全部控件，避免在分片满载时
-        // 仅表单已经挂载就读取导航栏，也避免用嵌套 RunLoop 阻碍主 actor 上的后续提交。
+        // Button(role: .close) 可能由系统直接生成 UIBarButtonItem，进程内遍历
+        // SwiftUI 节点时没有对应标识。这里检查唯一的尾部动作，标识与实际关闭由 XCUITest 验证。
+        func hasCloseButton(in view: UIView) -> Bool {
+            if let bar = view as? UINavigationBar, bar.window != nil, !bar.isHidden, bar.alpha > 0.01,
+               !bar.bounds.isEmpty, let items = bar.topItem?.rightBarButtonItems,
+               items.count == 1, let close = items.first, close.isEnabled {
+                return true
+            }
+            return view.subviews.contains { hasCloseButton(in: $0) }
+        }
+
+        // SwiftUI 分别提交 Form 和工具栏，等待同一帧内出现所有控件。
         let expectedIDs = [
-            "settings.close",
             "settings.deviceCard",
             "settings.tokenUsage",
             "settings.tokenUsage.refresh",
@@ -579,6 +588,7 @@ final class DeviceTabNavigationTests: XCTestCase {
         ]
         let deadline = ContinuousClock.now + .seconds(5)
         var frames: [String: CGRect] = [:]
+        var hasCloseAction = false
         repeat {
             window.frame = bounds
             host.view.frame = window.bounds
@@ -586,10 +596,13 @@ final class DeviceTabNavigationTests: XCTestCase {
             frames = Dictionary(uniqueKeysWithValues: expectedIDs.compactMap { id in
                 accessibilityFrame(forIdentifier: id, in: window).map { (id, $0) }
             })
-            if frames.count == expectedIDs.count,
+            hasCloseAction = hasCloseButton(in: window)
+                || accessibilityFrame(forIdentifier: "settings.close", in: window) != nil
+            if hasCloseAction, frames.count == expectedIDs.count,
                let frame = frames["settings.defaultSendMethod"], frame.height > 0 { break }
             try await Task.sleep(for: .milliseconds(40))
         } while ContinuousClock.now < deadline
+        XCTAssertTrue(hasCloseAction, "半高弹窗需要可用的导航栏关闭操作")
         for id in expectedIDs {
             XCTAssertNotNil(frames[id], "半高「我的」弹窗应暴露 \(id)")
         }
@@ -627,16 +640,6 @@ final class DeviceTabNavigationTests: XCTestCase {
                     return view.convert(view.bounds, to: root)
                 }
                 return root.convert(object.accessibilityFrame, from: nil)
-            }
-            // 原生 inline 导航栏的关闭钮可能由 UIBarButtonItem 承载，
-            // 它并不一定作为独立 UIView 出现在 SwiftUI 的无障碍子树里。
-            if let bar = object as? UINavigationBar,
-               bar.window != nil, !bar.isHidden, bar.alpha > 0.01, !bar.bounds.isEmpty,
-               let top = bar.topItem {
-                for item in (top.rightBarButtonItems ?? []) + (top.leftBarButtonItems ?? []) {
-                    if let found = search(item) { return found }
-                    if let customView = item.customView, let found = search(customView) { return found }
-                }
             }
             if let elements = object.accessibilityElements {
                 for element in elements {
