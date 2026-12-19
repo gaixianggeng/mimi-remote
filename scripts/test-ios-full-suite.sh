@@ -166,16 +166,120 @@ append_rerecorded_summary() {
   fi
 }
 
+matching_simulators() {
+  # Studio 的可信试验要求 iOS 26.2 上恰好一台名叫 iPad Pro 13-inch (M5) 的模拟器。
+  # 额外分片机用单独的名字，避免下一次 Studio 证明在开跑前就停掉。
+  xcrun simctl list devices available -j | ruby -rjson -e '
+    devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
+    canonical = []
+    shards = []
+    devices.each do |device|
+      next unless device["isAvailable"]
+      name = device["name"]
+      if name == "iPad Pro 13-inch (M5)"
+        canonical << device.fetch("udid")
+      elsif name.start_with?("Mimi Full Shard ")
+        shards << device.fetch("udid")
+      end
+    end
+    (canonical.first(1) + shards).each { |udid| puts udid }
+  '
+}
+
+shard_dir="$result_dir/shards"
+shard_ids=()
+while IFS= read -r udid; do
+  [[ -n "$udid" ]] && shard_ids+=("$udid")
+done < <(matching_simulators || true)
+
+# 同型号模拟器不足两台时补一台。xcodebuild 并行克隆在部分机器上会因系统目录权限失败，
+# 所以分片使用已经存在、名称和系统版本都匹配的模拟器。
+if [[ "${#shard_ids[@]}" -lt 2 ]]; then
+  created="$(xcrun simctl create "Mimi Full Shard 2" com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB com.apple.CoreSimulator.SimRuntime.iOS-26-2 2>/dev/null || true)"
+  if [[ "$created" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+    shard_ids+=("$created")
+  fi
+fi
+
 test_status=0
-bash ./scripts/ios-dev.sh test \
-  -quiet \
-  -resultBundlePath "$result_bundle" \
-  -collect-test-diagnostics never \
-  -testLanguage zh-Hans \
-  -testRegion CN \
-  -retry-tests-on-failure \
-  -test-iterations 2 \
-  ${skip_args[@]+"${skip_args[@]}"} || test_status=$?
+if [[ "${#shard_ids[@]}" -ge 2 ]]; then
+  shard_count="${#shard_ids[@]}"
+  [[ "$shard_count" -le 3 ]] || shard_count=3
+  echo "==> 全量分到 ${shard_count} 台 iOS 26.2 的 iPad Pro 13-inch (M5)"
+  mkdir -p "$shard_dir"
+  python3 ./scripts/ios-full-suite-shards.py plan --shards "$shard_count" --out-dir "$shard_dir"
+  bash ./scripts/ios-dev.sh build-for-testing || test_status=$?
+  if [[ "$test_status" -eq 0 ]]; then
+    derived="$(bash ./scripts/ios-dev.sh test-derived-data-path)"
+    pids=()
+    for ((index = 0; index < shard_count; index++)); do
+      (
+        args=()
+        while IFS= read -r selector; do
+          [[ -n "$selector" ]] || continue
+          args+=("-only-testing:MimiRemoteTests/$selector")
+        done < "$shard_dir/shard$index.txt"
+        # 租约跟持有它的子 shell 走，测试结束才释放，避免和其他 worktree 抢同一台模拟器。
+        source ./scripts/ios-device-lease.sh
+        ios_lease_acquire_wait simulator "${shard_ids[$index]}" "iPad Pro 13-inch (M5)" \
+          "full-suite shard ${index}" "${IOS_DERIVED_DATA_PATH:-}" || exit $?
+        ios_lease_install_traps
+        xcrun simctl boot "${shard_ids[$index]}" >/dev/null 2>&1 || true
+        xcodebuild test-without-building \
+          -project ios/MimiRemote/MimiRemote.xcodeproj \
+          -scheme MimiRemote \
+          -configuration Debug \
+          -destination "platform=iOS Simulator,id=${shard_ids[$index]}" \
+          -derivedDataPath "$derived" \
+          CODE_SIGNING_ALLOWED=NO \
+          -quiet \
+          -resultBundlePath "$shard_dir/shard$index.xcresult" \
+          -collect-test-diagnostics never \
+          -testLanguage zh-Hans \
+          -testRegion CN \
+          -parallel-testing-enabled NO \
+          -retry-tests-on-failure \
+          -test-iterations 2 \
+          ${skip_args[@]+"${skip_args[@]}"} \
+          "${args[@]}"
+      ) > "$shard_dir/shard$index.log" 2>&1 &
+      pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+      wait "$pid" || test_status=$?
+    done
+    shard_json=()
+    for ((index = 0; index < shard_count; index++)); do
+      if [[ -d "$shard_dir/shard$index.xcresult" ]]; then
+        xcrun xcresulttool get test-results tests --path "$shard_dir/shard$index.xcresult" > "$shard_dir/shard$index.json" || test_status=$?
+        shard_json+=("$shard_dir/shard$index.json")
+      else
+        echo "分片 ${index} 没有生成结果包。" >&2
+        test_status=1
+      fi
+      cat "$shard_dir/shard$index.log"
+    done
+    if [[ "${#shard_json[@]}" -eq "$shard_count" ]]; then
+      python3 ./scripts/ios-full-suite-shards.py merge --output "$result_dir/tests.json" "${shard_json[@]}" || test_status=$?
+      shard_bundles=()
+      for ((index = 0; index < shard_count; index++)); do
+        shard_bundles+=("$shard_dir/shard$index.xcresult")
+      done
+      rm -rf "$result_bundle"
+      xcrun xcresulttool merge --output-path "$result_bundle" "${shard_bundles[@]}" || test_status=$?
+    fi
+  fi
+else
+  bash ./scripts/ios-dev.sh test \
+    -quiet \
+    -resultBundlePath "$result_bundle" \
+    -collect-test-diagnostics never \
+    -testLanguage zh-Hans \
+    -testRegion CN \
+    -retry-tests-on-failure \
+    -test-iterations 2 \
+    ${skip_args[@]+"${skip_args[@]}"} || test_status=$?
+fi
 
 # 在结果分类前先采集本次 run 重录的快照，既确保重录 artifact 不因后续步骤丢失，
 # 也让 verify-results 把重录快照漂移从抖动统计中剥离。
@@ -264,7 +368,9 @@ if [[ ! -d "$result_bundle" ]]; then
 fi
 
 extract_status=0
-xcrun xcresulttool get test-results tests --path "$result_bundle" > "$result_dir/tests.json" || extract_status=$?
+if [[ ! -s "$result_dir/tests.json" ]]; then
+  xcrun xcresulttool get test-results tests --path "$result_bundle" > "$result_dir/tests.json" || extract_status=$?
+fi
 if [[ "$extract_status" -ne 0 ]]; then
   echo "从 ${result_bundle} 提取测试结果失败（xcresulttool 退出码 ${extract_status}），无法核对执行数。" >&2
 fi
