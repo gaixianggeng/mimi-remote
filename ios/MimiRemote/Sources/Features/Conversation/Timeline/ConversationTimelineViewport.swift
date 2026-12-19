@@ -256,7 +256,7 @@ final class ConversationTimelineViewport {
 
     /// 仅在历史插入或补齐时短暂保留原正文的合成画面。List 继续布局、挂载和响应触摸，
     /// 不依赖估算高度，也不让“旧行已回收、代理还未找回”的中间页出现在屏幕上。
-    func beginHistoryTransition(for anchor: Anchor, canvas: UIColor) {
+    func beginHistoryTransition(for anchor: Anchor, messageRowCount: Int, canvas: UIColor) {
         guard let list = scrollView as? UICollectionView, list.window != nil, !isUserScrolling,
               let parent = list.superview, !list.bounds.isEmpty, list.numberOfSections > 0 else { return }
         let oldCount = list.numberOfItems(inSection: 0)
@@ -281,9 +281,12 @@ final class ConversationTimelineViewport {
                   list === self.scrollView, list.superview === parent, list.window != nil,
                   transition.frame == list.convert(list.bounds, to: parent),
                   !self.isUserScrolling else { return .cancel }
-            // 同行数的历史替换可能只改变高度。不要把旧布局的零偏差当成新布局已就绪。
-            guard list.numberOfSections > 0,
-                  list.numberOfItems(inSection: 0) != oldCount || list.contentSize.height != oldHeight
+            // 首节还包含加载入口和状态行，消息行数只是下界。新消息没挂齐时，
+            // 即使旧布局已连续多帧零偏差，也不能走同行数替换的时间兜底。
+            guard list.numberOfSections > 0 else { return .waiting }
+            let count = list.numberOfItems(inSection: 0)
+            guard count >= messageRowCount,
+                  count != oldCount || list.contentSize.height != oldHeight
                     || CACurrentMediaTime() - started >= 0.06,
                   let target = self.correctedOffset(for: anchor),
                   abs(target - list.contentOffset.y) < 1 else { return .waiting }

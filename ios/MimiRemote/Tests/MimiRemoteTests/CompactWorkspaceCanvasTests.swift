@@ -807,6 +807,9 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         appStore.connectionStatus = .connected("Connected")
         try await sessionStore.refreshWorkspaceCatalog()
         await sessionStore.refreshAppServerModelOptions()
+        // 先完成全库首屏请求，让下面的断言只等待画布渲染和搜索状态切换。
+        await sessionStore.refreshSessionLibraryIndexIfStale()
+        XCTAssertTrue(sessionStore.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID))
 
         final class SearchHostModel: ObservableObject {
             @Published var mode: CompactCanvasMode = .all

@@ -228,7 +228,7 @@ final class ConversationTimelineScrollController {
                 // 原行短暂离屏时，定位命令不能排在媒体的延时任务之后。
                 pendingWork?.cancel()
                 pendingWork = nil
-                viewport.beginHistoryTransition(for: anchor, canvas: canvas())
+                viewport.beginHistoryTransition(for: anchor, messageRowCount: snapshot.rows.count, canvas: canvas())
             }
         }
         return true

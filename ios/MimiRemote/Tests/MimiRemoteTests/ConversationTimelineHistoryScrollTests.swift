@@ -644,6 +644,56 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(anchor.candidates.first?.id, visibleID)
     }
 
+    func testHistoryTransitionWaitsForPrependedRowsEvenWhenOldLayoutIsStable() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        let list = UICollectionView(frame: window.bounds, collectionViewLayout: UICollectionViewFlowLayout())
+        window.rootViewController?.view.addSubview(list)
+        list.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "message")
+        let source = UICollectionViewDiffableDataSource<Int, Int>(collectionView: list) { list, path, _ in
+            list.dequeueReusableCell(withReuseIdentifier: "message", for: path)
+        }
+        var page = NSDiffableDataSourceSnapshot<Int, Int>()
+        page.appendSections([0])
+        page.appendItems([0])
+        await source.applySnapshotUsingReloadData(page)
+        list.layoutIfNeeded()
+
+        let viewport = ConversationTimelineViewport()
+        viewport.bind(list)
+        defer { viewport.reset() }
+        let marker = UIView(frame: CGRect(x: 0, y: 100, width: 100, height: 40))
+        list.addSubview(marker)
+        let id = UUID()
+        viewport.bindAnchorView([id], marker)
+        viewport.updateAnchorFrame([id], marker.convert(marker.bounds, to: nil))
+        // 过渡使用上一帧的真实快照，等窗口完成第一次显示后再发起前插。
+        let renderDeadline = Date().addingTimeInterval(2)
+        while list.snapshotView(afterScreenUpdates: false) == nil, Date() < renderDeadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let anchor = try XCTUnwrap(viewport.captureVisibleAnchor())
+        viewport.beginHistoryTransition(for: anchor, messageRowCount: 3, canvas: .systemBackground)
+        let transition = try XCTUnwrap(list.superview?.subviews.first { $0 is HistoryViewportTransition })
+        XCTAssertFalse(transition.isUserInteractionEnabled)
+        // 模拟旧布局稳定了多帧、SwiftUI 尚未提交新增行的窗口。
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(viewport.isRestoringHistoryViewport, "旧页零偏差不能提前撤掉过渡画面")
+
+        page.insertItems([-2, -1], beforeItem: 0)
+        await source.applySnapshotUsingReloadData(page)
+        list.layoutIfNeeded()
+        let deadline = Date().addingTimeInterval(0.6)
+        while transition.superview != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertNil(transition.superview, "新页已保位后应及时清理过渡画面")
+    }
+
     func testSlowHistoryLayoutKeepsTransitionUntilOriginalRowsSettle() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
