@@ -243,7 +243,9 @@ class AppleProofTests(unittest.TestCase):
 
     def test_workflow_changes_stay_hosted_and_ci_scripts_can_reuse_studio(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
-            for path in (b".github/workflows/ios.yml", b".GITHUB/action", b".github"):
+            for path in (b".github/workflows/ios.yml", b".GITHUB/action", b".github",
+                         b".github/workflows/apple-route.yml", b".github/workflows/pr-gate.yml",
+                         b".github/workflows/main-ci.yml"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect()
             for path in (b"scripts/ci-apple-proof.py",
@@ -251,6 +253,44 @@ class AppleProofTests(unittest.TestCase):
                          b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect("studio")
+
+    def test_per_lane_github_policy_allows_unaffected_lanes(self):
+        for lane in proof.LANES:
+            self.statuses.append(dict(self.status, context=proof.context(lane),
+                                      description=proof.description(BASE, HEAD, TREE, lane)))
+        # 无关 workflow 与模板改动不阻断任何 Studio lane。
+        for safe in (b".github/workflows/windows-ci.yml", b".github/workflows/nightly.yml",
+                     b".github/workflows/docs-ci.yml", b".github/pull_request_template.md",
+                     b".github/ISSUE_TEMPLATE/bug_report.yml"):
+            self.deltas = {f"{BASE}...{HEAD}": safe + b"\0"}
+            self.expect("studio", "ios")
+            self.expect("studio", "full")
+            self.expect("studio", "macos")
+            self.expect("studio", "linux_go")
+        # 修改单条 lane 自己的 workflow 只让该 lane 走托管，其余 lane 仍可复用 Studio。
+        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
+        self.expect("hosted", "full")
+        self.expect("studio", "ios_ui")
+        self.expect("studio", "ios")
+        self.expect("studio", "macos")
+        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/go-ci.yml\0"}
+        self.expect("hosted", "linux_go")
+        self.expect("studio", "ios")
+        self.expect("studio", "darwin_go")
+        self.deltas = {f"{BASE}...{HEAD}": b".github/actions/setup-ios-simulator/action.yml\0"}
+        self.expect("hosted", "ios")
+        self.expect("hosted", "ios_ui")
+        self.expect("hosted", "full")
+        self.expect("studio", "macos")
+        self.expect("studio", "linux_go")
+        # lane=None 只在全量阻断（共享门禁或未知 .github 路径）时返回 True。
+        with patch.object(proof.subprocess, "check_output", side_effect=self.fake_command):
+            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
+            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
+            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE, "full"))
+            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "ios_ui"))
+            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/pr-gate.yml\0"}
+            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE))
 
     def test_merged_push_and_unrelated_pr(self):
         self.push()

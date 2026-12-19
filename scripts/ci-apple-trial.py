@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -81,32 +82,41 @@ def ios_jobs(release=True):
     ]
 
 
-def plan(base, head):
+def proof_module():
+    spec = importlib.util.spec_from_file_location("proof", Path(__file__).with_name("ci-apple-proof.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def plan(base, head, blocked=frozenset()):
     scope = dict(line.split("=", 1) for line in read(
         "bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", head,
     ).splitlines())
     if scope["ios_full"] == "true" and scope["ios"] != "true":
         raise ValueError("Full tests require iOS checks")
     jobs = []
-    if scope["darwin_go"] == "true":
+    if scope["darwin_go"] == "true" and "darwin_go" not in blocked:
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["ios"] == "true":
         # A separate ios_ui proof cannot replace a normal core run.
-        jobs.extend(job for job in ios_jobs(release=False)
-                    if job[0] != "core" or scope["ios_full"] != "true")
-    if scope["macos"] == "true":
+        ios_lane = "ios_ui" if scope["ios_full"] == "true" else "ios"
+        if ios_lane not in blocked:
+            jobs.extend(job for job in ios_jobs(release=False)
+                        if job[0] != "core" or scope["ios_full"] != "true")
+    if scope["macos"] == "true" and "macos" not in blocked:
         jobs.append(("mac", 900, "bash scripts/test-development-cache.sh\nbash scripts/test-macos-app.sh"))
-    if scope["ios_full"] == "true":
+    if scope["ios_full"] == "true" and "full" not in blocked:
         jobs.append(("full", 4500,
                      'dir="$RUNNER_TEMP/ios-full-suite"\n'
                      'bash scripts/test-ios-full-suite.sh --result-dir "$dir"\n'
                      'python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" --from-full'))
-    if scope["tailcat"] == "true":
+    if scope["tailcat"] == "true" and "tailcat" not in blocked:
         jobs.append(("tailcat", 900,
                      'cd experiments/tailcat\n'
                      'go test -count=1 ./internal/privatefile\n'
                      'CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/sidecar" ./cmd/mimi-tailcat-experiment'))
-    if scope["go"] == "true":
+    if scope["go"] == "true" and "linux_go" not in blocked:
         jobs.append(("linux", 900, "bash scripts/ci-apple-go.sh"))
     if not jobs:
         raise ValueError("No Apple jobs apply")
@@ -267,7 +277,8 @@ def main():
     os.chdir(read("git", "rev-parse", "--show-toplevel"))
     ids = args.merge, args.base, args.head
     verify_checkout(*ids)
-    jobs = plan(args.base, args.head)
+    blocked = proof_module().blocked_lanes(args.base, args.head, args.merge)
+    jobs = plan(args.base, args.head, blocked=blocked)
     print("Apple jobs:", ", ".join(name for name, _, _ in jobs), flush=True)
     if args.plan:
         return 0

@@ -33,10 +33,10 @@ class AppleTrialTests(unittest.TestCase):
     def test_plan(self):
         real = trial.read
 
-        def simulate(ios, mac, darwin, path, go="false"):
+        def simulate(ios, mac, darwin, path, go="false", blocked=frozenset()):
             def read(*args):
                 if args[0] == "bash":
-                    full = str(path.startswith(("config/ios-tests/", "ios/MimiRemote/Tests/", "scripts/ios-test-inventory", "scripts/test-ios-full"))).lower()
+                    full = str(path.startswith(("config/ios-tests/", "ios/MimiRemote/Tests/", "scripts/ios-test-inventory", "scripts/test-ios-full", ".github/workflows/ios-full-tests.yml"))).lower()
                     tailcat = str(path.startswith("scripts/testdata/linux-tailcat/")).lower()
                     return f"ios={ios}\nmacos={mac}\ndarwin_go={darwin}\ngo={go}\nios_full={full}\ntailcat={tailcat}"
                 return real(*args)
@@ -49,7 +49,7 @@ class AppleTrialTests(unittest.TestCase):
                 return original(args, **kwargs)
 
             with patch.object(trial, "read", read), patch.object(trial.subprocess, "check_output", output):
-                return [n for n, _, _ in trial.plan("b" * 40, "c" * 40)]
+                return [n for n, _, _ in trial.plan("b" * 40, "c" * 40, blocked=blocked)]
 
         ios = ["preflight", "localization", "core", "image"]
         self.assertEqual(simulate("false", "false", "true", "internal/httpapi/router.go", "true"),
@@ -70,6 +70,13 @@ class AppleTrialTests(unittest.TestCase):
         self.assertIn("verify-pr core", trial.ios_jobs()[2][2])
         self.assertIn("verify-pr ui", trial.ios_jobs()[3][2])
         self.assertEqual(simulate("false", "true", "false", "macos/MimiRemoteMac/file"), ["mac"])
+        # 按 lane 跳过托管验证项：仅 ios-full-tests.yml 变更时仍可在 Studio 跑 ios_ui；仅 ios-ci.yml 变更时可跑 full。
+        self.assertEqual(simulate("true", "false", "false", ".github/workflows/ios-full-tests.yml", blocked={"full"}),
+                         ["preflight", "localization", "image"])
+        self.assertEqual(simulate("true", "false", "false", "config/ios-tests/nightly-classes.txt", blocked={"ios_ui"}),
+                         ["full"])
+        with self.assertRaises(ValueError):
+            simulate("false", "true", "false", "macos/MimiRemoteMac/file", blocked={"macos"})
         self.assertFalse(trial.match_full(["config/ios-tests-extra/more"], ["config/ios-tests/**"]))
         with self.assertRaises(ValueError):
             trial.match_full(["foo"], ["some/*.swift"])
