@@ -1,7 +1,8 @@
 # 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
-`codex/` 分支，目标为 `main`。外部贡献、未知来源，或改动 `.github/` 工作流和 action 的 PR 走 GitHub 托管。
+`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更，以及受影响 lane 自身的
+`.github/` 工作流/action、全局门禁或未知 `.github/` 路径变更走 GitHub 托管；未受影响的其余 lane 仍可在 Studio 预验证。
 不在个人电脑上注册可被公开 PR 触发的 runner。
 
 ## 机器准备
@@ -43,7 +44,14 @@ limactl shell --workdir=/tmp mimi-go
 
 ## 开 PR 前
 
-先完成日常分层验证，审阅差异，推送主题分支。控制端在可信主线目录运行下列命令。
+先完成日常分层验证，审阅差异。推荐直接运行一键提交入口，它会从干净的 `main` worktree 调用可信控制器，并在检测到已有打开 PR 时自动先推临时 `codex/studio-pre-<sha>` 分支，等 Studio 证明确认后再快进原 PR 分支并清理临时分支；若此前已误推触发了 GitHub 托管排队，也会自动取消并重跑该 `PR Gate` 以切回 Studio 路由：
+
+```bash
+python3 -I -B scripts/ci-apple-submit.py --dry-run
+python3 -I -B scripts/ci-apple-submit.py
+```
+
+如需手动分步执行，先推送主题分支，再在可信主线目录运行下列命令。
 `BUILD_MAC` 是本地 SSH 别名，`TOPIC` 是已推送的分支，`REVIEWED_HEAD` 是已核实的完整提交 SHA。
 本地要有该对象，必要时先 fetch。不要在待测分支上运行发布程序。
 
@@ -102,7 +110,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 - 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
-- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。改动 `.github/` 工作流或 action 时仍走托管，因为 Studio 不执行这些工作流配置。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
+- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。改动 `.github/` 时按 lane 精确判定：修改某条 lane 自身的 workflow / action（例如 `ios-ci.yml`、`ios-full-tests.yml`、`setup-ios-simulator`）只让受影响的 lane 走托管验证配置，其余未受影响的 lane 仍可复用 Studio 证明；修改全局门禁（`pr-gate.yml`、`main-ci.yml`、`apple-route.yml`）或未知 `.github/` 路径时全盘回退托管。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 
@@ -117,6 +125,26 @@ Studio 对已有快照只读比对，不重录。改动快照基线、完整测�
 Studio 仍用固定的 Xcode 27.3 和 iOS 26.2 跑完整 XCTest，通过后发布 `Studio Apple / full`。
 Studio 发现差异时不发布成功证据，也不在 Studio 上重录。
 需要重录时，仍用托管完整 XCTest 的 `--record-failed-snapshots` 生成失败快照。
+
+## Studio 每日全量测试
+
+每日全量 XCTest 也可在 Studio 上用与 Nightly 相同的 LaunchAgent 模式于北京时间 03:40 运行（复用 `Developer/mimi-ci/checkout.lock` 与 `trial.lock`，不注册 GitHub Runner、无写入凭据）。相同 SHA 或自上次通过以来未命中 `ios` / `ios_full` 范围时自动跳过，结果保存在 `~/Developer/mimi-daily-full/runs/<SHA>/`。
+
+```bash
+set -eu
+umask 077
+root="$HOME/Developer/mimi-daily-full"
+agent="$HOME/Library/LaunchAgents/com.mimi.daily-full.plist"
+domain="gui/$(id -u)"
+mkdir -p "$root" "$HOME/Library/LaunchAgents"
+install -m 700 scripts/ci-apple-daily-full.py "$root/daily-full.py"
+/usr/bin/python3 -I -B "$root/daily-full.py" --check
+/usr/bin/python3 -I -B "$root/daily-full.py" --plist > "$agent"
+plutil -lint "$agent"
+launchctl bootstrap "$domain" "$agent"
+```
+
+在 Studio 确认该定时任务正常执行后，即可移除 `.github/workflows/ios-full-tests.yml` 的 `schedule` 触发，仅保留 `workflow_call` 与 `workflow_dispatch` 供 PR 和快照重录使用。
 
 停用预验证只需停止使用 `--publish`。对尚未开 PR 的同一提交，需重验时先在相同上下文撤销
 成功状态或提交新版本。已启动的 workflow 不会自动撤销，等待最新检查实际通过再合并。

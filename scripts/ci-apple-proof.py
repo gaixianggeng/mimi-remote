@@ -11,8 +11,36 @@ from datetime import datetime, timedelta, timezone
 
 REPO = "gaixianggeng/mimi-remote"
 LANES = ("ios", "ios_ui", "macos", "darwin_go", "full", "tailcat", "linux_go")
+ALL_LANES = frozenset(LANES)
 GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
 SHA = re.compile(r"[0-9a-f]{40}")
+
+# 仅当改动触及某 lane 实际执行的 workflow / action、共享门禁或未知 .github 路径时，
+# 才禁止该 lane 复用 Studio 证明；其余未受影响的 lane 仍可走 Studio，避免被无关改动拖去托管排队。
+SAFE_GITHUB_FILES = frozenset({
+    b".github/dependabot.yml",
+    b".github/pull_request_template.md",
+    b".github/workflows/pr-metadata.yml",
+    b".github/workflows/codex-protocol.yml",
+    b".github/workflows/public-repo-safety.yml",
+    b".github/workflows/docs-ci.yml",
+    b".github/workflows/windows-ci.yml",
+    b".github/workflows/claude-bridge-ci.yml",
+    b".github/workflows/nightly.yml",
+    b".github/workflows/release.yml",
+})
+SAFE_GITHUB_PREFIXES = (b".github/issue_template/",)
+LANE_GITHUB_FILES = {
+    b".github/workflows/ios-ci.yml": frozenset({"ios", "ios_ui"}),
+    b".github/workflows/ios-full-tests.yml": frozenset({"full"}),
+    b".github/workflows/macos-ci.yml": frozenset({"macos"}),
+    b".github/workflows/darwin-go.yml": frozenset({"darwin_go"}),
+    b".github/workflows/tailcat-desktop.yml": frozenset({"tailcat"}),
+    b".github/workflows/go-ci.yml": frozenset({"linux_go"}),
+}
+LANE_GITHUB_PREFIXES = (
+    (b".github/actions/setup-ios-simulator/", frozenset({"ios", "ios_ui", "full"})),
+)
 
 
 def context(lane):
@@ -46,19 +74,43 @@ def api(commit, resource):
     return data
 
 
-def changes_policy(base, head, commit, lane=None):
-    # GitHub loads this verifier from base main. Studio runs the reviewed merge
-    # tree, but it does not execute workflow job configuration. Keep workflow
-    # and action changes on hosted validation. Snapshot baselines and CI
-    # verification scripts can reuse a matching Studio result. The trusted
-    # worker still refuses a candidate that replaces the launch scripts.
+def _github_path_lanes(path):
+    if path != b".github" and not path.startswith(b".github/"):
+        return frozenset()
+    if path in SAFE_GITHUB_FILES or path.startswith(SAFE_GITHUB_PREFIXES):
+        return frozenset()
+    if path in LANE_GITHUB_FILES:
+        return LANE_GITHUB_FILES[path]
+    for prefix, lanes in LANE_GITHUB_PREFIXES:
+        if path.startswith(prefix):
+            return lanes
+    # 共享门禁（pr-gate、main-ci、apple-route）和任何未知 .github 路径保持全禁（fail-closed）。
+    return ALL_LANES
+
+
+def blocked_lanes(base, head, commit):
+    blocked = set()
     for revision in (f"{base}...{head}", f"{base}..{commit}"):
         paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                     "--ignore-submodules=none", "--name-only", "-z", revision, "--")
         for path in paths.lower().split(b"\0"):
-            if path == b".github" or path.startswith(b".github/"):
-                return True
-    return False
+            if not path:
+                continue
+            blocked.update(_github_path_lanes(path))
+            if blocked == ALL_LANES:
+                return ALL_LANES
+    return frozenset(blocked)
+
+
+def changes_policy(base, head, commit, lane=None):
+    # GitHub loads this verifier from base main. Studio runs the reviewed merge
+    # tree, but it does not execute workflow job configuration. Keep each lane's
+    # own workflow/action changes and any shared/unknown .github/ changes on
+    # hosted validation, while letting unaffected lanes reuse Studio proofs.
+    blocked = blocked_lanes(base, head, commit)
+    if lane is None:
+        return blocked == ALL_LANES
+    return lane not in ALL_LANES or lane in blocked
 
 
 def owner_pr(pr, repo, head):
