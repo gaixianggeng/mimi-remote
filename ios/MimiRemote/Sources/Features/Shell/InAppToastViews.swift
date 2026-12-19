@@ -719,12 +719,24 @@ struct TechnicalDetailToggle: View {
     }
 }
 
+private struct CopyTechnicalDetailKey: EnvironmentKey {
+    static let defaultValue: @MainActor (String) -> Void = { UIPasteboard.general.string = $0 }
+}
+
+extension EnvironmentValues {
+    var copyTechnicalDetail: @MainActor (String) -> Void {
+        get { self[CopyTechnicalDetailKey.self] }
+        set { self[CopyTechnicalDetailKey.self] = newValue }
+    }
+}
+
 /// 展开后的技术详情：等宽、可选中、可一键复制（附 App 版本，方便与支持人员对齐）。
 struct TechnicalDetailPanel: View {
     let detail: String
 
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.copyTechnicalDetail) private var copyTechnicalDetail
     @State private var didCopy = false
 
     var body: some View {
@@ -740,10 +752,10 @@ struct TechnicalDetailPanel: View {
             .frame(maxHeight: 120)
             .fixedSize(horizontal: false, vertical: true)
             Button {
-                UIPasteboard.general.string = [
+                copyTechnicalDetail([
                     L10n.format("ui.app_version_value", SessionLogExportBuilder.currentAppVersion()),
                     detail
-                ].joined(separator: "\n")
+                ].joined(separator: "\n"))
                 didCopy = true
             } label: {
                 Label(

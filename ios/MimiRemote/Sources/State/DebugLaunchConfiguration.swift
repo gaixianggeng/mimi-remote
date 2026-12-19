@@ -105,7 +105,7 @@ struct DebugLaunchConfiguration {
     /// 壳层在 onAppear 就应用这些落点，种子工作台随后异步注入，不能再把页面拉回种子会话（#678）。
     static func requestsExplicitRootRoute(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
         let rootRoutes: Set<String> = [
-            "--debug-open-devices", "--debug-open-me", "--debug-open-sessions",
+            "--debug-open-devices", "--debug-open-me", "--debug-open-compact-me-sheet", "--debug-open-sessions",
             "--debug-open-workspaces", "--debug-open-settings", "--debug-open-mac-connection",
             "--debug-open-community",
         ]

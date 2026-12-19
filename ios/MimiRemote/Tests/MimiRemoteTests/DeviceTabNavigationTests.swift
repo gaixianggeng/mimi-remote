@@ -566,18 +566,8 @@ final class DeviceTabNavigationTests: XCTestCase {
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
-        // Button(role: .close) 可能由系统直接生成 UIBarButtonItem，进程内遍历
-        // SwiftUI 节点时没有对应标识。这里检查唯一的尾部动作，标识与实际关闭由 XCUITest 验证。
-        func hasCloseButton(in view: UIView) -> Bool {
-            if let bar = view as? UINavigationBar, bar.window != nil, !bar.isHidden, bar.alpha > 0.01,
-               !bar.bounds.isEmpty, let items = bar.topItem?.rightBarButtonItems,
-               items.count == 1, let close = items.first, close.isEnabled {
-                return true
-            }
-            return view.subviews.contains { hasCloseButton(in: $0) }
-        }
-
-        // SwiftUI 分别提交 Form 和工具栏，等待同一帧内出现所有控件。
+        // 这里按 393 pt 宽度测量表单。系统工具栏由真实 sheet 宿主提供，
+        // 关闭按钮的标识和操作由 DeviceSettingsNavigationUITests.testCompactMeSheetClosesFromToolbar 验证。
         let expectedIDs = [
             "settings.deviceCard",
             "settings.tokenUsage",
@@ -588,7 +578,6 @@ final class DeviceTabNavigationTests: XCTestCase {
         ]
         let deadline = ContinuousClock.now + .seconds(5)
         var frames: [String: CGRect] = [:]
-        var hasCloseAction = false
         repeat {
             window.frame = bounds
             host.view.frame = window.bounds
@@ -596,13 +585,10 @@ final class DeviceTabNavigationTests: XCTestCase {
             frames = Dictionary(uniqueKeysWithValues: expectedIDs.compactMap { id in
                 accessibilityFrame(forIdentifier: id, in: window).map { (id, $0) }
             })
-            hasCloseAction = hasCloseButton(in: window)
-                || accessibilityFrame(forIdentifier: "settings.close", in: window) != nil
-            if hasCloseAction, frames.count == expectedIDs.count,
+            if frames.count == expectedIDs.count,
                let frame = frames["settings.defaultSendMethod"], frame.height > 0 { break }
             try await Task.sleep(for: .milliseconds(40))
         } while ContinuousClock.now < deadline
-        XCTAssertTrue(hasCloseAction, "半高弹窗需要可用的导航栏关闭操作")
         for id in expectedIDs {
             XCTAssertNotNil(frames[id], "半高「我的」弹窗应暴露 \(id)")
         }

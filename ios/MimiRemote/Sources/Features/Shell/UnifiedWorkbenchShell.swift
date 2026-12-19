@@ -1511,6 +1511,11 @@ struct UnifiedWorkbenchShell: View {
         if arguments.contains("--debug-open-devices") {
             didApplyDebugLaunchRoute = true
             open(.devices, layout: layout)
+        } else if arguments.contains("--debug-open-compact-me-sheet"),
+                  appStore.debugLaunchConfiguration.seedsStoreScreenshotUI {
+            // 宽屏测试宿主也要通过真实的 sheet 呈现链路验证系统关闭按钮。
+            didApplyDebugLaunchRoute = true
+            presentSheet(.me)
         } else if arguments.contains("--debug-open-me") {
             didApplyDebugLaunchRoute = true
             open(.me, layout: layout)

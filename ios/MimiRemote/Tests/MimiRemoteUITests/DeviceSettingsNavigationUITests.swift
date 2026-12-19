@@ -16,9 +16,11 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 15))
             return
         }
+        let opensMeSheet = name.contains("CompactMeSheetClosesFromToolbar")
         app.launchArguments = [
             "--debug-skip-pairing", "--debug-seed-store-ui",
-            "--debug-open-devices", "-app.language", "zh-Hans"
+            opensMeSheet ? "--debug-open-compact-me-sheet" : "--debug-open-devices",
+            "-app.language", "zh-Hans"
         ]
         if name.contains("RepairPairingBanner") {
             app.launchArguments.append("--debug-show-repair-banner")
@@ -28,13 +30,26 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         }
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 25))
-        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 10))
+        let entry = opensMeSheet ? "settings.deviceCard" : "settings.profile.debug-store-primary"
+        XCTAssertTrue(element(entry).waitForExistence(timeout: 10))
     }
 
     override func tearDownWithError() throws {
         capture("final")
         XCUIDevice.shared.orientation = .portrait
         app.terminate()
+    }
+
+    func testCompactMeSheetClosesFromToolbar() {
+        let card = element("settings.deviceCard")
+        XCTAssertTrue(card.isHittable)
+        XCTAssertTrue(element("settings.tokenUsage").waitForExistence(timeout: 8))
+        XCTAssertTrue(element("settings.defaultSendMethod").waitForExistence(timeout: 8))
+        capture("compact-me-sheet")
+        closeSettingsSheet()
+        XCTAssertTrue(card.waitForNonExistence(timeout: 8))
+        let root = expectsCompactNavigation ? "compact.dock.me" : "sidebar.me"
+        XCTAssertTrue(element(root).waitForExistence(timeout: 8))
     }
 
     func testNavigationUsesAvailableWidthAcrossRotation() throws {
