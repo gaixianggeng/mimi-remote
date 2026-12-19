@@ -167,12 +167,22 @@ append_rerecorded_summary() {
 }
 
 matching_simulators() {
+  # Studio 的可信试验要求 iOS 26.2 上恰好一台名叫 iPad Pro 13-inch (M5) 的模拟器。
+  # 额外分片机用单独的名字，避免下一次 Studio 证明在开跑前就停掉。
   xcrun simctl list devices available -j | ruby -rjson -e '
     devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
+    canonical = []
+    shards = []
     devices.each do |device|
-      next unless device["isAvailable"] && device["name"] == "iPad Pro 13-inch (M5)"
-      puts device.fetch("udid")
+      next unless device["isAvailable"]
+      name = device["name"]
+      if name == "iPad Pro 13-inch (M5)"
+        canonical << device.fetch("udid")
+      elsif name.start_with?("Mimi Full Shard ")
+        shards << device.fetch("udid")
+      end
     end
+    (canonical.first(1) + shards).each { |udid| puts udid }
   '
 }
 
@@ -185,7 +195,7 @@ done < <(matching_simulators || true)
 # 同型号模拟器不足两台时补一台。xcodebuild 并行克隆在部分机器上会因系统目录权限失败，
 # 所以分片使用已经存在、名称和系统版本都匹配的模拟器。
 if [[ "${#shard_ids[@]}" -lt 2 ]]; then
-  created="$(xcrun simctl create "iPad Pro 13-inch (M5)" com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB com.apple.CoreSimulator.SimRuntime.iOS-26-2 2>/dev/null || true)"
+  created="$(xcrun simctl create "Mimi Full Shard 2" com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB com.apple.CoreSimulator.SimRuntime.iOS-26-2 2>/dev/null || true)"
   if [[ "$created" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
     shard_ids+=("$created")
   fi
