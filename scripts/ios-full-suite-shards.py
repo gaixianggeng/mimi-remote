@@ -28,6 +28,15 @@ def plan(root: Path, shards: int, out_dir: Path) -> None:
             if "UIPasteboard" in text:
                 pinned.add(name)
                 break
+    # 视觉快照要求 SIMULATOR_DEVICE_NAME 是 iPad Pro 13-inch (M5)。
+    # 额外分片机用别的名字，避免 Studio 试验看到两台同名设备，所以快照只能放在第 0 片。
+    for name, files in inv.test_method_files.items():
+        paths = set(files.values()) | set(inv.types[name].files)
+        for rel in paths:
+            text = (root / rel).read_text(encoding="utf-8")
+            if "requireFixedSimulator" in text or "SimplifiedChineseSnapshotTestCase" in text or "SnapshotTestEnvironment" in text:
+                pinned.add(name)
+                break
     items = []
     pinned_items = []
     for name, methods in classes.items():
