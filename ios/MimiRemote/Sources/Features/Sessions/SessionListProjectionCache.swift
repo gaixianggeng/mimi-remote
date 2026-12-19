@@ -278,7 +278,7 @@ final class WideWorkspaceSessionPages {
         guard let key, let workspace = store.workspacesByID[key.workspaceID] else { return nil }
         let resets = key.enabledRuntimes.map { runtime in
             let scope = store.workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime.runtimeProvider)
-            return store.sessionLibraryDirectoryResetIDs[scope]
+            return store.sessionLibraryDirectoryResets[scope]?.id
         }
         return SelectionID(key: key, directoryResets: resets)
     }
@@ -305,6 +305,8 @@ final class WideWorkspaceSessionPages {
                 project: project,
                 key: key,
                 sessionStore: store,
+                // 旧首屏在短缓存中可能仍是已耗尽状态，目录已重置时要重新取游标。
+                restartFromFirst: wasReset,
                 resumingMissingFirstPages: !wasReset
             )
         }

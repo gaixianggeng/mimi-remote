@@ -517,6 +517,50 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertTrue(store.sessionLibrarySessions(workspaceID: project.id).contains { $0.id == older.id })
     }
 
+    func testWideWorkspaceSkipsIdenticalFirstPagesButDetectsChangedCursor() throws {
+        let (project, first, _, _, store, key, pages) = try wideDirectoryFixture()
+        func refresh(_ cursor: String?) {
+            XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+                workspace: AgentWorkspace(project: project),
+                page: SessionsPage(sessions: first, nextCursor: cursor, hasMore: cursor != nil),
+                consistency: .authoritative, restartsFromFirst: true
+            ))
+        }
+        refresh("first")
+        let original = pages.selectionID(for: key, in: store)
+        refresh("first")
+        XCTAssertEqual(pages.selectionID(for: key, in: store), original)
+        refresh("updated")
+        let updated = pages.selectionID(for: key, in: store)
+        XCTAssertNotEqual(updated, original)
+        refresh(nil)
+        XCTAssertNotEqual(pages.selectionID(for: key, in: store), updated)
+    }
+
+    func testWideWorkspaceComparesExternalRefreshWithMostRecentManualPage() async throws {
+        let (project, first, _, client, store, key, pages) = try wideDirectoryFixture()
+        func refresh() {
+            XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+                workspace: AgentWorkspace(project: project),
+                page: SessionsPage(sessions: first, nextCursor: "older", hasMore: true),
+                consistency: .authoritative, restartsFromFirst: true
+            ))
+        }
+        refresh()
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+        let original = pages.selectionID(for: key, in: store)
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: first) }
+        await pages.reload(key, in: store)
+        XCTAssertFalse(pages.status(for: key).hasMore)
+        XCTAssertEqual(pages.selectionID(for: key, in: store), original)
+        client.workspacePageHandler = nil
+        refresh()
+        XCTAssertNotEqual(pages.selectionID(for: key, in: store), original)
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+    }
+
     func testWideWorkspaceRestartsOnlyAfterDeferredDirectoryResetCommits() async throws {
         let (project, first, older, client, store, key, pages) = try wideDirectoryFixture()
         await pages.select(key, in: store)
