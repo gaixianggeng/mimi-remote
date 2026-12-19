@@ -23,6 +23,12 @@ publisher = _load("publish")
 OWNER = proof.REPO.split("/")[0]
 BRANCH_RE = re.compile(r"codex/(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]*/)*[a-zA-Z0-9_-][a-zA-Z0-9._-]*")
 ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
+# 与 ci-apple-worker.py 保持一致：候选改动了启动脚本时 worker 会拒绝执行，提前退回托管。
+LAUNCH_SCRIPTS = frozenset({
+    b"scripts/ci-apple-trial.py",
+    b"scripts/ci-apple-go.sh",
+    b"scripts/ios-device-gui-handoff-macos.sh",
+})
 # 仅当这些本可由 Studio 承接的托管任务已经在排队或运行中时，才取消并重跑 PR Gate 切回 Studio。
 HOSTED_RESCUE_JOBS = frozenset({
     "iOS / ios-preflight",
@@ -125,6 +131,8 @@ def _blocked_lanes_in(main_dir, base, head, tree):
         for path in proc.stdout.lower().split(b"\0"):
             if not path:
                 continue
+            if path in LAUNCH_SCRIPTS:
+                return proof.ALL_LANES
             blocked.update(proof._github_path_lanes(path))
             if blocked == proof.ALL_LANES:
                 return proof.ALL_LANES
@@ -293,6 +301,13 @@ def main(argv=None):
         if not args.no_rescue:
             rescue_hosted_runs(head, dry_run=args.dry_run)
         return 0
+
+    if len(missing) < len(eligible):
+        present = [lane for lane in eligible if lane not in missing]
+        raise RuntimeError(
+            f"检测到该提交已有部分 Studio 证明（已有: {', '.join(present)}；缺少: {', '.join(missing)}），"
+            "控制器禁止重复发布同一提交。请先核对已有提交状态，或产生新提交后再重新验证。"
+        )
 
     pre_branch = pre_branch_name(head) if pr_num else branch
     print(f"待补齐 Studio 证明: {', '.join(missing)}（预验证分支: {pre_branch}）")

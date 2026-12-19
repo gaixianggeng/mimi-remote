@@ -1,7 +1,8 @@
 # 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
-`codex/` 分支，目标为 `main`。外部贡献、未知来源，或改动 `.github/` 工作流和 action 的 PR 走 GitHub 托管。
+`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更，以及受影响 lane 自身的
+`.github/` 工作流/action、全局门禁或未知 `.github/` 路径变更走 GitHub 托管；未受影响的其余 lane 仍可在 Studio 预验证。
 不在个人电脑上注册可被公开 PR 触发的 runner。
 
 ## 机器准备

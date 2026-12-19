@@ -38,6 +38,46 @@ class SubmitTests(unittest.TestCase):
         self.assertEqual(eligible, ["ios_ui", "linux_go"])
         self.assertEqual(deferred, ["full"])
 
+    def test_launch_script_changes_defer_all_lanes_to_hosted(self):
+        fake = type("Proc", (), {"stdout": b"scripts/ci-apple-go.sh\0"})()
+        with patch.object(submit.subprocess, "run", return_value=fake):
+            self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), proof.ALL_LANES)
+
+    def test_partial_published_proofs_stop_before_pushing_or_calling_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = Path(tmp) / "main"
+            topic_dir = Path(tmp) / "topic"
+            main_dir.mkdir()
+            topic_dir.mkdir()
+
+            def fake_git(cwd, *args, check=True):
+                if args == ("rev-parse", "--show-toplevel"):
+                    return str(topic_dir)
+                if args == ("symbolic-ref", "--short", "HEAD"):
+                    return "main" if Path(cwd) == main_dir else "codex/gh-7-partial"
+                if args == ("status", "--porcelain", "--untracked-files=all"):
+                    return ""
+                if args == ("rev-parse", "HEAD"):
+                    return BASE if Path(cwd) == main_dir else HEAD
+                if args == ("rev-parse", "origin/main"):
+                    return BASE
+                if args == ("merge-tree", "--write-tree", BASE, HEAD):
+                    return TREE
+                if args == ("config", "--local", "--get", "mimi.studioHost"):
+                    return "studio-alias"
+                return ""
+
+            with patch.object(submit, "git", side_effect=fake_git), \
+                    patch.object(submit, "find_main_worktree", return_value=main_dir), \
+                    patch.object(submit, "scoped_lanes", return_value=(["ios", "linux_go"], [])), \
+                    patch.object(submit, "owner_id", return_value=OWNER_ID), \
+                    patch.object(submit, "missing_lanes", return_value=["linux_go"]), \
+                    patch.object(submit, "open_pr_number", return_value=77), \
+                    patch.object(submit, "run_controller") as ctrl:
+                with self.assertRaisesRegex(RuntimeError, "部分 Studio 证明"):
+                    submit.main([])
+                ctrl.assert_not_called()
+
     def test_missing_lanes_detects_existing_valid_status(self):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         statuses = [{
