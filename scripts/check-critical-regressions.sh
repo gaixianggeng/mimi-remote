@@ -220,12 +220,16 @@ grep -Fq 'bash ./scripts/check-ios-test-selectors.sh' .github/workflows/ios-ci.y
 grep -Fq 'ios-test-inventory.py" skip-args' "$runner" \
   || fail "iOS runner 没有跳过隔离清单中的用例。"
 full_workflow=".github/workflows/ios-full-tests.yml"
-[[ -f "$full_workflow" ]] || fail "缺少每晚全量 XCTest 工作流 ${full_workflow}。"
-grep -Fq -- '- cron:' "$full_workflow" || fail "每晚全量 XCTest 工作流缺少 schedule。"
+[[ -f "$full_workflow" ]] || fail "缺少全量 XCTest 工作流 ${full_workflow}。"
+grep -Fq 'workflow_dispatch:' "$full_workflow" && grep -Fq 'workflow_call:' "$full_workflow" \
+  || fail "全量 XCTest 工作流必须保留 workflow_call 与 workflow_dispatch。"
 grep -Fq 'bash ./scripts/test-ios-full-suite.sh' "$full_workflow" \
-  || fail "每晚全量 XCTest 工作流没有调用 test-ios-full-suite.sh。"
+  || fail "全量 XCTest 工作流没有调用 test-ios-full-suite.sh。"
+[[ -f "scripts/ci-apple-daily-full.py" ]] \
+  && grep -Fq 'test-ios-full-suite.sh' scripts/ci-apple-daily-full.py \
+  || fail "缺少 Studio 每日全量入口 scripts/ci-apple-daily-full.py。"
 grep -Fq 'runs-on: macos-26' "$full_workflow" \
-  || fail "每晚全量 XCTest 必须与 PR 回归使用同一 macOS runner 镜像。"
+  || fail "全量 XCTest 必须与 PR 回归使用同一 macOS runner 镜像。"
 # 快照基线以每晚任务的 Simulator 为准；它与 PR 回归的 runtime 一旦分叉，两边会互相判红。
 setup=".github/actions/setup-ios-simulator/action.yml"
 [[ "$(grep -Fc 'uses: ./.github/actions/setup-ios-simulator' .github/workflows/ios-ci.yml)" == 2 ]] \

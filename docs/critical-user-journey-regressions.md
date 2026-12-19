@@ -116,9 +116,7 @@ xcodebuild 对不存在的 `-only-testing` 类名或方法会静默执行 0 个�
 - PR 核心逐个核对首轮执行结果。只允许明确列出的 4 个依赖外部环境的用例跳过。两组 UI 必须全部通过。手动运行 `test-conversation-regressions.sh` 默认仍含桌面队列 UI。
 - 触发全量的 PR 从全量结果核对核心。核心出现重试、漏跑或重复都失败，即使全量重试后通过也不能合并。
 
-每晚任务是 `.github/workflows/ios-full-tests.yml`：每天北京时间 03:40 在 GitHub 托管的
-`macos-26` 上运行该入口，Simulator 与 PR Gate 的 iOS 回归相同（iOS 26.2 的 M5），
-`check-critical-regressions.sh` 校验两边 runtime 一致。改动全量工作流或入口、测试清单、共用模拟器准备和缓存键、`__Snapshots__` 基线的 PR，由 `PR Gate` 按路径调用并等待全量。可信的 Studio 全量可按任务复用，快照基线变更仍由托管机验证。
+每日全量任务由 Mac Studio 的 LaunchAgent（`scripts/ci-apple-daily-full.py`，北京时间 03:40）执行同一全量入口，与 PR Gate 固定相同的 iOS 26.2 M5 Simulator；`.github/workflows/ios-full-tests.yml` 保留给 `PR Gate`（`workflow_call`）和手动触发（`workflow_dispatch`，含快照重录），`check-critical-regressions.sh` 校验两边 runtime 一致。改动全量工作流或入口、测试清单、共用模拟器准备和缓存键、`__Snapshots__` 基线的 PR，由 `PR Gate` 按路径调用并等待全量。可信的 Studio 全量可按任务复用，快照基线重录仍由托管机验证。
 
 快照基线以这个环境为准。当前基线的录制环境是 GitHub 托管 `macos-26-arm64` 镜像
 （20261012）、Xcode 26.6（17F113）、iOS 26.2（23C54）的 iPad Pro 13-inch (M5)。PR Gate 与

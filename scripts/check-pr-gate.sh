@@ -947,8 +947,8 @@ unless jobs.dig("ios", "with", "core_in_full") == "${{ github.event_name == 'pul
        projection["run"].include?('verify-pr core "$dir/tests.json" --from-full')
   check_fail("只有同时核对全量和核心首轮结果的 PR 才能省去重复核心运行。")
 end
-check_fail("全量测试必须由 PR Gate 唯一调用，保留计划和手动执行。") unless
-  full_events.keys.sort == %w[schedule workflow_call workflow_dispatch]
+check_fail("全量测试必须由 PR Gate 唯一调用，并保留手动触发；每日定时由 Studio LaunchAgent 承担。") unless
+  full_events.keys.sort == %w[workflow_call workflow_dispatch]
 setup = load_workflow(".github/actions/setup-ios-simulator/action.yml")
 setup.dig("runs", "steps").each do |item|
   next unless item.key?("uses")
