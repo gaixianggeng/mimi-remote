@@ -189,6 +189,15 @@ set -a
 source "$SECRETS_CONFIG"
 set +a
 
+if [[ -n "${MIMI_NIGHTLY_STATE:-}" ]]; then
+  [[ "$MIMI_NIGHTLY_STATE" == "$HOME/Developer/mimi-nightly/runs/$release_commit" ]] || fail "invalid Nightly state"
+  [[ -d "$MIMI_NIGHTLY_STATE" && ! -e "$MIMI_NIGHTLY_STATE/attempt" ]] || fail "check previous upload first"
+  require_env TESTFLIGHT_BETA_GROUP_ID
+  XCODE_APP_PATH="$HOME/Developer/mimi-ci/tools/Xcode-26.6.app"
+  export IOS_RELEASE_EXPECTED_XCODE_VERSION=26.6 IOS_RELEASE_EXPECTED_XCODE_BUILD=17F113
+  export IOS_RELEASE_EXPECTED_SDK_VERSION=26.5 IOS_RELEASE_EXPECTED_SDK_BUILD=23F81a
+fi
+
 for name in APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID APP_STORE_CONNECT_API_KEY_PATH IOS_DISTRIBUTION_CERTIFICATE_PATH; do
   require_env "$name"
 done
@@ -343,7 +352,11 @@ state_dir="${IOS_RELEASE_STATE_DIR:-$HOME/Library/Application Support/ios-testfl
 mkdir -p "$log_dir" "$state_dir" "$runner_temp"
 timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
 log_file="$log_dir/$timestamp-${release_commit:0:12}-$LOCAL_RELEASE_MODE.log"
-exec > >(tee -a "$log_file") 2>&1
+if [[ -z "${MIMI_NIGHTLY_STATE:-}" ]]; then
+  exec > >(tee -a "$log_file") 2>&1
+else
+  log_file="$MIMI_NIGHTLY_STATE/summary.json"
+fi
 
 echo "ios-testflight-local: project=$IOS_RELEASE_PROJECT_ID mode=$LOCAL_RELEASE_MODE commit=$release_commit"
 echo "ios-testflight-local: log=$log_file"
@@ -370,6 +383,16 @@ esac
 
 if [[ "$LOCAL_RELEASE_MODE" == "check" ]]; then
   echo "ios-testflight-local check ok: project=$IOS_RELEASE_PROJECT_ID commit=$release_commit"
+  exit 0
+fi
+
+if [[ -n "${MIMI_NIGHTLY_STATE:-}" && -f "$MIMI_NIGHTLY_STATE/accepted" ]]; then
+  [[ "$LOCAL_RELEASE_MODE" == "upload" ]] || fail "expected upload mode for distribution recovery"
+  read -r TESTFLIGHT_RELEASE_VERSION TESTFLIGHT_BUILD_NUMBER < "$MIMI_NIGHTLY_STATE/accepted"
+  [[ "$TESTFLIGHT_RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ && "$TESTFLIGHT_BUILD_NUMBER" =~ ^[0-9]+$ ]] \
+    || fail "invalid upload receipt"
+  export TESTFLIGHT_RELEASE_VERSION TESTFLIGHT_BUILD_NUMBER
+  ruby "$source_dir/scripts/distribute_internal_build.rb" --resume
   exit 0
 fi
 

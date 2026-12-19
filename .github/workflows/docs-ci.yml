@@ -2,23 +2,6 @@ name: Docs and static policy
 
 on:
   workflow_call:
-  push:
-    branches:
-      - main
-    paths:
-      - "README.md"
-      - "README.zh-CN.md"
-      - "CONTRIBUTING.md"
-      - "docs/**"
-      - "AGENTS.md"
-      - "scripts/check-docs-static.sh"
-      - "scripts/check-agent-rules.sh"
-      - "scripts/test-check-agent-rules.sh"
-      - "scripts/check-packaging.sh"
-      - "scripts/check-app-store-metadata.sh"
-      - "scripts/check-nightly-release.sh"
-      - "scripts/generate-nightly-what-to-test.rb"
-      - ".github/workflows/docs-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -34,7 +17,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check docs and static policy
         run: bash ./scripts/check-docs-static.sh

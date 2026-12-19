@@ -328,15 +328,38 @@ if [[ "$IOS_TESTFLIGHT_VALIDATE" == "1" ]]; then
     --p8-file-path "$APP_STORE_CONNECT_API_KEY_PATH"
 else
   echo "ios-testflight-ci: upload $IOS_BUNDLE_ID $marketing_version ($build_number)"
+  if [[ -n "${MIMI_NIGHTLY_STATE:-}" ]]; then
+    # A lost altool response is ambiguous. Never allocate a replacement build
+    # automatically, even if launchd or the host is restarted.
+    [[ ! -e "$MIMI_NIGHTLY_STATE/accepted" ]] || fail "upload already accepted"
+    (set -C; printf '%s %s\n' "$marketing_version" "$build_number" > "$MIMI_NIGHTLY_STATE/attempt")
+  fi
   xcrun altool --upload-app \
     --file "$ipa" \
     --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
     --apiIssuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
     --p8-file-path "$APP_STORE_CONNECT_API_KEY_PATH"
+  if [[ -n "${MIMI_NIGHTLY_STATE:-}" ]]; then
+    mv "$MIMI_NIGHTLY_STATE/attempt" "$MIMI_NIGHTLY_STATE/accepted"
+  fi
   IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
   TESTFLIGHT_BETA_GROUP_ID="$TESTFLIGHT_BETA_GROUP_ID" \
   TESTFLIGHT_WHATS_NEW="$TESTFLIGHT_WHATS_NEW" \
     ruby "$ROOT_DIR/scripts/distribute_internal_build.rb" "$ipa"
+
+  # Only the official manual Nightly fallback. Studio has its own receipt
+  # queue. Ordinary iOS dispatches and local uploads remain internal.
+  if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+        "${GITHUB_REPOSITORY:-}" == gaixianggeng/mimi-remote && "${GITHUB_REF:-}" == refs/heads/main &&
+        "${GITHUB_WORKFLOW_REF:-}" == gaixianggeng/mimi-remote/.github/workflows/nightly.yml@refs/heads/main ]]; then
+    if ! TESTFLIGHT_BETA_GROUP_ID="$TESTFLIGHT_BETA_GROUP_ID" TESTFLIGHT_WHATS_NEW="$TESTFLIGHT_WHATS_NEW" \
+      ruby "$ROOT_DIR/scripts/ios_testflight_external.rb" --submit "$marketing_version" "$build_number"; then
+      # The following workflow steps persist the successful upload evidence.
+      # Do not turn an external review issue into a duplicate binary upload.
+      echo "::warning::Nightly external distribution needs attention. Resume the existing build only."
+      echo "External TestFlight submission not confirmed for $marketing_version ($build_number). Check Apple before resuming." >> "$GITHUB_STEP_SUMMARY"
+    fi
+  fi
 fi
 
 echo "ios-testflight-ci ok: mode=$([[ "$IOS_TESTFLIGHT_UPLOAD" == "1" ]] && printf upload || printf validate) version=$marketing_version build=$build_number ipa=$ipa"

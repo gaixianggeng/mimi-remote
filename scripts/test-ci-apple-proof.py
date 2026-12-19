@@ -86,11 +86,23 @@ class AppleProofTests(unittest.TestCase):
                 proof.description(*bad)
 
     def test_positive_pr_and_each_lane(self):
-        for lane in ("ios", "darwin_go", "macos", "full"):
+        for lane in ("ios", "ios_ui", "darwin_go", "macos", "full", "tailcat"):
             self.status["context"] = "Studio Apple / " + lane
             self.status["description"] = proof.description(BASE, HEAD, TREE, lane)
             self.expect("studio", lane)
         self.assertFalse(any("pulls?" in cmd[-1] for cmd in self.commands))
+
+    def test_linux_go_binds_targets_and_both_events(self):
+        self.status.update(context="Studio Go / linux",
+                           description=proof.description(BASE, HEAD, TREE, "linux_go"))
+        self.expect("studio", "linux_go")
+        self.expect("hosted", "darwin_go")
+        self.push()
+        self.expect("studio", "linux_go")
+        with patch.object(proof, "GO_TARGETS", "other"):
+            self.expect("hosted", "linux_go")
+        self.deltas[f"{BASE}...{HEAD}"] = b"scripts/ci-apple-go.sh\0"
+        self.expect("studio", "linux_go")
 
     def test_only_exact_latest_success(self):
         self.statuses = [{"context": "other"}, self.status]
@@ -205,21 +217,20 @@ class AppleProofTests(unittest.TestCase):
                 self.expect(diagnostic="Apple CI: merged-pr-query-error\n")
             refresh.assert_not_called()
 
-    def test_verified_event_cannot_bypass_protected_paths(self):
+    def test_ci_verification_changes_can_reuse_studio_status(self):
         self.env["GITHUB_ACTIONS"] = "true"
         self.stale_event()
         self.deltas[f"{BASE}..{MERGE}"] = b"scripts/ci-apple-proof.py\0"
-        self.expect(diagnostic="Apple CI: protected-path\n")
-        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
+        self.expect("studio", diagnostic="Apple CI: refreshed-pr-match\n")
 
-    def test_snapshot_baselines_and_full_harness_need_hosted_full_only(self):
+    def test_snapshot_baselines_and_full_harness_can_reuse_studio_full(self):
         self.statuses.append(dict(self.status, context="Studio Apple / full",
                                   description=proof.description(BASE, HEAD, TREE, "full")))
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
             for path in (b"ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                          b"scripts/ios-test-inventory.py", b"scripts/test-ios-full-suite.sh"):
                 self.deltas = {revision: path + b"\0"}
-                self.expect(lane="full")
+                self.expect("studio", "full")
                 self.expect("studio", "ios")
 
     def test_non_merge_reversed_parents_and_tree_mismatch(self):
@@ -230,14 +241,56 @@ class AppleProofTests(unittest.TestCase):
         self.tree = BASE
         self.expect()
 
-    def test_protected_paths_in_either_delta(self):
+    def test_workflow_changes_stay_hosted_and_ci_scripts_can_reuse_studio(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
-            for path in (b".github/workflows/ios.yml", b"scripts/ci-apple-proof.py",
-                         b"scripts/studio-run", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py", b".GITHUB/action"):
+            for path in (b".github/workflows/ios.yml", b".GITHUB/action", b".github",
+                         b".github/workflows/apple-route.yml", b".github/workflows/pr-gate.yml",
+                         b".github/workflows/main-ci.yml"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect()
-        self.assertFalse(any(cmd[0] == "gh" for cmd in self.commands))
+            for path in (b"scripts/ci-apple-proof.py",
+                         b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
+                         b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py"):
+                self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
+                self.expect("studio")
+
+    def test_per_lane_github_policy_allows_unaffected_lanes(self):
+        for lane in proof.LANES:
+            self.statuses.append(dict(self.status, context=proof.context(lane),
+                                      description=proof.description(BASE, HEAD, TREE, lane)))
+        # 无关 workflow 与模板改动不阻断任何 Studio lane。
+        for safe in (b".github/workflows/windows-ci.yml", b".github/workflows/nightly.yml",
+                     b".github/workflows/docs-ci.yml", b".github/pull_request_template.md",
+                     b".github/ISSUE_TEMPLATE/bug_report.yml"):
+            self.deltas = {f"{BASE}...{HEAD}": safe + b"\0"}
+            self.expect("studio", "ios")
+            self.expect("studio", "full")
+            self.expect("studio", "macos")
+            self.expect("studio", "linux_go")
+        # 修改单条 lane 自己的 workflow 只让该 lane 走托管，其余 lane 仍可复用 Studio。
+        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
+        self.expect("hosted", "full")
+        self.expect("studio", "ios_ui")
+        self.expect("studio", "ios")
+        self.expect("studio", "macos")
+        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/go-ci.yml\0"}
+        self.expect("hosted", "linux_go")
+        self.expect("studio", "ios")
+        self.expect("studio", "darwin_go")
+        self.deltas = {f"{BASE}...{HEAD}": b".github/actions/setup-ios-simulator/action.yml\0"}
+        self.expect("hosted", "ios")
+        self.expect("hosted", "ios_ui")
+        self.expect("hosted", "full")
+        self.expect("studio", "macos")
+        self.expect("studio", "linux_go")
+        # lane=None 只在全量阻断（共享门禁或未知 .github 路径）时返回 True。
+        with patch.object(proof.subprocess, "check_output", side_effect=self.fake_command):
+            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
+            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
+            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE, "full"))
+            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "ios_ui"))
+            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/pr-gate.yml\0"}
+            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE))
 
     def test_merged_push_and_unrelated_pr(self):
         self.push()

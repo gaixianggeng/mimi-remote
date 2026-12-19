@@ -2,19 +2,6 @@ name: Mac App CI
 
 on:
   workflow_call:
-  push:
-    branches:
-      - main
-    paths:
-      - "contracts/host-cli/**"
-      - "macos/MimiRemoteMac/**"
-      - "scripts/test-macos-app.sh"
-      - "scripts/build-macos-installer.sh"
-      - "scripts/check-macos-installer.sh"
-      - "scripts/test-macos-installer-signing.sh"
-      - "scripts/macos-installer-publish.py"
-      - "scripts/macos-installer-signing.sh"
-      - ".github/workflows/macos-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -41,10 +28,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -72,7 +59,7 @@ jobs:
           echo "rustc_key=$rustc_key" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo registry and Mac embed Rust target
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -84,12 +71,15 @@ jobs:
             macos-embed-rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_key }}-
 
       - name: Cache Bun install cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-sdk-adapters-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bridges/claude-sdk/.bun-version', 'bridges/claude-sdk/bun.lock', 'bridges/agy-acp/.bun-version', 'bridges/agy-acp/bun.lock') }}
           restore-keys: |
             bun-sdk-adapters-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check shared development cache
+        run: bash ./scripts/test-development-cache.sh
 
       - name: Build and test Mac App
         env:

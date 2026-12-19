@@ -25,7 +25,7 @@ jobs:
       tag_sha: ${{ steps.source.outputs.tag_sha }}
     steps:
       - name: Checkout trusted main source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -43,13 +43,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout verified release source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -70,13 +70,13 @@ jobs:
     environment: production-release
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -159,12 +159,12 @@ jobs:
     environment: production-release
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -172,7 +172,7 @@ jobs:
       - name: Setup .NET
         # A release retry can target an older trusted tag without the Windows host project.
         if: ${{ hashFiles('windows/global.json') != '' }}
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: windows/global.json
 
@@ -235,7 +235,7 @@ jobs:
           }
 
       - name: Upload verified Windows installer
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mimi-remote-windows-installer
           path: dist-windows/
@@ -257,13 +257,13 @@ jobs:
       formula_artifact: ${{ steps.formula-asset.outputs.artifact-id }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -321,7 +321,7 @@ jobs:
 
       - name: Stage Linux archives and checksums
         id: linux-assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-release-${{ github.run_attempt }}
           path: |
@@ -332,7 +332,7 @@ jobs:
 
       - name: Stage remaining release artifacts
         id: other-assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remaining-release-${{ github.run_attempt }}
           path: |
@@ -345,7 +345,7 @@ jobs:
 
       - name: Stage Homebrew Formula
         id: formula-asset
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: homebrew-formula-${{ github.run_attempt }}
           path: dist/homebrew/Formula/mimi-remote.rb
@@ -366,10 +366,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout verified release source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
@@ -377,7 +377,7 @@ jobs:
         env:
           LINUX_ARTIFACT_ID: ${{ needs.prepare-release.outputs.linux_artifacts }}
         run: '[[ "$LINUX_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare-release.outputs.linux_artifacts }}
           path: linux-dist
@@ -421,13 +421,13 @@ jobs:
           OTHER_ARTIFACT_ID: ${{ needs.prepare-release.outputs.other_artifacts }}
         run: '[[ "$LINUX_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$OTHER_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - name: Download smoke-tested Linux archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare-release.outputs.linux_artifacts }}
           path: dist
           merge-multiple: true
       - name: Download remaining verified release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare-release.outputs.other_artifacts }}
           merge-multiple: true
@@ -473,7 +473,7 @@ jobs:
           FORMULA_ARTIFACT_ID: ${{ needs.prepare-release.outputs.formula_artifact }}
         run: '[[ "$FORMULA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - name: Download verified Homebrew Formula
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare-release.outputs.formula_artifact }}
           path: homebrew-formula
@@ -515,7 +515,7 @@ jobs:
               end
             ' "$GITHUB_REPOSITORY" "$RELEASE_TAG"
       - name: Checkout Homebrew Tap
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gaixianggeng/homebrew-tap
           ref: main
@@ -565,7 +565,7 @@ jobs:
       contents: write
     steps:
       - name: Download verified Windows installer
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mimi-remote-windows-installer
           path: dist-windows

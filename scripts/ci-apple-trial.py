@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Time Apple jobs in a clean, already reviewed merge checkout. Does not publish checks."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -32,10 +34,8 @@ def verify_checkout(merge, base, head):
         raise ValueError("Unexpected checkout or merge parents")
     if read("git", "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Dirty checkout")
-    if read("git", "diff", "--name-only", base, merge, "--", ".github", "scripts/ci-pr-scope.sh",
-            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/check-pr-gate.sh",
-            "scripts/ios-device-gui-handoff-macos.sh"):
-        raise ValueError("Workflow changes need separate review and hosted validation")
+    # Launch scripts are refused by the trusted worker when the candidate changes them.
+    # Other CI verification changes still run here; GitHub loads the verifier from base main.
 
 
 def workflow(name):
@@ -63,36 +63,61 @@ def match_full(paths, patterns):
     return False
 
 
-def plan(base, head):
+def ios_jobs(release=True):
+    ios = workflow("ios-ci.yml")
+    preflight = extract_step(ios, "ios-preflight", "Run iOS preflight checks in parallel")
+    if release:
+        # Studio Nightly has no Linux static job. Keep these checks before signing.
+        static = [extract_step(ios, "ios-static", name) for name in (
+            "Check localization fixtures and App Store metadata",
+            "Check source size and test inventory outside PR Gate",
+        )]
+        preflight = "\n".join([*static, preflight])
+    return [
+        ("preflight", 900, preflight),
+        ("localization", 300, extract_step(ios, "ios-preflight", "Check iOS localization")),
+        ("core", 2100, extract_step(ios, "conversation-regressions", "Run core regressions")),
+        ("image", 1800, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
+            ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
+    ]
+
+
+def proof_module():
+    spec = importlib.util.spec_from_file_location("proof", Path(__file__).with_name("ci-apple-proof.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def plan(base, head, blocked=frozenset()):
     scope = dict(line.split("=", 1) for line in read(
         "bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", head,
     ).splitlines())
-    full = workflow("ios-full-tests.yml")
-    trigger = full.get("on", full.get("true"))
-    paths = subprocess.check_output(
-        ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"]
-    ).decode().split("\0")
+    if scope["ios_full"] == "true" and scope["ios"] != "true":
+        raise ValueError("Full tests require iOS checks")
     jobs = []
-    if scope["darwin_go"] == "true":
+    if scope["darwin_go"] == "true" and "darwin_go" not in blocked:
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["ios"] == "true":
-        ios = workflow("ios-ci.yml")
-        core = "conversation-regressions"
-        jobs.extend([
-            ("preflight", 900, extract_step(ios, core, "Run iOS preflight checks in parallel")),
-            ("localization", 300, extract_step(ios, core, "Check iOS localization")),
-            ("core", 2100, 'bash scripts/test-conversation-regressions.sh --ios-only --result-dir "$RUNNER_TEMP/core"'),
-            ("image", 1500, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
-                ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
-        ])
-    if scope["macos"] == "true":
-        jobs.append(("mac", 900, "bash scripts/test-macos-app.sh"))
-    hosted_full = match_full(paths, [
-        "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
-        "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
-    ])
-    if not hosted_full and match_full(paths, trigger["pull_request"]["paths"]):
-        jobs.append(("full", 4500, 'bash scripts/test-ios-full-suite.sh --result-dir "$RUNNER_TEMP/ios-full-suite"'))
+        # A separate ios_ui proof cannot replace a normal core run.
+        ios_lane = "ios_ui" if scope["ios_full"] == "true" else "ios"
+        if ios_lane not in blocked:
+            jobs.extend(job for job in ios_jobs(release=False)
+                        if job[0] != "core" or scope["ios_full"] != "true")
+    if scope["macos"] == "true" and "macos" not in blocked:
+        jobs.append(("mac", 900, "bash scripts/test-development-cache.sh\nbash scripts/test-macos-app.sh"))
+    if scope["ios_full"] == "true" and "full" not in blocked:
+        jobs.append(("full", 4500,
+                     'dir="$RUNNER_TEMP/ios-full-suite"\n'
+                     'bash scripts/test-ios-full-suite.sh --result-dir "$dir"\n'
+                     'python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" --from-full'))
+    if scope["tailcat"] == "true" and "tailcat" not in blocked:
+        jobs.append(("tailcat", 900,
+                     'cd experiments/tailcat\n'
+                     'go test -count=1 ./internal/privatefile\n'
+                     'CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/sidecar" ./cmd/mimi-tailcat-experiment'))
+    if scope["go"] == "true" and "linux_go" not in blocked:
+        jobs.append(("linux", 900, "bash scripts/ci-apple-go.sh"))
     if not jobs:
         raise ValueError("No Apple jobs apply")
     return jobs
@@ -148,7 +173,7 @@ def counts(out, name):
         "image": [out / "conversation-image-recovery.xcresult"],
         "full": [out / "ios-full-suite/full.xcresult"],
     }[name]
-    if len(paths) != (2 if name == "core" else 1):
+    if len(paths) != 1:
         raise ValueError("Missing XCTest result bundles")
     results = []
     for path in sorted(paths):
@@ -158,8 +183,8 @@ def counts(out, name):
         devices = data.get("devicesAndConfigurations", [])
         if not devices or any(d["device"]["osVersion"] != "26.2" for d in devices):
             raise ValueError("Unexpected XCTest runtime")
-        if name == "image" and (data["totalTestCount"] != 5 or data["passedTests"] != 5):
-            raise ValueError("Expected all five image UI tests")
+        if name == "image" and (data["totalTestCount"] != 8 or data["passedTests"] != 8):
+            raise ValueError("Expected all eight image and desktop queue UI tests")
         if data["passedTests"] < 1 or data["failedTests"] or data["result"] != "Passed":
             raise ValueError("Missing or failed XCTest results")
         results.append({k: data[k] for k in ("totalTestCount", "passedTests", "skippedTests", "failedTests")})
@@ -204,6 +229,37 @@ def execute(command, timeout, name=None):
         return 124
 
 
+def run_stage(job, out):
+    name, timeout, command = job
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    print(started, name, "start", flush=True)
+    before = time.monotonic()
+    code = execute(command, timeout, name)
+    stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
+    if not code:
+        try:
+            stage["xctest"] = counts(out, name)
+        except (ValueError, KeyError, subprocess.CalledProcessError):
+            stage["evidence_error"] = True
+    return stage
+
+
+def run_stages(jobs, out, ids):
+    # Linux reads Git objects into a separate VM. Keep simulator and macOS
+    # builds serial, and preserve the original plan order in the evidence.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        linux = None
+        if jobs[-1][0] == "linux":
+            verify_checkout(*ids)
+            linux = pool.submit(run_stage, jobs[-1], out)
+        for job in jobs:
+            verify_checkout(*ids)
+            if job[0] == "linux":
+                yield linux.result()
+            else:
+                yield run_stage(job, out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("merge", "base", "head"):
@@ -221,7 +277,8 @@ def main():
     os.chdir(read("git", "rev-parse", "--show-toplevel"))
     ids = args.merge, args.base, args.head
     verify_checkout(*ids)
-    jobs = plan(args.base, args.head)
+    blocked = proof_module().blocked_lanes(args.base, args.head, args.merge)
+    jobs = plan(args.base, args.head, blocked=blocked)
     print("Apple jobs:", ", ".join(name for name, _, _ in jobs), flush=True)
     if args.plan:
         return 0
@@ -246,23 +303,12 @@ def main():
             "required": [name for name, _, _ in jobs], "stages": [],
             "complete": False, "passed": False,
         }
-        for name, timeout, command in jobs:
-            verify_checkout(*ids)
-            started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            print(started, name, "start", flush=True)
-            before = time.monotonic()
-            code = execute(command, timeout, name)
-            stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
-            if not code:
-                try:
-                    stage["xctest"] = counts(out, name)
-                except (ValueError, KeyError, subprocess.CalledProcessError):
-                    stage["evidence_error"] = True
+        for stage in run_stages(jobs, out, ids):
             report["stages"].append(stage)
             (out / "summary.json").write_text(json.dumps(report, indent=2))
             print(json.dumps(stage), flush=True)
-            if code in (75, 124):
-                return code
+            if stage["exit"] in (75, 124):
+                return stage["exit"]
         verify_checkout(*ids)
         report["complete"] = True
         report["passed"] = not any(s["exit"] or s.get("evidence_error") for s in report["stages"])

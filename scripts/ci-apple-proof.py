@@ -10,14 +10,48 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 REPO = "gaixianggeng/mimi-remote"
-LANES = ("ios", "macos", "darwin_go", "full")
+LANES = ("ios", "ios_ui", "macos", "darwin_go", "full", "tailcat", "linux_go")
+ALL_LANES = frozenset(LANES)
+GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
 SHA = re.compile(r"[0-9a-f]{40}")
+
+# 仅当改动触及某 lane 实际执行的 workflow / action、共享门禁或未知 .github 路径时，
+# 才禁止该 lane 复用 Studio 证明；其余未受影响的 lane 仍可走 Studio，避免被无关改动拖去托管排队。
+SAFE_GITHUB_FILES = frozenset({
+    b".github/dependabot.yml",
+    b".github/pull_request_template.md",
+    b".github/workflows/pr-metadata.yml",
+    b".github/workflows/codex-protocol.yml",
+    b".github/workflows/public-repo-safety.yml",
+    b".github/workflows/docs-ci.yml",
+    b".github/workflows/windows-ci.yml",
+    b".github/workflows/claude-bridge-ci.yml",
+    b".github/workflows/nightly.yml",
+    b".github/workflows/release.yml",
+})
+SAFE_GITHUB_PREFIXES = (b".github/issue_template/",)
+LANE_GITHUB_FILES = {
+    b".github/workflows/ios-ci.yml": frozenset({"ios", "ios_ui"}),
+    b".github/workflows/ios-full-tests.yml": frozenset({"full"}),
+    b".github/workflows/macos-ci.yml": frozenset({"macos"}),
+    b".github/workflows/darwin-go.yml": frozenset({"darwin_go"}),
+    b".github/workflows/tailcat-desktop.yml": frozenset({"tailcat"}),
+    b".github/workflows/go-ci.yml": frozenset({"linux_go"}),
+}
+LANE_GITHUB_PREFIXES = (
+    (b".github/actions/setup-ios-simulator/", frozenset({"ios", "ios_ui", "full"})),
+)
+
+
+def context(lane):
+    return "Studio Go / linux" if lane == "linux_go" else f"Studio Apple / {lane}"
 
 
 def description(base, head, tree, lane):
     if lane not in LANES or not all(SHA.fullmatch(x) for x in (base, head, tree)):
         raise ValueError("invalid proof input")
-    value = f"{REPO}|v1|{base}|{head}|{tree}|{lane}|27C47|26.2"
+    tools = GO_TARGETS if lane == "linux_go" else "27C47|26.2"
+    value = f"{REPO}|v1|{base}|{head}|{tree}|{lane}|{tools}"
     return "v1 " + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
@@ -40,23 +74,43 @@ def api(commit, resource):
     return data
 
 
-def changes_policy(base, head, commit, lane=None):
-    # Check both the proposed delta and the actual merge, including removed paths.
+def _github_path_lanes(path):
+    if path != b".github" and not path.startswith(b".github/"):
+        return frozenset()
+    if path in SAFE_GITHUB_FILES or path.startswith(SAFE_GITHUB_PREFIXES):
+        return frozenset()
+    if path in LANE_GITHUB_FILES:
+        return LANE_GITHUB_FILES[path]
+    for prefix, lanes in LANE_GITHUB_PREFIXES:
+        if path.startswith(prefix):
+            return lanes
+    # 共享门禁（pr-gate、main-ci、apple-route）和任何未知 .github 路径保持全禁（fail-closed）。
+    return ALL_LANES
+
+
+def blocked_lanes(base, head, commit):
+    blocked = set()
     for revision in (f"{base}...{head}", f"{base}..{commit}"):
         paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                     "--ignore-submodules=none", "--name-only", "-z", revision, "--")
         for path in paths.lower().split(b"\0"):
-            if lane == "full" and (
-                path in (b"scripts/test-ios-full-suite.sh", b"scripts/ios-test-inventory.py")
-                or path.startswith(b"ios/mimiremote/tests/mimiremotetests/__snapshots__/")
-            ):
-                # Baseline changes require the hosted renderer and its archived results.
-                return True
-            if (path in (b".github", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh")
-                    or path.startswith((b".github/", b"scripts/ci-apple", b"scripts/test-ci-apple", b"scripts/studio"))):
-                return True
-    return False
+            if not path:
+                continue
+            blocked.update(_github_path_lanes(path))
+            if blocked == ALL_LANES:
+                return ALL_LANES
+    return frozenset(blocked)
+
+
+def changes_policy(base, head, commit, lane=None):
+    # GitHub loads this verifier from base main. Studio runs the reviewed merge
+    # tree, but it does not execute workflow job configuration. Keep each lane's
+    # own workflow/action changes and any shared/unknown .github/ changes on
+    # hosted validation, while letting unaffected lanes reuse Studio proofs.
+    blocked = blocked_lanes(base, head, commit)
+    if lane is None:
+        return blocked == ALL_LANES
+    return lane not in ALL_LANES or lane in blocked
 
 
 def owner_pr(pr, repo, head):
@@ -135,15 +189,15 @@ def eligible(event, name, base, head, commit):
 
 
 def current_success(statuses, owner_id, lane, expected, now):
-    context = f"Studio Apple / {lane}"
+    wanted = context(lane)
     # GitHub returns newest first. A later failure or a foreign status invalidates
     # earlier successes. A missing context on the first page just costs a hosted run.
     for status in statuses:
-        if status["context"].casefold() != context.casefold():
+        if status["context"].casefold() != wanted.casefold():
             continue
         created = datetime.strptime(status["created_at"], "%Y-%m-%dT%H:%M:%SZ")
         age = now - created.replace(tzinfo=timezone.utc)
-        return (status["context"] == context and status["state"] == "success"
+        return (status["context"] == wanted and status["state"] == "success"
                 and status["creator"]["id"] == owner_id and status["description"] == expected
                 and timedelta(0) <= age <= timedelta(days=7))
     return False
@@ -186,7 +240,7 @@ def can_reuse(lane):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--lane", help="ios, macos, darwin_go or full")
+    mode.add_argument("--lane", help="ios, ios_ui, macos, darwin_go, full, tailcat or linux_go")
     mode.add_argument("--digest", nargs=4, metavar=("BASE", "HEAD", "TREE", "LANE"))
     args = parser.parse_args(argv)
     if args.digest:

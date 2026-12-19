@@ -2,7 +2,11 @@
 """Execute the workflow verdicts with synthetic Actions results."""
 from itertools import product
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -15,9 +19,73 @@ def jobs(name):
 
 
 class AppleRouteTests(unittest.TestCase):
+    def test_linux_go_only_skips_attested_steps(self):
+        config = jobs("go-ci")
+        self.assertEqual(config["go-route"]["with"]["lane"], "linux_go")
+        self.assertEqual(config["go-route"]["permissions"],
+                         {"contents": "read", "statuses": "read", "pull-requests": "read"})
+        for job, reused, always in [
+            ("verify", {"Setup Go", "Check Mimi protocol contract", "Check formatting", "Check module files",
+                        "Vet", "Test", "Build release and portable Linux binaries"},
+             {"Checkout", "Check packaging sources", "Check harness native contract", "Check GoReleaser config"}),
+            ("verify-windows", {"Check formatting", "Tidy Go module", "Check module files",
+                                "Build Windows agentd", "Build Windows tray"},
+             {"Checkout", "Setup Go", "Vet", "Test", "Check Windows packaging policy"}),
+        ]:
+            self.assertNotIn("permissions", config[job])
+            steps = config[job]["steps"]
+            self.assertEqual({s["name"] for s in steps}, reused | always)
+            for step in steps:
+                self.assertNotIn("continue-on-error", step)
+                if step["name"] in reused:
+                    self.assertEqual(step["if"], "needs.go-route.outputs.route != 'studio'")
+                else:
+                    self.assertNotIn("if", step)
+
+    def test_format_batches_preserve_paths_and_failures(self):
+        script = Path("scripts/ci-apple-go-format.sh")
+        command = f"bash ./{script}"
+        for name in ("verify", "verify-windows"):
+            step, = [s for s in jobs("go-ci")[name]["steps"] if s["name"] == "Check formatting"]
+            self.assertEqual(step["run"], command)
+        self.assertIn(command, Path("scripts/ci-apple-go.sh").read_text().splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            shutil.copy(script, root / script)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "gofmt").write_text("""#!/usr/bin/env bash
+set -eu
+[[ $1 == -l && $2 == -- && $# -le 66 ]] || exit 9
+shift 2
+for file in "$@"; do
+  [[ -f "$file" ]] || exit 9
+  echo "$file" >> visited
+  if [[ "$file" == "0000 file.go" ]]; then
+    case "$TEST_MODE" in
+      bad) echo "$file" ;;
+      error) exit 2 ;;
+    esac
+  fi
+done
+""")
+            (root / "gofmt").chmod(0o700)
+
+            def attempt(mode):
+                return subprocess.run(["bash", str(script)], cwd=root, capture_output=True,
+                                      env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TEST_MODE=mode))
+            self.assertNotEqual(attempt("ok").returncode, 0)
+            paths = ["0000 file.go"] + [f"file {idx:04d} {'x' * 60}.go" for idx in range(600)]
+            for path in paths:
+                (root / path).touch()
+            subprocess.run(["git", "add", "-f", "--", "*.go"], cwd=root, check=True)
+            self.assertEqual(attempt("ok").returncode, 0)
+            self.assertEqual((root / "visited").read_text().splitlines(), paths)
+            for reason in ("error", "bad"):
+                self.assertNotEqual(attempt(reason).returncode, 0)
+
     def test_verdict(self):
         for workflow, lane, hosted in [
-            ("ios-ci", "ios", ["conversation-regressions", "image-recovery-ui-regressions"]),
             ("macos-ci", "macos", ["build-and-test"]),
             ("ios-full-tests", "full", ["full-xctest"]),
             ("darwin-go", "darwin_go", ["test"]),
@@ -57,6 +125,43 @@ class AppleRouteTests(unittest.TestCase):
                         })
                         self.assertEqual(run.returncode == 0, all(r == expected for r in result),
                                          (workflow, route, verified, result))
+
+    def test_ios_requires_static_ui_and_core_or_full(self):
+        config = jobs("ios-ci")
+        self.assertEqual(config["apple-route"]["with"]["lane"],
+                         "${{ github.event_name == 'pull_request' && inputs.core_in_full && 'ios_ui' || 'ios' }}")
+        hosted = "needs.apple-route.outputs.route == 'hosted'"
+        for name in ["ios-preflight", "conversation-regressions", "image-recovery-ui-regressions"]:
+            job = config[name]
+            self.assertEqual(job["needs"], ["ios-static", "apple-route"])
+            self.assertEqual(job["runs-on"], "macos-26")
+            self.assertNotIn("continue-on-error", job)
+            conditional = " && (github.event_name != 'pull_request' || !inputs.core_in_full)"
+            self.assertEqual(job["if"], hosted + (conditional if name == "conversation-regressions" else ""))
+        verdict = config["apple-verdict"]
+        self.assertEqual(verdict["if"], "always()")
+        self.assertEqual(set(verdict["needs"]), {"ios-static", "apple-route", "ios-preflight",
+            "conversation-regressions", "image-recovery-ui-regressions", "tailcat-integration"})
+        step, = verdict["steps"]
+        self.assertEqual(step["env"]["PROJECTED"], "${{ github.event_name == 'pull_request' && inputs.core_in_full }}")
+        self.assertEqual(step["env"]["CORE"], "${{ needs.conversation-regressions.result }}")
+        self.assertEqual(step["env"]["RESULTS"], "${{ needs.ios-preflight.result }} ${{ needs.image-recovery-ui-regressions.result }}")
+        for route, projected in product(("studio", "hosted"), ("true", "false")):
+            test = "skipped" if route == "studio" else "success"
+            expected = dict(ROUTE=route, VERIFIED="success", STATIC="success", RELEASE="false", TAILCAT="success",
+                            PROJECTED=projected, RESULTS=f"{test} {test}",
+                            CORE="skipped" if projected == "true" else test)
+            def passes(**updates):
+                return subprocess.run(["bash", "-c", step["run"]], env={**expected, **updates}).returncode == 0
+            self.assertTrue(passes())
+            for key in ("STATIC", "TAILCAT", "VERIFIED", "CORE"):
+                for invalid in ("failure", "cancelled", "", "skipped", "success"):
+                    self.assertEqual(passes(**{key: invalid}), expected[key] == invalid, (key, invalid))
+            for invalid in ("success", "skipped", "failure", "cancelled", ""):
+                self.assertEqual(passes(RESULTS=f"{invalid} {test}"), invalid == test)
+                self.assertEqual(passes(RESULTS=f"{test} {invalid}"), invalid == test)
+            self.assertFalse(passes(ROUTE=""))
+            self.assertFalse(passes(PROJECTED=""))
 
     def test_only_verifier_runs_and_only_from_base(self):
         job = jobs("apple-route")["verify"]

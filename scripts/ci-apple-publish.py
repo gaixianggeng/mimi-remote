@@ -17,6 +17,8 @@ STAGES = {
     "ios": ("preflight", "localization", "core", "image"),
     "macos": ("mac",),
     "full": ("full",),
+    "tailcat": ("tailcat",),
+    "linux_go": ("linux",),
 }
 
 
@@ -30,7 +32,7 @@ def valid_sha(value):
 
 
 def validate_counts(name, bundles):
-    count = {"core": 2, "image": 1, "full": 1}.get(name, 0)
+    count = {"core": 1, "image": 1, "full": 1}.get(name, 0)
     require(isinstance(bundles, list) and len(bundles) == count, "Unexpected XCTest bundle count")
     for result in bundles:
         require(isinstance(result, dict), "Malformed XCTest summary")
@@ -40,7 +42,7 @@ def validate_counts(name, bundles):
         require(passed > 0 and not failed and total == passed + skipped
                 and result.get("result", "Passed") == "Passed", "Incomplete or failed XCTest results")
         if name == "image":
-            require(total == passed == 5, "Expected five passing image UI tests")
+            require(total == passed == 8, "Expected all eight passing UI tests")
 
 
 def validate(report, base, head, tree) -> list[str]:
@@ -56,8 +58,15 @@ def validate(report, base, head, tree) -> list[str]:
     require(report.get("complete") is True and report.get("passed") is True, "Incomplete or failed trial")
     required, stages = report.get("required"), report.get("stages")
     require(isinstance(required, list) and required and isinstance(stages, list), "Missing stages")
-    lanes = [lane for lane, names in STAGES.items() if any(n in required for n in names)]
-    expected = [name for lane in lanes for name in STAGES[lane]]
+    # A full PR may still need a hosted snapshot renderer. Its Studio UI
+    # result must never satisfy the ordinary ios lane, even on the same tree.
+    groups = dict(STAGES)
+    if "core" not in required:
+        groups["ios"] = ("preflight", "localization", "image")
+    lanes = [lane for lane, names in groups.items() if any(n in required for n in names)]
+    expected = [name for lane in lanes for name in groups[lane]]
+    if "core" not in required:
+        lanes = ["ios_ui" if lane == "ios" else lane for lane in lanes]
     require(required == expected and len(stages) == len(expected), "Invalid trial plan")
     for name, stage in zip(expected, stages):
         require(isinstance(stage, dict) and stage.get("name") == name, "Unexpected stage order")
@@ -112,7 +121,7 @@ def publish(report, base, head, tree, branch) -> list[str]:
     lanes = validate(report, base, head, tree)
     owner_id = check_remote(base, head, branch)
     for lane in lanes:
-        fields = {"state": "success", "context": f"Studio Apple / {lane}",
+        fields = {"state": "success", "context": proof.context(lane),
                   "description": proof.description(base, head, tree, lane)}
         status = api(REPOSITORY + "/statuses/" + head, **fields)
         creator = status.get("creator")

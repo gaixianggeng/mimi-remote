@@ -25,7 +25,7 @@ def counts(passed, skipped=0):
 
 
 def trial(names):
-    bundles = {"image": [counts(5)], "core": [counts(2000, 4), counts(3)], "full": [counts(3800, 4)]}
+    bundles = {"image": [counts(8)], "core": [counts(2000, 4)], "full": [counts(3800, 4)]}
     return {
         "base": BASE, "head": HEAD, "tree": TREE, "merge": MERGE,
         "xcode": "Xcode 27.3\nBuild version 27C47", "simulator_sdk": "24C60", "runtime": "26.2",
@@ -72,6 +72,12 @@ class ApplePublishTests(unittest.TestCase):
             self.assertEqual(publisher.validate(trial(names), BASE, HEAD, TREE), lanes)
         self.gh.assert_not_called()
 
+    def test_full_projection_cannot_publish_ordinary_ios_success(self):
+        ui = ["preflight", "localization", "image"]
+        for extra in ([], ["full"], ["full", "tailcat"], ["tailcat"]):
+            self.assertEqual(publisher.validate(trial(ui + extra), BASE, HEAD, TREE), ["ios_ui"] + extra)
+        self.assertEqual(publisher.validate(trial(["tailcat"]), BASE, HEAD, TREE), ["tailcat"])
+
     def test_identity_toolchain_and_completion(self):
         for field, value in (("merge", "short"), ("base", HEAD), ("head", BASE), ("tree", MERGE),
                              ("xcode", "Xcode 27.3\nBuild version wrong"), ("simulator_sdk", "other"),
@@ -94,7 +100,7 @@ class ApplePublishTests(unittest.TestCase):
             self.reject(report)
 
     def test_bundle_counts_and_success(self):
-        for name, bad in (("core", [counts(30)]), ("image", [counts(4, 1)]), ("mac", [counts(20)]),
+        for name, bad in (("core", [counts(30), counts(3)]), ("image", [counts(7, 1)]), ("image", [counts(5)]), ("mac", [counts(20)]),
                           ("full", []), ("full", [{"passedTests": 2}]), ("full", [counts(0, 50)]),
                           ("full", [dict(counts(10), totalTestCount=12)]),
                           ("full", [dict(counts(10), failedTests=1)]),
@@ -129,6 +135,16 @@ class ApplePublishTests(unittest.TestCase):
         self.assertEqual(self.writes, [
             {"state": "success", "context": f"Studio Apple / {lane}",
              "description": publisher.proof.description(BASE, HEAD, TREE, lane)} for lane in lanes])
+
+    def test_linux_and_darwin_publish_independent_statuses(self):
+        report = trial(["darwin", "linux"])
+        publisher.publish(report, BASE, HEAD, TREE, BRANCH)
+        self.assertEqual([w["context"] for w in self.writes], ["Studio Apple / darwin_go", "Studio Go / linux"])
+        self.writes.clear()
+        report["stages"][-1]["exit"] = 1
+        with self.assertRaises(ValueError):
+            publisher.publish(report, BASE, HEAD, TREE, BRANCH)
+        self.assertEqual(self.writes, [])
 
     def test_bad_response_stops_remaining_writes(self):
         self.result = {"creator": {"id": 789}}

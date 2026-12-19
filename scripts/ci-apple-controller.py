@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import importlib.util
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -37,6 +38,19 @@ def verify_host(host):
     require(len(peers) == 1 and peers[0]["OS"] == "macOS" and peers[0]["Online"] is True
             and network["Self"]["UserID"] and peers[0]["UserID"] == network["Self"]["UserID"],
             "Expected one online Mac belonging to this operator")
+    # 优先直连 Tailscale 已核实的 100.64.0.0/10 IPv4，避免本机代理 fake-IP 劫持 *.ts.net 域名导致 SSH 断连；
+    # 配合 HostKeyAlias 绑定原主机名，保持 StrictHostKeyChecking=yes 校验不变。
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    for raw_ip in peers[0].get("TailscaleIPs") or ():
+        if not isinstance(raw_ip, str):
+            continue
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv4Address) and addr in cgnat:
+            return str(addr), hostname
+    return None, hostname
 
 
 def git(*args, data=None):
@@ -65,10 +79,13 @@ def prepare(head, branch, publish):
 
 
 def invoke(host, base, head, tree, branch, plan):
-    verify_host(host)
+    resolved = verify_host(host)
     options = ["BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ForwardAgent=no",
                "ForwardX11=no", "ClearAllForwardings=yes", "PermitLocalCommand=no",
                "ConnectTimeout=10", "ControlMaster=no", "ControlPath=none", "LogLevel=ERROR"]
+    if isinstance(resolved, tuple) and len(resolved) == 2 and resolved[0]:
+        ts_ip, key_alias = resolved
+        options.extend([f"HostName={ts_ip}", f"HostKeyAlias={key_alias}"])
     remote = ["/usr/bin/python3", "-I", "-B", "-", base, head, tree, branch, "plan" if plan else "run"]
     command = ["ssh", "-T", *["-o" + opt for opt in options], host, shlex.join(remote)]
     with Path(worker.__file__).open("rb") as source:

@@ -99,6 +99,16 @@ class ControllerTests(unittest.TestCase):
                 controller.verify_host("example")
 
         verify([peer])
+        with patch.object(proof, "output", side_effect=[
+            b"hostname machine.example",
+            json.dumps({"Self": {"UserID": 10}, "Peer": {"0": {**peer, "TailscaleIPs": ["100.64.0.9", "fd7a::1"]}}}),
+        ]):
+            self.assertEqual(controller.verify_host("example"), ("100.64.0.9", "machine.example"))
+        with patch.object(proof, "output", side_effect=[
+            b"hostname machine.example",
+            json.dumps({"Self": {"UserID": 10}, "Peer": {"0": {**peer, "TailscaleIPs": ["198.18.0.9"]}}}),
+        ]):
+            self.assertEqual(controller.verify_host("example"), (None, "machine.example"))
         for invalid in ([], [peer, peer], [dict(peer, UserID=11)], [dict(peer, Online=False)]):
             with self.assertRaises(ValueError):
                 verify(invalid)
@@ -108,12 +118,15 @@ class ControllerTests(unittest.TestCase):
     def test_only_one_fresh_report(self):
         data = b'APPLE_REPORT={"passed":true}\n'
         args = ["example", "a" * 40, "b" * 40, "c" * 40, BRANCH, False]
-        with patch.object(controller, "verify_host"), patch.object(subprocess, "run") as ssh:
+        with patch.object(controller, "verify_host", return_value=("100.64.0.9", "machine.example")), \
+                patch.object(subprocess, "run") as ssh:
             ssh.return_value.stdout = data
             self.assertTrue(controller.invoke(*args)["passed"])
             options = ssh.call_args.args[0]
             self.assertIn("-oForwardAgent=no", options)
             self.assertIn("-oStrictHostKeyChecking=yes", options)
+            self.assertIn("-oHostName=100.64.0.9", options)
+            self.assertIn("-oHostKeyAlias=machine.example", options)
             for bad in (b"", data + data):
                 ssh.return_value.stdout = bad
                 with self.assertRaises(ValueError):
