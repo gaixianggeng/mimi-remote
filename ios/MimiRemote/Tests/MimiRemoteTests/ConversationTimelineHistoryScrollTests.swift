@@ -480,12 +480,18 @@ extension ConversationDataFlowTests {
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
-        let deadline = Date().addingTimeInterval(3)
+        // 等待全部三张预览完成首帧布局与缺失态收拢；高负载分片机上放宽上限，并同时要求 states[2].height > 0 避免首帧未就绪时提前跳出。
+        let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(20))
-            if diagnostics.export().components(separatedBy: " media_present ").count >= 4,
-               states[1].height > 0, states[1].height < 60, states[2].height < 60 { break }
+            let exported = diagnostics.export()
+            if exported.components(separatedBy: " media_present ").count >= 4,
+               exported.contains("media_ready decoded=true"),
+               states[0].height >= 208,
+               states.map(\.layoutChanges) == [0, 1, 1],
+               states[1].height > 0, states[1].height < 60,
+               states[2].height > 0, states[2].height < 60 { break }
         }
         XCTAssertTrue(diagnostics.export().contains("media_ready decoded=true"))
         XCTAssertTrue(client.requestedHistoryMediaIDs.contains("available"))
