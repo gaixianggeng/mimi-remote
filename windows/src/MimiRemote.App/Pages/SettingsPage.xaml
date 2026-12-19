@@ -23,10 +23,14 @@
                 </StackPanel>
             </Border>
 
+            <toolkit:SettingsCard Header="工作目录" Description="重新查看首次设置和目录确认。"
+                Visibility="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">
+                <Button Content="打开首次设置" Command="{x:Bind ViewModel.OpenSetupCommand}"/>
+            </toolkit:SettingsCard>
             <toolkit:SettingsCard Header="登录后在托盘运行" Description="后台服务由系统独立管理。"
                 IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">
                 <ToggleSwitch IsOn="{x:Bind ViewModel.Login, Mode=TwoWay}"
-                    IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}" AutomationProperties.Name="登录后在托盘运行"/>
+                    IsEnabled="{x:Bind ViewModel.CanConfigureLogin, Mode=OneWay}" AutomationProperties.Name="登录后在托盘运行"/>
             </toolkit:SettingsCard>
             <toolkit:SettingsCard Header="允许系统通知" Description="服务异常与软件更新时通知你。"
                 IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">

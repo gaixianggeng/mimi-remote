@@ -17,12 +17,15 @@ public sealed class ClientContext : IDisposable
     private OnboardingGateState gateState;
     private bool gateInitialized;
 
+    public ViewModels.WorkspaceViewModel Workspace { get; }
     public bool Preview { get; }
+    internal DesktopInstallation? Installation { get; init; }
     private long gateRequest;
     internal DesktopPreferences Preferences { get; } = DesktopPreferences.Load();
     public Action Quit { get; set; } = () => { };
     public ClientBuild Build { get; } = ClientBuild.Parse(typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
     public Func<string, string, Task<bool>> Confirm { get; set; } = (_, _) => Task.FromResult(false);
+    public Action<string, string> ShowDetails { get; set; } = (_, _) => { };
     public Action<Type> Navigate { get; set; } = _ => { };
     public Action<string> NavigateRoute { get; set; } = _ => { };
     public Func<Task<string?>> PickFolder { get; set; } = () => Task.FromResult<string?>(null);
@@ -46,6 +49,7 @@ public sealed class ClientContext : IDisposable
     public ClientContext(bool preview)
     {
         Preview = preview;
+        Workspace = new(this);
         gateState = preview ? OnboardingGateState.Confirmed : OnboardingGateState.Unconfigured;
         gateInitialized = preview;
         if (!preview)
@@ -211,6 +215,7 @@ public sealed class ClientContext : IDisposable
     // An operation can still unwind after the window closes. Its finally must be able to release the gate.
     public void Dispose()
     {
+        Workspace.Dispose();
         StatusChanged = null;
         GateStateChanged = null;
     }

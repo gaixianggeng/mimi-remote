@@ -30,7 +30,7 @@ public sealed class LocalSessionSourceTests
             Assert.Equal("Bearer fixture-only", request.Headers.Authorization!.ToString());
             if (request.RequestUri.AbsolutePath == "/api/app-server/config")
             {
-                return Response("""{"channels":[{"runtime_id":"codex","enabled":true},{"runtime_id":"claude","enabled":true},{"runtime_id":"deepseek","enabled":true,"protocol":"harness_native_v1"}]}""");
+                return Response("""{"channels":[{"runtime_id":"codex","enabled":true},{"runtime_id":"claude","enabled":true},{"runtime_id":"agy","enabled":true},{"runtime_id":"deepseek","enabled":true,"protocol":"harness_native_v1"}]}""");
             }
             if (request.RequestUri.AbsolutePath == "/api/projects") { return Response("""{"projects":[{"name":"repo","path":"C:\\repo"}]}"""); }
             Assert.Equal("/api/harness/rpc", request.RequestUri.AbsolutePath);
@@ -53,7 +53,7 @@ public sealed class LocalSessionSourceTests
             return Task.FromResult<IDesktopRpcChannel>(channel);
         });
         var catalog = await source.CatalogAsync(CancellationToken.None);
-        Assert.Equal(["codex", "claude", "deepseek"], catalog.Runtimes);
+        Assert.Equal(["codex", "claude", "agy", "deepseek"], catalog.Runtimes);
         Assert.Equal(@"C:\repo", Assert.Single(catalog.Projects).Cwd);
         var first = await source.ListAsync("codex", null, 1, CancellationToken.None);
         Assert.True(first.HasMore);
@@ -153,6 +153,33 @@ public sealed class LocalSessionSourceTests
     public void 服务地址只提取端口并且不会作为远程请求目标(string endpoint, int port) =>
         Assert.Equal(port, LocalSessionSource.Port(endpoint));
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Antigravity同一页仅在原连接重试一次(bool complete)
+    {
+        var calls = new List<(string Method, JsonElement Parameters)>();
+        var retry = """{"data":[],"nextCursor":"again","listMeta":{"pageDisposition":"same_page_retry"}}""";
+        var success = """{"data":[{"id":"1","cwd":"unused","cwdMissing":true,"claudeOwner":{"entrypoint":"desktop"}}],"listMeta":{"schemaVersion":1,"complete":true,"pageDisposition":"advance"}}""";
+        var channel = new Channel(calls, new Queue<string>([retry, complete ? success : retry]));
+        using var http = new HttpClient(new Handler(_ => Task.FromResult(Response("""{"token":"fixture-only"}"""))));
+        using var source = new LocalSessionSource(9999, http, (uri, _, _) =>
+        {
+            Assert.Equal("?runtime=agy", uri.Query);
+            return Task.FromResult<IDesktopRpcChannel>(channel);
+        });
+        var result = await source.ListAsync("agy", null, 1, CancellationToken.None);
+        Assert.Equal(["initialize", "initialized", "thread/list", "thread/list"], calls.Select(call => call.Method));
+        Assert.Equal("again", calls[^1].Parameters.GetProperty("cursor").GetString());
+        Assert.False(result.HasMore);
+        if (!complete) { Assert.NotNull(result.Warning); return; }
+        Assert.Null(result.Warning);
+        var row = Assert.Single(result.Sessions);
+        Assert.Equal("Antigravity", row.RuntimeTitle);
+        Assert.Equal("Antigravity 桌面版已打开", row.Holder);
+        Assert.Empty(row.Cwd);
+    }
+
     private static HttpResponseMessage Response(string text) => new(HttpStatusCode.OK)
     { Content = new StringContent(text, Encoding.UTF8, "application/json") };
 
@@ -161,14 +188,14 @@ public sealed class LocalSessionSourceTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request);
     }
 
-    private sealed class Channel(List<(string Method, JsonElement Parameters)> calls) : IDesktopRpcChannel
+    private sealed class Channel(List<(string Method, JsonElement Parameters)> calls, Queue<string>? responses = null) : IDesktopRpcChannel
     {
         private int pages;
         public bool Disposed { get; private set; }
         public Task<JsonElement> CallAsync(string method, object parameters, CancellationToken token)
         {
             calls.Add((method, JsonSerializer.SerializeToElement(parameters)));
-            var result = method == "initialize" ? "{}" : ++pages == 1
+            var result = method == "initialize" ? "{}" : responses is not null ? responses.Dequeue() : ++pages == 1
                 ? """{"data":[{"id":"same","name":"one","status":"idle"}],"nextCursor":"cursor-one"}"""
                 : """{"data":[{"id":"older","name":"two","status":"idle"}],"nextCursor":null}""";
             return Task.FromResult(JsonSerializer.Deserialize<JsonElement>(result));

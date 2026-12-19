@@ -17,6 +17,10 @@
 
             <TextBlock Text="按推荐顺序选择连接方式：Tailscale ＞ 内置连接（Tailcat）＞ 同一局域网。选中通道不会自动写入或启用网络。" TextWrapping="Wrap"/>
 
+            <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Text="当前选择" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                <TextBlock Text="{x:Bind ViewModel.Session.SelectedTransportItem.Title, Mode=OneWay}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+            </StackPanel>
             <ItemsControl ItemsSource="{x:Bind ViewModel.Session.Transports, Mode=OneWay}">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="core:OnboardingTransportItem">
@@ -34,7 +38,7 @@
                                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                     <TextBlock Text="{x:Bind Detail}" TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <Button Grid.Column="1" Content="选择" Tag="{x:Bind Id}" Click="SelectTransportClicked" VerticalAlignment="Center"/>
+                                <Button Grid.Column="1" Content="选择" AutomationProperties.Name="{x:Bind Title}" Tag="{x:Bind Id}" Click="SelectTransportClicked" VerticalAlignment="Center"/>
                             </Grid>
                         </Border>
                     </DataTemplate>
@@ -50,6 +54,11 @@
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
+
+            <StackPanel Orientation="Horizontal" Spacing="10" Visibility="{x:Bind ViewModel.Session.NeedsAssistant, Mode=OneWay}">
+                <Button Content="检查助手设置" Command="{x:Bind ViewModel.OpenAssistantsCommand}"/>
+                <Button Content="重新检查" Command="{x:Bind ViewModel.RefreshCommand}"/>
+            </StackPanel>
 
             <!-- 内联中继选择（选中内置连接 Tailcat 时显示） -->
             <toolkit:SettingsExpander Header="内置连接中继设置" Description="无需离开配对页即可切换中转线路。"
@@ -77,14 +86,16 @@
             <StackPanel Orientation="Horizontal" Spacing="10">
                 <Button Content="启用此连接方式" Command="{x:Bind ViewModel.EnableTransportCommand}"
                     Visibility="{x:Bind ViewModel.Session.CanEnableSelectedTransport, Mode=OneWay}"/>
-                <Button Content="生成 / 刷新二维码" Command="{x:Bind ViewModel.GenerateCommand}"
+                <Button Content="查看通道说明" Command="{x:Bind ViewModel.OpenHelpCommand}"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button Style="{StaticResource AccentButtonStyle}" Content="生成 / 刷新二维码" Command="{x:Bind ViewModel.GenerateCommand}"
                     IsEnabled="{x:Bind ViewModel.Session.CanGenerate, Mode=OneWay}"/>
                 <Button Content="复制配对链接" Command="{x:Bind ViewModel.CopyLinkCommand}"
                     IsEnabled="{x:Bind ViewModel.Session.CanCopyLink, Mode=OneWay}"/>
-                <Button Content="查看通道说明" Command="{x:Bind ViewModel.OpenHelpCommand}"/>
             </StackPanel>
 
-            <Image Source="{x:Bind ViewModel.Image, Mode=OneWay}" Width="280" Height="280" HorizontalAlignment="Center"
+            <Image x:Name="PairImage" ImageOpened="PairImageOpened" Source="{x:Bind ViewModel.Image, Mode=OneWay}" Width="280" Height="280" HorizontalAlignment="Center"
                 Visibility="{x:Bind ViewModel.HasImage, Mode=OneWay}" AutomationProperties.Name="短期配对二维码"/>
             <TextBlock Text="{x:Bind ViewModel.Session.CountdownText, Mode=OneWay}" Style="{StaticResource BodyStrongTextBlockStyle}"
                 HorizontalAlignment="Center" TextWrapping="Wrap"/>

@@ -17,7 +17,7 @@
 
 ### Windows 首次安装、升级与回滚
 
-Windows 安装要求 Windows 10/11 x64 和当前桌面用户权限。选择 Codex 时再安装并登录受支持的 CLI。Windows 的 Codex App Server 由 agentd 管理，通过本机 loopback WebSocket 通信。
+Windows 安装要求 Windows 10 22H2 或 Windows 11 x64 和当前桌面用户权限。选择 Codex 时再安装并登录受支持的 CLI。Windows 的 Codex App Server 由 agentd 管理，通过本机 loopback WebSocket 通信。
 
 从 [GitHub Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest) 下载同版本的 `Mimi-Remote-Setup-*.exe`、`.sha256` 和 `.metadata.json`。在 PowerShell 中验证摘要和签名状态：
 
@@ -31,6 +31,10 @@ $setup = Get-Item .\Mimi-Remote-Setup-*.exe
 
 安装器按用户安装到 `%LOCALAPPDATA%\Programs\Mimi Remote`。它回读当前用户计划任务的 SID、Limited 权限及唯一的无窗口宿主动作，然后在一次启动操作中等待经鉴权的核心服务就绪。首次安装时可选择一个现有目录，同时授予扫描和浏览权限。跳过确认或静默新装会保存待确认状态并阻止配对。覆盖安装沿用原 Token、目录授权和确认状态。配置位于 `%APPDATA%\mimi-remote`，日志位于 `%LOCALAPPDATA%\Mimi Remote\logs`。
 
+开始菜单的 **Mimi Remote** 打开 `app\MimiRemote.exe`。默认登录后在通知区域启动，可在「设置」关闭。关闭窗口收进托盘，从托盘退出客户端后，后台服务继续运行。
+
+回滚时校验上一正式版本的安装包，然后用同一个 Windows 用户覆盖安装到原路径。旧版恢复 Go 托盘和同名开始菜单、登录入口。WinUI 客户端检测到旧托盘程序恢复后退出。`app\` 和无窗口宿主文件可能保留在磁盘上。重新升级时，安装器会接管这些文件和快捷方式。
+
 Windows 防火墙规则和 LAN 监听默认不启用。用户确认工作区并明确选择 LAN 访问后，签名安装器会检查网络是否为“专用网络”。获准后，它创建限于 Private profile 和 `LocalSubnet` 的规则。
 
 公共网络、规则过宽或未获管理员授权时，安装器关闭应用的 LAN 入口，保留环回和其他已配置的通道。它只清理当前用户由本版安装器创建的规则。旧规则或其他软件创建的规则请在 Windows 防火墙中核对归属。静默安装不会请求 UAC。也可在 Tailscale 已就绪后启用它，再重启一次：
@@ -40,7 +44,7 @@ Windows 防火墙规则和 LAN 监听默认不启用。用户确认工作区并�
 & "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe" restart --no-pair --wait 30s
 ```
 
-安装包还内置与 agentd 同版本的 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。没装 Tailscale、也没开 LAN（例如处在 Public 网络）时，在托盘控制面板点“开启 Tailcat”，或在托盘菜单选“开启 Tailcat…”。确认后 agentd 启动辅助程序，托盘以 agentd 回读的运行状态为准。随后在“配对设备”中点“用 Tailcat”生成 Tailcat 二维码；Tailscale 和局域网都没有开启或不可用时，会直接显示 Tailcat 二维码。Tailcat 只发起出站连接，不新增防火墙规则：能直连时点对点，否则经 DERP 中继转发，默认中继由 Tailscale 运营。
+安装包内置与 agentd 同版本的 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。在「连接」页启用内置连接后，打开「连接手机」生成配对二维码。Tailcat 通过出站连接工作，能直连时点对点，否则经 DERP 中继转发。默认中继由 Tailscale 运营。
 
 辅助程序的身份、已配对设备和本机控制通道 `control.sock` 保存在 `%APPDATA%\mimi-remote\tailcat`，由用户配置文件的 ACL 保护；控制通道使用 Windows 10 1803 起内置的 AF_UNIX socket。agentd 停止或重启时，通过控制通道让辅助程序正常退出。计划任务和辅助程序各自的 kill-on-close Job Object 负责兜底，agentd 异常退出也不会留下进程。升级和卸载前，安装器会等待辅助程序退出，必要时强制结束。`agentd doctor` 的 `tailcat` 项报告辅助程序是否存在及其版本，缺失时重新运行同版本安装器。关闭 Tailcat 会断开正在使用它的设备，不影响 Tailscale 和 LAN 连接。
 
@@ -423,10 +427,10 @@ Windows 安装器可选配置以下 Authenticode Secrets：
 
 | Secret | 内容 | 权限边界 |
 | --- | --- | --- |
-| `WINDOWS_SIGN_PFX` | Windows 代码签名证书与私钥导出的 PFX，再整体 base64 | 只用于签名两份 `.exe` 和最终安装器 |
+| `WINDOWS_SIGN_PFX` | Windows 代码签名证书与私钥导出的 PFX，再整体 base64 | 用于签名自有可执行文件、安装器和卸载器 |
 | `WINDOWS_SIGN_PFX_PASSWORD` | PFX 导出密码 | 只在 Windows release job 的临时文件生命周期内使用 |
 
-Windows verify job 会构建 release 二进制、编译 Inno Setup，并验证 SHA-256、内嵌文件和签名模式；元数据版本和内置 Tailcat 辅助程序的版本都必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、摘要和元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。
+Windows verify job 构建后台程序和自包含 WinUI 客户端，编译 Inno Setup，并校验 SHA-256、载荷清单和签名模式。安装包、Tailcat 辅助程序和 WinUI 客户端的版本必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、摘要和元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。
 
 Release 的 verify job 会在构建前解码到临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。正式 job 会先生成并公证 universal Mac DMG，再由 GoReleaser 构建 Darwin 二进制、完成 Developer ID 签名及 Apple 公证、生成归档、摘要和 Formula。Linux 实包检查通过后，发布任务把归档与已经通过 Gatekeeper 校验的 DMG 上传到同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
 

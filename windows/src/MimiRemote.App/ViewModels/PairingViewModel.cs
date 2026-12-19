@@ -34,6 +34,7 @@ public sealed class PairingViewModel : ClientPageViewModel
     public IRelayCommand CopyLinkCommand { get; }
     public IAsyncRelayCommand ApplyRelayCommand { get; }
     public IRelayCommand OpenHelpCommand { get; }
+    public IRelayCommand OpenAssistantsCommand { get; }
     public IRelayCommand OpenConnectionCommand { get; }
 
     public PairingViewModel(ClientContext context) : base(context)
@@ -60,6 +61,7 @@ public sealed class PairingViewModel : ClientPageViewModel
         });
         ApplyRelayCommand = new AsyncRelayCommand(() => RunAsync(() => session.ApplyRelayAsync(Lifetime.Token)));
         OpenHelpCommand = new RelayCommand(() => session.OpenTransportHelp());
+        OpenAssistantsCommand = new RelayCommand(() => Context.NavigateRoute(OnboardingNavigationGate.RouteAssistants));
         OpenConnectionCommand = new RelayCommand(() => Context.NavigateRoute(OnboardingNavigationGate.RouteConnection));
     }
 
@@ -81,6 +83,7 @@ public sealed class PairingViewModel : ClientPageViewModel
     {
         if (Context.Preview)
         {
+            Report("界面预览不会连接电脑服务或生成配对二维码。");
             return;
         }
         await session.RefreshAsync(Lifetime.Token);
@@ -123,8 +126,23 @@ public sealed class PairingViewModel : ClientPageViewModel
 
     private sealed class ClientContextPairingBackend(ClientContext context) : IPairingSessionBackend
     {
-        public Task<OnboardingPreflightReport> PreflightPairAsync(CancellationToken cancellationToken) =>
-            context.ReadPreflightAsync(
+        public async Task<OnboardingPreflightReport> PreflightPairAsync(CancellationToken cancellationToken)
+        {
+            // 配对预检只读服务中尚未过期的助手状态。与助手页一样先刷新状态，避免误报登录未知。
+            if (context.GateState == OnboardingGateState.Confirmed && !context.Preview)
+            {
+                try
+                {
+                    await context.ReadStatusAsync(runtime: true, force: true, token: cancellationToken);
+                }
+                catch (Exception error) when (error is InvalidOperationException or InvalidDataException or IOException
+                    or TimeoutException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                {
+                    // 服务不可用时，仍由下方的预检提供具体原因和允许的恢复操作。
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return await context.ReadPreflightAsync(
                 new OnboardingPreflightOptions
                 {
                     Stage = "pair",
@@ -134,6 +152,7 @@ public sealed class PairingViewModel : ClientPageViewModel
                 },
                 onProgress: null,
                 cancellationToken: cancellationToken);
+        }
 
         public Task<PairingTicketReceipt> PairAsync(string network, CancellationToken cancellationToken) =>
             context.Agent.PairAsync(network, cancellationToken);
