@@ -377,6 +377,180 @@ enum SessionListPresentation {
         }
     }
 
+    /// 紧凑/窄屏会话行按需消歧副标题（session.id → 轻量副标题）。
+    ///
+    /// 仅当不展示 iPad 宽列摘要/项目右轨，且当前可见会话中存在 2 条及以上 `titleDisplayText(for:)`
+    /// 相同的会话时，才为冲突行生成消歧信息；无冲突或所有维度完全相同时返回空，避免无信息重复。
+    static func sessionLibraryDisambiguationSubtitles(
+        visibleSessions: [AgentSession],
+        workspaces: [AgentWorkspace] = [],
+        selectedWorkspaceID: String,
+        usesWideIPadRow: Bool
+    ) -> [SessionID: String] {
+        guard !usesWideIPadRow else { return [:] }
+
+        let uniqueSessions = stableUniqueSessions(visibleSessions)
+        let groupedByTitle = Dictionary(grouping: uniqueSessions) { titleDisplayText(for: $0) }
+        var subtitles: [SessionID: String] = [:]
+
+        for group in groupedByTitle.values where group.count >= 2 {
+            let projectLabelsByID = disambiguatedProjectLabels(in: group, workspaces: workspaces)
+            let hasDistinctProjects = selectedWorkspaceID == "all"
+                && Set(group.map { disambiguationProjectKey(for: $0, projectLabelsByID: projectLabelsByID) }).count > 1
+            let hasDistinctAssistants = Set(group.map { disambiguationAssistantName(for: $0) ?? "" }).count > 1
+            var groupSubtitles: [SessionID: String] = [:]
+
+            if hasDistinctProjects {
+                var baseByID: [SessionID: String] = [:]
+                for session in group {
+                    let project = disambiguationProjectName(for: session, projectLabelsByID: projectLabelsByID)
+                    let assistant = disambiguationAssistantName(for: session)
+                    let parts = [project, assistant].compactMap { value -> String? in
+                        guard let value, !value.isEmpty else { return nil }
+                        return value
+                    }
+                    if !parts.isEmpty {
+                        baseByID[session.id] = parts.joined(separator: " · ")
+                    }
+                }
+                assignDisambiguationSubtitles(
+                    for: group,
+                    baseByID: baseByID,
+                    into: &groupSubtitles
+                )
+            } else if hasDistinctAssistants {
+                var baseByID: [SessionID: String] = [:]
+                for session in group {
+                    if let assistant = disambiguationAssistantName(for: session), !assistant.isEmpty {
+                        baseByID[session.id] = assistant
+                    }
+                }
+                assignDisambiguationSubtitles(
+                    for: group,
+                    baseByID: baseByID,
+                    into: &groupSubtitles
+                )
+            } else {
+                // 项目与助手都相同时，优先按分支区分，再按目录末段/路径尾段区分；仍无差异则保持空白。
+                groupSubtitles = distinguishingLocationDetails(in: group)
+            }
+
+            // 只有当生成的副标题真的能区分组内至少两条会话时才输出，杜绝所有冲突行显示同一句无信息重复文案。
+            guard Set(group.map { groupSubtitles[$0.id] ?? "" }).count > 1 else { continue }
+            for (id, subtitle) in groupSubtitles {
+                subtitles[id] = subtitle
+            }
+        }
+
+        return subtitles
+    }
+
+    private static func disambiguatedProjectLabels(
+        in sessions: [AgentSession],
+        workspaces: [AgentWorkspace]
+    ) -> [String: String] {
+        var namesByProjectID: [String: String] = [:]
+        for session in sessions {
+            let name = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !session.projectID.isEmpty, !name.isEmpty, namesByProjectID[session.projectID] == nil else {
+                continue
+            }
+            namesByProjectID[session.projectID] = name
+        }
+        let nameCounts = namesByProjectID.values.reduce(into: [String: Int]()) {
+            $0[$1, default: 0] += 1
+        }
+        return namesByProjectID.reduce(into: [:]) { labels, entry in
+            let (projectID, name) = entry
+            if nameCounts[name, default: 0] > 1,
+               let workspace = workspaces.first(where: { $0.id == projectID }) {
+                labels[projectID] = projectPathSuffix(workspace.path) ?? name
+            } else {
+                labels[projectID] = name
+            }
+        }
+    }
+
+    private static func disambiguationProjectName(
+        for session: AgentSession,
+        projectLabelsByID: [String: String]
+    ) -> String? {
+        if let mapped = projectLabelsByID[session.projectID], !mapped.isEmpty {
+            return mapped
+        }
+        let trimmed = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func disambiguationProjectKey(
+        for session: AgentSession,
+        projectLabelsByID: [String: String]
+    ) -> String {
+        if !session.projectID.isEmpty {
+            return session.projectID
+        }
+        return disambiguationProjectName(for: session, projectLabelsByID: projectLabelsByID) ?? ""
+    }
+
+    private static func disambiguationAssistantName(for session: AgentSession) -> String? {
+        SessionRuntimePresentation.listPresentation(for: session)?.title
+    }
+
+    /// 组内基础副标题仍有二级撞车时，对撞车子集补充分支或目录差异，避免信息退化。
+    private static func assignDisambiguationSubtitles(
+        for group: [AgentSession],
+        baseByID: [SessionID: String],
+        into subtitles: inout [SessionID: String]
+    ) {
+        let subgroups = Dictionary(grouping: group) { baseByID[$0.id] ?? "" }
+        for (base, members) in subgroups {
+            guard members.count >= 2 else {
+                if let member = members.first, !base.isEmpty {
+                    subtitles[member.id] = base
+                }
+                continue
+            }
+            let details = distinguishingLocationDetails(in: members)
+            for member in members {
+                let parts = [base, details[member.id] ?? ""].filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    subtitles[member.id] = parts.joined(separator: " · ")
+                }
+            }
+        }
+    }
+
+    private static func distinguishingLocationDetails(in sessions: [AgentSession]) -> [SessionID: String] {
+        let branches: [(SessionID, String)] = sessions.map {
+            ($0.id, normalizedBranch($0.gitBranchName) ?? "")
+        }
+        if Set(branches.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: branches.compactMap { id, branch in
+                branch.isEmpty ? nil : (id, branch)
+            })
+        }
+
+        let directoryTails: [(SessionID, String)] = sessions.map {
+            ($0.id, directoryTail(for: $0).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if Set(directoryTails.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: directoryTails.compactMap { id, tail in
+                tail.isEmpty ? nil : (id, tail)
+            })
+        }
+
+        let directorySuffixes: [(SessionID, String)] = sessions.map {
+            ($0.id, projectPathSuffix($0.dir.trimmingCharacters(in: .whitespacesAndNewlines)) ?? "")
+        }
+        if Set(directorySuffixes.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: directorySuffixes.compactMap { id, suffix in
+                suffix.isEmpty ? nil : (id, suffix)
+            })
+        }
+
+        return [:]
+    }
+
     static func projectPathSuffix(_ path: String) -> String? {
         let components = path.split(separator: "/")
         guard components.count >= 2 else { return nil }

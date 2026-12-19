@@ -851,8 +851,10 @@ extension SessionStore {
         let session = sessionForExplicitSelection(candidate)
         let isNotificationOpen = reason == .notification
         let wasNoOpSelection = !isNotificationOpen && isNoOpHistorySelection(session)
+        let projectID = session.isLocalDraft && session.projectID == Self.unassignedDraftProjectID
+            ? nil : session.projectID
         guard let selectionLease = commitSelection(
-            projectID: session.projectID,
+            projectID: projectID,
             sessionID: session.id,
             reason: reason,
             ifCurrent: expectedLease
@@ -878,7 +880,7 @@ extension SessionStore {
             discardLocalDraft(previousSession)
         }
         stopQueuedSessionMonitoring(sessionID: session.id)
-        revealProjectInSidebar(session.projectID)
+        if let projectID { revealProjectInSidebar(projectID) }
         setErrorMessage(nil)
         if connectedSessionID != nil, connectedSessionID != session.id {
             // 历史加载可能很慢；选择一提交就释放旧前台连接，避免“当前是 A、Socket 仍属于 B”。
@@ -1063,6 +1065,11 @@ extension SessionStore {
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         let targetSession = submissionContext.session
         guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            threadGoalErrorsBySessionID[targetSession?.id] = blockerError
+            setErrorMessage(blockerError)
+            return false
+        }
         if let session = targetSession,
            isProtocolReadOnlySession(session) {
             threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
@@ -1138,8 +1145,9 @@ extension SessionStore {
 
         let localDraft = targetSession?.isLocalDraft == true ? targetSession : nil
         let resume = localDraft == nil ? targetSession : nil
-        let projectID = localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID
-        guard let projectID else {
+        let projectID = (localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let projectID, !projectID.isEmpty else {
             setErrorMessage(L10n.text("ui.please_select_the_project_first"))
             return false
         }
@@ -1184,6 +1192,10 @@ extension SessionStore {
         guard !payload.isEmpty else {
             return false
         }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            setErrorMessage(blockerError)
+            return false
+        }
         let diagnosticCorrelation = targetSession.map {
             beginTurnDiagnostics(sessionID: $0.id)
         } ?? AppDiagnosticCorrelation.make()
@@ -1215,17 +1227,7 @@ extension SessionStore {
                 isLoading = false
             }
         }
-        let payload = runningDelivery == .queued
-            ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
-            : payload
-        guard isSubmissionHostCurrent(submissionContext) else { return false }
-        guard !isAwaitingSessionCreation(targetSession) else { return false }
-        if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
-            setErrorMessage(error)
-            return false
-        }
-        let prompt = payload.previewText
-
+        // 普通首发与目标首发共用 createSession 的草稿锁和模型解析，避免在加锁前等待目录。
         if let localDraft = targetSession, localDraft.isLocalDraft {
             return await createSession(
                 projectID: localDraft.projectID,
@@ -1238,6 +1240,17 @@ extension SessionStore {
                 ifCurrent: submissionContext.selectionLease
             )
         }
+
+        let payload = runningDelivery == .queued
+            ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
+            : payload
+        guard isSubmissionHostCurrent(submissionContext) else { return false }
+        guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
+            setErrorMessage(error)
+            return false
+        }
+        let prompt = payload.previewText
 
         let selectedSessionHasQueuedTurns = targetSession.map {
             queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false

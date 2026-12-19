@@ -22,6 +22,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         )
         let suite = "RuntimeErrorCardTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        var copiedText: String?
         let view = VStack(spacing: 12) {
             ForEach(messages) { message in
                 MessageRow(
@@ -34,6 +35,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         .frame(width: 600)
         .environmentObject(store)
         .environmentObject(ThemeStore(defaults: defaults))
+        .environment(\.copyTechnicalDetail) { copiedText = $0 }
         .environment(\.accessibilityEnabled, true)
         let host = UIHostingController(rootView: view)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -59,14 +61,12 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
 
         // 展开的详情可以直接复制原文，无需依赖 SwiftUI 滚动容器如何暴露文字节点。
         let copy = try await waitForRuntimeErrorCardElement(copyDetails, in: window)
-        let pasteboard = UIPasteboard.general
-        let previousItems = pasteboard.items
-        defer { pasteboard.items = previousItems }
-        pasteboard.string = "Runtime error details copy fixture"
+        // 只检查按钮实际提交的文本，避免读取通用剪贴板触发跨 App 粘贴许可。
+        XCTAssertNil(copiedText)
         XCTAssertTrue(copy.accessibilityActivate())
         _ = try await waitForRuntimeErrorCardElement(copiedDetails, in: window)
         let appVersion = L10n.format("ui.app_version_value", SessionLogExportBuilder.currentAppVersion())
-        XCTAssertTrue(pasteboard.string == "\(appVersion)\n\(technical)", "详情应复制完整的运行失败原文")
+        XCTAssertEqual(copiedText, "\(appVersion)\n\(technical)", "详情应复制完整的运行失败原文")
         XCTAssertNotNil(runtimeErrorCardElement(readable, in: window))
 
         let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)

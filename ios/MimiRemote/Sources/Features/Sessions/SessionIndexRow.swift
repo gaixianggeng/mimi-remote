@@ -144,6 +144,20 @@ struct SessionRuntimePresentation: Equatable {
         }
     }
 
+    /// 宽屏方案 1 右侧元数据用的精简助手标签（替代含义模糊的 `Other`）。
+    var compactBadgeTitle: String {
+        switch kind {
+        case .codex:
+            return "Codex"
+        case .claude:
+            return "Claude"
+        case .antigravity:
+            return "Agy"
+        case .deepSeek:
+            return "DeepSeek"
+        }
+    }
+
     var brandMark: RuntimeBrandMark {
         switch kind {
         case .codex:
@@ -222,6 +236,7 @@ enum SessionRowState: Equatable {
 enum SessionIndexRowLeadingSlot: Equatable {
     case state
     case runtimeIcon
+    case geometricGlyph
     case none
 }
 
@@ -547,12 +562,16 @@ struct SessionIndexRow: View {
     var searchSnippet: String? = nil
     /// 会话库 iPad 宽列跨项目时才传入右轨标签；不改变工作区中的单项目行。
     var projectIdentity: String? = nil
+    /// 紧凑会话行仅在同屏同名冲突时传入的轻量消歧副标题；不与搜索命中和 iPad 项目右轨冲突。
+    var disambiguationSubtitle: String? = nil
     /// 详细行可选的 Git 分支；为 nil 时身份槽按调用方指定的规则回退。
     var branch: String? = nil
     /// 会话库默认回退项目名；目录身份仍可用于辅助技术说明 worktree。
     var identityFallback: SessionIndexRowIdentityFallback = .project
-    /// 前导槽承载什么。会话 tab 与工作区「全部」传 `.runtimeIcon`；`.state` 留给旧式详细行。
+    /// 前导槽承载什么。默认会话列表（iPad 与 iPhone）统一传 `.geometricGlyph`；`.state` 留给旧式详细行。
     var leadingSlot: SessionIndexRowLeadingSlot = .state
+    /// `.geometricGlyph` 行是否在尾部展示精简助手标签（如 `Codex` / `Agy`）。单助手筛选视图可关闭以腾出标题宽度。
+    var showsRuntimeBadge = true
     /// 会话 tab 只在 iPad 宽列保留普通摘要；窄屏仅为搜索命中增加第二行。
     var showsSessionPreview = false
     /// `.state` 槽在无状态时是否画灰环兜底；工作区总览关闭它来降低重复噪声。
@@ -663,7 +682,9 @@ struct SessionIndexRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        let titleAlignment = leadingSlot == .runtimeIcon ? VerticalAlignment(TitleCenter.self) : .center
+        let titleAlignment = (leadingSlot == .runtimeIcon || leadingSlot == .geometricGlyph)
+            ? VerticalAlignment(TitleCenter.self)
+            : .center
         HStack(alignment: titleAlignment, spacing: density.stateGutterSpacing) {
             leadingGutter(tokens: tokens)
 
@@ -781,7 +802,12 @@ struct SessionIndexRow: View {
                 cwdMissingBadge(tokens: tokens, allowsWrapping: false)
             }
 
-            if let originBadgeTitle = session.antigravityOriginBadgeTitle {
+            if leadingSlot == .geometricGlyph,
+               showsRuntimeBadge,
+               let runtimeBadgeTitle = SessionRuntimePresentation.listPresentation(for: session)?.compactBadgeTitle {
+                SessionOriginBadge(title: runtimeBadgeTitle)
+                    .layoutPriority(2)
+            } else if let originBadgeTitle = session.antigravityOriginBadgeTitle {
                 SessionOriginBadge(title: originBadgeTitle)
                     .layoutPriority(2)
             }
@@ -838,6 +864,12 @@ struct SessionIndexRow: View {
         return !projectIdentity.isEmpty
     }
 
+    private var resolvedDisambiguationSubtitle: String? {
+        guard let disambiguationSubtitle else { return nil }
+        let trimmed = disambiguationSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     @ViewBuilder
     private func sessionLibraryPreviewLine(_ preview: String, tokens: ThemeTokens) -> some View {
         if showsProjectRail, let projectIdentity {
@@ -857,6 +889,13 @@ struct SessionIndexRow: View {
             }
         } else if !preview.isEmpty {
             libraryPreviewText(preview, tokens: tokens)
+        } else if let subtitle = resolvedDisambiguationSubtitle {
+            Text(subtitle)
+                .font(themeStore.uiFont(size: timestampPointSize))
+                .foregroundStyle(tokens.conversationTertiaryText)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         }
     }
 
@@ -1002,6 +1041,26 @@ struct SessionIndexRow: View {
                 if isUnread {
                     unreadIndicator(tokens: tokens)
                         .offset(y: SessionIndexRowDensity.runtimeIconSize + 3)
+                }
+            }
+            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
+        case .geometricGlyph:
+            let glyphState = SessionGeometricGlyphResolver.visualState(
+                for: session,
+                foregroundActivity: foregroundActivity
+            )
+            let glyphSize: CGFloat = density == .compact ? 19 : 22
+            SessionGeometricGlyph(
+                sessionID: session.id,
+                state: glyphState,
+                size: glyphSize,
+                showsStatusPip: glyphState != .normal,
+                pipCutoutColor: tokens.workbenchCanvasBackground
+            )
+            .overlay(alignment: .top) {
+                if isUnread && glyphState == .normal {
+                    unreadIndicator(tokens: tokens)
+                        .offset(y: glyphSize + 3)
                 }
             }
             .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)

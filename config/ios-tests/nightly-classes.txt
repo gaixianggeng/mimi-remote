@@ -34,6 +34,7 @@ AppleVoiceStartupWatchdogTests
 CarStatusSnapshotTests
 CodexAppServerConnectionReliabilityTests
 CommunityContactTests
+CompactWorkspaceCanvasTests
 ComposerClipboardImageTests
 ComposerStatusTrayBehaviorTests
 ConnectionBenchmarkTests
@@ -92,5 +93,7 @@ WorkbenchKeyboardNavigationTests
 WorkbenchTopScrollEdgeTests
 WorkspaceAppearanceStoreTests
 WorkspaceCrossRuntimeMembershipTests
+WorkspacePagerTransitionAndRefreshTests
 WorkspaceStripPresentationTests
 WorkspaceSuggestionPathTests
+WideIPadSidebarAndGlyphTests

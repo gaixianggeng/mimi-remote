@@ -422,10 +422,18 @@ final class WorkspaceMergedSessionCoordinator {
         storeSlot(finalSlot, for: key)
     }
 
+    /// 宽屏目录会直接显示已写入 Store 的所有行，只有仍有远端下一页时才提供翻页入口。
+    func directoryPageStatus(for key: WorkspaceMergedPresentationKey) -> (isBusy: Bool, hasMore: Bool) {
+        _ = observationSlot(for: key).revision
+        guard let slot = slots[key] else { return (false, false) }
+        return (slot.activeInvocationID != nil, slot.engine.streams.values.contains(where: \.canFetchMore))
+    }
+
     func loadMore(
         project: AgentProject,
         key: WorkspaceMergedPresentationKey,
-        sessionStore: SessionStore
+        sessionStore: SessionStore,
+        showsAllLoadedRows: Bool = false
     ) async {
         guard var slot = slots[key] else {
             await refresh(project: project, key: key, sessionStore: sessionStore, restartFromFirst: false)
@@ -435,8 +443,10 @@ final class WorkspaceMergedSessionCoordinator {
         slot.finishInvocation()
         let invocationID = UUID()
         let previousLimit = slot.visibleLimit
+        // 汇总首屏可能同时取回多个助手各一页，宽屏会话库已显示了这些行，下一次要直接推进远端游标。
+        let loadedCount = showsAllLoadedRows ? projection(for: key, sessionStore: sessionStore).displayableCount : 0
         let targetLimit = WorkspaceSessionPresentation.nextVisibleLimit(
-            current: previousLimit,
+            current: max(previousLimit, loadedCount),
             pageSize: SessionStore.expandedSessionPageLimit
         )
         slot.visibleLimit = targetLimit

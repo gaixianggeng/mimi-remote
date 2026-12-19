@@ -61,4 +61,20 @@ extension UnifiedWorkbenchShell {
             )
         )
     }
+
+    // MARK: 工作台 Sheet
+    // Sheet 宿主挂在 GeometryReader 内；擦除类型避免新增「我的 / 设备」Sheet 撑大壳层元数据预算。
+
+    @inline(never)
+    func workbenchSheetBox(
+        presentation: WorkbenchSheetPresentation,
+        layout: WorkbenchLayout
+    ) -> AnyView {
+        AnyView(
+            workbenchSheetContent(
+                presentation: presentation,
+                layout: layout
+            )
+        )
+    }
 }

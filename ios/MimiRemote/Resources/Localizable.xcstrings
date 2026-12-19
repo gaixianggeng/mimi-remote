@@ -3299,6 +3299,24 @@
       },
       "shouldTranslate": false
     },
+    "ui.app_preferences": {
+      "comment": "Section title for app-level preferences on the Me page.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Preferences"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用偏好"
+          }
+        }
+      }
+    },
     "ui.app_server_credentials_file": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -4414,6 +4432,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "已在这台 Mac 上检测到 Mimi Mac 助手"
+          }
+        }
+      }
+    },
+    "ui.assistants_and_default_models": {
+      "comment": "Settings row and page title for coding agents and default models.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agents & Default Models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手与默认模型"
           }
         }
       }
@@ -9238,6 +9274,23 @@
         }
       }
     },
+    "ui.connection_interrupted": {
+      "comment": "Compact single-canvas top bar warning pill label when the host connection is disconnected or failed.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接中断"
+          }
+        }
+      }
+    },
     "ui.connection_failure_guidance_custom_tailcat": {
       "comment": "Connection failure guidance when a built-in or self-hosted Tailcat route cannot reach the computer.",
       "localizations": {
@@ -9393,6 +9446,41 @@
         }
       }
     },
+    "ui.connection_route": {
+      "comment": "Merged row title for connection method and live route status on the Devices page.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection Route"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接线路"
+          }
+        }
+      }
+    },
+    "ui.connection_settings_section": {
+      "comment": "Section header for connection settings on the computer connection screen.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接设置"
+          }
+        }
+      }
+    },
     "ui.connection_speed_test": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -9440,6 +9528,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tailscale"
+          }
+        }
+      }
+    },
+    "ui.connection_stat_computer_version": {
+      "comment": "Label for host app version stat tile on the computer connection hero card.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host Version"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端版本"
+          }
+        }
+      }
+    },
+    "ui.connection_stat_latency": {
+      "comment": "Label for connection latency stat tile on the computer connection hero card.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latency"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "延迟"
           }
         }
       }
@@ -11276,6 +11398,23 @@
         }
       }
     },
+    "ui.default_assistant": {
+      "comment": "Row title for selecting the default agent in new sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认助手"
+          }
+        }
+      }
+    },
     "ui.default_model": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -11307,6 +11446,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能从这台电脑获取 %@ 的模型列表，点右上角刷新重试。"
+          }
+        }
+      }
+    },
+    "ui.default_model_follow_default": {
+      "comment": "Short summary label indicating a runtime inherits the host CLI default model.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随默认"
           }
         }
       }
@@ -11393,6 +11549,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "型号未确认"
+          }
+        }
+      }
+    },
+    "ui.default_models_footer": {
+      "comment": "Footer explaining model and reasoning effort selection in default model settings.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose model and reasoning effort on the next screen. \"Follow Default\" uses the computer CLI's current setting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型和推理强度在下一级选择；「跟随默认」使用电脑端 CLI 的当前设置。"
           }
         }
       }
@@ -12191,6 +12364,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "开发者模式"
+          }
+        }
+      }
+    },
+    "ui.device_notifications_cross_host_footer": {
+      "comment": "Footer shown on the Devices page when notifications remain bound to a different computer than the active one.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You switched computers, so this device still receives notifications from %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换工作电脑，这台设备仍接收来自 %@ 的通知。"
           }
         }
       }
@@ -13590,6 +13781,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "在 Mac 上开启"
+          }
+        }
+      }
+    },
+    "ui.enabled_assistants": {
+      "comment": "Section header for toggling enabled agents.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabled Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启的助手"
+          }
+        }
+      }
+    },
+    "ui.enabled_assistants_footer": {
+      "comment": "Footer explaining enabled agents appear in workspaces and new sessions with at least one required.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enabled agents appear in workspaces and new sessions. Keep at least 1 enabled."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启的助手会出现在工作区和新建会话里，至少保留 1 个。"
           }
         }
       }
@@ -19368,6 +19593,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "语言"
+          }
+        }
+      }
+    },
+    "ui.language_and_voice": {
+      "comment": "Settings row and page title for app language and voice input.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Language & Voice"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语言与语音"
           }
         }
       }
@@ -26110,6 +26353,24 @@
         }
       }
     },
+    "ui.notifications": {
+      "comment": "Section title for notifications on the Devices page.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知"
+          }
+        }
+      }
+    },
     "ui.notion_style_neutral_grays_without_accent_color": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -27235,6 +27496,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "其他电脑"
+          }
+        }
+      }
+    },
+    "ui.other_computers_long_press_footer": {
+      "comment": "Footer explaining long press on other computers reveals rename or forget actions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Long press another computer to rename or forget it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按其他电脑可重命名或忘记。"
           }
         }
       }
@@ -31738,12 +32016,11 @@
     },
     "ui.recent_conversations": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "extractionState": "stale",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "recent conversations"
+            "value": "Recent Sessions"
           }
         },
         "zh-Hans": {
@@ -32129,6 +32406,24 @@
         }
       }
     },
+    "ui.refresh_connection_route": {
+      "comment": "Accessibility label for refreshing the connection route probe on the Devices page.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh connection route"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新连接线路"
+          }
+        }
+      }
+    },
     "ui.refresh_current_session": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -32400,6 +32695,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在刷新"
+          }
+        }
+      }
+    },
+    "ui.refreshing_connection_route": {
+      "comment": "Accessibility label while the connection route probe is refreshing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshing connection route"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在刷新连接线路"
           }
         }
       }
@@ -33519,13 +33832,13 @@
       }
     },
     "ui.remaining_quota": {
-      "comment": "Label shown below the remaining quota percentage.",
-      "extractionState": "stale",
+      "comment": "Section title for remaining account quota on the Me page.",
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remaining quota"
+            "value": "Remaining Quota"
           }
         },
         "zh-Hans": {
@@ -37172,6 +37485,24 @@
         }
       }
     },
+    "ui.send_while_running": {
+      "comment": "Settings row title for choosing Queue or Steer while a turn is running.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send While Running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中发送"
+          }
+        }
+      }
+    },
     "ui.sending": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -37873,6 +38204,42 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话权限设置：%@"
+          }
+        }
+      }
+    },
+    "ui.session_preferences": {
+      "comment": "Section title for conversation/session defaults on the Me page.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session Preferences"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话偏好"
+          }
+        }
+      }
+    },
+    "ui.session_preferences_footer": {
+      "comment": "Footer explaining Queue vs Steer behavior when sending during an active turn.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When sending a message during an active turn, Queue waits for the turn to finish and Steer tries to shape the current turn."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务运行中追加消息时，「排队」会等本轮结束后发送，「引导」会尝试影响本轮回复。"
           }
         }
       }
@@ -40794,14 +41161,34 @@
     },
     "ui.turn_progress_open_question": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Answer %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "回答 %@ 的提问" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Answer %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答 %@ 的提问"
+          }
+        }
       }
     },
     "ui.turn_progress_question_source": {
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Question from %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 的提问" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Question from %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 的提问"
+          }
+        }
       }
     },
     "ui.turn_progress_member_question": {
@@ -41507,6 +41894,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换到设备端语音输入？"
+          }
+        }
+      }
+    },
+    "ui.switch_to_runtime": {
+      "comment": "Button label to switch a local draft session to another available assistant runtime.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至 %@"
           }
         }
       }
@@ -53507,6 +53911,40 @@
         }
       }
     },
+    "ui.workspace_combine_all_assistants": {
+      "comment": "Toggle title for combining all enabled agents in workspace view by default.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show All Agents in Workspaces"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区汇总全部助手"
+          }
+        }
+      }
+    },
+    "ui.workspace_combine_all_assistants_footer": {
+      "comment": "Footer explaining the combine all agents in workspaces toggle.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When enabled, opening a workspace merges sessions from all enabled agents by default."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，进入工作区默认合并展示所有已开启助手的会话。"
+          }
+        }
+      }
+    },
     "ui.workspace_current_directory_inline": {
       "localizations": {
         "en": {
@@ -54306,6 +54744,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "全部"
+          }
+        }
+      }
+    },
+    "ui.workspace_runtime_all_assistants": {
+      "comment": "Workspace runtime filter label showing all assistants in compact single-canvas mode to avoid duplicating the top-level All projects label.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Assistants"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部助手"
           }
         }
       }

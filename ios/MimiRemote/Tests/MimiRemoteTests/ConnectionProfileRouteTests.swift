@@ -538,7 +538,11 @@ private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
     override func startLoading() {
         do {
             let fixtureID = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mimi-Probe-Fixture"))
-            let fixture = try XCTUnwrap(Self.lock.withLock { Self.fixtures[fixtureID] })
+            // invalidateAndCancel 不等待已排队的 startLoading。注销后的请求属于上一轮测试。
+            guard let fixture = Self.lock.withLock({ Self.fixtures[fixtureID] }) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                return
+            }
             if fixture.shouldHold(request) { return }
             let (status, data) = try fixture.response(for: request)
             let response = try XCTUnwrap(HTTPURLResponse(

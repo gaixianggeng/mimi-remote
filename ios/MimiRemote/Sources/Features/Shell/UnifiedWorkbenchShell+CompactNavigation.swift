@@ -1,50 +1,34 @@
 import SwiftUI
 import UIKit
 
-/// 紧凑导航的页面组装独立于侧栏与会话状态处理。
+/// 紧凑单画布导航、底部三段浮栏与顶层 Sheet 组装，独立于宽屏侧栏与会话状态处理。
 extension UnifiedWorkbenchShell {
     func compactLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
-        let isIOS26OrLater: Bool
-        if #available(iOS 26.0, *) {
-            isIOS26OrLater = true
-        } else {
-            isIOS26OrLater = false
-        }
-        let hasSystemBottomTabBar = WorkbenchPageLayout.hasBottomTabBar(
-            isPhone: layout.isPhone,
-            isHorizontallyCompact: settingsModalHasCompactWidth ?? (horizontalSizeClass == .compact),
-            isIOS26OrLater: isIOS26OrLater
+        // 底部三段浮栏通过 `.safeAreaInset(edge: .bottom)` 挂载，滚动容器已避让浮栏高度；
+        // `workbenchBottomChromeClearance` 暴露含浮栏的完整底边距，显式 `bottomContentMargin` 只保留常规呼吸间距。
+        let bottomChromeClearance = CompactBottomDockMetrics.bottomChromeClearance(
+            bottomSafeAreaInset: bottomSafeAreaInset
         )
-        let usesTabletBottomTabBar = UIDevice.current.userInterfaceIdiom == .pad && !hasSystemBottomTabBar
-        let tabletTabBarDrop = usesTabletBottomTabBar
-            ? WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: bottomSafeAreaInset) : nil
-        // iPad 独立底栏用 safeAreaInset 留位，列表和浮动操作已拿到缩短后的内容区域。
-        let bottomChromeClearance = hasSystemBottomTabBar
-            ? WorkbenchPageLayout.compactBottomChromeClearance(
-                bottomSafeAreaInset: bottomSafeAreaInset
-            )
-            : max(bottomSafeAreaInset, WorkbenchPageLayout.regularPadding)
+        let scrollBreathingMargin = WorkbenchPageLayout.regularPadding
 
         return compactNavigationRoot(
             layout: layout,
             tokens: tokens,
-            bottomContentMargin: bottomChromeClearance,
-            hasSystemBottomTabBar: hasSystemBottomTabBar,
-            tabletTabBarDrop: tabletTabBarDrop
+            bottomContentMargin: scrollBreathingMargin,
+            bottomSafeAreaInset: bottomSafeAreaInset
         )
-        // 原生 Tab 保留系统交互；iOS 18–25 的 Tab 栏材质必须挂在 TabView 内部的根视图上才生效
-        // （见 compactTabRoot / settingsPage），避免工作区嵌套横向分页时系统把 Tab 栏保持透明（#1108）。
         .environment(
             \.workspaceSessionFabInsets,
-            WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: tabletTabBarDrop)
+            WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: nil)
         )
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.workbenchHasCompactTabBar, true)
-        .environment(\.workbenchHasBottomTabBar, hasSystemBottomTabBar)
+        .environment(\.workbenchHasBottomTabBar, false)
+        .environment(\.compactSingleCanvasBridge, singleCanvasBridge)
         .themedWorkbenchNavigationChrome(
             tokens: tokens,
             colorScheme: themeStore.resolvedColorScheme(for: colorScheme)
@@ -56,268 +40,159 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
-        hasSystemBottomTabBar: Bool,
-        tabletTabBarDrop: CGFloat?
+        bottomSafeAreaInset: CGFloat
     ) -> some View {
-        let usesIndependentStacks = WorkbenchPageLayout.usesIndependentCompactNavigationStacks(
-            hasBottomTabBar: hasSystemBottomTabBar
-        )
-        if usesIndependentStacks || navigationState.compactSelectedTab.isGlobalSettings {
-            // 设置页已有独立的类型化路径，选中设置时不再套工作台栈，
-            // 避免两个 NavigationStack 同时管理标题、安全区和返回转场。
-            compactTabs(
+        NavigationStack(path: compactSingleCanvasPathBinding(layout: layout)) {
+            compactSingleCanvasRoot(
                 layout: layout,
                 tokens: tokens,
                 bottomContentMargin: bottomContentMargin,
-                usesIndependentStacks: usesIndependentStacks,
-                tabletTabBarDrop: tabletTabBarDrop
+                bottomSafeAreaInset: bottomSafeAreaInset
             )
-        } else {
-            // iPad 的会话详情从外层栈推入，转场时覆盖整个标签容器。
-            NavigationStack(
-                path: compactPathBinding(
-                    for: navigationState.compactSelectedTab,
-                    layout: layout
-                )
-            ) {
-                compactTabs(
+            .navigationDestination(for: AppDestination.self) { destination in
+                compactDestination(
+                    destination,
                     layout: layout,
                     tokens: tokens,
-                    bottomContentMargin: bottomContentMargin,
-                    usesIndependentStacks: false,
-                    tabletTabBarDrop: tabletTabBarDrop
+                    shouldHideTabBar: false
                 )
-                .navigationDestination(for: AppDestination.self) { destination in
-                    compactDestination(
-                        destination,
-                        layout: layout,
-                        tokens: tokens,
-                        shouldHideTabBar: false
-                    )
-                }
             }
         }
     }
 
-    func compactTabs(
+    func compactSingleCanvasRoot(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
-        usesIndependentStacks: Bool,
-        tabletTabBarDrop: CGFloat?
+        bottomSafeAreaInset: CGFloat
     ) -> some View {
-        let usesTabletBottomTabBar = tabletTabBarDrop != nil
-        let selection = compactTabBinding(layout: layout)
-        return TabView(selection: selection) {
-            compactTabRoot(
-                for: .sessions,
-                usesIndependentStack: usesIndependentStacks,
-                layout: layout,
-                tokens: tokens
-            ) {
-                sessionList(layout: layout, bottomContentMargin: bottomContentMargin)
+        // 方案 B：彻底 1 层顶部——移除顶部「我的 / 设备」顶栏，单行项目条紧贴状态栏下方；
+        // 「我的 / 搜索 / 新建 +」统一收到底部三段浮栏并经 `.safeAreaInset(edge: .bottom)` 天然避让键盘。
+        workspaces(
+            layout: layout,
+            bottomContentMargin: bottomContentMargin,
+            compactCanvasMode: compactCanvasModeBinding(layout: layout),
+            compactAllSessionsOverlay: {
+                AnyView(
+                    sessionList(
+                        layout: layout,
+                        bottomContentMargin: bottomContentMargin
+                    )
+                )
             }
-            .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
-            .tabItem { compactTabItem(.sessions) }
-            .tag(CompactWorkbenchTab.sessions)
-
-            compactTabRoot(
-                for: .workspaces,
-                usesIndependentStack: usesIndependentStacks,
-                layout: layout,
-                tokens: tokens
-            ) {
-                workspaces(layout: layout, bottomContentMargin: bottomContentMargin)
-                    .environment(\.compactWorkspaceWidth, layout.containerWidth)
-            }
-            .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
-            .tabItem { compactTabItem(.workspaces) }
-            .tag(CompactWorkbenchTab.workspaces)
-
-            settingsPage(tab: .devices, layout: layout)
-                .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
-                .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
-                .tabItem { compactTabItem(.devices) }
-                .tag(CompactWorkbenchTab.devices)
-
-            settingsPage(tab: .me, layout: layout)
-                .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
-                .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
-                .tabItem { compactTabItem(.me) }
-                .tag(CompactWorkbenchTab.me)
-        }
-        // 旧版 iPadOS 在窗口进入 compact size class 后会恢复系统底栏，重建控制器以重置隐藏状态。
-        .id(usesTabletBottomTabBar)
+        )
+        .environment(\.compactWorkspaceWidth, layout.containerWidth)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let tabletTabBarDrop, isOnCompactTabRoot {
-                CompactTabletTabBar(selection: selection, tint: tokens.accent)
-                    .frame(maxWidth: 380)
-                    .frame(height: WorkbenchPageLayout.compactTabBarVisualHeight)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, -tabletTabBarDrop)
-            }
+            CompactBottomDockBar(
+                tokens: tokens,
+                bridge: singleCanvasBridge,
+                bottomSafeAreaInset: bottomSafeAreaInset,
+                onOpenMe: { open(.me, layout: layout) },
+                onOpenDevicesForReconnect: { openConnectionSettings(layout: layout) },
+                onCreateDraftSession: { beginCompactDraftSessionFromDock(layout: layout) }
+            )
         }
-        .phoneTabBarMinimization(
-            enabled: layout.usesPhoneIntegratedBottomChrome,
-            isBrowsingList: isBrowsingCompactRootList
+        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    func beginCompactDraftSessionFromDock(layout: WorkbenchLayout) {
+        guard isCompactCanvasActive, navigationState.compactSingleCanvasPath.isEmpty else { return }
+        let mode = singleCanvasBridge.activeCanvasMode
+        // 用户可以在滚动停稳前点击「＋」，先把实际页作为新会话的返回目标。
+        if let event = navigationState.compactCanvasCommit(for: mode) {
+            applyNavigation(event, layout: layout)
+        }
+        let preferredProjectID: String?
+        let preferredRuntimeProvider: String?
+        if mode == .workspace {
+            // 目录可能刚失效，交由草稿入口校验显式 ID，不能在这里替换成另一个项目。
+            preferredProjectID = singleCanvasBridge.activeWorkspaceID ?? rememberedWorkspaceID
+                ?? sessionStore.selectedProjectID ?? sessionStore.sidebarProjects.first?.id
+            preferredRuntimeProvider = resolvedCompactWorkspaceRuntimeProvider
+        } else {
+            preferredProjectID = nil
+            preferredRuntimeProvider = nil
+        }
+        _ = sessionStore.beginCompactDraftSession(
+            preferredProjectID: preferredProjectID,
+            preferredRuntimeProvider: preferredRuntimeProvider
         )
     }
 
-    private var isBrowsingCompactRootList: Bool {
-        switch navigationState.compactSelectedTab {
-        case .sessions: return navigationState.compactSessionPath.isEmpty
-        case .workspaces: return navigationState.compactWorkspacePath.isEmpty
-        case .devices, .me: return false
-        }
-    }
-
-    private var isOnCompactTabRoot: Bool {
-        switch navigationState.compactSelectedTab {
-        case .sessions, .workspaces: return isBrowsingCompactRootList
-        case .devices: return settingsNavigation.devicePath.isEmpty
-        case .me: return settingsNavigation.mePath.isEmpty
-        }
-    }
-
-    func compactTabItem(_ tab: CompactWorkbenchTab) -> some View {
-        Label { Text(tab.title) } icon: { tab.navigationIcon.navigationImage() }
-            .accessibilityIdentifier(tab.accessibilityIdentifier)
-    }
-
-    @ViewBuilder
-    func compactTabRoot<Content: View>(
-        for tab: CompactWorkbenchTab,
-        usesIndependentStack: Bool,
-        layout: WorkbenchLayout,
-        tokens: ThemeTokens,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        if usesIndependentStack {
-            NavigationStack(path: compactPathBinding(for: tab, layout: layout)) {
-                content()
-                    .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
-                    .navigationDestination(for: AppDestination.self) { destination in
-                        compactDestination(
-                            destination,
-                            layout: layout,
-                            tokens: tokens,
-                            shouldHideTabBar: !layout.usesPhoneIntegratedBottomChrome
-                        )
-                    }
-            }
-        } else {
-            content()
-                .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
-        }
-    }
-}
-
-/// 独立 UIKit Tab 栏负责底部布局与选中反馈，页面和路由仍由 SwiftUI TabView 驱动。
-struct CompactTabletTabBar: UIViewRepresentable {
-    @Binding var selection: CompactWorkbenchTab
-    let tint: Color
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
-    }
-
-    func makeUIView(context: Context) -> UITabBar {
-        let bar = UITabBar()
-        bar.accessibilityIdentifier = "compactTabletTabBar"
-        // 让底栏采用图标在上、标题在下的系统排版；页面仍保留 iPad 的实际 size class。
-        bar.traitOverrides.horizontalSizeClass = .compact
-        bar.itemPositioning = .fill
-        bar.items = CompactWorkbenchTab.allCases.enumerated().map { index, tab in
-            let image = UIImage(named: tab.navigationIcon.assetName)?.withRenderingMode(.alwaysTemplate)
-            let item = UITabBarItem(title: tab.title, image: image, tag: index)
-            item.accessibilityIdentifier = tab.accessibilityIdentifier
-            return item
-        }
-        bar.delegate = context.coordinator
-        return bar
-    }
-
-    func updateUIView(_ bar: UITabBar, context: Context) {
-        context.coordinator.selection = $selection
-        bar.tintColor = UIColor(tint)
-        for (item, tab) in zip(bar.items ?? [], CompactWorkbenchTab.allCases) {
-            if item.title != tab.title {
-                item.title = tab.title
-            }
-            if tab == selection && bar.selectedItem !== item {
-                bar.selectedItem = item
-            }
-        }
-    }
-
-    final class Coordinator: NSObject, UITabBarDelegate {
-        var selection: Binding<CompactWorkbenchTab>
-
-        init(selection: Binding<CompactWorkbenchTab>) {
-            self.selection = selection
-        }
-
-        func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
-            selection.wrappedValue = CompactWorkbenchTab.allCases[item.tag]
-        }
-    }
-}
-
-/// iPad 的顶部 Tab 栏由 UIKit 控制器管理，外层 NavigationStack 上的 SwiftUI toolbar 偏好
-/// 无法隐藏它。只在用独立底栏的页面内找到对应控制器。
-private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> Controller { Controller() }
-
-    func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.hideTopBar()
-    }
-
-    final class Controller: UIViewController {
-        override func didMove(toParent parent: UIViewController?) {
-            super.didMove(toParent: parent)
-            hideTopBar()
-        }
-
-        override func viewWillAppear(_ animated: Bool) {
-            super.viewWillAppear(animated)
-            hideTopBar()
-        }
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            hideTopBar()
-        }
-
-        override func viewDidLayoutSubviews() {
-            super.viewDidLayoutSubviews()
-            hideTopBar()
-        }
-
-        func hideTopBar() {
-            guard let tabs = tabBarController, !tabs.isTabBarHidden else { return }
-            tabs.setTabBarHidden(true, animated: false)
-        }
-    }
-}
-
-private extension View {
-    func hidesSystemWorkbenchTabBar(_ hidesTabBar: Bool) -> some View {
-        toolbar(hidesTabBar ? .hidden : .automatic, for: .tabBar)
-            .background {
-                if hidesTabBar {
-                    CompactTabletTopBarHider()
-                        .frame(width: 0, height: 0)
-                        .accessibilityHidden(true)
+    func compactSingleCanvasPathBinding(
+        layout: WorkbenchLayout
+    ) -> Binding<[AppDestination]> {
+        Binding(
+            get: {
+                navigationState.compactSingleCanvasPath
+            },
+            set: { path in
+                let expectedPath = navigationState.compactSingleCanvasPath
+                guard path != expectedPath else { return }
+                if case .subagent = expectedPath.last,
+                   !path.contains(where: {
+                       if case .subagent = $0 { return true }
+                       return false
+                   }) {
+                    closeRelatedSubagent(keepInspectorVisible: false)
                 }
+                let activeTab = navigationState.compactCanvasMode.compactTab
+                let lane: WorkbenchNavigationBindingScheduler.Lane = activeTab == .workspaces
+                    ? .compactWorkspacesPath
+                    : .compactSessionsPath
+                applyInteractiveNavigation(
+                    .compactPathChanged(tab: activeTab, path: path),
+                    lane: lane,
+                    layout: layout
+                )
             }
+        )
+    }
+
+    func compactCanvasModeBinding(layout: WorkbenchLayout) -> Binding<CompactCanvasMode> {
+        Binding(
+            get: { navigationState.compactCanvasMode },
+            set: { mode in
+                guard isCompactCanvasActive, let event = navigationState.compactCanvasCommit(for: mode) else { return }
+                applyInteractiveNavigation(
+                    event,
+                    lane: .compactTab,
+                    layout: layout
+                )
+            }
+        )
     }
 
     @ViewBuilder
-    func phoneTabBarMinimization(enabled: Bool, isBrowsingList: Bool) -> some View {
-        if #available(iOS 26.0, *), enabled {
-            tabBarMinimizeBehavior(isBrowsingList ? .onScrollDown : .never)
-        } else {
-            self
+    func workbenchSheetContent(
+        presentation: WorkbenchSheetPresentation,
+        layout: WorkbenchLayout
+    ) -> some View {
+        switch presentation.destination {
+        case .newSession:
+            newSessionSheet(
+                presentation: presentation,
+                layout: layout
+            )
+        case .settings:
+            SettingsView(
+                isInitialSetup: false,
+                opensConnectionForRepair: opensRepairInSettingsSheet
+            )
+            .hostSwitchToastsInSettingsSheet(
+                showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
+                presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
+            )
+        case .me:
+            CompactMeSheetContainer(
+                navigation: settingsNavigation,
+                qrScannerPresentation: settingsQRCodeScanner,
+                showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
+                presentedHostSwitchNoticeID: presentedHostSwitchNoticeIDBinding
+            )
         }
     }
 }
@@ -337,7 +212,7 @@ extension EnvironmentValues {
         set { self[PhoneConversationKeyboardVisibleKey.self] = newValue }
     }
 
-    /// 标识挂载在 TabView 里的会话详情是否正处于活跃 Tab 前景，用于在后台 Tab 阻断副作用。
+    /// 标识紧凑会话详情是否正处于可见前景，用于在非活跃态阻断副作用。
     var phoneConversationDetailIsActive: Bool {
         get { self[PhoneConversationDetailIsActiveKey.self] }
         set { self[PhoneConversationDetailIsActiveKey.self] = newValue }
@@ -378,7 +253,7 @@ struct SessionBottomTabBarModifier: ViewModifier {
                 .environment(\.phoneConversationKeyboardVisible, isActiveDetail && isKeyboardVisible)
                 .environment(\.phoneConversationDetailIsActive, isActiveDetail)
                 .toolbar(shouldHideTabBar || (isActiveDetail && isKeyboardVisible) ? .hidden : .automatic, for: .tabBar)
-                // 以软键盘实际占用的区域为准。外接键盘给输入框焦点时仍可切 Tab；后台 Tab 不响应键盘通知。
+                // 以软键盘实际占用的区域为准，后台或非活跃详情不响应键盘通知。
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
                     guard isActiveDetail,
                           let screenBounds = PhoneKeyboardVisibility.resolvedScreenBounds(from: note),
@@ -406,50 +281,92 @@ struct SessionBottomTabBarModifier: ViewModifier {
 }
 
 extension UnifiedWorkbenchShell {
+    /// 独立设置和新建会话各自拥有导航栈，不能承接工作台的中转页。
+    enum PendingDeviceRouteHost: Equatable {
+        case blocked
+        case compact
+        case wide
+
+        static func resolve(
+            usesCompactNavigation: Bool,
+            sheet: WorkbenchSheetDestination?,
+            lastPresentedSheet: WorkbenchSheetDestination?,
+            settingsModalIsPresented: Bool
+        ) -> Self {
+            guard !settingsModalIsPresented else { return .blocked }
+            if let sheet {
+                return sheet == .me && usesCompactNavigation ? .compact : .blocked
+            }
+            guard lastPresentedSheet == nil else { return .blocked }
+            return usesCompactNavigation ? .compact : .wide
+        }
+
+        @MainActor
+        func consumeManagedRoute(
+            from store: ManagedConnectionEntitlementStore
+        ) -> ManagedConnectionEntitlementStore.PendingRoute? {
+            guard self != .blocked, store.pendingRoute != nil else { return nil }
+            return store.consumePendingRoute()
+        }
+
+        @MainActor
+        func consumeRelaySetup(from store: SessionStore) -> Bool {
+            guard self != .blocked, let profileID = store.mimiRelaySetupProfileID else { return false }
+            store.mimiRelaySetupProfileID = nil
+            return profileID == store.appStore.activeConnectionProfileID
+        }
+    }
+
     struct PendingRelaySetupTrigger: Equatable {
         let profileID: String?
-        let isScannerCoverPresented: Bool
+        let host: PendingDeviceRouteHost
     }
 
     struct PendingManagedRouteTrigger: Equatable {
         let route: ManagedConnectionEntitlementStore.PendingRoute?
-        let isScannerCoverPresented: Bool
+        let host: PendingDeviceRouteHost
     }
 
     var pendingRelaySetupTaskID: PendingRelaySetupTrigger {
         PendingRelaySetupTrigger(
             profileID: sessionStore.mimiRelaySetupProfileID,
-            isScannerCoverPresented: settingsQRCodeScanner.isCoverPresented
+            host: pendingDeviceRouteHost
         )
     }
 
     var pendingManagedConnectionRouteTaskID: PendingManagedRouteTrigger {
         PendingManagedRouteTrigger(
             route: managedConnectionEntitlementStore.pendingRoute,
-            isScannerCoverPresented: settingsQRCodeScanner.isCoverPresented
+            host: pendingDeviceRouteHost
         )
     }
 
     /// 兑换链接可能在首次连接时打开，那时工作台还不存在；工作台出现后再把用户带到下一步（#949）。
     func applyPendingManagedConnectionRoute(layout: WorkbenchLayout) {
-        guard !settingsQRCodeScanner.isCoverPresented,
-              let route = managedConnectionEntitlementStore.consumePendingRoute() else { return }
+        guard !Task.isCancelled, layout.usesCompactNavigation == isCompactCanvasActive,
+              let route = pendingDeviceRouteHost.consumeManagedRoute(from: managedConnectionEntitlementStore)
+        else { return }
         // 兑换链接只对内置连接算选择了 Mimi；Tailscale、局域网保留原线路。
         if route == .connectComputer, let profile = sessionStore.appStore.activeConnectionProfile,
            profile.connectionRoute.usesTailcat {
             sessionStore.tailcatExperimentController?.selectRelayService(.mimi, profileID: profile.id)
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore, retry: true)
         }
-        openConnectionSettings(layout: layout)
-        settingsNavigation.devicePath = [.managedConnection]
+        openManagedDeviceSettings(layout: layout)
     }
 
     func applyPendingRelaySetup(layout: WorkbenchLayout) {
-        guard !settingsQRCodeScanner.isCoverPresented,
-              let profileID = sessionStore.mimiRelaySetupProfileID else { return }
-        sessionStore.mimiRelaySetupProfileID = nil
-        guard profileID == sessionStore.appStore.activeConnectionProfileID else { return }
+        guard !Task.isCancelled, layout.usesCompactNavigation == isCompactCanvasActive,
+              pendingDeviceRouteHost.consumeRelaySetup(from: sessionStore) else { return }
+        openManagedDeviceSettings(layout: layout)
+    }
+
+    private func openManagedDeviceSettings(layout: WorkbenchLayout) {
         openConnectionSettings(layout: layout)
-        settingsNavigation.devicePath = [.managedConnection]
+        if layout.usesCompactNavigation {
+            settingsNavigation.mePath = [.connection, .managedConnection]
+        } else {
+            settingsNavigation.devicePath = [.managedConnection]
+        }
     }
 }

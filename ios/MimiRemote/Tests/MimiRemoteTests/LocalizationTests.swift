@@ -126,6 +126,48 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testSettingsReorganizationLabelsAreLocalized() {
+        let expectedValues: [(String, String, String)] = [
+            ("ui.remaining_quota", "Remaining Quota", "剩余额度"),
+            ("ui.session_preferences", "Session Preferences", "会话偏好"),
+            ("ui.assistants_and_default_models", "Agents & Default Models", "助手与默认模型"),
+            ("ui.send_while_running", "Send While Running", "运行中发送"),
+            ("ui.app_preferences", "App Preferences", "应用偏好"),
+            ("ui.language_and_voice", "Language & Voice", "语言与语音"),
+            ("ui.notifications", "Notifications", "通知"),
+            ("ui.connection_route", "Connection Route", "连接线路"),
+            ("ui.refresh_connection_route", "Refresh connection route", "刷新连接线路"),
+            ("ui.refreshing_connection_route", "Refreshing connection route", "正在刷新连接线路"),
+        ]
+
+        for (key, english, simplifiedChinese) in expectedValues {
+            XCTAssertEqual(L10n.text(key, language: .english), english, key)
+            XCTAssertEqual(L10n.text(key, language: .simplifiedChinese), simplifiedChinese, key)
+        }
+
+        let zhSessionFooter = L10n.text("ui.session_preferences_footer", language: .simplifiedChinese)
+        let enSessionFooter = L10n.text("ui.session_preferences_footer", language: .english)
+        XCTAssertTrue(zhSessionFooter.contains("排队"))
+        XCTAssertTrue(zhSessionFooter.contains("引导"))
+        XCTAssertTrue(enSessionFooter.contains("Queue"))
+        XCTAssertTrue(enSessionFooter.contains("Steer"))
+
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.device_notifications_cross_host_footer", language: .simplifiedChinese),
+                arguments: ["工作室 Mac"]
+            ),
+            "已切换工作电脑，这台设备仍接收来自 工作室 Mac 的通知。"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.device_notifications_cross_host_footer", language: .english),
+                arguments: ["Studio Mac"]
+            ),
+            "You switched computers, so this device still receives notifications from Studio Mac."
+        )
+    }
+
     func testDesktopQueueOnlySuggestsRetryWhenUnavailable() {
         for key in ["ui.codex_active_writer_conflict", "ui.desktop_queue_unsupported"] {
             let english = L10n.text(key, language: .english)

@@ -86,9 +86,11 @@ struct WorkspaceBrowseSelectionState: Equatable {
     private(set) var workspaceID: String?
 
     /// 目录暂时为空（重连、加载中）时根视图会把选择清成 nil，这不代表用户离开了该工作区；
-    /// 忽略 nil，目录恢复后仍能回到原来的工作区。
+    /// 忽略 nil 与紧凑分页哨兵页 ID，目录恢复后仍能回到原来的真实工作区。
     mutating func record(_ workspaceID: String?) {
-        guard let workspaceID else { return }
+        guard let workspaceID = CompactSingleCanvasPolicy.projectID(fromPagerSelection: workspaceID) else {
+            return
+        }
         self.workspaceID = workspaceID
     }
 
@@ -133,6 +135,10 @@ final class WorkspaceBrowseSelectionBox {
         state.record(workspaceID)
     }
 
+    func wideWorkspaceID(for route: WorkbenchRestorationRoute) -> String {
+        route.rootPage == .workspaces ? workspaceID ?? "all" : "all"
+    }
+
     func reset() {
         state.reset()
     }
@@ -141,6 +147,7 @@ final class WorkspaceBrowseSelectionBox {
 struct WorkspaceWorkbenchRootView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var workspaceAppearanceStore: WorkspaceAppearanceStore
+    @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
 
     let usesCompactNavigation: Bool
     var bottomContentMargin: CGFloat? = nil
@@ -149,6 +156,9 @@ struct WorkspaceWorkbenchRootView: View {
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
     let browseSelection: WorkspaceBrowseSelectionBox
+    var compactCanvasMode: Binding<CompactCanvasMode>? = nil
+    var hasCrossProjectAttention: Bool? = nil
+    var compactAllSessionsOverlay: (() -> AnyView)? = nil
 
     var body: some View {
         WorkspaceRootView(
@@ -165,10 +175,22 @@ struct WorkspaceWorkbenchRootView: View {
             bottomContentMargin: bottomContentMargin,
             onWorkspaceSelectionChange: {
                 browseSelection.record($0)
+                if compactSingleCanvasBridge?.activeWorkspaceID != $0 {
+                    compactSingleCanvasBridge?.activeWorkspaceID = $0
+                }
                 prioritizeSessionLibrary(workspaceID: $0)
-            }
+            },
+            compactCanvasMode: compactCanvasMode,
+            hasCrossProjectAttention: hasCrossProjectAttention,
+            compactAllSessionsOverlay: compactAllSessionsOverlay
         )
-        .onAppear { prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID) }
+        .onAppear {
+            if let workspaceID = browseSelection.workspaceID,
+               compactSingleCanvasBridge?.activeWorkspaceID != workspaceID {
+                compactSingleCanvasBridge?.activeWorkspaceID = workspaceID
+            }
+            prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID)
+        }
         .onChange(of: browseScope) { _, _ in
             prioritizeSessionLibrary(workspaceID: browseSelection.workspaceID)
         }

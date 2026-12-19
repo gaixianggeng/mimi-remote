@@ -1893,8 +1893,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environment(\.colorScheme, .dark)
         .frame(width: 560, height: 1180)
 
-        // iOS 27 调整了系统导航标题的起始位置。两套基线均由改造前的同一视图录制，
-        // iOS 26 的 PR Gate 继续使用原图，保持相同的比对精度。
+        // 导航标题与字形度量因系统版本而异，两套基线使用相同的比对精度。
         let baseline: String?
         if #available(iOS 27.0, *) {
             baseline = "ios27"
@@ -1934,15 +1933,23 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             suiteName: "ConversationSnapshotTests.WorkspaceAppearance.\(UUID().uuidString)"
         )!
         let workspaceAppearanceStore = WorkspaceAppearanceStore(defaults: appearanceDefaults)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        func localDate(dayOffset: Int, hour: Int, minute: Int) -> Date {
+            let day = calendar.date(byAdding: .day, value: dayOffset, to: today) ?? today
+            return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
+        }
+        // 固定当天 22:00：与 08:42 失败样例相隔超过 12h，避免测试因运行时间落入「待你处理」窗口而漂移，
+        // 同时保持所有今日样例稳定归属「今天」日期分桶。
+        let snapshotNow = localDate(dayOffset: 0, hour: 22, minute: 0)
         let sessionStore = SessionStore(
             appStore: appStore,
             conversationStore: conversationStore,
-            logStore: LogStore()
+            logStore: LogStore(),
+            sessionListNow: { snapshotNow }
         )
         sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
         sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
         let project = AgentProject(
             id: "session-list-project",
             name: "codex-ipad-agent",
@@ -1953,11 +1960,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             name: "poster-studio",
             path: "/Users/me/code/xhs-poster-studio"
         )
-
-        func localDate(dayOffset: Int, hour: Int, minute: Int) -> Date {
-            let day = calendar.date(byAdding: .day, value: dayOffset, to: today) ?? today
-            return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
-        }
 
         workspaceAppearanceStore.setCustomEmoji(
             "🐱",

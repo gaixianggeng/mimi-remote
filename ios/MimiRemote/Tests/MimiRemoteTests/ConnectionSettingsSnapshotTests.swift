@@ -193,6 +193,34 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    func testLongComputerNamesAtCompactAccessibilitySize() {
+        assertConnectionSettings(
+            profiles: [
+                makeProfile(
+                    id: "studio-mac",
+                    name: "工作室 Mac Studio 渲染主机",
+                    endpoint: "http://100.64.0.10:8787",
+                    dnsName: "studio-mac.tail.example.ts.net",
+                    deviceName: "studio-mac",
+                    platform: .apple
+                ),
+                makeProfile(
+                    id: "windows-pc",
+                    name: "Windows 工作站 · 备用电脑",
+                    endpoint: "http://100.64.0.20:8787",
+                    dnsName: "windows-pc.tail.example.ts.net",
+                    deviceName: "windows-pc",
+                    platform: .windows
+                )
+            ],
+            width: 393,
+            height: 1_360,
+            dynamicTypeSize: .accessibility2,
+            connectionStatus: .failed("快照中的电脑当前不可用"),
+            named: "long-names-compact-accessibility"
+        )
+    }
+
     private func assertConnectionSettings(
         profiles: [ConnectionProfile],
         width: CGFloat,
@@ -265,6 +293,13 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             wait(for: [rendered], timeout: 5)
             return
         }
+        // iOS 27 在窄屏引导中使用不同的中文断行位置，辅助字号的行高也有变化。
+        let baseline: String
+        if #available(iOS 27.0, *), dynamicTypeSize.isAccessibilitySize || (profiles.isEmpty && width < 600) {
+            baseline = name + "-ios27"
+        } else {
+            baseline = name
+        }
         if let failure = verifySnapshot(
             of: view,
             as: .wait(
@@ -275,7 +310,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     layout: .fixed(width: width, height: height)
                 )
             ),
-            named: name,
+            named: baseline,
             snapshotDirectory: referenceSnapshotDirectory,
             file: file,
             testName: testName,

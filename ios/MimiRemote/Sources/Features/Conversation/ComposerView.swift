@@ -19,6 +19,13 @@ private struct ComposerModelObservation: Equatable {
     let sessionSelection: HarnessModelSelection?
 }
 
+/// 合并观察当前草稿/会话的 Runtime 与工作目录：原地切换草稿项目或助手时，
+/// 在不增加 `composerDraftObservers` 泛型层深的前提下联动刷新模型与权限档位，且不丢草稿正文。
+private struct ComposerTargetObservation: Equatable {
+    let runtimeProvider: String?
+    let permissionCWD: String?
+}
+
 struct ComposerView: View {
     // 相关实现按职责分布在 Composer* 扩展文件中；这些成员保持 module-internal，
     // 仅用于跨文件扩展协作，不构成对外 API。
@@ -423,6 +430,10 @@ struct ComposerView: View {
             menuOptions: modelOptionsForMenu,
             sessionSelection: sessionStore.selectedSession?.harnessModelSelection
         )
+        let targetObservation = ComposerTargetObservation(
+            runtimeProvider: selectedSessionRuntimeProviderForModelMenu,
+            permissionCWD: permissionProfileCWD
+        )
 
         return content
         .onChange(of: isPhoneDetailActive) { _, isActive in
@@ -452,15 +463,31 @@ struct ComposerView: View {
             guard isPhoneDetailActive else { return }
             applyExternalDraftAppend(event)
         }
-        .onChange(of: selectedSessionRuntimeProviderForModelMenu) { _, _ in
-            sessionStore.invalidateNativePromptSuggestion()
+        .onChange(of: targetObservation) { previous, current in
+            let runtimeChanged = previous.runtimeProvider != current.runtimeProvider
+            let cwdChanged = previous.permissionCWD != current.permissionCWD
+            if runtimeChanged {
+                sessionStore.invalidateNativePromptSuggestion()
+            }
             // 会话 scope 的 onChange 可能稍晚到达。此时仍显示旧 Composer，不能先用新
             // runtime 改写并保存旧会话的模型；scope 切换完成后会统一恢复并校验。
             guard activeComposerDraftScope == currentComposerDraftScope else {
                 return
             }
-            enforceComposerTurnSettingsPolicy()
-            clampModelSelectionToSelectedSessionRuntime()
+            if runtimeChanged {
+                enforceComposerTurnSettingsPolicy()
+                restoreComposerPermissionSelection(for: activeComposerDraftScope)
+                clampModelSelectionToSelectedSessionRuntime()
+                Task { @MainActor in
+                    await refreshModelOptionsForComposerRuntime()
+                    await refreshClaudeSlashCommandCatalog()
+                }
+            }
+            if runtimeChanged || cwdChanged {
+                Task { @MainActor in
+                    await refreshPermissionProfilesForCurrentCWD()
+                }
+            }
         }
         .onChange(of: modelObservation) { previous, current in
             // 目录变化仍需校验全部模型选择；会话投影变化只刷新继承会话模型的选择。

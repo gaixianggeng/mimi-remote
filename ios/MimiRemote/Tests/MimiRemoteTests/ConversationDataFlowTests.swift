@@ -1656,12 +1656,17 @@ final class ConversationDataFlowTests: XCTestCase {
 
         let partition = SessionListPartition(sessions: sessions)
 
-        XCTAssertEqual(partition.active.map(\.id), ["running", "approval"])
+        XCTAssertEqual(partition.attention.map(\.id), ["approval"])
+        XCTAssertEqual(partition.active.map(\.id), ["running"])
         XCTAssertEqual(partition.history.map(\.id), ["failed", "history"])
+        let failedAt = SessionIndexStore.orderingDate(for: sessions[2])
+        let withinWindow = SessionListPartition(sessions: sessions, now: failedAt.addingTimeInterval(60))
+        XCTAssertEqual(withinWindow.attention.map(\.id), ["approval", "failed"])
+        XCTAssertEqual(withinWindow.active.map(\.id), ["running"])
+        XCTAssertEqual(withinWindow.history.map(\.id), ["history"])
         XCTAssertTrue(SessionLibraryStatusFilter.active.includes(sessions[1]))
         XCTAssertTrue(SessionLibraryStatusFilter.needsAttention.includes(sessions[1]))
         XCTAssertTrue(SessionLibraryStatusFilter.history.includes(sessions[2]))
-        let failedAt = SessionIndexStore.orderingDate(for: sessions[2])
         XCTAssertTrue(SessionLibraryStatusFilter.needsAttention.includes(sessions[2], now: failedAt.addingTimeInterval(60)))
         XCTAssertFalse(
             SessionLibraryStatusFilter.needsAttention.includes(

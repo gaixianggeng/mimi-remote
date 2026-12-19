@@ -81,8 +81,10 @@ extension ConversationDataFlowTests {
         let project = makeProject(id: "proj_creating_reentry")
         let gate = TurnSubmissionClientGate()
         let client = TurnSubmissionGateClient(projects: [project], sessions: [], gate: gate)
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
         let store = SessionStore(
-            appStore: makeIsolatedAppStore(),
+            appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
             clientFactory: { client },
@@ -826,6 +828,764 @@ extension ConversationDataFlowTests {
         let newDidSend = await newSend.value
         XCTAssertFalse(newDidSend)
         XCTAssertFalse(store.isLoading)
+    }
+
+    // MARK: - #1528 本地草稿统一入口、目标切换与发送闸门
+
+    private func makeIsolatedDraftDefaults() -> UserDefaults {
+        let suiteName = "LocalDraftSessionTests.Defaults.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fatalError("无法创建隔离 UserDefaults suite: \(suiteName)")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        return defaults
+    }
+
+    private func makeConfiguredDraftAppStore() -> AppStore {
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        return appStore
+    }
+
+    func testBeginCompactDraftSessionResolvesAndPersistsWorkspaceAndRuntimePreferences() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+        let projectA = AgentProject(id: "proj_draft_a", name: "Alpha", path: "/workspace/alpha")
+        let projectB = AgentProject(id: "proj_draft_b", name: "Beta", path: "/workspace/beta")
+        let client = MockSessionStoreClient(projects: [projectA, projectB], sessions: [])
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+
+        let firstDraftID = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: projectB.id,
+                preferredRuntimeProvider: "claude",
+                defaults: defaults
+            )
+        )
+        let firstDraft = try XCTUnwrap(store.selectedSession)
+        XCTAssertEqual(firstDraft.id, firstDraftID)
+        XCTAssertTrue(firstDraft.isLocalDraft)
+        XCTAssertEqual(firstDraft.projectID, projectB.id)
+        XCTAssertEqual(firstDraft.dir, projectB.path)
+        XCTAssertEqual(firstDraft.runtimeProvider, "claude")
+        XCTAssertEqual(store.selectedProjectID, projectB.id)
+        XCTAssertEqual(store.lastSelectionCommit?.sessionID, firstDraftID)
+        XCTAssertEqual(store.lastSelectionCommit?.reason, .userOpen)
+        XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey), projectB.id)
+        XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastRuntimeIDKey), "claude")
+
+        // 再次调用不传参数时应沿用最近记忆的目录与助手，且丢弃上一个未发送草稿保持单活。
+        let secondDraftID = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: nil,
+                preferredRuntimeProvider: nil,
+                defaults: defaults
+            )
+        )
+        XCTAssertNotEqual(secondDraftID, firstDraftID)
+        XCTAssertNil(store.sessionsByID[firstDraftID])
+        let secondDraft = try XCTUnwrap(store.selectedSession)
+        XCTAssertEqual(secondDraft.projectID, projectB.id)
+        XCTAssertEqual(secondDraft.runtimeProvider, "claude")
+        XCTAssertTrue(store.canSendInSelectedSession)
+        XCTAssertNil(store.selectedSendBlocker)
+    }
+
+    func testUnavailableExplicitDraftWorkspaceNeverFallsBackToAnotherProject() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+        let unavailable = makeProject(id: "missing-draft-target")
+        let other = makeProject(id: "last-used-draft-target")
+        defaults.set(other.id, forKey: NewSessionTargetPreferences.lastWorkspaceIDKey)
+        let client = MockSessionStoreClient(projects: [unavailable, other], sessions: [])
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        await store.refreshAll(autoAttach: false)
+        store.markWorkspaceUnavailable(unavailable.id)
+        let draftID = try XCTUnwrap(store.beginCompactDraftSession(
+            preferredProjectID: unavailable.id, preferredRuntimeProvider: "codex", defaults: defaults
+        ))
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
+        XCTAssertFalse(store.canSendInSelectedSession)
+        let sent = await store.sendTurn(CodexAppServerTurnPayload(prompt: "等待选目录"))
+        XCTAssertFalse(sent)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+        XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID, projectID: unavailable.id, defaults: defaults))
+        _ = store.ensureWorkspace(for: other)
+        await store.refreshAll(autoAttach: true)
+        XCTAssertTrue(store.sidebarProjects.contains { $0.id == other.id })
+        XCTAssertEqual(store.selectedSessionID, draftID)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
+        XCTAssertTrue(store.updateLocalDraftSession(sessionID: draftID, projectID: other.id, defaults: defaults))
+        XCTAssertEqual(store.selectedSession?.projectID, other.id)
+        XCTAssertTrue(store.canSendInSelectedSession)
+        store.clearWorkspaceUnavailable(unavailable.id)
+        _ = store.beginCompactDraftSession(preferredProjectID: unavailable.id, defaults: defaults)
+        XCTAssertEqual(store.selectedSession?.projectID, unavailable.id)
+    }
+
+    func testUnassignedDraftSurvivesForegroundAndReconnectRefresh() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let draftID = try XCTUnwrap(store.beginCompactDraftSession(defaults: makeIsolatedDraftDefaults()))
+        let draft = try XCTUnwrap(store.selectedSession)
+        let selected = await store.selectSession(draft)
+        XCTAssertTrue(selected)
+        XCTAssertNil(store.selectedProjectID)
+        let selection = store.lastSelectionCommit
+        let scope = ComposerDraftScopeKey.session(draftID)
+        let input = ComposerDraftSnapshot(
+            text: "稍后再选目录", attachments: [.skill(name: "review", path: "/tmp/skills/review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(input, for: scope)
+        func assertUnchanged(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(store.lastSelectionCommit, selection, file: file, line: line)
+            XCTAssertEqual(store.selectedSessionID, draftID, file: file, line: line)
+            XCTAssertNil(store.selectedProjectID, file: file, line: line)
+            XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace, file: file, line: line)
+            XCTAssertEqual(store.composerDraft(for: scope), input, file: file, line: line)
+        }
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+        assertUnchanged()
+        await store.refreshAll(autoAttach: false)
+        assertUnchanged()
+    }
+
+    private func makeDisconnectedDraftHost(probe: @escaping ConnectionRouteProbe) -> AppStore {
+        let app = AppStore(
+            defaults: makeIsolatedDraftDefaults(),
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false,
+            routeProbe: probe
+        )
+        app.endpoint = "https://draft.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("探测失败")
+        return app
+    }
+
+    func testReconnectUnassignedDraftRefreshesHostWithoutSelectingAWorkspace() async throws {
+        let probe = expectation(description: "重连执行主机探测")
+        let app = makeDisconnectedDraftHost { _, _, _ in probe.fulfill() }
+        let project = makeProject(id: "available-after-reconnect")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let runtimeRefresh = expectation(description: "重连刷新助手配置")
+        client.runtimeConfigurationRefreshHandler = { runtimeRefresh.fulfill() }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let id = try XCTUnwrap(store.beginCompactDraftSession(defaults: makeIsolatedDraftDefaults()))
+        let selection = store.lastSelectionCommit
+        let input = ComposerDraftSnapshot(
+            text: "重连后继续编辑", attachments: [.skill(name: "review", path: "/tmp/skills/review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(input, for: .session(id))
+        store.setErrorMessage("主机暂不可用")
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertTrue(store.projects.isEmpty)
+
+        await store.reconnectHostForCurrentDraft()
+        await fulfillment(of: [probe, runtimeRefresh], timeout: 2, enforceOrder: true)
+
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.projects.map(\.id), [project.id])
+        XCTAssertEqual(store.lastSelectionCommit, selection)
+        XCTAssertEqual(store.selectedSessionID, id)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
+        XCTAssertEqual(store.composerDraft(for: .session(id)), input)
+    }
+
+    func testDraftReconnectPreflightCannotClearNewDraftErrorOrStartRefresh() async throws {
+        let started = expectation(description: "旧草稿的重连探测已开始")
+        let gate = InitialLibrarySleepGate()
+        let app = makeDisconnectedDraftHost { _, _, _ in
+            started.fulfill()
+            await gate.wait(0)
+        }
+        let client = MockSessionStoreClient(projects: [], sessions: [], projectsHandler: {
+            XCTFail("切换草稿后不应再由旧请求刷新工作区")
+            return []
+        })
+        client.runtimeConfigurationRefreshHandler = { XCTFail("旧请求不应刷新新草稿的助手配置") }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let defaults = makeIsolatedDraftDefaults()
+        let previous = try XCTUnwrap(store.beginCompactDraftSession(defaults: defaults))
+        let reconnect = Task { await store.reconnectHostForCurrentDraft() }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(app.connectionStatus, .testing)
+
+        // 同一主机上换一份草稿，单独检查 hostScope 无法发现这次切换。
+        let next = store.beginCompactDraftSession(defaults: defaults)
+        let selection = store.lastSelectionCommit
+        store.setErrorMessage("新草稿的错误")
+        await gate.release()
+        await reconnect.value
+
+        XCTAssertTrue(app.connectionStatus.isConnected, "探测本身应返回成功")
+        XCTAssertNotNil(next)
+        XCTAssertNotEqual(next, previous)
+        XCTAssertEqual(store.selectedSessionID, next)
+        XCTAssertEqual(store.lastSelectionCommit, selection)
+        XCTAssertEqual(store.errorMessage, "新草稿的错误")
+    }
+
+    func testBeginCompactDraftSessionCreatesPendingWorkspaceDraftAndBindsDirectoryLater() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+        let openedProject = AgentProject(id: "proj_draft_opened", name: "NewlyOpened", path: "/workspace/newly-opened")
+        let refresh = InitialLibrarySleepGate()
+        let workspace = AgentWorkspace(project: openedProject)
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], resolveResults: [workspace.path: .success(workspace)]
+        )
+        client.workspacePageHandler = { _, _ in
+            await refresh.wait(0)
+            return SessionsPage(sessions: [])
+        }
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+
+        let draftID = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: nil,
+                preferredRuntimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        let draft = try XCTUnwrap(store.selectedSession)
+        XCTAssertEqual(draft.id, draftID)
+        XCTAssertTrue(draft.isLocalDraft)
+        XCTAssertTrue(draft.projectID.isEmpty)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertFalse(store.localDraftHasValidWorkspace(draft))
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
+        XCTAssertFalse(store.canSendInSelectedSession)
+
+        // 无目录草稿在发送与目标发送入口均被拦截，不会发起服务端创建。
+        let sentPlain = await store.sendTurn(CodexAppServerTurnPayload(prompt: "没有目录的消息"))
+        XCTAssertFalse(sentPlain)
+        let sentGoal = await store.startGoalTurn(
+            payload: CodexAppServerTurnPayload(prompt: "没有目录的目标"),
+            objective: "完成检查"
+        )
+        XCTAssertFalse(sentGoal)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+
+        let scope = ComposerDraftScopeKey.session(draftID)
+        let input = ComposerDraftSnapshot(
+            text: "先填好输入，再打开目录",
+            attachments: [.skill(name: "swift-review", path: "/tmp/skills/swift-review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(input, for: scope)
+        let presenter = OpenWorkspaceSheetPresenter()
+        presenter.present(draftSessionID: draftID)
+        let presentation = try XCTUnwrap(presenter.presentation)
+        presentation.model.attach(sessionStore: store)
+        let opening = Task {
+            await presentation.model.open(
+                path: workspace.path, draftSessionID: presentation.draftSessionID, draftDefaults: defaults
+            )
+        }
+        await refresh.waitUntilStarted()
+        XCTAssertTrue(presentation.model.isOpenCommitted)
+        XCTAssertEqual(store.lastSelectionCommit?.sessionID, draftID)
+        XCTAssertEqual(store.selectedSessionID, draftID)
+        XCTAssertEqual(store.selectedSession?.projectID, openedProject.id)
+        XCTAssertEqual(store.composerDraft(for: scope), input)
+        await refresh.release()
+        let openedID = await opening.value
+        XCTAssertEqual(openedID, openedProject.id)
+        XCTAssertEqual(store.composerDraft(for: scope), input)
+        XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey), openedProject.id)
+        let boundDraft = try XCTUnwrap(store.selectedSession)
+        XCTAssertEqual(boundDraft.id, draftID)
+        XCTAssertEqual(boundDraft.projectID, openedProject.id)
+        XCTAssertEqual(boundDraft.dir, openedProject.path)
+        XCTAssertTrue(store.localDraftHasValidWorkspace(boundDraft))
+        XCTAssertNil(store.selectedSendBlocker)
+        XCTAssertTrue(store.canSendInSelectedSession)
+    }
+
+    func testUpdateLocalDraftSessionSwitchesProjectAndRuntimeInPlaceWithoutLosingComposerDraft() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+        let projectA = AgentProject(id: "proj_switch_a", name: "RepoA", path: "/workspace/repo-a")
+        let projectB = AgentProject(id: "proj_switch_b", name: "RepoB", path: "/workspace/repo-b")
+        let client = MockSessionStoreClient(projects: [projectA, projectB], sessions: [])
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+
+        let draftID = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: projectA.id,
+                preferredRuntimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        let draftScope = ComposerDraftScopeKey.session(draftID)
+        let savedDraft = ComposerDraftSnapshot(
+            text: "请帮我重构登录流程并保留所有单测",
+            attachments: [.skill(name: "swift-review", path: "/tmp/skills/swift-review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(savedDraft, for: draftScope)
+
+        let switchedProject = store.updateLocalDraftSession(
+            sessionID: draftID,
+            projectID: projectB.id,
+            runtimeProvider: nil,
+            defaults: defaults
+        )
+        XCTAssertTrue(switchedProject)
+        XCTAssertEqual(store.selectedSessionID, draftID, "切项目必须原地更新草稿，不更换 sessionID")
+        XCTAssertEqual(store.selectedSession?.projectID, projectB.id)
+        XCTAssertEqual(store.selectedSession?.project, projectB.name)
+        XCTAssertEqual(store.selectedSession?.dir, projectB.path)
+        XCTAssertEqual(store.selectedProjectID, projectB.id)
+        XCTAssertEqual(store.composerDraft(for: draftScope), savedDraft, "切项目后草稿文字与附件不能丢失")
+
+        let switchedRuntime = store.updateLocalDraftSession(
+            sessionID: draftID,
+            projectID: nil,
+            runtimeProvider: "claude",
+            defaults: defaults
+        )
+        XCTAssertTrue(switchedRuntime)
+        XCTAssertEqual(store.selectedSessionID, draftID)
+        XCTAssertEqual(store.selectedSession?.runtimeProvider, "claude")
+        XCTAssertEqual(store.runtimeProviderForTurn(session: store.selectedSession), "claude")
+        XCTAssertEqual(store.composerDraft(for: draftScope), savedDraft, "切助手后草稿文字与附件不能丢失")
+        XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey), projectB.id)
+        XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastRuntimeIDKey), "claude")
+    }
+
+    func testLocalDraftLocksProjectAndRuntimeBeforeModelLookupForPlainAndGoalSends() async throws {
+        for startsGoal in [false, true] {
+            let defaults = makeIsolatedDraftDefaults()
+            let original = makeProject(id: "draft-locked-original")
+            let other = makeProject(id: "draft-locked-other")
+            let gate = TurnSubmissionClientGate()
+            let client = TurnSubmissionGateClient(projects: [original, other], sessions: [], gate: gate)
+            let store = SessionStore(
+                appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+            )
+            await store.refreshAll(autoAttach: false)
+            let draftID = try XCTUnwrap(store.beginCompactDraftSession(
+                preferredProjectID: original.id, preferredRuntimeProvider: "codex", defaults: defaults
+            ))
+            let sending = Task {
+                let payload = CodexAppServerTurnPayload(prompt: "保持原目标")
+                if startsGoal {
+                    return await store.startGoalTurn(payload: payload, objective: "保持原目标")
+                }
+                return await store.sendTurn(payload)
+            }
+            await gate.waitForModelRequest()
+            XCTAssertTrue(store.selectedSession?.isLocalDraft == true)
+            XCTAssertTrue(store.isAwaitingSessionCreation(store.selectedSession))
+            XCTAssertFalse(store.canSendInSelectedSession)
+            XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID, projectID: other.id, defaults: defaults))
+            XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID, runtimeProvider: "claude", defaults: defaults))
+            XCTAssertEqual(store.selectedProjectID, original.id)
+            XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey), original.id)
+            XCTAssertEqual(defaults.string(forKey: NewSessionTargetPreferences.lastRuntimeIDKey), "codex")
+            await gate.resolveModels([])
+            await gate.waitForCreateRequestCount(1)
+            let requests = await gate.createRequests()
+            XCTAssertEqual(requests.first?.projectID, original.id)
+            await gate.resolveCreate(.failure(URLError(.timedOut)))
+            let accepted = await sending.value
+            XCTAssertFalse(accepted)
+            XCTAssertFalse(store.isAwaitingSessionCreation(store.selectedSession))
+            XCTAssertTrue(store.updateLocalDraftSession(
+                sessionID: draftID, projectID: other.id, runtimeProvider: "claude", defaults: defaults
+            ))
+        }
+    }
+
+    func testFailedFirstSendKeepsDraftReconnectGuidanceUntilRetry() async throws {
+        let project = makeProject(id: "draft-recovery")
+        let created = makeSession(
+            id: "remote-recovered", projectID: project.id, title: "重试首发", status: "running", source: "codex"
+        )
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            createSessionResults: [
+                .failure(URLError(.networkConnectionLost)),
+                .success(try makeCreateSessionResponse(session: created)),
+            ]
+        )
+        let appStore = makeConfiguredDraftAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        await store.refreshAll(autoAttach: false)
+        let draftID = try XCTUnwrap(store.beginCompactDraftSession(
+            preferredProjectID: project.id, preferredRuntimeProvider: "codex", defaults: makeIsolatedDraftDefaults()
+        ))
+        let accepted = await store.sendTurn(CodexAppServerTurnPayload(prompt: "重试首发"))
+        XCTAssertFalse(accepted)
+        let failed = try XCTUnwrap(store.conversationStore.messages(for: draftID).first { $0.sendStatus == .failed })
+        XCTAssertTrue(store.selectedSession?.isLocalDraft == true)
+        appStore.connectionStatus = .failed("connection refused")
+        XCTAssertFalse(store.isNetworkUnavailable)
+        guard case .hostDisconnected = store.selectedSendBlocker else { return XCTFail("应显示断连说明") }
+        for embedsMenu in [false, true] {
+            XCTAssertTrue(ConversationTimelineView.showsDraftGuidanceAfterMessages(
+                blocker: store.selectedSendBlocker, headerEmbedsTargetMenu: embedsMenu
+            ))
+        }
+        let blocked = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(client.createPayloads.count, 1)
+        appStore.connectionStatus = .connected("LAN")
+        XCTAssertTrue(store.canSendInSelectedSession)
+        XCTAssertFalse(ConversationTimelineView.showsDraftGuidanceAfterMessages(
+            blocker: store.selectedSendBlocker, headerEmbedsTargetMenu: true
+        ))
+        let retried = await store.retryFailedUserMessage(failed)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(client.createPayloads.count, 2)
+        XCTAssertEqual(store.selectedSessionID, created.id)
+    }
+
+    func testUpdateLocalDraftSessionLocksAfterConversionViaSendTurnAndStartGoalTurn() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+        let projectA = AgentProject(id: "proj_lock_a", name: "LockA", path: "/workspace/lock-a")
+        let projectB = AgentProject(id: "proj_lock_b", name: "LockB", path: "/workspace/lock-b")
+        let convertedPlain = makeSession(
+            id: "sess_converted_plain",
+            projectID: projectA.id,
+            title: "首条普通消息",
+            status: "running",
+            source: "codex"
+        )
+        let convertedGoal = makeSession(
+            id: "sess_converted_goal",
+            projectID: projectA.id,
+            title: "首条目标消息",
+            status: "running",
+            source: "codex"
+        )
+        let client = MockSessionStoreClient(
+            projects: [projectA, projectB],
+            sessions: [],
+            createSessionResults: [
+                .success(try makeCreateSessionResponse(session: convertedPlain)),
+                .success(try makeCreateSessionResponse(session: convertedGoal)),
+            ]
+        )
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+
+        // 1. 普通首条消息发送后自动锁定。
+        let draftID1 = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: projectA.id,
+                preferredRuntimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        let didSendPlain = await store.sendTurn(CodexAppServerTurnPayload(prompt: "首条普通消息"))
+        XCTAssertTrue(didSendPlain)
+        XCTAssertEqual(store.selectedSessionID, convertedPlain.id)
+        XCTAssertFalse(store.selectedSession?.isLocalDraft == true)
+        XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID1, projectID: projectB.id, runtimeProvider: "claude", defaults: defaults))
+        XCTAssertFalse(store.updateLocalDraftSession(sessionID: convertedPlain.id, projectID: projectB.id, runtimeProvider: "claude", defaults: defaults))
+        XCTAssertEqual(store.selectedSession?.projectID, projectA.id)
+
+        // 2. 目标模式首条消息发送后同样自动锁定。
+        let draftID2 = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: projectA.id,
+                preferredRuntimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        let didSendGoal = await store.startGoalTurn(
+            payload: CodexAppServerTurnPayload(prompt: "首条目标消息"),
+            objective: "完成验证"
+        )
+        XCTAssertTrue(didSendGoal)
+        XCTAssertEqual(store.selectedSessionID, convertedGoal.id)
+        XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID2, projectID: projectB.id, runtimeProvider: "claude", defaults: defaults))
+        XCTAssertFalse(store.updateLocalDraftSession(sessionID: convertedGoal.id, projectID: projectB.id, runtimeProvider: "claude", defaults: defaults))
+    }
+
+    func testSendGateBlocksNoConfiguredHostDisconnectedOfflineAndUnavailableRuntime() async throws {
+        let defaults = makeIsolatedDraftDefaults()
+
+        // 1. 未配置任何电脑：允许进入草稿展示引导，但禁用发送。
+        let unconfiguredStore = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        XCTAssertTrue(unconfiguredStore.appStore.hasNoConfiguredHost)
+        let unpairedDraftID = try XCTUnwrap(
+            unconfiguredStore.beginCompactDraftSession(
+                preferredProjectID: nil,
+                preferredRuntimeProvider: nil,
+                defaults: defaults
+            )
+        )
+        XCTAssertEqual(unconfiguredStore.selectedSessionID, unpairedDraftID)
+        XCTAssertEqual(unconfiguredStore.selectedSendBlocker, .noConfiguredHost)
+        XCTAssertFalse(unconfiguredStore.canSendInSelectedSession)
+
+        // 2. 已配对电脑：连接失败 / 离线 / 终止态均阻断发送，恢复后解锁。
+        let project = AgentProject(id: "proj_gate", name: "GateRepo", path: "/workspace/gate-repo")
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [],
+            runtimeChannelAvailability: [
+                "codex": true,
+                "claude": false,
+                "agy": false,
+                "deepseek": false,
+            ]
+        )
+        client.runtimeChannelDiagnosticsHandler = {
+            [
+                "claude": RuntimeChannelDiagnostic(
+                    provider: "claude",
+                    status: "claude_signed_out",
+                    cliVersion: nil,
+                    minimumCLIVersion: nil,
+                    lastProbeError: nil,
+                    fix: nil
+                ),
+            ]
+        }
+        let appStore = makeConfiguredDraftAppStore()
+        let pathSource = TestNetworkPathStatusSource(initialStatus: .satisfied)
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: pathSource
+        )
+        await store.refreshAll(autoAttach: false)
+
+        let draftID = try XCTUnwrap(
+            store.beginCompactDraftSession(
+                preferredProjectID: project.id,
+                preferredRuntimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        XCTAssertNil(store.selectedSendBlocker)
+        XCTAssertTrue(store.canSendInSelectedSession)
+
+        // 主机连接失败阻断发送；预热窗口中不误报，预热结束后继续阻断。
+        appStore.connectionStatus = .failed("connection refused")
+        XCTAssertFalse(store.canSendInSelectedSession)
+        if case .hostDisconnected = store.selectedSendBlocker {} else {
+            XCTFail("连接失败应触发 hostDisconnected 阻断，实际为 \(String(describing: store.selectedSendBlocker))")
+        }
+        let blockedByDisconnect = await store.sendTurn(CodexAppServerTurnPayload(prompt: "断线消息"))
+        XCTAssertFalse(blockedByDisconnect)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+
+        let warmUpToken = store.beginConnectionWarmUp()
+        XCTAssertTrue(store.isEstablishingConnection)
+        XCTAssertTrue(store.canSendInSelectedSession, "连接预热窗口内不把瞬时探测失败当成终态断线")
+        store.endConnectionWarmUp(warmUpToken)
+        XCTAssertFalse(store.canSendInSelectedSession)
+
+        appStore.connectionStatus = .connected("LAN")
+        XCTAssertTrue(store.canSendInSelectedSession)
+
+        // 设备离线阻断发送。
+        store.networkReachabilityStatus = .unsatisfied
+        XCTAssertFalse(store.canSendInSelectedSession)
+        if case .hostDisconnected = store.selectedSendBlocker {} else {
+            XCTFail("离线应触发 hostDisconnected 阻断")
+        }
+        store.networkReachabilityStatus = .satisfied
+        XCTAssertTrue(store.canSendInSelectedSession)
+
+        // 连接终止阻断发送。
+        store.connectionTermination = .credentialsInvalid
+        XCTAssertFalse(store.canSendInSelectedSession)
+        store.connectionTermination = nil
+        XCTAssertTrue(store.canSendInSelectedSession)
+
+        // 3. 探测确认助手不可用时禁用发送并暴露可用替代助手；切回可用助手后立即恢复。
+        let check = await store.checkRuntimeAvailability(
+            expectedHostScope: appStore.activeHostScope,
+            now: Date()
+        )
+        guard case .checked(let observation) = check else {
+            return XCTFail("预期完成助手可用性探测")
+        }
+        let observed = store.runtimeAvailability(since: observation)
+        XCTAssertEqual(observed["codex"], true)
+        XCTAssertEqual(observed["claude"], false)
+
+        XCTAssertTrue(
+            store.updateLocalDraftSession(
+                sessionID: draftID,
+                projectID: nil,
+                runtimeProvider: "claude",
+                defaults: defaults
+            )
+        )
+        XCTAssertFalse(store.canSendInSelectedSession)
+        guard case .unavailableDraftRuntime(let provider, let message) = store.selectedSendBlocker else {
+            return XCTFail("不可用助手应触发 unavailableDraftRuntime 阻断，实际为 \(String(describing: store.selectedSendBlocker))")
+        }
+        XCTAssertEqual(provider, "claude")
+        XCTAssertEqual(
+            message,
+            L10n.format("ui.new_session_runtime_signed_out_hint", LocalDraftRuntimeAvailability.runtimeTitle(for: .claude))
+        )
+        let blockedByRuntime = await store.sendTurn(CodexAppServerTurnPayload(prompt: "发往不可用助手"))
+        XCTAssertFalse(blockedByRuntime)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+
+        let alternatives = LocalDraftRuntimeAvailability.alternativeAvailableChoices(
+            sessionStore: store,
+            excludingProvider: "claude",
+            enabledRuntimes: Set(WorkspaceSessionRuntimeChoice.allCases),
+            observedAvailability: observed
+        )
+        XCTAssertEqual(alternatives, [.codex])
+
+        XCTAssertTrue(
+            store.updateLocalDraftSession(
+                sessionID: draftID,
+                projectID: nil,
+                runtimeProvider: "codex",
+                defaults: defaults
+            )
+        )
+        XCTAssertNil(store.selectedSendBlocker)
+        XCTAssertTrue(store.canSendInSelectedSession)
+    }
+
+    func testSharedFormattingAndWorkspaceMenuTitleDisambiguation() {
+        let project1 = AgentProject(id: "p1", name: "app", path: "/Users/alice/work/app")
+        let project2 = AgentProject(id: "p2", name: "app", path: "/Users/alice/personal/app")
+        let project3 = AgentProject(id: "p3", name: "unique", path: "/Users/alice/unique")
+
+        XCTAssertEqual(LocalDraftRuntimeAvailability.compactWorkspacePath(project1.path), "~/work/app")
+        XCTAssertEqual(LocalDraftRuntimeAvailability.compactWorkspacePath("/tmp/demo"), "/tmp/demo")
+        XCTAssertEqual(
+            LocalDraftRuntimeAvailability.workspaceMenuTitle(for: project1, in: [project1, project2, project3]),
+            "app — work"
+        )
+        XCTAssertEqual(
+            LocalDraftRuntimeAvailability.workspaceMenuTitle(for: project3, in: [project1, project2, project3]),
+            "unique"
+        )
+        XCTAssertEqual(
+            LocalDraftRuntimeAvailability.runtimeTitle(for: .claude),
+            NewSessionSheet.runtimeTitle(for: .claude)
+        )
+        XCTAssertEqual(
+            LocalDraftRuntimeAvailability.runtimeTitle(for: .deepseek),
+            "DeepSeek"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.switch_to_runtime", language: .english),
+                arguments: ["Codex"]
+            ),
+            "Switch to Codex"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.switch_to_runtime", language: .simplifiedChinese),
+                arguments: ["Codex"]
+            ),
+            "切换至 Codex"
+        )
+    }
+
+    @MainActor
+    func testLocalDraftRuntimeCheckStateSettlesToIdleWhenCancelledOrStale() {
+        let appStore = makeConfiguredDraftAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+
+        let request = NewSessionRuntimeCheckRequest(
+            sessionStore: store,
+            retryCount: 0,
+            requiresOpenedWorkspace: false,
+            requiresConnectedHost: true
+        )
+        XCTAssertTrue(request.canCheck)
+
+        let checkingState = LocalDraftRuntimeCheckState.resolve(
+            request: request,
+            completedCheck: nil,
+            sessionStore: store,
+            enabledRuntimesRawValue: WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+        )
+        XCTAssertTrue(checkingState.isChecking)
+
+        let cancelledState = LocalDraftRuntimeCheckState.resolve(
+            request: request,
+            completedCheck: (request: request, result: .cancelledOrStale),
+            sessionStore: store,
+            enabledRuntimesRawValue: WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+        )
+        XCTAssertEqual(cancelledState, LocalDraftRuntimeCheckState.idle)
+        XCTAssertFalse(cancelledState.isChecking)
+        XCTAssertFalse(cancelledState.didFailCheck)
     }
 }
 

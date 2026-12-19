@@ -52,4 +52,141 @@ final class DefaultModelDisplayTests: XCTestCase {
         }
         XCTAssertEqual(DefaultModelDisplay.title(for: .codex, allOptions: [], isRefreshing: false), ModelReasoningGridCatalog.preferredDefaultOption(runtimeProvider: "codex", options: [])?.menuTitle)
     }
+
+    func testOverviewSummaryFormatsConfirmedModelAndEffortInSingleLine() {
+        let astra = CodexAppServerModelOption(
+            id: "gpt-6-astra",
+            title: "GPT-6 Astra",
+            isDefault: true,
+            supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+            defaultReasoningEffort: "medium"
+        )
+        let luna = CodexAppServerModelOption(
+            id: "gpt-6-luna",
+            title: "GPT-6 Luna",
+            supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+            defaultReasoningEffort: "medium"
+        )
+        let opus = CodexAppServerModelOption(
+            id: "claude-opus-4-6",
+            title: "Claude Opus 4.6",
+            provider: "anthropic",
+            runtimeProvider: "claude",
+            isDefault: true,
+            supportedReasoningEfforts: ["medium", "high", "xhigh", "max"],
+            defaultReasoningEffort: "high"
+        )
+        let haiku = CodexAppServerModelOption(
+            id: "claude-haiku-4-5",
+            title: "Claude Haiku 4.5",
+            provider: "anthropic",
+            runtimeProvider: "claude",
+            isDefault: false,
+            supportedReasoningEfforts: []
+        )
+
+        let inheritedWithCustomEffort = DefaultModelDisplay.overviewSummary(
+            for: .codex,
+            modelOptionID: "",
+            reasoningEffortRawValue: "xhigh",
+            allOptions: [astra, luna],
+            isRefreshing: false
+        )
+        XCTAssertEqual(inheritedWithCustomEffort, "GPT-6 Astra · Extra High")
+        XCTAssertFalse(inheritedWithCustomEffort.contains("（"))
+        XCTAssertFalse(inheritedWithCustomEffort.contains("("))
+
+        let pinnedWithEffort = DefaultModelDisplay.overviewSummary(
+            for: .codex,
+            modelOptionID: luna.id,
+            reasoningEffortRawValue: "high",
+            allOptions: [astra, luna],
+            isRefreshing: false
+        )
+        XCTAssertEqual(pinnedWithEffort, "GPT-6 Luna · High")
+
+        let providerModelWithEffort = DefaultModelDisplay.overviewSummary(
+            for: .claude,
+            modelOptionID: "",
+            reasoningEffortRawValue: "",
+            allOptions: [opus, haiku],
+            isRefreshing: false
+        )
+        XCTAssertEqual(providerModelWithEffort, "Claude Opus 4.6 · High")
+        XCTAssertFalse(providerModelWithEffort.contains("anthropic"))
+
+        let modelWithoutEfforts = DefaultModelDisplay.overviewSummary(
+            for: .claude,
+            modelOptionID: haiku.id,
+            reasoningEffortRawValue: "",
+            allOptions: [opus, haiku],
+            isRefreshing: false
+        )
+        XCTAssertEqual(modelWithoutEfforts, "Claude Haiku 4.5")
+    }
+
+    func testOverviewSummaryUsesCleanFollowDefaultForUnconfirmedModels() {
+        let followDefault = L10n.text("ui.default_model_follow_default")
+        let unconfirmed = L10n.text("ui.default_model_unconfirmed")
+
+        let claudeOfflineDefault = DefaultModelDisplay.overviewSummary(
+            for: .claude,
+            modelOptionID: "",
+            reasoningEffortRawValue: "",
+            allOptions: CodexAppServerModelOption.builtInClaudeFallback,
+            isRefreshing: false
+        )
+        XCTAssertEqual(claudeOfflineDefault, "\(followDefault) · High")
+        XCTAssertFalse(claudeOfflineDefault.contains(unconfirmed))
+        XCTAssertFalse(claudeOfflineDefault.contains("（"))
+
+        let claudeOfflineCustomEffort = DefaultModelDisplay.overviewSummary(
+            for: .claude,
+            modelOptionID: "",
+            reasoningEffortRawValue: "xhigh",
+            allOptions: CodexAppServerModelOption.builtInClaudeFallback,
+            isRefreshing: false
+        )
+        XCTAssertEqual(claudeOfflineCustomEffort, "\(followDefault) · Extra High")
+
+        for runtime in [DefaultModelRuntime.agy, .deepseek] {
+            let unconfirmedSummary = DefaultModelDisplay.overviewSummary(
+                for: runtime,
+                modelOptionID: "",
+                reasoningEffortRawValue: "",
+                allOptions: [],
+                isRefreshing: false
+            )
+            XCTAssertEqual(unconfirmedSummary, followDefault)
+
+            let loadingSummary = DefaultModelDisplay.overviewSummary(
+                for: runtime,
+                modelOptionID: "",
+                reasoningEffortRawValue: "",
+                allOptions: [],
+                isRefreshing: true
+            )
+            XCTAssertEqual(loadingSummary, L10n.text("ui.default_model_loading"))
+        }
+    }
+
+    func testDetailDefaultRowTitleDistinguishesConfirmedFromUnconfirmed() {
+        let option = CodexAppServerModelOption(id: "gpt-custom", title: "Custom GPT", isDefault: true)
+        XCTAssertEqual(
+            DefaultModelDisplay.detailDefaultRowTitle(for: .codex, allOptions: [option], isRefreshing: false),
+            DefaultModelDisplay.inheritedTitle(for: .codex, allOptions: [option], isRefreshing: false)
+        )
+        XCTAssertEqual(
+            DefaultModelDisplay.detailDefaultRowTitle(
+                for: .claude,
+                allOptions: CodexAppServerModelOption.builtInClaudeFallback,
+                isRefreshing: false
+            ),
+            L10n.text("ui.default_model_follow_default")
+        )
+        XCTAssertEqual(
+            DefaultModelDisplay.detailDefaultRowTitle(for: .deepseek, allOptions: [], isRefreshing: true),
+            L10n.text("ui.default_model_loading")
+        )
+    }
 }

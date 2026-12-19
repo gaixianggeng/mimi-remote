@@ -36,22 +36,61 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// 会话生命周期是列表的第一层信息。保持输入顺序，只负责把仍在进行的任务和历史记录分开。
+/// 会话生命周期是列表的第一层信息。保持输入顺序，按「待你处理 → 进行中 → 已置顶 → 历史」分层并保证每条会话只出现一次。
 struct SessionListPartition: Equatable {
+    let attention: [AgentSession]
     let active: [AgentSession]
     let pinned: [AgentSession]
     let history: [AgentSession]
 
-    init(active: [AgentSession], pinned: [AgentSession] = [], history: [AgentSession]) {
-        self.active = active
-        self.pinned = pinned
-        self.history = history
+    init(
+        attention: [AgentSession] = [],
+        active: [AgentSession],
+        pinned: [AgentSession] = [],
+        history: [AgentSession]
+    ) {
+        // 按分区优先级去重，确保同一会话不会被重复渲染到两个分区。
+        var seenKeys: Set<String> = []
+        func unique(_ sessions: [AgentSession]) -> [AgentSession] {
+            sessions.filter { seenKeys.insert(SessionHierarchy.compositeKey($0)).inserted }
+        }
+        self.attention = unique(attention)
+        self.active = unique(active)
+        self.pinned = unique(pinned)
+        self.history = unique(history)
     }
 
-    init(sessions: [AgentSession]) {
-        active = sessions.filter(\.isRunning)
-        pinned = []
-        history = sessions.filter { !$0.isRunning }
+    init(
+        sessions: [AgentSession],
+        pinnedIDs: Set<SessionID> = [],
+        now: Date = Date(),
+        members: MemberActivityGroups = .init()
+    ) {
+        var attentionList: [AgentSession] = []
+        var activeList: [AgentSession] = []
+        var pinnedList: [AgentSession] = []
+        var historyList: [AgentSession] = []
+        var seenKeys: Set<String> = []
+
+        for session in sessions where seenKeys.insert(SessionHierarchy.compositeKey(session)).inserted {
+            if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
+                attentionList.append(session)
+            } else {
+                let state = session.activityState
+                if state.isRunning || state == .draft || members[session] == .working {
+                    activeList.append(session)
+                } else if pinnedIDs.contains(session.id) {
+                    pinnedList.append(session)
+                } else {
+                    historyList.append(session)
+                }
+            }
+        }
+
+        attention = attentionList
+        active = activeList
+        pinned = pinnedList
+        history = historyList
     }
 }
 
@@ -158,240 +197,6 @@ final class SessionListNativeDirectoryVisibilityBox {
 }
 
 /// 会话页日期分桶（今天/昨天/本周/本月/更早）的日历与本地日签名。
-struct SessionListCalendarDayBucket: Hashable {
-    let calendarIdentifier: Calendar.Identifier
-    let firstWeekday: Int
-    let minimumDaysInFirstWeek: Int
-    let timeZoneIdentifier: String
-    let timeZoneSecondsFromGMT: Int
-    let startOfDay: Date
-
-    init(date: Date, calendar: Calendar) {
-        let tz = calendar.timeZone
-        self.calendarIdentifier = calendar.identifier
-        self.firstWeekday = calendar.firstWeekday
-        self.minimumDaysInFirstWeek = calendar.minimumDaysInFirstWeek
-        self.timeZoneIdentifier = tz.identifier
-        self.timeZoneSecondsFromGMT = tz.secondsFromGMT(for: date)
-        // 日界线使用日历自己的绝对时刻，农历平月与闰月的同一日号也会落在不同日。
-        self.startOfDay = calendar.startOfDay(for: date)
-    }
-}
-
-struct SessionListProjectionSnapshot {
-    let visibleSessions: [AgentSession]
-    let projectLabels: [String: String]
-    let familyPartition: SessionListFamilyPartition
-    let displayedMembership: SessionListMembership
-    let lifecycleInput: SessionListLifecycleInput
-    /// 仅在 `lifecycleInput` 真实发生变化时单调递增，避免 `.onChange(of:)` 逐帧整数组 `Equatable` 比对。
-    let lifecycleRevision: UInt64
-}
-
-/// 页面级引用型会话列表投影缓存：
-/// - 保持引用类型存入 `@State`，避免撑大 `SessionListView` 值结构触及 `WorkbenchShellMetadataBudgetTests` 1024B 预算；
-/// - 完整覆盖 Store 修订、主机范围、搜索词、工作区/状态筛选、未读/置顶、日历日桶、12h 失败到期窗与滚动期冻结 membership，
-///   在无变更重算时 O(1) 复用 `visibleSessions`、`projectLabels`、`SessionListFamilyPartition` 与 `SessionListLifecycleInput`。
-@MainActor
-final class SessionListProjectionCache {
-    private struct AttentionValidityWindow {
-        let exactDate: Date?
-        let lowerExclusive: Date?
-        let upperExclusive: Date?
-
-        func contains(_ date: Date) -> Bool {
-            if let exactDate { return date == exactDate }
-            if let lowerExclusive, date <= lowerExclusive { return false }
-            if let upperExclusive, date >= upperExclusive { return false }
-            return true
-        }
-
-        static func around(_ date: Date, transitionDates: [Date]) -> Self {
-            var lower: Date?
-            var upper: Date?
-            for transition in transitionDates {
-                if transition == date {
-                    return Self(exactDate: date, lowerExclusive: nil, upperExclusive: nil)
-                } else if transition < date {
-                    if let currentLower = lower {
-                        if transition > currentLower { lower = transition }
-                    } else {
-                        lower = transition
-                    }
-                } else {
-                    if let currentUpper = upper {
-                        if transition < currentUpper { upper = transition }
-                    } else {
-                        upper = transition
-                    }
-                }
-            }
-            return Self(exactDate: nil, lowerExclusive: lower, upperExclusive: upper)
-        }
-    }
-
-    private struct CacheKey: Hashable {
-        let sessionStoreID: ObjectIdentifier
-        let members: MemberActivityGroups
-        let storeRevisions: SessionLibraryProjectionRevisionSnapshot
-        let rawSearchQuery: String
-        let searchLanguage: AppLanguage?
-        let selectedWorkspaceID: String
-        let selectedStatus: SessionLibraryStatusFilter
-        let usesWideIPadRow: Bool
-        let visibleSessionID: SessionID?
-        let dayBucket: SessionListCalendarDayBucket
-    }
-
-    private struct Entry {
-        let key: CacheKey
-        let coordinatorMembership: SessionListMembership?
-        let attentionValidityWindow: AttentionValidityWindow
-        let snapshot: SessionListProjectionSnapshot
-    }
-
-    private var cachedEntry: Entry?
-    private var lastLifecycleInput: SessionListLifecycleInput?
-    private var lifecycleRevision: UInt64 = 0
-    private(set) var hitCount = 0
-    private(set) var missCount = 0
-
-    func snapshot(
-        sessionStore: SessionStore,
-        selectedWorkspaceID: String,
-        selectedStatus: SessionLibraryStatusFilter,
-        usesWideIPadRow: Bool,
-        visibleSessionID: SessionID?,
-        coordinatorMembership: SessionListMembership?,
-        now: Date,
-        calendar: Calendar
-    ) -> SessionListProjectionSnapshot {
-        let storeRevisions = sessionStore.sessionLibraryProjectionRevisionSnapshot()
-        let dayBucket = SessionListCalendarDayBucket(date: now, calendar: calendar)
-        let members = sessionStore.appStore.memberIndex.groups
-        let key = CacheKey(
-            sessionStoreID: ObjectIdentifier(sessionStore),
-            members: members,
-            storeRevisions: storeRevisions,
-            rawSearchQuery: sessionStore.sessionSearchQuery,
-            searchLanguage: storeRevisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
-            selectedWorkspaceID: selectedWorkspaceID,
-            selectedStatus: selectedStatus,
-            usesWideIPadRow: usesWideIPadRow,
-            visibleSessionID: visibleSessionID,
-            dayBucket: dayBucket
-        )
-
-        if let entry = cachedEntry,
-           entry.key == key,
-           entry.coordinatorMembership == coordinatorMembership,
-           entry.attentionValidityWindow.contains(now) {
-            hitCount &+= 1
-            return entry.snapshot
-        }
-
-        missCount &+= 1
-        let workspaceScoped = sessionStore.sessionLibrarySessions(workspaceID: selectedWorkspaceID)
-        let visibleSessions: [AgentSession]
-        let attentionValidityWindow: AttentionValidityWindow
-        if selectedStatus == .all {
-            visibleSessions = workspaceScoped
-            attentionValidityWindow = AttentionValidityWindow(
-                exactDate: nil,
-                lowerExclusive: nil,
-                upperExclusive: nil
-            )
-        } else {
-            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now, members: members) }
-            if selectedStatus == .needsAttention {
-                let failedTransitionDates: [Date] = workspaceScoped.compactMap { session in
-                    guard session.activityState == .failed else { return nil }
-                    return SessionIndexStore.orderingDate(for: session)
-                        .addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
-                }
-                attentionValidityWindow = AttentionValidityWindow.around(
-                    now,
-                    transitionDates: failedTransitionDates
-                )
-            } else {
-                attentionValidityWindow = AttentionValidityWindow(
-                    exactDate: nil,
-                    lowerExclusive: nil,
-                    upperExclusive: nil
-                )
-            }
-        }
-
-        let projectLabels = SessionListPresentation.sessionLibraryProjectLabels(
-            visibleSessions: visibleSessions,
-            workspaces: sessionStore.recentWorkspaces,
-            selectedWorkspaceID: selectedWorkspaceID,
-            usesWideIPadRow: usesWideIPadRow
-        )
-
-        let latestMembership = SessionListMembership(
-            activeIDs: visibleSessions.filter { $0.isRunning || members[$0] != nil }.map(\.id),
-            historyIDs: visibleSessions.filter { !$0.isRunning && members[$0] == nil }.map(\.id)
-        )
-        let membership = coordinatorMembership ?? latestMembership
-        var latestByID: [SessionID: AgentSession] = [:]
-        latestByID.reserveCapacity(visibleSessions.count)
-        for session in visibleSessions {
-            latestByID[session.id] = session
-        }
-        let history = membership.historyIDs.compactMap { latestByID[$0] }
-        let pinned = history.filter { sessionStore.isSessionPinned($0.id) }
-        let sessionPartition = SessionListPartition(
-            active: membership.activeIDs.compactMap { latestByID[$0] },
-            pinned: pinned,
-            history: history.filter { !sessionStore.isSessionPinned($0.id) }
-        )
-        let familyPartition = SessionListFamilyPartition(
-            sessionPartition,
-            now: now,
-            calendar: calendar
-        )
-
-        let lifecycleInput = SessionListLifecycleInput(
-            membership: latestMembership,
-            // Haptic 不跟随搜索和筛选结果裁剪，否则切换筛选会把同一终态误当成新事件。
-            feedbackObservations: sessionStore.sessions.map { session in
-                SessionLifecycleObservation(
-                    session: session,
-                    foregroundActivity: sessionStore.foregroundActivity(for: session.id),
-                    isVisible: session.id == visibleSessionID
-                )
-            },
-            context: SessionListLifecycleContext(
-                profileID: storeRevisions.hostScope.profileID,
-                workspaceID: selectedWorkspaceID,
-                statusFilterID: selectedStatus.id,
-                searchQuery: sessionStore.sessionSearchQuery
-            )
-        )
-        if lastLifecycleInput != lifecycleInput {
-            lastLifecycleInput = lifecycleInput
-            lifecycleRevision &+= 1
-        }
-
-        let snapshot = SessionListProjectionSnapshot(
-            visibleSessions: visibleSessions,
-            projectLabels: projectLabels,
-            familyPartition: familyPartition,
-            displayedMembership: membership,
-            lifecycleInput: lifecycleInput,
-            lifecycleRevision: lifecycleRevision
-        )
-        cachedEntry = Entry(
-            key: key,
-            coordinatorMembership: coordinatorMembership,
-            attentionValidityWindow: attentionValidityWindow,
-            snapshot: snapshot
-        )
-        return snapshot
-    }
-}
-
 /// 完整会话库只展示轻量索引；消息历史仍在用户选中会话后按需加载。
 struct SessionListView: View {
     @EnvironmentObject private var appStore: AppStore
@@ -412,6 +217,10 @@ struct SessionListView: View {
     /// 底部浮着 Tab 栏时新建留在顶栏，否则改用右下角浮起按钮。
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
+    @Environment(\.sessionListRenderCovered) private var externalRenderCovered
+    @Environment(\.compactSearchOverridesAllWorkspaces) private var overridesAllWorkspacesForSearch
+    @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -422,6 +231,7 @@ struct SessionListView: View {
     @State private var keyboardSelectionID: SessionID?
     @State private var nativeDirectoryVisibility = SessionListNativeDirectoryVisibilityBox()
     @State private var projectionCache = SessionListProjectionCache()
+    @State private var workspacePages = WideWorkspaceSessionPages()
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
     /// 空态「打开其他文件夹…」直接在会话页弹出目录浏览，不先跳去工作区页（#554）。
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
@@ -441,6 +251,7 @@ struct SessionListView: View {
     var visibleSessionID: SessionID?
     var bottomContentMargin: CGFloat = 16
     var newSessionPresentationNamespace: Namespace.ID?
+    var wideContext: WideSessionListContext? = nil
 
     init(
         allSessionsRequestID: Binding<UUID?> = .constant(nil),
@@ -453,7 +264,8 @@ struct SessionListView: View {
         usesCompactNavigation: Bool = false,
         visibleSessionID: SessionID? = nil,
         bottomContentMargin: CGFloat = 16,
-        newSessionPresentationNamespace: Namespace.ID? = nil
+        newSessionPresentationNamespace: Namespace.ID? = nil,
+        wideContext: WideSessionListContext? = nil
     ) {
         _allSessionsRequestID = allSessionsRequestID
         self.onNewSession = onNewSession
@@ -466,40 +278,50 @@ struct SessionListView: View {
         self.visibleSessionID = visibleSessionID
         self.bottomContentMargin = bottomContentMargin
         self.newSessionPresentationNamespace = newSessionPresentationNamespace
+        self.wideContext = wideContext
     }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        // 同一轮 body 与无变更重算均复用页面级引用型投影缓存，避免每次切 Tab 或无关发布
+        // 读取 12h 失败到期信号；同一轮 body 与无变更重算均复用页面级引用型投影缓存，避免每次切 Tab 或无关发布
         // 触发全库 filter / sort / 日期分桶与生命周期观测数组重建。
-        let projection = resolvedProjection(now: Date())
+        let _ = lifecycleCoordinator.attentionExpiryTick
+        let projection = resolvedProjection(now: sessionStore.sessionListNow())
         let visibleSessions = projection.visibleSessions
         let projectLabels = projection.projectLabels
+        let disambiguationSubtitles = projection.disambiguationSubtitles
         let familyPartition = projection.familyPartition
         let lifecycleInput = projection.lifecycleInput
+        let directoryKey = wideDirectoryKey
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
+        let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
+            && !usesCompactNavigation && wideContext != nil && !dynamicTypeSize.isAccessibilitySize
+        // 方案 B 紧凑单画布与 v4 宽屏统一顶栏均已将新建收归顶/底栏，不再渲染右下角遮挡列表的纯白 FAB。
+        let showsFloatingNewSessionFab = showsSessionChrome && !hasBottomTabBar && !isCompactSingleCanvasEmbedded && !usesWideUnifiedHeader
         let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
-            isFloating: showsSessionChrome && !hasBottomTabBar,
+            isFloating: showsFloatingNewSessionFab,
             density: usesCompactNavigation ? .compact : rowDensity,
             insets: fabInsets
         )
-        let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
-        // 使用独立底栏的紧凑 iPad 将搜索和筛选放在同一行。
-        let usesTabletHeader = showsSessionChrome && usesCompactNavigation && !hasBottomTabBar
-            && !dynamicTypeSize.isAccessibilitySize
-        let usesPhoneSingleRowHeader = showsSessionChrome && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
-            usesCompactNavigation: usesCompactNavigation,
-            hasBottomTabBar: hasBottomTabBar,
-            isPhone: isPhone,
-            isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
-        )
+        let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !usesWideUnifiedHeader && !dynamicTypeSize.isAccessibilitySize
+        let usesTabletHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
+            && usesCompactNavigation && !hasBottomTabBar && !dynamicTypeSize.isAccessibilitySize
+        let usesPhoneSingleRowHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
+            && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
+                usesCompactNavigation: usesCompactNavigation,
+                hasBottomTabBar: hasBottomTabBar,
+                isPhone: isPhone,
+                isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
+            )
 
         let usesSingleRowHeader = usesPhoneSingleRowHeader || usesTabletHeader
+        let hidesNavigationBar = usesSingleRowHeader || isCompactSingleCanvasEmbedded || usesWideUnifiedHeader
+        let isRenderCovered = externalRenderCovered || (usesCompactNavigation && visibleSessionID != nil)
         VStack(spacing: 0) {
-            // 紧凑 iPad 与工作区一样让顶栏参与首帧排版。列表从搜索栏下方开始，
-            // 切回 Tab 时无需先从窗口顶端绘制，再靠滚动视图补齐顶部 inset。
-            if usesTabletHeader {
+            if usesWideUnifiedHeader, let wideContext {
+                wideUnifiedHeader(context: wideContext, visibleCount: visibleSessions.count, tokens: tokens)
+            } else if usesTabletHeader {
                 sessionSingleRowHeader(tokens: tokens)
             }
             if presentationState == .noHostConfigured {
@@ -512,87 +334,46 @@ struct SessionListView: View {
                 SessionListRenderBoundary(
                     store: sessionStore,
                     scope: appStore.activeHostScope,
-                    covered: usesCompactNavigation && UIDevice.current.userInterfaceIdiom == .phone
-                        && visibleSessionID != nil
+                    covered: isRenderCovered
                 ) {
-                    List {
-                        if hasActiveFilters {
-                            activeFilterChip(tokens: tokens)
-                                .sessionListReadingWidth()
-                                .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
-                                .listRowSeparator(.hidden)
-                                .listRowBackground(Color.clear)
-                        }
-
-                        if presentationState == .content {
-                            if !familyPartition.active.isEmpty {
-                                sessionSection(
-                                    title: L10n.text("ui.in_progress"),
-                                    families: familyPartition.active,
+                    if isCompactSingleCanvasEmbedded {
+                        // 方案 A：紧凑单画布第 0 页与项目页统一采用纯 SwiftUI `ScrollView + LazyVStack`，
+                        // 彻底摆脱 UIKit `List`（`UICollectionView`）解冻重绘与手势仲裁开销。
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: ConversationMetrics.sectionSpacing) {
+                                sessionListItems(
+                                    presentationState: presentationState,
+                                    familyPartition: familyPartition,
                                     tokens: tokens,
-                                    projectLabels: projectLabels
+                                    projectLabels: projectLabels,
+                                    disambiguationSubtitles: disambiguationSubtitles,
+                                    isEmbeddedCompactScroll: true
                                 )
                             }
-
-                            if !familyPartition.pinned.isEmpty {
-                                sessionSection(
-                                    title: L10n.text("ui.pinned"),
-                                    families: familyPartition.pinned,
-                                    tokens: tokens,
-                                    projectLabels: projectLabels
-                                )
-                            }
-
-                            ForEach(familyPartition.historyGroups) { group in
-                                sessionSection(
-                                    title: dateBucketTitle(group.bucket),
-                                    families: group.families,
-                                    tokens: tokens,
-                                    projectLabels: projectLabels
-                                )
-                            }
-                        } else if !presentationState.showsCenteredLoading {
-                            sessionListUnavailableContent(state: presentationState, tokens: tokens)
-                                .frame(maxWidth: .infinity)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
+                            .padding(.top, 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-
-                        if sessionStore.isSessionSearchActive, let notice = sessionStore.remoteSessionSearchNotice {
-                            Text(notice)
-                                .font(.caption)
-                                .foregroundStyle(tokens.secondaryText)
-                                .listRowSeparator(.hidden)
-                                .listRowBackground(Color.clear)
-                                .accessibilityIdentifier("sessions.search.partialFailure")
+                        .scrollIndicators(.hidden)
+                        .refreshable {
+                            await performLibraryRefresh()
                         }
-
-                        // Gateway 过滤后当前页可能没有可见结果但仍给出 nextCursor，入口必须独立于空态展示。
-                        if sessionStore.isSessionSearchActive && sessionStore.sessionSearchHasMore {
-                            Button {
-                                Task { await sessionStore.loadMoreSessionSearchResults() }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if sessionStore.isLoadingMoreSessionSearchResults {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    } else {
-                                        Image(systemName: "magnifyingglass")
-                                    }
-                                    Text(sessionStore.isLoadingMoreSessionSearchResults ? L10n.text("ui.searching_continues") : L10n.text("ui.continue_searching"))
-                                }
-                                .font(themeStore.uiFont(.footnote, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                    } else {
+                        List {
+                            sessionListItems(
+                                presentationState: presentationState,
+                                familyPartition: familyPartition,
+                                tokens: tokens,
+                                projectLabels: projectLabels,
+                                disambiguationSubtitles: disambiguationSubtitles,
+                                isEmbeddedCompactScroll: false
+                            )
+                            if let directoryKey, !presentationState.showsCenteredLoading {
+                                WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
                             }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(tokens.secondaryText)
-                            .disabled(sessionStore.isLoadingMoreSessionSearchResults)
-                            .accessibilityIdentifier("sessions.search.loadMore")
-                            .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
                         }
+                        .refreshable { await performLibraryRefresh() }
                     }
                 }
                 .equatable()
@@ -602,12 +383,12 @@ struct SessionListView: View {
                 .listRowSpacing(0)
                 .scrollContentBackground(.hidden)
                 // 与侧栏 gutter、会话画布同底，宽屏下三块相邻面不出现同亮度色差。
-                .workbenchClearBottomScrollEdge()
-                // 只有按钮真的浮在内容之上时才多让一段，最后一条会话才能滚到按钮之上被读到。
+                .workbenchCompactSingleCanvasScrollEdges(isEmbedded: isCompactSingleCanvasEmbedded)
+                // 只有旧右下角按钮真的浮在内容之上时才多让一段；紧凑单画布底部三段浮栏由 `.safeAreaInset` 让位。
                 .contentMargins(
                     .bottom,
                     bottomContentMargin
-                        + (hasBottomTabBar || fabClearance > 0 ? 0 : WorkspaceSessionFabMetrics.contentBottomAllowance),
+                        + (showsFloatingNewSessionFab && fabClearance == 0 ? WorkspaceSessionFabMetrics.contentBottomAllowance : 0),
                     for: .scrollContent
                 )
                 .scrollDismissesKeyboard(.interactively)
@@ -618,7 +399,7 @@ struct SessionListView: View {
                         dismissSessionSearchKeyboard()
                     }
                 )
-                .focusable()
+                .focusable(!externalRenderCovered)
                 .focused($hasListKeyboardFocus)
                 .onKeyPress(keys: [.upArrow, .downArrow, .return]) { keyPress in
                     handleListKeyPress(keyPress)
@@ -648,19 +429,33 @@ struct SessionListView: View {
             measuredContentWidth = newWidth
         }
         .padding(.bottom, fabClearance)
-        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // 与工作区页共用浮层边距；bottomContentMargin 仅给可滚动内容留位。
+        .background(
+            tokens.workbenchCanvasBackground.ignoresSafeArea(
+                edges: isCompactSingleCanvasEmbedded ? .bottom : .all
+            )
+        )
+        .background {
+            if isCompactSingleCanvasEmbedded, let bridge = compactSingleCanvasBridge {
+                CompactSessionListBridgeSyncView(
+                    bridge: bridge,
+                    selectedStatus: $selectedStatus,
+                    selectedWorkspaceID: $selectedWorkspaceID,
+                    onRefreshRequested: triggerLibraryRefresh
+                )
+            }
+        }
+        // 与工作区页共用浮层边距；紧凑单画布由底部三段浮栏统一提供新建入口。
         .overlay(alignment: .bottomTrailing) {
-            if showsSessionChrome && !hasBottomTabBar {
+            if showsFloatingNewSessionFab {
                 newSessionFab(tokens: tokens)
                     .padding(fabInsets)
             }
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(usesSingleRowHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(hidesNavigationBar ? .hidden : .automatic, for: .navigationBar)
         // iPhone 常规字号合为单行悬浮栏（搜索胶囊 + 新建），与工作区页、详情页同高对齐；
-        // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
+        // 方案 B 紧凑单画布彻底移除旧顶部搜索条；其余紧凑/大字号场景保留独立搜索行。
         .safeAreaInset(edge: .top, spacing: 0) {
             if usesPhoneSingleRowHeader {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
@@ -671,7 +466,7 @@ struct SessionListView: View {
                 ) == .liquidGlass
                 sessionSingleRowHeader(tokens: tokens)
                     .background(usesLiquidGlassInset ? Color.clear : tokens.workbenchCanvasBackground)
-            } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField {
+            } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField && !isCompactSingleCanvasEmbedded && !usesWideUnifiedHeader {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
                     reduceTransparency: reduceTransparency,
@@ -690,7 +485,7 @@ struct SessionListView: View {
             sessionListCenteredLoading(state: presentationState)
         }
         .toolbar {
-            if !usesSingleRowHeader {
+            if !hidesNavigationBar {
                 if showsToolbarSearchField {
                     if #available(iOS 26.0, *) {
                         ToolbarItem(placement: .topBarLeading) {
@@ -720,6 +515,17 @@ struct SessionListView: View {
                 }
             }
         }
+        .onChange(of: directoryKey) { previousKey, _ in
+            workspacePages.deactivate(previousKey)
+        }
+        .task(id: workspacePages.selectionID(for: directoryKey, in: sessionStore)) {
+            await workspacePages.select(directoryKey, in: sessionStore)
+        }
+        .task(id: directoryKey.map { _ in sessionStore.availableRuntimeProviders }) {
+            if let directoryKey {
+                await workspacePages.reconcile(directoryKey, in: sessionStore)
+            }
+        }
         .task(id: SessionListRefreshTaskID(hostScope: appStore.activeHostScope, hasNoConfiguredHost: appStore.hasNoConfiguredHost)) {
             guard !appStore.hasNoConfiguredHost else { return }
             // 切 Tab 回来也会触发；索引在轮询间隔内刷新过就不再重拉。Host 切换会清空
@@ -732,23 +538,42 @@ struct SessionListView: View {
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
+                let isEffectivelyVisible = !externalRenderCovered
                 sessionStore.updateNativeHarnessDirectoryVisibility(
-                    isListVisible: true,
-                    isForeground: scenePhase == .active
+                    isListVisible: isEffectivelyVisible,
+                    isForeground: isEffectivelyVisible && scenePhase == .active
                 )
             }
         }
         .onDisappear {
+            workspacePages.deactivate(directoryKey)
             nativeDirectoryVisibility.isVisible = false
             sessionStore.updateNativeHarnessDirectoryVisibility(
                 isListVisible: false,
                 isForeground: false
             )
         }
+        .onChange(of: externalRenderCovered) { _, isCovered in
+            if isCovered {
+                // 方案 B 紧凑单画布的搜索框位于外层共享底栏：在单项目态切换「仅当前项目 / 全部项目」
+                // 会切换全库层遮盖态，此时不能主动收起共享底栏键盘。
+                if !isCompactSingleCanvasEmbedded {
+                    dismissSessionSearchKeyboard()
+                }
+                sessionStore.updateNativeHarnessDirectoryVisibility(
+                    isListVisible: false,
+                    isForeground: false
+                )
+            } else if !appStore.hasNoConfiguredHost && nativeDirectoryVisibility.isVisible {
+                sessionStore.updateNativeHarnessDirectoryVisibility(
+                    isListVisible: true,
+                    isForeground: scenePhase == .active
+                )
+            }
+        }
         .onChange(of: allSessionsRequestID, initial: true) { _, requestID in
             guard requestID != nil else { return }
-            selectedWorkspaceID = "all"
-            selectedStatus = .all
+            clearLibraryFilters()
             sessionStore.sessionSearchQuery = ""
             // 请求只消费一次；宽屏返回列表重建时，不能再次清除用户后续设置的筛选。
             allSessionsRequestID = nil
@@ -757,7 +582,7 @@ struct SessionListView: View {
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
-                let isListVisible = nativeDirectoryVisibility.isVisible
+                let isListVisible = nativeDirectoryVisibility.isVisible && !externalRenderCovered
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: isListVisible,
                     isForeground: isListVisible && phase == .active
@@ -771,7 +596,7 @@ struct SessionListView: View {
                     isForeground: false
                 )
                 sessionStore.stopNativeHarnessDirectory()
-            } else if nativeDirectoryVisibility.isVisible {
+            } else if nativeDirectoryVisibility.isVisible && !externalRenderCovered {
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: true,
                     isForeground: scenePhase == .active
@@ -780,6 +605,41 @@ struct SessionListView: View {
         }
         .onChange(of: projection.lifecycleRevision) { _, _ in
             synchronizeLifecycle(lifecycleInput)
+        }
+        // 页面常驻时在最早到期的失败会话跨过 12h 边界后安排一次单次刷新，准时将其移出「待你处理」。
+        .task(id: projection.nextAttentionExpiry) {
+            guard let expiry = projection.nextAttentionExpiry else { return }
+            while !Task.isCancelled {
+                let remaining = expiry.timeIntervalSince(sessionStore.sessionListNow()) + 1
+                if remaining <= 0 { break }
+                do {
+                    try await Task.sleep(for: .seconds(remaining))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            lifecycleCoordinator.bumpAttentionExpiryTick()
+        }
+    }
+
+    private func wideUnifiedHeader(
+        context: WideSessionListContext,
+        visibleCount: Int,
+        tokens: ThemeTokens
+    ) -> some View {
+        WideSessionListHeaderBar(
+            context: context,
+            visibleCount: visibleCount,
+            searchQuery: $sessionStore.sessionSearchQuery,
+            tokens: tokens,
+            newSessionPresentationNamespace: newSessionPresentationNamespace,
+            onClearSearch: { sessionStore.sessionSearchQuery = "" },
+            onSubmitSearch: { dismissSessionSearchKeyboard() },
+            onNewSession: { source in presentNewSession(source: source) }
+        ) {
+            filterMenu(tokens: tokens, placement: .besideSearch)
+                .simultaneousGesture(TapGesture().onEnded { dismissSessionSearchKeyboard() })
         }
     }
 
@@ -801,7 +661,11 @@ struct SessionListView: View {
             }
         }
         .padding(.horizontal, SessionListTopChromeLayout.phoneHeaderHorizontalPadding)
-        .frame(height: SessionListTopChromeLayout.phoneHeaderHeight)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 6 : 0)
+        .frame(
+            minHeight: SessionListTopChromeLayout.phoneHeaderHeight,
+            maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : SessionListTopChromeLayout.phoneHeaderHeight
+        )
     }
 
     @ViewBuilder
@@ -1021,11 +885,46 @@ struct SessionListView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private var wideDirectoryKey: WorkspaceMergedPresentationKey? {
+        guard let wideContext, !wideContext.isAllWorkspaces, !appStore.hasNoConfiguredHost,
+              !sessionStore.isSessionSearchActive,
+              WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore) else { return nil }
+#if DEBUG
+        guard !sessionStore.isDebugWorkbenchUISeedActive else { return nil }
+#endif
+        return wideContext.directoryKey(hostScope: appStore.activeHostScope)
+    }
+
+    func selectWorkspaceFilter(_ id: String) {
+        if let wideContext {
+            wideContext.onSelectWorkspace(id)
+        } else {
+            selectedWorkspaceID = id
+        }
+    }
+
+    private var effectiveSelectedWorkspaceID: String {
+        if let wideContext {
+            return wideContext.selectedWorkspaceID
+        }
+        return overridesAllWorkspacesForSearch ? "all" : selectedWorkspaceID
+    }
+
+    private var effectiveSelectedStatus: SessionLibraryStatusFilter {
+        overridesAllWorkspacesForSearch ? .all : selectedStatus
+    }
+
+    private var effectiveRuntimeFilter: WorkspaceSessionBrowseScope {
+        wideContext?.browseScope.wrappedValue ?? .all
+    }
+
     private func resolvedProjection(now: Date) -> SessionListProjectionSnapshot {
         projectionCache.snapshot(
             sessionStore: sessionStore,
-            selectedWorkspaceID: selectedWorkspaceID,
-            selectedStatus: selectedStatus,
+            selectedWorkspaceID: effectiveSelectedWorkspaceID,
+            selectedStatus: effectiveSelectedStatus,
+            runtimeFilter: effectiveRuntimeFilter,
+            directoryRuntimes: wideContext?.directoryRuntimes,
             usesWideIPadRow: usesWideIPadRow,
             visibleSessionID: visibleSessionID,
             coordinatorMembership: lifecycleCoordinator.hasObservedInput ? lifecycleCoordinator.membership : nil,
@@ -1080,15 +979,18 @@ struct SessionListView: View {
             hasVisibleSessions: hasVisibleSessions,
             // sidebarProjects 只包含 rememberWorkspace 记录的已打开目录，不包含后端候选项目。
             hasOpenedWorkspace: !sessionStore.sidebarProjects.isEmpty,
-            isLoading: sessionStore.isLoading,
+            isLoading: sessionStore.isLoading || (wideDirectoryKey.map { workspacePages.status(for: $0).isBusy } ?? false),
             isSearching: sessionStore.isSessionSearchActive && sessionStore.isSearchingRemoteSessionResults,
-            isFiltering: sessionStore.isSessionSearchActive || selectedWorkspaceID != "all" || selectedStatus != .all,
+            isFiltering: sessionStore.isSessionSearchActive
+                || effectiveSelectedWorkspaceID != "all"
+                || effectiveSelectedStatus != .all
+                || !effectiveRuntimeFilter.isAll,
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             errorMessage: sessionStore.userFacingErrorMessage,
             connectionStatus: appStore.connectionStatus,
             hasLoadedWorkspaceCatalog: sessionStore.loadedWorkspaceCatalogScope == appStore.activeHostScope,
             isEstablishingConnection: sessionStore.isEstablishingConnection,
-            awaitsInitialSessionLibrary: selectedWorkspaceID == "all"
+            awaitsInitialSessionLibrary: effectiveSelectedWorkspaceID == "all"
                 && !skipsInitialLibraryGate
                 && !sessionStore.recentWorkspaces.isEmpty
                 && !sessionStore.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID)
@@ -1277,8 +1179,138 @@ struct SessionListView: View {
         guard !appStore.hasNoConfiguredHost else { return }
         Task {
             await appStore.preflightConnection()
-            await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-            await sessionStore.refreshSessionLibraryIndex(authoritative: true)
+            await performLibraryRefresh()
+        }
+    }
+
+    @ViewBuilder
+    private func sessionListItems(
+        presentationState: SessionListPresentationState,
+        familyPartition: SessionListFamilyPartition,
+        tokens: ThemeTokens,
+        projectLabels: [String: String],
+        disambiguationSubtitles: [SessionID: String],
+        isEmbeddedCompactScroll: Bool
+    ) -> some View {
+        if hasActiveFilters {
+            let chip = activeFilterChip(tokens: tokens)
+                .sessionListReadingWidth()
+            if isEmbeddedCompactScroll {
+                chip
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
+            } else {
+                chip
+                    .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+        }
+
+        if presentationState == .content {
+            if !familyPartition.attention.isEmpty {
+                sessionSection(
+                    title: L10n.text("ui.needs_you"),
+                    families: familyPartition.attention,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
+
+            if !familyPartition.active.isEmpty {
+                sessionSection(
+                    title: L10n.text("ui.in_progress"),
+                    families: familyPartition.active,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
+
+            if !familyPartition.pinned.isEmpty {
+                sessionSection(
+                    title: L10n.text("ui.pinned"),
+                    families: familyPartition.pinned,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
+
+            ForEach(familyPartition.historyGroups) { group in
+                sessionSection(
+                    title: dateBucketTitle(group.bucket),
+                    families: group.families,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
+        } else if !presentationState.showsCenteredLoading {
+            let unavailable = sessionListUnavailableContent(state: presentationState, tokens: tokens)
+                .frame(maxWidth: .infinity)
+            if isEmbeddedCompactScroll {
+                unavailable
+                    .padding(.horizontal, 20)
+            } else {
+                unavailable
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+        }
+
+        if sessionStore.isSessionSearchActive, let notice = sessionStore.remoteSessionSearchNotice {
+            let noticeView = Text(notice)
+                .font(.caption)
+                .foregroundStyle(tokens.secondaryText)
+                .accessibilityIdentifier("sessions.search.partialFailure")
+            if isEmbeddedCompactScroll {
+                noticeView
+                    .padding(.horizontal, 20)
+            } else {
+                noticeView
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+        }
+
+        // Gateway 过滤后当前页可能没有可见结果但仍给出 nextCursor，入口必须独立于空态展示。
+        if sessionStore.isSessionSearchActive && sessionStore.sessionSearchHasMore {
+            let loadMoreButton = Button {
+                Task { await sessionStore.loadMoreSessionSearchResults() }
+            } label: {
+                HStack(spacing: 8) {
+                    if sessionStore.isLoadingMoreSessionSearchResults {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    Text(sessionStore.isLoadingMoreSessionSearchResults ? L10n.text("ui.searching_continues") : L10n.text("ui.continue_searching"))
+                }
+                .font(themeStore.uiFont(.footnote, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(tokens.secondaryText)
+            .disabled(sessionStore.isLoadingMoreSessionSearchResults)
+            .accessibilityIdentifier("sessions.search.loadMore")
+
+            if isEmbeddedCompactScroll {
+                loadMoreButton
+                    .padding(.horizontal, 20)
+            } else {
+                loadMoreButton
+                    .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
         }
     }
 
@@ -1287,28 +1319,52 @@ struct SessionListView: View {
         title: String,
         families: [SessionFamily],
         tokens: ThemeTokens,
-        projectLabels: [String: String]
+        projectLabels: [String: String],
+        disambiguationSubtitles: [SessionID: String],
+        isEmbeddedCompactScroll: Bool = false
     ) -> some View {
-        Section {
-            sessionRows(
-                families,
-                tokens: tokens,
-                projectLabels: projectLabels
-            )
-        } header: {
-            Text(title)
-                .pageSectionHeaderStyle()
-                .accessibilityAddTraits(.isHeader)
-                .padding(.leading, rowDensity.titleInset(showsRuntime: true))
-                .sessionListReadingWidth()
-                .listRowInsets(
-                    .init(
-                        top: 0,
-                        leading: 20,
-                        bottom: 0,
-                        trailing: 20
-                    )
+        if isEmbeddedCompactScroll {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .pageSectionHeaderStyle()
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.leading, rowDensity.titleInset(showsRuntime: true))
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 4)
+                    .sessionListReadingWidth()
+
+                sessionRows(
+                    families,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: true
                 )
+            }
+        } else {
+            Section {
+                sessionRows(
+                    families,
+                    tokens: tokens,
+                    projectLabels: projectLabels,
+                    disambiguationSubtitles: disambiguationSubtitles,
+                    isEmbeddedCompactScroll: false
+                )
+            } header: {
+                Text(title)
+                    .pageSectionHeaderStyle()
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.leading, rowDensity.titleInset(showsRuntime: true))
+                    .sessionListReadingWidth()
+                    .listRowInsets(
+                        .init(
+                            top: 0,
+                            leading: 20,
+                            bottom: 0,
+                            trailing: 20
+                        )
+                    )
+            }
         }
     }
 
@@ -1316,7 +1372,9 @@ struct SessionListView: View {
     private func sessionRows(
         _ families: [SessionFamily],
         tokens: ThemeTokens,
-        projectLabels: [String: String]
+        projectLabels: [String: String],
+        disambiguationSubtitles: [SessionID: String],
+        isEmbeddedCompactScroll: Bool = false
     ) -> some View {
         let isSearching = sessionStore.isSessionSearchActive
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, previous in
@@ -1330,7 +1388,7 @@ struct SessionListView: View {
             let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
             let isUnread = actionState.isUnread
 
-            Button {
+            let baseRow = Button {
                 dismissSessionSearchKeyboard()
                 keyboardSelectionID = nil
                 select(session)
@@ -1347,9 +1405,11 @@ struct SessionListView: View {
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
                     projectIdentity: showsProject ? projectLabel : nil,
-                    leadingSlot: .runtimeIcon,
-                    // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
+                    disambiguationSubtitle: disambiguationSubtitles[session.id],
+                    leadingSlot: .geometricGlyph,
+                    // iPad 宽列保留普通摘要；窄屏仅在搜索命中或同名消歧时显示第二行。
                     showsSessionPreview: usesWideIPadRow,
+                    currentDate: sessionStore.sessionListNow,
                     memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
@@ -1380,21 +1440,28 @@ struct SessionListView: View {
                 contentInset: rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
             )
             .sessionListReadingWidth()
-            .sessionRowSwipeActions(
-                state: actionState,
-                tokens: tokens,
-                onAction: handleSessionRowAction
-            )
-            .listRowInsets(
-                .init(
-                    top: 0,
-                    leading: 20,
-                    bottom: 0,
-                    trailing: 20
-                )
-            )
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
+
+            if isEmbeddedCompactScroll {
+                baseRow
+                    .padding(.horizontal, 20)
+            } else {
+                baseRow
+                    .sessionRowSwipeActions(
+                        state: actionState,
+                        tokens: tokens,
+                        onAction: handleSessionRowAction
+                    )
+                    .listRowInsets(
+                        .init(
+                            top: 0,
+                            leading: 20,
+                            bottom: 0,
+                            trailing: 20
+                        )
+                    )
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
         }
     }
 
@@ -1410,7 +1477,7 @@ struct SessionListView: View {
 
     private var orderedVisibleSessions: [AgentSession] {
         // 键盘事件发生在 body 求值之外，直接复用页面级投影缓存。
-        let projection = resolvedProjection(now: Date())
+        let projection = resolvedProjection(now: sessionStore.sessionListNow())
         // 方向键顺序与屏幕上的行一致：收起的父会话跳过它的子会话。
         return SessionHierarchy.rows(
             projection.familyPartition.orderedFamilies,
@@ -1457,19 +1524,55 @@ struct SessionListView: View {
     }
 
     private var hasActiveFilters: Bool {
-        selectedWorkspaceID != "all" || selectedStatus != .all
+        if wideContext != nil {
+            return effectiveSelectedStatus != .all
+        }
+        return effectiveSelectedWorkspaceID != "all" || effectiveSelectedStatus != .all
     }
 
     private var activeFilterTitle: String {
         var parts: [String] = []
-        if selectedWorkspaceID != "all",
-           let project = sessionStore.sidebarProjects.first(where: { $0.id == selectedWorkspaceID }) {
+        if effectiveSelectedWorkspaceID != "all",
+           let project = sessionStore.sidebarProjects.first(where: { $0.id == effectiveSelectedWorkspaceID }) {
             parts.append(project.name)
         }
-        if selectedStatus != .all {
-            parts.append(selectedStatus.title)
+        if effectiveSelectedStatus != .all {
+            parts.append(effectiveSelectedStatus.title)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func clearLibraryFilters() {
+        selectedWorkspaceID = "all"
+        selectedStatus = .all
+        if wideContext?.isAllWorkspaces == true {
+            wideContext?.browseScope.wrappedValue = .all
+        }
+        if compactSingleCanvasBridge?.workspaceFilterID != "all" {
+            compactSingleCanvasBridge?.workspaceFilterID = "all"
+        }
+        if compactSingleCanvasBridge?.statusFilterRawValue != SessionLibraryStatusFilter.all.rawValue {
+            compactSingleCanvasBridge?.statusFilterRawValue = SessionLibraryStatusFilter.all.rawValue
+        }
+    }
+
+    private func triggerLibraryRefresh() {
+        guard !appStore.hasNoConfiguredHost else { return }
+        Task {
+            await performLibraryRefresh()
+        }
+    }
+
+    private func performLibraryRefresh() async {
+        guard !appStore.hasNoConfiguredHost else { return }
+        if let directoryKey = wideDirectoryKey {
+            await workspacePages.reload(directoryKey, in: sessionStore)
+            return
+        }
+        // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
+        // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
+        await sessionStore.refreshSelectedProjectSessions(showLoading: false)
+        await sessionStore.refreshSessionLibraryIndex(authoritative: true)
     }
 
     private func activeFilterChip(tokens: ThemeTokens) -> some View {
@@ -1479,8 +1582,7 @@ struct SessionListView: View {
                 .lineLimit(1)
 
             Button {
-                selectedWorkspaceID = "all"
-                selectedStatus = .all
+                clearLibraryFilters()
             } label: {
                 Image(systemName: "xmark")
                     .font(themeStore.uiFont(size: 9, weight: .bold))
@@ -1488,6 +1590,7 @@ struct SessionListView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.text("ui.clear"))
+            .accessibilityIdentifier("sessions.filter.clear")
         }
         .foregroundStyle(tokens.secondaryText)
         .padding(.leading, 10)
@@ -1517,29 +1620,40 @@ struct SessionListView: View {
 
     private func filterMenu(tokens: ThemeTokens, placement: FilterPlacement = .toolbar) -> some View {
         Menu {
-            Button {
-                guard !appStore.hasNoConfiguredHost else { return }
-                Task {
-                    // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
-                    // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
-                    await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-                    await sessionStore.refreshSessionLibraryIndex(authoritative: true)
-                }
-            } label: {
+            Button(action: triggerLibraryRefresh) {
                 Label(L10n.text("ui.refresh_session_library"), systemImage: "arrow.clockwise")
             }
 
+            if let project = wideContext?.selectedProject {
+                Section(project.name) {
+                    if let onOpenGitChanges = wideContext?.onOpenGitChanges {
+                        Button { onOpenGitChanges(project) } label: {
+                            Label(L10n.text("ui.git_changes"), systemImage: "doc.text.magnifyingglass")
+                        }
+                    }
+                    if let onCustomize = wideContext?.onCustomizeWorkspaceIcon {
+                        Button { onCustomize(project) } label: {
+                            Label(L10n.text("ui.workspace_icon"), systemImage: "person.crop.square")
+                        }
+                    }
+                    if let onRemove = wideContext?.onRemoveWorkspace {
+                        Button(role: .destructive) { onRemove(project) } label: {
+                            Label(L10n.text("ui.remove_directory"), systemImage: "xmark.circle")
+                        }
+                    }
+                }
+            }
             Section(L10n.text("ui.workspace")) {
                 Button {
-                    selectedWorkspaceID = "all"
+                    selectWorkspaceFilter("all")
                 } label: {
-                    Label(L10n.text("ui.all_workspaces"), systemImage: selectedWorkspaceID == "all" ? "checkmark" : "folder")
+                    Label(L10n.text("ui.all_workspaces"), systemImage: effectiveSelectedWorkspaceID == "all" ? "checkmark" : "folder")
                 }
                 ForEach(sessionStore.sidebarProjects) { project in
                     Button {
-                        selectedWorkspaceID = project.id
+                        selectWorkspaceFilter(project.id)
                     } label: {
-                        Label(project.name, systemImage: selectedWorkspaceID == project.id ? "checkmark" : "folder")
+                        Label(project.name, systemImage: effectiveSelectedWorkspaceID == project.id ? "checkmark" : "folder")
                     }
                 }
             }
@@ -1610,256 +1724,6 @@ struct SessionListView: View {
 private struct SessionListRefreshTaskID: Equatable {
     let hostScope: HostScope
     let hasNoConfiguredHost: Bool
-}
-
-private enum SessionReviewScope: String, CaseIterable, Identifiable {
-    case uncommittedChanges
-    case baseBranch
-    case commit
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .uncommittedChanges: return L10n.text("ui.changes_not_committed")
-        case .baseBranch: return L10n.text("ui.relative_base_branch")
-        case .commit: return L10n.text("ui.specify_submission")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .uncommittedChanges: return "pencil.and.list.clipboard"
-        case .baseBranch: return "arrow.triangle.branch"
-        case .commit: return "point.topleft.down.to.point.bottomright.curvepath"
-        }
-    }
-}
-
-struct SessionReviewSheet: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
-
-    let session: AgentSession
-    let hostScope: HostScope
-    @State private var scope: SessionReviewScope = .uncommittedChanges
-    @State private var baseBranch = ""
-    @State private var commitSHA = ""
-    @State private var isSubmitting = false
-    @State private var submissionError: String?
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-
-        NavigationStack {
-            Form {
-                Section(L10n.text("ui.review_goals")) {
-                    Picker(L10n.text("ui.target_type"), selection: $scope) {
-                        ForEach(SessionReviewScope.allCases) { option in
-                            Label(option.title, systemImage: option.systemImage)
-                                .tag(option)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                }
-
-                switch scope {
-                case .uncommittedChanges:
-                    Section {
-                        Label(L10n.text("ui.review_all_uncommitted_changes_in_the_current_workspace"), systemImage: "info.circle")
-                            .foregroundStyle(tokens.secondaryText)
-                    }
-                case .baseBranch:
-                    Section {
-                        TextField(L10n.text("ui.for_example_main"), text: $baseBranch)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .onSubmit(submit)
-                            .accessibilityIdentifier("sessions.review.baseBranch")
-                    } header: {
-                        Text(L10n.text("ui.base_branch"))
-                    } footer: {
-                        Text(normalizedBaseBranch.isEmpty ? L10n.text("ui.please_enter_a_non_empty_branch_name") : L10n.format("ui.the_current_branch_will_be_reviewed_for_differences", normalizedBaseBranch))
-                            .foregroundStyle(normalizedBaseBranch.isEmpty ? tokens.warning : tokens.tertiaryText)
-                    }
-                case .commit:
-                    Section {
-                        TextField(L10n.text("ui.commit_sha"), text: $commitSHA)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .onSubmit(submit)
-                            .accessibilityIdentifier("sessions.review.commit")
-                    } header: {
-                        Text(L10n.text("ui.submit"))
-                    } footer: {
-                        Text(normalizedCommitSHA.isEmpty ? L10n.text("ui.please_enter_a_non_empty_commit_sha") : L10n.format("ui.only_submission_value_will_be_reviewed", normalizedCommitSHA))
-                            .foregroundStyle(normalizedCommitSHA.isEmpty ? tokens.warning : tokens.tertiaryText)
-                    }
-                }
-
-                Section {
-                    Label(L10n.text("ui.review_is_always_executed_within_the_current_session"), systemImage: "lock.shield")
-                        .foregroundStyle(tokens.tertiaryText)
-                }
-
-                if let submissionError {
-                    Section {
-                        Label(submissionError, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(tokens.warning)
-                    }
-                }
-            }
-            .font(themeStore.uiFont(.body))
-            .scrollContentBackground(.hidden)
-            .background(tokens.background)
-            .navigationTitle(L10n.text("ui.start_code_review"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("ui.cancel")) { dismiss() }
-                        .disabled(isSubmitting)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(action: submit) {
-                        if isSubmitting {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text(L10n.text("ui.start"))
-                        }
-                    }
-                    .disabled(isSubmitting || session.isRunning || normalizedTarget == nil)
-                    .accessibilityIdentifier("sessions.review.submit")
-                }
-            }
-        }
-        .tint(tokens.primaryAction)
-        .interactiveDismissDisabled(isSubmitting)
-        .presentationDetents([.medium, .large])
-    }
-
-    private var normalizedBaseBranch: String {
-        baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var normalizedCommitSHA: String {
-        commitSHA.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var normalizedTarget: CodexAppServerReviewTarget? {
-        switch scope {
-        case .uncommittedChanges:
-            return .uncommittedChanges
-        case .baseBranch:
-            guard !normalizedBaseBranch.isEmpty else { return nil }
-            return .baseBranch(normalizedBaseBranch)
-        case .commit:
-            guard !normalizedCommitSHA.isEmpty else { return nil }
-            return .commit(sha: normalizedCommitSHA)
-        }
-    }
-
-    private func submit() {
-        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
-              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-        isSubmitting = true
-        submissionError = nil
-        Task {
-            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
-            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-            isSubmitting = false
-            if didStart {
-                dismiss()
-            } else {
-                submissionError = sessionStore.statusMessage ?? L10n.text("ui.review_failed_to_start_please_try_again_later")
-                // 失败原因已在弹窗内展示，收起顶部同一条提示，关掉弹窗后不再重复出现。
-                sessionStore.dismissOperationFeedback()
-            }
-        }
-    }
-}
-
-struct SessionRenameSheet: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @Environment(\.dismiss) private var dismiss
-
-    let session: AgentSession
-    let hostScope: HostScope
-    @State private var name: String
-    @State private var isSaving = false
-    /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
-    @State private var failure: OperationFeedback?
-
-    init(session: AgentSession, hostScope: HostScope) {
-        self.session = session
-        self.hostScope = hostScope
-        _name = State(initialValue: session.title)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField(L10n.text("ui.enter_name"), text: $name)
-                        .textInputAutocapitalization(.sentences)
-                        .submitLabel(.done)
-                        .onSubmit(save)
-                } header: {
-                    Text(L10n.text("ui.session_name"))
-                } footer: {
-                    if let failure {
-                        OperationFailureFootnote(feedback: failure)
-                    }
-                }
-            }
-            .onChange(of: name) { _, _ in
-                failure = nil
-            }
-            .navigationTitle(L10n.text("ui.rename_session"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("ui.cancel")) { dismiss() }
-                        .disabled(isSaving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isSaving ? L10n.text("ui.saving_6644f061") : L10n.text("ui.save"), action: save)
-                        .disabled(isSaving || normalizedName.isEmpty || normalizedName == session.title)
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-
-    private var normalizedName: String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func save() {
-        let name = normalizedName
-        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-        isSaving = true
-        Task {
-            let outcome = await sessionStore.renameSessionOutcome(session, name: name, hostScope: hostScope)
-            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
-            isSaving = false
-            switch outcome {
-            case .renamed:
-                dismiss()
-            case .cancelled:
-                break
-            case .failed(let failure):
-                // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
-                self.failure = failure
-                sessionStore.dismissOperationFeedback(id: failure.id)
-                AccessibilityNotification.Announcement(failure.message).post()
-            }
-        }
-    }
 }
 
 enum SessionListTopChromeLayout {

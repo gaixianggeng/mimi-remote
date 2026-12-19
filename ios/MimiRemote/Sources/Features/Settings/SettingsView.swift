@@ -100,6 +100,8 @@ extension View {
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
@@ -114,11 +116,14 @@ struct SettingsView: View {
     var showsDoneButton = true
     var embedsNavigationStack = true
     var showsDeviceEntry = true
+    var usesTranslucentSheetPresentation = false
     var onOpenDevices: (() -> Void)?
 
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
     @AppStorage(VoiceInputProvider.storageKey) private var voiceInputProviderRawValue = VoiceInputProvider.resolved(rawValue: nil).rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey) private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey) private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @AppStorage(ComposerPermissionMode.defaultStorageKey) private var defaultPermissionModeID = ComposerPermissionMode.defaultMode.rawValue
     @AppStorage(RunningTurnDelivery.defaultStorageKey) private var defaultRunningTurnDeliveryID = RunningTurnDelivery.fallbackDefault.rawValue
     @StateObject private var qrScannerPresentation: ConnectionQRCodeScannerPresentation
@@ -130,6 +135,7 @@ struct SettingsView: View {
         showsDoneButton: Bool = true,
         embedsNavigationStack: Bool = true,
         showsDeviceEntry: Bool = true,
+        usesTranslucentSheetPresentation: Bool = false,
         onOpenDevices: (() -> Void)? = nil,
         navigation: SettingsNavigationState? = nil,
         qrScannerPresentation: ConnectionQRCodeScannerPresentation? = nil,
@@ -139,6 +145,7 @@ struct SettingsView: View {
         self.showsDoneButton = showsDoneButton
         self.embedsNavigationStack = embedsNavigationStack
         self.showsDeviceEntry = showsDeviceEntry
+        self.usesTranslucentSheetPresentation = usesTranslucentSheetPresentation
         self.onOpenDevices = onOpenDevices
         let resolvedNavigation = navigation ?? SettingsNavigationState()
         if opensConnectionForRepair {
@@ -167,6 +174,7 @@ struct SettingsView: View {
             }
         }
         .environment(\.settingsUsesWorkbenchCanvas, !showsDoneButton)
+        .environment(\.settingsUsesTranslucentSheet, usesTranslucentSheetPresentation)
         .environment(\.settingsSheetDismiss, (!isInitialSetup && showsDoneButton) ? { dismiss() } : nil)
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)
     }
@@ -177,8 +185,14 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func settingsContent(tokens: ThemeTokens, resolvedColorScheme: ColorScheme) -> some View {
-        // 顶层“我的”与会话、工作区共用画布；独立设置 sheet 继续保留主题背景。
-        let canvasBackground = showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground
+        // 顶层“我的”与会话、工作区共用画布；半高毛玻璃弹窗在未开启“降低透明度/提高对比度”时透明透出系统玻璃；
+        // 否则回退到不透明主题底色，与 SettingsCanvasBackgroundModifier 保持一致。
+        let usesEffectiveTranslucentSheet = usesTranslucentSheetPresentation
+            && !reduceTransparency
+            && colorSchemeContrast != .increased
+        let canvasBackground = usesEffectiveTranslucentSheet
+            ? Color.clear
+            : (showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground)
 
         Group {
             if isInitialSetup {
@@ -188,10 +202,9 @@ struct SettingsView: View {
                     .frame(maxWidth: 920)
                     .frame(maxWidth: .infinity)
                     .background(canvasBackground.ignoresSafeArea())
-                    // 与「设备」页同一种居中小标题：Tab 标签虽已写着「我的」，页面顶部空着时
-                    // 两个相邻 Tab 一个有标题一个没有，读起来不是一套写法（#575）。
-                    // 独立设置 sheet 带「完成」按钮，标题写「设置」。
-                    .navigationTitle(L10n.text(showsDoneButton ? "ui.settings" : "ui.me"))
+                    .modifier(SettingsTranslucentNavigationContainerModifier(isEnabled: usesEffectiveTranslucentSheet))
+                    // 根页与二级页全程使用同一个原生 inline 导航栏，彻底消除推入二级页的 44pt 往下顿挫。
+                    .navigationTitle(L10n.text((usesTranslucentSheetPresentation || !showsDoneButton) ? "ui.me" : "ui.settings"))
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
@@ -202,12 +215,20 @@ struct SettingsView: View {
         }
         .toolbar {
             if !isInitialSetup && showsDoneButton {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.text("ui.complete")) {
-                        dismiss()
+                if usesTranslucentSheetPresentation {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton {
+                            dismiss()
+                        }
                     }
-                    .accessibilityLabel(L10n.text("ui.close_settings"))
-                    .accessibilityIdentifier("settings.close")
+                } else {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("ui.complete")) {
+                            dismiss()
+                        }
+                        .accessibilityLabel(L10n.text("ui.close_settings"))
+                        .accessibilityIdentifier("settings.close")
+                    }
                 }
             }
         }
@@ -250,132 +271,142 @@ struct SettingsView: View {
                     && sessionStore.isRefreshingUsage(runtimeProvider: "agy")
             )
 
+        let hasCommunityContact = CommunityContact.bundled != nil
+        let orderedSections = usesTranslucentSheetPresentation
+            ? SettingsMeSection.orderedSections.filter { $0 != .remainingQuota }
+            : SettingsMeSection.orderedSections
+
         return Form {
-            Section {
-                AccountTokenUsageCard(
-                    codexDisplay: codexUsage,
-                    claudeDisplay: claudeUsage,
-                    includesCodex: includesCodex,
-                    includesClaude: sessionStore.hasClaudeRuntimeChannel,
-                    agyDisplay: agyUsage,
-                    includesAgy: sessionStore.hasAgyRuntimeChannel,
-                    isRefreshing: isRefreshingQuota,
-                    onRefresh: refreshAccountUsage
-                )
-                // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
-                .listRowInsets(EdgeInsets())
-                .accessibilityIdentifier("settings.tokenUsage")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.token_usage"), showsDivider: false) {
-                    AccountUsageRefreshButton(
-                        isRefreshing: isRefreshingQuota,
-                        onRefresh: refreshAccountUsage
-                    )
-                }
-            }
-            .settingsGroupRowStyle()
-
-            Section {
-                NavigationLink(value: SettingsDestination.appearance) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.personalization"),
-                        value: themeStore.mode.title,
-                        systemImage: "circle.lefthalf.filled",
-                        symbolPointSize: 16
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.appearance")
-
-                NavigationLink(value: SettingsDestination.language) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.language"),
-                        value: languageSettingsSummary,
-                        systemImage: "globe"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.language")
-
-                // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
-                NavigationLink(value: SettingsDestination.defaultPermissions) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.default_permissions"),
-                        value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
-                        systemImage: "lock.shield"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.defaultPermissions")
-
-                // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
-                // 就地切换比推一整页合适，和「优先使用」那行同一套写法。
-                // 选中项的说明不上屏：带着说明，胶囊在 iPhone 上排不进标题那一行，
-                // 整行变成标题、说明、胶囊三行（#538）。说明交给旁白读。
-                SettingsChoiceRow(
-                    title: L10n.text("ui.default_send_method"),
-                    systemImage: "paperplane",
-                    options: RunningTurnDelivery.allCases,
-                    selection: Binding(
-                        get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
-                        set: { defaultRunningTurnDeliveryID = $0.rawValue }
-                    )
-                )
-                .settingsRow()
-                .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
-                .accessibilityIdentifier("settings.defaultSendMethod")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.my_preferences"))
-            }
-            .settingsGroupRowStyle()
-
-            if CommunityContact.bundled != nil {
+            if usesTranslucentSheetPresentation {
                 Section {
-                    NavigationLink(value: SettingsDestination.community) {
-                        SettingsValueLabel(
-                            title: L10n.text("ui.join_user_group"),
-                            systemImage: "person.2"
-                        )
-                    }
-                    .settingsStandardListRow()
-                    .accessibilityIdentifier("settings.community")
+                    CompactMeHeroCard(
+                        isUnpaired: appStore.hasNoConfiguredHost,
+                        deviceName: settingsDeviceCardName,
+                        statusSummary: compactHeroStatusSummary,
+                        statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
+                        hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
+                        codexDisplay: codexUsage,
+                        claudeDisplay: claudeUsage,
+                        includesCodex: includesCodex,
+                        includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                        agyDisplay: agyUsage,
+                        includesAgy: sessionStore.hasAgyRuntimeChannel,
+                        isRefreshingQuota: isRefreshingQuota,
+                        onOpenDevices: openDevices,
+                        onRefreshQuota: refreshAccountUsage
+                    )
+                    .listRowInsets(
+                        appStore.hasNoConfiguredHost
+                            ? EdgeInsets(
+                                top: 0,
+                                leading: SettingsLayoutMetrics.rowHorizontalInset,
+                                bottom: 0,
+                                trailing: SettingsLayoutMetrics.rowHorizontalInset
+                            )
+                            : EdgeInsets()
+                    )
                 } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.feedback_and_community"))
+                    SettingsGroupHeader(title: nil, showsDivider: false)
+                }
+                .settingsGroupRowStyle()
+            } else if showsDeviceEntry {
+                Section {
+                    if appStore.hasNoConfiguredHost {
+                        NavigationLink(value: SettingsDestination.connection) {
+                            SettingsValueLabel(
+                                title: L10n.text("ui.connect_computer"),
+                                value: L10n.text("ui.not_connected"),
+                                systemImage: "desktopcomputer",
+                                iconTint: tokens.warning
+                            )
+                        }
+                        .settingsStandardListRow()
+                        .accessibilityIdentifier("settings.deviceCard.unpaired")
+                    } else {
+                        Button {
+                            openDevices()
+                        } label: {
+                            SettingsConnectionCard(
+                                deviceName: settingsDeviceCardName,
+                                status: compactConnectionStatusText,
+                                savedDeviceCount: max(appStore.connectionProfiles.count, 1),
+                                statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
+                                warningText: connectionWarningText,
+                                hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.deviceCard")
+                    }
+                } header: {
+                    SettingsGroupHeader(title: L10n.text("ui.devices"), showsDivider: false)
                 }
                 .settingsGroupRowStyle()
             }
 
-            Section {
-                NavigationLink(value: SettingsDestination.diagnostics) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.diagnostics")
+            ForEach(orderedSections, id: \.self) { section in
+                switch section {
+                case .remainingQuota:
+                    Section {
+                        AccountTokenUsageCard(
+                            codexDisplay: codexUsage,
+                            claudeDisplay: claudeUsage,
+                            includesCodex: includesCodex,
+                            includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                            agyDisplay: agyUsage,
+                            includesAgy: sessionStore.hasAgyRuntimeChannel,
+                            isRefreshing: isRefreshingQuota,
+                            onRefresh: refreshAccountUsage
+                        )
+                        // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.tokenUsage")
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey), showsDivider: showsDeviceEntry) {
+                            HStack(alignment: .center, spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
+                                if let computerName = quotaComputerDisplayName {
+                                    Text(computerName)
+                                        .settingsCaptionStyle()
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .accessibilityIdentifier("settings.tokenUsage.computerName")
+                                }
+                                AccountUsageRefreshButton(
+                                    isRefreshing: isRefreshingQuota,
+                                    onRefresh: refreshAccountUsage
+                                )
+                                .layoutPriority(1)
+                            }
+                        }
+                    }
+                    .settingsGroupRowStyle()
 
-                NavigationLink(value: SettingsDestination.advanced) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.advanced_and_development"),
-                        systemImage: "hammer"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.advancedDevelopment")
+                case .sessionPreferences:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    } footer: {
+                        Text(L10n.text("ui.session_preferences_footer"))
+                            .settingsSectionFooterStyle()
+                            .accessibilityIdentifier("settings.sessionPreferences.footer")
+                    }
+                    .settingsGroupRowStyle()
 
-                NavigationLink(value: SettingsDestination.about) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.about_and_legal"),
-                        systemImage: "info.circle"
-                    )
+                case .appPreferences, .more:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    }
+                    .settingsGroupRowStyle()
                 }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.aboutLegal")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.more"))
             }
-            .settingsGroupRowStyle()
         }
         // 与 themedSettingsForm 同一套：画布自绘、标题不转大写；每个分组接
         // settingsGroupRowStyle()，和「设备」及各设置详情页一样每组一张卡片。
@@ -384,40 +415,179 @@ struct SettingsView: View {
         .textCase(nil)
         .scrollContentBackground(.hidden)
         .background(canvasBackground.ignoresSafeArea())
-        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方。
         .contentMargins(
-            .bottom,
-            hasCompactTabBar ? bottomChromeClearance : WorkbenchPageLayout.regularPadding,
+            .top,
+            usesTranslucentSheetPresentation ? 2 : nil,
             for: .scrollContent
         )
-        .task(id: "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)") {
-            // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
-            guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
-                return
+        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方；半高弹窗无底栏，保留常规边距。
+        .contentMargins(
+            .bottom,
+            (hasCompactTabBar && !usesTranslucentSheetPresentation)
+                ? bottomChromeClearance
+                : WorkbenchPageLayout.regularPadding,
+            for: .scrollContent
+        )
+        .task(id: settingsRefreshTaskID) {
+            await refreshSettingsOnAppear()
+        }
+    }
+
+    private var compactHeroStatusSummary: CompactMeHeroStatusSummary {
+        CompactMeHeroStatusSummary.resolve(sessionStore: sessionStore, probeDetail: activeProfileSucceededProbeDetail)
+    }
+
+    private var activeProfileSucceededProbeDetail: String? {
+        guard navigation.connectionDraft.routeProbeProfileID == appStore.activeConnectionProfileID else {
+            return nil
+        }
+        if appStore.isTailcatExperimentModeEnabled {
+            guard let probe = navigation.connectionDraft.tailcatRouteProbe,
+                  probe.succeeded,
+                  probe.requestSucceeded != false else {
+                return nil
             }
-            let preflightSucceeded = await appStore.preflightConnection()
-            let hasConnectedStatus: Bool
-            if case .connected = appStore.connectionStatus {
-                hasConnectedStatus = true
-            } else {
-                hasConnectedStatus = false
+            return ConnectionRouteFormatting.inlineProbeDetail(probe)
+        }
+        guard let probe = navigation.connectionDraft.fallbackRouteProbe,
+              probe.succeeded else {
+            return nil
+        }
+        return ConnectionRouteFormatting.inlineProbeDetail(probe)
+    }
+
+    private var settingsRefreshTaskID: String {
+        "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)"
+    }
+
+    private func refreshSettingsOnAppear() async {
+        // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
+        guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
+            return
+        }
+        let preflightSucceeded = await appStore.preflightConnection()
+        let hasConnectedStatus: Bool
+        if case .connected = appStore.connectionStatus {
+            hasConnectedStatus = true
+        } else {
+            hasConnectedStatus = false
+        }
+        guard (preflightSucceeded || hasConnectedStatus), appStore.isConfigured else {
+            return
+        }
+        // 完整连接测速可能持续数秒。账号概览与它并行刷新，Token 活动才能及时命中
+        // agentd 的最近快照，不再长时间停留在“刷新后显示”的 idle 状态。
+        async let connectionTest: Bool = appStore.testConnectionOnFirstSettingsAppearanceIfNeeded()
+        async let accountOverview: Void = sessionStore.refreshSettingsAccountOverview()
+        _ = await (connectionTest, accountOverview)
+        let hasNotLoadedInitialData = sessionStore.projects.isEmpty
+            && sessionStore.statusMessage == nil
+        guard sessionStore.errorMessage != nil || hasNotLoadedInitialData else {
+            return
+        }
+        // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
+        // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
+        _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
+    }
+
+    @ViewBuilder
+    private func meItemRow(_ item: SettingsMeItem) -> some View {
+        switch item {
+        case .quota:
+            EmptyView()
+        case .defaultModels:
+            NavigationLink(value: SettingsDestination.defaultModels) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.assistants_and_default_models"),
+                    value: preferredRuntimeSummary,
+                    systemImage: "cpu"
+                )
             }
-            guard (preflightSucceeded || hasConnectedStatus), appStore.isConfigured else {
-                return
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultModels")
+        case .defaultPermissions:
+            // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
+            NavigationLink(value: SettingsDestination.defaultPermissions) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.default_permissions"),
+                    value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
+                    systemImage: "lock.shield"
+                )
             }
-            // 完整连接测速可能持续数秒。账号概览与它并行刷新，Token 活动才能及时命中
-            // agentd 的最近快照，不再长时间停留在“刷新后显示”的 idle 状态。
-            async let connectionTest: Bool = appStore.testConnectionOnFirstSettingsAppearanceIfNeeded()
-            async let accountOverview: Void = sessionStore.refreshSettingsAccountOverview()
-            _ = await (connectionTest, accountOverview)
-            let hasNotLoadedInitialData = sessionStore.projects.isEmpty
-                && sessionStore.statusMessage == nil
-            guard sessionStore.errorMessage != nil || hasNotLoadedInitialData else {
-                return
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultPermissions")
+        case .defaultSendMethod:
+            // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
+            // 就地切换比推一整页合适；含义解释统一放到分组 footer，行内保持单行轻胶囊（#538）。
+            SettingsChoiceRow(
+                title: L10n.text("ui.send_while_running"),
+                systemImage: "paperplane",
+                options: RunningTurnDelivery.allCases,
+                selection: Binding(
+                    get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
+                    set: { defaultRunningTurnDeliveryID = $0.rawValue }
+                )
+            )
+            .settingsRow()
+            .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
+            .accessibilityIdentifier("settings.defaultSendMethod")
+        case .appearance:
+            NavigationLink(value: SettingsDestination.appearance) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.personalization"),
+                    value: themeStore.mode.title,
+                    systemImage: "circle.lefthalf.filled",
+                    symbolPointSize: 16
+                )
             }
-            // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
-            // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
-            _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.appearance")
+        case .language:
+            NavigationLink(value: SettingsDestination.language) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.language_and_voice"),
+                    value: languageSettingsSummary,
+                    systemImage: "globe"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.language")
+        case .diagnostics:
+            NavigationLink(value: SettingsDestination.diagnostics) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.diagnosis_and_support"),
+                    systemImage: "stethoscope"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.diagnostics")
+        case .advanced:
+            NavigationLink(value: SettingsDestination.advanced) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.advanced_and_development"),
+                    systemImage: "hammer"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.advancedDevelopment")
+        case .about:
+            NavigationLink(value: SettingsDestination.about) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.about_and_legal"),
+                    systemImage: "info.circle"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.aboutLegal")
+        case .community:
+            NavigationLink(value: SettingsDestination.community) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.join_user_group"),
+                    systemImage: "person.2"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.community")
         }
     }
 
@@ -434,34 +604,58 @@ struct SettingsView: View {
         _ = await (codexQuota, claudeQuota, agyQuota)
     }
 
+    private var settingsDeviceCardName: String {
+        let trimmed = appStore.activeConnectionProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? L10n.text("ui.current_mac") : trimmed
+    }
+
     private var compactConnectionStatusText: String {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.title
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.network_is_unavailable")
         }
-        if case .connected = appStore.connectionStatus {
-            return L10n.text("ui.connected")
+        if sessionStore.isEstablishingConnection {
+            return L10n.text("ui.connecting")
         }
-        return appStore.connectionStatus.title
+        switch sessionStore.connectionStatusForDisplay {
+        case .connected:
+            return L10n.text("ui.connected")
+        case .failed:
+            return L10n.text("ui.connection_interrupted")
+        case .testing:
+            return L10n.text("ui.connecting")
+        case .idle:
+            return sessionStore.connectionStatusForDisplay.title
+        }
     }
 
     private var connectionWarningText: String? {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.message
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been")
         }
+        if !sessionStore.isEstablishingConnection,
+           case .failed(let message) = sessionStore.connectionStatusForDisplay {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L10n.text("ui.connection_failed") : trimmed
+        }
         return nil
     }
 
-    private func connectionStatusTone(tokens: ThemeTokens) -> Color {
-        if appStore.connectionTermination != nil || sessionStore.isNetworkUnavailable {
+    static func connectionStatusTone(sessionStore: SessionStore, tokens: ThemeTokens) -> Color {
+        if sessionStore.appStore.connectionTermination != nil
+            || sessionStore.connectionTermination != nil
+            || sessionStore.isNetworkUnavailable {
             return tokens.warning
         }
-        switch appStore.connectionStatus {
+        if sessionStore.isEstablishingConnection {
+            return tokens.warning
+        }
+        switch sessionStore.connectionStatusForDisplay {
         case .connected:
             return tokens.success
         case .testing:
@@ -473,9 +667,28 @@ struct SettingsView: View {
         }
     }
 
-    private var currentMacDisplayName: String {
-        appStore.connectionProfileSettingsModel.current?.profile.displayName
-            ?? L10n.text("ui.current_mac")
+    /// 「剩余额度」分组标题右侧仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
+    static func quotaHeaderComputerName(
+        isConfigured: Bool,
+        currentProfileDisplayName: String?
+    ) -> String? {
+        guard isConfigured else { return nil }
+        let trimmed = currentProfileDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var quotaComputerDisplayName: String? {
+        Self.quotaHeaderComputerName(
+            isConfigured: appStore.isConfigured,
+            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.profile.displayName
+        )
+    }
+
+    private var preferredRuntimeSummary: String {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredRuntimeRawValue,
+            enabledRawValue: enabledRuntimesRawValue
+        ).choiceTitle
     }
 
     private var appLanguageSelection: Binding<AppLanguage> {
@@ -506,10 +719,68 @@ struct SettingsView: View {
         if let onOpenDevices {
             onOpenDevices()
         } else {
-            navigation.mePath.append(.connection)
+            navigation.push(.connection, usesDevicePath: false)
         }
     }
 
+}
+
+/// 「我的」页分组与条目归属单一事实源：视图渲染与单元测试共用，避免信息架构重构后发生漂移。
+enum SettingsMeItem: Hashable {
+    case quota
+    case defaultModels
+    case defaultPermissions
+    case defaultSendMethod
+    case appearance
+    case language
+    case diagnostics
+    case advanced
+    case about
+    case community
+}
+
+enum SettingsMeSection: Hashable {
+    case remainingQuota
+    case sessionPreferences
+    case appPreferences
+    case more
+
+    static let orderedSections: [Self] = [
+        .remainingQuota,
+        .sessionPreferences,
+        .appPreferences,
+        .more,
+    ]
+
+    var titleKey: String {
+        switch self {
+        case .remainingQuota:
+            return "ui.remaining_quota"
+        case .sessionPreferences:
+            return "ui.session_preferences"
+        case .appPreferences:
+            return "ui.app_preferences"
+        case .more:
+            return "ui.more"
+        }
+    }
+
+    static func items(in section: Self, hasCommunityContact: Bool) -> [SettingsMeItem] {
+        switch section {
+        case .remainingQuota:
+            return [.quota]
+        case .sessionPreferences:
+            return [.defaultModels, .defaultPermissions, .defaultSendMethod]
+        case .appPreferences:
+            return [.appearance, .language]
+        case .more:
+            var result: [SettingsMeItem] = [.diagnostics, .advanced, .about]
+            if hasCommunityContact {
+                result.append(.community)
+            }
+            return result
+        }
+    }
 }
 
 /// 设置行：图标、标题，行尾可带一个值。
@@ -601,6 +872,19 @@ struct SettingsValueLabel: View {
         dynamicTypeSize.isAccessibilitySize
             ? SettingsLayoutMetrics.accessibilityRowHeight
             : SettingsLayoutMetrics.standardRowHeight
+    }
+}
+
+private struct SettingsTranslucentNavigationContainerModifier: ViewModifier {
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.containerBackground(.clear, for: .navigation)
+        } else {
+            content
+        }
     }
 }
 
@@ -908,6 +1192,7 @@ struct SettingsConnectionCard: View {
     let savedDeviceCount: Int
     let statusTint: Color
     let warningText: String?
+    var hostPlatform: HostPlatformIconKind? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -915,12 +1200,21 @@ struct SettingsConnectionCard: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 20, weight: .regular))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
-                    .frame(width: SettingsLayoutMetrics.iconSlot)
-                    .accessibilityHidden(true)
+                if let hostPlatform {
+                    HostPlatformGlyph(kind: hostPlatform, size: 22)
+                        .frame(
+                            width: SettingsLayoutMetrics.iconSlot,
+                            height: SettingsLayoutMetrics.iconSlot
+                        )
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 20, weight: .regular))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
+                        .frame(width: SettingsLayoutMetrics.iconSlot)
+                        .accessibilityHidden(true)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(deviceName)

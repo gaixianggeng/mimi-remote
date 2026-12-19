@@ -378,6 +378,44 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
         )))
     }
 
+    func testScrollingFreezesAttentionMembershipAndAppliesPendingOnIdle() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = SessionListMembership(
+            attentionIDs: ["waiting-a", "vanishing"],
+            activeIDs: ["running-b"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: initial))
+        coordinator.setUserScrolling(true, latestMembership: initial)
+
+        // 滚动期间：waiting-a 处理完转回运行，running-b 进入待处理，vanishing 被删除。
+        let updated = SessionListMembership(
+            attentionIDs: ["running-b"],
+            activeIDs: ["waiting-a"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: updated))
+
+        // 已消失的 ID 立即移除，但其余会话在滚动停止前不跨区跳动。
+        XCTAssertEqual(
+            coordinator.membership,
+            SessionListMembership(
+                attentionIDs: ["waiting-a"],
+                activeIDs: ["running-b"],
+                historyIDs: ["history-c"]
+            )
+        )
+        XCTAssertEqual(coordinator.pendingMembership, updated)
+
+        coordinator.setUserScrolling(false, latestMembership: updated)
+        XCTAssertEqual(coordinator.membership, updated)
+        XCTAssertNil(coordinator.pendingMembership)
+
+        let previousTick = coordinator.attentionExpiryTick
+        coordinator.bumpAttentionExpiryTick()
+        XCTAssertEqual(coordinator.attentionExpiryTick, previousTick + 1)
+    }
+
     private func observation(
         _ id: SessionID,
         _ phase: SessionLifecyclePhase,

@@ -92,7 +92,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
     let tokens: ThemeTokens
     let availableWidth: CGFloat
     let isMenuDisabled: Bool
+    let draftSession: AgentSession?
     let onBack: () -> Void
+    let onOpenOtherWorkspaceForDraft: (() -> Void)?
     let onMeasuredLayout: ((PhoneSessionFloatingHeaderLayoutSnapshot) -> Void)?
     private let moreMenuContent: MoreMenuContent
 
@@ -103,7 +105,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
         tokens: ThemeTokens,
         availableWidth: CGFloat,
         isMenuDisabled: Bool,
+        draftSession: AgentSession? = nil,
         onBack: @escaping () -> Void,
+        onOpenOtherWorkspaceForDraft: (() -> Void)? = nil,
         onMeasuredLayout: ((PhoneSessionFloatingHeaderLayoutSnapshot) -> Void)? = nil,
         @ViewBuilder moreMenuContent: () -> MoreMenuContent
     ) {
@@ -111,7 +115,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
         self.tokens = tokens
         self.availableWidth = availableWidth
         self.isMenuDisabled = isMenuDisabled
+        self.draftSession = draftSession
         self.onBack = onBack
+        self.onOpenOtherWorkspaceForDraft = onOpenOtherWorkspaceForDraft
         self.onMeasuredLayout = onMeasuredLayout
         self.moreMenuContent = moreMenuContent()
     }
@@ -162,10 +168,20 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
 
             Spacer(minLength: PhoneSessionFloatingCapsuleMetrics.interItemSpacing)
 
-            centerTitleCapsule
-                .background { frameReporter { updateMeasuredCenterFrame($0) } }
-                .frame(maxWidth: centerCapsuleMaxWidth, alignment: .center)
-                .layoutPriority(0)
+            Group {
+                if let draftSession, draftSession.isLocalDraft {
+                    LocalDraftTargetMenuView(
+                        session: draftSession,
+                        style: .floatingCapsule(workspaceIcon: data.workspaceIcon, tokens: tokens),
+                        onOpenOtherWorkspace: onOpenOtherWorkspaceForDraft
+                    )
+                } else {
+                    centerTitleCapsule
+                }
+            }
+            .background { frameReporter { updateMeasuredCenterFrame($0) } }
+            .frame(maxWidth: centerCapsuleMaxWidth, alignment: .center)
+            .layoutPriority(0)
 
             Spacer(minLength: PhoneSessionFloatingCapsuleMetrics.interItemSpacing)
 
@@ -813,8 +829,20 @@ extension UnifiedWorkbenchShell {
         return WorkbenchCommandActions(
             sidebarShortcuts: sidebarShortcuts,
             openJumpPanel: { isSessionJumpPanelPresented = true },
-            openSession: { open(.session($0), source: .sessions, layout: layout) },
-            newSession: { presentSheet(.newSession) },
+            openSession: { id in
+                if !layout.usesCompactNavigation, let session = sessionStore.sessionsByID[id] {
+                    openWideSidebarSession(session, layout: layout)
+                } else {
+                    open(.session(id), source: .sessions, layout: layout)
+                }
+            },
+            newSession: {
+                if !layout.usesCompactNavigation, navigationState.selection == .workspaces {
+                    startNewSessionInWideScope(source: nil)
+                } else {
+                    presentSheet(.newSession)
+                }
+            },
             stopCurrentReply: stopCurrentReply,
             goBack: sessionHistory.canGoBack ? { stepSessionHistory(back: true, layout: layout) } : nil,
             goForward: sessionHistory.canGoForward ? { stepSessionHistory(back: false, layout: layout) } : nil
@@ -905,8 +933,8 @@ extension UnifiedWorkbenchShell {
         if restorationRoute != commit.state.route {
             restorationRoute = commit.state.route
         }
-        if layout.usesPhoneIntegratedBottomChrome {
-            compactSelectedTabStorage.record(commit.state.compactSelectedTab)
+        if layout.usesCompactNavigation {
+            compactSelectedTabStorage.record(commit.state.compactCanvasMode.compactTab)
         }
 
         switch commit.effect {
@@ -1056,6 +1084,7 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         onBack: @escaping () -> Void,
+        onOpenOtherWorkspaceForDraft: (() -> Void)? = nil,
         @ViewBuilder moreMenuContent: @escaping () -> MoreMenuContent
     ) -> some View {
         // 中间胶囊仅展示工作区图标与单行标题，无秒级定时器；无障碍值改用不依赖冻结秒数的稳定状态与连接摘要，
@@ -1072,7 +1101,9 @@ extension UnifiedWorkbenchShell {
             tokens: tokens,
             availableWidth: layout.containerWidth,
             isMenuDisabled: !canPresentSessionDetail,
+            draftSession: session?.isLocalDraft == true ? session : nil,
             onBack: onBack,
+            onOpenOtherWorkspaceForDraft: onOpenOtherWorkspaceForDraft,
             moreMenuContent: moreMenuContent
         )
     }

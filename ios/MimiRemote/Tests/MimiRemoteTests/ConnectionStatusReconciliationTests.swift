@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -198,6 +199,58 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(draft.isProbingRoute)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
+    }
+
+    func testMissingTailcatEndpointOverridesStaleConnectedStatusAfterWarmUp() throws {
+        let (app, store) = try makeLANDeviceStores()
+        let suite = "TailcatStatusTheme.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let colors = ThemeStore(defaults: defaults).tokens(for: .light)
+        let connected = app.connectionStatus
+        let warmUp = store.beginConnectionWarmUp()
+        app.setTailcatExperimentModeEnabled(true)
+        func summary() -> CompactMeHeroStatusSummary {
+            .resolve(sessionStore: store, probeDetail: "14 ms")
+        }
+        func showsWarningDot() -> Bool {
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: app.hasNoConfiguredHost,
+                connectionStatus: app.connectionStatus,
+                isEstablishingConnection: store.isEstablishingConnection,
+                isNetworkUnavailable: store.isNetworkUnavailable,
+                hasConnectionTermination: app.connectionTermination != nil || store.connectionTermination != nil,
+                requiresRePairing: app.requiresRePairing,
+                isMissingTailcatEndpoint: store.isMissingTailcatEndpoint
+            )
+        }
+
+        XCTAssertTrue(store.isMissingTailcatEndpoint)
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+
+        store.endConnectionWarmUp(warmUp)
+        XCTAssertTrue(connected.isConnected)
+        XCTAssertEqual(app.connectionStatus, connected)
+        XCTAssertTrue(showsWarningDot())
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertEqual(summary().text, L10n.text("ui.connection_interrupted"))
+        XCTAssertTrue(summary().isWarning)
+        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.warning)
+        XCTAssertFalse(DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled).status.isConnected)
+
+        app.connectionStatus = .testing
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+
+        app.setTailcatExperimentEndpoint("http://localhost:8787")
+        app.connectionStatus = connected
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+        XCTAssertFalse(summary().isWarning)
+        XCTAssertEqual(summary().text, "\(L10n.text("ui.connected")) · 14 ms")
+        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.success)
     }
 
     func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {
@@ -967,6 +1020,139 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(
             ConnectionRouteFormatting.briefSummary(failed),
             L10n.text("ui.route_probe_failed")
+        )
+    }
+
+    func testConnectionRouteSummaryMergesMethodAndCompactProbeDetail() {
+        let lanTitle = L10n.text("ui.local_network")
+        let builtInTitle = L10n.text("ui.relay_builtin")
+        let mimiTitle = L10n.text("ui.managed_subscription_title")
+
+        // 未探测时仅展示连接方式本身。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(methodTitle: "Tailscale"),
+            "Tailscale"
+        )
+        // 连接中拼接等待文案，不展示过期的探测明细。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                pendingTitle: L10n.text("ui.waiting"),
+                probeDetail: "\(L10n.text("ui.route_path_direct")) 14 ms"
+            ),
+            "Tailscale · \(L10n.text("ui.waiting"))"
+        )
+
+        let directTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .direct,
+            relayRegion: nil,
+            httpMillis: 14,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(directTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_direct")) 14 ms"
+        )
+
+        let relayTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .derp,
+            relayRegion: "sha",
+            httpMillis: 61,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(relayTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_relay")) 61 ms"
+        )
+
+        let lanProbe = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: 12,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(lanProbe)
+            ),
+            "\(lanTitle) · 12 ms"
+        )
+
+        let emptySuccessLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: true
+        )
+        XCTAssertNil(ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN))
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN)
+            ),
+            lanTitle
+        )
+
+        let failedLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: false
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(failedLAN)
+            ),
+            "\(lanTitle) · \(L10n.text("ui.route_probe_failed"))"
+        )
+
+        let tailcatDirect = makeDiagnostic(path: "direct", latencyMillis: 8, requestLatencyMillis: 40)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatDirect)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) 8 ms"
+        )
+
+        let mimiRelay = makeDiagnostic(path: "derp", latencyMillis: 42, derpRegionCode: "sha", requestLatencyMillis: 180)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: mimiTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(mimiRelay)
+            ),
+            "\(mimiTitle) · \(L10n.text("ui.route_path_relay")) 42 ms"
+        )
+
+        let tailcatHTTPFailed = makeDiagnostic(path: "direct", latencyMillis: 8, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatHTTPFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) · \(L10n.text("ui.tailcat_request_failed"))"
+        )
+
+        let tailcatFailed = makeDiagnostic(path: "failed", succeeded: false, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_probe_failed"))"
         )
     }
 

@@ -595,13 +595,37 @@ extension SessionStore {
         )
     }
 
+    final class DirectoryPageReset {
+        let id = UUID()
+        private var nextCursor: String?
+        private var hasMore: Bool
+
+        // 相同首屏既不重复通知整个工作台，也不让宽屏再发一次相同的目录请求。
+        // 新旧成员可能相同而下一页已改变，因此仍需核对游标。
+        init?(page: SessionsPage, previous: DirectoryPageReset?, membershipChanged: Bool) {
+            if !membershipChanged, let previous,
+               previous.hasMore == page.hasMore, previous.nextCursor == page.nextCursor {
+                return nil
+            }
+            nextCursor = page.nextCursor
+            hasMore = page.hasMore
+        }
+
+        // 分页器已持有这页结果，只更新下次比较的基准。保持原标识，不重启正在执行的请求。
+        func recordPagerFirstPage(_ page: SessionsPage) {
+            nextCursor = page.nextCursor
+            hasMore = page.hasMore
+        }
+    }
+
+    @discardableResult
     func recordWorkspaceDirectorySessionPage(
         _ items: [AgentSession],
         in workspace: AgentWorkspace,
         runtimeProvider: String,
         replacing: Bool
-    ) {
-        guard isCurrentWorkspaceIdentity(workspace) else { return }
+    ) -> Bool {
+        guard isCurrentWorkspaceIdentity(workspace) else { return false }
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
         if replacing && normalizedRuntime == Self.nativeHarnessRuntimeProvider {
@@ -622,9 +646,9 @@ extension SessionStore {
         // 不并回去就会在下一轮全局发现后被过滤掉。
         let created = workspaceCreatedSessionIDsByKey[key] ?? []
         next[key] = replacing ? pageIDs.union(created) : next[key, default: []].union(pageIDs)
-        if next != workspaceDirectorySessionIDsByKey {
-            workspaceDirectorySessionIDsByKey = next
-        }
+        guard next[key] != workspaceDirectorySessionIDsByKey[key] else { return false }
+        workspaceDirectorySessionIDsByKey = next
+        return true
     }
 
     /// 创建成功时用服务端确认的工作区和 runtime 登记归属。除了并入目录登记，还单独
@@ -885,6 +909,9 @@ extension SessionStore {
     func removeWorkspaceDirectorySessionScopes(workspaceID: String) {
         contextStore.clearHarnessAccess(workspace: workspaceID)
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
+        if sessionLibraryDirectoryResets.keys.contains(where: { $0.workspaceID == workspaceID }) {
+            sessionLibraryDirectoryResets = sessionLibraryDirectoryResets.filter { $0.key.workspaceID != workspaceID }
+        }
         let next = workspaceDirectorySessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
         if next != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = next
@@ -1146,6 +1173,8 @@ extension SessionStore {
             return
         }
         var nextDirectoryIDs = workspaceDirectorySessionIDsByKey
+        var resets = sessionLibraryDirectoryResets
+        var didReset = false
         var nextSessions = sessions
         var nextIndexByID = sessionIndexByID
         var allPreparedSessions: [AgentSession] = []
@@ -1185,6 +1214,13 @@ extension SessionStore {
             nextDirectoryIDs[directoryKey] = replacing
                 ? pageIDs.union(created)
                 : nextDirectoryIDs[directoryKey, default: []].union(pageIDs)
+            if replacing, let reset = DirectoryPageReset(
+                page: entry.page, previous: resets[directoryKey],
+                membershipChanged: nextDirectoryIDs[directoryKey] != workspaceDirectorySessionIDsByKey[directoryKey]
+            ) {
+                resets[directoryKey] = reset
+                didReset = true
+            }
 
             let protectAuthoritative = consistency == .fastIndexed
                 && shouldProtectAuthoritativeWorkspaceSessionFirstPage(
@@ -1224,6 +1260,10 @@ extension SessionStore {
             acceptedEntries.append((entry, normalizedRuntime))
         }
 
+        // 只在实际提交时撤销旧游标。滚动期间延迟的批次和已过期的响应不应提前打断翻页。
+        if didReset {
+            sessionLibraryDirectoryResets = resets
+        }
         if nextDirectoryIDs != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = nextDirectoryIDs
         }
@@ -1382,6 +1422,8 @@ extension SessionStore {
         }
         let lease = try captureProjectsGitHostLease()
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
+        let directoryKey = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
+        let resetID = sessionLibraryDirectoryResets[directoryKey]?.id
         let requestedLimit = max(1, limit)
         let baseContext = WorkspaceSwipeSignpost.rpcContext
         let resolvedMode = baseContext?.mode ?? .single
@@ -1461,6 +1503,7 @@ extension SessionStore {
             try requireCurrentProjectsGitHost(lease)
             // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
             guard isRequestCurrent?() != false,
+                  cursor == nil || sessionLibraryDirectoryResets[directoryKey]?.id == resetID,
                   isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
                 throw CancellationError()
             }
@@ -1484,6 +1527,9 @@ extension SessionStore {
         }
 
         let prepared = sessions(page.sessions, in: workspace).map(sessionPreparedForStorage)
+        if cursor == nil {
+            sessionLibraryDirectoryResets[directoryKey]?.recordPagerFirstPage(page)
+        }
         recordWorkspaceDirectorySessionPage(
             page.sessions,
             in: workspace,
@@ -1503,6 +1549,7 @@ extension SessionStore {
                 // Claude 会话或旧分页；沿用该入口原先的 merge-only 展示语义。
                 preserveAllLoaded: true,
                 restartsFromFirst: restartFromFirst,
+                directoryPageAlreadyRecorded: true,
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {

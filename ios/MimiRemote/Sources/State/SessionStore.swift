@@ -419,6 +419,8 @@ final class SessionStore: ObservableObject {
     var relatedSessionSocketGeneration = 0
     let notificationNavigation = NotificationNavigationOwnership()
     var sessionCreationLoadingLease: SessionSelectionLease?
+    // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
+    @Published var submittingLocalDrafts: Set<HostSessionLease> = []
     var selectionGeneration: UInt64 = 0 {
         didSet {
             clearSessionCreationLoading()
@@ -474,7 +476,15 @@ final class SessionStore: ObservableObject {
         }
     }
     /// 记录按工作区真实目录查询到的会话 ID。默认列表只用这份证据接纳全局发现结果。
-    @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]
+    @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:] {
+        didSet {
+            if workspaceDirectorySessionIDsByKey.isEmpty && !sessionLibraryDirectoryResets.isEmpty {
+                sessionLibraryDirectoryResets = [:]
+            }
+        }
+    }
+    /// 全库或前台刷新用权威首屏覆盖目录时更换。弱索引补充与分页器自身的请求不重启目录任务。
+    @Published var sessionLibraryDirectoryResets: [WorkspaceDirectorySessionScopeKey: DirectoryPageReset] = [:]
     /// 本设备在某个工作区里创建成功的会话 ID。目录页用 `replacing` 整页覆盖时必须并回它们：
     /// 创建时可能有一页更早发出的首屏还在路上，它落地时会把刚登记的新会话冲掉。
     var workspaceCreatedSessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]

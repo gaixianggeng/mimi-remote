@@ -8,8 +8,8 @@ struct NewSessionSheet: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @AppStorage("newSession.lastWorkspaceID") private var lastWorkspaceID = ""
-    @AppStorage("newSession.lastRuntime") private var lastRuntimeID = ""
+    @AppStorage(NewSessionTargetPreferences.lastWorkspaceIDKey) private var lastWorkspaceID = ""
+    @AppStorage(NewSessionTargetPreferences.lastRuntimeIDKey) private var lastRuntimeID = ""
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -21,21 +21,9 @@ struct NewSessionSheet: View {
     @State private var runtimeRetryCount = 0
     @State private var runtimeCheck: (request: RuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
 
-    struct RuntimeCheckRequest: Equatable {
-        let hostScope: HostScope
-        let credentialGeneration: UInt64
-        let canCheck: Bool
-        let retryCount: Int
+    typealias RuntimeCheckRequest = NewSessionRuntimeCheckRequest
 
-        @MainActor
-        init(sessionStore: SessionStore, retryCount: Int) {
-            hostScope = sessionStore.appStore.activeHostScope
-            credentialGeneration = sessionStore.appStore.credentialLifecycleGeneration
-            canCheck = sessionStore.canCheckRuntimeAvailability && !sessionStore.sidebarProjects.isEmpty
-            self.retryCount = retryCount
-        }
-    }
-
+    let initialWorkspace: NewSessionWorkspaceTarget?
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
 
@@ -121,7 +109,11 @@ struct NewSessionSheet: View {
                 }
             }
         }
-        .onAppear {
+        .onChange(of: appStore.activeHostScope, initial: true) { _, host in
+            if let initialWorkspace, initialWorkspace.host != host {
+                dismiss()
+                return
+            }
             synchronizeWorkspaceSelection()
         }
         .task(id: request) {
@@ -162,7 +154,7 @@ struct NewSessionSheet: View {
                 tokens: tokens
             )
 
-            if let project = selectedProject ?? sessionStore.sidebarProjects.first {
+            if !sessionStore.sidebarProjects.isEmpty {
                 Menu {
                     ForEach(sessionStore.sidebarProjects) { candidate in
                         Button {
@@ -178,12 +170,18 @@ struct NewSessionSheet: View {
                         }
                     }
                 } label: {
-                    workspaceSummary(project, tokens: tokens)
+                    if let selectedProject {
+                        workspaceSummary(selectedProject, tokens: tokens)
+                    } else {
+                        Label(L10n.text("ui.select_workspace"), systemImage: "folder")
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(isCreating)
                 .accessibilityLabel(L10n.text("ui.select_workspace"))
-                .accessibilityValue(L10n.format("ui.workspace_selection_accessibility", project.name, compactWorkspacePath(project.path)))
+                .accessibilityValue(selectedProject.map {
+                    L10n.format("ui.workspace_selection_accessibility", $0.name, compactWorkspacePath($0.path))
+                } ?? L10n.text("ui.please_select_the_project_first"))
                 .accessibilityIdentifier("newSession.workspace")
             }
         }
@@ -322,33 +320,16 @@ struct NewSessionSheet: View {
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private static let versionUnsupportedStatuses: Set<String> = [
-        "agy_unsupported",
-        "claude_unsupported",
-    ]
-
     /// 仅当已验证的运行时诊断明确报告未登录状态时才提示「尚未登录」；
     /// 未知原因、探测失败或陈旧配额一律展示通用多助手不可用说明，避免误导用户重新登录。
     static func unavailableRuntimeMessage(
         diagnosticsByProvider: [String: RuntimeChannelDiagnostic],
         enabledRuntimes: Set<WorkspaceSessionRuntimeChoice>
     ) -> String {
-        let orderedChoices = WorkspaceSessionRuntimeChoice.allCases.filter { enabledRuntimes.contains($0) }
-
-        for choice in orderedChoices {
-            guard let diagnostic = diagnosticsByProvider[choice.runtimeProvider] else { continue }
-            guard diagnostic.provider == choice.runtimeProvider else { continue }
-            if diagnostic.status == "signed_out" || diagnostic.status == "\(choice.runtimeProvider)_signed_out" {
-                return L10n.format("ui.new_session_runtime_signed_out_hint", runtimeTitle(for: choice))
-            }
-        }
-        for choice in orderedChoices {
-            guard let diagnostic = diagnosticsByProvider[choice.runtimeProvider] else { continue }
-            if versionUnsupportedStatuses.contains(diagnostic.status) {
-                return diagnostic.localizedMessage
-            }
-        }
-        return L10n.text("ui.runtime_unavailable_hint")
+        LocalDraftRuntimeAvailability.unavailableRuntimeMessage(
+            diagnosticsByProvider: diagnosticsByProvider,
+            enabledRuntimes: enabledRuntimes
+        )
     }
 
     private var unavailableRuntimeMessage: String {
@@ -363,51 +344,30 @@ struct NewSessionSheet: View {
     }
 
     static func runtimeTitle(for choice: WorkspaceSessionRuntimeChoice) -> String {
-        switch choice {
-        case .codex: "Codex"
-        case .claude: "Claude Code"
-        case .agy: "Antigravity"
-        case .deepseek: "DeepSeek Harness"
-        }
+        LocalDraftRuntimeAvailability.runtimeTitle(for: choice)
     }
 
     private func compactWorkspacePath(_ path: String) -> String {
-        let components = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard path.hasPrefix("/"),
-              components.count >= 2,
-              components.first == "Users" else {
-            return path
-        }
-        // 隐去本机用户名既能降低视觉噪音，也避免在远程屏幕共享时反复暴露完整绝对路径。
-        let relativeComponents = components.dropFirst(2)
-        return relativeComponents.isEmpty ? "~" : "~/" + relativeComponents.joined(separator: "/")
+        LocalDraftRuntimeAvailability.compactWorkspacePath(path)
     }
 
     private func workspaceMenuTitle(for project: AgentProject) -> String {
-        let hasDuplicateName = sessionStore.sidebarProjects.filter { $0.name == project.name }.count > 1
-        guard hasDuplicateName else { return project.name }
-
-        let components = project.path.split(separator: "/", omittingEmptySubsequences: true)
-        let parentName = components.dropLast().last.map(String.init) ?? compactWorkspacePath(project.path)
-        return "\(project.name) — \(parentName)"
+        LocalDraftRuntimeAvailability.workspaceMenuTitle(for: project, in: sessionStore.sidebarProjects)
     }
 
     private var selectedProject: AgentProject? {
-        sessionStore.sidebarProjects.first { $0.id == selectedWorkspaceID }
+        if let initialWorkspace, initialWorkspace.host != appStore.activeHostScope { return nil }
+        return sessionStore.sidebarProjects.first { $0.id == selectedWorkspaceID }
     }
 
     private func synchronizeWorkspaceSelection() {
-        let projects = sessionStore.sidebarProjects
-        guard !projects.contains(where: { $0.id == selectedWorkspaceID }) else { return }
-
-        if projects.contains(where: { $0.id == lastWorkspaceID }) {
-            selectedWorkspaceID = lastWorkspaceID
-        } else if let selected = sessionStore.selectedProject,
-                  projects.contains(where: { $0.id == selected.id }) {
-            selectedWorkspaceID = selected.id
-        } else {
-            selectedWorkspaceID = projects.first?.id ?? ""
-        }
+        selectedWorkspaceID = NewSessionWorkspaceTarget.selection(
+            current: selectedWorkspaceID,
+            target: initialWorkspace,
+            last: lastWorkspaceID,
+            active: sessionStore.selectedProject?.id,
+            projects: sessionStore.sidebarProjects.map(\.id)
+        )
     }
 
     private func normalizeRuntimeSelection() {
@@ -446,8 +406,8 @@ struct NewSessionSheet: View {
     }
 
     private var runtimeChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.confirmedAvailable(
-            runtimeProviders: Set(observedRuntimeAvailability.filter(\.value).keys),
+        LocalDraftRuntimeAvailability.confirmedAvailableChoices(
+            observedAvailability: observedRuntimeAvailability,
             enabledRuntimes: enabledRuntimes
         )
     }
@@ -457,8 +417,10 @@ struct NewSessionSheet: View {
     }
 
     private var allEnabledRuntimesObserved: Bool {
-        let observed = observedRuntimeAvailability
-        return enabledRuntimes.allSatisfy { observed[$0.runtimeProvider] != nil }
+        LocalDraftRuntimeAvailability.allEnabledRuntimesObserved(
+            observedAvailability: observedRuntimeAvailability,
+            enabledRuntimes: enabledRuntimes
+        )
     }
 
     private var observedRuntimeAvailability: [String: Bool] {

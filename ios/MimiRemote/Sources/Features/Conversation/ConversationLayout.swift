@@ -15,7 +15,7 @@ enum ConversationMetrics {
     static let bubbleHorizontalPadding: CGFloat = 16
     static let bubbleVerticalPadding: CGFloat = 12
 
-    static let collapsedComposerHeight: CGFloat = 56
+    static let collapsedComposerHeight = CompactBottomDockMetrics.controlSize
     static let composerSpacing: CGFloat = 8
     static let pillHeight: CGFloat = 32
     static let hitTarget: CGFloat = 44

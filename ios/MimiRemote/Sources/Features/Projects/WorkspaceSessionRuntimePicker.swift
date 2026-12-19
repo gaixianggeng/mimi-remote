@@ -486,6 +486,7 @@ struct WorkspaceRuntimePicker: View {
 struct WorkspaceRuntimePopoverPicker: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
 
@@ -531,6 +532,10 @@ struct WorkspaceRuntimePopoverPicker: View {
         let tokens = themeStore.tokens(for: colorScheme)
         let choices = enabledChoices
         let enabledSet = Set(choices)
+        let resolvedTriggerTitle = Self.triggerTitle(
+            for: browseScope,
+            isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded
+        )
 
         Group {
             if choices.count == 1, let onlyChoice = choices.first {
@@ -553,7 +558,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                             RuntimeBrandMarkIcon(mark: choice.brandMark, size: 14)
                         }
 
-                        Text(browseScope.listTitle)
+                        Text(resolvedTriggerTitle)
                             .font(themeStore.uiFont(.footnote, weight: .medium))
                             .foregroundStyle(tokens.primaryText)
                             .lineLimit(1)
@@ -571,7 +576,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.runtime_provider"))
-                .accessibilityValue(browseScope.listTitle)
+                .accessibilityValue(resolvedTriggerTitle)
                 .accessibilityIdentifier("workspace.sessions.runtimePicker")
                 .popover(isPresented: $isPresented, arrowEdge: .top) {
                     popoverContent(tokens: tokens, choices: choices)
@@ -674,7 +679,7 @@ struct WorkspaceRuntimePopoverPicker: View {
             }
             .buttonStyle(.plain)
             .disabled(retryingRuntime != nil)
-            .accessibilityLabel(L10n.text("ui.workspace_runtime_all"))
+            .accessibilityLabel(Self.allOptionTitle(isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded))
             .accessibilityAddTraits(browseScope.isAll ? .isSelected : [])
             .accessibilityHint(L10n.text("ui.show_all_runtime_sessions_hint"))
             .accessibilityIdentifier("workspace.sessions.runtime.all")
@@ -739,7 +744,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                 .frame(width: 20, height: 20)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.text("ui.workspace_runtime_all"))
+                Text(Self.allOptionTitle(isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded))
                     .font(themeStore.uiFont(.subheadline, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(tokens.primaryText)
 
@@ -808,5 +813,26 @@ struct WorkspaceRuntimePopoverPicker: View {
         // 副标题让内容本身超过 44pt；固定 52pt 保证两行等高，勾选切换时不会抖。
         .frame(minHeight: 52)
         .contentShape(Rectangle())
+    }
+}
+
+extension WorkspaceRuntimePopoverPicker {
+    /// 紧凑单画布顶部固定胶囊叫「全部」（代表全部项目/全库会话），单项目内筛选菜单改称「全部助手」消除重名歧义。
+    static func triggerTitle(
+        for browseScope: WorkspaceSessionBrowseScope,
+        isCompactSingleCanvasEmbedded: Bool
+    ) -> String {
+        switch browseScope {
+        case .all:
+            return allOptionTitle(isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded)
+        case let .single(choice):
+            return choice.listTitle
+        }
+    }
+
+    static func allOptionTitle(isCompactSingleCanvasEmbedded: Bool) -> String {
+        isCompactSingleCanvasEmbedded
+            ? L10n.text("ui.workspace_runtime_all_assistants")
+            : L10n.text("ui.workspace_runtime_all")
     }
 }

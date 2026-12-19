@@ -579,6 +579,281 @@ private struct SessionActionSheetsModifier: ViewModifier {
     }
 }
 
+/// 长按上下文菜单抬升预览卡的视觉规格。
+///
+/// 列表行本身使用透明底，系统默认抬升只能沿文字边缘投影；通过填满 `preview:` 边界的
+/// 不透明高对比圆角卡片，让系统 `UIContextMenuInteraction` 自动投射完整立体的原生抬升阴影，
+/// 不在 `preview:` 外层额外套 `.shadow`（避免预览窗内部留白或被圆角裁断）。
+struct SessionRowContextMenuPreviewStyle: Equatable {
+    static let cornerRadius: CGFloat = 16
+    static let horizontalPadding: CGFloat = 16
+    static let verticalPadding: CGFloat = 14
+    static let minHeight: CGFloat = 56
+    static let horizontalWindowInset: CGFloat = 32
+    static let minPreviewWidth: CGFloat = 280
+    static let maxPreviewWidth: CGFloat = 420
+    static let fallbackPreviewWidth: CGFloat = 350
+
+    let backgroundColor: Color
+    let borderColor: Color
+    let borderWidth: CGFloat
+    let primaryTextColor: Color
+    let secondaryTextColor: Color
+    let tertiaryTextColor: Color
+    let unreadAccentColor: Color
+    let warningColor: Color
+    let dangerColor: Color
+
+    static func resolve(
+        colorScheme: ColorScheme,
+        preset: ThemePreset = .codex,
+        colorSchemeContrast: ColorSchemeContrast = .standard
+    ) -> Self {
+        let tokens = ThemeStore.tokens(preset: preset, colorScheme: colorScheme)
+        let isDark = colorScheme == .dark
+        let isIncreasedContrast = colorSchemeContrast == .increased
+        let backgroundColor: Color = isDark
+            ? tokens.elevatedSurface
+            : (preset == .codex ? Color.white : tokens.elevatedSurface)
+        let borderColor: Color = isIncreasedContrast
+            ? tokens.primaryText.opacity(isDark ? 0.36 : 0.28)
+            : (isDark ? Color.white.opacity(0.14) : tokens.border)
+        let dangerColor: Color = (preset == .codex && !isDark)
+            ? Color(red: 0.72, green: 0.13, blue: 0.12)
+            : .red
+
+        return Self(
+            backgroundColor: backgroundColor,
+            borderColor: borderColor,
+            borderWidth: isIncreasedContrast ? 1.5 : 1,
+            primaryTextColor: tokens.primaryText,
+            secondaryTextColor: tokens.secondaryText,
+            tertiaryTextColor: tokens.tertiaryText,
+            unreadAccentColor: tokens.sessionUnreadAccent,
+            warningColor: tokens.warning,
+            dangerColor: dangerColor
+        )
+    }
+
+    static func resolvedPreviewWidth(windowWidth: CGFloat?) -> CGFloat {
+        guard let windowWidth, windowWidth.isFinite, windowWidth > 0 else {
+            return fallbackPreviewWidth
+        }
+        let targetWidth = windowWidth - horizontalWindowInset
+        return min(max(targetWidth, minPreviewWidth), maxPreviewWidth)
+    }
+
+    @MainActor
+    static func currentWindowPreviewWidth() -> CGFloat {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = windowScenes.first { $0.activationState == .foregroundActive } ?? windowScenes.first
+        let keyWindowWidth = activeScene?.windows.first(where: \.isKeyWindow)?.bounds.width
+        let effectiveWidth = (keyWindowWidth ?? 0) > 0 ? keyWindowWidth : activeScene?.coordinateSpace.bounds.width
+        return resolvedPreviewWidth(windowWidth: effectiveWidth)
+    }
+}
+
+/// 长按上下文菜单触发时按需构建的抬升预览卡。
+///
+/// 不透传 `ViewModifier.Content`（在 `.contextMenu` 独立 `UIHostingController` 中会退化为 0 高度空视图），
+/// 改为直接根据 `SessionRowActionState` 渲染真实的会话标题、运行时图标、未读/置顶标记与项目/状态信息，
+/// 且仅在长按预览闭包内读取轻量值类型环境键，零列表滚动开销。
+struct SessionRowContextMenuPreviewCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.themePreset) private var themePreset
+    @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
+
+    let state: SessionRowActionState
+    var previewWidth: CGFloat? = nil
+    var currentDate: () -> Date = Date.init
+
+    static func displayedTitle(for session: AgentSession) -> String {
+        SessionListPresentation.titleDisplayText(for: session)
+    }
+
+    static func displayedSubtitle(for session: AgentSession) -> String? {
+        let project = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty {
+            return project
+        }
+        let directory = SessionListPresentation.directoryDisplayText(for: session)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return directory.isEmpty ? nil : directory
+    }
+
+    var body: some View {
+        let style = SessionRowContextMenuPreviewStyle.resolve(
+            colorScheme: colorScheme,
+            preset: themePreset,
+            colorSchemeContrast: colorSchemeContrast
+        )
+        let shape = RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
+        let title = Self.displayedTitle(for: state.session)
+        let subtitle = Self.displayedSubtitle(for: state.session)
+        let displayStatus = state.session.displayStatus(foregroundActivity: nil)
+        let showsStatus = shouldShowStatus(displayStatus)
+        let timestamp = timestampText
+        let cardWidth = previewWidth ?? SessionRowContextMenuPreviewStyle.currentWindowPreviewWidth()
+
+        HStack(alignment: .top, spacing: 10) {
+            leadingIcon(style: style)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if state.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(style.secondaryTextColor)
+                            .accessibilityHidden(true)
+                    }
+
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(style.primaryTextColor)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 8)
+
+                    if showsStatus {
+                        Text(displayStatus.title)
+                            .font(.footnote.weight(displayStatus.tone == .danger || displayStatus.tone == .warning ? .semibold : .medium))
+                            .foregroundStyle(statusColor(for: displayStatus, style: style))
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else if !timestamp.isEmpty {
+                        Text(timestamp)
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(style.tertiaryTextColor)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+
+                if let metadata = metadataLine(subtitle: subtitle, showsStatus: showsStatus, timestamp: timestamp) {
+                    Text(metadata)
+                        .font(.footnote)
+                        .foregroundStyle(style.secondaryTextColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, SessionRowContextMenuPreviewStyle.horizontalPadding)
+        .padding(.vertical, SessionRowContextMenuPreviewStyle.verticalPadding)
+        .frame(
+            minWidth: cardWidth,
+            idealWidth: cardWidth,
+            maxWidth: cardWidth,
+            minHeight: SessionRowContextMenuPreviewStyle.minHeight,
+            alignment: .leading
+        )
+        .fixedSize(horizontal: false, vertical: true)
+        .background(style.backgroundColor, in: shape)
+        .overlay {
+            shape.strokeBorder(style.borderColor, lineWidth: style.borderWidth)
+        }
+        .clipShape(shape)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilitySummary(title: title, subtitle: subtitle))
+    }
+
+    private func leadingIcon(style: SessionRowContextMenuPreviewStyle) -> some View {
+        VStack(spacing: 4) {
+            if let mark = SessionRuntimePresentation.listPresentation(for: state.session)?.brandMark {
+                RuntimeBrandMarkIcon(mark: mark, size: 16)
+            } else {
+                Image(systemName: "cpu")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(style.secondaryTextColor)
+                    .accessibilityHidden(true)
+            }
+
+            if state.isUnread {
+                Circle()
+                    .fill(style.unreadAccentColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: SessionIndexRowDensity.compact.stateGutterWidth, alignment: .center)
+    }
+
+    private func shouldShowStatus(_ status: AgentSessionDisplayStatus) -> Bool {
+        switch status.tone {
+        case .warning, .danger, .active:
+            return true
+        case .complete:
+            return false
+        case .neutral:
+            return status.staysVisibleInList || state.session.status != SessionStatus.history.rawValue
+        }
+    }
+
+    private func statusColor(
+        for status: AgentSessionDisplayStatus,
+        style: SessionRowContextMenuPreviewStyle
+    ) -> Color {
+        switch status.tone {
+        case .danger:
+            return style.dangerColor
+        case .warning:
+            return style.warningColor
+        case .active:
+            return style.secondaryTextColor
+        case .neutral where status.staysVisibleInList:
+            return style.primaryTextColor
+        case .complete, .neutral:
+            return style.tertiaryTextColor
+        }
+    }
+
+    private var timestampText: String {
+        SessionListPresentation.timestampText(
+            for: state.session.recencyAt ?? state.session.updatedAt ?? state.session.createdAt,
+            now: currentDate(),
+            calendar: resolvedCalendar,
+            locale: locale,
+            timeZone: timeZone
+        )
+    }
+
+    private var resolvedCalendar: Calendar {
+        var value = calendar
+        value.timeZone = timeZone
+        return value
+    }
+
+    private func metadataLine(subtitle: String?, showsStatus: Bool, timestamp: String) -> String? {
+        var parts: [String] = []
+        if let subtitle, !subtitle.isEmpty {
+            parts.append(subtitle)
+        }
+        if state.isArchived {
+            parts.append(L10n.text("ui.archived"))
+        }
+        if showsStatus, !timestamp.isEmpty {
+            parts.append(timestamp)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func accessibilitySummary(title: String, subtitle: String?) -> String {
+        if let subtitle, !subtitle.isEmpty {
+            return "\(title), \(subtitle)"
+        }
+        return title
+    }
+}
+
 /// 行级轻量动作修饰符：仅消费页面传入的值类型快照与共享回调，
 /// 彻底移除每行的 `@EnvironmentObject sessionStore` 订阅与独立 `.sheet`。
 struct SessionRowSharedActionsModifier: ViewModifier {
@@ -588,8 +863,14 @@ struct SessionRowSharedActionsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .contentShape(
+                .contextMenuPreview,
+                RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
+            )
             .contextMenu {
                 SessionActionMenuBody(state: state, hostScope: hostScope, onAction: onAction)
+            } preview: {
+                SessionRowContextMenuPreviewCard(state: state)
             }
             // 自定义动作与上下文菜单使用同一份快照与页面共享处理器；标签始终反映当前状态，
             // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。
@@ -643,49 +924,69 @@ struct SessionRowSharedSwipeActionsModifier: ViewModifier {
 
     let state: SessionRowActionState
     let tokens: ThemeTokens
+    var allowsTrailingSwipeActions: Bool = true
     let onAction: (SessionRowAction) -> Void
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if horizontalSizeClass == .compact {
-            content
-                // LTR 下从左向右滑动揭示 leading；显式禁止 full swipe，避免误提交状态。
-                .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                    Button {
-                        onAction(.togglePinned(state.session))
-                    } label: {
-                        Label(state.pinTitle, systemImage: state.pinSystemImage)
+            if allowsTrailingSwipeActions {
+                content
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        leadingSwipeActions
                     }
-                    .tint(state.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
-                    .disabled(!state.canChangePinState)
-
-                    if state.canChangeReadState {
-                        Button {
-                            onAction(.toggleReadState(state.session))
-                        } label: {
-                            Label(state.readTitle, systemImage: state.readSystemImage)
-                        }
-                        .tint(
-                            state.isUnread
-                                ? tokens.sessionMarkReadActionTint
-                                : tokens.sessionMarkUnreadActionTint
-                        )
+                    // LTR 下从右向左滑动揭示 trailing；永久删除、停止和取消不进入滑动入口。
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        trailingSwipeActions
                     }
-                }
-                // LTR 下从右向左滑动揭示 trailing；永久删除、停止和取消不进入滑动入口。
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if state.supportsArchive {
-                        Button(role: state.isArchived ? nil : .destructive) {
-                            onAction(.toggleArchived(state.session))
-                        } label: {
-                            Label(state.archiveTitle, systemImage: state.archiveSystemImage)
-                        }
-                        .tint(state.isArchived ? Color.blue : Color.red)
-                        .disabled(!state.canChangeArchiveState)
+            } else {
+                // 嵌入紧凑横向分页第 0 页时关闭 trailing 滑动，避免截胡右→左切往项目 1 的手势；
+                // 归档操作仍完整保留在长按菜单与无障碍自定义动作中。
+                content
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        leadingSwipeActions
                     }
-                }
+            }
         } else {
             content
+        }
+    }
+
+    @ViewBuilder
+    private var leadingSwipeActions: some View {
+        // LTR 下从左向右滑动揭示 leading；显式禁止 full swipe，避免误提交状态。
+        Button {
+            onAction(.togglePinned(state.session))
+        } label: {
+            Label(state.pinTitle, systemImage: state.pinSystemImage)
+        }
+        .tint(state.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
+        .disabled(!state.canChangePinState)
+
+        if state.canChangeReadState {
+            Button {
+                onAction(.toggleReadState(state.session))
+            } label: {
+                Label(state.readTitle, systemImage: state.readSystemImage)
+            }
+            .tint(
+                state.isUnread
+                    ? tokens.sessionMarkReadActionTint
+                    : tokens.sessionMarkUnreadActionTint
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var trailingSwipeActions: some View {
+        if state.supportsArchive {
+            Button(role: state.isArchived ? nil : .destructive) {
+                onAction(.toggleArchived(state.session))
+            } label: {
+                Label(state.archiveTitle, systemImage: state.archiveSystemImage)
+            }
+            .tint(state.isArchived ? Color.blue : Color.red)
+            .disabled(!state.canChangeArchiveState)
         }
     }
 }
@@ -696,13 +997,18 @@ private struct SessionRowSwipeActionsModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     let session: AgentSession
+    var allowsTrailingSwipeActions: Bool = true
 
     func body(content: Content) -> some View {
         let state = SessionRowActionState(session: session, sessionStore: sessionStore)
         let tokens = themeStore.tokens(for: colorScheme)
 
         content.modifier(
-            SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens) { action in
+            SessionRowSharedSwipeActionsModifier(
+                state: state,
+                tokens: tokens,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions
+            ) { action in
                 SessionRowActionDispatcher.perform(action, in: sessionStore) { _ in }
             }
         )
@@ -732,12 +1038,278 @@ extension View {
     func sessionRowSwipeActions(
         state: SessionRowActionState,
         tokens: ThemeTokens,
+        allowsTrailingSwipeActions: Bool = true,
         onAction: @escaping (SessionRowAction) -> Void
     ) -> some View {
-        modifier(SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens, onAction: onAction))
+        modifier(
+            SessionRowSharedSwipeActionsModifier(
+                state: state,
+                tokens: tokens,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions,
+                onAction: onAction
+            )
+        )
     }
 
-    func sessionRowSwipeActions(_ session: AgentSession) -> some View {
-        modifier(SessionRowSwipeActionsModifier(session: session))
+    func sessionRowSwipeActions(
+        _ session: AgentSession,
+        allowsTrailingSwipeActions: Bool = true
+    ) -> some View {
+        modifier(
+            SessionRowSwipeActionsModifier(
+                session: session,
+                allowsTrailingSwipeActions: allowsTrailingSwipeActions
+            )
+        )
+    }
+}
+
+private enum SessionReviewScope: String, CaseIterable, Identifiable {
+    case uncommittedChanges
+    case baseBranch
+    case commit
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .uncommittedChanges: return L10n.text("ui.changes_not_committed")
+        case .baseBranch: return L10n.text("ui.relative_base_branch")
+        case .commit: return L10n.text("ui.specify_submission")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .uncommittedChanges: return "pencil.and.list.clipboard"
+        case .baseBranch: return "arrow.triangle.branch"
+        case .commit: return "point.topleft.down.to.point.bottomright.curvepath"
+        }
+    }
+}
+
+struct SessionReviewSheet: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+
+    let session: AgentSession
+    let hostScope: HostScope
+    @State private var scope: SessionReviewScope = .uncommittedChanges
+    @State private var baseBranch = ""
+    @State private var commitSHA = ""
+    @State private var isSubmitting = false
+    @State private var submissionError: String?
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+
+        NavigationStack {
+            Form {
+                Section(L10n.text("ui.review_goals")) {
+                    Picker(L10n.text("ui.target_type"), selection: $scope) {
+                        ForEach(SessionReviewScope.allCases) { option in
+                            Label(option.title, systemImage: option.systemImage)
+                                .tag(option)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+
+                switch scope {
+                case .uncommittedChanges:
+                    Section {
+                        Label(L10n.text("ui.review_all_uncommitted_changes_in_the_current_workspace"), systemImage: "info.circle")
+                            .foregroundStyle(tokens.secondaryText)
+                    }
+                case .baseBranch:
+                    Section {
+                        TextField(L10n.text("ui.for_example_main"), text: $baseBranch)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit(submit)
+                            .accessibilityIdentifier("sessions.review.baseBranch")
+                    } header: {
+                        Text(L10n.text("ui.base_branch"))
+                    } footer: {
+                        Text(normalizedBaseBranch.isEmpty ? L10n.text("ui.please_enter_a_non_empty_branch_name") : L10n.format("ui.the_current_branch_will_be_reviewed_for_differences", normalizedBaseBranch))
+                            .foregroundStyle(normalizedBaseBranch.isEmpty ? tokens.warning : tokens.tertiaryText)
+                    }
+                case .commit:
+                    Section {
+                        TextField(L10n.text("ui.commit_sha"), text: $commitSHA)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .onSubmit(submit)
+                            .accessibilityIdentifier("sessions.review.commit")
+                    } header: {
+                        Text(L10n.text("ui.submit"))
+                    } footer: {
+                        Text(normalizedCommitSHA.isEmpty ? L10n.text("ui.please_enter_a_non_empty_commit_sha") : L10n.format("ui.only_submission_value_will_be_reviewed", normalizedCommitSHA))
+                            .foregroundStyle(normalizedCommitSHA.isEmpty ? tokens.warning : tokens.tertiaryText)
+                    }
+                }
+
+                Section {
+                    Label(L10n.text("ui.review_is_always_executed_within_the_current_session"), systemImage: "lock.shield")
+                        .foregroundStyle(tokens.tertiaryText)
+                }
+
+                if let submissionError {
+                    Section {
+                        Label(submissionError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(tokens.warning)
+                    }
+                }
+            }
+            .font(themeStore.uiFont(.body))
+            .scrollContentBackground(.hidden)
+            .background(tokens.background)
+            .navigationTitle(L10n.text("ui.start_code_review"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("ui.cancel")) { dismiss() }
+                        .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(action: submit) {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(L10n.text("ui.start"))
+                        }
+                    }
+                    .disabled(isSubmitting || session.isRunning || normalizedTarget == nil)
+                    .accessibilityIdentifier("sessions.review.submit")
+                }
+            }
+        }
+        .tint(tokens.primaryAction)
+        .interactiveDismissDisabled(isSubmitting)
+        .presentationDetents([.medium, .large])
+    }
+
+    private var normalizedBaseBranch: String {
+        baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedCommitSHA: String {
+        commitSHA.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedTarget: CodexAppServerReviewTarget? {
+        switch scope {
+        case .uncommittedChanges:
+            return .uncommittedChanges
+        case .baseBranch:
+            guard !normalizedBaseBranch.isEmpty else { return nil }
+            return .baseBranch(normalizedBaseBranch)
+        case .commit:
+            guard !normalizedCommitSHA.isEmpty else { return nil }
+            return .commit(sha: normalizedCommitSHA)
+        }
+    }
+
+    private func submit() {
+        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
+              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+        isSubmitting = true
+        submissionError = nil
+        Task {
+            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+            isSubmitting = false
+            if didStart {
+                dismiss()
+            } else {
+                submissionError = sessionStore.statusMessage ?? L10n.text("ui.review_failed_to_start_please_try_again_later")
+                // 失败原因已在弹窗内展示，收起顶部同一条提示，关掉弹窗后不再重复出现。
+                sessionStore.dismissOperationFeedback()
+            }
+        }
+    }
+}
+
+struct SessionRenameSheet: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.dismiss) private var dismiss
+
+    let session: AgentSession
+    let hostScope: HostScope
+    @State private var name: String
+    @State private var isSaving = false
+    /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
+    @State private var failure: OperationFeedback?
+
+    init(session: AgentSession, hostScope: HostScope) {
+        self.session = session
+        self.hostScope = hostScope
+        _name = State(initialValue: session.title)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L10n.text("ui.enter_name"), text: $name)
+                        .textInputAutocapitalization(.sentences)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                } header: {
+                    Text(L10n.text("ui.session_name"))
+                } footer: {
+                    if let failure {
+                        OperationFailureFootnote(feedback: failure)
+                    }
+                }
+            }
+            .onChange(of: name) { _, _ in
+                failure = nil
+            }
+            .navigationTitle(L10n.text("ui.rename_session"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("ui.cancel")) { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? L10n.text("ui.saving_6644f061") : L10n.text("ui.save"), action: save)
+                        .disabled(isSaving || normalizedName.isEmpty || normalizedName == session.title)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var normalizedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func save() {
+        let name = normalizedName
+        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+        isSaving = true
+        Task {
+            let outcome = await sessionStore.renameSessionOutcome(session, name: name, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
+            isSaving = false
+            switch outcome {
+            case .renamed:
+                dismiss()
+            case .cancelled:
+                break
+            case .failed(let failure):
+                // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
+                self.failure = failure
+                sessionStore.dismissOperationFeedback(id: failure.id)
+                AccessibilityNotification.Announcement(failure.message).post()
+            }
+        }
     }
 }

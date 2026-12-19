@@ -20,11 +20,10 @@ struct UnifiedWorkbenchShell: View {
     @Binding var restorationRoute: WorkbenchRestorationRoute
     var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
-    @StateObject var settingsNavigation = SettingsNavigationState()
+    @StateObject var settingsNavigation = SettingsNavigationState(isWorkbench: true)
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
     @State private var isLandscapeWindow = false
-    @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
     /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
@@ -42,8 +41,10 @@ struct UnifiedWorkbenchShell: View {
     /// 横幅的「重新配对」打开设置 sheet 时，要直接落到设备页并弹出扫码页（#554）。
     /// 只对那一次呈现出 true，sheet 关闭时复位，普通打开设置不受影响。
     @State private var settingsSheetOpensRepair = false
+    @State private var isMigratingSettingsSheetToWide = false
+    @State private var lastPresentedSheetDestination: WorkbenchSheetDestination?
     @State private var inspectorPresentationState = InspectorPresentationState()
-    @State private var sessionActionPresentation: SessionActionPresentation?
+    @State var sessionActionPresentation: SessionActionPresentation?
     @State private var transcriptPresentation = ConversationTranscriptPresentation()
     @State private var notificationVisibilitySceneID = UUID()
     @State var navigationBindingScheduler = WorkbenchNavigationBindingScheduler()
@@ -56,11 +57,19 @@ struct UnifiedWorkbenchShell: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredWorkspaceRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
-    private var enabledWorkspaceRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+    var enabledWorkspaceRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @AppStorage(WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
     private var defaultShowAllWorkspaceRuntimes = false
-    @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
-    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
+    @State var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State private var compactSingleCanvasBridge = CompactSingleCanvasBridge()
+    @StateObject private var draftOpenWorkspacePresenter = OpenWorkspaceSheetPresenter()
+    @State var wideSelectedWorkspaceID = "all"
+    @State var wideRuntimeFilter: WorkspaceSessionBrowseScope = .all
+    @StateObject var wideOpenWorkspacePresenter = OpenWorkspaceSheetPresenter()
+    @State var wideGitInspectionTarget: WorkspaceGitInspectionTarget?
+    @State var wideIconPickerTarget: AgentProject?
+    @State var wideRemoveWorkspaceTarget: AgentProject?
     @State private var allSessionsRequestID: UUID?
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
@@ -117,28 +126,12 @@ struct UnifiedWorkbenchShell: View {
                 item: sheetPresentationBinding,
                 onDismiss: dismissSheet
             ) { presentation in
-                switch presentation.destination {
-                case .newSession:
-                    newSessionSheet(
-                        presentation: presentation,
-                        layout: layout
-                    )
-                case .settings:
-                    SettingsView(
-                        isInitialSetup: false,
-                        opensConnectionForRepair: settingsSheetOpensRepair
-                    )
-                    .hostSwitchToastsInSettingsSheet(
-                        showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
-                        presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
-                    )
-                }
+                workbenchSheetBox(
+                    presentation: presentation,
+                    layout: layout
+                )
             }
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
-            .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
-                // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
-                settingsModalHasCompactWidth = presented ? horizontalSizeClass == .compact : nil
-            }
             .sheet(isPresented: $isSessionJumpPanelPresented) {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),
@@ -173,6 +166,9 @@ struct UnifiedWorkbenchShell: View {
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
+                wideSelectedWorkspaceID = "all"
+                wideRuntimeFilter = .all
+                compactSingleCanvasBridge.resetForHostSwitch()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
                 sessionHistory = WorkbenchSessionHistory()
             }
@@ -189,6 +185,10 @@ struct UnifiedWorkbenchShell: View {
                     workspaceRuntimeSelection.reset()
                 } else if enabledSet.count <= 1, workspaceRuntimeSelection.manualBrowseScope == .all {
                     workspaceRuntimeSelection.reset()
+                }
+                if let selectedWideRuntime = wideRuntimeFilter.singleRuntimeChoice,
+                   !enabledSet.contains(selectedWideRuntime) {
+                    wideRuntimeFilter = .all
                 }
             }
             .onChange(of: proposedLayout.usesCompactNavigation) { _, _ in
@@ -258,9 +258,24 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
+    var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
+    var pendingDeviceRouteHost: PendingDeviceRouteHost {
+        .resolve(
+            usesCompactNavigation: isCompactCanvasActive,
+            sheet: sheetPresentationState.presentation?.destination,
+            lastPresentedSheet: lastPresentedSheetDestination,
+            settingsModalIsPresented: settingsModalIsPresented
+        )
+    }
+    var presentedHostSwitchNoticeIDBinding: Binding<UUID?> { $presentedHostSwitchNoticeID }
+    var isCompactCanvasActive: Bool { lastCompactNavigation != false }
+    var rememberedWorkspaceID: String? { workspaceBrowseSelection.workspaceID }
+    var singleCanvasBridge: CompactSingleCanvasBridge { compactSingleCanvasBridge }
+    var resolvedCompactWorkspaceRuntimeProvider: String? { resolvedWorkspaceScope.singleRuntimeChoice?.runtimeProvider }
+
+    func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
         Binding(
-            get: { (sheetPresentationState.presentation?.destination == .settings) == inSettingsSheet },
+            get: { (sheetPresentationState.presentation?.destination.isSettingsFamily == true) == inSettingsSheet },
             set: { _ in }
         )
     }
@@ -274,17 +289,26 @@ struct UnifiedWorkbenchShell: View {
 
     func presentSheet(
         _ destination: WorkbenchSheetDestination,
-        source: NewSessionPresentationSource? = nil
+        source: NewSessionPresentationSource? = nil,
+        workspace: NewSessionWorkspaceTarget? = nil
     ) {
+        isMigratingSettingsSheetToWide = false
         updateSheetPresentation {
-            $0.present(destination, source: source, reduceMotion: reduceMotion)
+            $0.present(destination, source: source, workspace: workspace, reduceMotion: reduceMotion)
         }
     }
 
     private func dismissSheet() {
-        // 关闭后必须清空来源，下一次键盘、恢复或程序化展示才能安全走 fallback。
+        let dismissedDestination = lastPresentedSheetDestination
         settingsSheetOpensRepair = false
         updateSheetPresentation { $0.dismiss() }
+        if isMigratingSettingsSheetToWide {
+            isMigratingSettingsSheetToWide = false
+        } else if dismissedDestination == .me {
+            settingsNavigation.mePath = []
+        }
+        // SwiftUI 会先将 sheet 绑定写回 nil。等到 onDismiss 完成清理才允许消费下一次跳转。
+        lastPresentedSheetDestination = nil
     }
 
     private func updateSheetPresentation(_ update: (inout WorkbenchSheetPresentationState) -> Void) {
@@ -292,7 +316,12 @@ struct UnifiedWorkbenchShell: View {
         var next = previous
         update(&next)
         guard next != previous else { return }
-        if (previous.presentation?.destination == .settings) != (next.presentation?.destination == .settings) {
+        if let destination = next.presentation?.destination {
+            lastPresentedSheetDestination = destination
+        }
+        let previousIsSettings = previous.presentation?.destination.isSettingsFamily == true
+        let nextIsSettings = next.presentation?.destination.isSettingsFamily == true
+        if previousIsSettings != nextIsSettings {
             // 只结束旧宿主已显示的提示。关闭后的 onDismiss 和迟到的旧计时器都不能清掉新通知。
             if let id = presentedHostSwitchNoticeID {
                 OperationFeedbackToastHost.dismissHostSwitchNotice(id: id, in: sessionStore)
@@ -303,16 +332,21 @@ struct UnifiedWorkbenchShell: View {
     }
 
     @ViewBuilder
-    private func newSessionSheet(
+    func newSessionSheet(
         presentation: WorkbenchSheetPresentation,
         layout: WorkbenchLayout
     ) -> some View {
         let sheet = NewSessionSheet(
+            initialWorkspace: presentation.workspace,
             onCreated: { sessionID in
                 open(.session(sessionID), layout: layout)
             },
             onOpenWorkspaces: {
-                open(.workspaces, layout: layout)
+                if layout.usesCompactNavigation {
+                    open(.workspaces, layout: layout)
+                } else {
+                    wideOpenWorkspacePresenter.present()
+                }
             }
         )
 
@@ -392,9 +426,15 @@ struct UnifiedWorkbenchShell: View {
         let keepsClosedEdgeInteractive = didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.keepsClosedEdgeInteractive
             : !storedFloatingSidebarVisible
-        let reservesWorkspaceBackButton = navigationState.showsWorkspaceBackButton(
-            usesCompactNavigation: layout.usesCompactNavigation
-        )
+        let reservesWorkspaceBackButton: Bool = {
+            if navigationState.showsWorkspaceBackButton(usesCompactNavigation: layout.usesCompactNavigation) {
+                return true
+            }
+            if case .session = navigationState.selection {
+                return true
+            }
+            return false
+        }()
 
         return FloatingSidebarAnimatedScene(sidebarWidth: sidebarWidth) {
             // detail 与 sidebar 从同一个 animatableData 排版，避免目标状态与屏幕位置分裂。
@@ -439,13 +479,15 @@ struct UnifiedWorkbenchShell: View {
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         .overlay(alignment: .topLeading) {
             if showsClosedControls {
-                WorkbenchFloatingSidebarRevealButton(tokens: tokens) {
+                WorkbenchFloatingSidebarRevealButton(
+                    tokens: tokens,
+                    showsAttentionBadge: hasWideSidebarAttention
+                ) {
                     toggleFloatingSidebarVisibility()
                 }
                 .avoidingWindowControls()
                 .padding(.leading, WorkbenchSidebarSurfaceMetrics.outerInset)
-                // 工作区会话详情已有 leading 返回按钮；侧栏关闭时把恢复入口放到导航栏下方。
-                // 只横向移动仍会落在 NavigationBar 的命中表面内，视觉分开但按钮不可点击。
+                // 会话详情已有左上返回面包屑；侧栏关闭时把恢复入口放在导航栏下方，避免与返回按钮命中冲突。
                 .padding(
                     .top,
                     6 + (reservesWorkspaceBackButton
@@ -757,15 +799,7 @@ struct UnifiedWorkbenchShell: View {
         WorkbenchSidebarContentLayout(
             usesFloatingSurface: layout.usesFloatingSidebarSurface
         ) {
-            if layout.usesFloatingSidebarSurface {
-                // 浮动侧栏已经有 12pt 外围安全间距；移除 SidebarListStyle 额外添加的
-                // scroll content leading margin，让导航、分组头和监视行整列一起左移。
-                sidebarList(tokens: tokens, layout: layout)
-                    .contentMargins(.leading, 0, for: .scrollContent)
-            } else {
-                // 覆盖式 / 系统侧栏继续使用平台默认边距，避免贴到设备安全区。
-                sidebarList(tokens: tokens, layout: layout)
-            }
+            wideSidebarBody(tokens: tokens, layout: layout)
         } footer: {
             sidebarFooter(
                 tokens: tokens,
@@ -776,122 +810,6 @@ struct UnifiedWorkbenchShell: View {
         // NavigationSplitView 在 iPad 竖屏以 overlay 展开侧栏时不会保证内容采用整列理想高度，
         // 根容器必须主动填满列高，Footer 才能稳定锚定到底部安全区。
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private func sidebarList(tokens: ThemeTokens, layout: WorkbenchLayout) -> some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            sidebarListContent(tokens: tokens, layout: layout, now: context.date)
-        }
-    }
-
-    private func sidebarListContent(tokens: ThemeTokens, layout: WorkbenchLayout, now: Date) -> some View {
-        let sections = sidebarMonitorSections(now: now)
-        // 派生家族先在全部分区上分好，再随领头成员落区；计数只数留在本区、本来就属于本区的会话。
-        // 行的状态样式按会话自己原来的分区画，已完成的父会话跟着运行中的子会话前移时不会显示成运行中。
-        let sectionByKind = Dictionary(sections.map { ($0.kind, $0) }, uniquingKeysWith: { first, _ in first })
-        var kindBySessionID: [SessionID: SessionSidebarSectionKind] = [:]
-        for section in sections {
-            for session in section.sessions where kindBySessionID[session.id] == nil {
-                kindBySessionID[session.id] = section.kind
-            }
-        }
-        let familySections = SessionHierarchy.sectionedFamilies(sections.map { (key: $0.kind, sessions: $0.sessions) })
-        // 值班表与跳转器的分层规则见 WorkbenchSidebarDutyBoard.swift（#547）。
-        let renderedKinds = familySections.map(\.key)
-        let dividerKind = WorkbenchSidebarDutyBoardLayout.dividerKind(sectionKinds: renderedKinds)
-
-        return List(selection: selectionBinding(layout: layout)) {
-            Section {
-                sidebarDestinationRow(
-                    destination: .sessions,
-                    title: L10n.text("ui.session"),
-                    icon: .sessions,
-                    tokens: tokens,
-                    layout: layout
-                )
-                sidebarDestinationRow(
-                    destination: .workspaces,
-                    title: L10n.text("ui.workspace"),
-                    icon: .workspaces,
-                    tokens: tokens,
-                    layout: layout
-                )
-            }
-
-            if appStore.hasNoConfiguredHost {
-                Section {
-                    UnpairedHostEmptyStateView(
-                        context: .sidebar,
-                        onConnectComputer: {
-                            openConnectionSettings(layout: layout)
-                        }
-                    )
-                    .listRowInsets(.init(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                }
-            } else if WorkbenchSidebarDutyBoardLayout.showsQuietState(sectionKinds: renderedKinds) {
-                Section {
-                    WorkbenchSidebarQuietRow()
-                }
-            }
-
-            ForEach(familySections) { familySection in
-                let section = sectionByKind[familySection.key]
-                    ?? SessionSidebarSection(kind: familySection.key, sessions: [])
-                Section {
-                    // previous 只判断相邻项目，行身份仍用 session.id，避免刷新时重建已选中行。
-                    SessionHierarchyForEach(
-                        families: familySection.families,
-                        expansion: sessionStore.sessionHierarchyExpansion
-                    ) { row, previous in
-                        sidebarSessionLink(
-                            row,
-                            kind: kindBySessionID[row.session.id] ?? section.kind,
-                            // 子会话跟随父会话，不另起项目组，也不重复画项目图标。
-                            startsProjectGroup: row.isChild ? false : SessionListPresentation.startsSidebarProjectGroup(
-                                for: row.session,
-                                previousSession: previous
-                            ),
-                            layout: layout
-                        )
-                    }
-
-                    if section.overflowCount > 0 {
-                        Button {
-                            open(.sessions, layout: layout)
-                        } label: {
-                            Text(L10n.format("ui.more_sessions_count", section.overflowCount))
-                                .font(themeStore.uiFont(.footnote, weight: .medium))
-                                .foregroundStyle(tokens.secondaryText)
-                                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowInsets(.init(top: 0, leading: 36, bottom: 0, trailing: 10))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                    }
-                } header: {
-                    let ownCount = familySection.families.flatMap(\.members)
-                        .filter { kindBySessionID[$0.id] == familySection.key }.count
-                    WorkbenchSidebarSectionHeader(
-                        title: sidebarSectionTitle(section.kind),
-                        count: ownCount + section.overflowCount,
-                        kind: section.kind,
-                        showsDivider: familySection.key == dividerKind
-                    )
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        // 浮动侧栏的拖动窄条只压行外边距，右侧与左侧一样不留滚动内容边距（#993）。
-        .contentMargins(.trailing, 0, for: .scrollContent)
-        .workbenchSidebarListGlobalFrameReader()
-        .environment(\.defaultMinListRowHeight, 40)
-        // 覆盖式侧栏可能只按 List 的理想内容高度提案；显式占用剩余空间后列表自行滚动。
-        .frame(maxHeight: .infinity)
     }
 
     private func sidebarBrandHeader(
@@ -938,80 +856,6 @@ struct UnifiedWorkbenchShell: View {
         .frame(width: constrainedWidth, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func sidebarSessionLink(
-        _ row: SessionHierarchyRow,
-        kind: SessionSidebarSectionKind,
-        startsProjectGroup: Bool,
-        layout: WorkbenchLayout
-    ) -> some View {
-        let session = row.session
-        Group {
-            if layout.usesFloatingSidebarSurface {
-                Button {
-                    openSession(session, source: .sessions, layout: layout)
-                } label: {
-                    sidebarSessionRow(
-                        session,
-                        kind: kind,
-                        startsProjectGroup: startsProjectGroup,
-                        isHierarchyChild: row.isChild
-                    )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(
-                    navigationState.selection == .session(session.id)
-                        ? .isSelected
-                        : []
-                )
-            } else {
-                NavigationLink(value: AppDestination.session(session.id)) {
-                    sidebarSessionRow(
-                        session,
-                        kind: kind,
-                        startsProjectGroup: startsProjectGroup,
-                        isHierarchyChild: row.isChild
-                    )
-                }
-            }
-        }
-        .sessionRowActions(session, hostScope: appStore.activeHostScope)
-        // 竖线对齐行首的状态标记；子行缩进后，它的状态标记正好落在父行图标下方。
-        .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 14, contentInset: 8)
-        .sessionRowSwipeActions(session)
-        .listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8))
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
-    }
-
-    private func sidebarSessionRow(
-        _ session: AgentSession,
-        kind: SessionSidebarSectionKind,
-        startsProjectGroup: Bool,
-        isHierarchyChild: Bool
-    ) -> some View {
-        SessionSidebarMonitorRow(
-            session: session,
-            kind: kind,
-            isSelected: navigationState.selection == .session(session.id),
-            isRecentlyCompleted: sidebarHighlightCoordinator.isHighlighted(session.id, in: appStore.activeHostScope),
-            completionObservedAt: sessionStore.historyCompletionObservedAtBySessionID[session.id],
-            // 各分区只在组头显示项目头像；运行分区同时隐藏后续同项目的重复状态菊花。
-            // 派生子会话例外：它们挂在父会话下，自己的运行状态必须看得见。
-            showsStateMarker: kind != .running || startsProjectGroup || isHierarchyChild,
-            projectIcon: startsProjectGroup
-                ? sidebarProjectIcons[session.projectID]
-                    ?? workspaceAppearanceStore.projectIconContent(
-                        profileID: appStore.activeHostScope.profileID,
-                        projectID: session.projectID
-                    )
-                : nil,
-            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id),
-            memberSlot: appStore.memberIndex.presentationSlot(for: session)
-        )
-    }
-
     func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
         guard !appStore.hasNoConfiguredHost else { return [] }
         let chronologicallySortedSessions = SessionStore.sortedSessions(
@@ -1023,13 +867,6 @@ struct UnifiedWorkbenchShell: View {
             completionObservedAtByID: sessionStore.historyCompletionObservedAtBySessionID,
             now: now,
             members: appStore.memberIndex.groups
-        )
-    }
-
-    private var sidebarProjectIcons: [String: WorkspaceProjectIconContent] {
-        workspaceAppearanceStore.projectIconContents(
-            profileID: appStore.activeHostScope.profileID,
-            projectIDs: sessionStore.sidebarProjects.map(\.id)
         )
     }
 
@@ -1052,10 +889,6 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func sidebarSectionTitle(_ kind: SessionSidebarSectionKind) -> String {
-        kind.localizedTitle
-    }
-
     private func sidebarFooter(
         tokens: ThemeTokens,
         layout: WorkbenchLayout,
@@ -1074,35 +907,16 @@ struct UnifiedWorkbenchShell: View {
             },
             onNewSession: {
                 // 只有宽 iPad 浮动侧栏是已确认的稳定来源；其余布局 fail closed。
-                presentSheet(
-                    .newSession,
-                    source: layout.usesFloatingSidebarSurface ? .sidebarNewSession : nil
-                )
+                let source: NewSessionPresentationSource? = layout.usesFloatingSidebarSurface ? .sidebarNewSession : nil
+                if navigationState.selection == .workspaces {
+                    startNewSessionInWideScope(source: source)
+                } else {
+                    presentSheet(.newSession, source: source)
+                }
             },
             newSessionPresentationNamespace: layout.usesFloatingSidebarSurface
                 ? presentationNamespace
                 : nil
-        )
-    }
-
-    private func sidebarDestinationRow(
-        destination: AppDestination,
-        title: String,
-        icon: WorkbenchNavigationIcon,
-        tokens: ThemeTokens,
-        layout: WorkbenchLayout
-    ) -> some View {
-        let isSelected = navigationState.selection == destination
-
-        return WorkbenchSidebarDestinationButton(
-            title: title,
-            icon: icon,
-            isSelected: isSelected,
-            tokens: tokens,
-            accessibilityIdentifier: destination == .sessions
-                ? "sidebar.sessions"
-                : "sidebar.workspaces",
-            action: { open(destination, layout: layout) }
         )
     }
 
@@ -1156,12 +970,11 @@ struct UnifiedWorkbenchShell: View {
     @ViewBuilder
     private func detail(layout: WorkbenchLayout, tokens: ThemeTokens) -> some View {
         switch navigationState.selection ?? .sessions {
-        case .sessions:
+        case .sessions, .workspaces:
+            // v4 宽屏不再保留「会话 / 工作区」双入口；右侧统一为作用域驱动的会话列表。
             NavigationStack {
                 sessionList(layout: layout)
             }
-        case .workspaces:
-            workspaces(layout: layout)
         case .me, .devices:
             settingsPage(tab: navigationState.selection == .devices ? .devices : .me, layout: layout)
         case .session, .subagent:
@@ -1180,17 +993,27 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        SessionListView(
+        let wideContext = wideSessionListContext(layout: layout)
+        return SessionListView(
             allSessionsRequestID: $allSessionsRequestID,
             onNewSession: { source in
-                presentSheet(.newSession, source: source)
+                if wideContext != nil {
+                    startNewSessionInWideScope(source: source)
+                } else {
+                    presentSheet(.newSession, source: source)
+                }
             },
             onSelectSession: { session in
-                openSession(session, source: .sessions, layout: layout)
+                let source: WorkbenchRootPage = wideContext?.selectedProject == nil ? .sessions : .workspaces
+                openSession(session, source: source, layout: layout)
             },
             onOpenWorkspaces: {
-                // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
-                open(.workspaces, layout: layout)
+                if wideContext != nil {
+                    wideOpenWorkspacePresenter.present()
+                } else {
+                    // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
+                    open(.workspaces, layout: layout)
+                }
             },
             onConnectComputer: {
                 openConnectionSettings(layout: layout)
@@ -1203,18 +1026,26 @@ struct UnifiedWorkbenchShell: View {
                 ?? (layout.usesCompactNavigation
                     ? WorkbenchPageLayout.defaultCompactBottomChromeClearance
                     : 16),
-            newSessionPresentationNamespace: presentationNamespace
+            newSessionPresentationNamespace: presentationNamespace,
+            wideContext: wideContext
         )
     }
 
-    private var preferredWorkspaceRuntime: WorkspaceSessionRuntimeChoice {
+    var preferredWorkspaceRuntime: WorkspaceSessionRuntimeChoice {
         WorkspaceSessionRuntimeChoice.resolvedPreferred(
             preferredRawValue: preferredWorkspaceRuntimeRawValue,
             enabledRawValue: enabledWorkspaceRuntimesRawValue
         )
     }
 
-    private var resolvedWorkspaceScope: WorkspaceSessionBrowseScope {
+    var workspaceBrowseScopeBinding: Binding<WorkspaceSessionBrowseScope> {
+        Binding(
+            get: { resolvedWorkspaceScope },
+            set: { workspaceRuntimeSelection.setBrowseScope($0) }
+        )
+    }
+
+    var resolvedWorkspaceScope: WorkspaceSessionBrowseScope {
         workspaceRuntimeSelection.resolvedBrowseScope(
             preferredRuntime: preferredWorkspaceRuntime,
             defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
@@ -1255,9 +1086,18 @@ struct UnifiedWorkbenchShell: View {
 
     func workspaces(
         layout: WorkbenchLayout,
-        bottomContentMargin: CGFloat? = nil
+        bottomContentMargin: CGFloat? = nil,
+        compactCanvasMode: Binding<CompactCanvasMode>? = nil,
+        hasCrossProjectAttention: Bool? = nil,
+        compactAllSessionsOverlay: (() -> AnyView)? = nil
     ) -> some View {
-        WorkspaceWorkbenchRootView(
+        // 仅在会话详情压盖整块画布时标记外层遮盖；停留在 `.all` 态时由 `WorkspaceRootView`
+        // 单独冻结项目页，绝不能经此环境键把第 0 页「全部」列表自身也冻住。
+        let isWorkspaceCovered = CompactSingleCanvasPolicy.isOuterCanvasCovered(
+            usesCompactNavigation: layout.usesCompactNavigation,
+            visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: true)
+        )
+        return WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
             bottomContentMargin: bottomContentMargin,
             onConnectComputer: {
@@ -1267,20 +1107,17 @@ struct UnifiedWorkbenchShell: View {
                 // 选择会话和切换路由由同一个入口发起，避免 selectedSessionID 的回调再次 open。
                 openSession(session, source: .workspaces, layout: layout)
             },
-            browseScope: Binding(
-                get: { resolvedWorkspaceScope },
-                set: { workspaceRuntimeSelection.setBrowseScope($0) }
-            ),
+            browseScope: workspaceBrowseScopeBinding,
             preferredRuntime: preferredWorkspaceRuntime,
-            browseSelection: workspaceBrowseSelection
+            browseSelection: workspaceBrowseSelection,
+            compactCanvasMode: compactCanvasMode,
+            hasCrossProjectAttention: hasCrossProjectAttention,
+            compactAllSessionsOverlay: compactAllSessionsOverlay
         )
-        .environment(
-            \.workspaceSessionRowsCovered,
-            layout.isPhone && layout.usesCompactNavigation
-                && navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation) != nil
-        )
+        .environment(\.workspaceSessionRowsCovered, isWorkspaceCovered)
         .environment(\.workspaceOpenAllSessions, {
             allSessionsRequestID = UUID()
+            compactSingleCanvasBridge.resetAllSessionsFilters()
             open(.sessions, layout: layout)
         })
     }
@@ -1330,8 +1167,8 @@ struct UnifiedWorkbenchShell: View {
         let detailSessionID = destinationSessionID ?? navigationState.route.detailSessionID
         let hidesTabBarForRelatedSession: Bool
         if layout.usesPhoneIntegratedBottomChrome,
-           case .subagent(let parentID, _) = compactPath(for: navigationState.compactSelectedTab).last {
-            // 父详情仍留在栈内，Tab 栏可见性也要跟随当前的子页路由。
+           case .subagent(let parentID, _) = navigationState.compactSingleCanvasPath.last {
+            // 父详情仍留在栈内，子页路由激活时同步隐藏可能残留的底栏修饰。
             hidesTabBarForRelatedSession = parentID == detailSessionID
         } else {
             hidesTabBarForRelatedSession = false
@@ -1372,6 +1209,13 @@ struct UnifiedWorkbenchShell: View {
         }
         .environment(\.conversationDetailedTranscript, detailedTranscript)
         .environment(\.workbenchUsesFloatingCapsuleHeader, usesFloatingCapsuleHeader)
+        .environment(\.workbenchHeaderEmbedsDraftTargetMenu, usesFloatingCapsuleHeader)
+        .environment(
+            \.conversationOpenDevices,
+            ConversationDeviceSettingsOpener {
+                openConnectionSettings(layout: layout)
+            }
+        )
 
         return Group {
             if usesFloatingCapsuleHeader {
@@ -1392,7 +1236,7 @@ struct UnifiedWorkbenchShell: View {
                             layout: layout,
                             tokens: tokens,
                             onBack: {
-                                let activeTab = navigationState.compactSelectedTab
+                                let activeTab = navigationState.compactCanvasMode.compactTab
                                 let lane: WorkbenchNavigationBindingScheduler.Lane = activeTab == .workspaces
                                     ? .compactWorkspacesPath
                                     : .compactSessionsPath
@@ -1401,6 +1245,10 @@ struct UnifiedWorkbenchShell: View {
                                     lane: lane,
                                     layout: layout
                                 )
+                            },
+                            onOpenOtherWorkspaceForDraft: {
+                                guard let detailSessionID else { return }
+                                draftOpenWorkspacePresenter.present(draftSessionID: detailSessionID)
                             },
                             moreMenuContent: {
                                 compactSessionMoreMenuContent(
@@ -1415,7 +1263,26 @@ struct UnifiedWorkbenchShell: View {
                     .navigationTitle(detailTitle)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        if navigationState.showsWorkspaceBackButton(
+                        if !layout.usesCompactNavigation {
+                            if #available(iOS 26.0, *) {
+                                ToolbarItem(placement: .navigation) {
+                                    wideSessionDetailBackBreadcrumb(
+                                        session: navigationTitleSession,
+                                        tokens: tokens,
+                                        layout: layout
+                                    )
+                                }
+                                .sharedBackgroundVisibility(.hidden)
+                            } else {
+                                ToolbarItem(placement: .navigation) {
+                                    wideSessionDetailBackBreadcrumb(
+                                        session: navigationTitleSession,
+                                        tokens: tokens,
+                                        layout: layout
+                                    )
+                                }
+                            }
+                        } else if navigationState.showsWorkspaceBackButton(
                             usesCompactNavigation: layout.usesCompactNavigation
                         ) {
                             ToolbarItem(placement: .navigation) {
@@ -1424,8 +1291,6 @@ struct UnifiedWorkbenchShell: View {
                                 } label: {
                                     Label(L10n.text("ui.workspace"), systemImage: "chevron.backward")
                                 }
-                                // 宽屏需要显式动作，紧凑布局由外层 NavigationStack 提供系统返回。
-                                // 保留原生 toolbar 样式，同时显式扩展交互形状，避免只按图标可见区域命中。
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(.interaction, Rectangle())
                                 .accessibilityLabel(L10n.text("ui.workspace"))
@@ -1535,6 +1400,11 @@ struct UnifiedWorkbenchShell: View {
             isActiveDetail: isDetailActiveOnScreen
         ))
         .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
+        .sheet(item: $draftOpenWorkspacePresenter.presentation) { presentation in
+            OpenWorkspaceSheet(model: presentation.model, draftSessionID: presentation.draftSessionID)
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+        }
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
@@ -1567,98 +1437,27 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func selectionBinding(layout: WorkbenchLayout) -> Binding<AppDestination?> {
-        Binding(
-            get: { navigationState.selection },
-            set: { destination in
-                // List 可能在数据刷新时短暂写 nil；忽略这一过渡值，避免无意关闭详情。
-                guard let destination else { return }
-                let expectedSelection = navigationState.selection
-                guard destination != expectedSelection else { return }
-                navigationBindingScheduler.schedule(on: .splitSelection) {
-                    // 外部恢复或会话选择若已推进导航，丢弃旧的 List 规范化回写。
-                    guard navigationState.selection == expectedSelection else { return }
-                    let source: WorkbenchRootPage? = if case .session = destination { .sessions } else { nil }
-                    applyNavigation(.open(destination, source: source), layout: layout)
-                }
-            }
-        )
-    }
-
-    func compactPathBinding(
-        for tab: CompactWorkbenchTab,
-        layout: WorkbenchLayout
-    ) -> Binding<[AppDestination]> {
-        Binding(
-            get: {
-                compactPath(for: tab)
-            },
-            set: { path in
-                guard !tab.isGlobalSettings,
-                      tab == navigationState.compactSelectedTab else { return }
-                let expectedPath = compactPath(for: tab)
-                guard path != expectedPath else { return }
-                if case .subagent = expectedPath.last,
-                   !path.contains(where: {
-                       if case .subagent = $0 { return true }
-                       return false
-                   }) {
-                    closeRelatedSubagent(keepInspectorVisible: false)
-                }
-                let lane: WorkbenchNavigationBindingScheduler.Lane = tab == .workspaces
-                    ? .compactWorkspacesPath
-                    : .compactSessionsPath
-                applyInteractiveNavigation(
-                    .compactPathChanged(tab: tab, path: path),
-                    lane: lane,
-                    layout: layout
-                )
-            }
-        )
-    }
-
-    func compactTabBinding(layout: WorkbenchLayout) -> Binding<CompactWorkbenchTab> {
-        Binding(
-            get: { navigationState.compactSelectedTab },
-            set: { tab in
-                let expectedTab = navigationState.compactSelectedTab
-                if tab == expectedTab {
-                    guard layout.usesPhoneIntegratedBottomChrome,
-                          !tab.isGlobalSettings,
-                          !compactPath(for: tab).isEmpty else { return }
-                    applyInteractiveNavigation(
-                        .compactTabChanged(tab),
-                        lane: .compactTab,
-                        layout: layout
-                    )
-                    return
-                }
-                applyInteractiveNavigation(
-                    .compactTabChanged(tab),
-                    lane: .compactTab,
-                    layout: layout
-                )
-            }
-        )
-    }
-
-    private func compactPath(for tab: CompactWorkbenchTab) -> [AppDestination] {
-        switch tab {
-        case .sessions:
-            return navigationState.compactSessionPath
-        case .workspaces:
-            return navigationState.compactWorkspacePath
-        case .me, .devices:
-            return []
-        }
-    }
-
     func open(
         _ destination: AppDestination,
         source: WorkbenchRootPage? = nil,
         layout: WorkbenchLayout,
         origin: WorkbenchNavigationOrigin = .user
     ) {
+        if layout.usesCompactNavigation {
+            switch destination {
+            case .devices:
+                if settingsNavigation.mePath.first != .connection {
+                    settingsNavigation.mePath = [.connection]
+                }
+                presentSheet(.me)
+                return
+            case .me:
+                presentSheet(.me)
+                return
+            default:
+                break
+            }
+        }
         if case .subagent = destination {
             // 由 openRelatedSubagent 先保存展示元数据。
         } else if selectedRelatedSubagent != nil {
@@ -1683,14 +1482,19 @@ struct UnifiedWorkbenchShell: View {
         for layout: WorkbenchLayout,
         restoresCompactTab: Bool = false
     ) {
-        let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
+        let preferredCompactTab = restoresCompactTab
+            && layout.usesCompactNavigation
+            && restorationRoute.detailSessionID == nil
             ? compactSelectedTabStorage.restoredTab(
                 legacyRawValue: legacySceneStoredCompactTabRawValue
-            )
+            )?.compactCanvasMode?.compactTab
             : nil
+        // 手势的持久化副作用可能还在下一轮主线程任务中。布局迁移直接采用已提交的可见路由。
+        let route = restoresCompactTab ? restorationRoute : navigationState.route
         applyNavigation(
-            .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
-            layout: layout
+            .synchronize(route, preferredCompactTab: preferredCompactTab),
+            layout: layout,
+            origin: .layoutSynchronization
         )
     }
 
@@ -1708,6 +1512,11 @@ struct UnifiedWorkbenchShell: View {
         if arguments.contains("--debug-open-devices") {
             didApplyDebugLaunchRoute = true
             open(.devices, layout: layout)
+        } else if arguments.contains("--debug-open-compact-me-sheet"),
+                  appStore.debugLaunchConfiguration.seedsStoreScreenshotUI {
+            // 宽屏测试宿主也要通过真实的 sheet 呈现链路验证系统关闭按钮。
+            didApplyDebugLaunchRoute = true
+            presentSheet(.me)
         } else if arguments.contains("--debug-open-me") {
             didApplyDebugLaunchRoute = true
             open(.me, layout: layout)
@@ -1735,6 +1544,16 @@ struct UnifiedWorkbenchShell: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            if lastCompactNavigation == true, !layout.usesCompactNavigation {
+                // 换树可能早于分页动画结束，先同步当前画布，再按同一条路由恢复宽屏。
+                if let event = navigationState.compactCanvasCommit(for: singleCanvasBridge.activeCanvasMode) {
+                    applyNavigation(event, layout: layout, origin: .layoutSynchronization)
+                }
+                wideSelectedWorkspaceID = workspaceBrowseSelection.wideWorkspaceID(for: navigationState.route)
+            } else if layout.usesCompactNavigation {
+                singleCanvasBridge.activeCanvasMode = CompactCanvasMode(rootPage: navigationState.route.rootPage)
+                singleCanvasBridge.activeWorkspaceID = rememberedWorkspaceID
+            }
             lastCompactNavigation = layout.usesCompactNavigation
             // 即使两次换树落在同一轮渲染，也要按每次实际提交暂停或重建观察基线。
             sidebarHighlightCoordinator.synchronize(
@@ -1770,12 +1589,17 @@ struct UnifiedWorkbenchShell: View {
                 return
             }
             if navigationState.selection == .me || navigationState.selection == .devices {
-                let tab: CompactWorkbenchTab = navigationState.selection == .devices ? .devices : .me
+                let wasDevices = navigationState.selection == .devices
+                if wasDevices {
+                    settingsNavigation.migrateDevicesToCompact()
+                }
+                // 宽屏切紧凑时把底层画布恢复到会话/工作区路由，再用「我的」Sheet 承接同一份设置导航栈。
                 applyNavigation(
-                    .compactTabChanged(tab),
+                    .synchronize(navigationState.route, clearsGlobalSettings: true),
                     layout: layout,
                     origin: .layoutSynchronization
                 )
+                presentSheet(.me)
             } else {
                 synchronizeNavigation(for: layout)
             }
@@ -1787,7 +1611,17 @@ struct UnifiedWorkbenchShell: View {
             showingInspector = true
         }
 
-        if navigationState.compactSelectedTab.isGlobalSettings {
+        if sheetPresentationState.presentation?.destination == .me {
+            let migratesToDevices = settingsNavigation.mePath.first == .connection
+            isMigratingSettingsSheetToWide = true
+            updateSheetPresentation { $0.dismiss() }
+            if migratesToDevices {
+                settingsNavigation.migrateDevicesToWide()
+                open(.devices, layout: layout, origin: .layoutSynchronization)
+            } else {
+                open(.me, layout: layout, origin: .layoutSynchronization)
+            }
+        } else if navigationState.compactSelectedTab.isGlobalSettings {
             open(
                 navigationState.compactSelectedTab.destination,
                 layout: layout,
@@ -1850,7 +1684,7 @@ struct UnifiedWorkbenchShell: View {
         }
     }
 
-    private func closeRelatedSubagent(keepInspectorVisible: Bool) {
+    func closeRelatedSubagent(keepInspectorVisible: Bool) {
         if let childID = selectedRelatedSubagent?.id {
             sessionStore.stopRelatedSessionObservation(sessionID: childID)
         }
@@ -1886,6 +1720,11 @@ struct UnifiedWorkbenchShell: View {
         _ commit: SessionSelectionCommit,
         layout: WorkbenchLayout
     ) {
+        if layout.usesCompactNavigation,
+           commit.reason == .notification,
+           sheetPresentationState.presentation?.destination.isSettingsFamily == true {
+            updateSheetPresentation { $0.dismiss() }
+        }
         recordSessionHistory(commit)
         applyNavigation(.selectionCommitted(commit), layout: layout)
     }
