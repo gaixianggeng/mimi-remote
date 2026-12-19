@@ -136,12 +136,20 @@ struct MessageRow: View, Equatable {
         case .sending:
             deliveryCaption(sendingDeliveryCaption)
         case .uncertain:
-            deliveryCaption(L10n.text("ui.sending_result_pending_confirmation"))
+            if message.userDelivery != .desktopQueued {
+                deliveryCaption(L10n.text("ui.sending_result_pending_confirmation"))
+            }
         case .sent:
             if message.userDelivery == .injected {
                 deliveryCaption(L10n.text("ui.conversation_guided"))
             } else if showsActiveDeliveryStatus {
-                deliveryCaption(L10n.text("ui.sent_waiting_for_reply"))
+                if message.userDelivery == .desktopQueued {
+                    Label(L10n.text("ui.desktop_queue_pending"), systemImage: "clock")
+                        .font(themeStore.uiFont(size: captionSize))
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+                } else {
+                    deliveryCaption(L10n.text("ui.sent_waiting_for_reply"))
+                }
             }
         case .confirmed:
             if message.userDelivery == .injected {
@@ -154,7 +162,9 @@ struct MessageRow: View, Equatable {
 
     private var sendingDeliveryCaption: String {
         switch message.userDelivery {
-        case .queued, .desktopQueued:
+        case .desktopQueued:
+            return L10n.text("ui.desktop_queue_sending")
+        case .queued:
             return L10n.text("ui.queuing_to_send")
         case .guided, .injected:
             return L10n.text("ui.guide_is_being_sent")

@@ -59,6 +59,24 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertTrue(queue.writes.isEmpty)
     }
 
+    func testDesktopStatusFollowsPendingMessageAcrossPriorTurnReplies() {
+        var state = DesktopQueueState(available: true, pendingID: "pending", delivery: .queued)
+        var message = ConversationMessage(
+            clientMessageID: "pending", role: .user, content: "Hello", sendStatus: .sent, userDelivery: .desktopQueued
+        )
+        let reply = ConversationMessage(role: .assistant, content: "Earlier turn")
+        let other = ConversationMessage(
+            clientMessageID: "other", role: .user, content: message.content, sendStatus: .sent, userDelivery: .desktopQueued
+        )
+        XCTAssertNil(state.statusBubbleID(in: [other]))
+        XCTAssertEqual(state.statusBubbleID(in: [message, reply, other]), message.id)
+        state.queueWaitTimedOut = true
+        XCTAssertNil(state.statusBubbleID(in: [message]))
+        state.queueWaitTimedOut = false
+        message.sendStatus = .confirmed
+        XCTAssertNil(state.statusBubbleID(in: [message]))
+    }
+
     func testDesktopQueueRequiresWriterConflictAndWaitsForMatchingHistory() async throws {
         let fixture = makeFixture(sourceStatus: "history")
         let store = fixture.store

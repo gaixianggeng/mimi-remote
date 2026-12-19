@@ -11947,6 +11947,22 @@
         }
       }
     },
+    "ui.desktop_queue_blocked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can type again once your computer starts processing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑开始处理后可继续输入"
+          }
+        }
+      }
+    },
     "ui.desktop_queue_check": {
       "localizations": {
         "en": {
@@ -12070,7 +12086,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已排队，等待电脑执行"
+            "value": "已排队，等待电脑处理"
           }
         }
       }
@@ -12080,13 +12096,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Message Codex on your computer"
+            "value": "Send to computer (text only)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "继续对话，仅支持文字"
+            "value": "发到电脑（仅支持文字）"
           }
         }
       }

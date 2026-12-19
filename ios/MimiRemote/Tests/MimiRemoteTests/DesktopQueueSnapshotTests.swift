@@ -26,6 +26,57 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
 
+    func testPhoneDesktopModeDark() async throws {
+        let settings = DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .medium)
+        let image = try await render(width: 390, scheme: .dark) {
+            DesktopQueueComposer(
+                state: DesktopQueueState(available: true, settings: settings),
+                onEdit: { _ in }, onSend: {}, onCheck: {}
+            )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testQueuedMessageOnPhoneDark() async throws {
+        let message = ConversationMessage(
+            clientMessageID: "queued", role: .user, content: "什么进度",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000), sendStatus: .sent, userDelivery: .desktopQueued
+        )
+        let queued = DesktopQueueState(
+            available: true, pendingText: message.content, pendingID: "queued", delivery: .queued
+        )
+        let showsStatus = queued.statusBubbleID(in: [message]) == message.id
+        let image = try await render(width: 390, scheme: .dark) {
+            MessageRow(
+                message: message, themeVersion: 0,
+                layout: ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact),
+                showsActiveDeliveryStatus: showsStatus, showsCrossSessionOrigin: false,
+                skills: [], retry: { _ in }, stop: {}, previewFile: { URL(fileURLWithPath: $0) }
+            )
+            .environment(\.conversationRepeatedTimestamp, true)
+            DesktopQueueComposer(
+                state: queued, showsStatusInBubble: showsStatus,
+                onEdit: { _ in }, onSend: {}, onCheck: {}
+            )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testLargeTextAndLongDraft() async throws {
+        let image = try await render(width: 320, scheme: .dark) {
+            DesktopQueueComposer(
+                state: DesktopQueueState(
+                    available: true, text: "检查提交，整理今天的进展并列出尚未完成的工作。",
+                    settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .sandboxDisabled, reasoningEffort: .medium)
+                ),
+                onEdit: { _ in }, onSend: {}, onCheck: {}
+            )
+            .dynamicTypeSize(.accessibility1)
+            .environment(\.phoneConversationKeyboardVisible, true)
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
     func testInputSendingAndQueuedOnPhone() async throws {
         let text = "帮我检查一下今天的提交"
         let image = try await render(width: 390, scheme: .light) {

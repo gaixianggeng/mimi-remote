@@ -1,6 +1,18 @@
 import SwiftUI
 
+extension DesktopQueueState {
+    // 电脑可能还在回复上一轮。用本次提交的标识定位气泡，不能用最后一条回复推断是否已出队。
+    func statusBubbleID(in messages: [ConversationMessage]) -> UUID? {
+        guard let pendingID, !queueWaitTimedOut else { return nil }
+        return messages.last {
+            $0.role == .user && $0.clientMessageID == pendingID && $0.userDelivery == .desktopQueued
+                && ($0.sendStatus == .sending || $0.sendStatus == .sent || $0.sendStatus == .uncertain)
+        }?.id
+    }
+}
+
 struct DesktopQueueContainer: View {
+    @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var store: SessionStore
     let lease: HostSessionLease
 
@@ -19,6 +31,7 @@ struct DesktopQueueContainer: View {
             } else if eligibleLease == lease, let state, state.available {
                 DesktopQueueComposer(
                     state: state,
+                    showsStatusInBubble: state.statusBubbleID(in: conversationStore.messages(for: lease.sessionID)) != nil,
                     modelOptions: store.appServerModelOptions,
                     onEdit: { store.updateDesktopText($0, for: lease) },
                     onSend: { Task { await store.sendDesktopText(for: lease) } },
@@ -98,6 +111,7 @@ struct DesktopQueueComposer: View {
     private var typography = ConversationTypography()
 
     let state: DesktopQueueState
+    let showsStatusInBubble: Bool
     let modelOptions: [CodexAppServerModelOption]
     let onEdit: (String) -> Void
     let onSend: () -> Void
@@ -106,6 +120,7 @@ struct DesktopQueueComposer: View {
 
     init(
         state: DesktopQueueState,
+        showsStatusInBubble: Bool = false,
         modelOptions: [CodexAppServerModelOption] = [],
         onEdit: @escaping (String) -> Void,
         onSend: @escaping () -> Void,
@@ -113,6 +128,7 @@ struct DesktopQueueComposer: View {
         recovery: (title: String, action: () -> Void)? = nil
     ) {
         self.state = state
+        self.showsStatusInBubble = showsStatusInBubble
         self.modelOptions = modelOptions
         self.onEdit = onEdit
         self.onSend = onSend
@@ -202,7 +218,9 @@ struct DesktopQueueComposer: View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
         VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
-            if state.delivery != nil || pending {
+            if pending {
+                pendingRow(tokens: tokens)
+            } else if state.delivery != nil {
                 embeddedStatusRow(tokens: tokens)
             }
 
@@ -213,12 +231,12 @@ struct DesktopQueueComposer: View {
 
             if collapsed && !pending {
                 collapsedInput(tokens: tokens)
-            } else {
-                inputRow(tokens: tokens, pending: pending)
-                if !pending {
-                    HStack(spacing: 4) {
-                        DesktopQueueSettingsBar(settings: state.settings, modelOptions: modelOptions, tokens: tokens)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            } else if !pending {
+                inputRow(tokens: tokens)
+                HStack(spacing: 4) {
+                    DesktopQueueSettingsBar(settings: state.settings, modelOptions: modelOptions, tokens: tokens)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !usesPhoneChrome {
                         sendButton(tokens: tokens)
                     }
                 }
@@ -238,7 +256,8 @@ struct DesktopQueueComposer: View {
                 voiceAccentBorderColor: nil,
                 solidBorderColor: cardBorderColor(tokens),
                 borderWidth: cardBorderWidth,
-                presentsInGlassContainer: chromeUnderlay.groupsLiquidGlass
+                // 折叠后只剩一个按钮。iPad 横屏下分组玻璃会让它的辅助功能坐标偏离实际位置。
+                presentsInGlassContainer: !collapsed && chromeUnderlay.groupsLiquidGlass
             )
         )
         .tint(tokens.accent)
@@ -318,48 +337,53 @@ struct DesktopQueueComposer: View {
         .padding(.leading, 10)
     }
 
-    private func inputRow(tokens: ThemeTokens, pending: Bool) -> some View {
-        let increasedContrast = colorSchemeContrast == .increased
-        return HStack(alignment: .bottom, spacing: 8) {
-            if pending {
-                Text(state.displayPendingText)
-                    .font(themeStore.uiFont(size: typography.bodySize))
-                    .foregroundStyle(tokens.conversationPrimaryText)
-                    .lineLimit(3)
-                    .textSelection(.enabled)
+    private func pendingRow(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 8) {
+            if showsStatusInBubble && !isWarningStatus {
+                Text(L10n.text("ui.desktop_queue_blocked"))
+                    .font(themeStore.uiFont(.subheadline))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
-                    .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
-                    .transition(.opacity)
-                trailingPendingControl(tokens: tokens, increasedContrast: increasedContrast)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                TextField(
-                    "",
-                    text: Binding(get: { state.text }, set: onEdit),
-                    prompt: Text(L10n.text("ui.desktop_queue_placeholder"))
-                        .foregroundStyle(tokens.conversationTertiaryText),
-                    axis: .vertical
-                )
-                .font(themeStore.uiFont(size: typography.bodySize))
-                .foregroundStyle(tokens.conversationPrimaryText)
-                .focused($focused)
-                .lineLimit(1...5)
-                .padding(.leading, 10)
-                .frame(minHeight: ConversationMetrics.hitTarget, alignment: .center)
-                .accessibilityIdentifier("desktopQueue.input")
-                if !usesPhoneChrome {
-                    Button {
-                        dismissInput()
-                        collapsed = true
-                    } label: {
-                        disclosure(expanded: true, tokens: tokens)
-                    }
-                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                    .accessibilityLabel(L10n.text("ui.collapse_input_box"))
-                    .accessibilityIdentifier("desktopQueue.collapse")
+                // 重连尚未载入气泡、超时或结果不明时，保留核对提示和恢复入口。
+                embeddedStatusRow(tokens: tokens)
+            }
+            trailingPendingControl(tokens: tokens, increasedContrast: colorSchemeContrast == .increased)
+        }
+    }
+
+    private func inputRow(tokens: ThemeTokens) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            TextField(
+                "",
+                text: Binding(get: { state.text }, set: onEdit),
+                prompt: Text(L10n.text("ui.desktop_queue_placeholder"))
+                    .foregroundStyle(tokens.conversationTertiaryText),
+                axis: .vertical
+            )
+            .font(themeStore.uiFont(size: typography.bodySize))
+            .foregroundStyle(tokens.conversationPrimaryText)
+            .focused($focused)
+            .lineLimit(1...5)
+            .padding(.leading, 10)
+            .frame(minHeight: ConversationMetrics.hitTarget, alignment: .center)
+            .accessibilityIdentifier("desktopQueue.input")
+            if usesPhoneChrome {
+                sendButton(tokens: tokens)
+            } else {
+                Button {
+                    dismissInput()
+                    collapsed = true
+                } label: {
+                    disclosure(expanded: true, tokens: tokens)
                 }
+                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                .accessibilityLabel(L10n.text("ui.collapse_input_box"))
+                .accessibilityIdentifier("desktopQueue.collapse")
             }
         }
-        .animation(stateMotion, value: pending)
     }
 
     private func dismissInput() {
@@ -477,6 +501,8 @@ struct DesktopQueueComposer: View {
 /// 电脑持有写入权。只读标签沿用普通输入栏排版，不挂载菜单或修改下一轮设置。
 private struct DesktopQueueSettingsBar: View {
     @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
+    @ScaledMetric(relativeTo: .footnote) private var metadataSize: CGFloat = 13
     let settings: DesktopQueueSettings?
     let modelOptions: [CodexAppServerModelOption]
     let tokens: ThemeTokens
@@ -499,33 +525,66 @@ private struct DesktopQueueSettingsBar: View {
 
     var body: some View {
         if settings?.model != nil || settings?.access != nil {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    modelLabel(compact: false)
-                    permissionLabel
-                    Spacer(minLength: 12)
-                    computerLabel(L10n.text("ui.desktop_queue_on_computer"))
-                }
-                HStack(spacing: 0) {
-                    modelLabel(compact: true)
-                    permissionLabel
-                }
-                // 小屏或很长的模型名按内容换行，发送按钮始终留在屏幕内。
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(modelTitle, systemImage: Self.computerIcon)
-                        .accessibilityLabel(modelAccessibilityLabel)
-                        .accessibilityIdentifier("desktopQueue.model")
-                    Label(accessTitle, systemImage: accessIcon)
-                        .foregroundStyle(accessColor)
-                        .accessibilityIdentifier("desktopQueue.access")
-                }
-                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
-                .foregroundStyle(tokens.conversationSecondaryText)
-                .padding(.horizontal, 8)
-                .fixedSize(horizontal: false, vertical: true)
+            if phoneKeyboardVisible != nil {
+                phoneSettings
+            } else {
+                padSettings
             }
         } else {
             computerLabel(L10n.text("ui.desktop_queue_hint"))
+        }
+    }
+
+    private var phoneSettings: some View {
+        let model = Label(modelTitle, systemImage: Self.computerIcon)
+            .accessibilityLabel(modelAccessibilityLabel)
+            .accessibilityIdentifier("desktopQueue.model")
+        let permission = Label(accessTitle, systemImage: accessIcon)
+            .foregroundStyle(accessColor)
+            .accessibilityIdentifier("desktopQueue.access")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                model
+                Spacer(minLength: 12)
+                permission
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                model
+                permission
+            }
+        }
+        .font(themeStore.uiFont(size: metadataSize, weight: .medium))
+        .foregroundStyle(tokens.conversationSecondaryText)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private var padSettings: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                modelLabel(compact: false)
+                permissionLabel
+                Spacer(minLength: 12)
+                computerLabel(L10n.text("ui.desktop_queue_on_computer"))
+            }
+            HStack(spacing: 0) {
+                modelLabel(compact: true)
+                permissionLabel
+            }
+            // 小屏或很长的模型名按内容换行，发送按钮始终留在屏幕内。
+            VStack(alignment: .leading, spacing: 4) {
+                Label(modelTitle, systemImage: Self.computerIcon)
+                    .accessibilityLabel(modelAccessibilityLabel)
+                    .accessibilityIdentifier("desktopQueue.model")
+                Label(accessTitle, systemImage: accessIcon)
+                    .foregroundStyle(accessColor)
+                    .accessibilityIdentifier("desktopQueue.access")
+            }
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+            .foregroundStyle(tokens.conversationSecondaryText)
+            .padding(.horizontal, 8)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
