@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Split MimiRemoteTests into balanced shards and merge shard xcresult JSON."""
 import argparse
-import sys
 import importlib.util
 import json
 import sys

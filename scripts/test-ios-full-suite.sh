@@ -209,6 +209,11 @@ if [[ "${#shard_ids[@]}" -ge 2 ]]; then
           [[ -n "$selector" ]] || continue
           args+=("-only-testing:MimiRemoteTests/$selector")
         done < "$shard_dir/shard$index.txt"
+        # 租约跟持有它的子 shell 走，测试结束才释放，避免和其他 worktree 抢同一台模拟器。
+        source ./scripts/ios-device-lease.sh
+        ios_lease_acquire_wait simulator "${shard_ids[$index]}" "iPad Pro 13-inch (M5)" \
+          "full-suite shard ${index}" "${IOS_DERIVED_DATA_PATH:-}" || exit $?
+        ios_lease_install_traps
         xcrun simctl boot "${shard_ids[$index]}" >/dev/null 2>&1 || true
         xcodebuild test-without-building \
           -project ios/MimiRemote/MimiRemote.xcodeproj \
@@ -245,8 +250,13 @@ if [[ "${#shard_ids[@]}" -ge 2 ]]; then
       cat "$shard_dir/shard$index.log"
     done
     if [[ "${#shard_json[@]}" -eq "$shard_count" ]]; then
-      mkdir -p "$result_bundle"
       python3 ./scripts/ios-full-suite-shards.py merge --output "$result_dir/tests.json" "${shard_json[@]}" || test_status=$?
+      shard_bundles=()
+      for ((index = 0; index < shard_count; index++)); do
+        shard_bundles+=("$shard_dir/shard$index.xcresult")
+      done
+      rm -rf "$result_bundle"
+      xcrun xcresulttool merge --output-path "$result_bundle" "${shard_bundles[@]}" || test_status=$?
     fi
   fi
 else
