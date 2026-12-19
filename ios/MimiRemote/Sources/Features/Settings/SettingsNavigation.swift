@@ -289,7 +289,24 @@ final class SettingsNavigationState: ObservableObject {
     let connectionDraft = ConnectionSettingsDraft()
     let transientPreferences = SettingsTransientPreferences()
 
+    // 工作台在宽屏设备栏和紧凑「我的」之间共用此状态。独立设置弹窗和首次配对各自持有独立状态。
+    let isWorkbench: Bool
     private var isMigratingDevicePath = false
+
+    init(isWorkbench: Bool = false) {
+        self.isWorkbench = isWorkbench
+    }
+
+    private var currentDevicePath: [SettingsDestination] {
+        get { isWorkbench && mePath.first == .connection ? mePath : devicePath }
+        set {
+            if isWorkbench && mePath.first == .connection {
+                mePath = newValue
+            } else {
+                devicePath = newValue
+            }
+        }
+    }
 
     // 宽屏设备栈和紧凑「我的」栈承载同一轮配对，搬移已有页面时保留草稿反馈。
     func migrateDevicesToCompact() {
@@ -310,14 +327,14 @@ final class SettingsNavigationState: ObservableObject {
     func finishPairingInDevices(_ completion: PendingConnectionPairingCompletion, activeProfileID: String?) {
         switch completion {
         case .finish:
-            if devicePath.last == .addComputer {
-                devicePath.removeLast()
+            if currentDevicePath.last == .addComputer {
+                currentDevicePath.removeLast()
             }
         case .managedInDevices(let profileID):
             if profileID == activeProfileID {
                 openManagedConnectionInDevices(replacesAddComputer: true)
-            } else if devicePath.last == .addComputer {
-                devicePath.removeLast()
+            } else if currentDevicePath.last == .addComputer {
+                currentDevicePath.removeLast()
             }
         case .managedInScannerStack, .managedInWorkbench:
             break
@@ -325,11 +342,21 @@ final class SettingsNavigationState: ObservableObject {
     }
 
     func openManagedConnectionInDevices(replacesAddComputer: Bool = true) {
-        if replacesAddComputer, devicePath.last == .addComputer {
-            devicePath[devicePath.count - 1] = .managedConnection
-        } else if devicePath.last != .managedConnection {
-            devicePath.append(.managedConnection)
+        var path = currentDevicePath
+        if replacesAddComputer, path.last == .addComputer {
+            path.removeLast()
         }
+        if path.last != .managedConnection {
+            path.append(.managedConnection)
+        }
+        if path != currentDevicePath {
+            currentDevicePath = path
+        }
+    }
+
+    func openManualConnectionInDevices() {
+        guard currentDevicePath.last != .addComputer else { return }
+        currentDevicePath.append(.addComputer)
     }
 
     /// 设备 Tab 使用 `devicePath`，独立设置 Sheet 与首次连接使用 `mePath`；

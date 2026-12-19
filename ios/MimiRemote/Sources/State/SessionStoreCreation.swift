@@ -606,21 +606,21 @@ extension SessionStore {
 
     /// 草稿断线态点击「重新连接」时先重验当前主机链路，连通后再刷新工作区与助手可用性，保留当前草稿上下文。
     func reconnectHostForCurrentDraft() async {
-        guard !appStore.hasNoConfiguredHost else { return }
-        let hostScope = appStore.activeHostScope
+        guard !appStore.hasNoConfiguredHost, selectedSession?.isLocalDraft == true else { return }
+        let selection = currentSelectionLease()
         if let controller = tailcatExperimentController,
            appStore.isTailcatExperimentModeEnabled,
            appStore.tailcatExperimentEndpoint == nil {
             _ = await controller.recoverRouteFromForeground(appStore: appStore)
         }
+        // 重连期间用户可能已切走，旧请求不能清掉新页面的错误或替它发起刷新。
+        guard isSelectionLeaseCurrent(selection) else { return }
         let connected = await appStore.preflightConnection(force: true)
-        guard appStore.activeHostScope == hostScope else { return }
-        if connected {
-            setErrorMessage(nil)
-            await refreshAll(autoAttach: false)
-            guard appStore.activeHostScope == hostScope else { return }
-            _ = await checkRuntimeAvailability(expectedHostScope: hostScope, now: Date())
-        }
+        guard connected, isSelectionLeaseCurrent(selection) else { return }
+        setErrorMessage(nil)
+        await refreshAll(autoAttach: false)
+        guard isSelectionLeaseCurrent(selection) else { return }
+        _ = await checkRuntimeAvailability(expectedHostScope: selection.hostScope, now: Date())
     }
 
     private func resolveCompactDraftProjectID(

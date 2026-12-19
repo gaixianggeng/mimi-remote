@@ -281,53 +281,87 @@ struct SessionBottomTabBarModifier: ViewModifier {
 }
 
 extension UnifiedWorkbenchShell {
+    /// 独立设置和新建会话各自拥有导航栈，不能承接工作台的中转页。
+    enum PendingDeviceRouteHost: Equatable {
+        case blocked
+        case compact
+        case wide
+
+        static func resolve(
+            usesCompactNavigation: Bool,
+            sheet: WorkbenchSheetDestination?,
+            lastPresentedSheet: WorkbenchSheetDestination?,
+            settingsModalIsPresented: Bool
+        ) -> Self {
+            guard !settingsModalIsPresented else { return .blocked }
+            if let sheet {
+                return sheet == .me && usesCompactNavigation ? .compact : .blocked
+            }
+            guard lastPresentedSheet == nil else { return .blocked }
+            return usesCompactNavigation ? .compact : .wide
+        }
+
+        @MainActor
+        func consumeManagedRoute(
+            from store: ManagedConnectionEntitlementStore
+        ) -> ManagedConnectionEntitlementStore.PendingRoute? {
+            guard self != .blocked, store.pendingRoute != nil else { return nil }
+            return store.consumePendingRoute()
+        }
+
+        @MainActor
+        func consumeRelaySetup(from store: SessionStore) -> Bool {
+            guard self != .blocked, let profileID = store.mimiRelaySetupProfileID else { return false }
+            store.mimiRelaySetupProfileID = nil
+            return profileID == store.appStore.activeConnectionProfileID
+        }
+    }
+
     struct PendingRelaySetupTrigger: Equatable {
         let profileID: String?
-        let isScannerCoverPresented: Bool
+        let host: PendingDeviceRouteHost
     }
 
     struct PendingManagedRouteTrigger: Equatable {
         let route: ManagedConnectionEntitlementStore.PendingRoute?
-        let isScannerCoverPresented: Bool
+        let host: PendingDeviceRouteHost
     }
 
     var pendingRelaySetupTaskID: PendingRelaySetupTrigger {
         PendingRelaySetupTrigger(
             profileID: sessionStore.mimiRelaySetupProfileID,
-            isScannerCoverPresented: settingsQRCodeScanner.isCoverPresented
+            host: pendingDeviceRouteHost
         )
     }
 
     var pendingManagedConnectionRouteTaskID: PendingManagedRouteTrigger {
         PendingManagedRouteTrigger(
             route: managedConnectionEntitlementStore.pendingRoute,
-            isScannerCoverPresented: settingsQRCodeScanner.isCoverPresented
+            host: pendingDeviceRouteHost
         )
     }
 
     /// 兑换链接可能在首次连接时打开，那时工作台还不存在；工作台出现后再把用户带到下一步（#949）。
     func applyPendingManagedConnectionRoute(layout: WorkbenchLayout) {
-        guard !settingsQRCodeScanner.isCoverPresented,
-              let route = managedConnectionEntitlementStore.consumePendingRoute() else { return }
+        guard !Task.isCancelled, layout.usesCompactNavigation == isCompactCanvasActive,
+              let route = pendingDeviceRouteHost.consumeManagedRoute(from: managedConnectionEntitlementStore)
+        else { return }
         // 兑换链接只对内置连接算选择了 Mimi；Tailscale、局域网保留原线路。
         if route == .connectComputer, let profile = sessionStore.appStore.activeConnectionProfile,
            profile.connectionRoute.usesTailcat {
             sessionStore.tailcatExperimentController?.selectRelayService(.mimi, profileID: profile.id)
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore, retry: true)
         }
-        openConnectionSettings(layout: layout)
-        if layout.usesCompactNavigation {
-            settingsNavigation.mePath = [.connection, .managedConnection]
-        } else {
-            settingsNavigation.devicePath = [.managedConnection]
-        }
+        openManagedDeviceSettings(layout: layout)
     }
 
     func applyPendingRelaySetup(layout: WorkbenchLayout) {
-        guard !settingsQRCodeScanner.isCoverPresented,
-              let profileID = sessionStore.mimiRelaySetupProfileID else { return }
-        sessionStore.mimiRelaySetupProfileID = nil
-        guard profileID == sessionStore.appStore.activeConnectionProfileID else { return }
+        guard !Task.isCancelled, layout.usesCompactNavigation == isCompactCanvasActive,
+              pendingDeviceRouteHost.consumeRelaySetup(from: sessionStore) else { return }
+        openManagedDeviceSettings(layout: layout)
+    }
+
+    private func openManagedDeviceSettings(layout: WorkbenchLayout) {
         openConnectionSettings(layout: layout)
         if layout.usesCompactNavigation {
             settingsNavigation.mePath = [.connection, .managedConnection]

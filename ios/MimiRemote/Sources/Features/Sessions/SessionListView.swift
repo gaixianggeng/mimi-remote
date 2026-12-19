@@ -518,7 +518,7 @@ struct SessionListView: View {
         .onChange(of: directoryKey) { previousKey, _ in
             workspacePages.deactivate(previousKey)
         }
-        .task(id: directoryKey) {
+        .task(id: workspacePages.selectionID(for: directoryKey, in: sessionStore)) {
             await workspacePages.select(directoryKey, in: sessionStore)
         }
         .task(id: directoryKey.map { _ in sessionStore.availableRuntimeProviders }) {

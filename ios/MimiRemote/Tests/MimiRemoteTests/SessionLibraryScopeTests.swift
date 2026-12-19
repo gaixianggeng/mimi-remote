@@ -424,7 +424,10 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(snapshot(makeWideContext(project: second)).visibleSessions.map(\.id), [other.id])
     }
 
-    func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {
+    private func wideDirectoryFixture() throws -> (
+        project: AgentProject, first: [AgentSession], older: AgentSession, client: MockSessionStoreClient,
+        store: SessionStore, key: WorkspaceMergedPresentationKey, pages: WideWorkspaceSessionPages
+    ) {
         let project = makeProject(id: "wide-directory")
         let first = (0..<SessionStore.initialSessionPageLimit).map {
             session("first-\($0)", project: project, dir: project.path)
@@ -434,7 +437,8 @@ final class SessionLibraryScopeTests: XCTestCase {
             projects: [project],
             sessions: [],
             workspacePages: [project.id: SessionsPage(sessions: first, nextCursor: "older", hasMore: true)],
-            cursorPages: ["older": SessionsPage(sessions: [older])]
+            cursorPages: ["older": SessionsPage(sessions: [older])],
+            controlledGlobalSessionsHandler: { _, _ in SessionsPage(sessions: first + [older]) }
         )
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
@@ -447,6 +451,11 @@ final class SessionLibraryScopeTests: XCTestCase {
         let context = makeWideContext(project: project, scope: .single(.codex))
         let key = try XCTUnwrap(context.directoryKey(hostScope: store.appStore.activeHostScope))
         let pages = WideWorkspaceSessionPages()
+        return (project, first, older, client, store, key, pages)
+    }
+
+    func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {
+        let (project, first, older, client, store, key, pages) = try wideDirectoryFixture()
         await pages.select(key, in: store)
         XCTAssertTrue(pages.status(for: key).hasMore)
         XCTAssertEqual(Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id)), Set(first.map(\.id)))
@@ -462,6 +471,83 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex", "codex"])
         let visible = store.sessionLibrarySessions(workspaceID: project.id)
         XCTAssertEqual(Set(visible.map(\.id)), Set((first + [older]).map(\.id)))
+    }
+
+    func testWideWorkspaceRestoresPaginationAfterAuthoritativeRefreshDuringSearch() async throws {
+        let (project, first, older, _, store, key, pages) = try wideDirectoryFixture()
+        await pages.select(key, in: store)
+        await pages.loadMore(key, in: store)
+        XCTAssertFalse(pages.status(for: key).hasMore)
+
+        store.sessionSearchQuery = "older"
+        await pages.select(nil, in: store)
+        await store.refreshSelectedProjectSessions(showLoading: false)
+        await store.refreshSessionLibraryIndex(authoritative: true)
+        store.sessionSearchQuery = ""
+        XCTAssertTrue(store.sessionLibrarySessions(workspaceID: "all").contains { $0.id == older.id })
+        XCTAssertFalse(store.sessionLibrarySessions(workspaceID: project.id).contains { $0.id == older.id },
+                       "全库发现不能替代被权威首屏覆盖的目录归属")
+
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+        await pages.loadMore(key, in: store)
+        XCTAssertEqual(Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id)), Set((first + [older]).map(\.id)))
+        XCTAssertFalse(pages.status(for: key).hasMore)
+    }
+
+    func testWideWorkspaceResumesPaginationAfterForegroundFirstPageReplacesMembership() async throws {
+        let (project, first, older, _, store, key, pages) = try wideDirectoryFixture()
+        let original = pages.selectionID(for: key, in: store)
+        await pages.select(key, in: store)
+        await pages.loadMore(key, in: store)
+        XCTAssertFalse(pages.status(for: key).hasMore)
+        XCTAssertEqual(pages.selectionID(for: key, in: store), original)
+        store.controlledGlobalSessionIDs = [older.id]
+        XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+            workspace: AgentWorkspace(project: project),
+            page: SessionsPage(sessions: first, nextCursor: "older", hasMore: true),
+            consistency: .authoritative
+        ))
+        let updated = pages.selectionID(for: key, in: store)
+        XCTAssertNotEqual(updated, original)
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+        await pages.loadMore(key, in: store)
+        XCTAssertEqual(pages.selectionID(for: key, in: store), updated)
+        XCTAssertTrue(store.sessionLibrarySessions(workspaceID: project.id).contains { $0.id == older.id })
+    }
+
+    func testWideWorkspaceRestartsOnlyAfterDeferredDirectoryResetCommits() async throws {
+        let (project, first, older, client, store, key, pages) = try wideDirectoryFixture()
+        await pages.select(key, in: store)
+        await pages.loadMore(key, in: store)
+        let selection = pages.selectionID(for: key, in: store)
+        store.controlledGlobalSessionIDs = [older.id]
+
+        let page = SessionLibraryDirectoryBatchEntry(
+            workspace: AgentWorkspace(project: project), runtimeProvider: "codex",
+            page: SessionsPage(sessions: first, nextCursor: "older", hasMore: true),
+            requestedCursor: nil, requestLineage: nil
+        )
+        func commit(_ consistency: SessionListConsistency) {
+            store.commitOrDeferSessionLibraryDirectoryBatch(
+                [page], hostScope: key.hostScope, generation: store.appStore.connectionGeneration,
+                consistency: consistency, restartsFromFirst: consistency == .authoritative, settlement: nil
+            )
+        }
+        commit(.fastIndexed)
+        XCTAssertEqual(pages.selectionID(for: key, in: store), selection)
+        store.setWorkspaceHorizontalScrollActive(true)
+        commit(.authoritative)
+        XCTAssertEqual(pages.selectionID(for: key, in: store), selection)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older"])
+
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNotEqual(pages.selectionID(for: key, in: store), selection)
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+        await pages.loadMore(key, in: store)
+        XCTAssertTrue(store.sessionLibrarySessions(workspaceID: project.id).contains { $0.id == older.id })
     }
 
     private func makeWideContext(

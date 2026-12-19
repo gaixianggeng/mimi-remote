@@ -20,7 +20,7 @@ struct UnifiedWorkbenchShell: View {
     @Binding var restorationRoute: WorkbenchRestorationRoute
     var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
-    @StateObject var settingsNavigation = SettingsNavigationState()
+    @StateObject var settingsNavigation = SettingsNavigationState(isWorkbench: true)
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
     @State private var isLandscapeWindow = false
@@ -259,6 +259,14 @@ struct UnifiedWorkbenchShell: View {
     }
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
+    var pendingDeviceRouteHost: PendingDeviceRouteHost {
+        .resolve(
+            usesCompactNavigation: isCompactCanvasActive,
+            sheet: sheetPresentationState.presentation?.destination,
+            lastPresentedSheet: lastPresentedSheetDestination,
+            settingsModalIsPresented: settingsModalIsPresented
+        )
+    }
     var presentedHostSwitchNoticeIDBinding: Binding<UUID?> { $presentedHostSwitchNoticeID }
     var isCompactCanvasActive: Bool { lastCompactNavigation != false }
     var rememberedWorkspaceID: String? { workspaceBrowseSelection.workspaceID }
@@ -292,22 +300,15 @@ struct UnifiedWorkbenchShell: View {
 
     private func dismissSheet() {
         let dismissedDestination = lastPresentedSheetDestination
-        // 关闭后必须清空来源，下一次键盘、恢复或程序化展示才能安全走 fallback。
         settingsSheetOpensRepair = false
         updateSheetPresentation { $0.dismiss() }
         if isMigratingSettingsSheetToWide {
             isMigratingSettingsSheetToWide = false
-        } else if sheetPresentationState.presentation == nil {
-            switch dismissedDestination {
-            case .me:
-                if sessionStore.mimiRelaySetupProfileID == nil,
-                   managedConnectionEntitlementStore.pendingRoute == nil {
-                    settingsNavigation.mePath = []
-                }
-            case .newSession, .settings, nil:
-                break
-            }
+        } else if dismissedDestination == .me {
+            settingsNavigation.mePath = []
         }
+        // SwiftUI 会先将 sheet 绑定写回 nil。等到 onDismiss 完成清理才允许消费下一次跳转。
+        lastPresentedSheetDestination = nil
     }
 
     private func updateSheetPresentation(_ update: (inout WorkbenchSheetPresentationState) -> Void) {

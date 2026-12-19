@@ -599,6 +599,7 @@ extension SessionStore {
         requestedCursor: String? = nil,
         preserveAllLoaded: Bool = false,
         restartsFromFirst: Bool = false,
+        directoryPageAlreadyRecorded: Bool = false,
         requestLineage: UUID? = nil
     ) -> Bool {
         guard isCurrentWorkspaceIdentity(workspace) else { return false }
@@ -622,12 +623,17 @@ extension SessionStore {
             // 必须丢弃，不能把 completion 或 opaque cursor 倒回上一批。
             return false
         }
-        recordWorkspaceDirectorySessionPage(
-            page.sessions,
-            in: workspace,
-            runtimeProvider: runtimeProvider,
-            replacing: consistency == .authoritative && requestedCursor == nil
-        )
+        if !directoryPageAlreadyRecorded {
+            let replacesDirectory = consistency == .authoritative && requestedCursor == nil
+            recordWorkspaceDirectorySessionPage(
+                page.sessions, in: workspace, runtimeProvider: runtimeProvider, replacing: replacesDirectory
+            )
+            // 回前台和重连也会用首屏替换目录。分页器自己的请求已由调用方登记，不能触发自刷新。
+            if replacesDirectory {
+                let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtimeProvider)
+                sessionLibraryDirectoryResetIDs[key] = UUID()
+            }
+        }
         let pageSessions = sessions(page.sessions, in: workspace)
         let presentationWindowComplete = isWorkspaceSessionPresentationWindowComplete(
             workspace: workspace,

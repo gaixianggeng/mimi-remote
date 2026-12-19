@@ -265,8 +265,23 @@ final class SessionListProjectionCache {
 /// 已加载历史、置顶、本地草稿、父子会话和状态筛选的统一投影。
 @MainActor
 final class WideWorkspaceSessionPages {
+    struct SelectionID: Equatable {
+        let key: WorkspaceMergedPresentationKey
+        let directoryResets: [UUID?]
+    }
+
     private let coordinator = WorkspaceMergedSessionCoordinator()
+    private var directoryResetsByKey: [WorkspaceMergedPresentationKey: [UUID?]] = [:]
     private(set) var activeKey: WorkspaceMergedPresentationKey?
+
+    func selectionID(for key: WorkspaceMergedPresentationKey?, in store: SessionStore) -> SelectionID? {
+        guard let key, let workspace = store.workspacesByID[key.workspaceID] else { return nil }
+        let resets = key.enabledRuntimes.map { runtime in
+            let scope = store.workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime.runtimeProvider)
+            return store.sessionLibraryDirectoryResetIDs[scope]
+        }
+        return SelectionID(key: key, directoryResets: resets)
+    }
 
     func deactivate(_ key: WorkspaceMergedPresentationKey?) {
         guard let key, key == activeKey else { return }
@@ -280,13 +295,17 @@ final class WideWorkspaceSessionPages {
             deactivate(activeKey)
             activeKey = key
         }
-        guard let key, let project = project(for: key, in: store) else { return }
-        if coordinator.needsInitialPages(for: key) {
+        guard let key, let project = project(for: key, in: store),
+              let selection = selectionID(for: key, in: store) else { return }
+        // 全库或前台刷新会把目录归属替换为新首屏。旧游标即使已经耗尽，也不能继续描述新目录。
+        let previous = directoryResetsByKey.updateValue(selection.directoryResets, forKey: key)
+        let wasReset = previous.map { $0 != selection.directoryResets } ?? false
+        if wasReset || coordinator.needsInitialPages(for: key) {
             await coordinator.refresh(
                 project: project,
                 key: key,
                 sessionStore: store,
-                resumingMissingFirstPages: true
+                resumingMissingFirstPages: !wasReset
             )
         }
         await reconcile(key, in: store)
@@ -307,6 +326,10 @@ final class WideWorkspaceSessionPages {
 
     func loadMore(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
         guard let project = project(for: key, in: store) else { return }
+        guard directoryResetsByKey[key] == selectionID(for: key, in: store)?.directoryResets else {
+            await select(key, in: store)
+            return
+        }
         let status = coordinator.directoryPageStatus(for: key)
         guard status.hasMore, !status.isBusy else { return }
         await coordinator.loadMore(project: project, key: key, sessionStore: store, showsAllLoadedRows: true)

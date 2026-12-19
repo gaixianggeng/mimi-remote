@@ -15,9 +15,10 @@ struct ConnectionSettingsView: View {
     // push 进导航栈后，设置根层已经不在被呈现的层级里，挂在那里的 presenter 不会呈现。
     // 这里是整页而不是 Form.Section，Section 刷新不会销毁它（MIM-63）。
     @StateObject private var navigation: SettingsNavigationState
-    // 扫码回落到手动连接时推出添加电脑页；用 isPresented 形式不依赖所在的是哪条导航栈。
+    // 仅独立设置与首次连接使用本页的布尔导航。工作台使用可随布局迁移的路径。
     @State private var isPresentingAddComputerForManualConnection = false
     var isDevicesTab = false
+    private var usesWorkbenchDevicePath: Bool { isDevicesTab || navigation.isWorkbench }
     /// 快照测试传 false：线路行保持「未检测」，也不在进入页面时重新探测连接状态，
     /// 不让网络耗时、时间戳和探测结果进基线。
     var probesRouteAutomatically = true
@@ -45,14 +46,14 @@ struct ConnectionSettingsView: View {
                 mode: .deviceHome,
                 onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
                 onRequestManualConnection: {
-                    if isDevicesTab {
-                        navigation.devicePath.append(.addComputer)
+                    if usesWorkbenchDevicePath {
+                        navigation.openManualConnectionInDevices()
                     } else {
                         navigation.connectionDraft.beginAddingComputer()
                         isPresentingAddComputerForManualConnection = true
                     }
                 },
-                usesDevicePath: isDevicesTab,
+                usesWorkbenchDevicePath: usesWorkbenchDevicePath,
                 notificationPresentation: showsAddComputerEntry
                     ? DeviceNotificationRowPresentation.resolve(
                         notificationsEnabled: lockScreenApprovalStore.notificationsEnabled,
@@ -63,7 +64,7 @@ struct ConnectionSettingsView: View {
                     )
                     : nil,
                 onPairingCompleted: { completion in
-                    if isDevicesTab {
+                    if isDevicesTab || (navigation.isWorkbench && completion != .finish) {
                         navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
                     } else if completion != .managedInScannerStack, let settingsSheetDismiss {
                         settingsSheetDismiss()
@@ -74,7 +75,7 @@ struct ConnectionSettingsView: View {
         }
         .modifier(
             ConditionalNavigationDestinationModifier(
-                isEnabled: !isDevicesTab,
+                isEnabled: !usesWorkbenchDevicePath,
                 isPresented: $isPresentingAddComputerForManualConnection
             ) {
                 AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
@@ -108,7 +109,7 @@ struct ConnectionSettingsView: View {
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
         .modifier(
             ConditionalNavigationDestinationModifier(
-                isEnabled: !isDevicesTab,
+                isEnabled: !usesWorkbenchDevicePath,
                 isPresented: qrScannerPresentation.managedConnectionBinding(for: .connectionSettings)
             ) {
                 ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
@@ -124,7 +125,7 @@ struct ConnectionSettingsView: View {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
                 onOpenManagedConnection: {
-                    if isDevicesTab {
+                    if usesWorkbenchDevicePath {
                         qrScannerPresentation.openManagedConnection {
                             navigation.openManagedConnectionInDevices(replacesAddComputer: false)
                         }
@@ -315,6 +316,7 @@ struct AddComputerView: View {
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @ObservedObject var navigation: SettingsNavigationState
     var usesDevicePath = false
+    private var usesWorkbenchDevicePath: Bool { usesDevicePath || navigation.isWorkbench }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -326,9 +328,9 @@ struct AddComputerView: View {
                 transientPreferences: navigation.transientPreferences,
                 mode: .addComputer,
                 onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
-                usesDevicePath: usesDevicePath,
+                usesWorkbenchDevicePath: usesWorkbenchDevicePath,
                 onPairingCompleted: { completion in
-                    if usesDevicePath {
+                    if usesDevicePath || (navigation.isWorkbench && completion != .finish) {
                         navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
                     } else if let settingsSheetDismiss {
                         if completion != .managedInScannerStack {
@@ -372,7 +374,7 @@ struct AddComputerView: View {
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
         .modifier(
             ConditionalNavigationDestinationModifier(
-                isEnabled: !usesDevicePath,
+                isEnabled: !usesWorkbenchDevicePath,
                 isPresented: qrScannerPresentation.managedConnectionBinding(for: .addComputer)
             ) {
                 ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
@@ -388,7 +390,7 @@ struct AddComputerView: View {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
                 onOpenManagedConnection: {
-                    if usesDevicePath {
+                    if usesWorkbenchDevicePath {
                         qrScannerPresentation.openManagedConnection {
                             navigation.openManagedConnectionInDevices(replacesAddComputer: false)
                         }
@@ -406,8 +408,7 @@ struct AddComputerView: View {
     }
 }
 
-/// 设备 Tab 统一通过 `NavigationStack(path: $navigation.devicePath)` 导航，不在同一栈中混用
-/// `navigationDestination(isPresented:)`；非设备 Tab（首次连接、独立设置 sheet）仍按原路径推出。
+/// 工作台在 devicePath 和 mePath 之间搬移设备页面。只有独立设置与首次连接使用布尔导航。
 private struct ConditionalNavigationDestinationModifier<Destination: View>: ViewModifier {
     let isEnabled: Bool
     let isPresented: Binding<Bool>

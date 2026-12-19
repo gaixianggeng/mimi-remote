@@ -922,12 +922,135 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(sent)
         XCTAssertTrue(client.createPayloads.isEmpty)
         XCTAssertFalse(store.updateLocalDraftSession(sessionID: draftID, projectID: unavailable.id, defaults: defaults))
+        _ = store.ensureWorkspace(for: other)
+        await store.refreshAll(autoAttach: true)
+        XCTAssertTrue(store.sidebarProjects.contains { $0.id == other.id })
+        XCTAssertEqual(store.selectedSessionID, draftID)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
         XCTAssertTrue(store.updateLocalDraftSession(sessionID: draftID, projectID: other.id, defaults: defaults))
         XCTAssertEqual(store.selectedSession?.projectID, other.id)
         XCTAssertTrue(store.canSendInSelectedSession)
         store.clearWorkspaceUnavailable(unavailable.id)
         _ = store.beginCompactDraftSession(preferredProjectID: unavailable.id, defaults: defaults)
         XCTAssertEqual(store.selectedSession?.projectID, unavailable.id)
+    }
+
+    func testUnassignedDraftSurvivesForegroundAndReconnectRefresh() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let draftID = try XCTUnwrap(store.beginCompactDraftSession(defaults: makeIsolatedDraftDefaults()))
+        let draft = try XCTUnwrap(store.selectedSession)
+        let selected = await store.selectSession(draft)
+        XCTAssertTrue(selected)
+        XCTAssertNil(store.selectedProjectID)
+        let selection = store.lastSelectionCommit
+        let scope = ComposerDraftScopeKey.session(draftID)
+        let input = ComposerDraftSnapshot(
+            text: "稍后再选目录", attachments: [.skill(name: "review", path: "/tmp/skills/review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(input, for: scope)
+        func assertUnchanged(file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(store.lastSelectionCommit, selection, file: file, line: line)
+            XCTAssertEqual(store.selectedSessionID, draftID, file: file, line: line)
+            XCTAssertNil(store.selectedProjectID, file: file, line: line)
+            XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace, file: file, line: line)
+            XCTAssertEqual(store.composerDraft(for: scope), input, file: file, line: line)
+        }
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+        assertUnchanged()
+        await store.refreshAll(autoAttach: false)
+        assertUnchanged()
+    }
+
+    private func makeDisconnectedDraftHost(probe: @escaping ConnectionRouteProbe) -> AppStore {
+        let app = AppStore(
+            defaults: makeIsolatedDraftDefaults(),
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false,
+            routeProbe: probe
+        )
+        app.endpoint = "https://draft.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("探测失败")
+        return app
+    }
+
+    func testReconnectUnassignedDraftRefreshesHostWithoutSelectingAWorkspace() async throws {
+        let probe = expectation(description: "重连执行主机探测")
+        let app = makeDisconnectedDraftHost { _, _, _ in probe.fulfill() }
+        let project = makeProject(id: "available-after-reconnect")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let runtimeRefresh = expectation(description: "重连刷新助手配置")
+        client.runtimeConfigurationRefreshHandler = { runtimeRefresh.fulfill() }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let id = try XCTUnwrap(store.beginCompactDraftSession(defaults: makeIsolatedDraftDefaults()))
+        let selection = store.lastSelectionCommit
+        let input = ComposerDraftSnapshot(
+            text: "重连后继续编辑", attachments: [.skill(name: "review", path: "/tmp/skills/review")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(input, for: .session(id))
+        store.setErrorMessage("主机暂不可用")
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertTrue(store.projects.isEmpty)
+
+        await store.reconnectHostForCurrentDraft()
+        await fulfillment(of: [probe, runtimeRefresh], timeout: 2, enforceOrder: true)
+
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.projects.map(\.id), [project.id])
+        XCTAssertEqual(store.lastSelectionCommit, selection)
+        XCTAssertEqual(store.selectedSessionID, id)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.selectedSendBlocker, .missingDraftWorkspace)
+        XCTAssertEqual(store.composerDraft(for: .session(id)), input)
+    }
+
+    func testDraftReconnectPreflightCannotClearNewDraftErrorOrStartRefresh() async throws {
+        let started = expectation(description: "旧草稿的重连探测已开始")
+        let gate = InitialLibrarySleepGate()
+        let app = makeDisconnectedDraftHost { _, _, _ in
+            started.fulfill()
+            await gate.wait(0)
+        }
+        let client = MockSessionStoreClient(projects: [], sessions: [], projectsHandler: {
+            XCTFail("切换草稿后不应再由旧请求刷新工作区")
+            return []
+        })
+        client.runtimeConfigurationRefreshHandler = { XCTFail("旧请求不应刷新新草稿的助手配置") }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let defaults = makeIsolatedDraftDefaults()
+        let previous = try XCTUnwrap(store.beginCompactDraftSession(defaults: defaults))
+        let reconnect = Task { await store.reconnectHostForCurrentDraft() }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(app.connectionStatus, .testing)
+
+        // 同一主机上换一份草稿，单独检查 hostScope 无法发现这次切换。
+        let next = store.beginCompactDraftSession(defaults: defaults)
+        let selection = store.lastSelectionCommit
+        store.setErrorMessage("新草稿的错误")
+        await gate.release()
+        await reconnect.value
+
+        XCTAssertTrue(app.connectionStatus.isConnected, "探测本身应返回成功")
+        XCTAssertNotNil(next)
+        XCTAssertNotEqual(next, previous)
+        XCTAssertEqual(store.selectedSessionID, next)
+        XCTAssertEqual(store.lastSelectionCommit, selection)
+        XCTAssertEqual(store.errorMessage, "新草稿的错误")
     }
 
     func testBeginCompactDraftSessionCreatesPendingWorkspaceDraftAndBindsDirectoryLater() async throws {

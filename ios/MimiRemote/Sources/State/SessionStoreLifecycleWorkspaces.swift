@@ -738,9 +738,14 @@ extension SessionStore {
                 validProjectIDs.contains($0.key.workspaceID)
             }
             rebuildProjectSessionListSnapshots()
+            // 待选目录的草稿仍是有效选择。刷新目录时既不能替它选第一个项目，也不能退出详情。
+            let requestedSession = requestedSelectionLease.sessionID.flatMap { sessionsByID[$0] }
+            let keepsUnassignedDraft = requestedProjectID == nil
+                && requestedSession?.isLocalDraft == true
+                && requestedSession?.projectID == Self.unassignedDraftProjectID
             let projectID = requestedProjectID.flatMap { id in
                 sidebarProjectsByID[id] == nil ? nil : id
-            } ?? (autoAttach ? sidebarProjects.first?.id : nil)
+            } ?? (autoAttach && !keepsUnassignedDraft ? sidebarProjects.first?.id : nil)
             if isSelectionLeaseCurrent(requestedSelectionLease),
                selectedProjectID != projectID {
                 // 启动时可以补齐默认工作区，但只能在用户尚未产生新导航时提交。
@@ -758,7 +763,7 @@ extension SessionStore {
             }
             guard let projectID else {
                 if isSelectionLeaseCurrent(foregroundLease) {
-                    if selectedSessionID != nil {
+                    if selectedSessionID != nil, !keepsUnassignedDraft {
                         _ = commitSelection(
                             projectID: nil,
                             sessionID: nil,

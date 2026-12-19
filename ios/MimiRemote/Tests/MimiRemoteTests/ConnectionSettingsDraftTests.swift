@@ -621,6 +621,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         func assertTopControllerRendered(
             in nav: UINavigationController,
             expectedCount: Int,
+            expectedTitle: String? = nil,
             context: String
         ) throws {
             let settled = waitUntil {
@@ -628,10 +629,14 @@ final class ConnectionSettingsDraftTests: XCTestCase {
                     && nav.transitionCoordinator == nil
                     && !(nav.topViewController?.view.subviews.isEmpty ?? true)
                     && !((nav.topViewController?.navigationItem.title ?? "").isEmpty)
+                    && (expectedTitle == nil || nav.topViewController?.navigationItem.title == expectedTitle)
             }
             XCTAssertTrue(settled, "\(context): 顶层页面应完成转场并带标题和内容子视图")
             let top = try XCTUnwrap(nav.topViewController, context)
             XCTAssertEqual(nav.viewControllers.count, expectedCount, context)
+            if let expectedTitle {
+                XCTAssertEqual(top.navigationItem.title, expectedTitle, context)
+            }
             XCTAssertFalse((top.navigationItem.title ?? "").isEmpty, "\(context): 顶层不应无导航标题")
             XCTAssertFalse(top.view.subviews.isEmpty, "\(context): 顶层不应为空内容视图")
         }
@@ -650,13 +655,21 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         navigation.devicePath = [.addComputer]
         try assertTopControllerRendered(in: nav, expectedCount: 2, context: "再次进入添加电脑页")
         navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
-        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "添加电脑扫 Mimi 码替换为中转页")
+        try assertTopControllerRendered(
+            in: nav, expectedCount: 2,
+            expectedTitle: L10n.text("ui.managed_subscription_title"),
+            context: "添加电脑扫 Mimi 码替换为中转页"
+        )
         navigation.devicePath = []
         try assertTopControllerRendered(in: nav, expectedCount: 1, context: "从中转页返回设备首页")
 
         // 3. 设备首页重新配对扫 Mimi 码 -> 通过 devicePath 推出中转配置页并可正常返回。
         navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
-        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "设备首页重扫 Mimi 码推出中转页")
+        try assertTopControllerRendered(
+            in: nav, expectedCount: 2,
+            expectedTitle: L10n.text("ui.managed_subscription_title"),
+            context: "设备首页重扫 Mimi 码推出中转页"
+        )
         navigation.devicePath = []
         try assertTopControllerRendered(in: nav, expectedCount: 1, context: "首页重扫中转页返回设备首页")
     }
@@ -693,16 +706,143 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         }
     }
 
+    func testCompactScannerManualConnectionAndManagedRecoverySurviveWidening() {
+        let navigation = SettingsNavigationState(isWorkbench: true)
+        navigation.mePath = [.connection]
+        let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        let repair = ConnectionQRCodeScanIntent.repairCurrentProfile(expectedProfileID: "current")
+        var requestedManualConnection = false
+        scanner.request(
+            repair, from: .connectionSettings,
+            onChooseManualConnection: { _ in requestedManualConnection = true },
+            onDismiss: {
+                if requestedManualConnection { navigation.openManualConnectionInDevices() }
+            }
+        )
+        scanner.chooseManualConnection(for: repair)
+        scanner.dismiss()
+        XCTAssertEqual(navigation.mePath, [.connection])
+        scanner.didDismiss(from: .connectionSettings)
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer])
+
+        navigation.migrateDevicesToCompact()
+        scanner.request(.addConnectionProfile, from: .addComputer)
+        scanner.openManagedConnection {
+            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+        }
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        scanner.didDismiss(from: .addComputer)
+        XCTAssertNil(scanner.managedConnectionHost)
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer, .managedConnection])
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer, .managedConnection])
+    }
+
+    func testCompactMimiScanReplacesAddComputerAndFollowsTheActiveHost() {
+        for activeID in ["paired", "different"] {
+            let navigation = SettingsNavigationState(isWorkbench: true)
+            navigation.mePath = [.connection, .addComputer]
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: true, isPresentedInScanner: true, wantsMimiRelaySetup: true,
+                mode: .addComputer, isPresentedInSettingsSheet: true, activeProfileID: "paired",
+                usesDevicePath: navigation.isWorkbench
+            )
+            XCTAssertEqual(completion, .managedInDevices("paired"))
+            let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+            scanner.request(.addConnectionProfile, from: .addComputer, onDismiss: {
+                navigation.finishPairingInDevices(completion, activeProfileID: activeID)
+            })
+            scanner.dismiss()
+            scanner.didDismiss(from: .addComputer)
+            let expected: [SettingsDestination] = activeID == "paired" ? [.managedConnection] : []
+            XCTAssertEqual(navigation.mePath, [.connection] + expected)
+            XCTAssertNil(scanner.managedConnectionHost)
+            navigation.migrateDevicesToWide()
+            XCTAssertEqual(navigation.devicePath, expected)
+            navigation.migrateDevicesToCompact()
+            XCTAssertEqual(navigation.mePath, [.connection] + expected)
+        }
+    }
+
     func testPendingRelaySetupTriggerTracksScannerCoverLifecycle() {
-        let presenting = UnifiedWorkbenchShell.PendingRelaySetupTrigger(
-            profileID: "mac-1",
-            isScannerCoverPresented: true
+        typealias Host = UnifiedWorkbenchShell.PendingDeviceRouteHost
+        let presenting = Host.resolve(
+            usesCompactNavigation: true, sheet: .me, lastPresentedSheet: .me, settingsModalIsPresented: true
         )
-        let dismissed = UnifiedWorkbenchShell.PendingRelaySetupTrigger(
-            profileID: "mac-1",
-            isScannerCoverPresented: false
+        let dismissed = Host.resolve(
+            usesCompactNavigation: true, sheet: .me, lastPresentedSheet: .me, settingsModalIsPresented: false
         )
-        XCTAssertNotEqual(presenting, dismissed)
+        XCTAssertEqual(presenting, .blocked)
+        XCTAssertEqual(dismissed, .compact)
+        XCTAssertNotEqual(
+            UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: presenting),
+            UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: dismissed)
+        )
+        XCTAssertNotEqual(
+            UnifiedWorkbenchShell.PendingManagedRouteTrigger(route: .redemption, host: presenting),
+            UnifiedWorkbenchShell.PendingManagedRouteTrigger(route: .redemption, host: dismissed)
+        )
+    }
+
+    func testManagedAndRelayRoutesWaitForSheetDismissalAndReplayOnce() async throws {
+        typealias Host = UnifiedWorkbenchShell.PendingDeviceRouteHost
+        let suite = "DeferredDeviceRoutes.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "paired", displayName: "Mac", endpoint: "https://paired.example.invalid", lastSuccessfulAt: nil
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let vault = TokenStore(keychain: TestKeychainOperations())
+        try vault.save(UUID().uuidString, profileID: profile.id)
+        let app = AppStore(defaults: defaults, tokenStore: vault, prefersLocalConnection: false)
+        XCTAssertEqual(app.activeConnectionProfileID, profile.id)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let entitlement = ManagedConnectionEntitlementStore(
+            storeKit: StoreKitFake(), entitlementAPI: EntitlementAPIFake(result: .failure(CancellationError()))
+        )
+        // 缺少兑换码的本地链接直接生成兑换页路由，无需调用网络服务。
+        let url = try XCTUnwrap(URL(string: "mimi://redeem"))
+        let link = try XCTUnwrap(ManagedRedemptionLink(url: url))
+
+        for destination in [WorkbenchSheetDestination.settings, .newSession] {
+            var sheet = WorkbenchSheetPresentationState()
+            sheet.present(destination)
+            await entitlement.redeemFromLink(link)
+            store.mimiRelaySetupProfileID = profile.id
+            for isDismissing in [false, true] {
+                if isDismissing { sheet.replace(with: nil) }
+                let host = Host.resolve(
+                    usesCompactNavigation: true, sheet: sheet.presentation?.destination,
+                    lastPresentedSheet: destination, settingsModalIsPresented: false
+                )
+                XCTAssertEqual(host, .blocked)
+                XCTAssertNil(host.consumeManagedRoute(from: entitlement))
+                XCTAssertFalse(host.consumeRelaySetup(from: store))
+                XCTAssertEqual(entitlement.pendingRoute, .redemption)
+                XCTAssertEqual(store.mimiRelaySetupProfileID, profile.id)
+            }
+
+            let host = Host.resolve(
+                usesCompactNavigation: destination == .settings, sheet: nil,
+                lastPresentedSheet: nil, settingsModalIsPresented: false
+            )
+            XCTAssertEqual(host, destination == .settings ? .compact : .wide)
+            XCTAssertEqual(host.consumeManagedRoute(from: entitlement), .redemption)
+            XCTAssertTrue(host.consumeRelaySetup(from: store))
+            XCTAssertNil(host.consumeManagedRoute(from: entitlement))
+            XCTAssertFalse(host.consumeRelaySetup(from: store))
+        }
+
+        store.mimiRelaySetupProfileID = "previous"
+        XCTAssertFalse(Host.wide.consumeRelaySetup(from: store))
+        XCTAssertNil(store.mimiRelaySetupProfileID)
     }
 
     func testMeSettingsSectionsGroupSessionAppAndMoreEntries() {

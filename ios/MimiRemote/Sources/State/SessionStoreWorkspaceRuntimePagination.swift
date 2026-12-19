@@ -885,6 +885,7 @@ extension SessionStore {
     func removeWorkspaceDirectorySessionScopes(workspaceID: String) {
         contextStore.clearHarnessAccess(workspace: workspaceID)
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
+        sessionLibraryDirectoryResetIDs = sessionLibraryDirectoryResetIDs.filter { $0.key.workspaceID != workspaceID }
         let next = workspaceDirectorySessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
         if next != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = next
@@ -1146,6 +1147,7 @@ extension SessionStore {
             return
         }
         var nextDirectoryIDs = workspaceDirectorySessionIDsByKey
+        var replacedDirectories: [WorkspaceDirectorySessionScopeKey] = []
         var nextSessions = sessions
         var nextIndexByID = sessionIndexByID
         var allPreparedSessions: [AgentSession] = []
@@ -1182,6 +1184,7 @@ extension SessionStore {
             })
             let created = workspaceCreatedSessionIDsByKey[directoryKey] ?? []
             let replacing = consistency == .authoritative && entry.requestedCursor == nil
+            if replacing { replacedDirectories.append(directoryKey) }
             nextDirectoryIDs[directoryKey] = replacing
                 ? pageIDs.union(created)
                 : nextDirectoryIDs[directoryKey, default: []].union(pageIDs)
@@ -1224,6 +1227,14 @@ extension SessionStore {
             acceptedEntries.append((entry, normalizedRuntime))
         }
 
+        // 只在实际提交时撤销旧游标。滚动期间延迟的批次和已过期的响应不应提前打断翻页。
+        if !replacedDirectories.isEmpty {
+            var resets = sessionLibraryDirectoryResetIDs
+            for key in replacedDirectories {
+                resets[key] = UUID()
+            }
+            sessionLibraryDirectoryResetIDs = resets
+        }
         if nextDirectoryIDs != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = nextDirectoryIDs
         }
@@ -1382,6 +1393,8 @@ extension SessionStore {
         }
         let lease = try captureProjectsGitHostLease()
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
+        let directoryKey = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
+        let resetID = sessionLibraryDirectoryResetIDs[directoryKey]
         let requestedLimit = max(1, limit)
         let baseContext = WorkspaceSwipeSignpost.rpcContext
         let resolvedMode = baseContext?.mode ?? .single
@@ -1461,6 +1474,7 @@ extension SessionStore {
             try requireCurrentProjectsGitHost(lease)
             // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
             guard isRequestCurrent?() != false,
+                  cursor == nil || sessionLibraryDirectoryResetIDs[directoryKey] == resetID,
                   isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
                 throw CancellationError()
             }
@@ -1503,6 +1517,7 @@ extension SessionStore {
                 // Claude 会话或旧分页；沿用该入口原先的 merge-only 展示语义。
                 preserveAllLoaded: true,
                 restartsFromFirst: restartFromFirst,
+                directoryPageAlreadyRecorded: true,
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {

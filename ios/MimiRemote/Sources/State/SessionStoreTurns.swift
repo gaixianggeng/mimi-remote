@@ -851,8 +851,10 @@ extension SessionStore {
         let session = sessionForExplicitSelection(candidate)
         let isNotificationOpen = reason == .notification
         let wasNoOpSelection = !isNotificationOpen && isNoOpHistorySelection(session)
+        let projectID = session.isLocalDraft && session.projectID == Self.unassignedDraftProjectID
+            ? nil : session.projectID
         guard let selectionLease = commitSelection(
-            projectID: session.projectID,
+            projectID: projectID,
             sessionID: session.id,
             reason: reason,
             ifCurrent: expectedLease
@@ -878,7 +880,7 @@ extension SessionStore {
             discardLocalDraft(previousSession)
         }
         stopQueuedSessionMonitoring(sessionID: session.id)
-        revealProjectInSidebar(session.projectID)
+        if let projectID { revealProjectInSidebar(projectID) }
         setErrorMessage(nil)
         if connectedSessionID != nil, connectedSessionID != session.id {
             // 历史加载可能很慢；选择一提交就释放旧前台连接，避免“当前是 A、Socket 仍属于 B”。
