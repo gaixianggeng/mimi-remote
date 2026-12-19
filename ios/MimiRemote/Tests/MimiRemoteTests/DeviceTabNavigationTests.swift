@@ -411,7 +411,7 @@ final class DeviceTabNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testCompactMeHeroCardAndTranslucentMeSheetFitThreeBlocksInHalfHeightViewport() throws {
+    func testCompactMeHeroCardAndTranslucentMeSheetFitThreeBlocksInHalfHeightViewport() async throws {
         let suite = "CompactMeHeroCardTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
@@ -552,16 +552,13 @@ final class DeviceTabNavigationTests: XCTestCase {
         let halfHeight = floor(852 * CompactMeSheetMetrics.defaultDetentFraction)
         let bounds = CGRect(x: 0, y: 0, width: 393, height: halfHeight)
         let host = UIHostingController(rootView: settingsView)
-        let window: UIWindow
-        let previousKeyWindow: UIWindow?
-        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-            previousKeyWindow = scene.keyWindow
-            window = UIWindow(windowScene: scene)
-            window.frame = bounds
-        } else {
-            previousKeyWindow = nil
-            window = UIWindow(frame: bounds)
-        }
+        host.traitOverrides.userInterfaceIdiom = .phone
+        host.traitOverrides.horizontalSizeClass = .compact
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = bounds
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
@@ -569,13 +566,9 @@ final class DeviceTabNavigationTests: XCTestCase {
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
-        host.view.frame = bounds
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        host.view.layoutIfNeeded()
-
-        for id in [
+        // SwiftUI 分别提交 Form 和原生工具栏。等待同一帧出现全部控件，避免在分片满载时
+        // 仅表单已经挂载就读取导航栏，也避免用嵌套 RunLoop 阻碍主 actor 上的后续提交。
+        let expectedIDs = [
             "settings.close",
             "settings.deviceCard",
             "settings.tokenUsage",
@@ -583,20 +576,30 @@ final class DeviceTabNavigationTests: XCTestCase {
             "settings.defaultModels",
             "settings.defaultPermissions",
             "settings.defaultSendMethod",
-        ] {
-            XCTAssertNotNil(
-                accessibilityFrame(forIdentifier: id, in: window),
-                "半高「我的」弹窗应暴露 \(id)"
-            )
+        ]
+        let deadline = ContinuousClock.now + .seconds(5)
+        var frames: [String: CGRect] = [:]
+        repeat {
+            window.frame = bounds
+            host.view.frame = window.bounds
+            window.layoutIfNeeded()
+            frames = Dictionary(uniqueKeysWithValues: expectedIDs.compactMap { id in
+                accessibilityFrame(forIdentifier: id, in: window).map { (id, $0) }
+            })
+            if frames.count == expectedIDs.count,
+               let frame = frames["settings.defaultSendMethod"], frame.height > 0 { break }
+            try await Task.sleep(for: .milliseconds(40))
+        } while ContinuousClock.now < deadline
+        for id in expectedIDs {
+            XCTAssertNotNil(frames[id], "半高「我的」弹窗应暴露 \(id)")
         }
-        if let thirdRowFrame = accessibilityFrame(forIdentifier: "settings.defaultSendMethod", in: host.view),
-           thirdRowFrame.height > 0 {
-            XCTAssertLessThanOrEqual(
-                thirdRowFrame.maxY,
-                halfHeight - 24,
-                "默认半高弹窗必须完整露出「会话偏好」末行（运行中发送），不能截断在视口外：frame=\(thirdRowFrame), halfHeight=\(halfHeight)"
-            )
-        }
+        let thirdRowFrame = try XCTUnwrap(frames["settings.defaultSendMethod"])
+        XCTAssertGreaterThan(thirdRowFrame.height, 0)
+        XCTAssertLessThanOrEqual(
+            thirdRowFrame.maxY,
+            halfHeight - 24,
+            "默认半高弹窗必须完整露出「会话偏好」末行（运行中发送），不能截断在视口外：frame=\(thirdRowFrame), halfHeight=\(halfHeight)"
+        )
     }
 
     private func accessibilityFrame(forIdentifier id: String, in root: UIView) -> CGRect? {
@@ -629,9 +632,10 @@ final class DeviceTabNavigationTests: XCTestCase {
             // 它并不一定作为独立 UIView 出现在 SwiftUI 的无障碍子树里。
             if let bar = object as? UINavigationBar,
                bar.window != nil, !bar.isHidden, bar.alpha > 0.01, !bar.bounds.isEmpty,
-               let items = bar.topItem?.rightBarButtonItems {
-                for item in items {
+               let top = bar.topItem {
+                for item in (top.rightBarButtonItems ?? []) + (top.leftBarButtonItems ?? []) {
                     if let found = search(item) { return found }
+                    if let customView = item.customView, let found = search(customView) { return found }
                 }
             }
             if let elements = object.accessibilityElements {
