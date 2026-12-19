@@ -11,6 +11,7 @@ final class WideSessionListContext {
     let onOpenGitChanges: ((AgentProject) -> Void)?
     let onCustomizeWorkspaceIcon: ((AgentProject) -> Void)?
     let onRemoveWorkspace: ((AgentProject) -> Void)?
+    let onSelectWorkspace: (String) -> Void
 
     init(
         selectedWorkspaceID: String,
@@ -20,7 +21,8 @@ final class WideSessionListContext {
         enabledRuntimes: [WorkspaceSessionRuntimeChoice],
         onOpenGitChanges: ((AgentProject) -> Void)?,
         onCustomizeWorkspaceIcon: ((AgentProject) -> Void)?,
-        onRemoveWorkspace: ((AgentProject) -> Void)?
+        onRemoveWorkspace: ((AgentProject) -> Void)?,
+        onSelectWorkspace: @escaping (String) -> Void
     ) {
         self.selectedWorkspaceID = selectedWorkspaceID
         self.selectedProject = selectedProject
@@ -30,10 +32,31 @@ final class WideSessionListContext {
         self.onOpenGitChanges = onOpenGitChanges
         self.onCustomizeWorkspaceIcon = onCustomizeWorkspaceIcon
         self.onRemoveWorkspace = onRemoveWorkspace
+        self.onSelectWorkspace = onSelectWorkspace
     }
 
     var isAllWorkspaces: Bool {
         selectedWorkspaceID == "all" || selectedProject == nil
+    }
+
+    /// 工作区目录页与展示投影共用相同的助手集合。全库的历史浏览不受工作区偏好限制。
+    var directoryRuntimes: [WorkspaceSessionRuntimeChoice]? {
+        guard !isAllWorkspaces else { return nil }
+        if let choice = browseScope.wrappedValue.singleRuntimeChoice {
+            return enabledRuntimes.contains(choice) ? [choice] : []
+        }
+        return enabledRuntimes
+    }
+
+    func directoryKey(hostScope: HostScope) -> WorkspaceMergedPresentationKey? {
+        guard let selectedProject, selectedProject.id == selectedWorkspaceID,
+              let directoryRuntimes, !directoryRuntimes.isEmpty else { return nil }
+        return WorkspaceMergedPresentationKey(
+            hostScope: hostScope,
+            workspaceID: selectedWorkspaceID,
+            workspacePath: selectedProject.path,
+            enabledRuntimes: directoryRuntimes
+        )
     }
 
     var scopeTitle: String {
@@ -470,5 +493,42 @@ struct WideSessionListHeaderBar<MoreMenu: View>: View {
         .fixedSize()
         .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
         .accessibilityIdentifier("sessions.newSession")
+    }
+}
+
+/// 搜索使用独立的远端搜索游标。仅浏览目录时显示工作区翻页入口，即使当前状态筛选下没有命中也允许继续。
+struct WideWorkspacePageFooter: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    let pages: WideWorkspaceSessionPages
+    let key: WorkspaceMergedPresentationKey
+
+    var body: some View {
+        let status = pages.status(for: key)
+        if status.isBusy {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("workspace.sessions.loading")
+        } else {
+            if let message = pages.failure(for: key, in: sessionStore) {
+                VStack(spacing: 8) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button(L10n.text("ui.reload")) {
+                        Task { await pages.reload(key, in: sessionStore) }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            if status.hasMore {
+                Button(L10n.text("ui.show_more")) {
+                    Task { await pages.loadMore(key, in: sessionStore) }
+                }
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .accessibilityIdentifier("workspace.sessions.loadMore")
+            }
+        }
     }
 }

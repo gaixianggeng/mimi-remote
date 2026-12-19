@@ -156,9 +156,9 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(deviceName)
-                        .font(themeStore.uiFont(size: 20, weight: .bold))
+                        .settingsFont(size: 20, relativeTo: .title3, weight: .bold)
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         .truncationMode(.tail)
 
                     HStack(spacing: 6) {
@@ -168,9 +168,9 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
                             .accessibilityHidden(true)
 
                         Text(statusSubtitle)
-                            .font(themeStore.uiFont(size: 13))
+                            .settingsFont(size: 13, relativeTo: .footnote)
                             .foregroundStyle(statusTextColor(tokens: tokens))
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .truncationMode(.tail)
 
                         if isConnecting {
@@ -199,6 +199,7 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
 
             statTiles(tokens: tokens, tileFill: tileFill)
         }
+        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         .padding(.top, 16)
         .padding(.bottom, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,9 +228,9 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 4) {
                 Text(L10n.text("ui.connection_stat_latency"))
-                    .font(themeStore.uiFont(size: 11.5, weight: .medium))
+                    .settingsFont(size: 11.5, relativeTo: .caption, weight: .medium)
                     .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                 Spacer(minLength: 4)
 
@@ -261,10 +262,10 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
             }
 
             Text(latencyDisplay.text)
-                .font(themeStore.uiFont(size: 15, weight: .semibold))
+                .settingsDetailFont(weight: .semibold)
                 .monospacedDigit()
                 .foregroundStyle(latencyValueColor(tokens: tokens))
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .truncationMode(.tail)
         }
         .padding(.horizontal, 11)
@@ -281,9 +282,9 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
         let base = VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 4) {
                 Text(L10n.text("ui.connection_stat_computer_version"))
-                    .font(themeStore.uiFont(size: 11.5, weight: .medium))
+                    .settingsFont(size: 11.5, relativeTo: .caption, weight: .medium)
                     .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                 Spacer(minLength: 4)
 
@@ -301,10 +302,10 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
             }
 
             Text(versionDisplay.displayText)
-                .font(themeStore.uiFont(size: 15, weight: .semibold))
+                .settingsDetailFont(weight: .semibold)
                 .monospacedDigit()
                 .foregroundStyle(versionDisplay.copyableVersion != nil ? tokens.primaryText : tokens.secondaryText)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .truncationMode(.tail)
         }
         .padding(.horizontal, 11)
@@ -549,7 +550,7 @@ struct ConnectionOtherComputerRow<ContextMenuContent: View>: View {
                 Text(item.profile.displayName)
                     .settingsTitleFont()
                     .foregroundStyle(tokens.primaryText)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -559,17 +560,20 @@ struct ConnectionOtherComputerRow<ContextMenuContent: View>: View {
                     ProgressView()
                         .controlSize(.small)
                     Text(L10n.text("ui.verifying_connection"))
-                        .font(themeStore.uiFont(size: 14))
+                        .settingsFont(size: 14, relativeTo: .subheadline)
                         .foregroundStyle(tokens.secondaryText)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(minHeight: 44)
                 .padding(.leading, dynamicTypeSize.isAccessibilitySize ? SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing : 0)
             } else {
                 Button(action: onSwitch) {
                     Text(L10n.text("ui.switch_computer"))
-                        .font(themeStore.uiFont(size: 14, weight: .semibold))
+                        .settingsFont(size: 14, relativeTo: .subheadline, weight: .semibold)
                         .foregroundStyle(tokens.accent)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
                         .background(

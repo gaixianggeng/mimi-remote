@@ -61,6 +61,8 @@ struct SessionListLifecycleContext: Equatable {
     let workspaceID: String
     let statusFilterID: String
     let searchQuery: String
+    var runtimeFilter: WorkspaceSessionBrowseScope = .all
+    var directoryRuntimes: [WorkspaceSessionRuntimeChoice]? = nil
 }
 
 enum SessionLifecyclePhase: Equatable {

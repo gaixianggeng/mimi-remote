@@ -366,6 +366,117 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(wideRailWithSubtitle, wideRailOnly)
     }
 
+    func testWideMenuRoutesWorkspaceChangesToShellAndRestoresAll() {
+        let first = makeProject(id: "wide-first")
+        let second = makeProject(id: "wide-second")
+        var selections = [String]()
+        let all = makeWideContext(project: nil) { selections.append($0) }
+        SessionListView(wideContext: all).selectWorkspaceFilter(first.id)
+        let selected = makeWideContext(project: first) { selections.append($0) }
+        let list = SessionListView(wideContext: selected)
+        list.selectWorkspaceFilter(second.id)
+        list.selectWorkspaceFilter("all")
+        XCTAssertEqual(selections, [first.id, second.id, "all"])
+    }
+
+    func testWideWorkspaceFiltersEnabledRuntimesAndInvalidatesProjectionWithoutChangingGlobalScope() {
+        let first = makeProject(id: "wide-a")
+        let second = makeProject(id: "wide-b")
+        let codex = session("a-codex", project: first, dir: first.path)
+        let claude = disambiguationSession(id: "a-claude", project: first, title: "Claude", runtime: "claude")
+        let agy = disambiguationSession(id: "a-agy", project: first, title: "Agy", runtime: "agy")
+        let other = session("b-codex", project: second, dir: second.path)
+        let store = makeStore(workspace: AgentWorkspace(project: first), sessions: [codex, claude, agy, other])
+        store.recentWorkspaces.append(AgentWorkspace(project: second))
+        store.controlledGlobalSessionIDs = []
+        let cache = SessionListProjectionCache()
+        func snapshot(_ context: WideSessionListContext) -> SessionListProjectionSnapshot {
+            cache.snapshot(
+                sessionStore: store,
+                selectedWorkspaceID: context.selectedWorkspaceID,
+                selectedStatus: .all,
+                runtimeFilter: context.browseScope.wrappedValue,
+                directoryRuntimes: context.directoryRuntimes,
+                usesWideIPadRow: true,
+                visibleSessionID: nil,
+                coordinatorMembership: nil,
+                now: Date(timeIntervalSince1970: 100),
+                calendar: .current
+            )
+        }
+        let all = makeWideContext(project: nil, enabled: [.codex])
+        XCTAssertNil(all.directoryKey(hostScope: store.appStore.activeHostScope))
+        XCTAssertEqual(Set(snapshot(all).visibleSessions.map(\.id)), [codex.id, claude.id, agy.id, other.id])
+        let merged = snapshot(makeWideContext(project: first))
+        XCTAssertEqual(Set(merged.visibleSessions.map(\.id)), [codex.id, claude.id])
+        let restricted = snapshot(makeWideContext(project: first, enabled: [.codex]))
+        XCTAssertEqual(restricted.visibleSessions.map(\.id), [codex.id])
+        XCTAssertNotEqual(merged.lifecycleInput.context, restricted.lifecycleInput.context)
+        let scope = WorkspaceRuntimeSelectionState().resolvedBrowseScope(
+            preferredRuntime: .claude,
+            defaultShowAllRuntimes: false,
+            availableRuntimeProviders: ["codex", "claude"],
+            enabledRuntimes: [.codex, .claude]
+        )
+        let preferred = makeWideContext(project: first, scope: scope)
+        XCTAssertEqual(preferred.directoryKey(hostScope: store.appStore.activeHostScope)?.enabledRuntimes, [.claude])
+        XCTAssertEqual(snapshot(preferred).visibleSessions.map(\.id), [claude.id])
+        XCTAssertEqual(snapshot(makeWideContext(project: second)).visibleSessions.map(\.id), [other.id])
+    }
+
+    func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {
+        let project = makeProject(id: "wide-directory")
+        let first = (0..<SessionStore.initialSessionPageLimit).map {
+            session("first-\($0)", project: project, dir: project.path)
+        }
+        let older = session("older", project: project, dir: project.path)
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [],
+            workspacePages: [project.id: SessionsPage(sessions: first, nextCursor: "older", hasMore: true)],
+            cursorPages: ["older": SessionsPage(sessions: [older])]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.sidebarProjects = [project]
+        store.availableRuntimeProviders = ["codex", "claude"]
+        let context = makeWideContext(project: project, scope: .single(.codex))
+        let key = try XCTUnwrap(context.directoryKey(hostScope: store.appStore.activeHostScope))
+        let pages = WideWorkspaceSessionPages()
+        await pages.select(key, in: store)
+        XCTAssertTrue(pages.status(for: key).hasMore)
+        XCTAssertEqual(Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id)), Set(first.map(\.id)))
+
+        await pages.select(nil, in: store)
+        await pages.loadMore(key, in: store)
+        await pages.select(key, in: store)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil])
+        await pages.loadMore(key, in: store)
+        XCTAssertFalse(pages.status(for: key).hasMore)
+        await pages.loadMore(key, in: store)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older"])
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex", "codex"])
+        let visible = store.sessionLibrarySessions(workspaceID: project.id)
+        XCTAssertEqual(Set(visible.map(\.id)), Set((first + [older]).map(\.id)))
+    }
+
+    private func makeWideContext(
+        project: AgentProject?,
+        scope: WorkspaceSessionBrowseScope = .all,
+        enabled: [WorkspaceSessionRuntimeChoice] = [.codex, .claude],
+        onSelect: @escaping (String) -> Void = { _ in }
+    ) -> WideSessionListContext {
+        WideSessionListContext(
+            selectedWorkspaceID: project?.id ?? "all", selectedProject: project, projectIcon: nil,
+            browseScope: .constant(scope), enabledRuntimes: enabled, onOpenGitChanges: nil,
+            onCustomizeWorkspaceIcon: nil, onRemoveWorkspace: nil, onSelectWorkspace: onSelect
+        )
+    }
+
     private func disambiguationSession(
         id: SessionID,
         project: AgentProject,

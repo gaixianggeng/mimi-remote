@@ -14,6 +14,7 @@ struct ConversationTimelineView: View {
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     @Environment(\.locale) private var locale
+    @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
     @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
@@ -227,6 +228,17 @@ struct ConversationTimelineView: View {
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(insets)
                                 .listRowBackground(Color.clear)
+                            }
+                            // 首发失败会保留气泡。把阻断原因和重连操作放在底部，宽屏同时保留改目标的入口。
+                            if let draft = localDraft,
+                               Self.showsDraftGuidanceAfterMessages(
+                                blocker: sessionStore.sendBlocker(for: draft),
+                                headerEmbedsTargetMenu: headerEmbedsDraftTargetMenu
+                               ) {
+                                draftGuidance(draft, hasMessages: true)
+                                    .listRowSeparator(.hidden)
+                                    .listRowInsets(layout.messageRowInsets)
+                                    .listRowBackground(Color.clear)
                             }
                             if let tailStatus {
                                 // 独立于 timelineItems 的尾部行：不参与条目 ID、历史锚点与分组投影，
@@ -773,19 +785,34 @@ struct ConversationTimelineView: View {
         return nil
     }
 
+    private var localDraft: AgentSession? {
+        guard explicitSessionID == nil, let draft = sessionStore.selectedSession, draft.isLocalDraft else { return nil }
+        return draft
+    }
+
+    static func showsDraftGuidanceAfterMessages(
+        blocker: ConversationSendBlocker?,
+        headerEmbedsTargetMenu: Bool
+    ) -> Bool {
+        blocker != nil || !headerEmbedsTargetMenu
+    }
+
+    private func draftGuidance(_ draft: AgentSession, hasMessages: Bool) -> some View {
+        LocalDraftGuidanceView(
+            draft: draft,
+            hasMessages: hasMessages,
+            layout: layout,
+            runtimeCheckState: localDraftRuntimeCheckState,
+            onOpenWorkspace: { onOpenDraftWorkspace?() },
+            onRetryRuntimeCheck: { onRetryDraftRuntimeCheck?() },
+            onReconnectHost: { await onReconnectDraftHost?() }
+        )
+    }
+
     @ViewBuilder
     private func timelineEmptyState(isHistoryLoading: Bool) -> some View {
-        if explicitSessionID == nil,
-           let draft = sessionStore.selectedSession,
-           draft.isLocalDraft {
-            LocalDraftEmptyStateView(
-                draft: draft,
-                layout: layout,
-                runtimeCheckState: localDraftRuntimeCheckState,
-                onOpenWorkspace: { onOpenDraftWorkspace?() },
-                onRetryRuntimeCheck: { onRetryDraftRuntimeCheck?() },
-                onReconnectHost: { await onReconnectDraftHost?() }
-            )
+        if let draft = localDraft {
+            draftGuidance(draft, hasMessages: false)
         } else if isHistoryLoading {
             // 详情首屏只保留静态说明；列表页的加载圆环继续由 SessionListView 展示。
             // 状态仍留在时间线行里，避免历史到达时改变滚动锚点或贴底逻辑。

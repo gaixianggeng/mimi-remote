@@ -354,6 +354,59 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         )
     }
 
+    func testDraftOpenCommitsVisibleCanvasBeforeLatePagerWriteback() throws {
+        for mode in CompactCanvasMode.allCases {
+            for alreadySettled in [false, true] {
+                let original: CompactCanvasMode = alreadySettled ? mode : (mode == .all ? .workspace : .all)
+                var state = WorkbenchNavigationState(route: original == .all ? .sessions : .workspaces)
+                if let sync = state.compactCanvasCommit(for: mode) {
+                    XCTAssertNil(state.reduce(sync, usesCompactNavigation: true, selectedSessionID: nil))
+                }
+                let commit = SessionSelectionCommit(sequence: 1, projectID: "A", sessionID: "draft", reason: .userOpen)
+                state.reduce(.selectionCommitted(commit), usesCompactNavigation: true,
+                             selectedSessionID: "draft", usesPhoneIntegratedBottomChrome: true)
+                XCTAssertNil(state.compactCanvasCommit(for: mode))
+                XCTAssertNil(state.compactCanvasCommit(for: original))
+                XCTAssertEqual(state.route, .session(id: "draft", source: mode.rootPage))
+                XCTAssertEqual(state.compactSingleCanvasPath, [.session("draft")])
+            }
+        }
+    }
+
+    func testWorkspaceAndAllRoundTripBetweenWideAndCompactWithoutForgettingLastProject() {
+        let selection = WorkspaceBrowseSelectionBox()
+        var state = WorkbenchNavigationState()
+        selection.record("A")
+        state.reduce(.open(.workspaces, source: nil), usesCompactNavigation: false, selectedSessionID: nil)
+        state.reduce(.synchronize(state.route), usesCompactNavigation: true, selectedSessionID: nil)
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+        XCTAssertEqual(selection.workspaceID, "A")
+        selection.record("B")
+        state.reduce(.synchronize(state.route), usesCompactNavigation: false, selectedSessionID: nil)
+        XCTAssertEqual(selection.wideWorkspaceID(for: state.route), "B")
+        state.reduce(.synchronize(state.route), usesCompactNavigation: true, selectedSessionID: nil)
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+        XCTAssertEqual(selection.workspaceID, "B")
+        if let commit = state.compactCanvasCommit(for: .all) {
+            state.reduce(commit, usesCompactNavigation: false, selectedSessionID: nil)
+        }
+        XCTAssertEqual(selection.wideWorkspaceID(for: state.route), "all")
+        XCTAssertEqual(selection.workspaceID, "B")
+    }
+
+    func testSixthShortcutSkipsOverflowingDutyRow() {
+        let layout = WorkbenchLayout(containerWidth: 1200, horizontalSizeClass: .regular, isPad: true)
+        let running = (1...6).map { makeSampleSession(id: "run-\($0)", title: "Running") }
+        let recent = makeSampleSession(id: "recent", title: "Recent")
+        let shortcuts = WorkbenchSidebarShortcutCache().shortcuts(
+            layout: layout, hasConfiguredHost: true, sessionStore: makeShortcutStore(), now: Date()
+        ) {
+            [SessionSidebarSection(kind: .running, sessions: running),
+             SessionSidebarSection(kind: .recent, sessions: [recent])]
+        }
+        XCTAssertEqual(shortcuts.map(\.id), ["run-1", "run-2", "run-3", "run-4", "run-5", "recent"])
+    }
+
     func testCompactPhoneSkipsSidebarShortcuts() {
         let phone = WorkbenchLayout(containerWidth: 400, horizontalSizeClass: .compact, isPad: false, isPhone: true)
         let store = makeShortcutStore()
@@ -402,7 +455,7 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
             }
         }
         let compact = shortcuts(splitPad, at: now)
-        XCTAssertEqual(compact.map(\.id), ["waiting", "running", "completed", "pinned",
+        XCTAssertEqual(compact.map(\.id), ["waiting", "running", "pinned", "completed",
                                              "recent-21", "recent-20", "recent-19", "recent-18", "recent-17"])
         XCTAssertEqual(shortcuts(portraitMini, at: now.addingTimeInterval(1)), compact)
         XCTAssertEqual(shortcuts(widePad, at: now.addingTimeInterval(2)), compact)

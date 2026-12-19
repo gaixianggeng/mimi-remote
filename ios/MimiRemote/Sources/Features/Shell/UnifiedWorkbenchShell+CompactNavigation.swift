@@ -89,7 +89,7 @@ extension UnifiedWorkbenchShell {
                 bottomSafeAreaInset: bottomSafeAreaInset,
                 onOpenMe: { open(.me, layout: layout) },
                 onOpenDevicesForReconnect: { openConnectionSettings(layout: layout) },
-                onCreateDraftSession: { beginCompactDraftSessionFromDock() }
+                onCreateDraftSession: { beginCompactDraftSessionFromDock(layout: layout) }
             )
         }
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
@@ -98,18 +98,19 @@ extension UnifiedWorkbenchShell {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    func beginCompactDraftSessionFromDock() {
+    func beginCompactDraftSessionFromDock(layout: WorkbenchLayout) {
+        guard isCompactCanvasActive, navigationState.compactSingleCanvasPath.isEmpty else { return }
         let mode = singleCanvasBridge.activeCanvasMode
+        // 用户可以在滚动停稳前点击「＋」，先把实际页作为新会话的返回目标。
+        if let event = navigationState.compactCanvasCommit(for: mode) {
+            applyNavigation(event, layout: layout)
+        }
         let preferredProjectID: String?
         let preferredRuntimeProvider: String?
         if mode == .workspace {
-            preferredProjectID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
-                current: singleCanvasBridge.activeWorkspaceID,
-                retainedCurrent: nil,
-                remembered: rememberedWorkspaceID,
-                activeProjectID: sessionStore.selectedProjectID,
-                projectIDs: sessionStore.sidebarProjects.map(\.id)
-            )
+            // 目录可能刚失效，交由草稿入口校验显式 ID，不能在这里替换成另一个项目。
+            preferredProjectID = singleCanvasBridge.activeWorkspaceID ?? rememberedWorkspaceID
+                ?? sessionStore.selectedProjectID ?? sessionStore.sidebarProjects.first?.id
             preferredRuntimeProvider = resolvedCompactWorkspaceRuntimeProvider
         } else {
             preferredProjectID = nil
@@ -155,9 +156,9 @@ extension UnifiedWorkbenchShell {
         Binding(
             get: { navigationState.compactCanvasMode },
             set: { mode in
-                guard mode != navigationState.compactCanvasMode else { return }
+                guard isCompactCanvasActive, let event = navigationState.compactCanvasCommit(for: mode) else { return }
                 applyInteractiveNavigation(
-                    .open(mode.rootDestination, source: nil),
+                    event,
                     lane: .compactTab,
                     layout: layout
                 )

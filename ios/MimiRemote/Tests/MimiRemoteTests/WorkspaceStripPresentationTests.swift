@@ -1631,7 +1631,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         let browseDefaultKey = WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
         defaults.set(false, forKey: browseDefaultKey)
-        var route = WorkbenchRestorationRoute.workspaces
+        var route = WorkbenchRestorationRoute.sessions
         // 宽屏 iPad 通过统一侧栏切换工作区范围，右侧始终使用同一份会话列表。
         let root = makeWorkbenchShell(
             appStore: appStore, sessionStore: sessionStore, defaults: defaults,
@@ -1657,21 +1657,29 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         let directoryID = "sidebar.workspace.proj-1"
         let firstSessionID = "sessions.row.sess-0"
         let secondSessionID = "sessions.row.sess-1"
+        // UIKit 回收的旧 cell 仍可能保留无障碍节点，只从实际显示的 List 行读取。
+        func hasVisibleRow(_ id: String) -> Bool {
+            allDescendantViews(in: window).compactMap { $0 as? UICollectionView }.contains { collection in
+                collection.visibleCells.contains { cell in
+                    isEffectivelyVisible(cell) && findAccessibilityElement(identifier: id, in: cell) != nil
+                }
+            }
+        }
         let showsAllSessions = await waitUntil(timeout: .seconds(4)) {
             window.frame = CGRect(origin: .zero, size: size)
             host.view.frame = window.bounds
             window.layoutIfNeeded()
             return self.findAccessibilityElement(identifier: allID, in: window)?.accessibilityTraits.contains(.selected) == true
                 && self.findAccessibilityElement(identifier: directoryID, in: window) != nil
-                && self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
-                && self.findAccessibilityElement(identifier: secondSessionID, in: window) != nil
+                && hasVisibleRow(firstSessionID)
+                && hasVisibleRow(secondSessionID)
         }
         XCTAssertTrue(showsAllSessions)
         // proj-1 没有会话，选择它必须隐藏另一个项目的两条记录。
         XCTAssertTrue(activateAccessibilityElement(identifier: directoryID, in: window))
         let showsDirectoryScope = await waitUntil(timeout: .seconds(4)) {
             window.layoutIfNeeded()
-            return route == .sessions
+            return route == .workspaces
                 && self.findAccessibilityElement(identifier: directoryID, in: window)?.accessibilityTraits.contains(.selected) == true
                 && self.findAccessibilityElement(identifier: "sessions.empty.noMatches", in: window) != nil
         }
@@ -1681,17 +1689,19 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         XCTAssertTrue(activateAccessibilityElement(identifier: allID, in: window))
         let showsFilteredAllSessions = await waitUntil(timeout: .seconds(4)) {
             window.layoutIfNeeded()
-            return self.findAccessibilityElement(identifier: allID, in: window)?.accessibilityTraits.contains(.selected) == true
+            return route == .sessions
+                && self.findAccessibilityElement(identifier: allID, in: window)?.accessibilityTraits.contains(.selected) == true
                 && sessionStore.sessionSearchQuery == "Session Row 0"
-                && self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
-                && self.findAccessibilityElement(identifier: secondSessionID, in: window) == nil
+                && sessionStore.sessionLibrarySessions(workspaceID: "all").map(\.id) == ["sess-0"]
+                && hasVisibleRow(firstSessionID)
+                && !hasVisibleRow(secondSessionID)
         }
         XCTAssertTrue(showsFilteredAllSessions)
         sessionStore.sessionSearchQuery = ""
         let showsUnfilteredAllSessions = await waitUntil(timeout: .seconds(4)) {
             window.layoutIfNeeded()
-            return self.findAccessibilityElement(identifier: firstSessionID, in: window) != nil
-                && self.findAccessibilityElement(identifier: secondSessionID, in: window) != nil
+            return hasVisibleRow(firstSessionID)
+                && hasVisibleRow(secondSessionID)
         }
         XCTAssertTrue(showsUnfilteredAllSessions)
         XCTAssertEqual(defaults.string(forKey: preferenceKey), WorkspaceSessionRuntimeChoice.codex.rawValue)

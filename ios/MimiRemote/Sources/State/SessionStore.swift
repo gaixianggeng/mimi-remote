@@ -419,6 +419,8 @@ final class SessionStore: ObservableObject {
     var relatedSessionSocketGeneration = 0
     let notificationNavigation = NotificationNavigationOwnership()
     var sessionCreationLoadingLease: SessionSelectionLease?
+    // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
+    @Published var submittingLocalDrafts: Set<HostSessionLease> = []
     var selectionGeneration: UInt64 = 0 {
         didSet {
             clearSessionCreationLoading()

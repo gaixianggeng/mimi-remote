@@ -1893,8 +1893,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environment(\.colorScheme, .dark)
         .frame(width: 560, height: 1180)
 
-        // iOS 27 调整了系统导航标题的起始位置。两套基线均由改造前的同一视图录制，
-        // iOS 26 的 PR Gate 继续使用原图，保持相同的比对精度。
+        // 导航标题与字形度量因系统版本而异，两套基线使用相同的比对精度。
         let baseline: String?
         if #available(iOS 27.0, *) {
             baseline = "ios27"

@@ -83,6 +83,7 @@ final class SessionListProjectionCache {
         let selectedWorkspaceID: String
         let selectedStatus: SessionLibraryStatusFilter
         let runtimeFilter: WorkspaceSessionBrowseScope
+        let directoryRuntimes: [WorkspaceSessionRuntimeChoice]?
         let usesWideIPadRow: Bool
         let visibleSessionID: SessionID?
         let dayBucket: SessionListCalendarDayBucket
@@ -106,6 +107,7 @@ final class SessionListProjectionCache {
         selectedWorkspaceID: String,
         selectedStatus: SessionLibraryStatusFilter,
         runtimeFilter: WorkspaceSessionBrowseScope = .all,
+        directoryRuntimes: [WorkspaceSessionRuntimeChoice]? = nil,
         usesWideIPadRow: Bool,
         visibleSessionID: SessionID?,
         coordinatorMembership: SessionListMembership?,
@@ -124,6 +126,7 @@ final class SessionListProjectionCache {
             selectedWorkspaceID: selectedWorkspaceID,
             selectedStatus: selectedStatus,
             runtimeFilter: runtimeFilter,
+            directoryRuntimes: directoryRuntimes,
             usesWideIPadRow: usesWideIPadRow,
             visibleSessionID: visibleSessionID,
             dayBucket: dayBucket
@@ -140,7 +143,13 @@ final class SessionListProjectionCache {
         missCount &+= 1
         let rawWorkspaceScoped = sessionStore.sessionLibrarySessions(workspaceID: selectedWorkspaceID)
         let workspaceScoped: [AgentSession]
-        if case .single(let runtimeChoice) = runtimeFilter {
+        if let directoryRuntimes, selectedWorkspaceID != "all" {
+            let providers = Set(directoryRuntimes.map(\.runtimeProvider))
+            workspaceScoped = rawWorkspaceScoped.filter { session in
+                guard let runtime = SessionRuntimePresentation.listPresentation(for: session) else { return false }
+                return providers.contains(runtime.kind.rawValue)
+            }
+        } else if case .single(let runtimeChoice) = runtimeFilter {
             workspaceScoped = rawWorkspaceScoped.filter { runtimeChoice.matches($0) }
         } else {
             workspaceScoped = rawWorkspaceScoped
@@ -222,7 +231,9 @@ final class SessionListProjectionCache {
                 profileID: storeRevisions.hostScope.profileID,
                 workspaceID: selectedWorkspaceID,
                 statusFilterID: selectedStatus.id,
-                searchQuery: sessionStore.sessionSearchQuery
+                searchQuery: sessionStore.sessionSearchQuery,
+                runtimeFilter: runtimeFilter,
+                directoryRuntimes: directoryRuntimes
             )
         )
         if lastLifecycleInput != lifecycleInput {
@@ -247,5 +258,76 @@ final class SessionListProjectionCache {
             snapshot: snapshot
         )
         return snapshot
+    }
+}
+
+/// 宽屏只借用工作区协调器的目录请求和游标。各页落入 Store 后仍由会话库完成
+/// 已加载历史、置顶、本地草稿、父子会话和状态筛选的统一投影。
+@MainActor
+final class WideWorkspaceSessionPages {
+    private let coordinator = WorkspaceMergedSessionCoordinator()
+    private(set) var activeKey: WorkspaceMergedPresentationKey?
+
+    func deactivate(_ key: WorkspaceMergedPresentationKey?) {
+        guard let key, key == activeKey else { return }
+        activeKey = nil
+        coordinator.cancelActiveRefresh(for: key)
+    }
+
+    func select(_ key: WorkspaceMergedPresentationKey?, in store: SessionStore) async {
+        guard !Task.isCancelled else { return }
+        if activeKey != key {
+            deactivate(activeKey)
+            activeKey = key
+        }
+        guard let key, let project = project(for: key, in: store) else { return }
+        if coordinator.needsInitialPages(for: key) {
+            await coordinator.refresh(
+                project: project,
+                key: key,
+                sessionStore: store,
+                resumingMissingFirstPages: true
+            )
+        }
+        await reconcile(key, in: store)
+    }
+
+    func reconcile(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
+        guard let project = project(for: key, in: store),
+              !coordinator.directoryPageStatus(for: key).isBusy else { return }
+        await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+    }
+
+    func reload(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
+        guard let project = project(for: key, in: store) else { return }
+        await coordinator.refresh(
+            project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual
+        )
+    }
+
+    func loadMore(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
+        guard let project = project(for: key, in: store) else { return }
+        let status = coordinator.directoryPageStatus(for: key)
+        guard status.hasMore, !status.isBusy else { return }
+        await coordinator.loadMore(project: project, key: key, sessionStore: store, showsAllLoadedRows: true)
+    }
+
+    func status(for key: WorkspaceMergedPresentationKey) -> (isBusy: Bool, hasMore: Bool) {
+        coordinator.directoryPageStatus(for: key)
+    }
+
+    func failure(for key: WorkspaceMergedPresentationKey, in store: SessionStore) -> String? {
+        if case let .failed(message) = coordinator.loadState(for: key) { return message }
+        let projection = coordinator.projection(for: key, sessionStore: store)
+        if projection.completeness == .allUnavailable {
+            return L10n.text("ui.workspace_merged_all_unavailable_message")
+        }
+        return projection.partialNotice?.localizedMessage
+    }
+
+    private func project(for key: WorkspaceMergedPresentationKey, in store: SessionStore) -> AgentProject? {
+        guard !Task.isCancelled, activeKey == key, store.appStore.activeHostScope == key.hostScope,
+              !store.isSessionSearchActive, WorkspaceMergedSessionRefreshScope.canLoadPages(in: store) else { return nil }
+        return store.sidebarProjects.first { $0.id == key.workspaceID && $0.path == key.workspacePath }
     }
 }

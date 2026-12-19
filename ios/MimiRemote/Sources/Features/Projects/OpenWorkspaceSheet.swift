@@ -8,10 +8,12 @@ import UIKit
 struct OpenWorkspaceSheetPresentation: Identifiable {
     let id = UUID()
     let model: OpenWorkspaceSheetModel
+    let draftSessionID: SessionID?
 
     @MainActor
-    init(model: OpenWorkspaceSheetModel? = nil) {
+    init(model: OpenWorkspaceSheetModel? = nil, draftSessionID: SessionID? = nil) {
         self.model = model ?? OpenWorkspaceSheetModel()
+        self.draftSessionID = draftSessionID
     }
 }
 
@@ -24,9 +26,9 @@ struct OpenWorkspaceSheetPresentation: Identifiable {
 final class OpenWorkspaceSheetPresenter: ObservableObject {
     @Published var presentation: OpenWorkspaceSheetPresentation?
 
-    func present(model: OpenWorkspaceSheetModel? = nil) {
+    func present(model: OpenWorkspaceSheetModel? = nil, draftSessionID: SessionID? = nil) {
         guard presentation == nil else { return }
-        presentation = OpenWorkspaceSheetPresentation(model: model)
+        presentation = OpenWorkspaceSheetPresentation(model: model, draftSessionID: draftSessionID)
     }
 }
 
@@ -189,7 +191,11 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     }
 
     @discardableResult
-    func open(path: String) async -> String? {
+    func open(
+        path: String,
+        draftSessionID: SessionID? = nil,
+        draftDefaults: UserDefaults = .standard
+    ) async -> String? {
         guard let sessionStore, !isOpening, !Task.isCancelled else { return nil }
         let targetPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetPath.isEmpty else {
@@ -209,6 +215,8 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         }
         switch await sessionStore.openWorkspaceOutcome(
             path: targetPath,
+            draftSessionID: draftSessionID,
+            draftDefaults: draftDefaults,
             isRequestCurrent: { self.openRequestID == requestID },
             didCommit: { self.isOpenCommitted = true }
         ) {
@@ -273,14 +281,17 @@ struct OpenWorkspaceSheet: View {
     @EnvironmentObject private var sessionStore: SessionStore
 
     private let externalModel: OpenWorkspaceSheetModel?
+    private let draftSessionID: SessionID?
     @StateObject private var fallbackModel = OpenWorkspaceSheetModel()
     var onOpened: (String) -> Void = { _ in }
 
     init(
         model: OpenWorkspaceSheetModel? = nil,
+        draftSessionID: SessionID? = nil,
         onOpened: @escaping (String) -> Void = { _ in }
     ) {
         self.externalModel = model
+        self.draftSessionID = draftSessionID
         self.onOpened = onOpened
     }
 
@@ -295,6 +306,7 @@ struct OpenWorkspaceSheet: View {
         // 不把全局列表刷新传导到正在粘贴/编辑的手动路径输入框（#1107）。
         return OpenWorkspaceSheetContent(
             model: model,
+            draftSessionID: draftSessionID,
             onOpened: onOpened
         )
         .equatable()
@@ -314,10 +326,11 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
     @State private var openAction: OpenAction?
     @State private var isDismissing = false
     @ObservedObject var model: OpenWorkspaceSheetModel
+    let draftSessionID: SessionID?
     let onOpened: (String) -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model
+        lhs.model === rhs.model && lhs.draftSessionID == rhs.draftSessionID
     }
 
     var body: some View {
@@ -365,7 +378,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                     model.finishOpenPresentation()
                 }
             }
-            guard let workspaceID = await model.open(path: action.path),
+            guard let workspaceID = await model.open(path: action.path, draftSessionID: draftSessionID),
                   openAction == action, !Task.isCancelled else { return }
             isDismissing = true
             onOpened(workspaceID)

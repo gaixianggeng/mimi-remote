@@ -50,6 +50,13 @@ extension SessionStore {
             projectID: projectID,
             session: localDraft ?? resume
         )
+        let draftLease = localDraft.map { HostSessionLease(hostScope: hostScope, sessionID: $0.id) }
+        if let draftLease {
+            guard submittingLocalDrafts.insert(draftLease).inserted else { return false }
+        }
+        defer {
+            if let draftLease { submittingLocalDrafts.remove(draftLease) }
+        }
         // 空会话只执行 thread/start，没有 turn/start；提前拉 model/list 既不会影响线程创建，
         // 还会在远程链路上平白增加一次串行往返。只有真正要发送首轮输入时才解析模型。
         let payload = payload.isEmpty || modelAlreadyResolved
@@ -533,8 +540,9 @@ extension SessionStore {
         var didUpdateProject = false
         if let requestedProjectID = projectID {
             let trimmed = requestedProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let workspace = ensureWorkspaceForKnownProjectID(trimmed) else {
+            guard !trimmed.isEmpty, !unavailableWorkspaceIDs.contains(trimmed),
+                  let workspace = ensureWorkspaceForKnownProjectID(trimmed),
+                  !unavailableWorkspaceIDs.contains(workspace.id) else {
                 return false
             }
             nextProjectID = workspace.id
@@ -596,33 +604,6 @@ extension SessionStore {
         return true
     }
 
-    /// 在本地草稿内通过「打开文件夹」新开工作区后，将该目录回填到原草稿并恢复选中（保留草稿文本与附件）。
-    @discardableResult
-    func bindLocalDraftWorkspaceAfterOpen(
-        sessionID: SessionID,
-        projectID: String,
-        defaults: UserDefaults = .standard
-    ) -> Bool {
-        guard updateLocalDraftSession(
-            sessionID: sessionID,
-            projectID: projectID,
-            runtimeProvider: nil,
-            defaults: defaults
-        ) else {
-            return false
-        }
-        if selectedSessionID != sessionID {
-            let targetProjectID = sessionsByID[sessionID]?.projectID
-            let normalizedProjectID = targetProjectID?.isEmpty == false ? targetProjectID : nil
-            _ = commitSelection(
-                projectID: normalizedProjectID,
-                sessionID: sessionID,
-                reason: .userOpen
-            )
-        }
-        return true
-    }
-
     /// 草稿断线态点击「重新连接」时先重验当前主机链路，连通后再刷新工作区与助手可用性，保留当前草稿上下文。
     func reconnectHostForCurrentDraft() async {
         guard !appStore.hasNoConfiguredHost else { return }
@@ -647,14 +628,14 @@ extension SessionStore {
         defaults: UserDefaults
     ) -> String? {
         guard !appStore.hasNoConfiguredHost else { return nil }
-        if let preferred = preferredProjectID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !preferred.isEmpty,
-           !unavailableWorkspaceIDs.contains(preferred),
-           ensureWorkspaceForKnownProjectID(preferred) != nil {
-            return preferred
+        // 显式项目失效时保留待选状态，只有「全部」等未指定项目的入口才可使用最近偏好。
+        if let preferred = preferredProjectID?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            guard !preferred.isEmpty, !unavailableWorkspaceIDs.contains(preferred),
+                  let workspace = ensureWorkspaceForKnownProjectID(preferred),
+                  !unavailableWorkspaceIDs.contains(workspace.id) else { return nil }
+            return workspace.id
         }
-        let availableProjects = sidebarProjects.filter { !unavailableWorkspaceIDs.contains($0.id) }
-        let candidates = availableProjects.isEmpty ? sidebarProjects : availableProjects
+        let candidates = sidebarProjects.filter { !unavailableWorkspaceIDs.contains($0.id) }
         if let lastSaved = defaults.string(forKey: NewSessionTargetPreferences.lastWorkspaceIDKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !lastSaved.isEmpty,

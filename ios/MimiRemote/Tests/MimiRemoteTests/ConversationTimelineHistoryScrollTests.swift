@@ -638,6 +638,29 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(anchor.candidates.first?.id, visibleID)
     }
 
+    func testSlowHistoryLayoutKeepsTransitionUntilOriginalRowsSettle() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let transition = HistoryViewportTransition(frame: window.bounds)
+        window.addSubview(transition)
+        defer { transition.finish() }
+        transition.waitForLayout { .waiting }
+        // 大页前插的重挂可能晚于常规锚点的 250 ms 到期时间。
+        try await Task.sleep(for: .milliseconds(320))
+        XCTAssertTrue(transition.isWaitingForLayout)
+        XCTAssertNotNil(transition.superview)
+        transition.waitForLayout { .settled }
+        let deadline = Date().addingTimeInterval(0.8)
+        while transition.superview != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertNil(transition.superview)
+        XCTAssertFalse(transition.isWaitingForLayout)
+    }
+
     func testHistoricalPrependKeepsCurrentViewportPosition() async throws {
         // List 的预取行数随布局时机变化。增加 100 条离屏历史后，构建量也应小于原来的一页。
         let pageSize = 48

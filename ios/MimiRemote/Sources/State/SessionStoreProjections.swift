@@ -201,6 +201,19 @@ extension SessionStore {
         return controlState(for: session).isControllable
     }
 
+    var isMissingTailcatEndpoint: Bool {
+        appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil
+    }
+
+    /// 本地代理端点丢失后，之前验证过的连接不能再作为「已连接」展示。
+    var connectionStatusForDisplay: ConnectionStatus {
+        let status = appStore.connectionStatus
+        guard isMissingTailcatEndpoint else { return status }
+        if isEstablishingConnection || status == .testing { return .testing }
+        if case .failed = status { return status }
+        return .failed(L10n.text("ui.connection_failed"))
+    }
+
     /// 当前主机是否处于明确离线、凭据失效、终止或连接失败状态（启动预热窗口内不误报）。
     var isHostDisconnectedForSending: Bool {
         if isNetworkUnavailable
@@ -212,9 +225,7 @@ extension SessionStore {
         if case .failed = appStore.connectionStatus, !isEstablishingConnection {
             return true
         }
-        if appStore.isTailcatExperimentModeEnabled,
-           appStore.tailcatExperimentEndpoint == nil,
-           !isEstablishingConnection {
+        if isMissingTailcatEndpoint, !isEstablishingConnection {
             return true
         }
         return false
@@ -234,9 +245,7 @@ extension SessionStore {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? L10n.text("ui.connection_failed") : UserFacingError(rawMessage: trimmed).message
         }
-        if appStore.isTailcatExperimentModeEnabled,
-           appStore.tailcatExperimentEndpoint == nil,
-           !isEstablishingConnection {
+        if isMissingTailcatEndpoint, !isEstablishingConnection {
             return L10n.text("ui.connection_failed")
         }
         return nil

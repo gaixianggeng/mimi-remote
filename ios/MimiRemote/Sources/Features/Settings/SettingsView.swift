@@ -283,7 +283,7 @@ struct SettingsView: View {
                         isUnpaired: appStore.hasNoConfiguredHost,
                         deviceName: settingsDeviceCardName,
                         statusSummary: compactHeroStatusSummary,
-                        statusTint: connectionStatusTone(tokens: tokens),
+                        statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
                         hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
                         codexDisplay: codexUsage,
                         claudeDisplay: claudeUsage,
@@ -330,7 +330,7 @@ struct SettingsView: View {
                                 deviceName: settingsDeviceCardName,
                                 status: compactConnectionStatusText,
                                 savedDeviceCount: max(appStore.connectionProfiles.count, 1),
-                                statusTint: connectionStatusTone(tokens: tokens),
+                                statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
                                 warningText: connectionWarningText,
                                 hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile)
                             )
@@ -434,15 +434,7 @@ struct SettingsView: View {
     }
 
     private var compactHeroStatusSummary: CompactMeHeroStatusSummary {
-        CompactMeHeroStatusSummary.resolve(
-            connectionStatus: appStore.connectionStatus,
-            isEstablishingConnection: sessionStore.isEstablishingConnection,
-            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
-            terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
-            requiresRePairing: appStore.requiresRePairing,
-            probeDetail: activeProfileSucceededProbeDetail,
-            routeTitle: appStore.activeConnectionProfile?.connectionRoute.title
-        )
+        CompactMeHeroStatusSummary.resolve(sessionStore: sessionStore, probeDetail: activeProfileSucceededProbeDetail)
     }
 
     private var activeProfileSucceededProbeDetail: String? {
@@ -627,7 +619,7 @@ struct SettingsView: View {
         if sessionStore.isEstablishingConnection {
             return L10n.text("ui.connecting")
         }
-        switch appStore.connectionStatus {
+        switch sessionStore.connectionStatusForDisplay {
         case .connected:
             return L10n.text("ui.connected")
         case .failed:
@@ -635,7 +627,7 @@ struct SettingsView: View {
         case .testing:
             return L10n.text("ui.connecting")
         case .idle:
-            return appStore.connectionStatus.title
+            return sessionStore.connectionStatusForDisplay.title
         }
     }
 
@@ -647,15 +639,15 @@ struct SettingsView: View {
             return L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been")
         }
         if !sessionStore.isEstablishingConnection,
-           case .failed(let message) = appStore.connectionStatus {
+           case .failed(let message) = sessionStore.connectionStatusForDisplay {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? L10n.text("ui.connection_failed") : trimmed
         }
         return nil
     }
 
-    private func connectionStatusTone(tokens: ThemeTokens) -> Color {
-        if appStore.connectionTermination != nil
+    static func connectionStatusTone(sessionStore: SessionStore, tokens: ThemeTokens) -> Color {
+        if sessionStore.appStore.connectionTermination != nil
             || sessionStore.connectionTermination != nil
             || sessionStore.isNetworkUnavailable {
             return tokens.warning
@@ -663,7 +655,7 @@ struct SettingsView: View {
         if sessionStore.isEstablishingConnection {
             return tokens.warning
         }
-        switch appStore.connectionStatus {
+        switch sessionStore.connectionStatusForDisplay {
         case .connected:
             return tokens.success
         case .testing:

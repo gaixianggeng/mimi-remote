@@ -34,7 +34,6 @@ struct ConversationView: View {
     @State private var measuredTopStatusHeight: CGFloat = 0
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
-    @State private var pendingDraftIDForWorkspaceOpen: SessionID?
     @State private var draftRuntimeRetryCount = 0
     @State private var draftRuntimeCheck: (request: NewSessionRuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
     @State private var hostConnectionSnapshot: LocalDraftHostConnectionSnapshot?
@@ -200,11 +199,9 @@ struct ConversationView: View {
                 .presentationBackground(.clear)
             }
             .sheet(item: $openWorkspacePresenter.presentation) { presentation in
-                OpenWorkspaceSheet(model: presentation.model) { workspaceID in
-                    handleDraftWorkspaceOpened(workspaceID)
-                }
-                .environmentObject(sessionStore)
-                .environmentObject(themeStore)
+                OpenWorkspaceSheet(model: presentation.model, draftSessionID: presentation.draftSessionID)
+                    .environmentObject(sessionStore)
+                    .environmentObject(themeStore)
             }
         }
         // iPad 上切换会话后 SwiftUI 有时残留上一次的键盘高度，也可能只避开快捷栏。
@@ -257,20 +254,9 @@ struct ConversationView: View {
     }
 
     private func presentOpenWorkspaceForCurrentDraft() {
-        pendingDraftIDForWorkspaceOpen = sessionStore.selectedSession?.isLocalDraft == true
-            ? sessionStore.selectedSession?.id
-            : nil
-        openWorkspacePresenter.present()
-    }
-
-    private func handleDraftWorkspaceOpened(_ workspaceID: String) {
-        let targetDraftID = pendingDraftIDForWorkspaceOpen ?? sessionStore.selectedSession?.id
-        pendingDraftIDForWorkspaceOpen = nil
-        guard let targetDraftID else { return }
-        _ = sessionStore.bindLocalDraftWorkspaceAfterOpen(
-            sessionID: targetDraftID,
-            projectID: workspaceID
-        )
+        guard let draft = sessionStore.selectedSession, draft.isLocalDraft,
+              !sessionStore.isAwaitingSessionCreation(draft) else { return }
+        openWorkspacePresenter.present(draftSessionID: draft.id)
     }
 
     /// 顶部滚动边缘是设备无关的材质语义：iPhone、iPad 竖屏和 iPad 横屏共用同一条
@@ -313,9 +299,12 @@ struct ConversationView: View {
 
     private var suppressesRedundantDraftErrorBanner: Bool {
         guard sessionStore.selectedSession?.isLocalDraft == true else { return false }
+        guard let message = sessionStore.errorPresentation?.message else { return false }
         switch sessionStore.selectedSendBlocker {
-        case .noConfiguredHost, .hostDisconnected:
-            return true
+        case .noConfiguredHost:
+            return message == L10n.text("ui.no_host_sessions_description")
+        case .hostDisconnected(let reason):
+            return message == (reason ?? L10n.text("ui.connection_failed"))
         default:
             return false
         }

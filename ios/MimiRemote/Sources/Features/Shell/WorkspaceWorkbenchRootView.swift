@@ -135,6 +135,10 @@ final class WorkspaceBrowseSelectionBox {
         state.record(workspaceID)
     }
 
+    func wideWorkspaceID(for route: WorkbenchRestorationRoute) -> String {
+        route.rootPage == .workspaces ? workspaceID ?? "all" : "all"
+    }
+
     func reset() {
         state.reset()
     }

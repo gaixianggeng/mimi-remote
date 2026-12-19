@@ -54,6 +54,10 @@ extension SessionStore {
 
     func isAwaitingSessionCreation(_ session: AgentSession?) -> Bool {
         guard let session else { return false }
+        if session.isLocalDraft,
+           submittingLocalDrafts.contains(HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)) {
+            return true
+        }
         let current = sessionsByID[session.id] ?? session
         // running 的 local 占位尚无可派发的远端 ID；切页只解除页面 loading，
         // 不能让重入占位的后续消息进入一个随后会被删除的临时队列。

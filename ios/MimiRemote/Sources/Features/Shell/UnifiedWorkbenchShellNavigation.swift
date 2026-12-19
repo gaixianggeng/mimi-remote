@@ -829,8 +829,20 @@ extension UnifiedWorkbenchShell {
         return WorkbenchCommandActions(
             sidebarShortcuts: sidebarShortcuts,
             openJumpPanel: { isSessionJumpPanelPresented = true },
-            openSession: { open(.session($0), source: .sessions, layout: layout) },
-            newSession: { presentSheet(.newSession) },
+            openSession: { id in
+                if !layout.usesCompactNavigation, let session = sessionStore.sessionsByID[id] {
+                    openWideSidebarSession(session, layout: layout)
+                } else {
+                    open(.session(id), source: .sessions, layout: layout)
+                }
+            },
+            newSession: {
+                if !layout.usesCompactNavigation, navigationState.selection == .workspaces {
+                    startNewSessionInWideScope(source: nil)
+                } else {
+                    presentSheet(.newSession)
+                }
+            },
             stopCurrentReply: stopCurrentReply,
             goBack: sessionHistory.canGoBack ? { stepSessionHistory(back: true, layout: layout) } : nil,
             goForward: sessionHistory.canGoForward ? { stepSessionHistory(back: false, layout: layout) } : nil

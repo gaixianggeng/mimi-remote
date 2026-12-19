@@ -92,6 +92,40 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         XCTAssertEqual(draft.localError, "Late switch failure")
     }
 
+    func testAddComputerFeedbackSurvivesDevicePathMigrationBothWays() {
+        let navigation = SettingsNavigationState()
+        let draft = navigation.connectionDraft
+        navigation.push(.addComputer, usesDevicePath: true)
+        let guidance = PairingErrorMapper.synthesizeLocal(code: "command_timeout")
+        draft.setConnectionAttemptError(
+            guidance.message, route: .lan, onboardingError: guidance, forAddComputer: true
+        )
+        draft.pendingPairingCompletion = .finish
+
+        navigation.migrateDevicesToCompact()
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        XCTAssertTrue(navigation.devicePath.isEmpty)
+        XCTAssertEqual(draft.addComputerError, guidance.message)
+        XCTAssertEqual(draft.addComputerErrorRoute, .lan)
+        XCTAssertEqual(draft.addComputerOnboardingError, guidance)
+        XCTAssertEqual(draft.pendingPairingCompletion, .finish)
+
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer])
+        XCTAssertTrue(navigation.mePath.isEmpty)
+        XCTAssertEqual(draft.addComputerError, guidance.message)
+        XCTAssertEqual(draft.addComputerErrorRoute, .lan)
+        XCTAssertEqual(draft.addComputerOnboardingError, guidance)
+        XCTAssertEqual(draft.pendingPairingCompletion, .finish)
+
+        navigation.devicePath = []
+        navigation.push(.addComputer, usesDevicePath: true)
+        XCTAssertNil(draft.addComputerError)
+        XCTAssertNil(draft.addComputerErrorRoute)
+        XCTAssertNil(draft.addComputerOnboardingError)
+        XCTAssertNil(draft.pendingPairingCompletion)
+    }
+
     func testRootWorkbenchPresentationKeepsTabBarAfterForgettingComputer() {
         var presentation = RootWorkbenchPresentation()
 

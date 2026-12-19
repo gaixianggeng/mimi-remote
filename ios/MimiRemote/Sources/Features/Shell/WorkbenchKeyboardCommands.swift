@@ -11,7 +11,7 @@ struct WorkbenchCommandActions {
         let title: String
     }
 
-    /// 侧栏「待你处理 / 进行中 / 刚完成 / 置顶 / 最近」按显示顺序的前 9 条，对应 ⌘1～⌘9。
+    /// 侧栏「待处理·运行中 / 最近」折叠后按显示顺序的前 9 条，对应 ⌘1～⌘9。
     var sidebarShortcuts: [SidebarShortcut]
     var openJumpPanel: () -> Void
     var openSession: (SessionID) -> Void
@@ -30,6 +30,7 @@ final class WorkbenchSidebarShortcutCache {
         let library: SessionLibraryProjectionRevisionSnapshot
         let searchLanguage: AppLanguage?
         let completions: [SessionID: Date]
+        let members: MemberActivityGroups
     }
 
     private struct Entry {
@@ -54,15 +55,16 @@ final class WorkbenchSidebarShortcutCache {
             storeID: ObjectIdentifier(sessionStore),
             library: library,
             searchLanguage: library.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
-            completions: sessionStore.historyCompletionObservedAtBySessionID
+            completions: sessionStore.historyCompletionObservedAtBySessionID,
+            members: sessionStore.appStore.memberIndex.groups
         )
         if let entry, entry.key == key, entry.computedAt <= now, now < entry.nextTransition {
             return entry.shortcuts
         }
-        let shortcuts = monitorSections().lazy.flatMap(\.sessions).prefix(9).map { session in
-            WorkbenchCommandActions.SidebarShortcut(id: session.id, title: session.title)
+        let buckets = WideSidebarPolicy.splitDutyAndRecent(sections: monitorSections())
+        let result = (buckets.dutyRows + buckets.recentRows).prefix(9).map { row in
+            WorkbenchCommandActions.SidebarShortcut(id: row.id, title: row.session.title)
         }
-        let result = Array(shortcuts)
         let nextAttentionExpiry = SessionAttentionPolicy.nextExpiry(
             in: sessionStore.openedWorkspaceSessionLibrarySessions,
             // 失败会话在到期时刻仍可见，下一次读取才能移到「最近」。

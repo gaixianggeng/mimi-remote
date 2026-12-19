@@ -231,6 +231,7 @@ struct SessionListView: View {
     @State private var keyboardSelectionID: SessionID?
     @State private var nativeDirectoryVisibility = SessionListNativeDirectoryVisibilityBox()
     @State private var projectionCache = SessionListProjectionCache()
+    @State private var workspacePages = WideWorkspaceSessionPages()
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
     /// 空态「打开其他文件夹…」直接在会话页弹出目录浏览，不先跳去工作区页（#554）。
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
@@ -291,6 +292,7 @@ struct SessionListView: View {
         let disambiguationSubtitles = projection.disambiguationSubtitles
         let familyPartition = projection.familyPartition
         let lifecycleInput = projection.lifecycleInput
+        let directoryKey = wideDirectoryKey
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
         let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
@@ -365,7 +367,13 @@ struct SessionListView: View {
                                 disambiguationSubtitles: disambiguationSubtitles,
                                 isEmbeddedCompactScroll: false
                             )
+                            if let directoryKey, !presentationState.showsCenteredLoading {
+                                WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                            }
                         }
+                        .refreshable { await performLibraryRefresh() }
                     }
                 }
                 .equatable()
@@ -507,6 +515,17 @@ struct SessionListView: View {
                 }
             }
         }
+        .onChange(of: directoryKey) { previousKey, _ in
+            workspacePages.deactivate(previousKey)
+        }
+        .task(id: directoryKey) {
+            await workspacePages.select(directoryKey, in: sessionStore)
+        }
+        .task(id: directoryKey.map { _ in sessionStore.availableRuntimeProviders }) {
+            if let directoryKey {
+                await workspacePages.reconcile(directoryKey, in: sessionStore)
+            }
+        }
         .task(id: SessionListRefreshTaskID(hostScope: appStore.activeHostScope, hasNoConfiguredHost: appStore.hasNoConfiguredHost)) {
             guard !appStore.hasNoConfiguredHost else { return }
             // 切 Tab 回来也会触发；索引在轮询间隔内刷新过就不再重拉。Host 切换会清空
@@ -527,6 +546,7 @@ struct SessionListView: View {
             }
         }
         .onDisappear {
+            workspacePages.deactivate(directoryKey)
             nativeDirectoryVisibility.isVisible = false
             sessionStore.updateNativeHarnessDirectoryVisibility(
                 isListVisible: false,
@@ -865,6 +885,24 @@ struct SessionListView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private var wideDirectoryKey: WorkspaceMergedPresentationKey? {
+        guard let wideContext, !wideContext.isAllWorkspaces, !appStore.hasNoConfiguredHost,
+              !sessionStore.isSessionSearchActive,
+              WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore) else { return nil }
+#if DEBUG
+        guard !sessionStore.isDebugWorkbenchUISeedActive else { return nil }
+#endif
+        return wideContext.directoryKey(hostScope: appStore.activeHostScope)
+    }
+
+    func selectWorkspaceFilter(_ id: String) {
+        if let wideContext {
+            wideContext.onSelectWorkspace(id)
+        } else {
+            selectedWorkspaceID = id
+        }
+    }
+
     private var effectiveSelectedWorkspaceID: String {
         if let wideContext {
             return wideContext.selectedWorkspaceID
@@ -886,6 +924,7 @@ struct SessionListView: View {
             selectedWorkspaceID: effectiveSelectedWorkspaceID,
             selectedStatus: effectiveSelectedStatus,
             runtimeFilter: effectiveRuntimeFilter,
+            directoryRuntimes: wideContext?.directoryRuntimes,
             usesWideIPadRow: usesWideIPadRow,
             visibleSessionID: visibleSessionID,
             coordinatorMembership: lifecycleCoordinator.hasObservedInput ? lifecycleCoordinator.membership : nil,
@@ -940,7 +979,7 @@ struct SessionListView: View {
             hasVisibleSessions: hasVisibleSessions,
             // sidebarProjects 只包含 rememberWorkspace 记录的已打开目录，不包含后端候选项目。
             hasOpenedWorkspace: !sessionStore.sidebarProjects.isEmpty,
-            isLoading: sessionStore.isLoading,
+            isLoading: sessionStore.isLoading || (wideDirectoryKey.map { workspacePages.status(for: $0).isBusy } ?? false),
             isSearching: sessionStore.isSessionSearchActive && sessionStore.isSearchingRemoteSessionResults,
             isFiltering: sessionStore.isSessionSearchActive
                 || effectiveSelectedWorkspaceID != "all"
@@ -1140,8 +1179,7 @@ struct SessionListView: View {
         guard !appStore.hasNoConfiguredHost else { return }
         Task {
             await appStore.preflightConnection()
-            await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-            await sessionStore.refreshSessionLibraryIndex(authoritative: true)
+            await performLibraryRefresh()
         }
     }
 
@@ -1507,7 +1545,9 @@ struct SessionListView: View {
     private func clearLibraryFilters() {
         selectedWorkspaceID = "all"
         selectedStatus = .all
-        wideContext?.browseScope.wrappedValue = .all
+        if wideContext?.isAllWorkspaces == true {
+            wideContext?.browseScope.wrappedValue = .all
+        }
         if compactSingleCanvasBridge?.workspaceFilterID != "all" {
             compactSingleCanvasBridge?.workspaceFilterID = "all"
         }
@@ -1525,6 +1565,10 @@ struct SessionListView: View {
 
     private func performLibraryRefresh() async {
         guard !appStore.hasNoConfiguredHost else { return }
+        if let directoryKey = wideDirectoryKey {
+            await workspacePages.reload(directoryKey, in: sessionStore)
+            return
+        }
         // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
         // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
         await sessionStore.refreshSelectedProjectSessions(showLoading: false)
@@ -1598,19 +1642,18 @@ struct SessionListView: View {
                         }
                     }
                 }
-            } else {
-                Section(L10n.text("ui.workspace")) {
+            }
+            Section(L10n.text("ui.workspace")) {
+                Button {
+                    selectWorkspaceFilter("all")
+                } label: {
+                    Label(L10n.text("ui.all_workspaces"), systemImage: effectiveSelectedWorkspaceID == "all" ? "checkmark" : "folder")
+                }
+                ForEach(sessionStore.sidebarProjects) { project in
                     Button {
-                        selectedWorkspaceID = "all"
+                        selectWorkspaceFilter(project.id)
                     } label: {
-                        Label(L10n.text("ui.all_workspaces"), systemImage: selectedWorkspaceID == "all" ? "checkmark" : "folder")
-                    }
-                    ForEach(sessionStore.sidebarProjects) { project in
-                        Button {
-                            selectedWorkspaceID = project.id
-                        } label: {
-                            Label(project.name, systemImage: selectedWorkspaceID == project.id ? "checkmark" : "folder")
-                        }
+                        Label(project.name, systemImage: effectiveSelectedWorkspaceID == project.id ? "checkmark" : "folder")
                     }
                 }
             }

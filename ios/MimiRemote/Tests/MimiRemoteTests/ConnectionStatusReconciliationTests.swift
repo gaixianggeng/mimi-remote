@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -198,6 +199,58 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(draft.isProbingRoute)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
+    }
+
+    func testMissingTailcatEndpointOverridesStaleConnectedStatusAfterWarmUp() throws {
+        let (app, store) = try makeLANDeviceStores()
+        let suite = "TailcatStatusTheme.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let colors = ThemeStore(defaults: defaults).tokens(for: .light)
+        let connected = app.connectionStatus
+        let warmUp = store.beginConnectionWarmUp()
+        app.setTailcatExperimentModeEnabled(true)
+        func summary() -> CompactMeHeroStatusSummary {
+            .resolve(sessionStore: store, probeDetail: "14 ms")
+        }
+        func showsWarningDot() -> Bool {
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: app.hasNoConfiguredHost,
+                connectionStatus: app.connectionStatus,
+                isEstablishingConnection: store.isEstablishingConnection,
+                isNetworkUnavailable: store.isNetworkUnavailable,
+                hasConnectionTermination: app.connectionTermination != nil || store.connectionTermination != nil,
+                requiresRePairing: app.requiresRePairing,
+                isMissingTailcatEndpoint: store.isMissingTailcatEndpoint
+            )
+        }
+
+        XCTAssertTrue(store.isMissingTailcatEndpoint)
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+
+        store.endConnectionWarmUp(warmUp)
+        XCTAssertTrue(connected.isConnected)
+        XCTAssertEqual(app.connectionStatus, connected)
+        XCTAssertTrue(showsWarningDot())
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertEqual(summary().text, L10n.text("ui.connection_interrupted"))
+        XCTAssertTrue(summary().isWarning)
+        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.warning)
+        XCTAssertFalse(DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled).status.isConnected)
+
+        app.connectionStatus = .testing
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+
+        app.setTailcatExperimentEndpoint("http://localhost:8787")
+        app.connectionStatus = connected
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+        XCTAssertFalse(summary().isWarning)
+        XCTAssertEqual(summary().text, "\(L10n.text("ui.connected")) · 14 ms")
+        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.success)
     }
 
     func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {

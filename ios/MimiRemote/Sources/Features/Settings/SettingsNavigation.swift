@@ -218,17 +218,18 @@ struct DeviceConnectionPresentation {
         } else {
             blockingDiagnosis = nil
             let hasSavedHost = appStore.activeConnectionProfile != nil
+            let displayStatus = sessionStore.connectionStatusForDisplay
             if hasSavedHost && phase == .restoringRoute {
                 // 后台之前的 .connected 对本次恢复还不是证据。
                 status = .testing
-            } else if appStore.connectionStatus.isConnected {
+            } else if displayStatus.isConnected {
                 status = phase == .settled && lanRouteProbe?.isReachabilityFailure == true
                     ? .failed(L10n.text("ui.route_probe_failed"))
-                    : appStore.connectionStatus
+                    : displayStatus
             } else if sessionStore.isEstablishingConnection || (hasSavedHost && phase == .startup) {
                 status = .testing
             } else {
-                status = appStore.connectionStatus
+                status = displayStatus
             }
             title = status.isConnected ? L10n.text("ui.connected") : status.title
         }
@@ -288,6 +289,24 @@ final class SettingsNavigationState: ObservableObject {
     let connectionDraft = ConnectionSettingsDraft()
     let transientPreferences = SettingsTransientPreferences()
 
+    private var isMigratingDevicePath = false
+
+    // 宽屏设备栈和紧凑「我的」栈承载同一轮配对，搬移已有页面时保留草稿反馈。
+    func migrateDevicesToCompact() {
+        isMigratingDevicePath = true
+        defer { isMigratingDevicePath = false }
+        mePath = [.connection] + devicePath
+        devicePath = []
+    }
+
+    func migrateDevicesToWide() {
+        guard mePath.first == .connection else { return }
+        isMigratingDevicePath = true
+        defer { isMigratingDevicePath = false }
+        devicePath = Array(mePath.dropFirst())
+        mePath = []
+    }
+
     func finishPairingInDevices(_ completion: PendingConnectionPairingCompletion, activeProfileID: String?) {
         switch completion {
         case .finish:
@@ -329,8 +348,7 @@ final class SettingsNavigationState: ObservableObject {
         from oldPath: [SettingsDestination],
         to newPath: [SettingsDestination]
     ) {
-        // 导航路径在横竖屏重建时仍保留；只有新推入添加页才开始一轮新反馈。
-        if !oldPath.contains(.addComputer), newPath.contains(.addComputer) {
+        if !isMigratingDevicePath, !oldPath.contains(.addComputer), newPath.contains(.addComputer) {
             connectionDraft.beginAddingComputer()
         }
     }

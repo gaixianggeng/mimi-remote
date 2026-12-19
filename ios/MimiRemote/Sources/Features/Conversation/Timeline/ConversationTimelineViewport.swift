@@ -22,6 +22,7 @@ final class ConversationTimelineViewport {
     }
 
     private weak var historyTransition: HistoryViewportTransition?
+    var isRestoringHistoryViewport: Bool { historyTransition?.isWaitingForLayout == true }
 
     // 段落已保位后，若原生文本被回收，不能再用展开前的行顶把整段拉回。
     private var compensatedRow: (id: UUID, minY: CGFloat)?
@@ -341,18 +342,24 @@ final class HistoryViewportTransition: UIView {
     private var stableFrames = 0
     private var deadline: CFTimeInterval = 0
 
+    var isWaitingForLayout: Bool {
+        window != nil && CACurrentMediaTime() < deadline
+    }
+
     func waitForLayout(_ check: @escaping () -> State) {
         self.check = check
         stableFrames = 0
+        // 大页前插可能跨过常规 250ms 布局事务。连续补页时从最新快照重新计时，
+        // 仍由连续两帧稳定或用户触摸提前结束，硬上限只用于行永远无法重挂的情况。
+        deadline = CACurrentMediaTime() + 1
         guard link == nil else { return }
-        deadline = CACurrentMediaTime() + 0.25
         let link = CADisplayLink(target: self, selector: #selector(checkFrame))
         self.link = link
         link.add(to: .main, forMode: .common)
     }
 
     @objc private func checkFrame() {
-        guard window != nil, CACurrentMediaTime() < deadline, let check else {
+        guard isWaitingForLayout, let check else {
             finish()
             return
         }

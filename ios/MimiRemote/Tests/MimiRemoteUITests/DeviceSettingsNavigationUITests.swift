@@ -159,8 +159,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
 
     func testRepairPairingBannerPresentsScannerTwice() throws {
         // 紧凑单画布在关闭「设备」Sheet 后才露出工作台横幅，验证两次重新配对与返回。
-        if expectsCompactNavigation && element("settings.connection.close").exists {
-            element("settings.connection.close").tap()
+        if expectsCompactNavigation {
+            let close = element("settings.close")
+            XCTAssertTrue(close.waitForExistence(timeout: 8))
+            close.tap()
         }
         let repair = element("connection.repairPairing")
         XCTAssertTrue(repair.waitForExistence(timeout: 10))
@@ -488,7 +490,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 12))
         if expectsCompactNavigation {
             XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 8))
-            XCTAssertTrue(element("settings.connection.close").waitForExistence(timeout: 8))
+            XCTAssertTrue(element("settings.close").waitForExistence(timeout: 8))
             for name in ["sessions", "workspaces", "devices", "me"] {
                 XCTAssertFalse(element("compactTab.\(name)").exists)
             }
@@ -535,7 +537,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     private func openDevices() {
         if expectsCompactNavigation {
             if element("settings.profile.debug-store-primary").exists
-                && element("settings.connection.close").exists {
+                && element("settings.devices.page").exists {
                 return
             }
             if !element("settings.close").exists {

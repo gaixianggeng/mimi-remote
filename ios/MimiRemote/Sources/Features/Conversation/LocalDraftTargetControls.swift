@@ -347,6 +347,7 @@ struct LocalDraftTargetMenuView: View {
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(draftTargetSummaryTitle)
+            .disabled(sessionStore.isAwaitingSessionCreation(session))
             .accessibilityIdentifier("localDraft.targetMenu")
         } else {
             targetLabel(for: session, isInteractiveDraft: false)
@@ -377,6 +378,7 @@ struct LocalDraftTargetMenuView: View {
                         Text(title)
                     }
                 }
+                .disabled(sessionStore.isWorkspaceUnavailable(candidate.id))
             }
 
             if let onOpenOtherWorkspace {
@@ -507,8 +509,8 @@ struct LocalDraftTargetMenuView: View {
     }
 }
 
-/// 本地草稿空态视图：统一承接未连接电脑、主机断线、待选目录与助手不可用的内联引导。
-struct LocalDraftEmptyStateView: View {
+/// 草稿空态和首发失败后的消息列表共用同一组恢复操作。
+struct LocalDraftGuidanceView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -518,6 +520,7 @@ struct LocalDraftEmptyStateView: View {
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
 
     let draft: AgentSession
+    let hasMessages: Bool
     let layout: ConversationLayout
     let runtimeCheckState: LocalDraftRuntimeCheckState
     let onOpenWorkspace: () -> Void
@@ -543,9 +546,13 @@ struct LocalDraftEmptyStateView: View {
             if let blocker {
                 blockerCard(blocker, session: session, tokens: tokens)
             } else {
+                if !hasMessages {
+                    welcome(tokens: tokens)
+                }
                 readyDraftContent(session: session, tokens: tokens)
             }
         }
+        .disabled(sessionStore.isAwaitingSessionCreation(session))
         .padding(.horizontal, 12)
         .padding(.vertical, 24)
         .frame(maxWidth: layout.emptyStateMaxWidth)
@@ -675,6 +682,7 @@ struct LocalDraftEmptyStateView: View {
                                         in: sessionStore.sidebarProjects
                                     ))
                                 }
+                                .disabled(sessionStore.isWorkspaceUnavailable(candidate.id))
                             }
                         } label: {
                             Label(L10n.text("ui.select_workspace"), systemImage: "folder")
@@ -763,7 +771,7 @@ struct LocalDraftEmptyStateView: View {
     }
 
     @ViewBuilder
-    private func readyDraftContent(session: AgentSession, tokens: ThemeTokens) -> some View {
+    private func welcome(tokens: ThemeTokens) -> some View {
         Image(systemName: "bubble.left.and.bubble.right.fill")
             .font(themeStore.uiFont(size: 32, weight: .regular))
             .symbolRenderingMode(.hierarchical)
@@ -783,7 +791,10 @@ struct LocalDraftEmptyStateView: View {
         }
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
+    }
 
+    @ViewBuilder
+    private func readyDraftContent(session: AgentSession, tokens: ThemeTokens) -> some View {
         if !headerEmbedsTargetMenu {
             LocalDraftTargetMenuView(
                 session: session,

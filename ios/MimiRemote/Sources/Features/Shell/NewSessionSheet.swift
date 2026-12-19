@@ -23,6 +23,7 @@ struct NewSessionSheet: View {
 
     typealias RuntimeCheckRequest = NewSessionRuntimeCheckRequest
 
+    let initialWorkspace: NewSessionWorkspaceTarget?
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
 
@@ -108,7 +109,11 @@ struct NewSessionSheet: View {
                 }
             }
         }
-        .onAppear {
+        .onChange(of: appStore.activeHostScope, initial: true) { _, host in
+            if let initialWorkspace, initialWorkspace.host != host {
+                dismiss()
+                return
+            }
             synchronizeWorkspaceSelection()
         }
         .task(id: request) {
@@ -149,7 +154,7 @@ struct NewSessionSheet: View {
                 tokens: tokens
             )
 
-            if let project = selectedProject ?? sessionStore.sidebarProjects.first {
+            if !sessionStore.sidebarProjects.isEmpty {
                 Menu {
                     ForEach(sessionStore.sidebarProjects) { candidate in
                         Button {
@@ -165,12 +170,18 @@ struct NewSessionSheet: View {
                         }
                     }
                 } label: {
-                    workspaceSummary(project, tokens: tokens)
+                    if let selectedProject {
+                        workspaceSummary(selectedProject, tokens: tokens)
+                    } else {
+                        Label(L10n.text("ui.select_workspace"), systemImage: "folder")
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(isCreating)
                 .accessibilityLabel(L10n.text("ui.select_workspace"))
-                .accessibilityValue(L10n.format("ui.workspace_selection_accessibility", project.name, compactWorkspacePath(project.path)))
+                .accessibilityValue(selectedProject.map {
+                    L10n.format("ui.workspace_selection_accessibility", $0.name, compactWorkspacePath($0.path))
+                } ?? L10n.text("ui.please_select_the_project_first"))
                 .accessibilityIdentifier("newSession.workspace")
             }
         }
@@ -345,21 +356,18 @@ struct NewSessionSheet: View {
     }
 
     private var selectedProject: AgentProject? {
-        sessionStore.sidebarProjects.first { $0.id == selectedWorkspaceID }
+        if let initialWorkspace, initialWorkspace.host != appStore.activeHostScope { return nil }
+        return sessionStore.sidebarProjects.first { $0.id == selectedWorkspaceID }
     }
 
     private func synchronizeWorkspaceSelection() {
-        let projects = sessionStore.sidebarProjects
-        guard !projects.contains(where: { $0.id == selectedWorkspaceID }) else { return }
-
-        if projects.contains(where: { $0.id == lastWorkspaceID }) {
-            selectedWorkspaceID = lastWorkspaceID
-        } else if let selected = sessionStore.selectedProject,
-                  projects.contains(where: { $0.id == selected.id }) {
-            selectedWorkspaceID = selected.id
-        } else {
-            selectedWorkspaceID = projects.first?.id ?? ""
-        }
+        selectedWorkspaceID = NewSessionWorkspaceTarget.selection(
+            current: selectedWorkspaceID,
+            target: initialWorkspace,
+            last: lastWorkspaceID,
+            active: sessionStore.selectedProject?.id,
+            projects: sessionStore.sidebarProjects.map(\.id)
+        )
     }
 
     private func normalizeRuntimeSelection() {

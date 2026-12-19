@@ -153,8 +153,7 @@ struct CompactBottomDockBar: View {
             hasConnectionTermination: appStore.connectionTermination != nil
                 || sessionStore.connectionTermination != nil,
             requiresRePairing: appStore.requiresRePairing,
-            isMissingTailcatEndpoint: appStore.isTailcatExperimentModeEnabled
-                && appStore.tailcatExperimentEndpoint == nil
+            isMissingTailcatEndpoint: sessionStore.isMissingTailcatEndpoint
         )
     }
 

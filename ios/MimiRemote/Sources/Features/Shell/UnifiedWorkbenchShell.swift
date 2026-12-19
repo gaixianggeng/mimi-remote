@@ -260,6 +260,7 @@ struct UnifiedWorkbenchShell: View {
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
     var presentedHostSwitchNoticeIDBinding: Binding<UUID?> { $presentedHostSwitchNoticeID }
+    var isCompactCanvasActive: Bool { lastCompactNavigation != false }
     var rememberedWorkspaceID: String? { workspaceBrowseSelection.workspaceID }
     var singleCanvasBridge: CompactSingleCanvasBridge { compactSingleCanvasBridge }
     var resolvedCompactWorkspaceRuntimeProvider: String? { resolvedWorkspaceScope.singleRuntimeChoice?.runtimeProvider }
@@ -280,11 +281,12 @@ struct UnifiedWorkbenchShell: View {
 
     func presentSheet(
         _ destination: WorkbenchSheetDestination,
-        source: NewSessionPresentationSource? = nil
+        source: NewSessionPresentationSource? = nil,
+        workspace: NewSessionWorkspaceTarget? = nil
     ) {
         isMigratingSettingsSheetToWide = false
         updateSheetPresentation {
-            $0.present(destination, source: source, reduceMotion: reduceMotion)
+            $0.present(destination, source: source, workspace: workspace, reduceMotion: reduceMotion)
         }
     }
 
@@ -334,11 +336,16 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout
     ) -> some View {
         let sheet = NewSessionSheet(
+            initialWorkspace: presentation.workspace,
             onCreated: { sessionID in
                 open(.session(sessionID), layout: layout)
             },
             onOpenWorkspaces: {
-                open(.workspaces, layout: layout)
+                if layout.usesCompactNavigation {
+                    open(.workspaces, layout: layout)
+                } else {
+                    wideOpenWorkspacePresenter.present()
+                }
             }
         )
 
@@ -899,10 +906,12 @@ struct UnifiedWorkbenchShell: View {
             },
             onNewSession: {
                 // 只有宽 iPad 浮动侧栏是已确认的稳定来源；其余布局 fail closed。
-                presentSheet(
-                    .newSession,
-                    source: layout.usesFloatingSidebarSurface ? .sidebarNewSession : nil
-                )
+                let source: NewSessionPresentationSource? = layout.usesFloatingSidebarSurface ? .sidebarNewSession : nil
+                if navigationState.selection == .workspaces {
+                    startNewSessionInWideScope(source: source)
+                } else {
+                    presentSheet(.newSession, source: source)
+                }
             },
             newSessionPresentationNamespace: layout.usesFloatingSidebarSurface
                 ? presentationNamespace
@@ -994,7 +1003,8 @@ struct UnifiedWorkbenchShell: View {
                 }
             },
             onSelectSession: { session in
-                openSession(session, source: .sessions, layout: layout)
+                let source: WorkbenchRootPage = wideContext?.selectedProject == nil ? .sessions : .workspaces
+                openSession(session, source: source, layout: layout)
             },
             onOpenWorkspaces: {
                 if wideContext != nil {
@@ -1024,6 +1034,13 @@ struct UnifiedWorkbenchShell: View {
         WorkspaceSessionRuntimeChoice.resolvedPreferred(
             preferredRawValue: preferredWorkspaceRuntimeRawValue,
             enabledRawValue: enabledWorkspaceRuntimesRawValue
+        )
+    }
+
+    var workspaceBrowseScopeBinding: Binding<WorkspaceSessionBrowseScope> {
+        Binding(
+            get: { resolvedWorkspaceScope },
+            set: { workspaceRuntimeSelection.setBrowseScope($0) }
         )
     }
 
@@ -1089,10 +1106,7 @@ struct UnifiedWorkbenchShell: View {
                 // 选择会话和切换路由由同一个入口发起，避免 selectedSessionID 的回调再次 open。
                 openSession(session, source: .workspaces, layout: layout)
             },
-            browseScope: Binding(
-                get: { resolvedWorkspaceScope },
-                set: { workspaceRuntimeSelection.setBrowseScope($0) }
-            ),
+            browseScope: workspaceBrowseScopeBinding,
             preferredRuntime: preferredWorkspaceRuntime,
             browseSelection: workspaceBrowseSelection,
             compactCanvasMode: compactCanvasMode,
@@ -1232,7 +1246,8 @@ struct UnifiedWorkbenchShell: View {
                                 )
                             },
                             onOpenOtherWorkspaceForDraft: {
-                                draftOpenWorkspacePresenter.present()
+                                guard let detailSessionID else { return }
+                                draftOpenWorkspacePresenter.present(draftSessionID: detailSessionID)
                             },
                             moreMenuContent: {
                                 compactSessionMoreMenuContent(
@@ -1385,16 +1400,7 @@ struct UnifiedWorkbenchShell: View {
         ))
         .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
         .sheet(item: $draftOpenWorkspacePresenter.presentation) { presentation in
-            OpenWorkspaceSheet(model: presentation.model) { workspaceID in
-                if let draftID = sessionStore.selectedSession?.isLocalDraft == true
-                    ? sessionStore.selectedSession?.id
-                    : detailSessionID {
-                    _ = sessionStore.bindLocalDraftWorkspaceAfterOpen(
-                        sessionID: draftID,
-                        projectID: workspaceID
-                    )
-                }
-            }
+            OpenWorkspaceSheet(model: presentation.model, draftSessionID: presentation.draftSessionID)
             .environmentObject(sessionStore)
             .environmentObject(themeStore)
         }
@@ -1482,9 +1488,12 @@ struct UnifiedWorkbenchShell: View {
                 legacyRawValue: legacySceneStoredCompactTabRawValue
             )?.compactCanvasMode?.compactTab
             : nil
+        // 手势的持久化副作用可能还在下一轮主线程任务中。布局迁移直接采用已提交的可见路由。
+        let route = restoresCompactTab ? restorationRoute : navigationState.route
         applyNavigation(
-            .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
-            layout: layout
+            .synchronize(route, preferredCompactTab: preferredCompactTab),
+            layout: layout,
+            origin: .layoutSynchronization
         )
     }
 
@@ -1529,6 +1538,16 @@ struct UnifiedWorkbenchShell: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            if lastCompactNavigation == true, !layout.usesCompactNavigation {
+                // 换树可能早于分页动画结束，先同步当前画布，再按同一条路由恢复宽屏。
+                if let event = navigationState.compactCanvasCommit(for: singleCanvasBridge.activeCanvasMode) {
+                    applyNavigation(event, layout: layout, origin: .layoutSynchronization)
+                }
+                wideSelectedWorkspaceID = workspaceBrowseSelection.wideWorkspaceID(for: navigationState.route)
+            } else if layout.usesCompactNavigation {
+                singleCanvasBridge.activeCanvasMode = CompactCanvasMode(rootPage: navigationState.route.rootPage)
+                singleCanvasBridge.activeWorkspaceID = rememberedWorkspaceID
+            }
             lastCompactNavigation = layout.usesCompactNavigation
             // 即使两次换树落在同一轮渲染，也要按每次实际提交暂停或重建观察基线。
             sidebarHighlightCoordinator.synchronize(
@@ -1566,8 +1585,7 @@ struct UnifiedWorkbenchShell: View {
             if navigationState.selection == .me || navigationState.selection == .devices {
                 let wasDevices = navigationState.selection == .devices
                 if wasDevices {
-                    settingsNavigation.mePath = [.connection] + settingsNavigation.devicePath
-                    settingsNavigation.devicePath = []
+                    settingsNavigation.migrateDevicesToCompact()
                 }
                 // 宽屏切紧凑时把底层画布恢复到会话/工作区路由，再用「我的」Sheet 承接同一份设置导航栈。
                 applyNavigation(
@@ -1592,8 +1610,7 @@ struct UnifiedWorkbenchShell: View {
             isMigratingSettingsSheetToWide = true
             updateSheetPresentation { $0.dismiss() }
             if migratesToDevices {
-                settingsNavigation.devicePath = Array(settingsNavigation.mePath.dropFirst())
-                settingsNavigation.mePath = []
+                settingsNavigation.migrateDevicesToWide()
                 open(.devices, layout: layout, origin: .layoutSynchronization)
             } else {
                 open(.me, layout: layout, origin: .layoutSynchronization)

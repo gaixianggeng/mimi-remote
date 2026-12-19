@@ -158,7 +158,7 @@ extension UnifiedWorkbenchShell {
             selectedWorkspaceID: project?.id ?? "all",
             selectedProject: project,
             projectIcon: icon,
-            browseScope: $wideRuntimeFilter,
+            browseScope: project == nil ? $wideRuntimeFilter : workspaceBrowseScopeBinding,
             enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledWorkspaceRuntimesRawValue),
             onOpenGitChanges: { targetProject in
                 wideGitInspectionTarget = WorkspaceGitInspectionTarget(project: targetProject)
@@ -168,7 +168,8 @@ extension UnifiedWorkbenchShell {
             },
             onRemoveWorkspace: { targetProject in
                 wideRemoveWorkspaceTarget = targetProject
-            }
+            },
+            onSelectWorkspace: { id in selectWideWorkspace(id: id, layout: layout) }
         )
     }
 
@@ -177,15 +178,17 @@ extension UnifiedWorkbenchShell {
         if id != "all" {
             workspaceBrowseSelection.record(id)
         }
-        if navigationState.selection != .sessions {
-            open(.sessions, layout: layout)
+        let destination: AppDestination = id == "all" ? .sessions : .workspaces
+        if navigationState.selection != destination {
+            open(destination, layout: layout)
         }
     }
 
-    func startNewSessionInWideScope(source: NewSessionPresentationSource?) {
-        if let project = activeWideSelectedProject {
-            let choice = wideRuntimeFilter.singleRuntimeChoice ?? preferredWorkspaceRuntime
-            let hostScope = appStore.activeHostScope
+    func startNewSessionInWideScope(source: NewSessionPresentationSource?, in target: AgentProject? = nil) {
+        let project = target ?? activeWideSelectedProject
+        let hostScope = appStore.activeHostScope
+        if let project {
+            let choice = resolvedWorkspaceScope.singleRuntimeChoice ?? preferredWorkspaceRuntime
             if sessionStore.confirmedRuntimeProviders.contains(choice.runtimeProvider) {
                 Task {
                     guard appStore.activeHostScope == hostScope else { return }
@@ -197,7 +200,11 @@ extension UnifiedWorkbenchShell {
                 return
             }
         }
-        presentSheet(.newSession, source: source)
+        presentSheet(
+            .newSession,
+            source: source,
+            workspace: project.map { NewSessionWorkspaceTarget(host: hostScope, projectID: $0.id) }
+        )
     }
 
     /// v4 宽屏侧栏主体：左上工作区 + 左下待处理·运行中 + 最近会话（单一顺滑滚动，底部柔和渐隐进悬浮 Dock）。
@@ -229,7 +236,7 @@ extension UnifiedWorkbenchShell {
             if let project = wideRemoveWorkspaceTarget {
                 Button(L10n.format("ui.remove_directory_value", project.name), role: .destructive) {
                     if wideSelectedWorkspaceID == project.id {
-                        wideSelectedWorkspaceID = "all"
+                        selectWideWorkspace(id: "all", layout: layout)
                     }
                     sessionStore.forgetWorkspace(project)
                     wideRemoveWorkspaceTarget = nil
@@ -583,8 +590,7 @@ extension UnifiedWorkbenchShell {
         .buttonStyle(.plain)
         .contextMenu {
             Button {
-                wideSelectedWorkspaceID = project.id
-                startNewSessionInWideScope(source: nil)
+                startNewSessionInWideScope(source: nil, in: project)
             } label: {
                 Label(L10n.text("ui.new_session_3da224c4"), systemImage: "plus.circle")
             }
@@ -613,6 +619,16 @@ extension UnifiedWorkbenchShell {
         .accessibilityIdentifier("sidebar.workspace.\(project.id)")
     }
 
+    func openWideSidebarSession(_ session: AgentSession, layout: WorkbenchLayout) {
+        let projectID = session.projectID
+        if sessionStore.sidebarProjects.contains(where: { $0.id == projectID }) {
+            wideSelectedWorkspaceID = projectID
+            workspaceBrowseSelection.record(projectID)
+        }
+        let source: WorkbenchRootPage = activeWideSelectedProject == nil ? .sessions : .workspaces
+        openSession(session, source: source, layout: layout)
+    }
+
     private func wideSidebarSessionRow(
         item: WideSidebarPolicy.SessionRowItem,
         isFocused: Bool,
@@ -629,12 +645,7 @@ extension UnifiedWorkbenchShell {
         )
 
         return Button {
-            let projectID = session.projectID
-            if sessionStore.sidebarProjects.contains(where: { $0.id == projectID }) {
-                wideSelectedWorkspaceID = projectID
-                workspaceBrowseSelection.record(projectID)
-            }
-            openSession(session, source: .sessions, layout: layout)
+            openWideSidebarSession(session, layout: layout)
         } label: {
             HStack(spacing: 9) {
                 SessionGeometricGlyph(

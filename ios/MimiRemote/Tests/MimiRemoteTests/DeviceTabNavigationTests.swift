@@ -360,6 +360,57 @@ final class DeviceTabNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testDeviceStatusAndSwitchGrowAtAccessibilitySizes() throws {
+        let suite = "ConnectionHeroDynamicType.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let hero = ConnectionHeroStatusCard(
+            profileID: "current",
+            deviceName: "Mac",
+            hostPlatform: .apple,
+            statusTitle: L10n.text("ui.connected"),
+            statusTone: .connected("ok"),
+            isConnecting: false,
+            latencyDisplay: .init(text: "14 ms", tone: .good),
+            isProbingLatency: false,
+            isRefreshLatencyEnabled: true,
+            versionDisplay: .resolve(isConnected: true, version: "1.2.3"),
+            isMoreMenuDisabled: false,
+            onRefreshLatency: {}
+        ) { EmptyView() }
+        let profile = ConnectionProfile(
+            id: "other", displayName: "Mac", endpoint: "https://other.example.invalid", lastSuccessfulAt: nil
+        )
+        let other = ConnectionOtherComputerRow(
+            item: .init(profile: profile, isCurrent: false),
+            isVerifying: false,
+            isSwitchDisabled: false,
+            onSwitch: {},
+            onCopyConnectionInfo: {},
+            onRename: {},
+            onDelete: {}
+        ) { EmptyView() }
+
+        func height<V: View>(_ view: V, at size: DynamicTypeSize) -> CGFloat {
+            let content = view.environmentObject(theme).environment(\.dynamicTypeSize, size)
+            let fitted = UIHostingController(rootView: content)
+                .sizeThatFits(in: CGSize(width: 321, height: 2_000))
+            XCTAssertLessThanOrEqual(fitted.width, 322)
+            return fitted.height
+        }
+
+        // 两档都使用纵向排列，排除横排改竖排造成的高度差。
+        XCTAssertGreaterThan(height(hero, at: .accessibility5), height(hero, at: .accessibility1))
+        // 去掉电脑名称本身的字号变化，只比较操作区域的增长。
+        let name = Text(profile.displayName).settingsTitleFont()
+        XCTAssertGreaterThan(
+            height(other, at: .accessibility5) - height(name, at: .accessibility5),
+            height(other, at: .accessibility1) - height(name, at: .accessibility1)
+        )
+    }
+
+    @MainActor
     func testCompactMeHeroCardAndTranslucentMeSheetFitThreeBlocksInHalfHeightViewport() throws {
         let suite = "CompactMeHeroCardTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

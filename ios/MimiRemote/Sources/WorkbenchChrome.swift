@@ -277,6 +277,13 @@ struct WorkbenchNavigationState: Equatable {
         CompactCanvasMode(compactTab: compactSelectedTab, fallbackRootPage: route.rootPage)
     }
 
+    /// 翻页动画的延迟回写只能同步根页。进入详情后到达的旧值不再有权弹栈。
+    func compactCanvasCommit(for mode: CompactCanvasMode) -> WorkbenchNavigationEvent? {
+        guard compactSingleCanvasPath.isEmpty, !compactSelectedTab.isGlobalSettings,
+              mode != compactCanvasMode else { return nil }
+        return .synchronize(mode == .workspace ? .workspaces : .sessions)
+    }
+
     /// 紧凑单画布单一 `NavigationStack` 使用的聚合路径。
     /// 任意时刻最多只有一路详情栈非空（见 `alignCompactPathsWithRoute()`）。
     var compactSingleCanvasPath: [AppDestination] {

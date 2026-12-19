@@ -7,12 +7,20 @@ enum SettingsRowKind {
 }
 
 extension View {
+    func settingsFont(
+        size: CGFloat,
+        relativeTo style: Font.TextStyle,
+        weight: Font.Weight = .regular
+    ) -> some View {
+        modifier(SettingsFontModifier(size: size, style: style, weight: weight))
+    }
+
     func settingsTitleFont(weight: Font.Weight = .regular) -> some View {
-        modifier(SettingsFontModifier(size: 17, style: .body, weight: weight))
+        settingsFont(size: 17, relativeTo: .body, weight: weight)
     }
 
     func settingsDetailFont(weight: Font.Weight = .regular) -> some View {
-        modifier(SettingsFontModifier(size: 15, style: .subheadline, weight: weight))
+        settingsFont(size: 15, relativeTo: .subheadline, weight: weight)
     }
 
     func settingsRow(_ kind: SettingsRowKind = .standard) -> some View {

@@ -28,20 +28,44 @@ enum WorkbenchSheetDestination: String, Hashable {
     }
 }
 
+/// 指定项目的入口与本次主机绑定。通用入口才允许读取上次创建偏好。
+struct NewSessionWorkspaceTarget: Hashable {
+    let host: HostScope
+    let projectID: String
+
+    static func selection(
+        current: String,
+        target: Self?,
+        last: String,
+        active: String?,
+        projects: [String]
+    ) -> String {
+        // 目标消失时保持无效选择，显示重选入口，不能替用户改到别的目录。
+        if !current.isEmpty { return current }
+        if let target { return target.projectID }
+        if projects.contains(last) { return last }
+        if let active, projects.contains(active) { return active }
+        return projects.first ?? ""
+    }
+}
+
 /// Sheet identity 同时记录目标、来源和本次转场，避免来源或辅助功能变化污染展示生命周期。
 struct WorkbenchSheetPresentation: Identifiable, Hashable {
     let destination: WorkbenchSheetDestination
     let source: NewSessionPresentationSource?
+    let workspace: NewSessionWorkspaceTarget?
     let transition: NewSessionPresentationTransitionPolicy
 
     init(
         destination: WorkbenchSheetDestination,
         source: NewSessionPresentationSource?,
+        workspace: NewSessionWorkspaceTarget? = nil,
         reduceMotion: Bool = false
     ) {
         let resolvedSource = destination == .newSession ? source : nil
         self.destination = destination
         self.source = resolvedSource
+        self.workspace = destination == .newSession ? workspace : nil
         // 单次展示期间锁定转场，避免动态辅助功能变化重建表单的本地状态。
         transition = NewSessionPresentationTransitionPolicy.resolve(
             destination: destination,
@@ -77,6 +101,7 @@ struct WorkbenchSheetPresentationState: Equatable {
     mutating func present(
         _ destination: WorkbenchSheetDestination,
         source: NewSessionPresentationSource? = nil,
+        workspace: NewSessionWorkspaceTarget? = nil,
         reduceMotion: Bool = false
     ) {
         // 一次 Sheet 展示期间锁定来源，避免程序化重入把返回锚点换成另一个按钮。
@@ -85,6 +110,7 @@ struct WorkbenchSheetPresentationState: Equatable {
         presentation = WorkbenchSheetPresentation(
             destination: destination,
             source: source,
+            workspace: workspace,
             reduceMotion: reduceMotion
         )
     }

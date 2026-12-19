@@ -1091,10 +1091,17 @@ extension SessionStore {
     @discardableResult
     func openWorkspaceOutcome(
         path: String,
+        draftSessionID: SessionID? = nil,
+        draftDefaults: UserDefaults = .standard,
         isRequestCurrent: () -> Bool = { true },
         didCommit: (() -> Void)? = nil
     ) async -> WorkspaceOpenOutcome {
-        guard !Task.isCancelled, isRequestCurrent() else { return .cancelled }
+        func canBindDraft() -> Bool {
+            guard let draftSessionID else { return true }
+            return selectedSessionID == draftSessionID && selectedSession?.isLocalDraft == true
+                && !isAwaitingSessionCreation(selectedSession)
+        }
+        guard !Task.isCancelled, isRequestCurrent(), canBindDraft() else { return .cancelled }
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             let message = L10n.text("ui.please_enter_the_directory_path_in_the_development")
@@ -1107,7 +1114,7 @@ extension SessionStore {
             let resolvedWorkspace = try await workspaceHostClientFactory().resolveWorkspace(path: trimmed)
             // resolve 之后的 remember 会写入当前 Profile；必须先确认旧意图仍持有提交权，
             // 否则切主机或新导航会把上一台 Mac 的工作区持久化到新作用域。
-            guard !Task.isCancelled, isRequestCurrent(), isSelectionLeaseCurrent(openIntent) else {
+            guard !Task.isCancelled, isRequestCurrent(), isSelectionLeaseCurrent(openIntent), canBindDraft() else {
                 return .cancelled
             }
             // resolve 的返回路径是 agentd realpath；同时带上用户输入路径，才能把旧版保存的
@@ -1118,13 +1125,23 @@ extension SessionStore {
             )
             clearWorkspaceUnavailable(workspace.id)
             insertExpandedProjectID(workspace.id)
-            guard let selectionLease = commitSelection(
-                projectID: workspace.id,
-                sessionID: nil,
-                reason: .invalidation,
-                ifCurrent: openIntent
-            ) else {
-                return .cancelled
+            let selectionLease: SessionSelectionLease
+            if let draftSessionID {
+                // 草稿和弹窗都依附当前详情，先原地绑定目录；异步列表刷新不得清空或抢回选择。
+                guard updateLocalDraftSession(
+                    sessionID: draftSessionID,
+                    projectID: workspace.id,
+                    defaults: draftDefaults
+                ) else { return .cancelled }
+                selectionLease = currentSelectionLease()
+            } else {
+                guard let lease = commitSelection(
+                    projectID: workspace.id,
+                    sessionID: nil,
+                    reason: .invalidation,
+                    ifCurrent: openIntent
+                ) else { return .cancelled }
+                selectionLease = lease
             }
             didCommit?()
             setErrorMessage(nil)

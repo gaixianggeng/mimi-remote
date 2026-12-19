@@ -310,9 +310,9 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
-        // iOS 27 的玻璃边框和阴影不同。手机宽度沿用该系统原有基线，iOS 26 保留 CI 基线。
+        // iOS 27 的玻璃边框、投影和字形度量变化会影响工作区各宽度的渲染。
         let baseline: String?
-        if #available(iOS 27.0, *), hasBottomTabBar {
+        if #available(iOS 27.0, *) {
             baseline = "ios27"
         } else {
             baseline = nil

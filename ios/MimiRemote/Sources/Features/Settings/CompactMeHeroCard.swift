@@ -37,6 +37,20 @@ struct CompactMeHeroStatusSummary: Equatable {
     let isWarning: Bool
     let isConnecting: Bool
 
+    @MainActor
+    static func resolve(sessionStore: SessionStore, probeDetail: String?) -> Self {
+        let appStore = sessionStore.appStore
+        return resolve(
+            connectionStatus: sessionStore.connectionStatusForDisplay,
+            isEstablishingConnection: sessionStore.isEstablishingConnection,
+            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
+            terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
+            requiresRePairing: appStore.requiresRePairing,
+            probeDetail: probeDetail,
+            routeTitle: appStore.activeConnectionProfile?.connectionRoute.title
+        )
+    }
+
     static func resolve(
         connectionStatus: ConnectionStatus,
         isEstablishingConnection: Bool,
@@ -178,9 +192,9 @@ struct CompactMeHeroCard: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.text("ui.connect_computer"))
-                        .font(themeStore.uiFont(size: 17, weight: .semibold))
+                        .settingsTitleFont(weight: .semibold)
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                     HStack(alignment: .center, spacing: 6) {
                         Circle()
@@ -189,9 +203,9 @@ struct CompactMeHeroCard: View {
                             .accessibilityHidden(true)
 
                         Text(L10n.text("ui.not_connected_to_mac_yet"))
-                            .font(themeStore.uiFont(size: 13))
+                            .settingsFont(size: 13, relativeTo: .footnote)
                             .foregroundStyle(tokens.secondaryText)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,9 +241,9 @@ struct CompactMeHeroCard: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(deviceName)
-                        .font(themeStore.uiFont(size: 17, weight: .semibold))
+                        .settingsTitleFont(weight: .semibold)
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                         .truncationMode(.tail)
 
                     HStack(alignment: .center, spacing: 6) {
@@ -239,9 +253,9 @@ struct CompactMeHeroCard: View {
                             .accessibilityHidden(true)
 
                         Text(statusSummary.text)
-                            .font(themeStore.uiFont(size: 13))
+                            .settingsFont(size: 13, relativeTo: .footnote)
                             .foregroundStyle(statusSummary.isWarning ? tokens.warning : tokens.secondaryText)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .truncationMode(.tail)
                     }
                 }

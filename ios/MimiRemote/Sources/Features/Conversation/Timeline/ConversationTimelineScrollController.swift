@@ -558,6 +558,11 @@ final class ConversationTimelineScrollController {
         // 这是本次数据提交的取消上限，不是滚动重试。没有新输入时不能永久保留旧阅读锚点。
         anchorExpiration = scheduler.after(.milliseconds(250)) { [weak self] in
             guard let self, self.inputGeneration == expectedInput else { return }
+            // List 还在重挂原文时，保位坐标必须和过渡画面一起存活。过渡本身有独立截止时间。
+            if self.isHistoryAnchor, self.viewport.isRestoringHistoryViewport {
+                self.scheduleAnchorExpiration()
+                return
+            }
             self.releaseAnchor()
             self.expansion = nil
         }

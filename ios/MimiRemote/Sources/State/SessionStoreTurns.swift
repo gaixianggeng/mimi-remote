@@ -1225,17 +1225,7 @@ extension SessionStore {
                 isLoading = false
             }
         }
-        let payload = runningDelivery == .queued
-            ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
-            : payload
-        guard isSubmissionHostCurrent(submissionContext) else { return false }
-        guard !isAwaitingSessionCreation(targetSession) else { return false }
-        if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
-            setErrorMessage(error)
-            return false
-        }
-        let prompt = payload.previewText
-
+        // 普通首发与目标首发共用 createSession 的草稿锁和模型解析，避免在加锁前等待目录。
         if let localDraft = targetSession, localDraft.isLocalDraft {
             return await createSession(
                 projectID: localDraft.projectID,
@@ -1248,6 +1238,17 @@ extension SessionStore {
                 ifCurrent: submissionContext.selectionLease
             )
         }
+
+        let payload = runningDelivery == .queued
+            ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
+            : payload
+        guard isSubmissionHostCurrent(submissionContext) else { return false }
+        guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
+            setErrorMessage(error)
+            return false
+        }
+        let prompt = payload.previewText
 
         let selectedSessionHasQueuedTurns = targetSession.map {
             queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
