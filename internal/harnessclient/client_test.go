@@ -108,7 +108,8 @@ func (f *fakeHarness) serve() *httptest.Server {
 		rawArgs, _ := json.Marshal(payload["args"])
 		handler := f.handlers[method]
 		if handler == nil {
-			writeEnvelope(w, f.t, envelope, nil, &RemoteError{Code: "unknown/method", Message: method})
+			// The real HTTP gateway answers an unknown Remote method with 404.
+			http.NotFound(w, r)
 			return
 		}
 		value, remoteErr := handler(rawArgs)
@@ -193,7 +194,7 @@ func TestAuthenticateExchangesTokenForCookie(t *testing.T) {
 		t.Fatal("构造后不应处于已认证状态")
 	}
 	// 未认证就调用必须被本地拦住，不发网络请求。
-	if err := client.Call(context.Background(), MethodSessionModelCatalog, nil, nil); !errors.Is(err, ErrNotAuthenticated) {
+	if err := client.Call(context.Background(), MethodModelsCatalog, nil, nil); !errors.Is(err, ErrNotAuthenticated) {
 		t.Fatalf("未认证调用应返回 ErrNotAuthenticated，得到 %v", err)
 	}
 	if err := client.Authenticate(context.Background()); err != nil {
@@ -203,7 +204,7 @@ func TestAuthenticateExchangesTokenForCookie(t *testing.T) {
 		t.Fatal("认证后应处于已认证状态")
 	}
 
-	fake.handle(MethodSessionModelCatalog, func(json.RawMessage) (any, *RemoteError) {
+	fake.handle(MethodModelsCatalog, func(json.RawMessage) (any, *RemoteError) {
 		return ModelCatalogResult{Groups: []ModelCatalogGroup{{ID: "ark-coding-plan-cn", Models: []ModelEntry{{ID: "deepseek-v4-pro"}}}}}, nil
 	})
 	catalog, err := client.ModelCatalog(context.Background())
@@ -224,11 +225,11 @@ func TestAuthenticateExchangesTokenForCookie(t *testing.T) {
 	if strings.Contains(calls[0].Cookie, fake.token) {
 		t.Fatal("启动 token 不得出现在 RPC 请求里")
 	}
-	if calls[0].Path != "/api/session/modelCatalog" {
+	if calls[0].Path != "/api/models/catalog" {
 		t.Fatalf("RPC 路径不符：%s", calls[0].Path)
 	}
 	// Harness 按字面路径路由，方法名里的 "/" 不能被转义成 %2F，否则会落到 404。
-	if calls[0].RequestURI != "/api/session/modelCatalog" {
+	if calls[0].RequestURI != "/api/models/catalog" {
 		t.Fatalf("RPC 实际请求行必须保持字面路径：%s", calls[0].RequestURI)
 	}
 }
@@ -263,7 +264,7 @@ func TestCallKeepsLiteralPathForDollarEndpoint(t *testing.T) {
 
 // 方法名白名单：拒绝会被拼进路径的可疑字符与越界路径段。
 func TestValidateMethodRejectsUnsafeNames(t *testing.T) {
-	safe := []string{MethodSessionList, MethodSessionModelCatalog, EndpointEvents, EndpointEventsResult, "session/follow"}
+	safe := []string{MethodSessionList, MethodModelsCatalog, EndpointEvents, EndpointEventsResult, "session/follow"}
 	for _, method := range safe {
 		if err := ValidateMethod(method); err != nil {
 			t.Errorf("合法方法名被拒绝：%s：%v", method, err)
@@ -442,7 +443,7 @@ func TestCallRejectsResponseWithoutResult(t *testing.T) {
 	if err := client.Authenticate(context.Background()); err != nil {
 		t.Fatalf("认证失败：%v", err)
 	}
-	err = client.Call(context.Background(), MethodSessionModelCatalog, map[string]any{}, nil)
+	err = client.Call(context.Background(), MethodModelsCatalog, map[string]any{}, nil)
 	if !errors.Is(err, ErrNoResult) {
 		t.Fatalf("应返回 ErrNoResult，得到 %v", err)
 	}
@@ -465,7 +466,7 @@ func TestCallClearsCredentialsOnUnauthorized(t *testing.T) {
 	client.cookie = "harness_session=stale"
 	client.mu.Unlock()
 
-	if err := client.Call(context.Background(), MethodSessionModelCatalog, map[string]any{}, nil); err == nil {
+	if err := client.Call(context.Background(), MethodModelsCatalog, map[string]any{}, nil); err == nil {
 		t.Fatal("401 应返回错误")
 	}
 	if client.Authenticated() {

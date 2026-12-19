@@ -90,7 +90,7 @@ func TestDeepSeekOnlyIssuesAndClaimsOnAppliedGeneration(t *testing.T) {
 	h := newFakeDeepSeekHarness(t)
 	var models atomic.Bool
 	models.Store(true)
-	h.handle(harnessclient.MethodSessionModelCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
+	h.handle(harnessclient.MethodModelsCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
 		if models.Load() {
 			return json.RawMessage(`{"groups":[{"models":[{"id":"fixture"}]}]}`), nil
 		}

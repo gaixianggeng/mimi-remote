@@ -97,7 +97,7 @@ func TestModelCatalogReadsGroupNameAndReasoning(t *testing.T) {
 	server := fake.serve()
 	client := authenticatedClient(t, fake, server.URL)
 
-	fake.handle(MethodSessionModelCatalog, func(json.RawMessage) (any, *RemoteError) {
+	fake.handle(MethodModelsCatalog, func(json.RawMessage) (any, *RemoteError) {
 		return ModelCatalogResult{
 			Default:           ModelSelection{Provider: "ark-coding-plan-cn", Model: "deepseek-v4-pro"},
 			RoutableProviders: []string{"ark-coding-plan-cn"},
@@ -122,5 +122,47 @@ func TestModelCatalogReadsGroupNameAndReasoning(t *testing.T) {
 	model := catalog.Groups[0].Models[0]
 	if model.Reasoning == nil || model.Reasoning.DefaultEffort != "high" || len(model.Reasoning.Efforts) != 1 {
 		t.Fatalf("推理档位解析不符：%#v", model.Reasoning)
+	}
+}
+
+// Harness 0.3 使用 models/catalog；旧版本没有该方法时必须只按 404 回退到旧名字。
+func TestModelCatalogFallsBackToLegacyMethodOnlyOn404(t *testing.T) {
+	fake := newFakeHarness(t)
+	server := fake.serve()
+	client := authenticatedClient(t, fake, server.URL)
+
+	fake.handle(MethodSessionModelCatalog, func(json.RawMessage) (any, *RemoteError) {
+		return ModelCatalogResult{Groups: []ModelCatalogGroup{{ID: "legacy", Models: []ModelEntry{{ID: "legacy-model"}}}}}, nil
+	})
+	catalog, err := client.ModelCatalog(context.Background())
+	if err != nil {
+		t.Fatalf("旧版模型目录回退失败：%v", err)
+	}
+	if len(catalog.Groups) != 1 || catalog.Groups[0].Models[0].ID != "legacy-model" {
+		t.Fatalf("旧版模型目录解析不符：%+v", catalog)
+	}
+	calls := fake.recorded()
+	if len(calls) != 2 || calls[0].Path != "/api/models/catalog" || calls[1].Path != "/api/session/modelCatalog" {
+		t.Fatalf("必须只用 404 触发旧方法回退：%+v", calls)
+	}
+}
+
+// 新版方法返回业务错误时不能偷偷改调旧方法，否则会把上游故障伪装成兼容重试。
+func TestModelCatalogDoesNotFallBackOnRemoteError(t *testing.T) {
+	fake := newFakeHarness(t)
+	server := fake.serve()
+	client := authenticatedClient(t, fake, server.URL)
+
+	fake.handle(MethodModelsCatalog, func(json.RawMessage) (any, *RemoteError) {
+		return nil, &RemoteError{Code: "gateway/internal", Message: "catalog failed"}
+	})
+	fake.handle(MethodSessionModelCatalog, func(json.RawMessage) (any, *RemoteError) {
+		return ModelCatalogResult{Groups: []ModelCatalogGroup{{ID: "legacy", Models: []ModelEntry{{ID: "legacy-model"}}}}}, nil
+	})
+	if _, err := client.ModelCatalog(context.Background()); err == nil {
+		t.Fatal("业务错误应直接返回，不能回退旧方法")
+	}
+	if calls := fake.recorded(); len(calls) != 1 || calls[0].Path != "/api/models/catalog" {
+		t.Fatalf("业务错误后不应再调用旧方法：%+v", calls)
 	}
 }
