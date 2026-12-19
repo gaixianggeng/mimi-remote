@@ -53,6 +53,12 @@ var ErrCredentialsRejected = errors.New("harnessclient: Harness 拒绝了启动 
 // 会返回这种响应，必须当成失败而不是空成功。
 var ErrNoResult = errors.New("harnessclient: 响应缺少 result 外壳")
 
+// ErrMethodNotFound 表示 Harness 没有这个 Remote 方法（HTTP 404）。
+//
+// Harness 0.3 把模型目录从 session/modelCatalog 改名为 models/catalog。调用方只在
+// 这个明确信号下回退旧方法；其他失败（认证、业务错误、超时）不能换成另一个方法重试。
+var ErrMethodNotFound = errors.New("harnessclient: Harness 没有这个方法")
+
 // Client 是单连接客户端的并发安全封装。认证后的 Cookie 只存在本进程内存里。
 type Client struct {
 	config Config
@@ -244,6 +250,9 @@ func (c *Client) CallRaw(ctx context.Context, method string, args any) (json.Raw
 		// Cookie 已失效，清掉让上层重新认证，不要把 401 当成业务错误。
 		c.ForgetCredentials()
 		return nil, fmt.Errorf("harnessclient: %s 未通过认证，status=401", method)
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w：%s", ErrMethodNotFound, method)
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("harnessclient: %s 返回 status=%d", method, response.StatusCode)

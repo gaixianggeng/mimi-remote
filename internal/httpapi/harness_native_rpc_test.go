@@ -38,6 +38,8 @@ type harnessNativeSpy struct {
 	listErr   error
 	searchErr error
 	rawErr    error
+	// rawErrByMethod 只让指定的上游方法失败，用于验证 0.3 → 旧版方法的 404 回退。
+	rawErrByMethod map[string]error
 
 	listCalls   int
 	searchCalls int
@@ -72,6 +74,9 @@ func (s *harnessNativeSpy) CallRaw(_ context.Context, method string, args any) (
 	s.rawCalls++
 	s.rawMethods = append(s.rawMethods, method)
 	s.rawArgs = append(s.rawArgs, args)
+	if err := s.rawErrByMethod[method]; err != nil {
+		return nil, err
+	}
 	if s.rawErr != nil {
 		return nil, s.rawErr
 	}
@@ -501,6 +506,26 @@ func TestHarnessNativeModelCatalogRelaysNativeValue(t *testing.T) {
 	}
 }
 
+// DSH 0.3 改名 models/catalog；若对端仍是旧版（新方法 404），中继回退旧方法。
+func TestHarnessNativeModelCatalogFallsBackToLegacyMethod(t *testing.T) {
+	spy := &harnessNativeSpy{
+		rawValue: json.RawMessage(`{"groups":[{"id":"legacy","models":[{"id":"m"}]}]}`),
+		rawErrByMethod: map[string]error{
+			harnessclient.MethodModelsCatalog: harnessclient.ErrMethodNotFound,
+		},
+	}
+	router, _, _ := harnessNativeFixture(t, spy)
+
+	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"r7-legacy","method":"session/modelCatalog"}`, nil)
+	envelope := decodeHarnessNativeEnvelope(t, recorder)
+	if !envelope.Result.OK {
+		t.Fatalf("旧版 Harness 回调应成功：%s", recorder.Body.String())
+	}
+	if len(spy.rawMethods) != 2 || spy.rawMethods[0] != harnessclient.MethodModelsCatalog || spy.rawMethods[1] != harnessclient.MethodSessionModelCatalog {
+		t.Fatalf("404 回退顺序不符：%v", spy.rawMethods)
+	}
+}
+
 // --- 负向：本地拒绝且不触达 Harness ---
 
 // 未开放的方法必须被拒且不触达上游。
@@ -836,7 +861,7 @@ func TestHarnessNativeRelayNeverReturnsUpstreamCredentials(t *testing.T) {
 		w.Header().Set("Location", "/")
 		w.WriteHeader(http.StatusSeeOther)
 	})
-	mux.HandleFunc("/api/session/modelCatalog", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/models/catalog", func(w http.ResponseWriter, r *http.Request) {
 		// 先证明中继确实带着换来的 Cookie 到了上游。缺了这一步，"没有泄露"可能
 		// 只是因为压根没认证成功——那样的绿灯毫无意义。
 		cookie, err := r.Cookie("harness_session")
