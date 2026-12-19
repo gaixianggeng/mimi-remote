@@ -26,7 +26,7 @@ class AppleTrialTests(unittest.TestCase):
         correct = " ".join((m, b, h))
         with patch.object(trial, "read", side_effect=[correct, "", ""]):
             trial.verify_checkout(m, b, h)
-        for data in [[" ".join((m, h, b))], [correct, " M changed"], [correct, "", "workflow"]]:
+        for data in [[" ".join((m, h, b))], [correct, " M changed"]]:
             with self.assertRaises(ValueError), patch.object(trial, "read", side_effect=data):
                 trial.verify_checkout(m, b, h)
 
@@ -61,7 +61,7 @@ class AppleTrialTests(unittest.TestCase):
         for path in ("ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                      "scripts/ios-test-inventory.py", "scripts/test-ios-full-suite.sh"):
             self.assertEqual(simulate("true", "false", "false", path),
-                             ["preflight", "localization", "image"])
+                             ["preflight", "localization", "image", "full"])
         self.assertEqual(simulate("false", "false", "false", "scripts/testdata/linux-tailcat/foo"), ["tailcat"])
         with self.assertRaises(ValueError):
             simulate("false", "false", "false", "config/ios-tests/nightly-classes.txt")

@@ -47,21 +47,16 @@ def api(commit, resource):
 
 
 def changes_policy(base, head, commit, lane=None):
-    # Check both the proposed delta and the actual merge, including removed paths.
+    # GitHub loads this verifier from base main. Studio runs the reviewed merge
+    # tree, but it does not execute workflow job configuration. Keep workflow
+    # and action changes on hosted validation. Snapshot baselines and CI
+    # verification scripts can reuse a matching Studio result. The trusted
+    # worker still refuses a candidate that replaces the launch scripts.
     for revision in (f"{base}...{head}", f"{base}..{commit}"):
         paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                     "--ignore-submodules=none", "--name-only", "-z", revision, "--")
         for path in paths.lower().split(b"\0"):
-            if lane == "full" and (
-                path in (b"scripts/test-ios-full-suite.sh", b"scripts/ios-test-inventory.py")
-                or path.startswith(b"ios/mimiremote/tests/mimiremotetests/__snapshots__/")
-            ):
-                # Baseline changes require the hosted renderer and its archived results.
-                return True
-            if (path in (b".github", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ci-main.py", b"scripts/test-ci-main.py", b"scripts/ci-ios-cache-keys.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh")
-                    or path.startswith((b".github/", b"scripts/ci-apple", b"scripts/test-ci-apple", b"scripts/studio"))):
+            if path == b".github" or path.startswith(b".github/"):
                 return True
     return False
 

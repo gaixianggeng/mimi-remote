@@ -1,7 +1,7 @@
 # 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
-`codex/` 分支，目标为 `main`。外部贡献、未知来源或改动 CI 验证流程的 PR 走 GitHub 托管。
+`codex/` 分支，目标为 `main`。外部贡献、未知来源，或改动 `.github/` 工作流和 action 的 PR 走 GitHub 托管。
 不在个人电脑上注册可被公开 PR 触发的 runner。
 
 ## 机器准备
@@ -90,7 +90,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 只有任务未分配 Runner、未执行步骤且失败注解明确说明托管机器分配失败，才判为排队超时。单独的容量提示或 `cancelled` 不足以定性。未启动任务的 `started_at` 也可能有值，等待按任务创建至结束或当前时间计算。并行区间不相加。
 
 1. 先查实际改动范围和分流原因。可信且适用的任务按上文在 Studio 预验证，更新已有 PR 时先用独立分支。若改动相互独立，可拆分验证流程变更与产品改动。不得为复用结果隐藏影响校验的变更。
-2. 外部代码、校验逻辑变更或仅托管环境具备的检查仍走托管。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
+2. 外部代码、`.github/` 工作流和 action 变更，或仅托管环境具备的检查仍走托管。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
 3. 发布任务先核实上传回执和 Apple 状态，按 [Nightly 恢复步骤](../nightly-release.md#安装和排查)处理。不能因 CI 超时重复上传，也不能让 Studio 与手动接管并行发布。
 
 例如，[一次 PR 检查](https://github.com/gaixianggeng/mimi-remote/actions/runs/50113499406)的两项 iOS 回归同时等了 15 分 02 秒，均未启动。报告时附上运行链接，说明会先核对能否拆分改动并在 Studio 验证，保留托管必需检查。
@@ -102,7 +102,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 - 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
-- PR 自身修改 CI 校验逻辑时不接受 Studio 自证。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
+- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。改动 `.github/` 工作流或 action 时仍走托管，因为 Studio 不执行这些工作流配置。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 
@@ -114,8 +114,9 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 
 [Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 GitHub 验证和正式发布仍走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
 Studio 对已有快照只读比对，不重录。改动快照基线、完整测试入口或测试清点脚本时，
-完整 XCTest 保留在托管 macOS 26 上运行并归档，其余符合条件的任务仍可复用。
-Studio 发现差异时不发布成功证据。需要重录时使用托管完整 XCTest 生成的失败快照。
+Studio 仍用固定的 Xcode 27.3 和 iOS 26.2 跑完整 XCTest，通过后发布 `Studio Apple / full`。
+Studio 发现差异时不发布成功证据，也不在 Studio 上重录。
+需要重录时，仍用托管完整 XCTest 的 `--record-failed-snapshots` 生成失败快照。
 
 停用预验证只需停止使用 `--publish`。对尚未开 PR 的同一提交，需重验时先在相同上下文撤销
 成功状态或提交新版本。已启动的 workflow 不会自动撤销，等待最新检查实际通过再合并。

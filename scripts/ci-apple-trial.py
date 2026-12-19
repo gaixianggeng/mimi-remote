@@ -33,10 +33,8 @@ def verify_checkout(merge, base, head):
         raise ValueError("Unexpected checkout or merge parents")
     if read("git", "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Dirty checkout")
-    if read("git", "diff", "--name-only", base, merge, "--", ".github", "scripts/ci-pr-scope.sh",
-            "scripts/ci-apple*", "scripts/test-ci-apple*", "scripts/ci-ios-cache-keys.sh", "scripts/check-pr-gate.sh",
-            "scripts/ci-main.py", "scripts/test-ci-main.py", "scripts/ios-device-gui-handoff-macos.sh"):
-        raise ValueError("Workflow changes need separate review and hosted validation")
+    # Launch scripts are refused by the trusted worker when the candidate changes them.
+    # Other CI verification changes still run here; GitHub loads the verifier from base main.
 
 
 def workflow(name):
@@ -89,9 +87,6 @@ def plan(base, head):
     ).splitlines())
     if scope["ios_full"] == "true" and scope["ios"] != "true":
         raise ValueError("Full tests require iOS checks")
-    paths = subprocess.check_output(
-        ["git", "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}"]
-    ).decode().split("\0")
     jobs = []
     if scope["darwin_go"] == "true":
         jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
@@ -101,11 +96,7 @@ def plan(base, head):
                     if job[0] != "core" or scope["ios_full"] != "true")
     if scope["macos"] == "true":
         jobs.append(("mac", 900, "bash scripts/test-development-cache.sh\nbash scripts/test-macos-app.sh"))
-    hosted_full = match_full(paths, [
-        "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**",
-        "scripts/test-ios-full-suite.sh", "scripts/ios-test-inventory.py",
-    ])
-    if not hosted_full and scope["ios_full"] == "true":
+    if scope["ios_full"] == "true":
         jobs.append(("full", 4500,
                      'dir="$RUNNER_TEMP/ios-full-suite"\n'
                      'bash scripts/test-ios-full-suite.sh --result-dir "$dir"\n'
