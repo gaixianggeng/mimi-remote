@@ -1093,7 +1093,7 @@ extension SessionStore {
                 return
             }
             mergeFastIndexedSessionPagePreservingAuthoritativeFields(
-                sessions(page.sessions, in: workspace),
+                sessions(page, in: workspace),
                 workspace: workspace,
                 runtimeProvider: runtimeProvider
             )
@@ -1308,7 +1308,7 @@ extension SessionStore {
             var completedRuntimes: Set<String> = []
             // 各渠道先取第一页再补后续页，避免 Claude 首屏排在 Codex 四页之后。
             // 只在首轮与遍历结束时发布，兼顾首屏速度和隐藏 Tab 的重算成本；请求仍串行。
-            var discoveredSessions: [AgentSession] = []
+            var discoveredPages: [SessionsPage] = []
             var cursorsByRuntime: [String: String] = [:]
             var cursorRestartedRuntimes: Set<String> = []
             // 4 页上限按渠道计，cursor 失效从首页重走时重新计数，重走的遍历也能走完（#792）。
@@ -1356,7 +1356,7 @@ extension SessionStore {
                         let pageSessionIDs = Set(page.sessions.map(\.id))
                         discoveredSessionIDs.formUnion(pageSessionIDs)
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
-                        discoveredSessions.append(contentsOf: page.sessions)
+                        discoveredPages.append(SessionsPage(sessions: page.sessions, requestedAt: hostRequestStartedAt))
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
                         observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(
                             listMeta: page.listMeta,
@@ -1414,7 +1414,7 @@ extension SessionStore {
                 if round == 0, !pendingRuntimes.isEmpty {
                     // 首屏仅增加已确认的结果。删除旧会话仍在各渠道完整遍历后统一结算。
                     commitOrDeferControlledGlobalSessions(
-                        discoveredSessions,
+                        discoveredPages,
                         ids: discoveredSessionIDs,
                         revokedSessionIDs: [],
                         settledControlledGlobalIDs: nil,
@@ -1454,7 +1454,7 @@ extension SessionStore {
                 settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
             }
             commitOrDeferControlledGlobalSessions(
-                discoveredSessions,
+                discoveredPages,
                 ids: discoveredSessionIDs,
                 revokedSessionIDs: revokedSessionIDs,
                 settledControlledGlobalIDs: settledIDs,

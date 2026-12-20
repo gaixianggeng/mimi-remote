@@ -830,8 +830,8 @@ extension UnifiedWorkbenchShell {
             sidebarShortcuts: sidebarShortcuts,
             openJumpPanel: { isSessionJumpPanelPresented = true },
             openSession: { id in
-                if !layout.usesCompactNavigation, let session = sessionStore.sessionsByID[id] {
-                    openWideSidebarSession(session, layout: layout)
+                if !layout.usesCompactNavigation {
+                    openWideSidebarSession(id, layout: layout)
                 } else {
                     open(.session(id), source: .sessions, layout: layout)
                 }
@@ -941,15 +941,16 @@ extension UnifiedWorkbenchShell {
         case .returnToSessionList:
             sessionStore.returnToSessionList()
         case .selectSession(let sessionID):
-            let session = preferredSession?.id == sessionID
-                ? preferredSession
-                : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
-            guard let session else {
-                applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
-                return
-            }
+            let host = appStore.activeHostScope
             Task {
-                await sessionStore.selectSession(session)
+                guard appStore.activeHostScope == host else { return }
+                // 侧栏只传 ID。点击与异步选择之间可能已收到终态，不能把旧行写回索引。
+                let session = preferredSession?.id == sessionID
+                    ? preferredSession
+                    : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
+                if let session {
+                    await sessionStore.selectSession(session)
+                }
                 applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
             }
         case nil:

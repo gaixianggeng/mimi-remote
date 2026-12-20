@@ -67,7 +67,7 @@ extension SessionStore {
             let page = result.page
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else { return nil }
             mergeFastIndexedSessionPagePreservingAuthoritativeFields(
-                sessions(page.sessions, in: workspace),
+                sessions(page, in: workspace),
                 workspace: workspace,
                 runtimeProvider: result.runtimeProvider
             )

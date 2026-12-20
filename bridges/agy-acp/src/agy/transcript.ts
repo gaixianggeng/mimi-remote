@@ -249,6 +249,10 @@ async function readTailSteps(filePath: string, fileSize: number, maxBytes = TAIL
   }
 }
 
+function isInterruptedStatus(status: string): boolean {
+  return status === "CANCELLED" || status === "CANCELED" || status === "INTERRUPTED";
+}
+
 function isStepIndicatingExternalActivity(step: TranscriptStep | undefined): boolean {
   if (!step) return false;
   const status = typeof step.status === "string" ? step.status.toUpperCase() : "";
@@ -257,6 +261,8 @@ function isStepIndicatingExternalActivity(step: TranscriptStep | undefined): boo
   if (step.type === "GENERIC") return true;
   if (step.type === "PLANNER_RESPONSE") {
     if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) return true;
+    // 未产出正文就中断的外部回合没有本地水印，不能因回复为空再判忙 90 秒。
+    if (isInterruptedStatus(status)) return false;
     const hasReplyText = typeof step.content === "string" && step.content.trim().length > 0;
     return !hasReplyText;
   }
@@ -293,9 +299,7 @@ export function analyzeLatestTurnExternalBusy(steps: readonly TranscriptStep[]):
       || status === "COMPLETED"
       || status === "ERROR"
       || status === "FAILED"
-      || status === "CANCELLED"
-      || status === "CANCELED"
-      || status === "INTERRUPTED";
+      || isInterruptedStatus(status);
 
     if (status === "RUNNING" || status === "IN_PROGRESS" || status === "PENDING") {
       runningToolActive = true;
@@ -318,12 +322,7 @@ export function analyzeLatestTurnExternalBusy(steps: readonly TranscriptStep[]):
       continue;
     }
 
-    if (
-      step.type === "ERROR_MESSAGE"
-      || status === "CANCELLED"
-      || status === "CANCELED"
-      || status === "INTERRUPTED"
-    ) {
+    if (step.type === "ERROR_MESSAGE" || isInterruptedStatus(status)) {
       runningToolActive = false;
       toolCompletionSignaled = false;
       unresolvedRunningStepIndices.clear();
@@ -1177,8 +1176,7 @@ export async function readTranscriptTurns(
       const draft = current ?? nextTurn(stepMs);
       if (stepMs !== null) draft.completedAtMs = stepMs;
       const normalizedStatus = typeof step.status === "string" ? step.status.toUpperCase() : "";
-      const isCancelledPlanner =
-        normalizedStatus === "CANCELLED" || normalizedStatus === "CANCELED" || normalizedStatus === "INTERRUPTED";
+      const isCancelledPlanner = isInterruptedStatus(normalizedStatus);
       const isErrorPlanner = normalizedStatus === "ERROR" || normalizedStatus === "FAILED";
       const hasToolCalls = Array.isArray(step.tool_calls) && step.tool_calls.length > 0;
       const hasReplyText = typeof step.content === "string" && step.content.trim().length > 0;
@@ -1310,7 +1308,7 @@ export async function readTranscriptTurns(
     const normalizedStepStatus = typeof step.status === "string" ? step.status.toUpperCase() : "";
     if (
       current
-      && (normalizedStepStatus === "CANCELLED" || normalizedStepStatus === "CANCELED" || normalizedStepStatus === "INTERRUPTED")
+      && isInterruptedStatus(normalizedStepStatus)
       && current.terminalStatus !== "failed"
     ) {
       current.terminalStatus = "interrupted";
