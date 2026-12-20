@@ -25,14 +25,14 @@ on:
   workflow_dispatch:
     inputs:
       publish_app_store:
-        description: "在稳定 macOS 26 runner 上归档并上传 Internal TestFlight（不提交 App Store 审核）"
+        description: "在 xcode-27 runner 上用 Xcode 27.3 归档并上传 Internal TestFlight（不提交 App Store 审核）"
         required: true
         default: false
         type: boolean
       what_to_test:
         description: "TestFlight What to Test"
         required: true
-        default: "Internal TestFlight 正式候选：使用稳定 macOS 26 与 Xcode 26.6 重新归档。"
+        default: "Internal TestFlight 正式候选：使用 xcode-27 与 Xcode 27.3 重新归档。"
         type: string
 
 permissions:
@@ -351,7 +351,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.publish_app_store) ||
       inputs.publish_internal_testflight
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     environment: ios-testflight-release
     env:
@@ -364,11 +364,11 @@ jobs:
         ${{ ((github.event_name == 'workflow_dispatch' && inputs.publish_app_store) ||
           inputs.publish_internal_testflight) && '1' || '0' }}
       IOS_TESTFLIGHT_VALIDATE: "0"
-      IOS_RELEASE_EXPECTED_MACOS_MAJOR: "26"
-      IOS_RELEASE_EXPECTED_XCODE_VERSION: "26.6"
-      IOS_RELEASE_EXPECTED_XCODE_BUILD: 17F113
-      IOS_RELEASE_EXPECTED_SDK_VERSION: "26.5"
-      IOS_RELEASE_EXPECTED_SDK_BUILD: 23F81a
+      IOS_RELEASE_EXPECTED_MACOS_MAJOR: "27"
+      IOS_RELEASE_EXPECTED_XCODE_VERSION: "27.3"
+      IOS_RELEASE_EXPECTED_XCODE_BUILD: 27C47
+      IOS_RELEASE_EXPECTED_SDK_VERSION: "27.3"
+      IOS_RELEASE_EXPECTED_SDK_BUILD: 24C60
       # 第一阶段只记录差异；Ruby 预检仍是实际构建号的唯一来源。
       IOS_ASC_BUILD_NUMBER_MODE: shadow
       TESTFLIGHT_WHATS_NEW: ${{ inputs.what_to_test }}
@@ -420,13 +420,13 @@ jobs:
             version="$(
               DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version
             )"
-            if [[ "$version" == $'Xcode 26.6\nBuild version 17F113' ]]; then
+            if [[ "$version" == $'Xcode 27.3\nBuild version 27C47' ]]; then
               selected_developer_dir="$app/Contents/Developer"
               break
             fi
           done
           [[ -n "$selected_developer_dir" ]] || {
-            echo "Xcode 26.6 (17F113) is not installed on this runner." >&2
+            echo "Xcode 27.3 (27C47) is not installed on this runner." >&2
             find /Applications -maxdepth 1 -name 'Xcode*.app' -print >&2
             exit 1
           }
@@ -441,10 +441,10 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --show-sdk-build-version
-          [[ "$(sw_vers -productVersion)" == 26.* ]]
-          [[ "$(xcodebuild -version)" == $'Xcode 26.6\nBuild version 17F113' ]]
-          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == "26.5" ]]
-          [[ "$(xcrun --sdk iphoneos --show-sdk-build-version)" == "23F81a" ]]
+          [[ "$(sw_vers -productVersion)" == 27.* ]]
+          [[ "$(xcodebuild -version)" == $'Xcode 27.3\nBuild version 27C47' ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == "27.3" ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-build-version)" == "24C60" ]]
           iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
           simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
           go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
