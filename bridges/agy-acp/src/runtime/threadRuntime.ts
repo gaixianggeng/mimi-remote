@@ -62,10 +62,20 @@ function normalizeTranscriptInspection(
 }
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
-const DEFAULT_STEER_ACK_GRACE_MS = 500;
+const DEFAULT_STEER_HANDOFF_TIMEOUT_MS = 10_000;
 const INTERRUPT_GRACE_MS = 3_000;
 const SWARM_BACKGROUND_POLL_MS = 1_500;
 const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
+
+interface UnconfirmedSteer {
+  readonly promise: Promise<AcpPromptResult>;
+  readonly baselineToken: symbol;
+  readonly preview: string;
+  readonly clientUserMessageId: string | null;
+  readonly input: UserInput[];
+  state: "timed_out" | "confirmed" | "rejected";
+  result?: AcpPromptResult;
+}
 
 interface ActivePromptChain {
   readonly turn: LiveTurn;
@@ -75,9 +85,11 @@ interface ActivePromptChain {
   settledSeq: number;
   latestPromise: Promise<AcpPromptResult>;
   pendingHandoff?: Promise<boolean>;
+  readonly unconfirmedSteers: Set<UnconfirmedSteer>;
   steerTail: Promise<void>;
   steeredCount: number;
   lastSteeredPrompt?: string;
+  lastObservedUsage?: AcpPromptUsage;
 }
 
 function normalizeSteerUpstreamError(error: unknown): unknown {
@@ -113,7 +125,7 @@ export interface RuntimeHost {
   retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
   externalWritePollMs?: number;
-  steerAckGraceMs?: number;
+  steerHandoffTimeoutMs?: number;
   onSessionOpen?(openResult: AcpSessionOpenResult): void;
   onAvailableCommands?(cwd: string, commands: AcpAvailableCommand[]): void;
   onTitleUpdated?(threadId: string, title: string): void;
@@ -221,6 +233,7 @@ export class ThreadRuntime {
   } | undefined;
   private externalWriteCheckSeq = 0;
   private externalWriteBaseline: ExternalWriteBaseline | undefined;
+  private externalWriteSteerEntries: Array<{ token: symbol; text: string }> = [];
   private externalWriteConflict: string | undefined;
   private readonly pendingApprovals = new Map<string, PendingApprovalState>();
   private approvalRequestSeq = 0;
@@ -451,6 +464,7 @@ export class ThreadRuntime {
       const initialSnapshot = initialInspection.kind === "present" ? initialInspection.snapshot : undefined;
       this.externalWriteConflict = undefined;
       this.externalWriteCheckInFlight = undefined;
+      this.externalWriteSteerEntries = [];
       this.externalWriteBaseline = {
         userInputCount: initialSnapshot?.userInputs.length ?? 0,
         expectedPromptText: preview,
@@ -466,6 +480,7 @@ export class ThreadRuntime {
       if (client) this.host.releaseClient?.(client, this.appDataDirName);
       this.stopExternalWriteMonitor();
       this.externalWriteBaseline = undefined;
+      this.externalWriteSteerEntries = [];
       this.externalWriteConflict = undefined;
       this.startingTurn = false;
       this.currentTurn = undefined;
@@ -498,6 +513,12 @@ export class ThreadRuntime {
         { accepted: false, reason: "waiting_on_approval" },
       );
     }
+    if (chain.unconfirmedSteers.size > 0) {
+      throw new RpcError(ErrorCode.invalidParams, "上一条引导仍在等待 Antigravity 确认，请稍后再试。", {
+        accepted: false,
+        reason: "steer_pending_confirmation",
+      });
+    }
     if (chain.client.isClosed || chain.settledSeq >= chain.latestSeq) {
       throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前回合正在收尾，请等待完成后再发送。`, {
         accepted: false,
@@ -507,28 +528,45 @@ export class ThreadRuntime {
     return { turn, chain };
   }
 
+  private registerExpectedSteerPrompt(baseline: ExternalWriteBaseline | undefined, text: string): symbol | undefined {
+    if (!baseline) return undefined;
+    const token = Symbol("steer_prompt");
+    this.externalWriteSteerEntries.push({ token, text });
+    if (this.externalWriteBaseline === baseline) {
+      baseline.expectedSteerPrompts = this.externalWriteSteerEntries.map((entry) => entry.text);
+    }
+    return token;
+  }
+
+  private rollbackExpectedSteerPrompt(baseline: ExternalWriteBaseline | undefined, token: symbol | undefined): void {
+    if (!baseline || !token) return;
+    const index = this.externalWriteSteerEntries.findIndex((entry) => entry.token === token);
+    if (index >= 0) {
+      this.externalWriteSteerEntries.splice(index, 1);
+    }
+    if (this.externalWriteBaseline === baseline) {
+      baseline.expectedSteerPrompts = this.externalWriteSteerEntries.map((entry) => entry.text);
+    }
+  }
+
   /**
-   * 运行中引导：通过 ACP 并发 `session/prompt` 将补充输入注入当前活跃回合的下一步边界，
-   * 等待上游完成旧 prompt 交接（或立即拒绝）后再返回，确保挂起审批或不支持场景下不破坏原回合。
+   * 运行中引导：先同步占好 FIFO 队位再在队内做异步附件转换，随后通过 ACP 并发 `session/prompt`
+   * 将补充输入注入当前活跃回合的下一步边界；必须观测到上游交接证据后才确认接受，超时与接受严格区分并保留回滚能力。
    */
-  async steerTurn(req: TurnSteerRequest): Promise<{ turnId: string }> {
+  steerTurn(req: TurnSteerRequest): Promise<{ turnId: string }> {
     const initial = this.assertSteerable(req.expectedTurnId);
-    const { blocks, preview } = await toAcpPromptBlocks(req.input);
 
     const runSteer = async (): Promise<{ turnId: string }> => {
+      this.assertSteerable(req.expectedTurnId);
+      const { blocks, preview } = await toAcpPromptBlocks(req.input);
       const { turn, chain } = this.assertSteerable(req.expectedTurnId);
       const prevSeq = chain.latestSeq;
       const prevPromise = chain.latestPromise;
       const nextSeq = prevSeq + 1;
 
-      // 在发包前先登记预期引导文本，防止 500ms 外部并发写轮询在交接窗口内误报冲突；若上游拒绝再回滚。
+      // 在发包前先登记预期引导文本（带唯一 token），防止外部并发写轮询误报，并在任何拒绝（含延迟拒绝）时精确回滚。
       const baseline = this.externalWriteBaseline;
-      let pushedBaseline = false;
-      if (baseline) {
-        baseline.expectedSteerPrompts ??= [];
-        baseline.expectedSteerPrompts.push(preview);
-        pushedBaseline = true;
-      }
+      const baselineToken = this.registerExpectedSteerPrompt(baseline, preview);
 
       let resolveHandoff!: (accepted: boolean) => void;
       const handoffPromise = new Promise<boolean>((resolve) => {
@@ -536,31 +574,25 @@ export class ThreadRuntime {
       });
       chain.pendingHandoff = handoffPromise;
 
-      const rollbackBaseline = () => {
-        if (pushedBaseline && baseline?.expectedSteerPrompts) {
-          baseline.expectedSteerPrompts.pop();
-        }
-      };
-
       let nextPromise: Promise<AcpPromptResult>;
       try {
         nextPromise = chain.client.sessionPromptSteer(this.threadId, blocks, chain.promptAbort.signal);
       } catch (error) {
-        rollbackBaseline();
+        this.rollbackExpectedSteerPrompt(baseline, baselineToken);
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
         resolveHandoff(false);
         throw normalizeSteerUpstreamError(error);
       }
-      // 防止 nextPromise 在交接前拒绝或后续被接管前触发未处理 rejection。
+      // 防止 nextPromise 在交接前拒绝或后续迟到拒绝时触发未处理 rejection。
       void nextPromise.catch(() => {});
 
-      const graceMs = this.host.steerAckGraceMs ?? DEFAULT_STEER_ACK_GRACE_MS;
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutMs = this.host.steerHandoffTimeoutMs ?? DEFAULT_STEER_HANDOFF_TIMEOUT_MS;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       type SteerOutcome =
         | { kind: "prev_fulfilled" }
         | { kind: "next_fulfilled" }
         | { kind: "next_rejected"; error: unknown }
-        | { kind: "grace_elapsed" };
+        | { kind: "handoff_timeout" };
 
       const prevFulfilled: Promise<SteerOutcome> = prevPromise.then(
         () => ({ kind: "prev_fulfilled" as const }),
@@ -571,23 +603,62 @@ export class ThreadRuntime {
         () => ({ kind: "next_fulfilled" as const }),
         (error: unknown) => ({ kind: "next_rejected" as const, error }),
       );
-      const graceElapsed: Promise<SteerOutcome> = new Promise<SteerOutcome>((resolve) => {
-        graceTimer = setTimeout(() => resolve({ kind: "grace_elapsed" }), Math.max(0, graceMs));
-        graceTimer.unref?.();
+      const handoffTimedOut: Promise<SteerOutcome> = new Promise<SteerOutcome>((resolve) => {
+        timeoutTimer = setTimeout(() => resolve({ kind: "handoff_timeout" }), Math.max(1, timeoutMs));
+        timeoutTimer.unref?.();
       });
 
       let outcome: SteerOutcome;
       try {
-        outcome = await Promise.race([prevFulfilled, nextSettled, graceElapsed]);
+        outcome = await Promise.race([prevFulfilled, nextSettled, handoffTimedOut]);
       } finally {
-        if (graceTimer !== undefined) clearTimeout(graceTimer);
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       }
 
       if (outcome.kind === "next_rejected") {
-        rollbackBaseline();
+        this.rollbackExpectedSteerPrompt(baseline, baselineToken);
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
         resolveHandoff(false);
         throw normalizeSteerUpstreamError(outcome.error);
+      }
+
+      if (outcome.kind === "handoff_timeout") {
+        // 未观测到上游交接或拒绝：不伪造已接受、不提前发用户气泡、不覆写 latestPromise，
+        // 保留迟到拒绝时的 baseline 回滚能力并防止迟到拒绝破坏原回合。
+        const unconfirmed: UnconfirmedSteer = {
+          promise: nextPromise,
+          baselineToken: baselineToken ?? Symbol("steer_prompt_untracked"),
+          preview,
+          clientUserMessageId: req.clientUserMessageId,
+          input: req.input,
+          state: "timed_out",
+        };
+        chain.unconfirmedSteers.add(unconfirmed);
+        void nextPromise.then(
+          (lateRes) => {
+            unconfirmed.state = "confirmed";
+            unconfirmed.result = lateRes;
+            if (lateRes?.usage) chain.lastObservedUsage = lateRes.usage;
+            chain.unconfirmedSteers.delete(unconfirmed);
+            chain.steeredCount += 1;
+            if (preview) chain.lastSteeredPrompt = preview;
+            if (this.currentTurn === turn && !turn.finished && !turn.explicitlyInterrupted) {
+              turn.appendUserMessage(req.clientUserMessageId, req.input);
+            }
+          },
+          () => {
+            unconfirmed.state = "rejected";
+            chain.unconfirmedSteers.delete(unconfirmed);
+            this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+          },
+        );
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw new RpcError(
+          ErrorCode.internalError,
+          "等待 Antigravity 确认回合中引导超时，结果不确定，请稍后刷新会话状态。",
+          { reason: "steer_handoff_timeout" },
+        );
       }
 
       chain.latestSeq = nextSeq;
@@ -724,6 +795,7 @@ export class ThreadRuntime {
           latestSeq: 1,
           settledSeq: 0,
           latestPromise: initialPrompt,
+          unconfirmedSteers: new Set(),
           steerTail: Promise.resolve(),
           steeredCount: 0,
         };
@@ -735,16 +807,40 @@ export class ThreadRuntime {
             const awaitedPromise = chain.latestPromise;
             const currentRes = await awaitedPromise;
             chain.settledSeq = Math.max(chain.settledSeq, awaitedSeq);
-            if (currentRes?.usage) lastObservedUsage = currentRes.usage;
+            if (currentRes?.usage) {
+              lastObservedUsage = currentRes.usage;
+              chain.lastObservedUsage = currentRes.usage;
+            }
             if (chain.pendingHandoff) {
               await chain.pendingHandoff;
             }
             if (chain.latestSeq !== awaitedSeq) {
               continue;
             }
-            res = currentRes?.usage || !lastObservedUsage
-              ? currentRes
-              : { ...currentRes, usage: lastObservedUsage };
+            let finalRes = currentRes;
+            // 若此前有确认超时的引导仍在上游运行，等待其自然收尾以保护连接租约；
+            // 其迟到拒绝已被单独回滚且不得破坏已完成的原回合。
+            while (chain.unconfirmedSteers.size > 0) {
+              const pending = [...chain.unconfirmedSteers];
+              for (const entry of pending) {
+                const late = await entry.promise.then(
+                  (value) => ({ ok: true as const, value }),
+                  () => ({ ok: false as const }),
+                );
+                chain.unconfirmedSteers.delete(entry);
+                if (late.ok) {
+                  if (late.value?.usage) {
+                    lastObservedUsage = late.value.usage;
+                    chain.lastObservedUsage = late.value.usage;
+                  }
+                  finalRes = late.value;
+                }
+              }
+            }
+            const resolvedUsage = finalRes?.usage ?? lastObservedUsage ?? chain.lastObservedUsage;
+            res = finalRes?.usage || !resolvedUsage
+              ? finalRes
+              : { ...finalRes, usage: resolvedUsage };
             break;
           }
         } finally {
@@ -826,6 +922,7 @@ export class ThreadRuntime {
         }
         this.stopExternalWriteMonitor();
         this.externalWriteBaseline = undefined;
+        this.externalWriteSteerEntries = [];
         this.externalWriteCheckInFlight = undefined;
         this.externalWriteConflict = undefined;
         this.activePromptChain = undefined;

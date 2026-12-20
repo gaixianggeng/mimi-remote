@@ -30,6 +30,7 @@ export interface ManagerOptions {
   retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   onSessionOpen?: (openResult: AcpSessionOpenResult) => void;
   onAvailableCommands?: (cwd: string, commands: AcpAvailableCommand[]) => void;
   onOwnTurnWatermark?: (threadId: string, watermark: OwnTurnTranscriptWatermark | null) => void;
@@ -109,6 +110,7 @@ export class ThreadManager {
       retireClient: options.retireClient,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+      ...(options.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: options.steerHandoffTimeoutMs } : {}),
       onSessionOpen: options.onSessionOpen,
       onAvailableCommands: options.onAvailableCommands,
       onTitleUpdated: (threadId, title) => {

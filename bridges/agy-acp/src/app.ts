@@ -76,6 +76,7 @@ export interface AppOptions {
   env?: () => NodeJS.ProcessEnv;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   externalActivityPollMs?: number;
   transcriptGrowthThrottleMs?: number;
   transcriptWatchDebounceMs?: number;
@@ -173,6 +174,7 @@ export function createApp(options: AppOptions): App {
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+    ...(options.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: options.steerHandoffTimeoutMs } : {}),
     ...(options.externalActivityPollMs !== undefined ? { externalActivityPollMs: options.externalActivityPollMs } : {}),
     ...(options.transcriptGrowthThrottleMs !== undefined ? { transcriptGrowthThrottleMs: options.transcriptGrowthThrottleMs } : {}),
     ...(options.transcriptWatchDebounceMs !== undefined ? { transcriptWatchDebounceMs: options.transcriptWatchDebounceMs } : {}),
