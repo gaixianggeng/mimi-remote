@@ -796,6 +796,10 @@ const LEADING_USER_REQUEST_OPEN_RE = /^\s*<USER_REQUEST>/i;
 const USER_REQUEST_CLOSE_RE = /<\/USER_REQUEST>/gi;
 const PREVIEW_ANY_TAG_RE = /<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)/i;
 const LEADING_SINGLE_META_OPEN_RE = /^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i;
+const TRAILING_META_CLOSE_RES: Readonly<Record<"ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE", RegExp>> = {
+  ADDITIONAL_METADATA: /<\/ADDITIONAL_METADATA>/i,
+  USER_SETTINGS_CHANGE: /<\/USER_SETTINGS_CHANGE>/i,
+};
 const PREVIEW_CODE_FENCE_LINE_RE = /(?:^|[\r\n])[ \t]*(?:`{3,}|~{3,})/;
 const PREVIEW_QUOTE_PLACEHOLDER_RE = /@\[quote(?:\s[^\]]*)?\]/i;
 const PREVIEW_TEXT_BLOCK_META_RE = /^@\[[^\]]+\]\s+is\s+a\s+\[Text Block\]:\s*$/im;
@@ -813,8 +817,8 @@ function hasAmbiguousPreviewBody(text: string): boolean {
  * - 结构 A：以（允许前导空白）`<USER_REQUEST>` 开头，恰好一个 `</USER_REQUEST>` 闭合；
  *   正文完全不含保留标签（`<USER_REQUEST` / `</USER_REQUEST` / `<ADDITIONAL_METADATA` / `</ADDITIONAL_METADATA` /
  *   `<USER_SETTINGS_CHANGE` / `</USER_SETTINGS_CHANGE`）、不含 Markdown 代码围栏行（含缩进）、不含 `@[Quote]`
- *   引用占位符；闭合后只能是空白，或恰好一个以内容结尾且内部不含上述保留标签（且不含 `[Text Block]` 引用声明）
- *   的尾部元数据块。
+ *   引用占位符；闭合后只能是空白，或一个或多个以空白分隔、独立闭合且内部不含上述保留标签
+ *   （且 `<ADDITIONAL_METADATA>` 不含 `[Text Block]` 引用声明）的尾部元数据块。
  * - 结构 B：无包装正文，完全不含上述任何标签、不含 Markdown 代码围栏行（含缩进）、不含 `@[Quote]` 引用占位符。
  * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
  */
@@ -833,25 +837,26 @@ export function extractTranscriptUserPreviewText(rawContent: string): string {
       return "";
     }
 
-    const trimmedTail = afterOpen.slice(closeIndex + closeMatch[0].length).trim();
-    if (trimmedTail.length > 0) {
-      const metaOpen = LEADING_SINGLE_META_OPEN_RE.exec(trimmedTail);
+    // Antigravity 新会话首条消息常连续附加多个尾部元数据块（如 <ADDITIONAL_METADATA> 后紧跟
+    // <USER_SETTINGS_CHANGE>），按顺序逐块消费并保持单块无保留标签嵌套和无 Text Block 引用校验。
+    let remainingTail = afterOpen.slice(closeIndex + closeMatch[0].length).trim();
+    while (remainingTail.length > 0) {
+      const metaOpen = LEADING_SINGLE_META_OPEN_RE.exec(remainingTail);
       if (!metaOpen) return "";
-      const tagName = metaOpen[1]!.toUpperCase();
-      const closeTag = `</${tagName}>`;
-      if (
-        trimmedTail.length < metaOpen[0].length + closeTag.length
-        || trimmedTail.slice(-closeTag.length).toUpperCase() !== closeTag
-      ) {
+      const tagName = metaOpen[1]!.toUpperCase() as "ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE";
+      const afterMetaOpen = remainingTail.slice(metaOpen[0].length);
+      const metaClose = TRAILING_META_CLOSE_RES[tagName].exec(afterMetaOpen);
+      if (!metaClose || metaClose.index === undefined) {
         return "";
       }
-      const metaInner = trimmedTail.slice(metaOpen[0].length, trimmedTail.length - closeTag.length);
+      const metaInner = afterMetaOpen.slice(0, metaClose.index);
       if (PREVIEW_ANY_TAG_RE.test(metaInner)) {
         return "";
       }
       if (tagName === "ADDITIONAL_METADATA" && PREVIEW_TEXT_BLOCK_META_RE.test(metaInner)) {
         return "";
       }
+      remainingTail = afterMetaOpen.slice(metaClose.index + metaClose[0].length).trim();
     }
 
     return body.trim();
