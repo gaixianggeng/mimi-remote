@@ -87,4 +87,100 @@ extension ConversationDataFlowTests {
         XCTAssertNil(persistence.permissionSelection(sessionID: "same-id", profileID: "host-a"))
         XCTAssertEqual(persistence.permissionSelection(sessionID: "same-id", profileID: "host-b")?.mode, .fullAccess)
     }
+
+    func testActivePermissionProfileInfersEffectiveModeFromServerSandboxAndApprovalFields() {
+        let explicit = CodexAppServerActivePermissionProfile.resolved(from: [
+            "activePermissionProfile": .object(["id": .string("team-profile")]),
+            "sandbox": .object(["type": .string("workspaceWrite")]),
+            "approvalPolicy": .string("on-request"),
+            "approvalsReviewer": .string("user")
+        ])
+        XCTAssertEqual(explicit?.id, "team-profile")
+
+        let agyWorkspace = CodexAppServerActivePermissionProfile.resolved(from: [
+            "activePermissionProfile": .null,
+            "sandbox": .object(["type": .string("workspaceWrite"), "networkAccess": .bool(false)]),
+            "approvalPolicy": .string("on-request"),
+            "approvalsReviewer": .string("user")
+        ])
+        XCTAssertEqual(agyWorkspace?.id, ":workspace")
+        XCTAssertEqual(agyWorkspace.flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) }, .requestApproval)
+
+        let agyFullAccess = CodexAppServerActivePermissionProfile.resolved(from: [
+            "activePermissionProfile": .null,
+            "sandbox": .object(["type": .string("dangerFullAccess")]),
+            "approvalPolicy": .string("never"),
+            "approvalsReviewer": .string("user")
+        ])
+        XCTAssertEqual(agyFullAccess?.id, ":danger-full-access")
+        XCTAssertEqual(agyFullAccess.flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) }, .fullAccess)
+
+        let readOnly = CodexAppServerActivePermissionProfile.resolved(from: [
+            "sandbox": .string("read-only"),
+            "approvalPolicy": .string("on-request")
+        ])
+        XCTAssertEqual(readOnly?.id, ":read-only")
+        XCTAssertEqual(readOnly.flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) }, .readOnly)
+
+        let acceptEdits = CodexAppServerActivePermissionProfile.resolved(from: [
+            "sandbox": .object(["type": .string("workspaceWrite")]),
+            "approvalPolicy": .string("on-request"),
+            "approvalsReviewer": .string("accept_edits")
+        ])
+        XCTAssertEqual(acceptEdits?.id, ":accept-edits")
+        XCTAssertEqual(acceptEdits.flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) }, .acceptEdits)
+
+        let autoApprove = CodexAppServerActivePermissionProfile.resolved(from: [
+            "sandbox": .object(["type": .string("workspaceWrite")]),
+            "approvalPolicy": .string("on-request"),
+            "approvalsReviewer": .string("auto_review")
+        ])
+        XCTAssertEqual(autoApprove?.id, ":auto-approve")
+        XCTAssertEqual(autoApprove.flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) }, .autoApprove)
+
+        XCTAssertNil(CodexAppServerActivePermissionProfile.resolved(from: [
+            "activePermissionProfile": .null
+        ]))
+    }
+
+    func testActivePermissionProfileResolvesFromExplicitTurnOptionsOnly() {
+        var preserved = CodexAppServerTurnOptions.default
+        preserved.preservesThreadPermissionSettings = true
+        XCTAssertNil(CodexAppServerActivePermissionProfile.resolved(from: preserved))
+
+        var fullAccess = CodexAppServerTurnOptions.default
+        ComposerPermissionMode.fullAccess.apply(to: &fullAccess)
+        XCTAssertEqual(CodexAppServerActivePermissionProfile.resolved(from: fullAccess)?.id, ":danger-full-access")
+
+        var workspace = CodexAppServerTurnOptions.default
+        ComposerPermissionMode.requestApproval.apply(to: &workspace)
+        XCTAssertEqual(CodexAppServerActivePermissionProfile.resolved(from: workspace)?.id, ":workspace")
+    }
+
+    func testPermissionMenuDetectsDivergentServerAndNextTurnPermissions() {
+        XCTAssertTrue(ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
+            preservesThreadSettings: false,
+            selectedMode: .fullAccess,
+            selectedProfileID: nil,
+            activeProfileID: ":workspace"
+        ))
+        XCTAssertFalse(ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
+            preservesThreadSettings: false,
+            selectedMode: .fullAccess,
+            selectedProfileID: nil,
+            activeProfileID: ":danger-full-access"
+        ))
+        XCTAssertFalse(ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
+            preservesThreadSettings: true,
+            selectedMode: .fullAccess,
+            selectedProfileID: nil,
+            activeProfileID: ":workspace"
+        ))
+        XCTAssertFalse(ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
+            preservesThreadSettings: false,
+            selectedMode: .fullAccess,
+            selectedProfileID: nil,
+            activeProfileID: nil
+        ))
+    }
 }

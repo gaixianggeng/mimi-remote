@@ -2890,6 +2890,18 @@ actor CodexAppServerSessionRuntime {
             // ACK 等待期间已经出现更新 turn；旧 ACK 只完成原消息的发送对账。
             return .superseded(turnID: turnID, activeTurnID: currentActiveTurnID)
         }
+        if runtimeProvider != "codex",
+           !payload.options.preservesThreadPermissionSettings,
+           let appliedProfile = CodexAppServerActivePermissionProfile.resolved(
+            from: payload.options.sanitizedForRuntimePolicy()
+           ) {
+            // 非 Codex 适配器（如 Antigravity / Claude）的 turn/start 不会推送 thread/settings/updated；
+            // 显式权限在回合确认接收后即已在服务端落盘生效，同步更新当前会话权限回显。
+            emit(.permissionProfileUpdated(
+                appliedProfile,
+                metadata(threadID: sessionID, turnID: turnID)
+            ))
+        }
         let terminalFromNotification = responseObservation.map {
             turnStartObservationMatchesTerminal($0, turnID: turnID)
         } ?? false
@@ -3247,16 +3259,16 @@ actor CodexAppServerSessionRuntime {
             return
         }
         let source: [String: CodexAppServerJSONValue]
-        if object.keys.contains("activePermissionProfile") {
+        if CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: object) {
             source = object
         } else if let thread = object["thread"]?.objectValue,
-                  thread.keys.contains("activePermissionProfile") {
+                  CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: thread) {
             source = thread
         } else {
             return
         }
         emit(.permissionProfileUpdated(
-            CodexAppServerActivePermissionProfile(value: source["activePermissionProfile"]),
+            CodexAppServerActivePermissionProfile.resolved(from: source),
             metadata(threadID: threadID, turnID: nil)
         ))
     }

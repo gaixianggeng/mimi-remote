@@ -164,10 +164,26 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(ConversationLayout.composerShowsInlineDeliveryControl(tier: .medium, canChooseDelivery: true))
         XCTAssertTrue(ConversationLayout.composerShowsInlineDeliveryControl(tier: .wide, canChooseDelivery: true))
         XCTAssertFalse(ConversationLayout.composerShowsInlineDeliveryControl(tier: .wide, canChooseDelivery: false))
-        // 上下文圆环：窄档不足 360 收进「选项」。
+        // 上下文圆环：窄档不足 350 收进「选项」。
         XCTAssertFalse(ConversationLayout.composerShowsContextRing(tier: .narrow, availableWidth: 349))
         XCTAssertTrue(ConversationLayout.composerShowsContextRing(tier: .narrow, availableWidth: 359), "iPhone SE 竖屏")
         XCTAssertTrue(ConversationLayout.composerShowsContextRing(tier: .medium, availableWidth: nil))
+        // iPhone 集成展开栏外露纯图标权限入口：标准宽度外露，极窄屏、iPad 窄分屏与只读态收进「选项」或隐藏。
+        XCTAssertTrue(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 374, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 349, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: false, availableWidth: 375, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .medium, usesIntegratedPhoneComposer: false, availableWidth: 550, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 374, allowsTurnSettingsEditing: false
+        ))
         XCTAssertFalse(
             ConversationLayout.compactComposerShowsFastModeIndicator(
                 usesCompactMetrics: true,
@@ -229,6 +245,38 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
             keyboardVisible: false, isEditing: false, isComposing: false,
             draft: ComposerState(), requiresAttention: true
+        ))
+        // 非阻断额度接近上限提示不触发 requiresAttention，空闲会话保持单行收起；
+        // 仅观察、电脑持有、目标告警或目标错误仍撑开输入卡。
+        XCTAssertFalse(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: true,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: true,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: true,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: true
         ))
     }
 
