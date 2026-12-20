@@ -104,7 +104,7 @@ enum DeferredSessionLibraryCommit {
         settlement: SessionLibraryDirectorySettlement?
     )
     case controlledGlobal(
-        discovered: [AgentSession],
+        discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
@@ -1228,7 +1228,7 @@ extension SessionStore {
                     incomingConsistency: .fastIndexed,
                     runtimeProvider: normalizedRuntime
                 )
-            let pageSessions = sessions(entry.page.sessions, in: entry.workspace)
+            let pageSessions = sessions(entry.page, in: entry.workspace)
             let resolvedPageSessions: [AgentSession]
             if protectAuthoritative {
                 resolvedPageSessions = pageSessions.map { incoming in
@@ -1301,7 +1301,7 @@ extension SessionStore {
 
     /// 全局发现与撤权批量提交：拖动期暂缓至停稳（同代次累计中间快照直接被最终快照覆盖）。
     func commitOrDeferControlledGlobalSessions(
-        _ discovered: [AgentSession],
+        _ discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
@@ -1350,7 +1350,7 @@ extension SessionStore {
 
     /// 一次性原子提交全局发现结果与授权撤权，最多触发一次 `sessions` 写入与索引重建。
     func commitControlledGlobalSessions(
-        _ discovered: [AgentSession],
+        _ discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
@@ -1379,9 +1379,12 @@ extension SessionStore {
                 remoteSessionSearchSnippetByID.removeValue(forKey: sessionID)
             }
         }
-        let preparedDiscovered = discovered
-            .map(alignGlobalSessionToKnownDirectoryScope)
-            .map(sessionPreparedForStorage)
+        let preparedDiscovered = discovered.flatMap { page in
+            page.sessions.map { row in
+                let latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
+                return sessionPreparedForStorage(alignGlobalSessionToKnownDirectoryScope(latest))
+            }
+        }
         if !preparedDiscovered.isEmpty {
             ingestSessionContexts(preparedDiscovered)
         }
@@ -1526,7 +1529,7 @@ extension SessionStore {
             throw error
         }
 
-        let prepared = sessions(page.sessions, in: workspace).map(sessionPreparedForStorage)
+        let prepared = sessions(page, in: workspace).map(sessionPreparedForStorage)
         if cursor == nil {
             sessionLibraryDirectoryResets[directoryKey]?.recordPagerFirstPage(page)
         }

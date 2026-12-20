@@ -447,7 +447,7 @@ extension SessionStore {
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else {
                 return .missing
             }
-            let refreshed = sessions(page.sessions, in: workspace)
+            let refreshed = sessions(SessionsPage(sessions: page.sessions, requestedAt: startedAt), in: workspace)
             mergeFastIndexedSessionPagePreservingAuthoritativeFields(
                 refreshed,
                 workspace: workspace,

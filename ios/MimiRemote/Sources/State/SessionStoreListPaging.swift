@@ -253,7 +253,7 @@ extension SessionStore {
                 runtimeProvider: runtimeProvider,
                 replacing: consistency == .authoritative && result.requestedCursor == nil
             )
-            let pageSessions = sessions(page.sessions, in: result.workspace)
+            let pageSessions = sessions(page, in: result.workspace)
             if consistency == .fastIndexed {
                 mergeFastIndexedSessionPagePreservingAuthoritativeFields(
                     pageSessions,
@@ -638,7 +638,7 @@ extension SessionStore {
                 }
             }
         }
-        let pageSessions = sessions(page.sessions, in: workspace)
+        let pageSessions = sessions(page, in: workspace)
         let presentationWindowComplete = isWorkspaceSessionPresentationWindowComplete(
             workspace: workspace,
             page: page,
@@ -1024,6 +1024,7 @@ extension SessionStore {
             }
             return SessionsPage(
                 sessions: batchPage.sessions,
+                requestedAt: batchPage.requestedAt,
                 nextCursor: batchPage.nextCursor,
                 hasMore: batchPage.hasMore,
                 listMeta: batchPage.listMeta,
@@ -1098,6 +1099,7 @@ extension SessionStore {
         fillsPresentationWindow: Bool = true,
         isRequestCurrent: (() -> Bool)? = nil
     ) async throws -> SessionsPage {
+        let requestedAt = sessionListNow()
         let targetCount = max(1, limit)
         var requestedCursor = initialCursor
         var seenCursors = Set<String>()
@@ -1312,6 +1314,7 @@ extension SessionStore {
         )
         return SessionsPage(
             sessions: collectedSessions,
+            requestedAt: requestedAt,
             nextCursor: hasMore ? lastPage.nextCursor : nil,
             hasMore: hasMore,
             listMeta: effectiveListMeta,

@@ -1709,6 +1709,115 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testWidePadSidebarMovesFinishedSessionsWithoutReplayingOldRows() async throws {
+        let (appStore, store, client) = makeOpenWorkspaceTestStores(
+            projectCount: 1, sessionCount: 5, runtimeProvider: "agy",
+            initialStatus: { $0 == 0 ? .history : .running }
+        )
+        // 后台刷新与主动推送读取同一份模拟主机数据，避免刷新把初始状态写回。
+        @MainActor final class SidebarPage {
+            var sessions: [AgentSession] = []
+        }
+        let page = SidebarPage()
+        page.sessions = store.sessions
+        client.workspacePageHandler = { _, runtime in
+            guard runtime == "agy" else { return SessionsPage(sessions: []) }
+            return await SessionsPage(sessions: page.sessions)
+        }
+        func publish(_ session: AgentSession) throws {
+            let index = try XCTUnwrap(page.sessions.firstIndex { $0.id == session.id })
+            page.sessions[index] = session
+            store.upsert(session)
+        }
+        appStore.connectionStatus = .connected("fixture")
+        try await store.refreshWorkspaceCatalog()
+        await store.refreshAppServerModelOptions()
+        await store.refreshSessionLibraryIndex()
+        let suite = "SidebarTransitions.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var route = WorkbenchRestorationRoute.sessions
+        let root = makeWorkbenchShell(
+            appStore: appStore, sessionStore: store, defaults: defaults,
+            route: Binding(get: { route }, set: { route = $0 }),
+            interfaceIdiom: .pad, sizeClass: .regular
+        )
+        .environment(\.accessibilityEnabled, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let bounds = CGRect(x: 0, y: 0, width: 1_158, height: 756)
+        window.frame = bounds
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            store.disconnectWebSocket()
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+
+        // 同时核对 Store 和 SwiftUI 实际按钮。仅检查分桶无法发现跨 ForEach 复用的旧行。
+        func checkRows(running: Set<Int>, selected: Int?, line: UInt = #line) async {
+            let matches = await waitUntil(timeout: .seconds(4)) {
+                window.frame = bounds
+                host.view.frame = window.bounds
+                window.layoutIfNeeded()
+                guard store.selectedSessionID == selected.map({ "sess-\($0)" }) else { return false }
+                for index in 0...4 {
+                    let id = "sess-\(index)"
+                    guard let button = self.findAccessibilityElement(identifier: "sidebar.session.\(id)", in: window),
+                          let label = button.accessibilityLabel,
+                          label.contains(L10n.text("ui.in_progress")) == running.contains(index),
+                          button.accessibilityTraits.contains(.selected) == (selected == index),
+                          store.sessionsByID[id]?.activityState.isRunning == running.contains(index)
+                    else { return false }
+                }
+                return true
+            }
+            let actual = store.sessions.filter(\.isRunning).map(\.id)
+            XCTAssertTrue(matches, "expected running \(running), selected \(String(describing: selected)), got \(actual), \(store.selectedSessionID ?? "none")", line: line)
+        }
+
+        var running: Set<Int> = [1, 2, 3, 4]
+        await checkRows(running: running, selected: nil)
+        for index in [4, 3, 2, 1] {
+            XCTAssertTrue(activateAccessibilityElement(identifier: "sidebar.session.sess-\(index)", in: window))
+            await checkRows(running: running, selected: index)
+            store.disconnectWebSocket()
+            var finished = try XCTUnwrap(store.sessionsByID["sess-\(index)"])
+            finished.status = SessionStatus.history.rawValue
+            try publish(finished)
+            running.remove(index)
+            await checkRows(running: running, selected: index)
+        }
+
+        var other = try XCTUnwrap(store.sessionsByID["sess-0"])
+        other.status = SessionStatus.running.rawValue
+        try publish(other)
+        await checkRows(running: [0], selected: 1)
+        for index in [4, 3, 2, 1] {
+            XCTAssertTrue(activateAccessibilityElement(identifier: "sidebar.session.sess-\(index)", in: window))
+            await checkRows(running: [0], selected: index)
+        }
+        let sidebar = UIGraphicsImageRenderer(size: CGSize(width: 310, height: bounds.height)).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: sidebar)
+        attachment.name = "SidebarAfterReselection"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        // 点击到异步选择之间，列表可能已经收到终态。旧的点击快照不能把它写回 running。
+        XCTAssertTrue(activateAccessibilityElement(identifier: "sidebar.session.sess-0", in: window))
+        XCTAssertEqual(store.selectedSessionID, "sess-1")
+        other.status = SessionStatus.history.rawValue
+        try publish(other)
+        await checkRows(running: [], selected: 0)
+    }
+
+    @MainActor
     func testWidePadSidebarUpdatesDeviceShortcutWhenWindowRotates() async throws {
         let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
         try await sessionStore.refreshWorkspaceCatalog()
@@ -1862,6 +1971,8 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     private func makeOpenWorkspaceTestStores(
         projectCount: Int = 2,
         sessionCount: Int = 2,
+        runtimeProvider: String = "codex",
+        initialStatus: (Int) -> SessionStatus = { _ in .completed },
         openedWorkspaces: Bool = true,
         directoryListResults: [String: Result<DirectoryListResponse, Error>] = [:],
         resolveResults: [String: Result<AgentWorkspace, Error>] = [:],
@@ -1889,9 +2000,9 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                 project: project.name,
                 dir: project.path,
                 title: "Session Row \(index)",
-                status: SessionStatus.completed.rawValue,
-                source: "codex",
-                runtimeProvider: "codex",
+                status: initialStatus(index).rawValue,
+                source: runtimeProvider,
+                runtimeProvider: runtimeProvider,
                 resumeID: sessionID,
                 createdAt: createdAt,
                 updatedAt: updatedAt
@@ -1916,6 +2027,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             }
             : []
         let recentStore = makeRecentWorkspaceStore(workspaces: workspaces, endpoint: appStore.endpoint)
+        let providers: Set<String> = [runtimeProvider, "claude"]
         let client = MockSessionStoreClient(
             projects: projects,
             sessions: [],
@@ -1925,19 +2037,20 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             resolveResults: resolveResults,
             resolveWorkspaceHandler: resolveWorkspaceHandler,
             directoryListResults: directoryListResults,
-            runtimeChannelAvailability: ["codex": true, "claude": true]
+            runtimeChannelAvailability: Dictionary(uniqueKeysWithValues: providers.map { ($0, true) })
         )
         let sessionStore = SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
             recentWorkspaceStore: recentStore,
-            clientFactory: { client }
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
         )
         sessionStore.reloadRecentWorkspaces()
         sessionStore.projects = projects
         sessionStore.sessions = sessions
-        sessionStore.availableRuntimeProviders = ["codex", "claude"]
+        sessionStore.availableRuntimeProviders = providers
         return (appStore, sessionStore, client)
     }
 

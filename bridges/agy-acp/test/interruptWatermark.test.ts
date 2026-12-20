@@ -5,7 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { serveConnection } from "@mimi/appserver-kit/server/connection.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
-import { inspectTranscriptActivity, type OwnTurnTranscriptWatermark } from "../src/agy/transcript.ts";
+import { inspectTranscriptActivity, readTranscriptTurns, type OwnTurnTranscriptWatermark } from "../src/agy/transcript.ts";
 import { createApp } from "../src/app.ts";
 import { FakeAgyWorld } from "./support/fake-agy.ts";
 
@@ -126,6 +126,35 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
     }
     throw new Error(`timed out waiting for ${count} completed+idle notifications`);
   }
+
+  test("an interrupted planner without a reply is idle even without a local settlement watermark", async () => {
+    const session = "external-interrupt";
+    const env = { HOME: fakeHome };
+    const input = { type: "USER_INPUT", status: "DONE", content: "example" };
+    const inspect = (pid: number | null = null) => inspectTranscriptActivity(session, "cli", env, {
+      findExternalHolderPid: async () => pid,
+    });
+
+    for (const status of ["CANCELED", "CANCELLED", "INTERRUPTED"]) {
+      const cancelled = { type: "PLANNER_RESPONSE", status };
+      const file = await writeTranscript(session, [input, cancelled, { type: "CHECKPOINT" }]);
+      const info = await inspect();
+      expect(info?.externallyBusy).toBe(false);
+      const turns = await readTranscriptTurns(session, workspaceDir, file, false, info?.externallyBusy);
+      expect(turns.at(-1)?.status).toBe("interrupted");
+      expect((await inspect(42))?.externallyBusy).toBe(true);
+
+      await writeTranscript(session, [input, cancelled, input]);
+      expect((await inspect())?.externallyBusy).toBe(true);
+    }
+
+    // A cancelled tool does not by itself terminate the turn.
+    const call = { type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command" }] };
+    await writeTranscript(session, [input, call, { type: "GENERIC", status: "CANCELED" }]);
+    expect((await inspect())?.externallyBusy).toBe(true);
+    await writeTranscript(session, [input, { ...call, status: "CANCELED" }]);
+    expect((await inspect())?.externallyBusy).toBe(true);
+  });
 
   test("unit: inspectTranscriptActivity suppresses unfinished tail steps matching own settled watermark, including RUNNING tools", async () => {
     const cases: Array<{ label: string; steps: Record<string, unknown>[] }> = [

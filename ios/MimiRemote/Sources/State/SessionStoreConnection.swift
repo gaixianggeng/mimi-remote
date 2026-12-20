@@ -3347,11 +3347,21 @@ extension SessionStore {
 
     func sessionPreservingActiveApproval(_ incoming: AgentSession, existing: AgentSession?) -> AgentSession {
         var next = Self.normalizedSession(incoming)
-        if shouldPreserveConnectedRunningSessionAgainstHistorySnapshot(incoming: next, existing: existing) {
-            next.status = existing?.status ?? next.status
-            next.activeTurnID = existing?.activeTurnID ?? next.activeTurnID
-            next.pendingApproval = existing?.pendingApproval ?? next.pendingApproval
-            next.pendingUserInput = existing?.pendingUserInput ?? next.pendingUserInput
+        if let existing, shouldPreserveConnectedRunningSessionAgainstHistorySnapshot(incoming: next, existing: existing) {
+            next.status = existing.status
+            next.activeTurnID = existing.activeTurnID ?? next.activeTurnID
+            next.pendingApproval = existing.pendingApproval ?? next.pendingApproval
+            next.pendingUserInput = existing.pendingUserInput ?? next.pendingUserInput
+            if existing.runtimeProvider == "agy", existing.isRunningOnComputer, !next.isHeldOnComputer {
+                // 滞后或缺字段的快照不能把外部执行变成本端 running，否则后续交还输入权时无法识别。
+                next.canAcceptDirectInput = existing.canAcceptDirectInput
+                next.claudeOwner = existing.claudeOwner
+                next.externalSyncState = existing.externalSyncState
+                next.externalSyncState?.lastSyncReason = nil
+                if let updatedAt = existing.updatedAt, updatedAt > (next.updatedAt ?? .distantPast) {
+                    next.updatedAt = updatedAt
+                }
+            }
         } else if next.activeTurnID == nil,
                   Self.isRunningStatus(next.status),
                   let existingTurnID = existing?.activeTurnID,
@@ -3404,6 +3414,13 @@ extension SessionStore {
         }
         switch webSocketStatus {
         case .connecting, .connected:
+            // AGY 的外部执行只建立旁观订阅。电脑已明确交还输入权时，连接本身不能延续旧的忙碌状态。
+            if existing.runtimeProvider == "agy", incoming.runtimeProvider == "agy",
+               existing.activityState.isRunningOnComputer, existing.activeTurnID == nil,
+               incoming.canAcceptDirectInput == true, incoming.claudeOwner == nil, incoming.activeTurnID == nil,
+               let updatedAt = incoming.updatedAt, updatedAt >= (existing.updatedAt ?? .distantPast) {
+                return false
+            }
             // 长任务运行中，thread/list 偶尔会返回滞后的 idle/notLoaded 快照。
             // 当前 iPad 仍有活动实时连接时，以本地运行态为准，避免下一次发送误走历史 resume。
             return true

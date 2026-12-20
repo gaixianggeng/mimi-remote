@@ -26,6 +26,8 @@ struct SessionsResponse: Codable {
 
 struct SessionsPage: Equatable {
     let sessions: [AgentSession]
+    /// 本地开始取页的时间，只用于合并迟到的状态，不参与列表内容判等。
+    let requestedAt: Date?
     let nextCursor: String?
     let hasMore: Bool
     let listMeta: SessionListMeta?
@@ -58,6 +60,7 @@ struct SessionsPage: Equatable {
 
     init(response: SessionsResponse) {
         self.sessions = response.sessions
+        self.requestedAt = nil
         self.nextCursor = response.nextCursor
         self.hasMore = response.hasMore ?? false
         self.listMeta = nil
@@ -67,6 +70,7 @@ struct SessionsPage: Equatable {
 
     init(
         sessions: [AgentSession],
+        requestedAt: Date? = nil,
         nextCursor: String? = nil,
         hasMore: Bool = false,
         listMeta: SessionListMeta? = nil,
@@ -74,6 +78,7 @@ struct SessionsPage: Equatable {
         observedAdvancedPageCount: Int? = nil
     ) {
         self.sessions = sessions
+        self.requestedAt = requestedAt
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.listMeta = listMeta

@@ -32,7 +32,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         func deliver(_ rows: [AgentSession], revoked: Set<SessionID> = []) {
             let ids = Set(rows.map(\.id))
             store.commitOrDeferControlledGlobalSessions(
-                rows, ids: ids, revokedSessionIDs: revoked, settledControlledGlobalIDs: ids,
+                [SessionsPage(sessions: rows)], ids: ids, revokedSessionIDs: revoked, settledControlledGlobalIDs: ids,
                 hostScope: app.activeHostScope, generation: app.connectionGeneration
             )
         }
