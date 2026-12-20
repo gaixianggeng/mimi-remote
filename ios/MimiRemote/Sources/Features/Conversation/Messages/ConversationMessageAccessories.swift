@@ -798,9 +798,9 @@ struct MessageTimestampCaption: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        // 估算时间不使用 warning 色，改用 tertiaryText，并在可见文字前加“~ ”；
-        // VoiceOver 仍通过完整本地化文案明确朗读“估算”，不依赖颜色或符号猜测。
-        Text(isFallback ? "~ \(text)" : text)
+        // 估算时间不再在可见文字前拼“~ ”，避免与发送状态混淆；
+        // 视觉上保持柔和的 tertiaryText，VoiceOver 仍通过完整本地化文案明确朗读“估算”。
+        Text(text)
             .font(themeStore.uiFont(size: timestampSize))
             .monospacedDigit()
             .foregroundStyle(isFallback ? tokens.conversationTertiaryText : (foreground ?? tokens.conversationTertiaryText))
