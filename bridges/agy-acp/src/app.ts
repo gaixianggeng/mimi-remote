@@ -309,6 +309,7 @@ export function createApp(options: AppOptions): App {
     ["thread/start", (params, context) => turns.threadStart(params, context)],
     ["thread/resume", (params, context) => turns.threadResume(params, context)],
     ["turn/start", (params, context) => turns.turnStart(params, context)],
+    ["turn/steer", (params, context) => turns.turnSteer(params, context)],
     ["turn/interrupt", (params) => turns.turnInterrupt(params)],
     ["thread/name/set", (params) => turns.threadSetName(params)],
     ["model/list", () => account.modelList()],

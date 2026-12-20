@@ -291,6 +291,20 @@ export class LiveTurn {
     this.emitCompleted(userItem);
   }
 
+  /** 将 `turn/steer` 追加的用户引导消息按时间线顺序并入当前运行中的回合。 */
+  appendUserMessage(clientId: string | null, input: UserInput[]): void {
+    if (this.finished || this.explicitlyInterrupted) return;
+    this.closeOpenText();
+    const userItem: ThreadItem = {
+      type: "userMessage",
+      id: this.nextUserItemId(),
+      clientId,
+      content: input,
+    };
+    this.emitStarted(userItem);
+    this.emitCompleted(userItem);
+  }
+
   onUpdate(update: AcpSessionUpdate): void {
     if (this.finished || this.explicitlyInterrupted) return;
     switch (update.sessionUpdate) {

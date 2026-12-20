@@ -154,6 +154,8 @@ export type TranscriptSnapshotResult =
 export interface ExternalWriteBaseline {
   userInputCount: number;
   expectedPromptText: string;
+  /** 本回合内由当前适配器经 `turn/steer` 追加的预期用户输入文本（按发送顺序，不含首条 `expectedPromptText`）。 */
+  expectedSteerPrompts?: string[];
   hasTranscript?: boolean;
   initialReadFailed?: boolean;
   approvalUserInputCount?: number;
@@ -700,14 +702,15 @@ export function detectExternalConcurrentWrite(
   current: TranscriptTurnSnapshot | undefined,
 ): ExternalWriteDetection {
   if (!current) return { detected: false };
+  const expectedPrompts = [baseline.expectedPromptText, ...(baseline.expectedSteerPrompts ?? [])];
   const newUserInputs = current.userInputs.slice(baseline.userInputCount);
-  if (newUserInputs.length > 1) {
+  if (newUserInputs.length > expectedPrompts.length) {
     return { detected: true, reason: "multiple_user_inputs_during_active_turn" };
   }
-  const expected = normalizePromptCompare(baseline.expectedPromptText);
-  if (newUserInputs.length === 1 && expected) {
-    const observed = newUserInputs[0] ?? "";
-    if (observed && observed !== expected && !observed.includes(expected) && !expected.includes(observed)) {
+  for (let i = 0; i < newUserInputs.length; i += 1) {
+    const expected = normalizePromptCompare(expectedPrompts[i] ?? "");
+    const observed = newUserInputs[i] ?? "";
+    if (expected && observed && observed !== expected && !observed.includes(expected) && !expected.includes(observed)) {
       return { detected: true, reason: "mismatched_user_input_during_active_turn" };
     }
   }

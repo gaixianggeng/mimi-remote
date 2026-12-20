@@ -1,12 +1,13 @@
 import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
-import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { errorText, logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type {
   AcpAvailableCommand,
   AcpPromptResult,
+  AcpPromptUsage,
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionOpenResult,
@@ -61,9 +62,46 @@ function normalizeTranscriptInspection(
 }
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
+const DEFAULT_STEER_ACK_GRACE_MS = 500;
 const INTERRUPT_GRACE_MS = 3_000;
 const SWARM_BACKGROUND_POLL_MS = 1_500;
 const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
+
+interface ActivePromptChain {
+  readonly turn: LiveTurn;
+  readonly client: AcpClient;
+  readonly promptAbort: AbortController;
+  latestSeq: number;
+  settledSeq: number;
+  latestPromise: Promise<AcpPromptResult>;
+  pendingHandoff?: Promise<boolean>;
+  steerTail: Promise<void>;
+  steeredCount: number;
+  lastSteeredPrompt?: string;
+}
+
+function normalizeSteerUpstreamError(error: unknown): unknown {
+  if (isAgySuspension(error)) return error;
+  const text = errorText(error);
+  const lower = text.toLowerCase();
+  if (lower.includes("waiting for a permission") || lower.includes("question answer")) {
+    return new RpcError(
+      ErrorCode.invalidParams,
+      "当前回合正在等待权限审批或提问回复，请先处理审批或中断后再引导。",
+      { accepted: false, reason: "waiting_on_approval" },
+    );
+  }
+  if (error instanceof RpcError && error.code === ErrorCode.invalidParams) {
+    const data = error.data && typeof error.data === "object" && !Array.isArray(error.data)
+      ? { ...(error.data as Record<string, unknown>), accepted: false }
+      : { accepted: false, reason: "steer_rejected" };
+    return new RpcError(ErrorCode.invalidParams, error.message, data);
+  }
+  return new RpcError(ErrorCode.invalidParams, text || "Antigravity 当前无法接受回合中引导。", {
+    accepted: false,
+    reason: "steer_rejected",
+  });
+}
 
 export interface RuntimeHost {
   swarmRoster?(sessionId: string, appDataDirName?: string): Promise<SwarmSnapshot>;
@@ -75,6 +113,7 @@ export interface RuntimeHost {
   retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
   externalWritePollMs?: number;
+  steerAckGraceMs?: number;
   onSessionOpen?(openResult: AcpSessionOpenResult): void;
   onAvailableCommands?(cwd: string, commands: AcpAvailableCommand[]): void;
   onTitleUpdated?(threadId: string, title: string): void;
@@ -138,6 +177,12 @@ export interface TurnStartRequest {
   planMode?: boolean;
 }
 
+export interface TurnSteerRequest {
+  expectedTurnId: string;
+  input: UserInput[];
+  clientUserMessageId: string | null;
+}
+
 export class ThreadRuntime {
   private client: AcpClient | undefined;
   private unsubSession: (() => void) | undefined;
@@ -149,6 +194,7 @@ export class ThreadRuntime {
   private baseMode: AgyModeId | undefined;
   private transientPlanMode = false;
   private currentTurn: LiveTurn | undefined;
+  private activePromptChain: ActivePromptChain | undefined;
   private cancelPendingPrompt: (() => void) | undefined;
   private stopBackgroundWait: (() => void) | undefined;
   private currentAttempt:
@@ -429,6 +475,143 @@ export class ThreadRuntime {
     }
   }
 
+  private assertSteerable(expectedTurnId: string): { turn: LiveTurn; chain: ActivePromptChain } {
+    const turn = this.currentTurn;
+    const chain = this.activePromptChain;
+    if (!turn || turn.finished || turn.explicitlyInterrupted || this.externalWriteConflict || !chain || chain.turn !== turn) {
+      throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前没有运行中的回合`, {
+        accepted: false,
+        reason: "no_active_turn",
+      });
+    }
+    if (turn.id !== expectedTurnId) {
+      throw new RpcError(ErrorCode.invalidParams, `active turn is ${turn.id}, not ${expectedTurnId}`, {
+        accepted: false,
+        reason: "turn_id_mismatch",
+        activeTurnId: turn.id,
+      });
+    }
+    if ([...this.pendingApprovals.values()].some((entry) => entry.turn === turn)) {
+      throw new RpcError(
+        ErrorCode.invalidParams,
+        "当前回合正在等待权限审批或提问回复，请先处理审批或中断后再引导。",
+        { accepted: false, reason: "waiting_on_approval" },
+      );
+    }
+    if (chain.client.isClosed || chain.settledSeq >= chain.latestSeq) {
+      throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前回合正在收尾，请等待完成后再发送。`, {
+        accepted: false,
+        reason: "no_active_turn",
+      });
+    }
+    return { turn, chain };
+  }
+
+  /**
+   * 运行中引导：通过 ACP 并发 `session/prompt` 将补充输入注入当前活跃回合的下一步边界，
+   * 等待上游完成旧 prompt 交接（或立即拒绝）后再返回，确保挂起审批或不支持场景下不破坏原回合。
+   */
+  async steerTurn(req: TurnSteerRequest): Promise<{ turnId: string }> {
+    const initial = this.assertSteerable(req.expectedTurnId);
+    const { blocks, preview } = await toAcpPromptBlocks(req.input);
+
+    const runSteer = async (): Promise<{ turnId: string }> => {
+      const { turn, chain } = this.assertSteerable(req.expectedTurnId);
+      const prevSeq = chain.latestSeq;
+      const prevPromise = chain.latestPromise;
+      const nextSeq = prevSeq + 1;
+
+      // 在发包前先登记预期引导文本，防止 500ms 外部并发写轮询在交接窗口内误报冲突；若上游拒绝再回滚。
+      const baseline = this.externalWriteBaseline;
+      let pushedBaseline = false;
+      if (baseline) {
+        baseline.expectedSteerPrompts ??= [];
+        baseline.expectedSteerPrompts.push(preview);
+        pushedBaseline = true;
+      }
+
+      let resolveHandoff!: (accepted: boolean) => void;
+      const handoffPromise = new Promise<boolean>((resolve) => {
+        resolveHandoff = resolve;
+      });
+      chain.pendingHandoff = handoffPromise;
+
+      const rollbackBaseline = () => {
+        if (pushedBaseline && baseline?.expectedSteerPrompts) {
+          baseline.expectedSteerPrompts.pop();
+        }
+      };
+
+      let nextPromise: Promise<AcpPromptResult>;
+      try {
+        nextPromise = chain.client.sessionPromptSteer(this.threadId, blocks, chain.promptAbort.signal);
+      } catch (error) {
+        rollbackBaseline();
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw normalizeSteerUpstreamError(error);
+      }
+      // 防止 nextPromise 在交接前拒绝或后续被接管前触发未处理 rejection。
+      void nextPromise.catch(() => {});
+
+      const graceMs = this.host.steerAckGraceMs ?? DEFAULT_STEER_ACK_GRACE_MS;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      type SteerOutcome =
+        | { kind: "prev_fulfilled" }
+        | { kind: "next_fulfilled" }
+        | { kind: "next_rejected"; error: unknown }
+        | { kind: "grace_elapsed" };
+
+      const prevFulfilled: Promise<SteerOutcome> = prevPromise.then(
+        () => ({ kind: "prev_fulfilled" as const }),
+        // 前一条 prompt 异常（如连接断开）不算引导被接受，交由 nextPromise 的拒绝分支决策。
+        () => new Promise<SteerOutcome>(() => {}),
+      );
+      const nextSettled: Promise<SteerOutcome> = nextPromise.then(
+        () => ({ kind: "next_fulfilled" as const }),
+        (error: unknown) => ({ kind: "next_rejected" as const, error }),
+      );
+      const graceElapsed: Promise<SteerOutcome> = new Promise<SteerOutcome>((resolve) => {
+        graceTimer = setTimeout(() => resolve({ kind: "grace_elapsed" }), Math.max(0, graceMs));
+        graceTimer.unref?.();
+      });
+
+      let outcome: SteerOutcome;
+      try {
+        outcome = await Promise.race([prevFulfilled, nextSettled, graceElapsed]);
+      } finally {
+        if (graceTimer !== undefined) clearTimeout(graceTimer);
+      }
+
+      if (outcome.kind === "next_rejected") {
+        rollbackBaseline();
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw normalizeSteerUpstreamError(outcome.error);
+      }
+
+      chain.latestSeq = nextSeq;
+      chain.latestPromise = nextPromise;
+      chain.steeredCount += 1;
+      if (preview) chain.lastSteeredPrompt = preview;
+      if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+      resolveHandoff(true);
+
+      turn.appendUserMessage(req.clientUserMessageId, req.input);
+      this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
+      this.host.onTurnPersisted?.(this.threadId, {
+        ...(preview ? { preview } : {}),
+        updatedAt: this.updatedAt,
+      });
+      return { turnId: turn.id };
+    };
+
+    const previousTail = initial.chain.steerTail;
+    const resultPromise = previousTail.then(runSteer, runSteer);
+    initial.chain.steerTail = resultPromise.then(() => undefined, () => undefined);
+    return resultPromise;
+  }
+
   interrupt(turnId?: string): Record<string, never> {
     const active = this.currentTurn;
     if (!active || active.finished) return {};
@@ -450,6 +633,7 @@ export class ThreadRuntime {
     this.turnGeneration += 1;
     this.stopBackgroundWait?.();
     this.stopBackgroundWait = undefined;
+    this.activePromptChain = undefined;
     this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
@@ -508,6 +692,8 @@ export class ThreadRuntime {
   ): Promise<void> {
     let finishedTurn: Turn | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
+    let steeredCount = 0;
+    let lastSteeredPrompt: string | undefined;
     try {
       let res: AcpPromptResult | undefined;
       // 中断可能发生在读取初始转写时，此时无需再发送 prompt。
@@ -529,7 +715,45 @@ export class ThreadRuntime {
             // 取消帧写入失败时仍由同一个期限结束等待，保留中断或外部冲突的原始原因。
           }
         };
-        res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        const initialPrompt = client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        void initialPrompt.catch(() => {});
+        const chain: ActivePromptChain = {
+          turn,
+          client,
+          promptAbort,
+          latestSeq: 1,
+          settledSeq: 0,
+          latestPromise: initialPrompt,
+          steerTail: Promise.resolve(),
+          steeredCount: 0,
+        };
+        this.activePromptChain = chain;
+        let lastObservedUsage: AcpPromptUsage | undefined;
+        try {
+          while (true) {
+            const awaitedSeq = chain.latestSeq;
+            const awaitedPromise = chain.latestPromise;
+            const currentRes = await awaitedPromise;
+            chain.settledSeq = Math.max(chain.settledSeq, awaitedSeq);
+            if (currentRes?.usage) lastObservedUsage = currentRes.usage;
+            if (chain.pendingHandoff) {
+              await chain.pendingHandoff;
+            }
+            if (chain.latestSeq !== awaitedSeq) {
+              continue;
+            }
+            res = currentRes?.usage || !lastObservedUsage
+              ? currentRes
+              : { ...currentRes, usage: lastObservedUsage };
+            break;
+          }
+        } finally {
+          steeredCount = chain.steeredCount;
+          lastSteeredPrompt = chain.lastSteeredPrompt;
+          if (this.activePromptChain === chain) {
+            this.activePromptChain = undefined;
+          }
+        }
         this.persisted = true;
         // coordinator prompt 返回后 worker 可能仍在跑；结算前继续跟踪花名册与子工具。
         if (res.stopReason !== "cancelled" && !turn.explicitlyInterrupted && !this.externalWriteConflict) {
@@ -569,11 +793,12 @@ export class ThreadRuntime {
       this.host.releaseClient?.(client, this.appDataDirName);
       // close() 已结算的回合不再写入转写水位和回合终态。
       if (!finishedTurn) return;
-      if (finishedTurn.status === "completed") this.historyNativeCount++;
+      if (finishedTurn.status === "completed") this.historyNativeCount += 1 + steeredCount;
       const isCurrentTurn = this.currentTurn === turn;
       const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
       const savedBaseline = isCurrentTurn ? this.externalWriteBaseline : undefined;
       const completedAtMs = Date.now();
+      const watermarkPromptText = lastSteeredPrompt ?? attemptMeta.promptText;
       const attemptStatus: "completed" | "failed" | "interrupted" =
         finishedTurn?.status === "failed"
           ? "failed"
@@ -594,7 +819,7 @@ export class ThreadRuntime {
             mtimeMs: initialSnapshot?.mtimeMs ?? 0,
             lastUserStepIndex: null,
             lastStepIndex: initialSnapshot?.lastStepIndex ?? null,
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
             provisional: true,
             beforeLastUserStepIndex,
           });
@@ -603,6 +828,7 @@ export class ThreadRuntime {
         this.externalWriteBaseline = undefined;
         this.externalWriteCheckInFlight = undefined;
         this.externalWriteConflict = undefined;
+        this.activePromptChain = undefined;
         this.cancelPendingPrompt = undefined;
         this.currentTurn = undefined;
         this.currentAttempt = undefined;
@@ -623,10 +849,11 @@ export class ThreadRuntime {
       if (
         attemptPersisted === true
         && afterSnapshot !== undefined
-        && afterSnapshot.userInputs.length === beforeCount + 1
+        && afterSnapshot.userInputs.length >= beforeCount + 1
+        && afterSnapshot.userInputs.length <= beforeCount + 1 + steeredCount
         && afterSnapshot.userInputStepIndices
       ) {
-        const idx = afterSnapshot.userInputStepIndices[afterSnapshot.userInputStepIndices.length - 1];
+        const idx = afterSnapshot.userInputStepIndices[beforeCount];
         if (typeof idx === "number") {
           nativeUserStepIndex = idx;
         }
@@ -654,7 +881,7 @@ export class ThreadRuntime {
             lastUserStepIndex,
             lastStepIndex: afterSnapshot.lastStepIndex ?? null,
             ...(attemptPersisted !== undefined ? { persistedAtSettlement: attemptPersisted } : {}),
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
           };
         } else {
           settledWatermark = {
@@ -665,7 +892,7 @@ export class ThreadRuntime {
             lastUserStepIndex: null,
             lastStepIndex: null,
             persistedAtSettlement: false,
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
           };
         }
         this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
@@ -911,6 +1138,9 @@ export class ThreadRuntime {
         approvalBaseline = {
           userInputCount: this.externalWriteBaseline.userInputCount,
           expectedPromptText: this.externalWriteBaseline.expectedPromptText,
+          ...(this.externalWriteBaseline.expectedSteerPrompts?.length
+            ? { expectedSteerPrompts: [...this.externalWriteBaseline.expectedSteerPrompts] }
+            : {}),
           hasTranscript: this.externalWriteBaseline.hasTranscript || preInspection.kind === "present",
           ...(this.externalWriteBaseline.initialReadFailed ? { initialReadFailed: true } : {}),
           ...(preInspection.kind === "present"
