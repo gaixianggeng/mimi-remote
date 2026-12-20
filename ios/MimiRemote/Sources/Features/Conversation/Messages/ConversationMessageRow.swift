@@ -243,7 +243,7 @@ struct MessageRow: View, Equatable {
                     (
                         Text(statusText)
                             .foregroundStyle(statusForeground)
-                        + Text(" · ")
+                        + Text(verbatim: " · ")
                             .foregroundStyle(resolvedTimestampForeground)
                         + Text(timestampText)
                             .monospacedDigit()
