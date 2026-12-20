@@ -18,7 +18,7 @@ JOBS = {
     "build-and-test", "Darwin Go / test", "app-store-release", "Tailcat integration (Linux)",
     "verify", "verify-windows", "PR Gate",
 }
-PLATFORMS = {"macos-26", "ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+PLATFORMS = {"macos-26", "xcode-27", "ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
 
 
 def get(path):
