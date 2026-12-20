@@ -949,14 +949,18 @@ extension SessionStore {
             orderedPages[0] = Self.trimmingTurnsOlderThan(anchorTurnID, in: orderedPages[0])
         }
 
-        var mergedHistory: [CodexHistoryMessage] = []
         var authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
         var turnLifecycleByID: [TurnID: ConversationTurnLifecycle] = [:]
         var continuationByTurnID: [TurnID: HistoryTurnItemsContinuation] = [:]
         var continuationTurnOrder: [TurnID] = []
+        var summaryMessagesByTurnID: [TurnID: [CodexHistoryMessage]] = [:]
 
         for page in orderedPages {
-            mergedHistory.append(contentsOf: page.messages)
+            for message in page.messages {
+                if let turnID = message.turnID, !turnID.isEmpty {
+                    summaryMessagesByTurnID[turnID, default: []].append(message)
+                }
+            }
             for (turnID, itemIDs) in page.authoritativeCompletedTurnItems {
                 authoritativeCompletedTurnItems[turnID] = itemIDs
             }
@@ -977,6 +981,7 @@ extension SessionStore {
         var itemsRateLimitBackoff: UInt64?
         var hasRetryableItemError = false
         let maxItemPages = max(1, externalLiveSyncState.configuration.maxItemContinuationPagesPerTurn)
+        var hydratedMessagesByTurnID: [TurnID: [CodexHistoryMessage]] = [:]
 
         // Codex 的 turns/list(itemsView:summary) 只返回摘要；对每个需要补齐工具项的轮次，
         // 沿 `itemsPage.continuation` 有界分页拉齐超过 50 项的剩余工具步骤（续页受网关 continuation 放行）。
@@ -984,6 +989,7 @@ extension SessionStore {
             guard let initialContinuation = continuationByTurnID[turnID] else { continue }
             var nextContinuation: HistoryTurnItemsContinuation? = initialContinuation
             var seenItemCursors: Set<String> = []
+            var accumulatedMessages: [CodexHistoryMessage] = []
             var accumulatedItemIDs: Set<AgentItemID> = []
             var pagesFetched = 0
             var exhaustedAllPages = false
@@ -1008,7 +1014,7 @@ extension SessionStore {
                         expectedGeneration: expectedGeneration
                     )
                     pagesFetched += 1
-                    mergedHistory.append(contentsOf: itemsPage.messages)
+                    accumulatedMessages.append(contentsOf: itemsPage.messages)
                     accumulatedItemIDs.formUnion(itemsPage.itemIDs)
                     if let following = itemsPage.continuation {
                         nextContinuation = following
@@ -1029,10 +1035,26 @@ extension SessionStore {
                 }
             }
 
+            let isTerminalTurn = Self.isTerminalHydrationTurn(
+                turnID: turnID,
+                continuation: initialContinuation,
+                turnLifecycleByID: turnLifecycleByID,
+                summaryMessages: summaryMessagesByTurnID[turnID] ?? []
+            )
+            // 已结束轮次只有完整拉完所有 items/list 分页后才替换摘要，避免半截过程页与无序号 summary 最终答复错位混排；
+            // 进行中轮次保持逐页展示已拉到的最新过程。
+            if !accumulatedMessages.isEmpty, exhaustedAllPages || !isTerminalTurn {
+                hydratedMessagesByTurnID[turnID] = accumulatedMessages
+            }
             if exhaustedAllPages, turnLifecycleByID[turnID]?.isTerminal == true {
                 authoritativeCompletedTurnItems[turnID] = accumulatedItemIDs
             }
         }
+
+        let mergedHistory = Self.assemblingExternalLiveTurnHistory(
+            orderedPages: orderedPages,
+            hydratedMessagesByTurnID: hydratedMessagesByTurnID
+        )
 
         ingestHistoryContext(latestPage.context, fallbackSessionID: sessionID)
         let didMutate = conversationStore.mergeExternalLiveTurnSnapshot(
@@ -1052,6 +1074,124 @@ extension SessionStore {
             hasRetryableItemError: hasRetryableItemError,
             itemsRateLimitBackoffNanoseconds: itemsRateLimitBackoff
         )
+    }
+
+    private static func isTerminalHydrationTurn(
+        turnID: TurnID,
+        continuation: HistoryTurnItemsContinuation,
+        turnLifecycleByID: [TurnID: ConversationTurnLifecycle],
+        summaryMessages: [CodexHistoryMessage]
+    ) -> Bool {
+        if let lifecycle = turnLifecycleByID[turnID], lifecycle != .unknown {
+            return lifecycle.isTerminal
+        }
+        if let raw = continuation.turn["status"]?.stringValue
+            ?? continuation.turn["status"]?.objectValue?["type"]?.stringValue
+            ?? continuation.turn["status"]?.objectValue?["status"]?.stringValue {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "active", "running", "inprogress", "in_progress", "waiting_for_approval", "waiting_for_input":
+                return false
+            case "completed", "complete", "succeeded", "success",
+                 "failed", "failure", "systemerror", "system_error",
+                 "interrupted", "cancelled", "canceled", "aborted":
+                return true
+            default:
+                break
+            }
+        }
+        return summaryMessages.contains {
+            $0.turnLifecycle?.isTerminal == true
+                || ($0.role == "assistant" && $0.kind == .message && $0.sendStatus != .sending)
+        }
+    }
+
+    /// 将 turns/list 摘要页与 thread/items/list 规范分页按轮次原位组装：
+    /// 已有完整/进行中规范 Item 的轮次直接以规范 Item 为主，只保留未被覆盖的用户占位或轮次级错误，
+    /// 避免把无序 summary 最终答复拼在中间汇报与工具过程之前。
+    private static func assemblingExternalLiveTurnHistory(
+        orderedPages: [HistoryMessagesPage],
+        hydratedMessagesByTurnID: [TurnID: [CodexHistoryMessage]]
+    ) -> [CodexHistoryMessage] {
+        var result: [CodexHistoryMessage] = []
+        var emittedHydratedTurns: Set<TurnID> = []
+
+        func appendHydratedTurn(
+            _ turnID: TurnID,
+            hydrated: [CodexHistoryMessage],
+            summaryMessages: [CodexHistoryMessage]
+        ) {
+            let coveredItemIDs = Set(hydrated.compactMap(\.itemID).filter { !$0.isEmpty })
+            let coveredClientMessageIDs = Set(hydrated.compactMap(\.clientMessageID).filter { !$0.isEmpty })
+            let coveredAssistantSignatures: Set<String> = Set(hydrated.compactMap { message in
+                guard message.role == "assistant" else { return nil }
+                let normalized = AssistantTextNormalizer.normalizedAssistantTextForDedup(message.content)
+                guard !normalized.isEmpty else { return nil }
+                return "\(message.kind.rawValue):\(normalized)"
+            })
+
+            var leadingSummary: [CodexHistoryMessage] = []
+            var trailingSummary: [CodexHistoryMessage] = []
+            for message in summaryMessages {
+                if let itemID = message.itemID, !itemID.isEmpty, coveredItemIDs.contains(itemID) {
+                    continue
+                }
+                if message.role == "user",
+                   let clientID = message.clientMessageID, !clientID.isEmpty,
+                   coveredClientMessageIDs.contains(clientID) {
+                    continue
+                }
+                if message.role == "assistant" {
+                    let normalized = AssistantTextNormalizer.normalizedAssistantTextForDedup(message.content)
+                    if !normalized.isEmpty,
+                       coveredAssistantSignatures.contains("\(message.kind.rawValue):\(normalized)") {
+                        continue
+                    }
+                }
+                if message.role == "user" {
+                    leadingSummary.append(message)
+                } else {
+                    trailingSummary.append(message)
+                }
+            }
+            result.append(contentsOf: leadingSummary)
+            result.append(contentsOf: hydrated)
+            result.append(contentsOf: trailingSummary)
+        }
+
+        for page in orderedPages {
+            let summaryByTurnInPage = Dictionary(grouping: page.messages) { $0.turnID ?? "" }
+            for message in page.messages {
+                guard let turnID = message.turnID, !turnID.isEmpty else {
+                    result.append(message)
+                    continue
+                }
+                guard let hydrated = hydratedMessagesByTurnID[turnID] else {
+                    result.append(message)
+                    continue
+                }
+                guard emittedHydratedTurns.insert(turnID).inserted else {
+                    continue
+                }
+                appendHydratedTurn(
+                    turnID,
+                    hydrated: hydrated,
+                    summaryMessages: summaryByTurnInPage[turnID] ?? []
+                )
+            }
+            for continuation in page.itemContinuations {
+                let turnID = continuation.turnID
+                guard let hydrated = hydratedMessagesByTurnID[turnID],
+                      emittedHydratedTurns.insert(turnID).inserted else {
+                    continue
+                }
+                appendHydratedTurn(
+                    turnID,
+                    hydrated: hydrated,
+                    summaryMessages: summaryByTurnInPage[turnID] ?? []
+                )
+            }
+        }
+        return result
     }
 
     func nextAllowedAutoSyncDelayNanoseconds(

@@ -1478,6 +1478,325 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         XCTAssertNil(store.errorMessage)
     }
 
+    @MainActor
+    func testExternalLiveSyncKeepsFinalAnswerAfterCommentaryAndToolsWhenSummaryAndItemsOverlap() async throws {
+        let (store, mock, project) = makeRichMockTestStore()
+        let currentNow = Date(timeIntervalSince1970: 30_000)
+        store.externalLiveSyncState.nowProvider = { currentNow }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+
+        var held = makeSession(
+            id: "codex-summary-overlap",
+            projectID: project.id,
+            title: "Codex Summary Overlap",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        held.writerHeldElsewhere = true
+        held.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:10:30000",
+            lastSyncReason: .ownership
+        )
+        store.upsert(held)
+        store.setSelectedSessionID(held.id)
+
+        let turnID = "turn-summary-overlap"
+        let continuation = HistoryTurnItemsContinuation(
+            turnID: turnID,
+            turn: ["id": .string(turnID), "status": .string("completed")],
+            turnIndex: 0,
+            itemOffset: 0,
+            cursor: nil,
+            pageLimit: 50,
+            threadIsActive: false,
+            isLatestTurn: true,
+            hasVisibleUserMessageBefore: false
+        )
+        let summaryUser = CodexHistoryMessage(
+            id: "appserver:\(turnID):u1",
+            role: "user",
+            content: "检查退出状态",
+            createdAt: Date(timeIntervalSince1970: 30_010),
+            turnID: turnID,
+            itemID: "u1",
+            turnLifecycle: .completed,
+            isTimestampFallback: true
+        )
+        let summaryFinal = CodexHistoryMessage(
+            id: "appserver:\(turnID):f1",
+            role: "assistant",
+            kind: .message,
+            content: "最终结论：已定位问题",
+            createdAt: Date(timeIntervalSince1970: 30_040),
+            turnID: turnID,
+            itemID: "f1",
+            turnLifecycle: .completed,
+            isTimestampFallback: false
+        )
+        let canonicalItems: [CodexHistoryMessage] = [
+            CodexHistoryMessage(
+                id: "appserver:\(turnID):u1",
+                role: "user",
+                content: "检查退出状态",
+                createdAt: Date(timeIntervalSince1970: 30_010),
+                turnID: turnID,
+                itemID: "u1",
+                timelineOrdinal: 0,
+                turnLifecycle: .completed,
+                isTimestampFallback: false
+            ),
+            CodexHistoryMessage(
+                id: "appserver:\(turnID):c1",
+                role: "assistant",
+                kind: .commentary,
+                content: "我先检查状态判断",
+                createdAt: Date(timeIntervalSince1970: 30_020),
+                turnID: turnID,
+                itemID: "c1",
+                timelineOrdinal: 1,
+                turnLifecycle: .completed,
+                isTimestampFallback: false
+            ),
+            CodexHistoryMessage(
+                id: "appserver:\(turnID):t1",
+                role: "system",
+                kind: .commandSummary,
+                content: "检查日志",
+                activityPayload: ConversationActivityPayload(
+                    category: .runCommand,
+                    displayTitle: "检查日志",
+                    status: "failed"
+                ),
+                createdAt: Date(timeIntervalSince1970: 30_025),
+                turnID: turnID,
+                itemID: "t1",
+                timelineOrdinal: 2,
+                turnLifecycle: .completed,
+                isTimestampFallback: false
+            ),
+            CodexHistoryMessage(
+                id: "appserver:\(turnID):c2",
+                role: "assistant",
+                kind: .commentary,
+                content: "查到了：最多等 8 秒",
+                createdAt: Date(timeIntervalSince1970: 30_030),
+                turnID: turnID,
+                itemID: "c2",
+                timelineOrdinal: 3,
+                turnLifecycle: .completed,
+                isTimestampFallback: false
+            ),
+            CodexHistoryMessage(
+                id: "appserver:\(turnID):f1",
+                role: "assistant",
+                kind: .message,
+                content: "最终结论：已定位问题",
+                createdAt: Date(timeIntervalSince1970: 30_040),
+                turnID: turnID,
+                itemID: "f1",
+                timelineOrdinal: 4,
+                turnLifecycle: .completed,
+                isTimestampFallback: false
+            ),
+        ]
+
+        mock.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [summaryUser, summaryFinal],
+                itemContinuations: [continuation],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .completed)]
+            )
+        }
+        mock.historyTurnItemsHandler = { _, _ in
+            HistoryTurnItemsPage(
+                messages: canonicalItems,
+                itemIDs: Set(canonicalItems.compactMap(\.itemID)),
+                continuation: nil
+            )
+        }
+
+        var released = held
+        released.writerHeldElsewhere = false
+        released.externalSyncState = ExternalSessionSyncState(
+            activity: .idle,
+            transcriptRevision: "v1:20:30040",
+            lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(released)
+
+        try await waitUntil {
+            store.conversationStore.messages(for: held.id).count == canonicalItems.count
+        }
+        let messages = store.conversationStore.messages(for: held.id)
+        XCTAssertEqual(
+            messages.map(\.itemID),
+            ["u1", "c1", "t1", "c2", "f1"],
+            "最终答复必须留在中间汇报与工具过程之后，不能被 summary 锁在前面"
+        )
+        XCTAssertEqual(messages.last?.timelineOrdinal, 4)
+        XCTAssertEqual(messages.first?.isTimestampFallback, false)
+    }
+
+    @MainActor
+    func testExternalLiveSyncDefersPartialItemsForCompletedTurnUntilAllPagesArrive() async throws {
+        let (store, mock, project) = makeRichMockTestStore()
+        var currentNow = Date(timeIntervalSince1970: 40_000)
+        store.externalLiveSyncState.nowProvider = { currentNow }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+
+        var held = makeSession(
+            id: "codex-completed-partial-items",
+            projectID: project.id,
+            title: "Codex Completed Partial Items",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        held.writerHeldElsewhere = true
+        held.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:10:40000",
+            lastSyncReason: .ownership
+        )
+        store.upsert(held)
+        store.setSelectedSessionID(held.id)
+
+        let turnID = "turn-completed-partial"
+        let baseContinuation = HistoryTurnItemsContinuation(
+            turnID: turnID,
+            turn: ["id": .string(turnID), "status": .string("completed")],
+            turnIndex: 0,
+            itemOffset: 0,
+            cursor: nil,
+            pageLimit: 50,
+            threadIsActive: false,
+            isLatestTurn: true,
+            hasVisibleUserMessageBefore: false
+        )
+        let summaryUser = CodexHistoryMessage(
+            id: "appserver:\(turnID):u1",
+            role: "user",
+            content: "排查排序",
+            createdAt: Date(timeIntervalSince1970: 40_010),
+            turnID: turnID,
+            itemID: "u1",
+            turnLifecycle: .completed
+        )
+        let summaryFinal = CodexHistoryMessage(
+            id: "appserver:\(turnID):f1",
+            role: "assistant",
+            kind: .message,
+            content: "已完成排查",
+            createdAt: Date(timeIntervalSince1970: 40_040),
+            turnID: turnID,
+            itemID: "f1",
+            turnLifecycle: .completed
+        )
+        var failSecondPageOnce = true
+        mock.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [summaryUser, summaryFinal],
+                itemContinuations: [baseContinuation],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .completed)]
+            )
+        }
+        mock.historyTurnItemsHandler = { _, continuation in
+            switch continuation.cursor {
+            case nil:
+                let page1: [CodexHistoryMessage] = [
+                    CodexHistoryMessage(
+                        id: "appserver:\(turnID):u1",
+                        role: "user",
+                        content: "排查排序",
+                        createdAt: Date(timeIntervalSince1970: 40_010),
+                        turnID: turnID,
+                        itemID: "u1",
+                        timelineOrdinal: 0,
+                        turnLifecycle: .completed
+                    ),
+                    CodexHistoryMessage(
+                        id: "appserver:\(turnID):c1",
+                        role: "assistant",
+                        kind: .commentary,
+                        content: "先看第一页过程",
+                        createdAt: Date(timeIntervalSince1970: 40_020),
+                        turnID: turnID,
+                        itemID: "c1",
+                        timelineOrdinal: 1,
+                        turnLifecycle: .completed
+                    ),
+                ]
+                return HistoryTurnItemsPage(
+                    messages: page1,
+                    itemIDs: ["u1", "c1"],
+                    continuation: continuation.continuing(
+                        cursor: "page-2",
+                        loadedItemCount: page1.count,
+                        hasVisibleUserMessage: true
+                    )
+                )
+            case "page-2":
+                if failSecondPageOnce {
+                    failSecondPageOnce = false
+                    throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                        code: -32080,
+                        message: "items budget limited",
+                        data: .object([
+                            "reason": .string("history_budget_limited"),
+                            "retryAfterMs": .int(50),
+                        ])
+                    ))
+                }
+                let page2: [CodexHistoryMessage] = [
+                    CodexHistoryMessage(
+                        id: "appserver:\(turnID):f1",
+                        role: "assistant",
+                        kind: .message,
+                        content: "已完成排查",
+                        createdAt: Date(timeIntervalSince1970: 40_040),
+                        turnID: turnID,
+                        itemID: "f1",
+                        timelineOrdinal: 2,
+                        turnLifecycle: .completed
+                    ),
+                ]
+                return HistoryTurnItemsPage(
+                    messages: page2,
+                    itemIDs: ["f1"],
+                    continuation: nil
+                )
+            default:
+                XCTFail("Unexpected cursor: \(String(describing: continuation.cursor))")
+                return HistoryTurnItemsPage(messages: [], itemIDs: [], continuation: nil)
+            }
+        }
+
+        var completedUpdate = held
+        completedUpdate.externalSyncState = ExternalSessionSyncState(
+            activity: .idle,
+            transcriptRevision: "v1:20:40040",
+            lastSyncReason: .transcriptGrowth
+        )
+        store.applyLiveSessionIndexUpdate(completedUpdate)
+
+        try await waitUntil {
+            mock.requestedItemCursors == [nil, "page-2"]
+                && store.externalLiveSyncState.trackersBySessionID[held.id]?.inFlightTask == nil
+        }
+        XCTAssertEqual(
+            store.conversationStore.messages(for: held.id).map(\.itemID),
+            ["u1", "f1"],
+            "已完成轮次第二页失败时不能把半截过程页混到 summary 最终答复后面"
+        )
+
+        currentNow = currentNow.addingTimeInterval(1)
+        try await waitUntil {
+            store.conversationStore.messages(for: held.id).map(\.itemID) == ["u1", "c1", "f1"]
+        }
+    }
+
     // MARK: - Helpers
 
     private final class LatestTurnHandlerBox: @unchecked Sendable {
