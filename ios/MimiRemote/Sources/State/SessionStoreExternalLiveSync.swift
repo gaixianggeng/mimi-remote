@@ -521,8 +521,9 @@ extension SessionStore {
                 hostScope: hostScope,
                 expectedGeneration: generation
             )
-            if outcome.hasUnbridgedTurnGap {
-                // 跨轮缺口超出有界回补页数：绝不吞掉 revision 或合并断层尾轮，静默回退完整历史重载以重建连续时间线。
+            if outcome.hasUnbridgedTurnGap || (outcome.hasTruncatedTerminalTurnItems && !outcome.hasRetryableItemError) {
+                // 跨轮缺口超出有界回补页数，或已结束轮次的 items 分页达到单次增量页数上限：
+                // 绝不吞掉 revision 或永久停在 summary，静默回退完整历史重载以重建连续时间线并继续补齐剩余分页。
                 guard let session = sessionsByID[sessionID] else {
                     return
                 }
@@ -721,7 +722,9 @@ extension SessionStore {
                 expectedGeneration: nil
             )
             if let delay = outcome.itemsRateLimitBackoffNanoseconds { return .retry(delay) }
-            guard outcome.hasUnbridgedTurnGap || outcome.hasRetryableItemError else { return .complete }
+            guard outcome.hasUnbridgedTurnGap
+                || outcome.hasTruncatedTerminalTurnItems
+                || outcome.hasRetryableItemError else { return .complete }
         } catch CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable(_) {
             // 旧服务端没有分页接口，回退完整历史。
         } catch {
@@ -740,6 +743,7 @@ extension SessionStore {
         let didMutate: Bool
         let latestTurnID: TurnID?
         let hasUnbridgedTurnGap: Bool
+        let hasTruncatedTerminalTurnItems: Bool
         let hasRetryableItemError: Bool
         let itemsRateLimitBackoffNanoseconds: UInt64?
     }
@@ -881,6 +885,7 @@ extension SessionStore {
                 didMutate: false,
                 latestTurnID: nil,
                 hasUnbridgedTurnGap: false,
+                hasTruncatedTerminalTurnItems: false,
                 hasRetryableItemError: false,
                 itemsRateLimitBackoffNanoseconds: nil
             )
@@ -934,6 +939,7 @@ extension SessionStore {
                 didMutate: false,
                 latestTurnID: latestTurnID,
                 hasUnbridgedTurnGap: true,
+                hasTruncatedTerminalTurnItems: false,
                 hasRetryableItemError: false,
                 itemsRateLimitBackoffNanoseconds: nil
             )
@@ -980,6 +986,7 @@ extension SessionStore {
 
         var itemsRateLimitBackoff: UInt64?
         var hasRetryableItemError = false
+        var hasTruncatedTerminalTurnItems = false
         let maxItemPages = max(1, externalLiveSyncState.configuration.maxItemContinuationPagesPerTurn)
         var hydratedMessagesByTurnID: [TurnID: [CodexHistoryMessage]] = [:]
 
@@ -993,6 +1000,7 @@ extension SessionStore {
             var accumulatedItemIDs: Set<AgentItemID> = []
             var pagesFetched = 0
             var exhaustedAllPages = false
+            var stoppedByError = false
 
             while let currentContinuation = nextContinuation {
                 guard pagesFetched < maxItemPages else {
@@ -1031,7 +1039,8 @@ extension SessionStore {
                             ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds
                         itemsRateLimitBackoff = max(itemsRateLimitBackoff ?? 0, delay)
                     }
-                    break hydrateTurnsLoop
+                    stoppedByError = true
+                    break
                 }
             }
 
@@ -1042,12 +1051,19 @@ extension SessionStore {
                 summaryMessages: summaryMessagesByTurnID[turnID] ?? []
             )
             // 已结束轮次只有完整拉完所有 items/list 分页后才替换摘要，避免半截过程页与无序号 summary 最终答复错位混排；
-            // 进行中轮次保持逐页展示已拉到的最新过程。
+            // 进行中轮次即使后续页报错或限流，也要先合并已成功拉取的页。
             if !accumulatedMessages.isEmpty, exhaustedAllPages || !isTerminalTurn {
                 hydratedMessagesByTurnID[turnID] = accumulatedMessages
             }
+            if isTerminalTurn, !exhaustedAllPages, !stoppedByError {
+                // 达到单次增量页数上限或提前止步导致终态轮次无法拉齐时，交由调用方回退完整历史重载继续补齐。
+                hasTruncatedTerminalTurnItems = true
+            }
             if exhaustedAllPages, turnLifecycleByID[turnID]?.isTerminal == true {
                 authoritativeCompletedTurnItems[turnID] = accumulatedItemIDs
+            }
+            if stoppedByError {
+                break hydrateTurnsLoop
             }
         }
 
@@ -1071,6 +1087,7 @@ extension SessionStore {
             didMutate: didMutate,
             latestTurnID: latestTurnID,
             hasUnbridgedTurnGap: false,
+            hasTruncatedTerminalTurnItems: hasTruncatedTerminalTurnItems,
             hasRetryableItemError: hasRetryableItemError,
             itemsRateLimitBackoffNanoseconds: itemsRateLimitBackoff
         )
