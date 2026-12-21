@@ -26,7 +26,8 @@ struct DebugAgyHTMLPreviewFixture: View {
                                  workspaceHostClientFactory: { client })
         let date = Date(timeIntervalSince1970: 1_785_005_400)
         let session = AgentSession(id: provider + "-preview", projectID: project.id, project: project.name, dir: project.path,
-                                   title: "山间专注", status: "history", source: provider, runtimeProvider: provider,
+                                   title: L10n.text("ui.debug_html_title"), status: "history",
+                                   source: provider, runtimeProvider: provider,
                                    resumeID: provider + "-preview", createdAt: date, updatedAt: date)
         store.projects = [project]
         store.sidebarProjects = [project]
@@ -34,24 +35,18 @@ struct DebugAgyHTMLPreviewFixture: View {
         store.selectedProjectID = project.id
         store.selectedSessionID = session.id
         if ProcessInfo.processInfo.arguments.contains("--debug-html-existing-draft") {
-            store.appendComposerDraftText("保留原草稿", to: .session(session.id))
+            store.appendComposerDraftText(L10n.text("ui.debug_html_draft"), to: .session(session.id))
         }
         let text: String
         switch provider {
         case "codex": text = DebugHTMLHistoryTransport.text
-        case "claude": text = """
-            两个版本都在 [山间专注](./timer.html) 里。
-
-            你可以试试方案 B，看看 15 分钟的快捷按钮是否顺手。
-            """
+        case "claude": text = L10n.text("ui.debug_html_claude")
         default: text = """
-        下面可以直接切换方案对比。
+        \(L10n.text("ui.debug_html_compare"))
 
         <agent-embed src="file://\(AgyHTMLFixtureProtocol.path)"></agent-embed>
 
-        ### 方案对比
-
-        普通 HTML 文件：\(AgyHTMLFixtureProtocol.ordinaryPath)
+        \(L10n.format("ui.debug_html_file", AgyHTMLFixtureProtocol.ordinaryPath))
         """
         }
         let notification = CodexAppServerNotification(method: "item/completed", params: .object([
@@ -71,7 +66,7 @@ struct DebugAgyHTMLPreviewFixture: View {
                     "threadId": .string(session.id), "turnId": .string("earlier-\(index)"),
                     "item": .object([
                         "type": .string("agentMessage"), "id": .string("answer-\(index)"),
-                        "text": .string("第 \(index) 轮 · 计时器的配色、字号和按钮都已经过调整。"),
+                        "text": .string(L10n.format("ui.debug_html_history", index)),
                         "phase": .string("final_answer")
                     ])
                 ]))

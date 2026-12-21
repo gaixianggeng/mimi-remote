@@ -243,7 +243,8 @@ struct HTMLPreviewView: View {
             guard isCurrent, isClosing else { return }
             if let metadata = session.metadata {
                 previews.save(HTMLLastView(version: version, title: title, thumbnail: thumbnail,
-                                           widgetState: metadata.state, scene: metadata.scene), for: request)
+                                           widgetState: metadata.state,
+                                           scene: metadata.variants.count > 1 ? metadata.scene : nil), for: request)
             }
             isClosing = false
             dismiss()
@@ -283,7 +284,7 @@ struct HTMLPreviewView: View {
                 notice = L10n.text("ui.file_preview_agy_styles_unavailable")
             } else if previous != nil, restore == nil {
                 notice = L10n.text("ui.html_version_changed")
-            } else if let restore, restore.widgetState == nil {
+            } else if let restore, !restore.canRestore {
                 notice = L10n.text("ui.html_reloaded")
             }
             page = AgyHTMLPreviewPage(
@@ -333,7 +334,6 @@ struct HTMLPreviewView: View {
             --border: \(cssColor(tokens.border));
             --card-border: var(--border);
         }
-        [data-variant][hidden] { display: none !important; }
         html { background-color: var(--background); color: var(--foreground); }
         """
     }
@@ -344,10 +344,6 @@ struct AgyHTMLPreviewSource {
     fileprivate static let localScheme = "mimi-agy-preview"
     fileprivate static let documentURL = URL(string: "\(localScheme)://artifact/preview.html")!
     fileprivate static let localScriptURL = URL(string: "\(localScheme)://artifact/tailwind.js")!
-    private static let tailwindReference = try! NSRegularExpression(
-        pattern: #"(<script\b(?:"[^"]*"|'[^']*'|[^"'<>])*?\ssrc\s*=\s*)(["'])\#(NSRegularExpression.escapedPattern(for: scriptURL.absoluteString))\2"#,
-        options: .caseInsensitive
-    )
     // The first tokens in the document set policy before any artifact content is parsed.
     // The content rule list also blocks network loads independently of these directives.
     private static let policy = [
@@ -361,58 +357,33 @@ struct AgyHTMLPreviewSource {
         "form-action 'none'"
     ].joined(separator: "; ")
 
-    let usesTailwind: Bool
-    private let html: String
-
-    var isFullPage: Bool {
-        html.range(of: #"<(?:!doctype\s+html|html)\b"#, options: [.caseInsensitive, .regularExpression]) != nil
-    }
+    private let markup: HTMLPreviewMarkup
+    var usesTailwind: Bool { markup.usesTailwind }
+    var isFullPage: Bool { markup.isFullPage }
 
     init(data: Data) throws {
         guard let source = String(data: data, encoding: .utf8) else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        let range = NSRange(source.startIndex..., in: source)
-        usesTailwind = Self.tailwindReference.firstMatch(in: source, range: range) != nil
-        html = Self.tailwindReference.stringByReplacingMatches(
-            in: source, range: range, withTemplate: "$1$2\(Self.localScriptURL.absoluteString)$2"
-        )
+        markup = HTMLPreviewMarkup(source)
     }
 
-    // Give a useful error for common missing dependencies. CSP and the content rules remain in force
-    // even when a dependency is constructed dynamically and cannot be detected here.
     func requireSupportedDependencies(artifact: HTMLArtifact) throws {
-        if usesTailwind && !artifact.allowsAgyStyles { throw HTMLPreviewFailure.dependency }
-        let patterns = [
-            #"<script\b[^>]*\ssrc\s*=\s*["']?(?!mimi-agy-preview://artifact/tailwind\.js["'])[^"'\s>]+"#,
-            #"<(?:img|audio|video|source)\b[^>]*\ssrc\s*=\s*["']?(?!data:)[^"'\s>]+"#,
-            #"<iframe\b"#,
-            #"<link\b[^>]*\srel\s*=\s*["']?stylesheet\b"#,
-            #"\b(?:import\s*(?:\(\s*)?|(?:import|export)\s+[^;'"]{1,256}\s+from\s*)["'][^"']+"#,
-            #"<(?:dash-[\w-]+|viz-calendar)\b"#,
-            #"\.add(?:ColorPicker|Toggle|Select)\s*\("#,
-            #"@import\s+(?:url\(|['"])"#,
-            #"\burl\(\s*["']?(?!data:|#)[^"'\s)]+"#
-        ]
-        if patterns.contains(where: { html.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }) {
+        if markup.unsupported || (usesTailwind && !artifact.allowsAgyStyles) {
             throw HTMLPreviewFailure.dependency
         }
     }
 
     func document(themeCSS: String, includeTailwind: Bool = true) -> Data {
-        // Offline agy pages keep their inline markup and the native missing-styles notice.
-        // Do not issue a script request that is already known to fail.
-        let content = usesTailwind && !includeTailwind ? html.replacingOccurrences(
-            of: #"<script\b[^>]*\ssrc\s*=\s*["']mimi-agy-preview://artifact/tailwind\.js["'][^>]*>[\s\S]*?</script\s*>"#,
-            with: "", options: [.regularExpression, .caseInsensitive]
-        ) : html
+        let content = markup.content(tailwindURL: includeTailwind ? Self.localScriptURL : nil)
         return Data("""
         <!doctype html>
         <meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(Self.policy)">
-        \(html.range(of: #"<meta\s+[^>]*name=["']?viewport"#, options: [.caseInsensitive, .regularExpression]) == nil
+        \(!markup.hasViewport
            ? #"<meta name="viewport" content="width=device-width, initial-scale=1">"# : "")
-        <style>\(themeCSS)</style>
+        <style>\(themeCSS)
+        [data-variant][hidden] { display: none !important; }</style>
         \(content)
         """.utf8)
     }

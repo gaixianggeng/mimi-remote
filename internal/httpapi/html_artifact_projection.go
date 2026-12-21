@@ -63,6 +63,7 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 		thread.runtimeID == appServerRuntimeCodexID && thread.cwd != "" && thread.scopeID != "" &&
 		!p.isClosed() && p.activeSinkGen() == gen
 	var grants []*htmlGrant
+	var projected []map[string]any
 	changed := forged
 	visit := func(turnID string, item map[string]any) {
 		if item["type"] != "agentMessage" {
@@ -75,6 +76,7 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 		itemID, _ := item["id"].(string)
 		accept := authorized && turnID != "" && itemID != "" && len(turnID) <= 256 && len(itemID) <= 256 &&
 			item["phase"] != "commentary"
+		before := len(grants)
 		updated := rewriteHTMLMarkers(content, func(path string, ordinal int) string {
 			if !accept || !validVisualizationPath(home, threadID, path) || len(grants) >= 32 || ordinal >= 12 {
 				return ""
@@ -99,6 +101,9 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 			item["text"] = updated
 			changed = true
 		}
+		if len(grants) > before {
+			projected = append(projected, item)
+		}
 	}
 	if history != nil {
 		result, _ := frame["result"].(map[string]any)
@@ -121,18 +126,39 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 		frame["mimiPresentation"] = map[string]any{"blocks": blocks}
 	}
 	updated, err := json.Marshal(frame)
-	if err != nil || (len(updated) > appServerGatewayHistoryResponseCapBytes && len(updated) > len(payload)) {
-		return payload, nil
+	if err == nil && len(updated) <= appServerGatewayHistoryResponseCapBytes {
+		if len(grants) == 0 {
+			return updated, nil
+		}
+		if finish := r.artifacts.reserve(conn, grants); finish != nil {
+			return updated, finish
+		}
 	}
-	if len(grants) == 0 {
-		return updated, nil
+	// A failed reservation or an oversized projection must never restore upstream
+	// paths or descriptors. Keep the prose and replace unbacked cards with text.
+	delete(frame, "mimiPresentation")
+	for _, item := range projected {
+		content, _ := item["text"].(string)
+		item["text"] = rewriteHTMLMarkers(content, nil)
 	}
-	finish := r.artifacts.reserve(conn, grants)
-	if finish == nil {
-		delete(frame, "mimiPresentation")
-		updated, _ = json.Marshal(frame)
+	// This is a JSON WebSocket frame. Avoid expanding ordinary <, > and & text
+	// past the history limit during the fallback round trip.
+	var fallback bytes.Buffer
+	encoder := json.NewEncoder(&fallback)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(frame); err == nil {
+		data := bytes.TrimSuffix(fallback.Bytes(), []byte{'\n'})
+		if history == nil || len(data) <= appServerGatewayHistoryResponseCapBytes {
+			return data, nil
+		}
 	}
-	return updated, finish
+	if history != nil {
+		id, _ := json.Marshal(frame["id"])
+		raw := json.RawMessage(id)
+		data, _ := gatewayPolicyErrorPayload(p.historyResponseTooLargeError(&raw, *history, fallback.Len()))
+		return data, nil
+	}
+	return []byte("{}"), nil
 }
 
 func visitHTMLHistory(result map[string]any, request appServerGatewayPendingHistoryRequest, visit func(string, map[string]any)) {
@@ -238,6 +264,9 @@ func rewriteHTMLMarkers(content string, block func(string, int) string) string {
 			continue
 		}
 		lines[index] = "[HTML]"
+		if block == nil {
+			continue
+		}
 		path, valid := visualizationMarkerPath(raw)
 		if !valid {
 			continue

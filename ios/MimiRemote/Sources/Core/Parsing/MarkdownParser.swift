@@ -132,10 +132,11 @@ enum ConversationMarkdownPresentation {
         ) != nil
     }
 
-    static func displayContent(from content: String) -> String {
+    static func displayContent(from content: String, preservingVisualizations: Bool = false) -> String {
         // Codex 桌面端会在最终回复末尾附加内部 Git 动作标记，并由自己的富文本层消费。
         // iOS 暂不执行这些动作，只在展示层移除受支持标记，避免泄露 cwd 等本机路径。
-        guard content.contains("::git-") || content.contains("\u{e200}") else {
+        guard content.contains("::git-") || content.contains("\u{e200}")
+                || (!preservingVisualizations && content.contains("<mimi-visualization ")) else {
             return content
         }
 
@@ -161,6 +162,15 @@ enum ConversationMarkdownPresentation {
 
             if activeFence != nil || isIndentedCodeLine(line) {
                 visibleLines.append(String(line))
+                continue
+            }
+
+            // A streaming paragraph may have no raw HTML block yet. Replace standalone
+            // markers before Markdown can fold them into adjacent prose.
+            if !preservingVisualizations, line.contains("<mimi-visualization "),
+               HTMLArtifactPresentation.visualizationID(in: String(line)) != nil {
+                visibleLines.append(L10n.text("ui.html_codex_title"))
+                removedDirective = true
                 continue
             }
 

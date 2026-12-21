@@ -22,8 +22,10 @@ struct HTMLFeedback: Identifiable {
             let value = control.value.formatted(.number.precision(.fractionLength(0...3)))
             parts.append("\(label) \(value)\(HTMLArtifact.cleanLabel(control.unit))")
         }
-        return L10n.format(image == nil ? "ui.html_text_citation" : "ui.html_image_citation",
-                           parts.joined(separator: " · "))
+        let details = parts.joined(separator: " · ")
+        return image == nil
+            ? L10n.format("ui.html_text_citation", details)
+            : L10n.format("ui.html_image_citation", details)
     }
 }
 

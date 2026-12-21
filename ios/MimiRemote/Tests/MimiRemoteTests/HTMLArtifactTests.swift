@@ -1,6 +1,7 @@
 import Combine
 import XCTest
 import UIKit
+import WebKit
 @testable import MimiRemote
 
 @MainActor
@@ -55,6 +56,20 @@ final class HTMLArtifactTests: XCTestCase {
         let plan = presentation(text)
         XCTAssertEqual(plan.insertions[1], [.visualization(item, blockID: block)])
         XCTAssertEqual(plan.blocks.map(\.visibleCopyText), ["before", "after"])
+    }
+
+    func testMissingItemAndOverflowRenderOnlyReadablePlaceholders() {
+        let tag = "<mimi-visualization id=\"\(block)\"></mimi-visualization>"
+        let text = "Before\n\n\(tag)\nAfter\n\n~~~html\n\(tag)\n~~~"
+        let visible = ConversationMarkdownPresentation.displayContent(from: text)
+        XCTAssertEqual(visible, "Before\n\n\(L10n.text("ui.html_codex_title"))\nAfter\n\n~~~html\n\(tag)\n~~~")
+        XCTAssertEqual(ConversationMarkdownPresentation.displayContent(from: text, preservingVisualizations: true), text)
+        let fallback = HTMLArtifactPresentation(blocks: MarkdownParser.shared.parse(visible).blocks, references: [])
+        XCTAssertTrue(fallback.insertions.isEmpty)
+        XCTAssertTrue(fallback.blocks.last?.visibleCopyText.contains(tag) == true)
+        let many = presentation(Array(repeating: tag, count: 13).joined(separator: "\n\n"))
+        XCTAssertEqual(many.insertions.values.joined().count, 12)
+        XCTAssertEqual(many.blocks.map(\.visibleCopyText), [L10n.text("ui.html_codex_title")])
     }
 
     func testDisplayAndCopyRedactPrivateDirectivesButKeepCode() {
@@ -116,6 +131,115 @@ final class HTMLArtifactTests: XCTestCase {
         let partial = FileReadResponse(path: "/tmp/file.html", name: "file.html", contentType: "text/html", size: 2,
                                        contentBase64: Data([1]).base64EncodedString())
         XCTAssertThrowsError(try HTMLPreviewDocument(file: partial))
+    }
+
+    func testDependencyChecksRespectMarkupScriptAndStyleBoundaries() throws {
+        let artifact = HTMLArtifact.visualization(item, blockID: block)
+        let demo = """
+        <p>📄 import "x", export { y } from "page", url(photo), .addToggle()</p>
+        <!-- <iframe></iframe> <script src="\(AgyHTMLPreviewSource.scriptURL)"></script> -->
+        <textarea><img src="relative.png"></textarea>
+        <img alt="show src='sample' >" src="data:image/png;base64,AA==">
+        <style>/* url(placeholder.png) */.label::after {content: "url(text)"} .icon {fill:url(#svg)}</style>
+        <script type="module">
+          // import "no.js"
+          /* export {item} from "module" */
+          const caption = 'import "literal"';
+          const dataUrl = "data:image/png;base64,AA==";
+          const markup = `<img src="${dataUrl}">`;
+        </script>
+        <script type="application/json">{"sample":"demo.addSelect()"}</script>
+        """
+        let page = try AgyHTMLPreviewSource(data: Data(demo.utf8))
+        XCTAssertNoThrow(try page.requireSupportedDependencies(artifact: artifact))
+        XCTAssertFalse(page.usesTailwind)
+        XCTAssertTrue(String(decoding: page.document(themeCSS: ""), as: UTF8.self).contains(demo))
+        for failure in [#"<img alt=">" src="a.png">"#, "<iframe></iframe>", "<style>@import 'a.css';</style>",
+                        "<div style=\"background: url('local.jpg')\"></div>", "<script>import('lib')</script>",
+                        "<script type=module>export { line } from 'utils'</script>",
+                        "<script type=module>import 'library'</script>", "<script>tweak.addColorPicker()</script>"] {
+            let source = try AgyHTMLPreviewSource(data: Data((demo + failure).utf8))
+            XCTAssertThrowsError(try source.requireSupportedDependencies(artifact: artifact), failure)
+        }
+        let duplicate = try AgyHTMLPreviewSource(data: Data("""
+        <script src="\(AgyHTMLPreviewSource.scriptURL)" src="\(AgyHTMLPreviewSource.scriptURL)"></script>
+        """.utf8))
+        XCTAssertFalse(String(decoding: duplicate.document(themeCSS: "", includeTailwind: false),
+                              as: UTF8.self).contains("<script"))
+    }
+
+    func testFullPageCarouselAndCaptureSurviveRuntimeErrors() async throws {
+        let previous = HTMLLastView(version: "one", title: nil, thumbnail: nil, widgetState: nil, scene: 1)
+        XCTAssertTrue(previous.canRestore)
+        let view = try await loadPreview("""
+        <!doctype html><html><head><title>Two scenes</title>
+        <style>[data-variant] { display: grid; }</style></head>
+        <body><div class="viz-carousel">
+          <article data-variant="A">First</article>
+          <article data-variant="B"><button id="choice" aria-pressed="true">Second</button></article>
+        </div><script>
+          window.options = {size: 2};
+          new Tweak().addSlider(options, 'size', {min: 1, max: 3});
+          document.getElementById("choice").onclick = () => {
+            Promise.reject(new Error("nonfatal"));
+            throw new Error("button failed");
+          };
+        </script></body></html>
+        """, previous: previous)
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertTrue(session.ready)
+        XCTAssertEqual(session.metadata?.scene, 1)
+        let display = "Array.from(document.querySelectorAll('[data-variant]'), el => getComputedStyle(el).display)"
+        let initial = try await view.evaluateJavaScript(display)
+        XCTAssertEqual(initial as? [String], ["none", "grid"])
+        _ = try await view.evaluateJavaScript("document.getElementById('choice').click()")
+        await session.update("scene", index: 0)
+        let after = try await view.evaluateJavaScript(display)
+        XCTAssertEqual(after as? [String], ["grid", "none"])
+        await session.update("slider", index: 0, value: 3)
+        await session.update("capture")
+        XCTAssertTrue(session.ready)
+        XCTAssertEqual(session.metadata?.sceneLabel, "A")
+        XCTAssertEqual(session.metadata?.controls.first?.value, 3)
+        let image = try await session.snapshot()
+        XCTAssertGreaterThan(image.size.width, 0)
+        await session.update("save")
+        XCTAssertNotNil(session.metadata?.state)
+        _ = try await view.evaluateJavaScript("window.options.size = NaN")
+        await session.update("capture")
+        XCTAssertTrue(session.ready)
+        XCTAssertTrue(session.metadata?.controls.isEmpty == true)
+        XCTAssertNil(session.metadata?.selections)
+        await session.update("save")
+        XCTAssertNil(session.metadata?.state)
+        XCTAssertNil(session.failure)
+    }
+
+    func testBlankPageWithStartupFailureIsStillRejected() async throws {
+        let view = try await loadPreview("<body><script>throw new Error('failed setup')</script></body>")
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertEqual(session.failure, .rendering)
+        XCTAssertFalse(session.ready)
+    }
+
+    private func loadPreview(_ html: String, previous: HTMLLastView? = nil) async throws -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.addUserScript(HTMLPreviewBridge.script(restoring: previous, visualization: true))
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 480), configuration: configuration)
+        let source = try AgyHTMLPreviewSource(data: Data(html.utf8))
+        try source.requireSupportedDependencies(artifact: .visualization(item, blockID: block))
+        let finished = expectation(description: "HTML loaded")
+        let observer = PreviewLoadObserver(finished)
+        view.navigationDelegate = observer
+        view.loadHTMLString(String(decoding: source.document(themeCSS: ""), as: UTF8.self), baseURL: nil)
+        await fulfillment(of: [finished], timeout: 12)
+        withExtendedLifetime(observer) { view.navigationDelegate = nil }
+        return view
     }
 
     func testMetadataBoundsAndPrivateStateStayOutOfDraft() throws {
@@ -219,6 +343,29 @@ final class HTMLArtifactTests: XCTestCase {
         }
     }
 
+    func testUnobservedQuoteSurvivesInactiveEditorSavesUntilItsOwnSessionResumes() throws {
+        let store = makeStore()
+        let scope = ComposerDraftScopeKey.session("thread")
+        store.appendComposerDraftText("Keep", to: scope)
+        let old = store.composerDraft(for: scope)
+        let selection = store.currentSelectionLease()
+        let destination = try XCTUnwrap(store.quoteDestination(for: selection))
+        try ConversationQuote(selection: selection).append(to: store, destination: destination, text: "Note", image: attachment)
+        store.saveObservedComposerDraft(old, for: scope)
+        store.selectedSessionID = "another"
+        XCTAssertNil(store.takeUnobservedQuote(for: scope))
+        XCTAssertNil(store.takeUnobservedQuote(for: .session("another")))
+        store.saveObservedComposerDraft(old, for: .session("another"))
+        XCTAssertEqual(store.composerDraft(for: .session("another")), old)
+        store.selectedSessionID = "thread"
+        let restored = try XCTUnwrap(store.takeUnobservedQuote(for: scope))
+        XCTAssertEqual(restored.text, "Keep\n\nNote")
+        XCTAssertEqual(restored.attachments.count, 1)
+        XCTAssertNil(store.takeUnobservedQuote(for: scope))
+        store.saveObservedComposerDraft(old, for: scope)
+        XCTAssertEqual(store.composerDraft(for: scope), old)
+    }
+
     func testClearingTheCaptionCanAppendOnlyTheMarkedFrameAndPreserveDraftWhitespace() throws {
         let store = makeStore(runtime: "claude")
         let scope = ComposerDraftScopeKey.session("thread")
@@ -301,6 +448,19 @@ final class HTMLArtifactTests: XCTestCase {
     }
 }
 
+@MainActor
+private final class PreviewLoadObserver: NSObject, WKNavigationDelegate {
+    let finished: XCTestExpectation
+
+    init(_ finished: XCTestExpectation) {
+        self.finished = finished
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finished.fulfill()
+    }
+}
+
 final class CodexHTMLAccessTests: XCTestCase {
     private let item = HTMLArtifact.Item(turnID: "turn", itemID: "fixture-answer")!
     private let block = DebugHTMLHistoryTransport.blockID
@@ -362,6 +522,25 @@ final class CodexHTMLAccessTests: XCTestCase {
         await transport.close()
     }
 
+    func testBusyArtifactRetriesOnlyTheBoundRead() async throws {
+        let initial = HTMLResponseFixture.busyRequests
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HTMLResponseFixture.self]
+        let transport = DebugHTMLHistoryTransport()
+        let client = DebugHTMLHistoryTransport.makeClient(transport: transport, configuration: configuration,
+                                                          project: AgentProject(id: "project", name: "Demo", path: "/project"))
+        do {
+            _ = try await client.readHTMLVisualization(sessionID: "codex-preview", item: item, blockID: block)
+            XCTFail("A busy gateway cannot deliver content")
+        } catch {
+            XCTAssertEqual(error as? HTMLPreviewFailure, .unavailable)
+        }
+        // One cold lookup, followed by the two HTTP attempts without another history lookup.
+        XCTAssertEqual(transport.historyReads, 1)
+        XCTAssertEqual(HTMLResponseFixture.busyRequests - initial, 2)
+        await transport.close()
+    }
+
     func testReaderRejectsCorruptionAndUnsupportedStatusWithoutUsingThePageChannel() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [HTMLResponseFixture.self]
@@ -382,6 +561,10 @@ final class CodexHTMLAccessTests: XCTestCase {
 }
 
 private final class HTMLResponseFixture: URLProtocol {
+    private static let lock = NSLock()
+    private static var requests = 0
+    static var busyRequests: Int { lock.withLock { requests } }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -398,6 +581,9 @@ private final class HTMLResponseFixture: URLProtocol {
         var status = 200
         var body = data
         switch url.host {
+        case "agy-preview.invalid":
+            Self.lock.withLock { Self.requests += 1 }
+            status = 429
         case "missing.invalid": status = 404
         case "large.invalid": status = 413
         case "partial.invalid": body = data.dropLast()

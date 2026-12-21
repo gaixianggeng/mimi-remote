@@ -189,7 +189,14 @@ struct CodexHTMLReader {
         request.httpBody = try JSONEncoder().encode(["artifactId": access.artifactID])
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let (stream, response) = try await session.bytes(for: request, delegate: NoRedirects())
+        var (stream, response) = try await session.bytes(for: request, delegate: NoRedirects())
+        // A previous preview may still be releasing its slot. Retry only the same
+        // bound reference once. A busy gateway must not cause a history replay.
+        if let busy = response as? HTTPURLResponse, busy.url == url, busy.statusCode == 429 {
+            stream.task.cancel()
+            try await Task.sleep(for: .seconds(1))
+            (stream, response) = try await session.bytes(for: request, delegate: NoRedirects())
+        }
         guard let http = response as? HTTPURLResponse, http.url == url else { throw HTMLPreviewFailure.unavailable }
         if http.statusCode == 404 { return nil }
         if http.statusCode == 413 { throw HTMLPreviewFailure.tooLarge }
@@ -198,7 +205,7 @@ struct CodexHTMLReader {
             throw HTMLPreviewFailure.unavailable
         }
         guard http.expectedContentLength <= HTMLPreviewDocument.maximumSize else { throw HTMLPreviewFailure.tooLarge }
-        var data = Data()
+        var data = Data(capacity: Int(max(0, http.expectedContentLength)))
         for try await byte in stream {
             if data.count >= HTMLPreviewDocument.maximumSize { throw HTMLPreviewFailure.tooLarge }
             data.append(byte)

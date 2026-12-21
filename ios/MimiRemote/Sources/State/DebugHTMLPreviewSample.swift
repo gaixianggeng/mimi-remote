@@ -7,11 +7,11 @@ final class DebugHTMLHistoryTransport: CodexAppServerTransport {
     static let blockID = String(repeating: "c", count: 32)
     static let artifactID = String(repeating: "d", count: 32)
     static let text = """
-    两版都保留了山景。A 突出倒计时，B 可以直接切换时长。
+    \(L10n.text("ui.debug_html_intro"))
 
     <mimi-visualization id="\(blockID)"></mimi-visualization>
 
-    我更推荐 B。开会前只剩 15 分钟时，点一下就能切换。
+    \(L10n.text("ui.debug_html_recommendation"))
     """
     private let channel = AsyncStream<String>.makeStream()
     private(set) var historyReads = 0
@@ -59,8 +59,16 @@ final class DebugHTMLHistoryTransport: CodexAppServerTransport {
 }
 
 enum DebugHTMLPreviewSample {
+    // Keep translated strings in text and attributes, outside executable JavaScript.
+    private static func escaped(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
     static let timer = #"""
-    <title>山间专注</title>
+    <title>\#(escaped(L10n.text("ui.debug_html_title")))</title>
     <style>
       * { box-sizing: border-box }
       body { margin: 0; padding: clamp(16px, 5vw, 56px); background: #f8f6f1; color: #183c38; font: 16px system-ui }
@@ -80,7 +88,7 @@ enum DebugHTMLPreviewSample {
       p { color: #527069; line-height: 1.6 }
     </style>
     <main class="viz-carousel">
-      <section data-variant="专注计时器">
+      <section data-variant="\#(escaped(L10n.text("ui.debug_html_timer")))">
         <div class="face">
           <svg viewBox="0 0 600 185" aria-hidden="true">
             <circle cx="96" cy="105" r="41" fill="#ed955a"/>
@@ -89,14 +97,24 @@ enum DebugHTMLPreviewSample {
             <path d="M0 104 L82 146 L205 160 L318 174 L500 128 L600 95 V185 H0" fill="#51786f"/>
             <path d="M0 143 L29 140 L44 105 L59 147 L98 152 L110 130 L122 159 L315 180 L530 144 L550 113 L565 133 L600 126 V185 H0" fill="#214c45"/>
           </svg>
-          <div class="dial"><small>专注</small><strong id="time"></strong></div>
+          <div class="dial">
+            <small>\#(escaped(L10n.text("ui.debug_html_focus")))</small>
+            <strong id="time" data-size-label="\#(escaped(L10n.text("ui.debug_html_digit_size")))"></strong>
+          </div>
         </div>
-        <div role="group"><button id="a">方案 A</button><button id="b">方案 B</button></div>
-        <div role="group" id="durations"><button id="short">15 分钟</button><button id="normal">25 分钟</button></div>
-        <p id="hint"></p>
+        <div role="group">
+          <button id="a">\#(escaped(L10n.format("ui.debug_html_plan", "A")))</button>
+          <button id="b">\#(escaped(L10n.format("ui.debug_html_plan", "B")))</button>
+        </div>
+        <div role="group" id="durations">
+          <button id="short">\#(escaped(L10n.plural("ui.minutes_count", count: 15)))</button>
+          <button id="normal">\#(escaped(L10n.plural("ui.minutes_count", count: 25)))</button>
+        </div>
+        <p id="hint" data-a="\#(escaped(L10n.text("ui.debug_html_hint_a")))"
+           data-b="\#(escaped(L10n.text("ui.debug_html_hint_b")))"></p>
       </section>
-      <section data-variant="休息提醒" hidden>
-        <h2>起身走走</h2><p>休息 5 分钟，再回来继续。</p>
+      <section data-variant="\#(escaped(L10n.text("ui.debug_html_rest")))" hidden>
+        <h2>\#(escaped(L10n.text("ui.debug_html_stretch")))</h2><p>\#(escaped(L10n.text("ui.debug_html_break_hint")))</p>
       </section>
     </main>
     <script>
@@ -109,7 +127,8 @@ enum DebugHTMLPreviewSample {
         byId("short").setAttribute("aria-pressed", model.minutes === 15)
         byId("normal").setAttribute("aria-pressed", model.minutes === 25)
         byId("durations").style.display = model.plan === "B" ? "flex" : "none"
-        byId("hint").textContent = model.plan === "A" ? "把注意力留给眼前的一件事。" : "按下一场会议的时间，选一段适合的专注时长。"
+        const hint = byId("hint")
+        hint.textContent = model.plan === "A" ? hint.dataset.a : hint.dataset.b
         window.openai?.setWidgetState(model)
       }
       byId("a").onclick = () => { model.plan = "A"; render() }
@@ -120,7 +139,7 @@ enum DebugHTMLPreviewSample {
       if (window.Tweak) {
         const style = {size: 42}
         new Tweak({container: byId("time"), onChange: () => byId("time").style.fontSize = style.size + "px"})
-          .addSlider(style, "size", {min: 28, max: 48, step: 1, label: "数字字号", unit: "px"})
+          .addSlider(style, "size", {min: 28, max: 48, step: 1, label: byId("time").dataset.sizeLabel, unit: "px"})
       }
     </script>
     """#

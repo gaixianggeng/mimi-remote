@@ -191,9 +191,15 @@ struct ConversationMessageContent: View {
             fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
+        let allowsHTML = htmlContext != nil && isAssistantDocument && message.sendStatus == .confirmed
+            && htmlProvider != nil && htmlProvider != .deepseek
+        let codexItem = allowsHTML && htmlProvider == .codex
+            ? HTMLArtifact.Item(turnID: message.turnID, itemID: message.itemID) : nil
         let presentationContent = message.role == .user
             ? ConversationUserMessagePresentation.displayContent(from: message.content)
-            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(from: message.content) : message.content)
+            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(
+                from: message.content, preservingVisualizations: codexItem != nil
+            ) : message.content)
         if shouldRenderUserImages {
             userImageContent(style: style)
         } else if shouldRenderStructuredUserPayload {
@@ -201,15 +207,12 @@ struct ConversationMessageContent: View {
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
             let files = fileReferences(in: presentationContent, renderedBlocks: plan.blocks)
-            let htmlEnabled = htmlContext != nil && isAssistantDocument && message.sendStatus == .confirmed
-                && htmlProvider != nil && htmlProvider != .deepseek
-                && (presentationContent.contains("<mimi-visualization ") ||
-                    presentationContent.range(of: ".html", options: .caseInsensitive) != nil)
+            let htmlEnabled = allowsHTML && (presentationContent.contains("<mimi-visualization ")
+                || presentationContent.range(of: ".html", options: .caseInsensitive) != nil)
             let artifacts = HTMLArtifactPresentation(
                 blocks: plan.blocks,
                 references: htmlEnabled ? files : [],
-                codexItem: htmlEnabled && htmlProvider == .codex
-                    ? HTMLArtifact.Item(turnID: message.turnID, itemID: message.itemID) : nil,
+                codexItem: htmlEnabled ? codexItem : nil,
                 workspace: htmlEnabled ? htmlContext?.workspace : nil,
                 acceptsEmbeds: htmlProvider == .agy
             )

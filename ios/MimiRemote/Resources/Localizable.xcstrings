@@ -11171,6 +11171,278 @@
         }
       }
     },
+    "ui.debug_html_break_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take five minutes, then return to your task."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "休息 5 分钟，再回来继续。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_claude": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try both layouts in [Mountain Focus](./timer.html).\n\nChoose B to see how the 15-minute shortcut feels."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两个版本都在 [山间专注](./timer.html) 里。\n\n你可以试试方案 B，看看 15 分钟的快捷按钮是否顺手。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_compare": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch between the two layouts below."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下面可以直接切换方案对比。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_digit_size": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Digit size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字字号"
+          }
+        }
+      }
+    },
+    "ui.debug_html_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep my draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留原草稿"
+          }
+        }
+      }
+    },
+    "ui.debug_html_file": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "### Compare layouts\n\nStandard HTML file · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "### 方案对比\n\n普通 HTML 文件：%@"
+          }
+        }
+      }
+    },
+    "ui.debug_html_focus": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注"
+          }
+        }
+      }
+    },
+    "ui.debug_html_hint_a": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus on one thing at a time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把注意力留给眼前的一件事。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_hint_b": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a focus period that fits before your next meeting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按下一场会议的时间，选一段适合的专注时长。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn %@ · I adjusted the timer colors, font size, and buttons."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %@ 轮 · 计时器的配色、字号和按钮都已经过调整。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Both layouts keep the mountain view. A puts the countdown first. B lets you change the duration."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两版都保留了山景。A 突出倒计时，B 可以直接切换时长。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Option %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方案 %@"
+          }
+        }
+      }
+    },
+    "ui.debug_html_recommendation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I’d pick B. If your next meeting starts in 15 minutes, one tap sets the timer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我更推荐 B。开会前只剩 15 分钟时，点一下就能切换。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_rest": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Break reminder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "休息提醒"
+          }
+        }
+      }
+    },
+    "ui.debug_html_stretch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stand up and stretch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起身走走"
+          }
+        }
+      }
+    },
+    "ui.debug_html_timer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus timer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注计时器"
+          }
+        }
+      }
+    },
+    "ui.debug_html_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mountain Focus"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "山间专注"
+          }
+        }
+      }
+    },
     "ui.debug_image_generation_skill_description": {
       "comment": "Short description for the seeded Image Generation skill in the offline Debug UI sample.",
       "extractionState": "stale",

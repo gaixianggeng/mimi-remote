@@ -208,7 +208,8 @@ func TestHTMLArtifactGrantFollowsDeliveryAndLifetime(t *testing.T) {
 	result := make(chan bool)
 	go func() {
 		close(started)
-		_, release, ok := f.router.artifacts.acquire(context.Background(), sha256.Sum256(binding), id)
+		_, release, status := f.router.artifacts.acquire(context.Background(), sha256.Sum256(binding), id)
+		ok := status == http.StatusOK
 		if ok {
 			release()
 		}
@@ -225,7 +226,7 @@ func TestHTMLArtifactGrantFollowsDeliveryAndLifetime(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	f.read(t, id, 404) // Only one pending read per connection.
+	f.read(t, id, http.StatusTooManyRequests) // Only one pending read per connection.
 	done(false)
 	if <-result {
 		t.Fatal("failed write produced a usable grant")
@@ -242,6 +243,76 @@ func TestHTMLArtifactGrantFollowsDeliveryAndLifetime(t *testing.T) {
 	next = f.live(t)
 	f.policy.close()
 	f.read(t, next.ArtifactID, 404)
+}
+
+func TestHTMLArtifactBusyDoesNotInvalidateGrants(t *testing.T) {
+	f := newHTMLFixture(t)
+	id := f.live(t).ArtifactID
+	registry := &f.router.artifacts
+	setReads := func(n int) {
+		registry.mu.Lock()
+		defer registry.mu.Unlock()
+		registry.reads = n
+	}
+	setReads(htmlMaxConcurrentReads)
+	if rec := f.read(t, id, http.StatusTooManyRequests); rec.Header().Get("Retry-After") != "1" {
+		t.Fatal("missing bounded retry hint")
+	}
+	f.read(t, strings.Repeat("0", 32), http.StatusNotFound)
+	setReads(0)
+	f.read(t, id, http.StatusOK)
+	setReads(htmlMaxConcurrentReads)
+	f.policy.currentSinkGen = func() uint64 { return 2 }
+	f.read(t, id, http.StatusNotFound)
+}
+
+func TestHTMLArtifactFallbackKeepsOnlyReadableMarkers(t *testing.T) {
+	for _, mode := range []string{"oversize", "no reservations", "history cap"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newHTMLFixture(t)
+			history := &appServerGatewayPendingHistoryRequest{
+				method: "thread/items/list", threadID: "thread-one", filterFingerprint: "turn",
+				artifactSinkGen: f.policy.activeSinkGen(),
+			}
+			item := htmlTestItem(f.path)
+			frame := map[string]any{
+				"id": 72, "mimiPresentation": "untrusted",
+				"result": map[string]any{"data": []any{map[string]any{"turnId": "turn", "item": item}}},
+			}
+			payload, _ := json.Marshal(frame)
+			if mode == "no reservations" {
+				// Pending deliveries cannot be evicted.
+				client := f.router.artifacts.clients[f.conn]
+				for range htmlMaxGrantsPerClient {
+					g := &htmlGrant{expires: time.Now().Add(time.Minute), delivered: make(chan struct{})}
+					client.grants[strings.Repeat("x", len(client.grants)+1)] = g
+				}
+			} else {
+				padding := bytes.Repeat([]byte("p"), appServerGatewayHistoryResponseCapBytes-len(payload))
+				if mode == "history cap" {
+					// JSON encoding expands a literal Unicode line separator.
+					copy(padding, strings.Repeat("\u2028", 200))
+				}
+				payload = bytes.Replace(payload, []byte("Try this"), append(padding, "Try this"...), 1)
+			}
+			data, finish := f.policy.prepareHTMLDelivery(f.conn, history.artifactSinkGen, payload, history)
+			if finish != nil || len(data) > appServerGatewayHistoryResponseCapBytes || !json.Valid(data) ||
+				bytes.Contains(data, []byte(f.path)) || bytes.Contains(data, []byte("visualize")) ||
+				bytes.Contains(data, []byte("mimiPresentation")) || bytes.Contains(data, []byte("mimi-visualization")) {
+				t.Fatal("returned original directive, unbacked card or oversized response")
+			}
+			if !bytes.Contains(data, []byte(`"id":72`)) {
+				t.Fatal("lost request ID")
+			}
+			if mode == "history cap" {
+				if !bytes.Contains(data, []byte("history_response_too_large")) {
+					t.Fatal("expected a bounded history error")
+				}
+			} else if !bytes.Contains(data, []byte("[HTML]")) || !bytes.Contains(data, []byte("Then report back.")) {
+				t.Fatal("lost placeholder or surrounding text")
+			}
+		})
+	}
 }
 
 func TestHTMLArtifactOnlyAllowsLocalOwnedRegularFiles(t *testing.T) {

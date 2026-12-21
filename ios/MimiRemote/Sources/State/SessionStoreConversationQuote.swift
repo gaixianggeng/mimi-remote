@@ -34,6 +34,25 @@ enum ConversationQuoteFailure: LocalizedError {
 }
 
 extension SessionStore {
+    private func hasUnobservedQuote(for scope: ComposerDraftScopeKey) -> Bool {
+        guard let lease = unobservedQuote else { return false }
+        return lease.hostScope == appStore.activeHostScope && scope == .session(lease.sessionID)
+    }
+
+    // A disappearing or inactive editor may still hold its pre-quote snapshot.
+    // The committed draft stays authoritative until the active editor receives it.
+    func saveObservedComposerDraft(_ snapshot: ComposerDraftSnapshot, for scope: ComposerDraftScopeKey) {
+        guard !hasUnobservedQuote(for: scope) else { return }
+        saveComposerDraft(snapshot, for: scope)
+    }
+
+    func takeUnobservedQuote(for scope: ComposerDraftScopeKey) -> ComposerDraftSnapshot? {
+        guard hasUnobservedQuote(for: scope), let selectedSessionID,
+              scope == .session(selectedSessionID) else { return nil }
+        unobservedQuote = nil
+        return composerDraft(for: scope)
+    }
+
     func quoteDestination(for selection: SessionSelectionLease) -> ConversationQuoteDestination? {
         guard isSelectionLeaseCurrent(selection), isSessionActionHostCurrent(selection.hostScope),
               let session = selectedSession, selection.sessionID == session.id,

@@ -16,11 +16,9 @@ extension ComposerView {
 
     // 全屏预览期间 SwiftUI 可能暂停订阅。只恢复当前主机、当前会话已经提交的整份草稿。
     func restoreUnobservedQuote() {
-        guard let lease = sessionStore.unobservedQuote,
-              lease.hostScope == sessionStore.appStore.activeHostScope,
-              activeComposerDraftScope == .session(lease.sessionID) else { return }
-        sessionStore.unobservedQuote = nil
-        composerState.restoreDraftSnapshot(sessionStore.composerDraft(for: activeComposerDraftScope))
+        guard isPhoneDetailActive, sessionStore.activeComposerInstanceID == composerInstanceID,
+              let draft = sessionStore.takeUnobservedQuote(for: activeComposerDraftScope) else { return }
+        composerState.restoreDraftSnapshot(draft)
         composerTextExternalRevision += 1
     }
 
@@ -30,10 +28,8 @@ extension ComposerView {
         guard event.targetScope == activeComposerDraftScope else {
             return
         }
-        if let committed = event.committedQuote {
-            sessionStore.unobservedQuote = nil
-            composerState.restoreDraftSnapshot(committed)
-            composerTextExternalRevision += 1
+        if event.committedQuote != nil {
+            restoreUnobservedQuote()
             return
         }
         if composerTextSubmitBridge.isEditing {

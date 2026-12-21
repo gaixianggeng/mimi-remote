@@ -498,6 +498,7 @@ extension ComposerView {
     func handlePhoneDetailActiveChange(_ isActive: Bool) {
         if isActive {
             sessionStore.activeComposerInstanceID = composerInstanceID
+            restoreUnobservedQuote()
             return
         }
         if sessionStore.activeComposerInstanceID == composerInstanceID {
@@ -505,7 +506,7 @@ extension ComposerView {
         }
         isComposerTextEditing = false
         synchronizeComposerTextBeforeDraftScopeChange()
-        sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
+        sessionStore.saveObservedComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
     }
 
     var collapsedPhoneCardHeight: CGFloat {

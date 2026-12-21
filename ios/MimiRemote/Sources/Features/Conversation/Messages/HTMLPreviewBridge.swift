@@ -23,10 +23,16 @@ enum HTMLPreviewBridge {
     }
     let scene = 0, variants = [], sliders = [], problem = false, state = saved.widget ?? null;
     const bounded = value => typeof value === "string" ? value.slice(0, 80) : "";
-    addEventListener("error", event => {
-        if (event.error || ["SCRIPT","LINK"].includes(event.target?.tagName)) problem = true;
-    }, true);
-    addEventListener("unhandledrejection", () => { problem = true; });
+    // An exception during startup may leave a blank page. Once a page is visible,
+    // an unrelated handler throwing must not disable capture or state saving.
+    let startupError = false;
+    const recordError = event => {
+        if (event.target === window || event.error || ["SCRIPT","LINK"].includes(event.target?.tagName)) {
+            startupError = true;
+        }
+    };
+    addEventListener("error", recordError, true);
+    addEventListener("unhandledrejection", recordError);
     if (visualization) {
         window.openai = {
             get widgetState() { return state; },
@@ -99,6 +105,14 @@ enum HTMLPreviewBridge {
         return labels;
     };
     const preview = (action, index, value) => {
+        if (action === "load") {
+            removeEventListener("error", recordError, true);
+            removeEventListener("unhandledrejection", recordError);
+            if (startupError && !document.body?.innerText.trim() &&
+                !document.body?.querySelector("svg,canvas,img,video,audio,input,button,select,textarea")) {
+                problem = true;
+            }
+        }
         if (action === "scene") select(index);
         if (action === "slider" && Number.isInteger(index)) sliders[index]?.set(value);
         const controls = sliders.filter(s => {
@@ -193,7 +207,14 @@ final class HTMLWebSession {
             metadata = try HTMLPreviewMetadata.decode(result)
         } catch {
             guard !Task.isCancelled, self.webView === webView, current == revision else { return }
-            failure = .rendering
+            guard action != "load", let metadata else {
+                failure = .rendering
+                return
+            }
+            // Keep the live pixels, but never attribute stale controls or selections
+            // to a snapshot when the page failed to report its current state.
+            self.metadata = HTMLPreviewMetadata(title: metadata.title, scene: 0, variants: [], controls: [],
+                                                selections: nil, problem: false, saved: nil)
         }
     }
 

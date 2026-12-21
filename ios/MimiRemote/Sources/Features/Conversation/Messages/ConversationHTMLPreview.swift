@@ -82,7 +82,9 @@ struct HTMLLastView {
     let title: String?
     let thumbnail: UIImage?
     let widgetState: Data?
-    let scene: Int
+    let scene: Int?
+
+    var canRestore: Bool { scene != nil || widgetState != nil }
 
     var cost: Int {
         guard let cg = thumbnail?.cgImage else { return widgetState?.count ?? 0 }

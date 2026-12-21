@@ -162,7 +162,7 @@ func (s *htmlArtifactRegistry) reserve(conn *websocket.Conn, grants []*htmlGrant
 	}
 }
 
-func (s *htmlArtifactRegistry) acquire(ctx context.Context, binding [32]byte, id string) (*htmlGrant, func(), bool) {
+func (s *htmlArtifactRegistry) acquire(ctx context.Context, binding [32]byte, id string) (*htmlGrant, func(), int) {
 	s.mu.Lock()
 	var client *htmlClient
 	for _, candidate := range s.clients {
@@ -171,11 +171,15 @@ func (s *htmlArtifactRegistry) acquire(ctx context.Context, binding [32]byte, id
 			break
 		}
 	}
-	if client == nil || client.reading || client.grants[id] == nil || s.reads >= htmlMaxConcurrentReads {
+	if client == nil || client.grants[id] == nil {
 		s.mu.Unlock()
-		return nil, nil, false
+		return nil, nil, http.StatusNotFound
 	}
 	g := client.grants[id]
+	if client.reading || s.reads >= htmlMaxConcurrentReads {
+		s.mu.Unlock()
+		return g, nil, http.StatusTooManyRequests
+	}
 	client.reading = true
 	s.reads++
 	s.mu.Unlock()
@@ -192,14 +196,14 @@ func (s *htmlArtifactRegistry) acquire(ctx context.Context, binding [32]byte, id
 		ok := client.grants[id] == g
 		s.mu.Unlock()
 		if ok {
-			return g, release, true
+			return g, release, http.StatusOK
 		}
 	case <-ctx.Done():
 	case <-client.ctx.Done():
 	case <-time.After(time.Second):
 	}
 	release()
-	return nil, nil, false
+	return nil, nil, http.StatusNotFound
 }
 
 func (r *Router) grantCurrent(ctx context.Context, binding [32]byte, g *htmlGrant) bool {
@@ -254,8 +258,14 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	g, release, ok := r.artifacts.acquire(req.Context(), binding, input.ArtifactID)
-	if !ok {
+	g, release, status := r.artifacts.acquire(req.Context(), binding, input.ArtifactID)
+	if status != http.StatusOK {
+		// Only current grants may signal backpressure. A 404 triggers history replay.
+		if status == http.StatusTooManyRequests && r.grantCurrent(req.Context(), binding, g) {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(status)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}

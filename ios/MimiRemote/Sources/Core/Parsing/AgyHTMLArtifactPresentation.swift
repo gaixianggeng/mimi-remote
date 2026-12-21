@@ -22,7 +22,7 @@ struct HTMLArtifactPresentation {
         var visibleBlocks = [MarkdownBlock]()
         var count = 0
         for block in blocks {
-            guard count < 12, let html = block.rawHTML else {
+            guard let html = block.rawHTML else {
                 visibleBlocks.append(block)
                 if count < 12, workspace != nil || !htmlPaths.isEmpty {
                     for destination in Self.destinations(in: block) where count < 12 {
@@ -40,10 +40,16 @@ struct HTMLArtifactPresentation {
             let lines = html.split(separator: "\n", omittingEmptySubsequences: false)
             var visible: [Substring] = []
             var consumed = 0
+            var replaced = false
             for line in lines {
-                if let codexItem, count < 12, let blockID = Self.visualizationID(in: String(line)) {
-                    insertions[visibleBlocks.count, default: []].append(.visualization(codexItem, blockID: blockID))
-                    count += 1
+                if let codexItem, let blockID = Self.visualizationID(in: String(line)) {
+                    if count < 12 {
+                        insertions[visibleBlocks.count, default: []].append(.visualization(codexItem, blockID: blockID))
+                        count += 1
+                    } else {
+                        visible.append(Substring(L10n.text("ui.html_codex_title")))
+                        replaced = true
+                    }
                     consumed += 1
                     continue
                 }
@@ -58,7 +64,7 @@ struct HTMLArtifactPresentation {
                     visible.append(line)
                 }
             }
-            guard visible.count < consumed else {
+            guard replaced || visible.count < consumed else {
                 visibleBlocks.append(block)
                 continue
             }

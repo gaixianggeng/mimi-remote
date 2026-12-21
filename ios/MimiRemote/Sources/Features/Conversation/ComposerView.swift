@@ -205,7 +205,7 @@ struct ComposerView: View {
             composerLayoutHandoff?.unregister(composerInstanceID)
             isComposerTextEditing = false
             synchronizeComposerTextBeforeDraftScopeChange()
-            sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
+            sessionStore.saveObservedComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
             sessionStore.saveComposerModelSelection(
                 composerState.modelSelectionSnapshot(),
                 for: activeComposerDraftScope
@@ -403,6 +403,7 @@ struct ComposerView: View {
         }
         .onChange(of: currentComposerDraftScope) { _, newScope in
             switchComposerDraftScope(to: newScope)
+            restoreUnobservedQuote()
             enforceComposerTurnSettingsPolicy()
             Task { @MainActor in
                 await refreshPermissionProfilesForCurrentCWD()
@@ -442,7 +443,7 @@ struct ComposerView: View {
         }
         .onChange(of: composerState.draftSnapshot()) { _, snapshot in
             // 每次确认文字或附件变化都写入稳定内存仓，视图突然重建时也能恢复最新草稿。
-            sessionStore.saveComposerDraft(snapshot, for: activeComposerDraftScope)
+            sessionStore.saveObservedComposerDraft(snapshot, for: activeComposerDraftScope)
         }
         .onChange(of: composerState.modelSelectionSnapshot()) { _, snapshot in
             // 模型偏好独立于正文保存；空输入、发送成功和视图重建都不能清掉会话选择。
@@ -709,7 +710,7 @@ struct ComposerView: View {
         let outgoingDraft = composerState.draftSnapshot()
         let outgoingModelSelection = composerState.modelSelectionSnapshot()
         let outgoingPermissionSelection = composerState.permissionSelectionSnapshot()
-        sessionStore.saveComposerDraft(outgoingDraft, for: previousScope)
+        sessionStore.saveObservedComposerDraft(outgoingDraft, for: previousScope)
         sessionStore.saveComposerModelSelection(outgoingModelSelection, for: previousScope)
         sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: previousScope)
         if isOptimisticHandoff {
