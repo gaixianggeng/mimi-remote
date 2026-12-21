@@ -236,6 +236,38 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       }
     },
 
+    async turnSteer(raw: unknown, context: RequestContext) {
+      const params = asParams(raw);
+      const threadId = requireString(params, "threadId", "turn/steer");
+      const expectedTurnId = requireString(params, "expectedTurnId", "turn/steer");
+      const input = inputOf(params, "turn/steer");
+      const runtime = manager.get(threadId);
+      if (!runtime?.isBusy()) {
+        const ext = await catalog.externalActivity(threadId, { bypassProcessCache: true });
+        if (ext?.externallyBusy) {
+          throw new RpcError(
+            ErrorCode.invalidParams,
+            "Another Antigravity process on this computer is currently active on this session and cannot be steered remotely. Wait for it to finish and refresh.",
+            { accepted: false, reason: "owned_elsewhere" },
+          );
+        }
+        throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${threadId} 当前没有运行中的回合`, {
+          accepted: false,
+          reason: "no_active_turn",
+        });
+      }
+      manager.subscribe(threadId, context.session);
+      try {
+        return await runtime.steerTurn({
+          expectedTurnId,
+          input,
+          clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,
+        });
+      } catch (error) {
+        throw normalizeAcpAuthError(error);
+      }
+    },
+
     async turnInterrupt(raw: unknown) {
       const params = asParams(raw);
       const threadId = requireString(params, "threadId", "turn/interrupt");
