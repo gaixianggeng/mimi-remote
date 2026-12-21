@@ -1142,6 +1142,65 @@ final class DesktopQueueStoreTests: XCTestCase {
         }
     }
 
+    func testQuitPreservesPreviouslyInterruptedSourceForExplicitRecovery() async throws {
+        for quitState in ["exited", "lost"] {
+            let (fixture, desktop) = prepareDesktopFixture()
+            let store = fixture.store
+            let lease = fixture.sourceLease
+            let active = makeSession(
+                id: "active-at-preview", projectID: fixture.source.projectID,
+                title: "Active", status: "history", source: "codex"
+            )
+            store.sessions.append(active)
+            let old = DesktopTurnSnapshot(
+                sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: "old",
+                interruptedAt: Date(timeIntervalSince1970: 5), goal: nil,
+                firstQueued: .init(id: "first", clientID: "mobile", preview: "queued"), supportsQueueStart: true
+            )
+            desktop.snapshots[lease.sessionID] = old
+            desktop.snapshots[active.id] = .init(
+                sessionID: active.id, cwd: active.dir, turnID: "active", interruptedAt: nil,
+                goal: nil, firstQueued: nil, supportsQueueStart: true
+            )
+            let plan = try await store.prepareDesktopHandoff(for: lease)
+            desktop.quitState = quitState
+            desktop.statuses = ["not_running"]
+            let result = try await store.confirmDesktopQuit(plan)
+            XCTAssertTrue(result.desktopClosed, quitState)
+            XCTAssertEqual(result.candidates.first { $0.id == lease.sessionID }?.snapshot, old)
+            desktop.snapshots[active.id] = .init(
+                sessionID: active.id, cwd: active.dir, turnID: "active",
+                interruptedAt: Date(timeIntervalSince1970: 6), goal: nil, firstQueued: nil, supportsQueueStart: true
+            )
+
+            try await store.checkDesktopInterruptions(result)
+            XCTAssertEqual(store.desktopRecovery?.selection.map(\.id), [active.id])
+            try await store.checkDesktopInterruptions(result, manual: true)
+            let batch = try XCTUnwrap(store.desktopRecovery)
+            let sourceIndex = try XCTUnwrap(batch.rows.firstIndex { $0.id == lease.sessionID })
+            XCTAssertFalse(batch.rows[sourceIndex].selected)
+            XCTAssertFalse(batch.rows[sourceIndex].newlyInterrupted)
+            XCTAssertEqual(batch.selection.map(\.id), [active.id])
+            XCTAssertTrue(desktop.resumed.isEmpty)
+
+            let changedSource = DesktopCandidate(session: fixture.source, snapshot: .init(
+                sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: "newer",
+                interruptedAt: Date(timeIntervalSince1970: 7), goal: nil, firstQueued: nil, supportsQueueStart: true
+            ))
+            XCTAssertTrue(DesktopRecoveryBatch.match(
+                before: result.candidates, after: [changedSource], source: lease, manual: true
+            ).isEmpty)
+
+            store.desktopRecovery?.selectAll(false)
+            store.desktopRecovery?.rows[sourceIndex].selected = true
+            store.desktopRecovery?.rows[sourceIndex].action = .startQueued
+            await store.startSelectedDesktopTasks(batchID: batch.id)
+            XCTAssertEqual(desktop.resumed, [lease.sessionID])
+            XCTAssertEqual(desktop.actions, [.startQueued])
+            XCTAssertEqual(desktop.handoff.filter { $0.action == "quit" }.count, 1)
+        }
+    }
+
     func testManualResumeOfOldInterruptedQueueRequiresExplicitSelectionAndExactAction() async throws {
         let (fixture, desktop) = prepareDesktopFixture()
         let store = fixture.store

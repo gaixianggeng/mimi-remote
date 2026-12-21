@@ -233,7 +233,14 @@ extension SessionStore {
             try checkSelection()
         }
         try checkSelection()
-        return DesktopHandoffPlan(lease: lease, candidates: checked, partial: plan.partial, response: response)
+        // Keep an older interrupted source available for manual recovery.
+        // Matching rechecks its snapshot and leaves it initially unselected.
+        let interruptedSource = plan.candidates.filter {
+            $0.id == lease.sessionID && $0.snapshot.interruptedAt != nil
+        }
+        return DesktopHandoffPlan(
+            lease: lease, candidates: checked + interruptedSource, partial: plan.partial, response: response
+        )
     }
 
     func checkDesktopInterruptions(_ plan: DesktopHandoffPlan, manual: Bool = false) async throws {
