@@ -1,12 +1,13 @@
 import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
-import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { errorText, logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type {
   AcpAvailableCommand,
   AcpPromptResult,
+  AcpPromptUsage,
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionOpenResult,
@@ -14,7 +15,7 @@ import type {
 } from "../acp/types.ts";
 import { updatesToTurns } from "../agy/history.ts";
 import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
-import type { PersistedToolMapping } from "../agy/overlay.ts";
+import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { parseAgyChildToolCallId, type SwarmSnapshot } from "../agy/swarm.ts";
@@ -31,7 +32,7 @@ import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
 import { transcriptRevisionOf } from "./externalWatcher.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
-import { toAcpPromptBlocks } from "./userInput.ts";
+import { hashNormalizedPrompt, toAcpPromptBlocks } from "./userInput.ts";
 
 export const EXTERNAL_WRITE_CONFLICT_MESSAGE =
   "Another Antigravity process on this computer wrote to this session; this turn and any pending approval were stopped to avoid conflicting changes. Refresh to view the latest messages.";
@@ -61,9 +62,77 @@ function normalizeTranscriptInspection(
 }
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
+const DEFAULT_STEER_HANDOFF_TIMEOUT_MS = 10_000;
 const INTERRUPT_GRACE_MS = 3_000;
 const SWARM_BACKGROUND_POLL_MS = 1_500;
 const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
+
+interface AcceptedSteerMeta {
+  readonly steerOrder: number;
+  readonly clientId?: string;
+  readonly promptText: string;
+  readonly promptHash?: string;
+  readonly promptTruncated: boolean;
+  readonly afterPersistedTurnCount: number;
+  readonly startedAtMs: number;
+}
+
+interface UnconfirmedSteer {
+  readonly prevSeq: number;
+  readonly nextSeq: number;
+  readonly promise: Promise<AcpPromptResult>;
+  readonly baseline: ExternalWriteBaseline | undefined;
+  readonly baselineToken: symbol | undefined;
+  readonly attempt: { attemptId: string; turnId: string; afterPersistedTurnCount: number } | undefined;
+  readonly preview: string;
+  readonly promptHash?: string;
+  readonly promptTruncated: boolean;
+  readonly startedAtMs: number;
+  readonly clientUserMessageId: string | null;
+  readonly input: UserInput[];
+  state: "timed_out" | "handed_off" | "rejected";
+}
+
+interface ActivePromptChain {
+  readonly turn: LiveTurn;
+  readonly client: AcpClient;
+  readonly promptAbort: AbortController;
+  latestSeq: number;
+  settledSeq: number;
+  latestPromise: Promise<AcpPromptResult>;
+  pendingHandoff?: Promise<boolean>;
+  handoffBufferingArmed: boolean;
+  readonly unconfirmedSteers: Set<UnconfirmedSteer>;
+  readonly drainingSteers: Set<Promise<AcpPromptResult>>;
+  steerTail: Promise<void>;
+  steeredCount: number;
+  readonly acceptedSteers: AcceptedSteerMeta[];
+  lastSteeredPrompt?: string;
+  lastObservedUsage?: AcpPromptUsage;
+}
+
+function normalizeSteerUpstreamError(error: unknown): unknown {
+  if (isAgySuspension(error)) return error;
+  const text = errorText(error);
+  const lower = text.toLowerCase();
+  if (lower.includes("waiting for a permission") || lower.includes("question answer")) {
+    return new RpcError(
+      ErrorCode.invalidParams,
+      "当前回合正在等待权限审批或提问回复，请先处理审批或中断后再引导。",
+      { accepted: false, reason: "waiting_on_approval" },
+    );
+  }
+  if (error instanceof RpcError && error.code === ErrorCode.invalidParams) {
+    const data = error.data && typeof error.data === "object" && !Array.isArray(error.data)
+      ? { ...(error.data as Record<string, unknown>), accepted: false }
+      : { accepted: false, reason: "steer_rejected" };
+    return new RpcError(ErrorCode.invalidParams, error.message, data);
+  }
+  return new RpcError(ErrorCode.invalidParams, text || "Antigravity 当前无法接受回合中引导。", {
+    accepted: false,
+    reason: "steer_rejected",
+  });
+}
 
 export interface RuntimeHost {
   swarmRoster?(sessionId: string, appDataDirName?: string): Promise<SwarmSnapshot>;
@@ -75,6 +144,7 @@ export interface RuntimeHost {
   retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   onSessionOpen?(openResult: AcpSessionOpenResult): void;
   onAvailableCommands?(cwd: string, commands: AcpAvailableCommand[]): void;
   onTitleUpdated?(threadId: string, title: string): void;
@@ -85,6 +155,12 @@ export interface RuntimeHost {
       preview?: string;
       updatedAt?: number;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      steerIdentityUpdate?: {
+        attemptId: string;
+        turnId: string;
+        afterPersistedTurnCount: number;
+        entry: SteerIdentityRecord;
+      };
       turnAttemptUpdate?: {
         attemptId: string;
         turnId: string;
@@ -101,6 +177,7 @@ export interface RuntimeHost {
         completedAtMs?: number;
         syntheticTurn?: Turn;
         planEntries?: AcpPlanEntry[];
+        steerIdentities?: SteerIdentityRecord[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -138,10 +215,18 @@ export interface TurnStartRequest {
   planMode?: boolean;
 }
 
+export interface TurnSteerRequest {
+  expectedTurnId: string;
+  input: UserInput[];
+  clientUserMessageId: string | null;
+}
+
 export class ThreadRuntime {
   private client: AcpClient | undefined;
   private unsubSession: (() => void) | undefined;
+  private unsubPromptFulfilled: (() => void) | undefined;
   private unsubPermission: (() => void) | undefined;
+  private steerUpdateBuffer: AcpSessionUpdate[] | undefined;
   private appliedMode: string | undefined;
   private appliedModel: string | undefined;
   private appliedEffort: string | undefined;
@@ -149,6 +234,7 @@ export class ThreadRuntime {
   private baseMode: AgyModeId | undefined;
   private transientPlanMode = false;
   private currentTurn: LiveTurn | undefined;
+  private activePromptChain: ActivePromptChain | undefined;
   private cancelPendingPrompt: (() => void) | undefined;
   private stopBackgroundWait: (() => void) | undefined;
   private currentAttempt:
@@ -175,6 +261,7 @@ export class ThreadRuntime {
   } | undefined;
   private externalWriteCheckSeq = 0;
   private externalWriteBaseline: ExternalWriteBaseline | undefined;
+  private externalWriteSteerEntries: Array<{ token: symbol; text: string }> = [];
   private externalWriteConflict: string | undefined;
   private readonly pendingApprovals = new Map<string, PendingApprovalState>();
   private approvalRequestSeq = 0;
@@ -405,6 +492,7 @@ export class ThreadRuntime {
       const initialSnapshot = initialInspection.kind === "present" ? initialInspection.snapshot : undefined;
       this.externalWriteConflict = undefined;
       this.externalWriteCheckInFlight = undefined;
+      this.externalWriteSteerEntries = [];
       this.externalWriteBaseline = {
         userInputCount: initialSnapshot?.userInputs.length ?? 0,
         expectedPromptText: preview,
@@ -420,6 +508,7 @@ export class ThreadRuntime {
       if (client) this.host.releaseClient?.(client, this.appDataDirName);
       this.stopExternalWriteMonitor();
       this.externalWriteBaseline = undefined;
+      this.externalWriteSteerEntries = [];
       this.externalWriteConflict = undefined;
       this.startingTurn = false;
       this.currentTurn = undefined;
@@ -427,6 +516,340 @@ export class ThreadRuntime {
       this.scheduleIdleClose();
       throw error;
     }
+  }
+
+  private assertSteerable(expectedTurnId: string): { turn: LiveTurn; chain: ActivePromptChain } {
+    const turn = this.currentTurn;
+    const chain = this.activePromptChain;
+    if (!turn || turn.finished || turn.explicitlyInterrupted || this.externalWriteConflict || !chain || chain.turn !== turn) {
+      throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前没有运行中的回合`, {
+        accepted: false,
+        reason: "no_active_turn",
+      });
+    }
+    if (turn.id !== expectedTurnId) {
+      throw new RpcError(ErrorCode.invalidParams, `active turn is ${turn.id}, not ${expectedTurnId}`, {
+        accepted: false,
+        reason: "turn_id_mismatch",
+        activeTurnId: turn.id,
+      });
+    }
+    if ([...this.pendingApprovals.values()].some((entry) => entry.turn === turn)) {
+      throw new RpcError(
+        ErrorCode.invalidParams,
+        "当前回合正在等待权限审批或提问回复，请先处理审批或中断后再引导。",
+        { accepted: false, reason: "waiting_on_approval" },
+      );
+    }
+    if (chain.unconfirmedSteers.size > 0) {
+      throw new RpcError(ErrorCode.invalidParams, "上一条引导仍在等待 Antigravity 确认，请稍后再试。", {
+        accepted: false,
+        reason: "steer_pending_confirmation",
+      });
+    }
+    if (chain.client.isClosed || chain.settledSeq >= chain.latestSeq) {
+      throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前回合正在收尾，请等待完成后再发送。`, {
+        accepted: false,
+        reason: "no_active_turn",
+      });
+    }
+    return { turn, chain };
+  }
+
+  private registerExpectedSteerPrompt(baseline: ExternalWriteBaseline | undefined, text: string): symbol | undefined {
+    if (!baseline) return undefined;
+    const token = Symbol("steer_prompt");
+    this.externalWriteSteerEntries.push({ token, text });
+    if (this.externalWriteBaseline === baseline) {
+      baseline.expectedSteerPrompts = this.externalWriteSteerEntries.map((entry) => entry.text);
+    }
+    return token;
+  }
+
+  private rollbackExpectedSteerPrompt(baseline: ExternalWriteBaseline | undefined, token: symbol | undefined): void {
+    if (!baseline || !token) return;
+    const index = this.externalWriteSteerEntries.findIndex((entry) => entry.token === token);
+    if (index >= 0) {
+      this.externalWriteSteerEntries.splice(index, 1);
+    }
+    if (this.externalWriteBaseline === baseline) {
+      baseline.expectedSteerPrompts = this.externalWriteSteerEntries.map((entry) => entry.text);
+    }
+  }
+
+  private recordAcceptedSteer(
+    chain: ActivePromptChain,
+    turn: LiveTurn,
+    attempt: { attemptId: string; turnId: string; afterPersistedTurnCount: number } | undefined,
+    info: {
+      preview: string;
+      promptHash?: string;
+      promptTruncated: boolean;
+      clientUserMessageId: string | null;
+      startedAtMs: number;
+    },
+  ): {
+    attemptId: string;
+    turnId: string;
+    afterPersistedTurnCount: number;
+    entry: SteerIdentityRecord;
+  } | undefined {
+    chain.steeredCount += 1;
+    const steerOrder = chain.steeredCount;
+    if (info.preview) chain.lastSteeredPrompt = info.preview;
+    const clientId = info.clientUserMessageId?.trim() ? info.clientUserMessageId : undefined;
+    const basePersistedCount = attempt?.afterPersistedTurnCount ?? this.historyNativeCount;
+    const afterPersistedTurnCount = basePersistedCount + steerOrder;
+    chain.acceptedSteers.push({
+      steerOrder,
+      ...(clientId ? { clientId } : {}),
+      promptText: info.preview,
+      ...(info.promptHash ? { promptHash: info.promptHash } : {}),
+      promptTruncated: info.promptTruncated,
+      afterPersistedTurnCount,
+      startedAtMs: info.startedAtMs,
+    });
+    if (!clientId) return undefined;
+    return {
+      attemptId: attempt?.attemptId ?? `${turn.id}:attempt`,
+      turnId: attempt?.turnId ?? turn.id,
+      afterPersistedTurnCount: basePersistedCount,
+      entry: {
+        steerOrder,
+        clientId,
+        promptText: info.preview,
+        ...(info.promptHash ? { promptHash: info.promptHash } : {}),
+        promptTruncated: info.promptTruncated,
+        afterPersistedTurnCount,
+        startedAtMs: info.startedAtMs,
+      },
+    };
+  }
+
+  private promoteUnconfirmedSteer(chain: ActivePromptChain, unconfirmed: UnconfirmedSteer): boolean {
+    if (unconfirmed.state !== "timed_out") return false;
+    const turn = chain.turn;
+    if (this.currentTurn !== turn || turn.finished || turn.explicitlyInterrupted || this.externalWriteConflict) {
+      return false;
+    }
+    unconfirmed.state = "handed_off";
+    chain.unconfirmedSteers.delete(unconfirmed);
+    chain.latestSeq = Math.max(chain.latestSeq, unconfirmed.nextSeq);
+    chain.latestPromise = unconfirmed.promise;
+    const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, unconfirmed.attempt, {
+      preview: unconfirmed.preview,
+      ...(unconfirmed.promptHash ? { promptHash: unconfirmed.promptHash } : {}),
+      promptTruncated: unconfirmed.promptTruncated,
+      clientUserMessageId: unconfirmed.clientUserMessageId,
+      startedAtMs: unconfirmed.startedAtMs,
+    });
+    if (this.currentTurn === turn && !turn.finished && !turn.explicitlyInterrupted) {
+      turn.appendUserMessage(unconfirmed.clientUserMessageId, unconfirmed.input);
+    }
+    this.flushSteerUpdateBuffer(this.threadId);
+    if (steerIdentityUpdate || unconfirmed.preview) {
+      this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
+      this.host.onTurnPersisted?.(this.threadId, {
+        ...(unconfirmed.preview ? { preview: unconfirmed.preview } : {}),
+        updatedAt: this.updatedAt,
+        ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
+      });
+    }
+    return true;
+  }
+
+  /**
+   * 运行中引导：先同步占好 FIFO 队位再在队内做异步附件转换，随后通过 ACP 并发 `session/prompt`
+   * 将补充输入注入当前活跃回合的下一步边界；必须观测到上游交接证据后才确认接受，超时与接受严格区分并保留回滚能力。
+   */
+  steerTurn(req: TurnSteerRequest): Promise<{ turnId: string }> {
+    const initial = this.assertSteerable(req.expectedTurnId);
+
+    const runSteer = async (): Promise<{ turnId: string }> => {
+      this.assertSteerable(req.expectedTurnId);
+      const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
+      const { turn, chain } = this.assertSteerable(req.expectedTurnId);
+      const attempt = this.currentAttempt;
+      const startedAtMs = Date.now();
+      const prevSeq = chain.latestSeq;
+      const prevPromise = chain.latestPromise;
+      const nextSeq = prevSeq + 1;
+
+      // 在发包前先登记预期引导文本（带唯一 token），防止外部并发写轮询误报，并在任何拒绝（含延迟拒绝）时精确回滚。
+      const baseline = this.externalWriteBaseline;
+      const baselineToken = this.registerExpectedSteerPrompt(baseline, preview);
+
+      let resolveHandoff!: (accepted: boolean) => void;
+      const handoffPromise = new Promise<boolean>((resolve) => {
+        resolveHandoff = resolve;
+      });
+      chain.pendingHandoff = handoffPromise;
+      chain.handoffBufferingArmed = true;
+
+      let nextPromise: Promise<AcpPromptResult>;
+      try {
+        nextPromise = chain.client.sessionPromptSteer(this.threadId, blocks, chain.promptAbort.signal);
+      } catch (error) {
+        chain.handoffBufferingArmed = false;
+        this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+        this.flushSteerUpdateBuffer(this.threadId);
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw normalizeSteerUpstreamError(error);
+      }
+      // 防止 nextPromise 在交接前拒绝或后续迟到拒绝时触发未处理 rejection。
+      void nextPromise.catch(() => {});
+
+      const timeoutMs = this.host.steerHandoffTimeoutMs ?? DEFAULT_STEER_HANDOFF_TIMEOUT_MS;
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      type SteerOutcome =
+        | { kind: "prev_fulfilled"; result: AcpPromptResult }
+        | { kind: "next_fulfilled"; result: AcpPromptResult }
+        | { kind: "next_rejected"; error: unknown }
+        | { kind: "handoff_timeout" };
+
+      const prevFulfilled: Promise<SteerOutcome> = prevPromise.then(
+        (result) => ({ kind: "prev_fulfilled" as const, result }),
+        // 前一条 prompt 异常（如连接断开）不算引导被接受，交由 nextPromise 的拒绝分支决策。
+        () => new Promise<SteerOutcome>(() => {}),
+      );
+      const nextSettled: Promise<SteerOutcome> = nextPromise.then(
+        (result) => ({ kind: "next_fulfilled" as const, result }),
+        (error: unknown) => ({ kind: "next_rejected" as const, error }),
+      );
+      const handoffTimedOut: Promise<SteerOutcome> = new Promise<SteerOutcome>((resolve) => {
+        timeoutTimer = setTimeout(() => resolve({ kind: "handoff_timeout" }), Math.max(1, timeoutMs));
+        timeoutTimer.unref?.();
+      });
+
+      let outcome: SteerOutcome;
+      try {
+        outcome = await Promise.race([prevFulfilled, nextSettled, handoffTimedOut]);
+      } finally {
+        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      }
+
+      chain.handoffBufferingArmed = false;
+
+      const rejectUnacceptedSteer = (err: unknown, drainNextPrompt: boolean): never => {
+        this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+        this.flushSteerUpdateBuffer(this.threadId);
+        if (drainNextPrompt) {
+          chain.drainingSteers.add(nextPromise);
+        }
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw err;
+      };
+
+      if (outcome.kind === "next_rejected") {
+        rejectUnacceptedSteer(normalizeSteerUpstreamError(outcome.error), false);
+      }
+
+      const turnUnavailable =
+        turn.explicitlyInterrupted
+        || turn.finished
+        || Boolean(this.externalWriteConflict)
+        || this.currentTurn !== turn;
+
+      if (
+        turnUnavailable
+        || ((outcome.kind === "prev_fulfilled" || outcome.kind === "next_fulfilled")
+          && outcome.result.stopReason === "cancelled")
+      ) {
+        rejectUnacceptedSteer(
+          new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前回合已中断或结束，无法接受引导。`, {
+            accepted: false,
+            reason: "no_active_turn",
+          }),
+          outcome.kind !== "next_fulfilled",
+        );
+      }
+
+      if (outcome.kind === "handoff_timeout") {
+        // 未观测到上游交接或拒绝：不伪造已接受、不提前发用户气泡、不覆写 latestPromise；
+        // 若在原 prompt 结算前迟到拒绝则回滚 baseline，一旦原 prompt 结算交接则由 runPrompt 提升并如实传播替代 prompt 的终态。
+        const unconfirmed: UnconfirmedSteer = {
+          prevSeq,
+          nextSeq,
+          promise: nextPromise,
+          baseline,
+          baselineToken,
+          attempt,
+          preview,
+          ...(promptHash ? { promptHash } : {}),
+          promptTruncated,
+          startedAtMs,
+          clientUserMessageId: req.clientUserMessageId,
+          input: req.input,
+          state: "timed_out",
+        };
+        chain.unconfirmedSteers.add(unconfirmed);
+        void nextPromise.then(
+          (lateRes) => {
+            if (lateRes?.usage) chain.lastObservedUsage = lateRes.usage;
+            if (unconfirmed.state !== "timed_out") return;
+            if (
+              lateRes.stopReason !== "cancelled"
+              && !turn.explicitlyInterrupted
+              && !this.externalWriteConflict
+              && !turn.finished
+            ) {
+              this.promoteUnconfirmedSteer(chain, unconfirmed);
+            } else {
+              unconfirmed.state = "rejected";
+              chain.unconfirmedSteers.delete(unconfirmed);
+              this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+              this.flushSteerUpdateBuffer(this.threadId);
+            }
+          },
+          () => {
+            if (unconfirmed.state !== "timed_out") return;
+            unconfirmed.state = "rejected";
+            chain.unconfirmedSteers.delete(unconfirmed);
+            this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+            this.flushSteerUpdateBuffer(this.threadId);
+          },
+        );
+        if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+        resolveHandoff(false);
+        throw new RpcError(
+          ErrorCode.internalError,
+          "等待 Antigravity 确认回合中引导超时，结果不确定，请稍后刷新会话状态。",
+          { reason: "steer_handoff_timeout" },
+        );
+      }
+
+      chain.latestSeq = nextSeq;
+      chain.latestPromise = nextPromise;
+      const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, attempt, {
+        preview,
+        ...(promptHash ? { promptHash } : {}),
+        promptTruncated,
+        clientUserMessageId: req.clientUserMessageId,
+        startedAtMs,
+      });
+
+      // 先插入引导用户消息，再按到达顺序回放交接边界后缓冲的 session/update，最后放行 runPrompt，
+      // 防止上游在结算旧 prompt 后立即发来的助手增量抢先落入引导前的消息气泡。
+      turn.appendUserMessage(req.clientUserMessageId, req.input);
+      this.flushSteerUpdateBuffer(this.threadId);
+      if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
+      resolveHandoff(true);
+
+      this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
+      this.host.onTurnPersisted?.(this.threadId, {
+        ...(preview ? { preview } : {}),
+        updatedAt: this.updatedAt,
+        ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
+      });
+      return { turnId: turn.id };
+    };
+
+    const previousTail = initial.chain.steerTail;
+    const resultPromise = previousTail.then(runSteer, runSteer);
+    initial.chain.steerTail = resultPromise.then(() => undefined, () => undefined);
+    return resultPromise;
   }
 
   interrupt(turnId?: string): Record<string, never> {
@@ -450,6 +873,8 @@ export class ThreadRuntime {
     this.turnGeneration += 1;
     this.stopBackgroundWait?.();
     this.stopBackgroundWait = undefined;
+    this.activePromptChain = undefined;
+    this.steerUpdateBuffer = undefined;
     this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
@@ -508,6 +933,9 @@ export class ThreadRuntime {
   ): Promise<void> {
     let finishedTurn: Turn | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
+    let steeredCount = 0;
+    let acceptedSteers: AcceptedSteerMeta[] = [];
+    let lastSteeredPrompt: string | undefined;
     try {
       let res: AcpPromptResult | undefined;
       // 中断可能发生在读取初始转写时，此时无需再发送 prompt。
@@ -529,7 +957,82 @@ export class ThreadRuntime {
             // 取消帧写入失败时仍由同一个期限结束等待，保留中断或外部冲突的原始原因。
           }
         };
-        res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        const initialPrompt = client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        void initialPrompt.catch(() => {});
+        const chain: ActivePromptChain = {
+          turn,
+          client,
+          promptAbort,
+          latestSeq: 1,
+          settledSeq: 0,
+          latestPromise: initialPrompt,
+          handoffBufferingArmed: false,
+          unconfirmedSteers: new Set(),
+          drainingSteers: new Set(),
+          steerTail: Promise.resolve(),
+          steeredCount: 0,
+          acceptedSteers: [],
+        };
+        this.activePromptChain = chain;
+        let lastObservedUsage: AcpPromptUsage | undefined;
+        try {
+          while (true) {
+            const awaitedSeq = chain.latestSeq;
+            const awaitedPromise = chain.latestPromise;
+            const currentRes = await awaitedPromise;
+            chain.settledSeq = Math.max(chain.settledSeq, awaitedSeq);
+            if (currentRes?.usage) {
+              lastObservedUsage = currentRes.usage;
+              chain.lastObservedUsage = currentRes.usage;
+            }
+            if (chain.pendingHandoff) {
+              await chain.pendingHandoff;
+            }
+            if (chain.latestSeq !== awaitedSeq) {
+              continue;
+            }
+            // 原 prompt 正常完成时若仍有超时未决的替代 prompt 在途，说明上游已完成迟到交接：
+            // 立即提升为当前活跃 prompt 并继续等待，以如实传播其后续成功或失败结果（含断连/报错）。
+            const lateHandoff = [...chain.unconfirmedSteers].find(
+              (entry) => entry.state === "timed_out" && entry.prevSeq === awaitedSeq,
+            );
+            if (lateHandoff) {
+              if (
+                currentRes.stopReason !== "cancelled"
+                && !turn.explicitlyInterrupted
+                && !this.externalWriteConflict
+                && this.promoteUnconfirmedSteer(chain, lateHandoff)
+              ) {
+                continue;
+              }
+              // 若因显式中断/冲突在交接前收尾，先终止未确认状态再等待在途请求自然结算以保护连接租约，绝不伪造已接受。
+              if (lateHandoff.state === "timed_out") {
+                lateHandoff.state = "rejected";
+                chain.unconfirmedSteers.delete(lateHandoff);
+                this.rollbackExpectedSteerPrompt(lateHandoff.baseline, lateHandoff.baselineToken);
+                this.flushSteerUpdateBuffer(this.threadId);
+              }
+              await lateHandoff.promise.catch(() => {});
+            }
+            const resolvedUsage = currentRes?.usage ?? lastObservedUsage ?? chain.lastObservedUsage;
+            res = currentRes?.usage || !resolvedUsage
+              ? currentRes
+              : { ...currentRes, usage: resolvedUsage };
+            break;
+          }
+        } finally {
+          if (chain.drainingSteers.size > 0) {
+            const draining = [...chain.drainingSteers];
+            chain.drainingSteers.clear();
+            await Promise.allSettled(draining);
+          }
+          steeredCount = chain.steeredCount;
+          acceptedSteers = [...chain.acceptedSteers];
+          lastSteeredPrompt = chain.lastSteeredPrompt;
+          if (this.activePromptChain === chain) {
+            this.activePromptChain = undefined;
+          }
+        }
         this.persisted = true;
         // coordinator prompt 返回后 worker 可能仍在跑；结算前继续跟踪花名册与子工具。
         if (res.stopReason !== "cancelled" && !turn.explicitlyInterrupted && !this.externalWriteConflict) {
@@ -547,6 +1050,7 @@ export class ThreadRuntime {
         }
       }
       if (turn.finished) return;
+      this.flushSteerUpdateBuffer(this.threadId);
       const conflict = this.externalWriteConflict;
       const finished = turn.finish(res, conflict, this.totalUsage);
       finishedTurn = finished.turn;
@@ -554,6 +1058,7 @@ export class ThreadRuntime {
       this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
     } catch (error) {
       if (turn.finished) return;
+      this.flushSteerUpdateBuffer(this.threadId);
       const conflict = this.externalWriteConflict;
       if (conflict) this.persisted = true;
       if (client.isClosed && !turn.explicitlyInterrupted) turn.endTracking("processExit");
@@ -569,11 +1074,12 @@ export class ThreadRuntime {
       this.host.releaseClient?.(client, this.appDataDirName);
       // close() 已结算的回合不再写入转写水位和回合终态。
       if (!finishedTurn) return;
-      if (finishedTurn.status === "completed") this.historyNativeCount++;
+      if (finishedTurn.status === "completed") this.historyNativeCount += 1 + steeredCount;
       const isCurrentTurn = this.currentTurn === turn;
       const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
       const savedBaseline = isCurrentTurn ? this.externalWriteBaseline : undefined;
       const completedAtMs = Date.now();
+      const watermarkPromptText = lastSteeredPrompt ?? attemptMeta.promptText;
       const attemptStatus: "completed" | "failed" | "interrupted" =
         finishedTurn?.status === "failed"
           ? "failed"
@@ -594,15 +1100,17 @@ export class ThreadRuntime {
             mtimeMs: initialSnapshot?.mtimeMs ?? 0,
             lastUserStepIndex: null,
             lastStepIndex: initialSnapshot?.lastStepIndex ?? null,
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
             provisional: true,
             beforeLastUserStepIndex,
           });
         }
         this.stopExternalWriteMonitor();
         this.externalWriteBaseline = undefined;
+        this.externalWriteSteerEntries = [];
         this.externalWriteCheckInFlight = undefined;
         this.externalWriteConflict = undefined;
+        this.activePromptChain = undefined;
         this.cancelPendingPrompt = undefined;
         this.currentTurn = undefined;
         this.currentAttempt = undefined;
@@ -623,10 +1131,11 @@ export class ThreadRuntime {
       if (
         attemptPersisted === true
         && afterSnapshot !== undefined
-        && afterSnapshot.userInputs.length === beforeCount + 1
+        && afterSnapshot.userInputs.length >= beforeCount + 1
+        && afterSnapshot.userInputs.length <= beforeCount + 1 + steeredCount
         && afterSnapshot.userInputStepIndices
       ) {
-        const idx = afterSnapshot.userInputStepIndices[afterSnapshot.userInputStepIndices.length - 1];
+        const idx = afterSnapshot.userInputStepIndices[beforeCount];
         if (typeof idx === "number") {
           nativeUserStepIndex = idx;
         }
@@ -654,7 +1163,7 @@ export class ThreadRuntime {
             lastUserStepIndex,
             lastStepIndex: afterSnapshot.lastStepIndex ?? null,
             ...(attemptPersisted !== undefined ? { persistedAtSettlement: attemptPersisted } : {}),
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
           };
         } else {
           settledWatermark = {
@@ -665,14 +1174,67 @@ export class ThreadRuntime {
             lastUserStepIndex: null,
             lastStepIndex: null,
             persistedAtSettlement: false,
-            ...(attemptMeta.promptText ? { expectedPromptText: attemptMeta.promptText } : {}),
+            ...(watermarkPromptText ? { expectedPromptText: watermarkPromptText } : {}),
           };
         }
         this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
       }
-      const toolEntries = turn.toolMappings();
+      const settledSteerIdentities: SteerIdentityRecord[] = [];
+      for (const steer of acceptedSteers) {
+        if (!steer.clientId) continue;
+        let steerPersisted: boolean | undefined;
+        let steerNativeUserStepIndex: number | undefined;
+        const slot = beforeCount + steer.steerOrder;
+        if (
+          !finalExternalWriteConflict
+          && afterSnapshot !== undefined
+          && afterSnapshot.userInputs.length <= beforeCount + 1 + steeredCount
+        ) {
+          if (slot < afterSnapshot.userInputs.length) {
+            const observed = afterSnapshot.userInputs[slot] ?? "";
+            const exactCountMatch = afterSnapshot.userInputs.length === beforeCount + 1 + steeredCount;
+            const promptMatchesObserved = steer.promptHash
+              ? Boolean(observed) && hashNormalizedPrompt(observed) === steer.promptHash
+              : steer.promptText === ""
+                ? observed === ""
+                : observed === steer.promptText || (steer.promptTruncated && observed.startsWith(steer.promptText));
+            if (exactCountMatch || promptMatchesObserved) {
+              steerPersisted = true;
+              const stepIdx = afterSnapshot.userInputStepIndices?.[slot];
+              if (typeof stepIdx === "number") {
+                steerNativeUserStepIndex = stepIdx;
+              }
+            }
+          } else if (finishedTurn.status !== "completed") {
+            steerPersisted = false;
+          }
+        } else if (finishedTurn.status === "completed") {
+          steerPersisted = true;
+        }
+        const steerPlanEntries =
+          attemptStatus === "completed"
+          && !finalExternalWriteConflict
+          && steerNativeUserStepIndex !== undefined
+          && steer.promptHash
+            ? turn.planEntries(steer.steerOrder)
+            : undefined;
+        settledSteerIdentities.push({
+          steerOrder: steer.steerOrder,
+          clientId: steer.clientId,
+          promptText: steer.promptText,
+          ...(steer.promptHash ? { promptHash: steer.promptHash } : {}),
+          promptTruncated: steer.promptTruncated,
+          afterPersistedTurnCount: slot,
+          ...(steerNativeUserStepIndex !== undefined ? { nativeUserStepIndex: steerNativeUserStepIndex } : {}),
+          ...(steerPersisted !== undefined ? { persisted: steerPersisted } : {}),
+          startedAtMs: steer.startedAtMs,
+          completedAtMs,
+          ...(steerPlanEntries ? { planEntries: steerPlanEntries } : {}),
+        });
+      }
+      const toolEntries = turn.toolMappings(0);
       const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
-        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
+        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries(0) : undefined;
       this.host.onTurnPersisted?.(this.threadId, {
         updatedAt: this.updatedAt,
         turnAttemptUpdate: {
@@ -690,6 +1252,7 @@ export class ThreadRuntime {
           startedAtMs: attemptMeta.startedAtMs,
           completedAtMs,
           ...(planEntries ? { planEntries } : {}),
+          ...(settledSteerIdentities.length > 0 ? { steerIdentities: settledSteerIdentities } : {}),
           ...(attemptStatus !== "completed" && finishedTurn ? { syntheticTurn: finishedTurn } : {}),
         },
         ...(toolEntries.length > 0 ? { toolMappings: { turnId: finishedTurn?.id ?? attemptMeta.turnId, entries: toolEntries } } : {}),
@@ -740,14 +1303,32 @@ export class ThreadRuntime {
     this.appliedModel = undefined;
     this.appliedEffort = undefined;
     this.unsubSession = client.onSession(sessionId, (update) => this.handleSessionUpdate(sessionId, update));
+    this.unsubPromptFulfilled = client.onPromptFulfilled?.(sessionId, () => {
+      const chain = this.activePromptChain;
+      if (chain && (chain.handoffBufferingArmed || chain.unconfirmedSteers.size > 0) && !this.steerUpdateBuffer) {
+        this.steerUpdateBuffer = [];
+      }
+    });
     this.unsubPermission = client.onPermission(sessionId, (params, signal) => this.handlePermissionRequest(params, signal));
   }
 
   private detachSessionHandlers(): void {
     this.unsubSession?.();
     this.unsubSession = undefined;
+    this.unsubPromptFulfilled?.();
+    this.unsubPromptFulfilled = undefined;
     this.unsubPermission?.();
     this.unsubPermission = undefined;
+    this.steerUpdateBuffer = undefined;
+  }
+
+  private flushSteerUpdateBuffer(sessionId: string): void {
+    const buffered = this.steerUpdateBuffer;
+    if (!buffered) return;
+    this.steerUpdateBuffer = undefined;
+    for (const update of buffered) {
+      this.handleSessionUpdate(sessionId, update);
+    }
   }
 
   private async applySessionControls(
@@ -800,6 +1381,10 @@ export class ThreadRuntime {
 
   private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
     if (this.threadId && sessionId !== this.threadId) return;
+    if (this.steerUpdateBuffer) {
+      this.steerUpdateBuffer.push(update);
+      return;
+    }
     if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
       this.availableCommands = update.availableCommands;
       this.host.onAvailableCommands?.(this.cwd, update.availableCommands);
@@ -911,6 +1496,9 @@ export class ThreadRuntime {
         approvalBaseline = {
           userInputCount: this.externalWriteBaseline.userInputCount,
           expectedPromptText: this.externalWriteBaseline.expectedPromptText,
+          ...(this.externalWriteBaseline.expectedSteerPrompts?.length
+            ? { expectedSteerPrompts: [...this.externalWriteBaseline.expectedSteerPrompts] }
+            : {}),
           hasTranscript: this.externalWriteBaseline.hasTranscript || preInspection.kind === "present",
           ...(this.externalWriteBaseline.initialReadFailed ? { initialReadFailed: true } : {}),
           ...(preInspection.kind === "present"

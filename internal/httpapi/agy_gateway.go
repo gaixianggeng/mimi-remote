@@ -41,6 +41,7 @@ var appServerAgyAllowedMethods = map[string]struct{}{
 	"thread/items/list":       {},
 	"thread/name/set":         {},
 	"turn/start":              {},
+	"turn/steer":              {},
 	"turn/interrupt":          {},
 	"model/list":              {},
 	"account/rateLimits/read": {},
@@ -774,6 +775,9 @@ func (r *Router) agyChannelConfig(req *http.Request) appServerChannel {
 	}
 	if !probe.supportsMethod("thread/name/set") {
 		methods = removeAppServerMethod(methods, "thread/name/set")
+	}
+	if !probe.supportsMethod("turn/steer") {
+		methods = removeAppServerMethod(methods, "turn/steer")
 	}
 
 	capabilities := agySpec.Capabilities
