@@ -357,7 +357,13 @@ func TestRouteStoreToleratesCorruptFilesAndKeepsPrivateFields(t *testing.T) {
 		allowed := map[string]bool{
 			"id": true, "kind": true, "runtime": true, "thread_id": true, "project_id": true, "scope_id": true,
 			"cwd": true, "read_only": true, "message_id": true, "turn_id": true, "event": true, "approval_kind": true,
-			"device_ids": true, "created_at": true, "expires_at": true,
+			"device_ids": true, "subscriptions": true, "created_at": true, "expires_at": true,
+		}
+		// 只允许本地连续订阅编号，不能写票据、凭据或新的接收端。
+		subs, ok := records[0]["subscriptions"].(map[string]any)
+		device, found := manager.Devices().Get("one")
+		if !ok || !found || len(subs) != 1 || subs["one"] != device.SubscriptionID || device.SubscriptionID == device.Ticket || device.SubscriptionID == "" {
+			t.Fatal("unexpected routing subscription metadata")
 		}
 		for key := range records[0] {
 			if !allowed[key] {

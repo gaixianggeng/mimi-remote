@@ -181,10 +181,12 @@ func validateTag(field string, value string) error {
 // Payload 里依旧只有本地化 key 和匿名标签，Provider 对会话内容一无所知。
 func BuildAPNsPayload(n ApprovalNotification) ([]byte, error) {
 	aps := map[string]any{}
+	// 同一原生线程编号可能出现在多台电脑或不同运行时。扩展仍用 mimi.session_tag 查标题。
+	group := n.ProfileID + "." + n.Runtime + "." + n.SessionTag
 	switch n.Event {
 	case approvalPushEvent:
 		aps["sound"] = "default"
-		aps["thread-id"] = n.SessionTag
+		aps["thread-id"] = group
 		aps["interruption-level"] = "time-sensitive"
 		aps["category"] = approvalCategoryForKind(n.ApprovalKind)
 		aps["alert"] = map[string]any{
@@ -195,7 +197,7 @@ func BuildAPNsPayload(n ApprovalNotification) ([]byte, error) {
 		}
 		aps["mutable-content"] = 1
 	case completedPushEvent, failedPushEvent, interruptedPushEvent:
-		aps["thread-id"] = n.SessionTag
+		aps["thread-id"] = group
 		aps["category"] = ApprovalDetailsCategory
 		// 普通结果静音，失败仍只提示一次。
 		if n.Event == failedPushEvent {
@@ -205,11 +207,11 @@ func BuildAPNsPayload(n ApprovalNotification) ([]byte, error) {
 			"title-loc-key": "push.message.title." + n.Runtime,
 			"loc-key":       "push.message.body." + strings.TrimPrefix(n.Event, "turn."),
 		}
-		// 允许设备上的通知扩展按 thread-id 查本机缓存改写成会话标题。这里不多带
+		// 允许设备上的通知扩展查本机缓存改写成会话标题。这里不多带
 		// 任何字段：标题不在 Payload 里，缓存未命中或旧版 App 没有扩展时仍显示通用文案。
 		aps["mutable-content"] = 1
 	case holderWaitingPushEvent:
-		aps["thread-id"] = n.SessionTag
+		aps["thread-id"] = group
 		aps["category"] = ApprovalDetailsCategory
 		aps["sound"] = "default"
 		aps["alert"] = map[string]any{
