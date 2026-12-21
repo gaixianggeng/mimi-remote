@@ -1006,12 +1006,12 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertFalse(store.isBusy)
     }
 
-    func testRevocationDuringPaymentOrFirstVerificationOnlySupersedesItsOwnTransaction() async {
+    func testUpdatesDuringPaymentOrFirstVerificationPreserveUnrelatedPurchaseForRetry() async {
         let other = ManagedConnectionTransactionEvidence(
             transactionID: 41, productID: Self.evidence.productID, signedTransaction: "old-purchase"
         )
         for duringPayment in [true, false] {
-            for revoked in [other, Self.evidence] {
+            for (update, offline) in [(other, false), (Self.evidence, false), (other, true)] {
                 let fixture = makeRedemptionStore()
                 await fixture.kit.setPurchase(.success(Self.evidence))
                 if duringPayment {
@@ -1027,9 +1027,10 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
                     await waitUntil { await fixture.api.isResolvePaused }
                 }
                 XCTAssertNil(fixture.store.purchaseWait)
-                await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
-                await fixture.kit.sendTransactionUpdate(.verified(revoked))
-                await waitUntil { await fixture.kit.finishedTransactionIDs == [revoked.transactionID] }
+                let error: Error = offline ? TestError.serverUnavailable : ManagedConnectionEntitlementAPIError.rejected(code: "revoked")
+                await fixture.api.setResult(.failure(error))
+                await fixture.kit.sendTransactionUpdate(.verified(update))
+                await waitUntil { await fixture.api.resolveCount == (duringPayment ? 1 : 2) && fixture.store.status != .resolving }
                 await fixture.api.setResult(.success(Self.grant))
                 if duringPayment {
                     await fixture.kit.resumePurchase()
@@ -1040,10 +1041,12 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
                 observer.cancel()
                 await observer.value
                 XCTAssertEqual(result, .superseded)
-                XCTAssertEqual(fixture.store.status, .revoked)
-                XCTAssertEqual(fixture.store.purchaseWait, revoked == other ? .sync : nil)
+                let finished = await fixture.kit.finishedTransactionIDs
+                XCTAssertEqual(finished, offline ? [] : [update.transactionID])
+                if !offline { XCTAssertEqual(fixture.store.status, .revoked) }
+                XCTAssertEqual(fixture.store.purchaseWait, update == other ? .sync : nil)
                 await fixture.store.retryPurchase()
-                XCTAssertEqual(fixture.store.currentEvidence, revoked == other ? Self.evidence : nil)
+                XCTAssertEqual(fixture.store.currentEvidence, update == other ? Self.evidence : nil)
                 XCTAssertNil(fixture.store.purchaseWait)
             }
         }

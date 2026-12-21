@@ -709,7 +709,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                     if result != .superseded { return result }
                 }
                 // 同笔交易以监听器的最新裁决为准。异笔通知只能抢占操作，不能丢弃已付款的回执。
-                if updatesDuringPurchase?[evidence.transactionID] != evidence.productID, waitingPurchase == nil {
+                // 购买前没有等待项。若异笔通知也遇到断网，重试应优先送验用户刚确认的交易。
+                if updatesDuringPurchase?[evidence.transactionID] != evidence.productID {
                     waitingPurchase = .sync(evidence)
                 }
                 return .superseded
