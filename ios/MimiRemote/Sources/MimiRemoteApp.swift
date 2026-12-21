@@ -429,6 +429,7 @@ struct MimiRemoteApp: App {
     @UIApplicationDelegateAdaptor(PushApplicationDelegate.self) private var pushDelegate
 #endif
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
+    @State private var showsRetiredRedemption = false
     @StateObject private var appStore: AppStore
     @StateObject private var conversationStore: ConversationStore
     @StateObject private var logStore: LogStore
@@ -661,6 +662,11 @@ struct MimiRemoteApp: App {
                 .environmentObject(tailcatExperimentController)
                 .environmentObject(managedConnectionEntitlementStore)
                 .environmentObject(managedConnectionDeviceStore)
+                .alert(L10n.text("ui.managed_subscription_title"), isPresented: $showsRetiredRedemption) {
+                    Button(L10n.text("ui.got_it"), role: .cancel) {}
+                } message: {
+                    Text(ManagedRedemptionLink.retiredMessage)
+                }
                 .onOpenURL { url in
                     if let link = MimiTurnActivityLink(url: url) {
                         // 点按 Live Activity：本机能映射到会话就打开它；冷启动时等会话列表加载，
@@ -673,11 +679,8 @@ struct MimiRemoteApp: App {
                         )
                         return
                     }
-                    if let link = ManagedRedemptionLink(url: url) {
-                        // 入口关闭的构建里没有兑换码这回事，链接也不能绕过开关。
-                        Task { @MainActor in
-                            await managedConnectionEntitlementStore.redeemFromLink(link)
-                        }
+                    if ManagedRedemptionLink(url: url) != nil {
+                        showsRetiredRedemption = true
                         return
                     }
                     Task { @MainActor in

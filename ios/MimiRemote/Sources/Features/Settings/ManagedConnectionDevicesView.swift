@@ -15,6 +15,7 @@ struct ManagedConnectionDevicesView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @State private var isChangingRoute = false
+    @State private var freeRouteTarget: HostScope?
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -109,7 +110,24 @@ struct ManagedConnectionDevicesView: View {
         .refreshable {
             await sessionStore.refreshMimiRelay(entitlementStore)
         }
+        .confirmationDialog(
+            L10n.text("ui.relay_switch_confirm"),
+            isPresented: Binding(get: { freeRouteTarget != nil }, set: { if !$0 { freeRouteTarget = nil } }),
+            titleVisibility: .visible, presenting: freeRouteTarget
+        ) { target in
+            Button(L10n.text("ui.relay_switch_to_free")) { switchToFree(on: target) }
+            Button(L10n.text("ui.cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L10n.text("ui.relay_switch_requires_subscription"))
+        }
         .accessibilityIdentifier("settings.managedConnectionDevices.detail")
+    }
+
+    private func switchToFree(on target: HostScope) {
+        Task {
+            guard target == appStore.activeHostScope else { return }
+            await sessionStore.switchToFreeRelay()
+        }
     }
 
     @ViewBuilder
@@ -126,7 +144,11 @@ struct ManagedConnectionDevicesView: View {
             .accessibilityElement(children: .combine)
         } else {
             Button {
-                Task { await sessionStore.switchToFreeRelay() }
+                if entitlementStore.canPairNewDevice {
+                    switchToFree(on: appStore.activeHostScope)
+                } else {
+                    freeRouteTarget = appStore.activeHostScope
+                }
             } label: {
                 ConnectionRowLabel(
                     title: L10n.text("ui.relay_switch_to_free"), value: L10n.text("ui.relay_tap_to_switch"),
@@ -281,7 +303,11 @@ struct ManagedConnectionDevicesView: View {
     }
 
     private var isEntitled: Bool {
-        Self.hasEntitlementForUpgrade(status: entitlementStore.status, grant: entitlementStore.currentGrant, now: Date())
+        // 已绑定的内测电脑仍可显示当前线路，但不能据此开通另一台电脑。
+        if appStore.activeConnectionProfile?.connectionRoute.isManaged == true {
+            return entitlementStore.hasActiveEntitlement
+        }
+        return entitlementStore.canPairNewDevice
     }
 
     private var computerSelectedMimiButNotActivated: Bool {

@@ -16,7 +16,7 @@ enum MimiRelayGuide: String, Identifiable {
 struct MimiRelayGuideView: View {
     let topic: MimiRelayGuide
     let continueFree: () -> Void
-    let restore: () -> Void
+    let restore: (() -> Void)?
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
@@ -25,16 +25,20 @@ struct MimiRelayGuideView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: topic == .compare ? 16 : 22) {
                     switch topic {
                     case .compare: comparison
                     case .hosting: hosting
                     case .help: help
                     }
                 }
-                .padding(20)
+                .padding(.horizontal, 20)
+                .padding(.vertical, topic == .compare ? 12 : 20)
                 .font(themeStore.uiFont(.body))
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if topic == .compare { comparisonActions }
             }
             .settingsDetailPage(tokens: tokens, width: 540)
             .navigationTitle(topic.title)
@@ -58,13 +62,37 @@ struct MimiRelayGuideView: View {
             paragraph("ui.relay_compare_fee", "ui.relay_compare_fee_detail")
             hostingLink
         }
-        VStack(spacing: 5) {
-            Button(L10n.text("ui.relay_compare_return")) { dismiss() }
-                .buttonStyle(MimiRelayPrimaryStyle(tokens: tokens))
-            Button(L10n.text("ui.relay_continue_free"), action: continueFree)
-                .frame(minHeight: 44)
+    }
+
+    private var comparisonActions: some View {
+        VStack(spacing: 0) {
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 20) {
+                    freeButton.fixedSize(horizontal: true, vertical: false)
+                    returnButton.frame(minWidth: 190)
+                }
+                VStack(spacing: 4) {
+                    returnButton
+                    freeButton
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .frame(maxWidth: .infinity)
+        .background(tokens.background)
+    }
+
+    private var returnButton: some View {
+        Button(L10n.text("ui.relay_compare_return")) { dismiss() }
+            .buttonStyle(MimiRelayPrimaryStyle(tokens: tokens))
+            .accessibilityIdentifier("settings.managedSubscription.backToPlans")
+    }
+
+    private var freeButton: some View {
+        Button(L10n.text("ui.relay_continue_free"), action: continueFree)
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("settings.managedSubscription.continueFree")
     }
 
     private var hostingLink: some View {
@@ -96,11 +124,13 @@ struct MimiRelayGuideView: View {
     private var help: some View {
         Text(L10n.text("ui.relay_help_detail")).lineSpacing(4)
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: restore) {
-                Label(L10n.text("ui.restore_purchases"), systemImage: "arrow.clockwise")
+            if let restore {
+                Button(action: restore) {
+                    Label(L10n.text("ui.restore_purchases"), systemImage: "arrow.clockwise")
+                }
+                .frame(minHeight: 48)
+                Divider()
             }
-            .frame(minHeight: 48)
-            Divider()
             Link(destination: AppExternalLinks.manageSubscriptions) {
                 Label(L10n.text("ui.relay_manage_apple"), systemImage: "creditcard")
             }

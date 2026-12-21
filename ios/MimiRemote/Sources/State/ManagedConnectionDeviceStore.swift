@@ -275,22 +275,15 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
     private func validEntitlementGrant(
         refreshIfMissing: Bool = true
     ) async throws -> ManagedConnectionEntitlementGrant {
-        if let grant = entitlementStore.currentGrant,
-           grant.entitlement.expiresAt > now(),
-           grant.tokenExpiresAt > now()
-        {
-            return grant
-        }
-        if refreshIfMissing {
+        let valid = entitlementStore.currentGrant.map { $0.tokenExpiresAt > now() && $0.entitlement.expiresAt > now() }
+        if refreshIfMissing, valid != true {
             await entitlementStore.refreshEntitlement()
-            if let grant = entitlementStore.currentGrant,
-               grant.entitlement.expiresAt > now(),
-               grant.tokenExpiresAt > now()
-            {
-                return grant
-            }
         }
-        throw ManagedConnectionDeviceStoreError.subscriptionRequired
+        guard entitlementStore.canPairNewDevice, let grant = entitlementStore.currentGrant,
+              grant.entitlement.expiresAt > now(), grant.tokenExpiresAt > now() else {
+            throw ManagedConnectionDeviceStoreError.subscriptionRequired
+        }
+        return grant
     }
 
     private func currentManagementScope() -> ManagementLeaseScope {

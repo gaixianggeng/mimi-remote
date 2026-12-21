@@ -23,6 +23,46 @@ final class MimiRelayPresentationTests: XCTestCase {
         )
     }
 
+    func testToolbarRestoreIsOnlyForAnOffer() {
+        typealias Page = ManagedConnectionSubscriptionView
+        XCTAssertTrue(Page.showsOffer(.available, wantsOffer: false))
+        for status in [ManagedConnectionEntitlementStore.Status.expired, .revoked] {
+            XCTAssertFalse(Page.showsOffer(status, wantsOffer: false))
+            XCTAssertTrue(Page.showsOffer(status, wantsOffer: true))
+        }
+        for status in [ManagedConnectionEntitlementStore.Status.loading, .resolving, .pending, .failed("offline")] {
+            XCTAssertFalse(Page.showsOffer(status, wantsOffer: true))
+        }
+    }
+
+    func testRelayDetailsFollowDeviceNavigationAndRejectStaleClosures() {
+        let navigation = SettingsNavigationState(isWorkbench: true)
+        let target = HostScope(profileID: "desk", installationID: "first", generation: 1)
+        let next = HostScope(profileID: "desk", installationID: "second", generation: 2)
+        let check = MimiRelayDetail.connectionCheck(entitlementID: "paid", host: target)
+        let devices = MimiRelayDetail.devices(entitlementID: "paid")
+        XCTAssertTrue(check.matches(entitlementID: "paid", host: target))
+        XCTAssertTrue(check.matches(
+            entitlementID: "paid", host: HostScope(profileID: "desk", installationID: "first", generation: 2)
+        ))
+        XCTAssertFalse(check.matches(entitlementID: "paid", host: next))
+        XCTAssertTrue(devices.matches(entitlementID: "paid", host: next))
+        for detail in [check, devices] {
+            XCTAssertFalse(detail.matches(entitlementID: nil, host: target))
+            XCTAssertFalse(detail.matches(entitlementID: "other", host: target))
+            navigation.mePath = [.connection, .managedConnection]
+            navigation.push(.relayDetail(detail), usesDevicePath: false)
+            navigation.migrateDevicesToWide()
+            XCTAssertEqual(navigation.devicePath, [.managedConnection, .relayDetail(detail)])
+            navigation.closeRelayDetail(detail, usesDevicePath: true)
+            XCTAssertEqual(navigation.devicePath, [.managedConnection])
+            navigation.migrateDevicesToCompact()
+            navigation.mePath = [.connection, .addComputer]
+            navigation.closeRelayDetail(detail, usesDevicePath: false)
+            XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        }
+    }
+
     func testSelectionTracksStorefrontProductsAndCurrentEligibility() {
         let annual = product(annual: true, trial: true)
         let monthly = product(annual: false, trial: false)

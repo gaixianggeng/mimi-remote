@@ -172,12 +172,16 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
             pairingMacTailcatPublicKey: "nodekey:pair", mobileTailcatPublicKey: "nodekey:mobile"
         )
         let newGrant = ManagedConnectionEntitlementGrant(
-            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.betaRedemption,
+            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.monthly,
                 status: .active, expiresAt: now.addingTimeInterval(3600)),
             token: "new-token-that-is-long-enough", tokenExpiresAt: now.addingTimeInterval(600)
         )
-        await fixture.entitlementAPI.setRedemptionGrant(newGrant)
-        await fixture.entitlementStore.redeem(code: "MIMI-TEST-CODE")
+        await fixture.entitlementAPI.setGrant(newGrant)
+        await fixture.storeKit.setEvidence(.init(
+            transactionID: 43, productID: ManagedConnectionProductID.monthly, signedTransaction: "fixture-second"
+        ))
+        await fixture.entitlementStore.refreshEntitlement()
+        XCTAssertEqual(fixture.entitlementStore.currentGrant?.entitlement.id, newGrant.entitlement.id)
         await fixture.api.failNextRegistrationWithCredentialConflict()
         _ = try await fixture.store.authorizeManagedPairing(
             macInstallationID: "20000000-0000-4000-8000-000000000001", macTailcatPublicKey: "nodekey:mac",
@@ -526,6 +530,23 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         await store.refreshDevices()
         await store.refreshDevices()
 
+        XCTAssertTrue(entitlementStore.hasActiveEntitlement)
+        XCTAssertFalse(entitlementStore.canPairNewDevice)
+        do {
+            _ = try await store.authorizeManagedPairing(
+                macInstallationID: "new-computer", macTailcatPublicKey: "nodekey:mac",
+                pairingMacTailcatPublicKey: "nodekey:pair", mobileTailcatPublicKey: "nodekey:mobile"
+            )
+            XCTFail("Legacy access cannot register a new device")
+        } catch ManagedConnectionDeviceStoreError.subscriptionRequired {
+        } catch {
+            XCTFail("Unexpected pairing failure")
+        }
+        let registrations = await api.registrationCount
+        let authorizations = await api.authorizationCount
+        XCTAssertEqual(registrations, 0)
+        XCTAssertEqual(authorizations, 0)
+
         let codes = await api.redemptionManagementCodes
         let storeKitSessions = await api.lastManagementEvidence
         XCTAssertEqual(codes, ["MIMI-CODE"], "管理凭证未过期时复用，不重复创建")
@@ -725,7 +746,8 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
             let page = NavigationStack {
                 ScrollView {
                     MimiRelayMembershipView(
-                        entitlement: access, showSetup: .constant(setup), scan: {}, manage: {}, restore: {}, plans: {}, busy: false
+                        entitlement: access, showSetup: .constant(setup), scan: {}, manage: {}, restore: {}, plans: {},
+                        openDetail: { _ in }, busy: false
                     )
                 }
                 .background(tokens.background)
@@ -864,7 +886,11 @@ private actor MIM260StoreKitFake: ManagedConnectionStoreKitClient {
 }
 
 private actor MIM260EntitlementAPIFake: ManagedConnectionEntitlementAPIClient {
-    let grant: ManagedConnectionEntitlementGrant
+    private var grant: ManagedConnectionEntitlementGrant
+
+    func setGrant(_ grant: ManagedConnectionEntitlementGrant) {
+        self.grant = grant
+    }
 
     init(grant: ManagedConnectionEntitlementGrant) {
         self.grant = grant

@@ -51,7 +51,25 @@ final class MimiRelayConnectionCheckTests: XCTestCase {
         XCTAssertNil(check.result)
         check.finish(.connected(.derp), attempt: try XCTUnwrap(check.attempt))
         XCTAssertEqual(check.result, .connected(.derp))
-        check.updateNetwork(.wifi)
+    }
+
+    func testCompletedCheckSurvivesControlCenterAndWiFiUntilDismissed() throws {
+        var check = Check()
+        check.updateNetwork(.cellular)
+        check.start()
+        XCTAssertFalse(check.canPerformAction)
+        check.finish(.connected(.direct), attempt: try XCTUnwrap(check.attempt))
+        for network in [Check.Network.checking, .wifi, .other, .unavailable, .cellular, .wifi] {
+            check.updateNetwork(network)
+            check.connectionChanged()
+            XCTAssertEqual(check.network, network)
+            XCTAssertTrue(check.canPerformAction)
+            check.start()
+            XCTAssertNil(check.attempt)
+            XCTAssertEqual(check.result, .connected(.direct))
+        }
+        check.reset()
+        XCTAssertFalse(check.canPerformAction)
         XCTAssertNil(check.result)
     }
 

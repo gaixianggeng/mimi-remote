@@ -34789,6 +34789,22 @@
         }
       }
     },
+    "ui.relay_switch_requires_subscription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching this computer back to Mimi Relay will require an active subscription. Beta access won’t let you switch back."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换后，这台电脑需要有效订阅才能重新启用 Mimi 中转。原有内测资格无法用来切回。"
+          }
+        }
+      }
+    },
     "ui.relay_switch_confirm": {
       "localizations": {
         "en": {
@@ -35009,6 +35025,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂时无法确认订阅"
+          }
+        }
+      }
+    },
+    "ui.relay_redemption_ended": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内测邀请码已停止兑换。已绑定的设备可以继续使用 Mimi 中转。要接入新设备，请通过 App Store 订阅。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta invite codes can no longer be redeemed. You can keep using Mimi Relay on linked devices. To connect a new device, subscribe through the App Store."
           }
         }
       }

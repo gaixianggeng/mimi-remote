@@ -862,21 +862,19 @@ extension TailcatExperimentRoutingTests {
 
         let grant = ManagedConnectionEntitlementGrant(
             entitlement: ManagedConnectionEntitlement(
-                id: "ent-1", productID: ManagedConnectionProductID.betaRedemption, status: .active,
+                id: "ent-1", productID: ManagedConnectionProductID.monthly, status: .active,
                 expiresAt: Date().addingTimeInterval(3600)
             ),
             token: "tok", tokenExpiresAt: Date().addingTimeInterval(900)
         )
-        struct StubEntitlementAPI: ManagedConnectionEntitlementAPIClient {
-            let grant: ManagedConnectionEntitlementGrant
-            func resolve(signedAppTransaction: String, signedTransaction: String) async throws -> ManagedConnectionEntitlementGrant { grant }
-            func redeem(code: String) async throws -> ManagedConnectionEntitlementGrant { grant }
-        }
+        let kit = StoreKitFake()
+        await kit.setCurrent(.verified(.init(
+            transactionID: 42, productID: grant.entitlement.productID, signedTransaction: "fixture"
+        )), productID: grant.entitlement.productID)
         let entitlements = ManagedConnectionEntitlementStore(
-            storeKit: LiveManagedConnectionStoreKitClient(),
-            entitlementAPI: StubEntitlementAPI(grant: grant)
+            storeKit: kit, entitlementAPI: EntitlementAPIFake(result: .success(grant))
         )
-        await entitlements.redeem(code: "MIMI-TEST-1200")
+        await entitlements.refreshEntitlement()
 
         let sessions = SessionStore(
             appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),

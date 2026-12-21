@@ -24,10 +24,24 @@ struct MimiRelayConnectionCheck {
     private(set) var attempt: UUID?
     private(set) var result: Result?
 
+    var succeeded: Bool {
+        if case .connected = result { return true }
+        return false
+    }
+
+    var canPerformAction: Bool {
+        attempt == nil && (succeeded || network == .cellular)
+    }
+
     mutating func updateNetwork(_ network: Network) {
         guard network != self.network else { return }
         self.network = network
-        reset()
+        connectionChanged()
+    }
+
+    mutating func connectionChanged() {
+        // 成功记录的是刚才的试连。打开控制中心、恢复 Wi-Fi 或重连都不应抹掉它。
+        if !succeeded { reset() }
     }
 
     mutating func reset() {
@@ -36,7 +50,7 @@ struct MimiRelayConnectionCheck {
     }
 
     mutating func start() {
-        guard network == .cellular, attempt == nil else { return }
+        guard canPerformAction, !succeeded else { return }
         result = nil
         attempt = UUID()
     }
@@ -127,11 +141,13 @@ struct MimiRelayConnectionCheckView: View {
             VStack(spacing: 24) {
                 statusHeader
                 VStack(spacing: 14) {
-                    Label(networkLabel, systemImage: isReady ? "cellularbars" : "network")
-                        .foregroundStyle(isReady ? tokens.success : tokens.secondaryText)
-                        .settingsDetailFont(weight: .medium)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Divider()
+                    if !succeeded {
+                        Label(networkLabel, systemImage: isReady ? "cellularbars" : "network")
+                            .foregroundStyle(isReady ? tokens.success : tokens.secondaryText)
+                            .settingsDetailFont(weight: .medium)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                    }
                     Label(appStore.activeConnectionProfile?.displayName ?? L10n.text("ui.relay_this_computer"),
                           systemImage: "desktopcomputer")
                         .settingsTitleFont(weight: .semibold)
@@ -160,22 +176,16 @@ struct MimiRelayConnectionCheckView: View {
             guard !Task.isCancelled else { return }
             check.finish(result, attempt: attempt)
         }
-        .onChange(of: appStore.activeHostScope) { _, _ in
-            check.reset()
-            dismiss()
-        }
-        .onChange(of: appStore.connectionGeneration) { _, _ in check.reset() }
-        .onChange(of: controller.state) { _, _ in check.reset() }
+        .onChange(of: appStore.activeHostScope) { _, _ in check.connectionChanged() }
+        .onChange(of: appStore.connectionGeneration) { _, _ in check.connectionChanged() }
+        .onChange(of: controller.state) { _, _ in check.connectionChanged() }
         .onDisappear { check.reset() }
         .accessibilityIdentifier("settings.relay.connectionCheck")
     }
 
     private var isReady: Bool { check.network == .cellular }
 
-    private var succeeded: Bool {
-        if case .connected = check.result { return true }
-        return false
-    }
+    private var succeeded: Bool { check.succeeded }
 
     private var statusHeader: some View {
         VStack(spacing: 12) {
@@ -219,8 +229,8 @@ struct MimiRelayConnectionCheckView: View {
                 .background(tokens.primaryAction, in: Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(!isReady || check.attempt != nil)
-        .opacity(isReady && check.attempt == nil ? 1 : 0.5)
+        .disabled(!check.canPerformAction)
+        .opacity(check.canPerformAction ? 1 : 0.5)
         .accessibilityIdentifier("settings.relay.connectionCheck.start")
     }
 

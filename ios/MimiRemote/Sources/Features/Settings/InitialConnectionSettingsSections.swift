@@ -770,7 +770,7 @@ struct InitialConnectionSettingsSections: View {
     /// 所以粘贴在这里是写明文字的次按钮，而不是只有图标；地址 + 访问码收在最后一行。
     @ViewBuilder
     private func firstConnectionGuideSections(tokens: ThemeTokens) -> some View {
-        // 新用户可能先点了兑换链接：告诉他结果和下一步，配对后工作台会接着带他走完。
+        // 保留既有内测资格的说明，新增设备需要订阅。
         if managedConnectionEntitlementStore.isRedemptionEntitlement {
             Section {
                 Label(L10n.text("ui.relay_beta_detail"), systemImage: "checkmark.circle.fill")
@@ -1339,13 +1339,6 @@ struct InitialConnectionSettingsSections: View {
         qrScannerPresentation.request(
             intent, from: scannerHost,
             onSubmit: { rawValue, intent in
-                // 「扫电脑」入口扫到另一台设备出示的邀请码：按系统相机打开链接处理，
-                // 后续启用和跳转由工作台统一完成，不报成配对失败（#989）。
-                if let url = URL(string: rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   let link = ManagedRedemptionLink(url: url) {
-                    await managedConnectionEntitlementStore.redeemFromLink(link)
-                    return managedConnectionEntitlementStore.redemptionScanResult
-                }
                 return await applyScannedConnection(rawValue, intent: intent)
             },
             onChooseManualConnection: { intent in

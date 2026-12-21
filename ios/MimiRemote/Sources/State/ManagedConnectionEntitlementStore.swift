@@ -29,7 +29,7 @@ enum ManagedRedemptionCode {
     }
 }
 
-/// `mimi://redeem?code=...`：网页上的「打开 App 兑换」按钮跳到这里。
+/// 识别旧内测链接，避免把它交给电脑配对流程。
 struct ManagedRedemptionLink: Equatable {
     let code: String?
 
@@ -44,6 +44,14 @@ struct ManagedRedemptionLink: Equatable {
         code = value.flatMap(ManagedRedemptionCode.extract(from:))
     }
 
+    static var retiredMessage: String { L10n.text("ui.relay_redemption_ended") }
+
+    static func scannerRejection(for rawValue: String) -> QRCodeScannerSubmissionResult? {
+        guard let url = URL(string: rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+              Self(url: url) != nil else { return nil }
+        return .rejected(retiredMessage)
+    }
+
     /// 已开通的设备出示给另一台设备的二维码内容（#989）。
     static func url(forCode code: String) -> URL? {
         var components = URLComponents()
@@ -56,12 +64,6 @@ struct ManagedRedemptionLink: Equatable {
 
 @MainActor
 final class ManagedConnectionEntitlementStore: ObservableObject {
-    /// 从兑换链接进来后，工作台该带用户去哪一页。首次连接时工作台还不存在，所以先记下来。
-    enum PendingRoute: Equatable {
-        case connectComputer
-        case redemption
-    }
-
     enum RestoreResult: Equatable {
         case restored
         case redemptionOnly
@@ -74,6 +76,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         case pending
         case sync
         case cancelled
+        case offerChanged
         case failed(String)
         case superseded
     }
@@ -129,7 +132,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     /// 即使旧授权仍可用，也要能说明这次恢复未能完成。用户取消和查无购买不算错误。
     @Published private(set) var restoreErrorMessage: String?
     @Published private(set) var redemptionErrorMessage: String?
-    @Published private(set) var pendingRoute: PendingRoute?
     private(set) var currentEvidence: ManagedConnectionTransactionEvidence?
 
     private let storeKit: any ManagedConnectionStoreKitClient
@@ -188,6 +190,12 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                   activeTransactionOperations == 0 else { return }
             restore(previousGrant, otherwise: .failed(userFacingMessage(for: error)))
         }
+    }
+
+    /// 冷启动时交易监听可能比商品列表先到。等待页只补商品信息，不重新送验或发起恢复。
+    func loadWaitingProductsIfNeeded() async {
+        guard waitingProductID != nil, products.isEmpty else { return }
+        try? await reloadProducts()
     }
 
     func refreshProducts() async {
@@ -347,8 +355,9 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                 if purchaseWait != .pending || waitingProductID == evidence.productID {
                     waitingPurchase = nil
                 }
-            } else if previousGrant == nil || currentEvidence?.transactionID != evidence.transactionID {
-                // 已有同一笔有效授权的日常续签短暂失败，不应把订阅管理切成购买等待页。
+            } else if currentEvidence?.transactionID != evidence.transactionID ||
+                        currentEvidence?.productID != evidence.productID {
+                // 已经签发过的交易续签失败不算新购。短期授权过期仍由 applyFailure 收回。
                 waitingPurchase = .sync(evidence)
             }
             if error is CancellationError {
@@ -526,26 +535,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         await refreshDeferredEntitlement()
     }
 
-    /// 点兑换链接：结果要带用户到对应页面，否则开通了也不知道下一步。
-    func redeemFromLink(_ link: ManagedRedemptionLink) async {
-        guard let code = link.code else {
-            redemptionErrorMessage = L10n.text("ui.managed_redemption_invalid")
-            pendingRoute = .redemption
-            return
-        }
-        await redeem(code: code)
-        pendingRoute = isRedemptionEntitlement ? .connectComputer : .redemption
-    }
-
-    func consumePendingRoute() -> PendingRoute? {
-        defer { pendingRoute = nil }
-        return pendingRoute
-    }
-
-    func setRedemptionError(_ message: String) {
-        redemptionErrorMessage = message
-    }
-
     private func performRedemption(code: String) async {
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
@@ -644,19 +633,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         hasTransferableRedemption ? savedRedemptionCode : nil
     }
 
-    /// 把刚结束的一次兑换翻译成扫码页的结果。
-    var redemptionScanResult: QRCodeScannerSubmissionResult {
-        if let redemptionErrorMessage { return .rejected(redemptionErrorMessage) }
-        return isRedemptionEntitlement
-            ? .activated(L10n.text("ui.managed_transfer_success"))
-            : .rejected(L10n.text("ui.managed_redemption_invalid"))
-    }
-
-    /// 过期或撤销时用兑换码的说法：内测用户没有买过订阅。
-    var hasSavedRedemptionCode: Bool {
-        savedRedemptionCode != nil
-    }
-
     /// 内测资格与 Apple 订阅单独展示，只有真实订阅可以管理续费。
     var isRedemptionEntitlement: Bool {
         guard case .entitled(let entitlement) = status else { return false }
@@ -672,6 +648,12 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         )
     }
 
+    /// 旧内测设备可以继续使用和管理。新设备配对和自动启用只认正式订阅。
+    var canPairNewDevice: Bool {
+        guard let entitlement = currentGrant?.entitlement else { return false }
+        return entitlement.expiresAt > now() && ManagedConnectionProductID.all.contains(entitlement.productID)
+    }
+
     @discardableResult
     func purchase(productID: String) async -> PurchaseResult {
         guard activeTransactionOperations == 0, waitingPurchase == nil,
@@ -682,6 +664,10 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         let result = await performPurchase(productID: productID, generation: generation)
         await refreshDeferredEntitlement()
         await refreshProducts()
+        // 前台刷新也会递增代次。若仍在看同一类报价，提醒用户重新确认，绝不自动重购。
+        if result == .offerChanged, purchaseWait == nil, status == .available || isRedemptionEntitlement {
+            return .offerChanged
+        }
         // 用户关闭 Apple 弹窗期间可能已有新交易或撤销生效，不能再显示过时的购买结果。
         guard isLatest(generation) else { return .superseded }
         return result
@@ -718,6 +704,14 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             guard isLatest(generation) else { return .superseded }
             restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
             return .cancelled
+        } catch ManagedConnectionStoreKitError.offerChanged {
+            guard isLatest(generation) else { return .superseded }
+            // 作废已展示的报价和在途请求。即使这次重新取价失败，也不能再显示已失效的试用或价格。
+            productGeneration &+= 1
+            products = []
+            storefrontCountryCode = nil
+            restore(previousGrant, otherwise: .available)
+            return .offerChanged
         } catch {
             guard isLatest(generation) else { return .superseded }
             let message = userFacingMessage(for: error)
@@ -728,7 +722,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
 
     @discardableResult
     func restorePurchases() async -> RestoreResult? {
-        guard activeTransactionOperations == 0 else { return nil }
+        guard activeTransactionOperations == 0, purchaseWait == nil else { return nil }
         let result = await performRestore()
         let generation = operationGeneration
         let revision = stateRevision

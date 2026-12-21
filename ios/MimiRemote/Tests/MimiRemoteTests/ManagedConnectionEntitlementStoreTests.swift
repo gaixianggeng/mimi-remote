@@ -88,6 +88,14 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
     /// 看一眼 Mimi 页不等于选择 Mimi：返回后线路和设备页显示都不能变。
     func testOpeningMimiPageDoesNotChooseMimi() async throws {
+        try await verifyOpeningMimiPage(waitingForSync: false)
+    }
+
+    func testOpeningDuringSyncLoadsPlanWithoutRestoringOrChangingRoute() async throws {
+        try await verifyOpeningMimiPage(waitingForSync: true)
+    }
+
+    private func verifyOpeningMimiPage(waitingForSync: Bool) async throws {
         let suite = "MimiPage.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -109,7 +117,14 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
             appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
             tailcatExperimentController: controller, clientFactory: { client }
         )
-        let entitlements = makeRedemptionStore().store
+        let fixture = makeRedemptionStore()
+        let entitlements = fixture.store
+        if waitingForSync {
+            await fixture.kit.setCurrent(.verified(Self.evidence), productID: Self.evidence.productID)
+            await fixture.api.setResult(.failure(TestError.serverUnavailable))
+            await entitlements.refreshEntitlement()
+            await fixture.kit.setProducts([Self.updatedProduct])
+        }
         let themeDefaults = try XCTUnwrap(UserDefaults(suiteName: suite + ".theme"))
         defer { themeDefaults.removePersistentDomain(forName: suite + ".theme") }
 
@@ -131,10 +146,28 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         // 查到结果说明页面的 .task 确实跑过，否则后面的断言不证明任何事。
         // 状态会先经过 .resolving，必须等到最终结果；CI 上这一步可能要一两秒。
         let deadline = Date().addingTimeInterval(10)
-        while entitlements.status != .available, Date() < deadline {
+        while waitingForSync ? entitlements.products.isEmpty : entitlements.status != .available {
+            if Date() >= deadline { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertEqual(entitlements.status, .available)
+        if waitingForSync {
+            XCTAssertEqual(entitlements.products, [Self.updatedProduct])
+            XCTAssertEqual(entitlements.purchaseWait, .sync)
+            let syncs = await fixture.kit.syncCount
+            let resolves = await fixture.api.resolveCount
+            XCTAssertEqual(syncs, 0)
+            XCTAssertEqual(resolves, 1)
+            window.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "RelayWaiting"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        } else {
+            XCTAssertEqual(entitlements.status, .available)
+        }
         XCTAssertEqual(controller.relayServiceChoice(profileID: profile.id), .tailcatDefault)
     }
 
@@ -207,33 +240,19 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertNil(try link("https://redeem/?code=MIMI-AB12-CD34-EF56-GH78"))
     }
 
-    func testRedeemLinkRoutesToConnectStepOnSuccess() async throws {
-        let fixture = makeRedemptionStore()
-        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
-        let link = try XCTUnwrap(ManagedRedemptionLink(url: XCTUnwrap(URL(string: "mimi://redeem?code=MIMI-AB12-CD34-EF56-GH78"))))
-
-        await fixture.store.redeemFromLink(link)
-
-        XCTAssertEqual(fixture.store.pendingRoute, .connectComputer)
-        XCTAssertEqual(fixture.store.consumePendingRoute(), .connectComputer)
-        XCTAssertNil(fixture.store.pendingRoute)
-        XCTAssertEqual(fixture.codes.load(), "MIMI-AB12-CD34-EF56-GH78")
-    }
-
-    func testRedeemLinkFailureRoutesToErrorPage() async throws {
-        let fixture = makeRedemptionStore()
-        await fixture.store.load()
-        let invalid = try XCTUnwrap(ManagedRedemptionLink(url: XCTUnwrap(URL(string: "mimi://redeem?code=bad"))))
-        await fixture.store.redeemFromLink(invalid)
-        XCTAssertEqual(fixture.store.pendingRoute, .redemption)
-        XCTAssertEqual(fixture.store.redemptionErrorMessage, L10n.text("ui.managed_redemption_invalid"))
-        let redeemed = await fixture.api.redeemedCodes
-        XCTAssertTrue(redeemed.isEmpty, "格式错误的码不发到服务端")
-
-        _ = fixture.store.consumePendingRoute()
-        let rejected = try XCTUnwrap(ManagedRedemptionLink(url: XCTUnwrap(URL(string: "mimi://redeem?code=MIMI-AB12-CD34-EF56-GH78"))))
-        await fixture.store.redeemFromLink(rejected)
-        XCTAssertEqual(fixture.store.pendingRoute, .redemption)
+    func testRetiredLinksAreRejectedBeforePairingOrRedemption() throws {
+        for scheme in ["mimi", "mimiremote"] {
+            for suffix in ["", "?code=bad", "?code=MIMI-AB12-CD34-EF56-GH78"] {
+                let raw = "\(scheme)://redeem\(suffix)"
+                XCTAssertNotNil(ManagedRedemptionLink(url: try XCTUnwrap(URL(string: raw))))
+                XCTAssertEqual(
+                    ManagedRedemptionLink.scannerRejection(for: " \(raw)\n"),
+                    .rejected(L10n.text("ui.relay_redemption_ended"))
+                )
+            }
+        }
+        XCTAssertNil(ManagedRedemptionLink.scannerRejection(for: "mimi://pair"))
+        XCTAssertNil(ManagedRedemptionLink.scannerRejection(for: "https://redeem/"))
     }
 
     // MARK: - 转给另一台设备（#989）
@@ -326,21 +345,19 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertEqual(ManagedRedemptionCode.extract(from: url.absoluteString), "MIMI-AB12-CD34-EF56-GH78")
     }
 
-    func testScannedRedemptionReportsOutcomeToScanner() async {
-        let success = makeRedemptionStore()
-        await success.api.setRedeemResult(.success(Self.redemptionGrant))
-        await success.store.redeem(code: "MIMI-AAAA-BBBB-CCCC-DDDD")
+    func testRetiredScanCannotReplaceAnExistingBetaGrant() async {
+        let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
+        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+        await fixture.store.refreshEntitlement()
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+        XCTAssertFalse(fixture.store.canPairNewDevice)
         XCTAssertEqual(
-            success.store.redemptionScanResult,
-            .activated(L10n.text("ui.managed_transfer_success")),
-            "「扫电脑」入口扫到邀请码时标题也要说开通成功"
+            ManagedRedemptionLink.scannerRejection(for: "mimi://redeem?code=MIMI-AAAA-BBBB-CCCC-DDDD"),
+            .rejected(ManagedRedemptionLink.retiredMessage)
         )
-
-        let failure = makeRedemptionStore()
-        await failure.store.redeem(code: "MIMI-AAAA-BBBB-CCCC-DDDD")
-        let message = failure.store.redemptionErrorMessage
-        XCTAssertNotNil(message)
-        XCTAssertEqual(failure.store.redemptionScanResult, .rejected(message ?? ""))
+        let redeemed = await fixture.api.redeemedCodes
+        XCTAssertEqual(redeemed, ["MIMI-SAVED"])
+        XCTAssertEqual(fixture.store.currentGrant?.entitlement.id, "entitlement-beta")
     }
 
     func testRedemptionScannerHidesComputerPairingFallbacks() {
@@ -1021,6 +1038,58 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         }
     }
 
+    func testChangedOfferReturnsToUpdatedPlansWithoutSubmittingAgain() async {
+        for beta in [false, true] {
+            let fixture = makeRedemptionStore(savedCode: beta ? "MIMI-SAVED" : nil)
+            await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+            await fixture.kit.setProducts([Self.oldProduct])
+            await fixture.store.load()
+            let original = fixture.store.currentGrant
+            await fixture.kit.setProducts([Self.updatedProduct])
+            await fixture.kit.setPurchaseError(ManagedConnectionStoreKitError.offerChanged)
+
+            let result = await fixture.store.purchase(productID: Self.oldProduct.id)
+
+            XCTAssertEqual(result, .offerChanged)
+            XCTAssertTrue(ManagedConnectionSubscriptionView.showsOffer(fixture.store.status, wantsOffer: beta))
+            XCTAssertEqual(fixture.store.currentGrant, original)
+            XCTAssertNil(fixture.store.purchaseWait)
+            XCTAssertEqual(fixture.store.products, [Self.updatedProduct])
+            let attempts = await fixture.kit.purchaseCount
+            XCTAssertEqual(attempts, 1)
+        }
+    }
+
+    func testChangedOfferNoticeSurvivesDeferredForegroundRefresh() async {
+        let fixture = makeRedemptionStore()
+        await fixture.kit.setProducts([Self.oldProduct])
+        await fixture.store.load()
+        await fixture.kit.pausePurchase()
+        await fixture.kit.setPurchaseError(ManagedConnectionStoreKitError.offerChanged)
+        let purchase = Task { await fixture.store.purchase(productID: Self.oldProduct.id) }
+        await waitUntil { await fixture.kit.isPurchasePaused }
+        await fixture.store.refreshEntitlement()
+        await fixture.kit.setProducts([Self.updatedProduct])
+        await fixture.kit.resumePurchase()
+        let result = await purchase.value
+        XCTAssertEqual(result, .offerChanged)
+        XCTAssertEqual(fixture.store.status, .available)
+        XCTAssertEqual(fixture.store.products, [Self.updatedProduct])
+    }
+
+    func testChangedOfferCannotReuseStalePriceWhenReloadFails() async {
+        let fixture = makeRedemptionStore()
+        await fixture.kit.setProducts([Self.oldProduct])
+        await fixture.store.load()
+        await fixture.kit.setProductsError(TestError.serverUnavailable)
+        await fixture.kit.setPurchaseError(ManagedConnectionStoreKitError.offerChanged)
+        let result = await fixture.store.purchase(productID: Self.oldProduct.id)
+        XCTAssertEqual(result, .offerChanged)
+        XCTAssertEqual(fixture.store.status, .available)
+        XCTAssertEqual(fixture.store.productsUnavailableReason, .temporarilyUnavailable)
+        XCTAssertTrue(fixture.store.products.isEmpty)
+    }
+
     func testStorefrontRefreshUpdatesCatalogWithoutInterruptingPurchase() async {
         let storeKit = StoreKitFake()
         await storeKit.setProducts([Self.oldProduct])
@@ -1263,6 +1332,16 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
             XCTAssertEqual(fixture.store.purchaseWait, .sync)
             XCTAssertNil(fixture.store.currentGrant)
+            await fixture.kit.setProducts([Self.updatedProduct])
+            await fixture.store.loadWaitingProductsIfNeeded()
+            XCTAssertEqual(fixture.store.products, [Self.updatedProduct])
+            XCTAssertEqual(fixture.store.purchaseWait, .sync)
+            let resolves = await fixture.api.resolveCount
+            XCTAssertEqual(resolves, 1)
+            let restored = await fixture.store.restorePurchases()
+            XCTAssertNil(restored)
+            let syncs = await fixture.kit.syncCount
+            XCTAssertEqual(syncs, 0)
             if revoked {
                 await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
             } else {
@@ -1295,6 +1374,8 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertEqual(fixture.store.purchaseWait, .pending)
         let restored = await fixture.store.restorePurchases()
         XCTAssertNil(restored)
+        let syncs = await fixture.kit.syncCount
+        XCTAssertEqual(syncs, 0)
         XCTAssertNil(fixture.store.restoreErrorMessage)
         XCTAssertEqual(fixture.store.purchaseWait, .pending)
         XCTAssertEqual(fixture.store.status, .pending)
@@ -1775,6 +1856,15 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
         XCTAssertNil(store.currentGrant)
         XCTAssertEqual(store.status, .failed("server unavailable"))
+        XCTAssertNil(store.purchaseWait)
+        XCTAssertFalse(store.canPairNewDevice)
+        XCTAssertEqual(store.currentEvidence?.transactionID, Self.evidence.transactionID)
+
+        await api.setResult(.success(Self.grant(now: now)))
+        await store.refreshEntitlement()
+        XCTAssertNil(store.purchaseWait)
+        XCTAssertTrue(store.canPairNewDevice)
+        XCTAssertEqual(store.status, .entitled(Self.grant(now: now).entitlement))
     }
 
     func testExpiredServerDecisionProducesExpiredState() async {

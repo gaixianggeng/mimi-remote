@@ -10,6 +10,8 @@ struct ManagedConnectionSubscriptionView: View {
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var tailcatController: TailcatExperimentController
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
+    var pushDetail: ((MimiRelayDetail) -> Void)?
+    @State private var localDetail: MimiRelayDetail?
     @State private var selection: String?
     @State private var guide: MimiRelayGuide?
     @State private var afterGuide: GuideAction?
@@ -31,6 +33,21 @@ struct ManagedConnectionSubscriptionView: View {
         Self.displayStatus(entitlementStore.status, grant: entitlementStore.currentGrant, now: Date())
     }
 
+    static func showsOffer(
+        _ status: ManagedConnectionEntitlementStore.Status, wantsOffer: Bool
+    ) -> Bool {
+        switch status {
+        case .available: true
+        case .expired, .revoked: wantsOffer
+        case .entitled(let entitlement): wantsOffer && entitlement.productID == ManagedConnectionProductID.betaRedemption
+        default: false
+        }
+    }
+
+    private var canRestore: Bool {
+        !busy && entitlementStore.purchaseWait == nil && displayStatus != .pending
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -44,11 +61,19 @@ struct ManagedConnectionSubscriptionView: View {
         .navigationTitle(L10n.text("ui.managed_subscription_title"))
         .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
+        // 首次配对和添加电脑的扫码恢复由布尔导航呈现，子页须留在同一层级。
+        // 局部状态放在会员卡 .id 之外，刷新权益时不丢失返回路径。
+        .navigationDestination(item: $localDetail) { detail in
+            MimiRelayDetailView(detail: detail) {
+                if localDetail == detail { localDetail = nil }
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 if restoring {
                     ProgressView()
-                } else if !entitlementStore.hasActiveEntitlement || wantsOffer {
+                } else if canRestore, entitlementStore.productsUnavailableReason == nil,
+                          Self.showsOffer(displayStatus, wantsOffer: wantsOffer) {
                     restoreButton
                 }
             }
@@ -59,6 +84,9 @@ struct ManagedConnectionSubscriptionView: View {
                 await entitlementStore.load()
             }
             sessionStore.reconcileMimiRelay(entitlementStore, retry: true)
+        }
+        .task(id: entitlementStore.waitingProductID) {
+            await entitlementStore.loadWaitingProductsIfNeeded()
         }
         .refreshable {
             guard !busy else { return }
@@ -102,7 +130,7 @@ struct ManagedConnectionSubscriptionView: View {
             MimiRelayGuideView(
                 topic: topic,
                 continueFree: { afterGuide = .close; guide = nil },
-                restore: { afterGuide = .restore; guide = nil }
+                restore: canRestore ? { afterGuide = .restore; guide = nil } : nil
             )
         }
         .alert(L10n.text("ui.managed_subscription_title"), isPresented: Binding(
@@ -142,7 +170,8 @@ struct ManagedConnectionSubscriptionView: View {
                     MimiRelayMembershipView(
                         entitlement: entitlement, showSetup: $showSetup, scan: requestScan,
                         manage: { isManagingSubscription = true }, restore: restore,
-                        plans: { wantsOffer = true }, busy: busy || isScanningConnection
+                        plans: { wantsOffer = true }, openDetail: pushDetail ?? { localDetail = $0 },
+                        busy: busy || isScanningConnection
                     )
                     .id(entitlement.id)
                 }
@@ -156,6 +185,10 @@ struct ManagedConnectionSubscriptionView: View {
                 offer
             case .failed(let message):
                 problem("ui.relay_verify_title", message, symbol: "exclamationmark.icloud")
+                if entitlementStore.currentEvidence != nil {
+                    Link(L10n.text("ui.relay_manage_apple"), destination: AppExternalLinks.manageSubscriptions)
+                        .frame(minHeight: 44)
+                }
             }
         }
     }
@@ -240,8 +273,10 @@ struct ManagedConnectionSubscriptionView: View {
                 title: L10n.text(sync ? "ui.relay_sync_title" : "ui.relay_pending_title"),
                 detail: L10n.text(sync ? "ui.relay_sync_detail" : "ui.relay_pending_detail")
             )
-            if let product = entitlementStore.products.first(where: { $0.id == entitlementStore.waitingProductID }) {
-                Label(product.displayName, systemImage: "creditcard")
+            if let id = entitlementStore.waitingProductID, ManagedConnectionProductID.all.contains(id) {
+                let name = entitlementStore.products.first(where: { $0.id == id })?.displayName
+                    ?? L10n.text(id == ManagedConnectionProductID.annual ? "ui.relay_annual" : "ui.relay_monthly")
+                Label(name, systemImage: "creditcard")
                     .font(themeStore.uiFont(.headline))
             }
             if busy { ProgressView() }
@@ -307,7 +342,7 @@ struct ManagedConnectionSubscriptionView: View {
     }
 
     private func restore() {
-        guard !busy else { return }
+        guard canRestore else { return }
         restoring = true
         Task {
             defer { restoring = false }
@@ -346,6 +381,8 @@ struct ManagedConnectionSubscriptionView: View {
                       !profile.connectionRoute.isManaged else { return }
                 tailcatController.selectRelayService(.mimi, profileID: profile.id)
                 sessionStore.reconcileMimiRelay(entitlementStore, retry: true)
+            case .offerChanged:
+                notice = L10n.text("ui.relay_offer_changed")
             case .failed(let message):
                 if case .entitled = displayStatus { notice = message }
             case .pending, .sync, .cancelled, .superseded: break
@@ -354,7 +391,7 @@ struct ManagedConnectionSubscriptionView: View {
     }
 
     private func requestScan() {
-        guard entitlementStore.hasActiveEntitlement, !entitlementStore.isRedemptionEntitlement else { return }
+        guard entitlementStore.canPairNewDevice else { return }
         qrScannerPresentation.request(
             appStore.activeConnectionProfileID.map { .repairCurrentProfile(expectedProfileID: $0) }
                 ?? .initialConnection,

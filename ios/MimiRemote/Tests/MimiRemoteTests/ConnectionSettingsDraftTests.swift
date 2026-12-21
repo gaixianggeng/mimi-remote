@@ -780,13 +780,9 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: presenting),
             UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: dismissed)
         )
-        XCTAssertNotEqual(
-            UnifiedWorkbenchShell.PendingManagedRouteTrigger(route: .redemption, host: presenting),
-            UnifiedWorkbenchShell.PendingManagedRouteTrigger(route: .redemption, host: dismissed)
-        )
     }
 
-    func testManagedAndRelayRoutesWaitForSheetDismissalAndReplayOnce() async throws {
+    func testRelaySetupWaitsForSheetDismissalAndReplaysOnce() async throws {
         typealias Host = UnifiedWorkbenchShell.PendingDeviceRouteHost
         let suite = "DeferredDeviceRoutes.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -804,17 +800,10 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
             networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
         )
-        let entitlement = ManagedConnectionEntitlementStore(
-            storeKit: StoreKitFake(), entitlementAPI: EntitlementAPIFake(result: .failure(CancellationError()))
-        )
-        // 缺少兑换码的本地链接直接生成兑换页路由，无需调用网络服务。
-        let url = try XCTUnwrap(URL(string: "mimi://redeem"))
-        let link = try XCTUnwrap(ManagedRedemptionLink(url: url))
 
         for destination in [WorkbenchSheetDestination.settings, .newSession] {
             var sheet = WorkbenchSheetPresentationState()
             sheet.present(destination)
-            await entitlement.redeemFromLink(link)
             store.mimiRelaySetupProfileID = profile.id
             for isDismissing in [false, true] {
                 if isDismissing { sheet.replace(with: nil) }
@@ -823,9 +812,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
                     lastPresentedSheet: destination, settingsModalIsPresented: false
                 )
                 XCTAssertEqual(host, .blocked)
-                XCTAssertNil(host.consumeManagedRoute(from: entitlement))
                 XCTAssertFalse(host.consumeRelaySetup(from: store))
-                XCTAssertEqual(entitlement.pendingRoute, .redemption)
                 XCTAssertEqual(store.mimiRelaySetupProfileID, profile.id)
             }
 
@@ -834,9 +821,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
                 lastPresentedSheet: nil, settingsModalIsPresented: false
             )
             XCTAssertEqual(host, destination == .settings ? .compact : .wide)
-            XCTAssertEqual(host.consumeManagedRoute(from: entitlement), .redemption)
             XCTAssertTrue(host.consumeRelaySetup(from: store))
-            XCTAssertNil(host.consumeManagedRoute(from: entitlement))
             XCTAssertFalse(host.consumeRelaySetup(from: store))
         }
 

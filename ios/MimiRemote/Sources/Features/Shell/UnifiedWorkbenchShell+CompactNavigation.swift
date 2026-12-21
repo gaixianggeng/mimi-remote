@@ -302,14 +302,6 @@ extension UnifiedWorkbenchShell {
         }
 
         @MainActor
-        func consumeManagedRoute(
-            from store: ManagedConnectionEntitlementStore
-        ) -> ManagedConnectionEntitlementStore.PendingRoute? {
-            guard self != .blocked, store.pendingRoute != nil else { return nil }
-            return store.consumePendingRoute()
-        }
-
-        @MainActor
         func consumeRelaySetup(from store: SessionStore) -> Bool {
             guard self != .blocked, let profileID = store.mimiRelaySetupProfileID else { return false }
             store.mimiRelaySetupProfileID = nil
@@ -322,37 +314,11 @@ extension UnifiedWorkbenchShell {
         let host: PendingDeviceRouteHost
     }
 
-    struct PendingManagedRouteTrigger: Equatable {
-        let route: ManagedConnectionEntitlementStore.PendingRoute?
-        let host: PendingDeviceRouteHost
-    }
-
     var pendingRelaySetupTaskID: PendingRelaySetupTrigger {
         PendingRelaySetupTrigger(
             profileID: sessionStore.mimiRelaySetupProfileID,
             host: pendingDeviceRouteHost
         )
-    }
-
-    var pendingManagedConnectionRouteTaskID: PendingManagedRouteTrigger {
-        PendingManagedRouteTrigger(
-            route: managedConnectionEntitlementStore.pendingRoute,
-            host: pendingDeviceRouteHost
-        )
-    }
-
-    /// 兑换链接可能在首次连接时打开，那时工作台还不存在；工作台出现后再把用户带到下一步（#949）。
-    func applyPendingManagedConnectionRoute(layout: WorkbenchLayout) {
-        guard !Task.isCancelled, layout.usesCompactNavigation == isCompactCanvasActive,
-              let route = pendingDeviceRouteHost.consumeManagedRoute(from: managedConnectionEntitlementStore)
-        else { return }
-        // 兑换链接只对内置连接算选择了 Mimi；Tailscale、局域网保留原线路。
-        if route == .connectComputer, let profile = sessionStore.appStore.activeConnectionProfile,
-           profile.connectionRoute.usesTailcat {
-            sessionStore.tailcatExperimentController?.selectRelayService(.mimi, profileID: profile.id)
-            sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore, retry: true)
-        }
-        openManagedDeviceSettings(layout: layout)
     }
 
     func applyPendingRelaySetup(layout: WorkbenchLayout) {

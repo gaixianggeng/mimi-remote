@@ -63,11 +63,11 @@ struct MimiRelayTicket: View {
                 .background(.white.opacity(0.18), in: Capsule())
                 .padding(.bottom, 8)
             Text(title).font(themeStore.uiFont(.title2, weight: .bold))
-            Text(L10n.format(
-                entitlement.status == .trial ? "ui.relay_ticket_trial" : "ui.managed_subscription_valid_until",
-                entitlement.expiresAt.formatted(date: .abbreviated, time: .omitted)
-            ))
-            .font(themeStore.uiFont(.subheadline))
+            let date = entitlement.expiresAt.formatted(date: .abbreviated, time: .omitted)
+            Text(entitlement.status == .trial
+                ? L10n.format("ui.relay_ticket_trial", date)
+                : L10n.format("ui.managed_subscription_valid_until", date))
+                .font(themeStore.uiFont(.subheadline))
         }
         .foregroundStyle(.white)
         .padding(20)
@@ -144,6 +144,56 @@ enum MimiRelaySetup: Equatable {
     }
 }
 
+enum MimiRelayDetail: Hashable {
+    case devices(entitlementID: String)
+    case connectionCheck(entitlementID: String, host: HostScope)
+
+    func matches(entitlementID: String?, host: HostScope) -> Bool {
+        switch self {
+        case .devices(let id):
+            return id == entitlementID
+        case .connectionCheck(let id, let target):
+            return id == entitlementID && target.profileID == host.profileID && target.installationID == host.installationID
+        }
+    }
+}
+
+struct MimiRelayDetailView: View {
+    let detail: MimiRelayDetail
+    let close: () -> Void
+    @EnvironmentObject private var appStore: AppStore
+    @EnvironmentObject private var entitlementStore: ManagedConnectionEntitlementStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isCurrent: Bool {
+        detail.matches(
+            entitlementID: entitlementStore.currentGrant?.entitlement.id,
+            host: appStore.activeHostScope
+        ) && entitlementStore.hasActiveEntitlement
+    }
+
+    var body: some View {
+        Group {
+            if isCurrent {
+                switch detail {
+                case .connectionCheck:
+                    MimiRelayConnectionCheckView()
+                case .devices:
+                    let tokens = themeStore.tokens(for: colorScheme)
+                    Form { ManagedConnectionDeviceListSection() }
+                        .themedSettingsForm(tokens: tokens)
+                        .settingsDetailPage(tokens: tokens, width: 520)
+                        .navigationTitle(L10n.text("ui.relay_devices"))
+                        .navigationBarTitleDisplayMode(.inline)
+                }
+            } else {
+                Color.clear.onAppear(perform: close)
+            }
+        }
+    }
+}
+
 struct MimiRelayMembershipView: View {
     let entitlement: ManagedConnectionEntitlement
     @Binding var showSetup: Bool
@@ -151,6 +201,7 @@ struct MimiRelayMembershipView: View {
     let manage: () -> Void
     let restore: () -> Void
     let plans: () -> Void
+    let openDetail: (MimiRelayDetail) -> Void
     let busy: Bool
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var appStore: AppStore
@@ -266,7 +317,9 @@ struct MimiRelayMembershipView: View {
             ProgressView().frame(maxWidth: .infinity, minHeight: 52)
         case .ready:
 #if !targetEnvironment(macCatalyst)
-            NavigationLink { MimiRelayConnectionCheckView() } label: {
+            Button {
+                openDetail(.connectionCheck(entitlementID: entitlement.id, host: appStore.activeHostScope))
+            } label: {
                 Label(L10n.text("ui.relay_check_entry"), systemImage: "cellularbars")
             }
             .buttonStyle(MimiRelayPrimaryStyle(tokens: tokens))
@@ -327,12 +380,8 @@ struct MimiRelayMembershipView: View {
                 .accessibilityIdentifier("settings.relay.mimi.computer")
                 Divider()
             }
-            NavigationLink {
-                Form { ManagedConnectionDeviceListSection() }
-                    .themedSettingsForm(tokens: tokens)
-                    .settingsDetailPage(tokens: tokens, width: 520)
-                    .navigationTitle(L10n.text("ui.relay_devices"))
-                    .navigationBarTitleDisplayMode(.inline)
+            Button {
+                openDetail(.devices(entitlementID: entitlement.id))
             } label: {
                 row("laptopcomputer.and.iphone", L10n.text("ui.relay_devices"), deviceSummary)
             }
