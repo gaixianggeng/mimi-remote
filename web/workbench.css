@@ -41,6 +41,8 @@ p { text-wrap: pretty; }
 :lang(zh) :is(.lede, .body) { line-height: 1.8; }
 .meta, .fine, figcaption { color: var(--ink-3); font-size: .86rem; }
 .meta { margin-top: 19px; }
+.setup-hint { margin-top: 8px; max-width: 38em; line-height: 1.6; text-wrap: balance; }
+.setup-hint .arrow { font-size: inherit; white-space: nowrap; }
 .fine { margin-top: 16px; max-width: 32em; }
 .row-links, .actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .row-links { gap: 12px 26px; margin-top: 22px; }
@@ -157,12 +159,13 @@ p { text-wrap: pretty; }
 .recording { width: min(74%, 270px); margin-inline: auto; }
 .movie figcaption { margin-top: 27px; }
 .play {
-  position: absolute; top: 63%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
-  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 90%);
-  border-radius: 50%; box-shadow: 0 4px 30px #0003; transition: transform .18s var(--ease);
+  position: absolute; top: 74%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
+  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 92%);
+  border: 1px solid rgb(41 17 44 / 10%);
+  border-radius: 50%; box-shadow: 0 4px 28px #0002; transition: transform .18s var(--ease);
 }
 .play:hover { transform: translate(-50%, -50%) scale(1.08); }
-.play:focus-visible { outline-color: #fff; }
+.play:focus-visible { outline-color: #4a144a; }
 .tablet-band {
   overflow: clip; text-align: center;
   background: radial-gradient(ellipse 67% 55% at 50% 72%, var(--aura), transparent),var(--panel);
@@ -248,6 +251,7 @@ details[open] summary::after { content: "−"; }
   .intro .actions { justify-content: center; margin-top: 22px; gap: 9px; }
   .intro .pill { font-size: .91rem; padding: 7px 15px; gap: 6px; }
   .meta { font-size: .77rem; margin-top: 14px; }
+  .setup-hint { margin: 8px auto 0; max-width: 28em; }
   .eyebrow { font-size: .86rem; margin-bottom: 12px; }
   .stage { width: 100%; gap: 23px; }
   .stage .switch { order: -1; }
