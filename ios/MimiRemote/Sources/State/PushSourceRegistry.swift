@@ -43,6 +43,12 @@ final class PushSourceRegistry {
         }
     }
 
+    struct Binding: Equatable {
+        let profileID: String
+        let providerURL: String
+        let deviceID: String
+    }
+
     private let defaults: UserDefaults
     private let tickets: PushTicketStore
     private let identity: PushInstallationIdentity
@@ -50,6 +56,7 @@ final class PushSourceRegistry {
     private let key: String
     private(set) var index: [String: Index]
     private(set) var summaries: [String: PushDeviceSummary] = [:]
+    private var bindings: [String: Binding] = [:]
 
     init(defaults: UserDefaults, tickets: PushTicketStore, identity: PushInstallationIdentity,
          provider: @escaping LockScreenApprovalStore.ProviderClientFactory) {
@@ -94,7 +101,67 @@ final class PushSourceRegistry {
         index[id] = Index(tag: item.tag, expires: item.current?.expiry, fingerprint: item.current?.fingerprint,
                           lastCheck: item.checked, unsettled: item.candidate != nil || !item.retiring.isEmpty,
                           removing: index[id]?.removing == true)
+        cacheBinding(for: item, id: id)
         try saveIndex()
+    }
+
+    private func cacheBinding(for item: Registration, id: String) {
+        guard index[id]?.removing != true,
+              let current = item.current,
+              !item.deviceID.isEmpty,
+              let providerURL = LockScreenApprovalStore.normalizedProviderURL(current.provider) else {
+            bindings.removeValue(forKey: id)
+            return
+        }
+        bindings[id] = Binding(profileID: id, providerURL: providerURL, deviceID: item.deviceID)
+    }
+
+    /// 返回指定来源当前有效的推送绑定；仅在内存未缓存时读取该来源的 Keychain 槽。
+    func binding(for id: String, now: Date = Date()) -> Binding? {
+        guard let item = index[id], !item.removing,
+              let expiry = item.expires, expiry > now else {
+            bindings.removeValue(forKey: id)
+            return nil
+        }
+        if let cached = bindings[id] {
+            return cached
+        }
+        guard let registration = try? read(id),
+              let current = registration.current,
+              current.expiry > now,
+              !registration.deviceID.isEmpty,
+              let providerURL = LockScreenApprovalStore.normalizedProviderURL(current.provider) else {
+            return nil
+        }
+        let resolved = Binding(profileID: id, providerURL: providerURL, deviceID: registration.deviceID)
+        bindings[id] = resolved
+        return resolved
+    }
+
+    /// 清理或关闭期间来源可能已标为移除，仍按需回读该来源的 deviceID 以注销远端活动票据。
+    func deviceID(for id: String) -> String? {
+        if let cached = bindings[id]?.deviceID, !cached.isEmpty {
+            return cached
+        }
+        guard index[id] != nil,
+              let registration = try? read(id),
+              !registration.deviceID.isEmpty else {
+            return nil
+        }
+        return registration.deviceID
+    }
+
+    /// 核对主机来源标签后再查询该来源的最新 v2 登记状态，供实时活动判断是否需要补登记。
+    func fetchSummary(_ id: String, expectedTag: String?, client: AgentAPIClient) async -> PushDeviceSummary? {
+        guard let expectedTag, !expectedTag.isEmpty,
+              index[id]?.removing == false,
+              let item = try? read(id),
+              item.tag == expectedTag,
+              let remote = try? await lookup(item, client: client) else {
+            return nil
+        }
+        summaries[id] = remote
+        return remote
     }
 
     private func saveIndex() throws {
@@ -104,6 +171,7 @@ final class PushSourceRegistry {
     func markRemoving(_ id: String) {
         guard index[id] != nil else { return }
         index[id]?.removing = true
+        bindings.removeValue(forKey: id)
         try? saveIndex()
     }
 
@@ -269,6 +337,7 @@ final class PushSourceRegistry {
         try slot(id).delete()
         index.removeValue(forKey: id)
         summaries.removeValue(forKey: id)
+        bindings.removeValue(forKey: id)
         try saveIndex()
     }
 }

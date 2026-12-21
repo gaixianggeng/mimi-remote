@@ -101,6 +101,106 @@ final class PushSourceRegistryTests: XCTestCase {
         XCTAssertTrue(registry.due("b", tokenFingerprint: fingerprint))
     }
 
+    func testLiveActivityBindingSurvivesLegacyToV2Migration() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let hostTag = NotificationSessionTag.hostTag(installationID: "install-a")
+        let providerURL = try XCTUnwrap(LockScreenApprovalStore.normalizedProviderURL(PushProviderClient.defaultBaseURL))
+        let legacyTicket = "legacy-ticket-1"
+        try PushTicketStore(keychain: flow.keychain).save(legacyTicket)
+        flow.defaults.set(true, forKey: "lockScreenApproval.enabled")
+        flow.defaults.set("a", forKey: "lockScreenApproval.registeredProfileID")
+        flow.defaults.set(providerURL, forKey: "lockScreenApproval.registeredProviderURL")
+        flow.defaults.set(Date().addingTimeInterval(30 * 86_400), forKey: "lockScreenApproval.ticketExpiresAt")
+        LiveActivityPreferences.setToggle(true, in: flow.defaults)
+        flow.restart()
+        SourceTransport.seedLegacy("a", deviceID: flow.store.deviceID, ticket: legacyTicket)
+
+        let liveTickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        liveTickets.save(LiveActivityTicketRecord(
+            profileID: "a",
+            providerURL: providerURL,
+            hostTag: hostTag,
+            start: .init(ticket: "la-start-legacy", expiresAt: Date().addingTimeInterval(30 * 86_400), tokenFingerprint: "fp-start"),
+            updates: ["act-1": .init(ticket: "la-update-legacy", expiresAt: Date().addingTimeInterval(3_600), tokenFingerprint: "fp-update")]
+        ))
+        let coordinator = flow.makeLiveActivityCoordinator(tickets: liveTickets, profiles: ["a"])
+        XCTAssertEqual(coordinator.availability, .ready)
+        XCTAssertEqual(flow.store.registeredProfileID, "a")
+
+        await flow.sync("a")
+        XCTAssertNil(flow.store.registeredProfileID, "迁入 v2 后应清掉旧绑定键")
+        XCTAssertNil(flow.store.registeredProviderURL)
+        XCTAssertTrue(flow.store.isEnabled)
+        XCTAssertEqual(flow.store.notificationProfileIDs, ["a"])
+
+        coordinator.synchronize(client: flow.client("a"), profileID: "a")
+        await coordinator.waitForPendingOperations()
+        XCTAssertEqual(coordinator.availability, .ready, "迁入 v2 后同步不应降级为 requiresNotifications")
+        XCTAssertEqual(liveTickets.load()?.start?.ticket, "la-start-legacy")
+        XCTAssertEqual(liveTickets.load()?.updates["act-1"]?.ticket, "la-update-legacy")
+        XCTAssertNil(liveTickets.loadBacklog())
+
+        // 重启后仅靠 PushSourceRegistry 仍能解析 v2 绑定并保持实时活动就绪。
+        flow.restart()
+        let restartedCoordinator = flow.makeLiveActivityCoordinator(tickets: liveTickets, profiles: ["a"])
+        restartedCoordinator.synchronize(client: flow.client("a"), profileID: "a")
+        await restartedCoordinator.waitForPendingOperations()
+        XCTAssertEqual(restartedCoordinator.availability, .ready)
+        XCTAssertEqual(liveTickets.load()?.start?.ticket, "la-start-legacy")
+
+        // 忘记该来源后才应清理活动并撤销票据。
+        await flow.store.forgetSource("a", client: flow.client("a"))
+        restartedCoordinator.notificationBindingDidChange()
+        await restartedCoordinator.waitForPendingOperations()
+        XCTAssertEqual(restartedCoordinator.availability, .requiresNotifications)
+        XCTAssertNil(liveTickets.load())
+        XCTAssertNil(liveTickets.loadBacklog())
+    }
+
+    func testLiveActivityRegistersAndUnregistersWithFreshV2SourceDeviceID() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let hostTagA = NotificationSessionTag.hostTag(installationID: "install-a")
+        LiveActivityPreferences.setToggle(true, in: flow.defaults)
+
+        await flow.sync("a")
+        XCTAssertNil(flow.store.registeredProfileID)
+        XCTAssertNil(flow.store.registeredProviderURL)
+        let v2DeviceID = try flow.record("a").deviceID
+        XCTAssertNotEqual(v2DeviceID, flow.store.deviceID, "新建 v2 来源应使用独立 deviceID")
+
+        let liveTickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let coordinator = flow.makeLiveActivityCoordinator(tickets: liveTickets, profiles: ["a", "b"])
+        coordinator.synchronize(client: flow.client("a"), profileID: "a")
+        coordinator.didReceiveStartToken("deadbeef")
+        coordinator.didReceiveUpdateToken("ab12", activityID: "act-v2", hostTag: hostTagA)
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(coordinator.availability, .ready)
+        XCTAssertEqual(liveTickets.load()?.profileID, "a")
+        XCTAssertEqual(liveTickets.load()?.deviceID, v2DeviceID)
+        XCTAssertNotNil(liveTickets.load()?.start)
+        XCTAssertNotNil(liveTickets.load()?.updates["act-v2"])
+        XCTAssertEqual(SourceTransport.liveActivityRegistrations.map(\.deviceID), [v2DeviceID, v2DeviceID])
+
+        // 新增第二台 v2 电脑并对其同步，不应拆掉第一台电脑已登记的实时活动。
+        await flow.sync("b")
+        coordinator.synchronize(client: flow.client("b"), profileID: "b")
+        await coordinator.waitForPendingOperations()
+        XCTAssertEqual(coordinator.availability, .ready)
+        XCTAssertEqual(liveTickets.load()?.profileID, "a")
+        XCTAssertEqual(liveTickets.load()?.deviceID, v2DeviceID)
+
+        // 关闭实时活动时按该 v2 来源的独立 deviceID 向主机注销。
+        coordinator.setToggle(false)
+        await coordinator.waitForPendingOperations()
+        XCTAssertEqual(coordinator.availability, .off)
+        XCTAssertNil(liveTickets.load())
+        XCTAssertNil(liveTickets.loadBacklog())
+        XCTAssertEqual(SourceTransport.liveActivityUnregistrations, [v2DeviceID])
+    }
+
     @MainActor
     private final class Flow {
         let suite = UUID().uuidString
@@ -146,6 +246,32 @@ final class PushSourceRegistryTests: XCTestCase {
             await store.synchronize(client: client(id), profileID: id, expectedTag: id)
         }
 
+        func makeLiveActivityCoordinator(
+            tickets: LiveActivityTicketStore,
+            profiles: Set<String>
+        ) -> LiveActivityCoordinator {
+            let transport = session
+            let coordinator = LiveActivityCoordinator(
+                defaults: defaults,
+                ticketStore: tickets,
+                environment: .sandbox,
+                providerClientFactory: { PushProviderClient(baseURL: $0, session: transport) },
+                system: LiveActivitySystemHooks(
+                    activitiesEnabled: { true },
+                    isActivityAlive: { _ in true },
+                    beginBackgroundExecution: { _ in {} }
+                )
+            )
+            coordinator.makeClient = { [weak self] id in
+                guard let self else { throw URLError(.cancelled) }
+                return self.client(id)
+            }
+            coordinator.profileExists = { profiles.contains($0) }
+            coordinator.installationIDForProfile = { "install-\($0)" }
+            coordinator.attach(lockScreenStore: store)
+            return coordinator
+        }
+
         func close() {
             session.invalidateAndCancel()
             defaults.removePersistentDomain(forName: suite)
@@ -156,6 +282,10 @@ final class PushSourceRegistryTests: XCTestCase {
 
 /// 全部流量由 URLProtocol 在本进程响应，包括签发和撤销。
 private final class SourceTransport: URLProtocol {
+    struct LiveActivityCall {
+        let deviceID: String
+        let kind: String
+    }
     private struct Entry {
         let proof: String
         var response: [String: Any]
@@ -166,12 +296,29 @@ private final class SourceTransport: URLProtocol {
     private static var issued = 0
     private static var deletions = 0
     private static var writes = 0
+    private static var laRegistrations: [LiveActivityCall] = []
+    private static var laUnregistrations: [String] = []
     static var issues: Int { lock.withLock { issued } }
     static var revoked: Int { lock.withLock { deletions } }
     static var puts: Int { lock.withLock { writes } }
+    static var liveActivityRegistrations: [LiveActivityCall] { lock.withLock { laRegistrations } }
+    static var liveActivityUnregistrations: [String] { lock.withLock { laUnregistrations } }
     static func contains(_ id: String) -> Bool { lock.withLock { entries[id] != nil } }
     static func loseResponse() { lock.withLock { lost = true } }
     static func retire(_ id: String) { lock.withLock { entries[id] = nil } }
+    static func seedLegacy(_ id: String, deviceID: String, ticket: String) {
+        lock.withLock {
+            entries[id] = Entry(proof: ticket, response: [
+                "device_id": deviceID,
+                "status": "active",
+                "registration_version": 0,
+                "terminal_only": true,
+                "supports_deepseek_messages": true,
+                "live_activity_start": true,
+                "live_activity_update": true,
+            ])
+        }
+    }
     static func pause(_ id: String) {
         lock.withLock {
             entries[id]?.response["status"] = "paused"
@@ -179,7 +326,10 @@ private final class SourceTransport: URLProtocol {
         }
     }
     static func reset() {
-        lock.withLock { entries = [:]; lost = false; issued = 0; deletions = 0; writes = 0 }
+        lock.withLock {
+            entries = [:]; lost = false; issued = 0; deletions = 0; writes = 0
+            laRegistrations = []; laUnregistrations = []
+        }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -199,7 +349,8 @@ private final class SourceTransport: URLProtocol {
         let id = String(url.host!.prefix(1))
         if url.path.hasSuffix("/status") {
             return (200, ["enabled": true, "provider_configured": true, "profile_id": id,
-                          "supports_registration_v2": true, "supports_terminal_only": true, "devices": []])
+                          "supports_registration_v2": true, "supports_terminal_only": true,
+                          "live_activity": true, "devices": []])
         }
         if url.path.hasSuffix("/ticket") {
             Self.issued += 1
@@ -208,6 +359,30 @@ private final class SourceTransport: URLProtocol {
         if url.path.hasSuffix("/revoke") {
             Self.deletions += 1
             return (200, [:])
+        }
+        if url.path == "/api/push/live-activities" {
+            if request.httpMethod == "DELETE" {
+                let device = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "device_id" })?.value ?? ""
+                Self.laUnregistrations.append(device)
+                return (200, ["removed": true])
+            }
+            var data = request.httpBody ?? Data()
+            if data.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buffer, maxLength: buffer.count)
+                    guard n > 0 else { break }
+                    data.append(contentsOf: buffer.prefix(n))
+                }
+            }
+            let fields = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let device = fields["device_id"] as? String ?? ""
+            let kind = fields["kind"] as? String ?? ""
+            Self.laRegistrations.append(LiveActivityCall(deviceID: device, kind: kind))
+            return (200, ["device_id": device, "kind": kind, "expires_at": "2099-01-01T00:00:00Z"])
         }
         guard url.path == "/api/push/v2/registration" else { return (404, [:]) }
         let current = Self.entries[id]

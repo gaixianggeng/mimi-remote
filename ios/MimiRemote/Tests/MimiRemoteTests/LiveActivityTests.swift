@@ -1340,6 +1340,100 @@ final class LiveActivityBackgroundRegistrationTests: XCTestCase {
         XCTAssertNil(tickets.loadBacklog())
         XCTAssertEqual(coordinator.availability, .off)
     }
+
+    /// v2 来源在 `/api/push/status` 里不公开设备明细，由 `/api/push/v2/registration` 回报丢失的活动票据。
+    func testV2SourceRepairsLostStartTicketFromRegistrationSummary() async throws {
+        let keychain = TestKeychainOperations()
+        let identityStore = PushInstallationIdentityStore(keychain: keychain)
+        let identity = PushInstallationIdentity(deviceID: "dev-legacy", installationID: "ins-test")
+        try identityStore.save(identity)
+        let providerURL = "https://push.example/mimi-push"
+        let sourceKey = "messageNotifications.sources.v2." + connectionCredentialFingerprint(identity.installationID)
+        let v2DeviceID = "dev-v2-source"
+        let registration = PushSourceRegistry.Registration(
+            tag: "tag-mac-a",
+            deviceID: v2DeviceID,
+            version: 1,
+            current: .init(
+                ticket: "v2-proof-ticket",
+                expiry: Date().addingTimeInterval(30 * 86_400),
+                provider: providerURL,
+                fingerprint: "fp-device",
+                operation: "op-1"
+            ),
+            checked: Date()
+        )
+        try PushTicketStore(keychain: keychain).source("mac-a", installation: identity.installationID)
+            .save(String(decoding: try JSONEncoder().encode(registration), as: UTF8.self))
+        let index: [String: PushSourceRegistry.Index] = [
+            "mac-a": .init(
+                tag: "tag-mac-a",
+                expires: Date().addingTimeInterval(30 * 86_400),
+                fingerprint: "fp-device",
+                lastCheck: Date(),
+                unsettled: false,
+                removing: false
+            ),
+        ]
+        defaults.set(try JSONEncoder().encode(index), forKey: sourceKey)
+        LiveActivityPreferences.setToggle(true, in: defaults)
+        RegistrationStubURLProtocol.v2StatusProfileID = "tag-mac-a"
+        RegistrationStubURLProtocol.v2DeviceID = v2DeviceID
+        RegistrationStubURLProtocol.v2ProofTicket = "v2-proof-ticket"
+
+        let store = LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: identityStore
+        )
+        XCTAssertNil(store.registeredProfileID)
+        XCTAssertNil(store.registeredProviderURL)
+
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        tickets.save(LiveActivityTicketRecord(
+            profileID: "mac-a",
+            providerURL: providerURL,
+            hostTag: hostTag,
+            deviceID: v2DeviceID,
+            start: .init(
+                ticket: "mpt1.1.stale-start",
+                expiresAt: Date().addingTimeInterval(30 * 86_400),
+                tokenFingerprint: connectionCredentialFingerprint("deadbeef")
+            )
+        ))
+        let background = background!
+        let coordinator = LiveActivityCoordinator(
+            defaults: defaults,
+            ticketStore: tickets,
+            environment: .sandbox,
+            providerClientFactory: { PushProviderClient(baseURL: $0, session: self.stubSession) },
+            system: LiveActivitySystemHooks(
+                activitiesEnabled: { true },
+                isActivityAlive: { _ in true },
+                beginBackgroundExecution: { background.begin(name: $0) }
+            )
+        )
+        lockScreenStore = store
+        coordinator.profileExists = { $0 == "mac-a" }
+        coordinator.installationIDForProfile = { _ in "install-test" }
+        let client = agentdClient
+        coordinator.makeClient = { _ in client }
+        coordinator.attach(lockScreenStore: store)
+        coordinator.didReceiveStartToken("deadbeef")
+        await coordinator.waitForPendingOperations()
+        XCTAssertTrue(RegistrationStubURLProtocol.requests(path: "/api/push/live-activities").isEmpty, "本地票据仍新时不重复登记")
+
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(coordinator.availability, .ready)
+        let registrations = RegistrationStubURLProtocol.requests(path: "/api/push/live-activities")
+        XCTAssertEqual(registrations.count, 1, "v2 状态回报丢失 start 票据后应强制补登记")
+        XCTAssertEqual(registrations.first?.body?["device_id"] as? String, v2DeviceID)
+        XCTAssertEqual(registrations.first?.body?["kind"] as? String, "start")
+        XCTAssertEqual(tickets.load()?.start?.ticket, "mpt1.1.t1")
+        XCTAssertEqual(tickets.load()?.deviceID, v2DeviceID)
+    }
 }
 
 private final class SendableClosureBox: @unchecked Sendable {
@@ -1399,6 +1493,24 @@ private final class RegistrationStubURLProtocol: URLProtocol {
     private static var failCleanup = false
     private static var openExecutions: (() -> Int)?
     private static var interceptor: ((String, @escaping @Sendable () -> Void) -> Bool)?
+    private static var v2ProfileTag: String?
+    private static var v2Device: String?
+    private static var v2Ticket: String?
+
+    static var v2StatusProfileID: String? {
+        get { lock.withLock { v2ProfileTag } }
+        set { lock.withLock { v2ProfileTag = newValue } }
+    }
+
+    static var v2DeviceID: String? {
+        get { lock.withLock { v2Device } }
+        set { lock.withLock { v2Device = newValue } }
+    }
+
+    static var v2ProofTicket: String? {
+        get { lock.withLock { v2Ticket } }
+        set { lock.withLock { v2Ticket = newValue } }
+    }
 
     static var failRevokeAndUnregister: Bool {
         get { lock.withLock { failCleanup } }
@@ -1433,6 +1545,9 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             failCleanup = false
             openExecutions = nil
             interceptor = nil
+            v2ProfileTag = nil
+            v2Device = nil
+            v2Ticket = nil
         }
     }
 
@@ -1482,9 +1597,23 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             response = #"{"ticket":"mpt1.1.t\#(ticketCount)","expires_at":"2030-01-01T00:00:00Z"}"#
         case "/api/push/status":
             let supported = Self.liveActivitySupported
-            response = #"{"enabled":true,"provider_configured":true,"live_activity":\#(supported),"host_tag":"","devices":[{"device_id":"dev-test","live_activity_start":true,"live_activity_update":false}]}"#
+            if let tag = Self.v2StatusProfileID {
+                response = #"{"enabled":true,"provider_configured":true,"profile_id":"\#(tag)","supports_registration_v2":true,"live_activity":\#(supported),"host_tag":"","devices":[]}"#
+            } else {
+                response = #"{"enabled":true,"provider_configured":true,"live_activity":\#(supported),"host_tag":"","devices":[{"device_id":"dev-test","live_activity_start":true,"live_activity_update":false}]}"#
+            }
+        case "/api/push/v2/registration":
+            let expectedTicket = Self.v2ProofTicket
+            let expectedDevice = Self.v2DeviceID ?? "dev-v2"
+            if request.value(forHTTPHeaderField: "X-Mimi-Push-Ticket") == expectedTicket {
+                response = #"{"device_id":"\#(expectedDevice)","status":"active","registration_version":1,"live_activity_start":false,"live_activity_update":false}"#
+            } else {
+                response = #"{"error":"forbidden"}"#
+            }
         case "/api/push/live-activities":
-            response = #"{"device_id":"dev-test","kind":"update","expires_at":"2030-01-01T00:00:00Z"}"#
+            let device = body?["device_id"] as? String ?? "dev-test"
+            let kind = body?["kind"] as? String ?? "update"
+            response = #"{"device_id":"\#(device)","kind":"\#(kind)","expires_at":"2030-01-01T00:00:00Z"}"#
         default:
             response = "{}"
         }

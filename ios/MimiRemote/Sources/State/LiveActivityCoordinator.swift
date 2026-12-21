@@ -69,6 +69,8 @@ final class LiveActivityCoordinator: ObservableObject {
     private var pendingLink: LiveActivityPendingLink?
 
     private var hostSupport: [String: (supported: Bool, hostTag: String?)] = [:]
+    /// 无 appStore 注入时记住最近一次同步的目标来源，便于多来源 v2 下稳定沿用。
+    private var preferredProfileID: String?
     private var latestStartToken: String?
     private var latestUpdateTokens: [String: (hostTag: String, token: String)] = [:]
     private var operationTail: Task<Void, Never>?
@@ -168,6 +170,7 @@ final class LiveActivityCoordinator: ObservableObject {
         // 发布，等下一轮再读。
         lockScreenStore.$notificationsEnabled.map { _ in () }
             .merge(with: lockScreenStore.$status.map { _ in () })
+            .merge(with: lockScreenStore.$notificationProfileIDs.removeDuplicates().map { _ in () })
             .merge(with: appStore.$connectionProfiles.map { $0.map(\.id) }.removeDuplicates().map { _ in () })
             .dropFirst()
             .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
@@ -206,14 +209,24 @@ final class LiveActivityCoordinator: ObservableObject {
         enqueue {
             // 先取 agentd 能力与 host_tag：档案没存 installation_id 时，绑定要靠它才能算出 hostTag。
             var repair = LiveActivityRegistrationRepair()
-            if let store = self.lockScreenStore, store.notificationsEnabled, store.isEnabled,
-               store.registeredProfileID == profileID,
-               let status = try? await client.pushStatus() {
-                self.hostSupport[profileID] = (status.liveActivity == true, status.hostTag)
-                repair = LiveActivityRegistrationRepair(
-                    device: status.devices?.first { $0.deviceID == store.deviceID },
-                    record: self.ticketStore.load()
-                )
+            if self.isToggleOn,
+               let store = self.lockScreenStore,
+               let source = self.resolvedSourceBinding(in: store, synchronizing: profileID),
+               source.profileID == profileID {
+                self.preferredProfileID = profileID
+                if let status = try? await client.pushStatus() {
+                    self.hostSupport[profileID] = (status.liveActivity == true, status.hostTag)
+                    let matchingRecord = self.ticketStore.load().flatMap {
+                        $0.profileID == profileID ? $0 : nil
+                    }
+                    var device = status.devices?.first { $0.deviceID == source.deviceID }
+                    if device == nil, source.isMultiSource, matchingRecord != nil {
+                        device = await store.liveActivityDeviceSummary(
+                            for: profileID, expectedTag: status.profileID, client: client
+                        )
+                    }
+                    repair = LiveActivityRegistrationRepair(device: device, record: matchingRecord)
+                }
             }
             await self.reconcileBinding()
             guard self.currentBinding()?.profileID == profileID else { return }
@@ -319,7 +332,7 @@ final class LiveActivityCoordinator: ObservableObject {
               let binding = currentBinding(), binding.profileID == activeProfileID,
               hostSupport[binding.profileID]?.supported == true,
               let record = ticketStore.load(),
-              record.matches(profileID: binding.profileID, providerURL: binding.providerURL, hostTag: binding.hostTag),
+              recordMatches(record, binding: binding),
               record.start != nil else {
             return nil
         }
@@ -371,28 +384,75 @@ final class LiveActivityCoordinator: ObservableObject {
 
     // MARK: - 绑定
 
+    private func candidateProfileIDs(
+        in store: LockScreenApprovalStore,
+        synchronizing: String? = nil
+    ) -> [String] {
+        var ordered: [String] = []
+        func append(_ id: String?) {
+            guard let id, !id.isEmpty, !ordered.contains(id) else { return }
+            ordered.append(id)
+        }
+        // 已有票据记录时优先沿用原来源，避免迁移到 v2 或切换电脑时拆掉现有活动。
+        append(ticketStore.load()?.profileID)
+        append(store.registeredProfileID)
+        append(appStore?.activeConnectionProfileID)
+        append(synchronizing)
+        append(preferredProfileID)
+        for id in store.liveActivityCandidateProfileIDs {
+            append(id)
+        }
+        return ordered
+    }
+
+    private func resolvedSourceBinding(
+        in store: LockScreenApprovalStore,
+        synchronizing: String? = nil
+    ) -> LockScreenApprovalStore.LiveActivitySourceBinding? {
+        for candidate in candidateProfileIDs(in: store, synchronizing: synchronizing) {
+            // 绑定的那台 Mac 已从本机删除：它的活动与票据都应清理，不再算有效绑定。
+            guard profileExists?(candidate) ?? true,
+                  let source = store.liveActivityBinding(for: candidate) else {
+                continue
+            }
+            return source
+        }
+        return nil
+    }
+
     private func currentBinding() -> Binding? {
         guard let store = lockScreenStore, store.notificationsEnabled, store.isEnabled,
-              let profileID = store.registeredProfileID,
-              let providerURL = store.registeredProviderURL,
-              !store.deviceID.isEmpty, !store.installationID.isEmpty,
-              // 绑定的那台 Mac 已从本机删除：它的活动与票据都应清理，不再算有效绑定。
-              profileExists?(profileID) ?? true else {
+              let source = resolvedSourceBinding(in: store) else {
             return nil
         }
+        let profileID = source.profileID
         let reported = hostSupport[profileID]?.hostTag?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let computed = installationIDForProfile?(profileID).map { NotificationSessionTag.hostTag(installationID: $0) }
         guard let hostTag = (reported?.isEmpty == false ? reported : nil) ?? computed else { return nil }
         let profileRevision = profileRevisionForProfile?(profileID)
             ?? appStore?.connectionProfiles.first(where: { $0.id == profileID })?.revision
         return Binding(
-            profileID: profileID,
-            providerURL: providerURL,
-            deviceID: store.deviceID,
-            installationID: store.installationID,
+            profileID: source.profileID,
+            providerURL: source.providerURL,
+            deviceID: source.deviceID,
+            installationID: source.installationID,
             hostTag: hostTag,
             profileRevision: profileRevision
         )
+    }
+
+    private func recordMatches(_ record: LiveActivityTicketRecord, binding: Binding) -> Bool {
+        guard record.matches(profileID: binding.profileID, providerURL: binding.providerURL, hostTag: binding.hostTag) else {
+            return false
+        }
+        if let recordDeviceID = record.deviceID {
+            return recordDeviceID == binding.deviceID
+        }
+        // 旧版票据记录不保存 deviceID，等价于挂在安装级 legacy deviceID 上。
+        guard let legacyDeviceID = lockScreenStore?.deviceID, !legacyDeviceID.isEmpty else {
+            return true
+        }
+        return legacyDeviceID == binding.deviceID
     }
 
     private func isBindingCurrent(_ binding: Binding) -> Bool {
@@ -419,7 +479,7 @@ final class LiveActivityCoordinator: ObservableObject {
             return
         }
         if let record = ticketStore.load(),
-           !record.matches(profileID: binding.profileID, providerURL: binding.providerURL, hostTag: binding.hostTag) {
+           !recordMatches(record, binding: binding) {
             // 换绑到另一台 Mac 或换了推送服务：旧票据整体作废。
             await teardown(unregisterRemote: false)
         }
@@ -468,14 +528,16 @@ final class LiveActivityCoordinator: ObservableObject {
 
     private func loadRecord(for binding: Binding) -> LiveActivityTicketRecord {
         if var record = ticketStore.load(),
-           record.matches(profileID: binding.profileID, providerURL: binding.providerURL, hostTag: binding.hostTag) {
+           recordMatches(record, binding: binding) {
+            record.deviceID = binding.deviceID
             record.pruneExpiredUpdates(now: Date())
             return record
         }
         return LiveActivityTicketRecord(
             profileID: binding.profileID,
             providerURL: binding.providerURL,
-            hostTag: binding.hostTag
+            hostTag: binding.hostTag,
+            deviceID: binding.deviceID
         )
     }
 
@@ -710,6 +772,7 @@ final class LiveActivityCoordinator: ObservableObject {
         }
         if needsRemoteUnregister {
             backlog.unregisterProfileID = binding.profileID
+            backlog.unregisterDeviceID = binding.deviceID
         }
         ticketStore.saveBacklog(backlog)
         if !(isToggleOn && LiveActivityPreferences.isEffective(in: defaults)) {
@@ -723,8 +786,9 @@ final class LiveActivityCoordinator: ObservableObject {
         guard var record = ticketStore.load(), let entry = record.updates[activityID] else { return }
         record.updates[activityID] = nil
         ticketStore.save(record)
-        if let makeClient, let client = try? await makeClient(record.profileID), let store = lockScreenStore {
-            try? await client.unregisterLiveActivity(deviceID: store.deviceID, kind: .update, activityID: activityID)
+        let deviceID = record.deviceID ?? lockScreenStore?.liveActivityDeviceID(for: record.profileID)
+        if let makeClient, let client = try? await makeClient(record.profileID), let deviceID, !deviceID.isEmpty {
+            try? await client.unregisterLiveActivity(deviceID: deviceID, kind: .update, activityID: activityID)
         }
         try? await providerClientFactory(record.providerURL).revokeTicket(entry.ticket)
     }
@@ -739,6 +803,8 @@ final class LiveActivityCoordinator: ObservableObject {
             backlog.append(record)
             if unregisterRemote {
                 backlog.unregisterProfileID = record.profileID
+                backlog.unregisterDeviceID = record.deviceID
+                    ?? lockScreenStore?.liveActivityDeviceID(for: record.profileID)
             }
             // 先落盘队列再删记录：中途被杀也不会丢掉还没撤销的票据。
             ticketStore.saveBacklog(backlog)
@@ -753,8 +819,12 @@ final class LiveActivityCoordinator: ObservableObject {
         if isToggleOn, LiveActivityPreferences.isEffective(in: defaults) {
             // 已重新开启：新登记的票据会覆盖旧的，再注销反而会删掉新票据。
             backlog.unregisterProfileID = nil
+            backlog.unregisterDeviceID = nil
         }
-        let deviceID = lockScreenStore?.deviceID ?? ""
+        let deviceID = backlog.unregisterDeviceID
+            ?? backlog.unregisterProfileID.flatMap { lockScreenStore?.liveActivityDeviceID(for: $0) }
+            ?? lockScreenStore?.deviceID
+            ?? ""
         let makeClient = self.makeClient
         let profileExists = self.profileExists
         let providerClientFactory = self.providerClientFactory
@@ -789,7 +859,8 @@ final class LiveActivityCoordinator: ObservableObject {
     /// hostTag；两者都没有时不判断，避免绑定尚未就绪时误删正常活动。
     private func expectedHostTag() -> String? {
         if let binding = currentBinding() { return binding.hostTag }
-        guard let record = ticketStore.load(), record.profileID == lockScreenStore?.registeredProfileID else {
+        guard let record = ticketStore.load(),
+              lockScreenStore?.liveActivityBinding(for: record.profileID) != nil else {
             return nil
         }
         return record.hostTag
@@ -881,7 +952,7 @@ final class LiveActivityCoordinator: ObservableObject {
             }
         })
         let isEnabled = isToggleOn && LiveActivityPreferences.isEffective(in: defaults)
-        let expected = expectedHostTag()
+        let expected = isEnabled ? expectedHostTag() : nil
         let existing = Activity<MimiTurnActivityAttributes>.activities
         var kept: [Activity<MimiTurnActivityAttributes>] = []
         for activity in existing where Self.isAlive(activity.activityState) {

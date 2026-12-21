@@ -1409,6 +1409,75 @@ extension LockScreenApprovalStore {
         hostSupport(for: id)?.providerBaseURL
     }
 
+    struct LiveActivitySourceBinding: Equatable {
+        let profileID: String
+        let providerURL: String
+        let deviceID: String
+        let installationID: String
+        let isMultiSource: Bool
+    }
+
+    var liveActivityCandidateProfileIDs: [String] {
+        guard notificationsEnabled, identity != nil else { return [] }
+        var ids = sources?.enabled ?? []
+        if let legacy = registeredProfileID,
+           defaults.bool(forKey: Key.enabled),
+           legacy != pendingLegacyRemoval {
+            ids.insert(legacy)
+        }
+        ids.subtract(forgotten)
+        return ids.sorted()
+    }
+
+    /// 优先解析已迁入或新建的 v2 来源登记，再回退旧单机登记，避免清理旧键后丢失实时活动绑定。
+    func liveActivityBinding(for profileID: String) -> LiveActivitySourceBinding? {
+        guard notificationsEnabled,
+              !forgotten.contains(profileID),
+              profileID != pendingLegacyRemoval,
+              let identity,
+              !identity.installationID.isEmpty else {
+            return nil
+        }
+        if let source = sources?.binding(for: profileID) {
+            return LiveActivitySourceBinding(
+                profileID: source.profileID,
+                providerURL: source.providerURL,
+                deviceID: source.deviceID,
+                installationID: identity.installationID,
+                isMultiSource: true
+            )
+        }
+        guard defaults.bool(forKey: Key.enabled),
+              registeredProfileID == profileID,
+              let providerURL = registeredProviderURL,
+              !identity.deviceID.isEmpty else {
+            return nil
+        }
+        return LiveActivitySourceBinding(
+            profileID: profileID,
+            providerURL: providerURL,
+            deviceID: identity.deviceID,
+            installationID: identity.installationID,
+            isMultiSource: false
+        )
+    }
+
+    func liveActivityDeviceID(for profileID: String) -> String? {
+        if let deviceID = sources?.deviceID(for: profileID) {
+            return deviceID
+        }
+        guard let identity, !identity.deviceID.isEmpty else { return nil }
+        return identity.deviceID
+    }
+
+    func liveActivityDeviceSummary(
+        for profileID: String,
+        expectedTag: String?,
+        client: AgentAPIClient
+    ) async -> PushDeviceSummary? {
+        await sources?.fetchSummary(profileID, expectedTag: expectedTag, client: client)
+    }
+
     private func synchronizeSource(_ client: AgentAPIClient, id: String, tag: String) async {
         guard let sources, let url = reportedProvider(for: id), let identity else {
             markRegistrationFailed()
