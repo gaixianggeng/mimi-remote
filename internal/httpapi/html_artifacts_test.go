@@ -476,7 +476,7 @@ func TestHTMLArtifactEndToEndWebSocketDelivery(t *testing.T) {
 				}
 			})
 			f.router.appServerSSH = directWSTestTransport{upstreamURL: upstreamURL}
-			f.router.cfg.AppServer.ApprovalBroker = broker
+			f.router.cfg.AppServer.ApprovalBroker = &broker
 			srv := httptest.NewServer(f.handler)
 			defer srv.Close()
 			defer f.router.shutdownCodexGateways()

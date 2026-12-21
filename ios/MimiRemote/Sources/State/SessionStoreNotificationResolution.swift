@@ -116,16 +116,9 @@ extension SessionStore {
 
     /// 会话可能同时以 thread id 和 resume id 被引用；两者都算它的标签。
     static func notificationSessionTags(for session: AgentSession, prefixLength: Int) -> Set<String> {
-        var threadIDs = [session.id]
-        if let resumeID = session.resumeID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !resumeID.isEmpty,
-           resumeID != session.id {
-            threadIDs.append(resumeID)
-        }
         let length = max(1, min(prefixLength, 16))
-        return Set(threadIDs.map {
-            String(LockScreenApprovalRouting.messageSessionTag(threadID: $0).prefix(length))
-        })
+        return Set(NotificationSessionTag.messageTags(id: session.id, resumeID: session.resumeID)
+            .map { String($0.prefix(length)) })
     }
 
     // MARK: - 项目归属

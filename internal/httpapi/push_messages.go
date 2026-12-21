@@ -15,6 +15,14 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 		return
 	}
 	runtime := normalizeAppServerRuntimeID(p.runtimeID)
+	if runtime == appServerRuntimeCodexID {
+		if p.router.codexNotifications != nil {
+			p.observeCodexProgress(frame)
+		}
+		if strings.TrimSpace(frame.Method) == "error" {
+			return
+		}
+	}
 	message, ok := terminalMessageFromFrame(frame)
 	if !ok && runtime == "claude" {
 		message, ok = holderWaitingMessageFromFrame(frame)
@@ -25,11 +33,17 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 	message.Runtime = runtime
 	// 推送时截下线程事实：定位记录会落盘跨重启，之后没有第二次机会读到授权表。
 	route := p.threadRouteFacts(message.ThreadID)
-	if route.runtime == "" {
+	if route.runtime == "" || route.subagent {
 		return
 	}
 	if runtime == appServerRuntimeCodexID {
-		message.Intermediate = p.router.hasFollowingTurn(frame, message.ThreadID, strings.TrimPrefix(message.MessageID, "turn:"))
+		if o := p.router.codexNotifications; o != nil {
+			if !o.settleLive(frame, &message, route) {
+				return
+			}
+		} else {
+			message.Intermediate = p.router.hasFollowingTurn(frame, message.ThreadID, strings.TrimPrefix(message.MessageID, "turn:"))
+		}
 	}
 	message.ProjectID = route.projectID
 	message.ScopeID = route.scopeID

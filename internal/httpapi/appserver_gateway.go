@@ -394,8 +394,10 @@ type appServerGatewayPendingThreadRequest struct {
 }
 
 type appServerGatewayPendingClientRequest struct {
-	method    string
-	createdAt time.Time
+	notificationThread string
+	notificationClient string
+	method             string
+	createdAt          time.Time
 	// expired 与 pendingThreads 同义：客户端已放弃，但上游仍可能回这个 id，
 	// 登记保留，id 不可复用，迟到的成功响应丢弃。
 	expired bool

@@ -31,9 +31,7 @@ extension SessionStore {
         if retry { mimiRelay.attemptKey = nil; mimiRelay.fallbackAttemptID = nil; mimiRelay.backupAttemptID = nil }
         syncComputerRelayChoice(force: retry)
         let connected = appStore.connectionStatus.isConnected
-        let entitled = ManagedConnectionDevicesView.hasEntitlementForUpgrade(
-            status: entitlements.status, grant: entitlements.currentGrant, now: Date()
-        )
+        let entitled = entitlements.canPairNewDevice
         if tailcatExperimentController?.relayServiceChoice(profileID: profile.id) == .mimi,
            Self.shouldAutomaticallyActivateRelay(route: profile.connectionRoute, connected: connected, entitled: entitled, selectedMimi: true) {
             let key = profile.id + ":" + (entitlements.currentGrant?.entitlement.id ?? "")
@@ -149,7 +147,7 @@ extension SessionStore {
     }
 
     /// 手机上改回免费线路，长期生效。与启用共用连接事务，防止并发替换底层线路。
-    /// 服务资格和设备名额都不动，所以随时可以再一键启用 Mimi。
+    /// 保留服务资格和设备名额。切回 Mimi 需要有效订阅，旧内测资格不能重新开通。
     @discardableResult
     func switchToFreeRelay() async -> Bool {
         guard mimiRelay.task == nil, inFlightConnectionChangeGeneration == nil, !isAppInBackground,

@@ -366,22 +366,41 @@ extension SessionStore {
     }
 
     func deleteConnectionProfile(id: String) async throws {
-        try await appStore.deleteConnectionProfile(id: id)
-        try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
-        purgeConnectionProfileData(profileID: id)
-        // 删除重复 endpoint 的非当前 Profile 后，旧版 endpoint 数据可能刚刚变为唯一可归属。
-        // 立即重载本地 Store，避免必须切换 Mac 或手动刷新后才恢复最近工作区等偏好。
-        reloadRecentWorkspaces()
+        try await removePairedSource(id) {
+            try await appStore.deleteConnectionProfile(id: id)
+            try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
+            purgeConnectionProfileData(profileID: id)
+            // 删除重复 endpoint 的非当前 Profile 后，旧版数据可能刚刚变为唯一可归属。
+            reloadRecentWorkspaces()
+        }
     }
 
     /// 当前 Mac 与非当前 Mac 共用同一条清理路径。先完成 Keychain 提交，再退役连接和清理
     /// Profile namespace，确保 Keychain 失败时旧页面、Runtime 与本地数据都保持原样。
     func clearCurrentConnectionProfile() async throws {
-        let removedProfileID = appStore.activeHostScope.profileID
-        try await appStore.clearPairing()
-        try? tailcatExperimentController?.deleteProfileRoute(profileID: removedProfileID)
-        resetConnectionForSettingsChange(clearData: true)
-        purgeConnectionProfileData(profileID: removedProfileID)
+        let scope = appStore.activeHostScope
+        try await removePairedSource(scope.profileID) {
+            // 读取撤销凭据期间可能已经切机，不能删除刚刚切入的电脑。
+            guard appStore.activeHostScope == scope else { throw CancellationError() }
+            try await appStore.clearPairing()
+            // 撤票可能耗时数秒。先完成本地清理，避免回包后重置新工作台。
+            try? tailcatExperimentController?.deleteProfileRoute(profileID: scope.profileID)
+            resetConnectionForSettingsChange(clearData: true)
+            purgeConnectionProfileData(profileID: scope.profileID)
+        }
+    }
+
+    private func removePairedSource(_ id: String, commit: () async throws -> Void) async throws {
+        guard let store = pushRegistrationStore else { return try await commit() }
+        store.prepareForRemoval(id)
+        let client = try? await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+        do {
+            try await commit()
+        } catch {
+            store.cancelRemoval(id)
+            throw error
+        }
+        await store.forgetSource(id, client: client)
     }
 
     private func purgeConnectionProfileData(profileID: String) {

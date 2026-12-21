@@ -321,6 +321,7 @@ final class SessionStore: ObservableObject {
         pendingSessionArchiveMutationKeys.remove(key)
     }
 
+    weak var pushRegistrationStore: LockScreenApprovalStore?
     let appStore: AppStore
     let workspaceGitStore: WorkspaceGitStore
     let tailcatExperimentController: TailcatExperimentController?

@@ -322,10 +322,10 @@ struct RootView: View {
             }
         }
         .task(id: lockScreenApprovalLifecycleTaskID) {
-            guard scenePhase == .active, !appStore.hasNoConfiguredHost else { return }
+            guard scenePhase == .active else { return }
             // 冷启动不要求用户先打开设置页；失败只保留为可重试状态，
             // 下一次前台恢复仍会再次尝试。
-            await refreshLockScreenApprovalLifecycle(markFailure: true)
+            await refreshLockScreenApprovalLifecycle()
         }
         .task(id: sessionListPollingTaskID) {
             guard scenePhase == .active, !appStore.hasNoConfiguredHost else {
@@ -605,11 +605,7 @@ struct RootView: View {
             await sessionStore.resumeFromForeground()
             return .completed
         }
-        let outcome = await restoreForegroundConnection(recoverTailcat: recoverTailcat)
-        if outcome == .completed {
-            await refreshLockScreenApprovalLifecycle(markFailure: true)
-        }
-        return outcome
+        return await restoreForegroundConnection(recoverTailcat: recoverTailcat)
     }
 
     private func restoreForegroundConnection(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
@@ -676,56 +672,33 @@ struct RootView: View {
             scenePhase == .active ? "active" : "inactive",
             appStore.hasNoConfiguredHost ? "no-host" : "host",
             appStore.activeConnectionProfileID ?? "",
-            lockScreenApprovalStore.registeredProfileID ?? "",
+            String(lockScreenApprovalStore.tokenRevision),
+            foregroundResume.isInFlight ? "resuming" : "settled",
+            appStore.hasPendingKeychainRecovery ? "locked" : "ready",
+            appStore.connectionProfiles.map(\.id).joined(separator: ","),
 			lockScreenApprovalStore.notificationsEnabled ? "on" : "off",
 			hasCompletedInitialBootstrap ? "ready" : "bootstrapping",
 			String(appStore.connectionStatusRevision),
         ].joined(separator: "|")
     }
 
-    private func refreshLockScreenApprovalLifecycle(markFailure: Bool) async {
-        guard scenePhase == .active, hasCompletedInitialBootstrap,
-			  !appStore.hasNoConfiguredHost,
-			  appStore.canEnterWorkbench,
-			  let profileID = lockScreenApprovalStore.registeredProfileID ?? appStore.activeConnectionProfileID else {
-            return
-        }
-		// 首次配对完成但连接还未验证时，不提前弹出系统权限请求。
-		if lockScreenApprovalStore.registeredProfileID == nil {
-			guard case .connected = appStore.connectionStatus else { return }
-		}
-        do {
-            let client: AgentAPIClient
-            if profileID == appStore.activeConnectionProfileID {
-                client = try appStore.client()
-            } else {
-                client = try await LockScreenApprovalRouting.client(
-                    profileID: profileID,
-                    appStore: appStore
-                )
-            }
-            await lockScreenApprovalStore.synchronize(
-                client: client,
-                profileID: profileID
-            )
-			// 实时活动票据挂在消息提醒绑定上，必须在它同步完成之后再补登记（#830）。
-			liveActivityCoordinator.synchronize(client: client, profileID: profileID)
-			let installationID = appStore.connectionProfiles.first { $0.id == profileID }?.installationID
-            await lockScreenApprovalStore.reconcileDeliveredNotifications(
-                client: client,
-                sourceProfileTag: installationID.map { LockScreenApprovalRouting.profileTag(installationID: $0) }
-            )
-        } catch is CancellationError {
-            return
-        } catch {
-			if lockScreenApprovalStore.hasPendingDisable {
-				await lockScreenApprovalStore.disable(client: nil, profileID: profileID, previousHostUnavailable: true)
-				return
-			}
-            if markFailure {
-                lockScreenApprovalStore.markRegistrationFailed()
-            }
-        }
+    private func refreshLockScreenApprovalLifecycle() async {
+        guard scenePhase == .active, hasCompletedInitialBootstrap, !foregroundResume.isInFlight,
+              !appStore.hasPendingKeychainRecovery else { return }
+        // 首屏完成或恢复失败界面稳定后才允许维护。切机和退后台会取消当前任务。
+        await Task.yield()
+        guard !Task.isCancelled else { return }
+        await lockScreenApprovalStore.maintainSources(appStore: appStore)
+        guard !Task.isCancelled else { return }
+        let activeID = appStore.activeConnectionProfileID
+        let activeClient = try? appStore.client()
+        // 实时活动可能仍绑定在另一台已维护来源上；传入当前连接，由协调器按实际绑定来源补检与补登记。
+        liveActivityCoordinator.synchronize(client: activeClient, profileID: activeID)
+        guard let id = activeID, let client = activeClient else { return }
+        let installation = appStore.connectionProfiles.first { $0.id == id }?.installationID
+        await lockScreenApprovalStore.reconcileDeliveredNotifications(
+            client: client, sourceProfileTag: installation.map(NotificationSessionTag.profileTag)
+        )
     }
 
     /// 锁屏动作只做两件事：把决策交给自己的 agentd，或者打开 App 看详情。
@@ -777,11 +750,20 @@ struct RootView: View {
     ) async -> NotificationDeliveryOutcome {
         let notification = delivery.notification
         let reference = NotificationRouteDiagnostics.shortReference(notification.actionID)
-        let localSession = localNotificationSession(for: notification, reference: reference)
+        guard let sourceID = LockScreenApprovalRouting.localProfileID(
+            for: notification, profiles: appStore.connectionProfiles
+        ), (try? validateSource(notification, id: sourceID)) == true else {
+            notificationRouteAlertMessage = L10n.text("ui.push_approval_device_not_allowed")
+            return .handled
+        }
+        // v2 的连续订阅编号只能在来源电脑上验证，不能凭本机旧快照跳过定位。
+        let localSession = lockScreenApprovalStore.isMultiSource(sourceID) ? nil :
+            localNotificationSession(for: notification, reference: reference)
         let intent = delivery.navigationIntent
         guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
         // 恢复失败只对发生失败的那台 Mac 生效；用户切到别的 Mac 后不再用旧结论拦通知。
-        if let resumeOutcome = foregroundResume.outcome(forActiveProfileID: appStore.activeConnectionProfileID),
+        if sourceID == appStore.activeConnectionProfileID,
+           let resumeOutcome = foregroundResume.outcome(forActiveProfileID: appStore.activeConnectionProfileID),
            resumeOutcome.blocksNotificationRouting,
            resumeOutcome != .tailcatUnavailable || sessionStore.needsTailcatRouteForNetworkRecovery {
             NotificationRouteDiagnostics.record(
@@ -861,10 +843,13 @@ struct RootView: View {
             guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
             try Task.checkCancellation()
             let destination = try await locateNotificationRoute(
-                notification, client: source.client, reference: reference
+                notification, id: source.profileID, client: source.client, reference: reference
             )
             guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
             try Task.checkCancellation()
+            guard try validateSource(notification, id: source.profileID) else {
+                throw LockScreenApprovalRoutingError.sourceProfileUnavailable
+            }
             if appStore.activeConnectionProfileID != source.profileID {
                 _ = try await sessionStore.switchConnectionProfile(id: source.profileID, notificationIntent: intent)
                 guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
@@ -873,6 +858,10 @@ struct RootView: View {
             // 自身切换和暖恢复不影响导航权；等待中用户返回或更新通知都会撤销它。
             guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
             try Task.checkCancellation()
+            guard appStore.activeConnectionProfileID == source.profileID,
+                  try validateSource(notification, id: source.profileID) else {
+                throw LockScreenApprovalRoutingError.sourceProfileUnavailable
+            }
             // project_resolve 的命中规则由 SessionStore 记录；解析不到不再当成“来源档案不可用”，
             // 会话本身可能还在，只是本地没有可归属的工作区。
             guard let projectID = sessionStore.notificationProjectID(
@@ -947,8 +936,17 @@ struct RootView: View {
         }
     }
 
+    private func validateSource(_ notification: LockScreenApprovalNotification, id: String) throws -> Bool {
+        guard id == LockScreenApprovalRouting.localProfileID(
+            for: notification, profiles: appStore.connectionProfiles
+        ) else { return false }
+        _ = try lockScreenApprovalStore.ticketForRoute(notification, id: id)
+        return true
+    }
+
     private func locateNotificationRoute(
         _ notification: LockScreenApprovalNotification,
+        id: String,
         client: AgentAPIClient,
         reference: String?
     ) async throws -> PushActionRouteResponse {
@@ -956,8 +954,12 @@ struct RootView: View {
         do {
             let destination = try await client.pushActionRoute(
                 actionID: notification.actionID,
-                deviceID: notification.deviceID
+                deviceID: notification.deviceID,
+                ticket: try await lockScreenApprovalStore.verifiedRouteTicket(notification, id: id, client: client)
             )
+            guard destination.matches(notification, requireAuthorization: lockScreenApprovalStore.isMultiSource(id)) else {
+                throw AgentAPIError.server(status: 403, message: "")
+            }
             // 旧版 agentd 不返回 kind/state；只有拿到时才把它们记进原因。
             let detail = [destination.kind, destination.state].compactMap { $0 }.joined(separator: "/")
             NotificationRouteDiagnostics.record(
@@ -1183,14 +1185,13 @@ struct RootView: View {
               lockScreenApprovalStore.status == .permissionRequired,
               let id = appStore.activeConnectionProfileID,
               lockScreenApprovalStore.hostSupportsPush(for: id),
-              lockScreenApprovalStore.hasConsented(for: id),
-              lockScreenApprovalStore.registeredProfileID == nil || lockScreenApprovalStore.registeredProfileID == id
+              lockScreenApprovalStore.hasConsented(for: id)
         else { return nil }
         return TaskNotificationOffer {
             Task {
                 await lockScreenApprovalStore.requestPermissionIfNeeded()
                 guard appStore.activeConnectionProfileID == id else { return }
-                await refreshLockScreenApprovalLifecycle(markFailure: true)
+                await lockScreenApprovalStore.maintainSources(appStore: appStore, force: true)
                 guard lockScreenApprovalStore.notificationsEnabled else { return }
                 if case .active = lockScreenApprovalStore.status {
                     sessionStore.setStatusMessage(L10n.text("ui.push_enabled_feedback"))

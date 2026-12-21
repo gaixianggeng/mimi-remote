@@ -11,8 +11,8 @@ struct LockScreenApprovalSettingsView: View {
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @State private var isBusy = false
     @State private var showsConsent = false
-    @State private var showsRebindConfirmation = false
-    @State private var rebindAfterConsent = false
+    @State private var consentID: String?
+    @State private var consentURL = ""
 
     private var needsPermission: Bool {
         store.notificationsEnabled && (store.status == .permissionRequired || store.status == .notificationsDenied)
@@ -62,13 +62,7 @@ struct LockScreenApprovalSettingsView: View {
                         Task { await disable() }
                     }
                     .disabled(isBusy)
-                } else if store.notificationsEnabled,
-                          store.hostSupportsPush(for: appStore.activeConnectionProfileID),
-                          !store.hasConsented(for: appStore.activeConnectionProfileID),
-                          store.registeredProfileID == nil || store.registeredProfileID == appStore.activeConnectionProfileID {
-                    Button(L10n.text("ui.push_trust_custom_service")) { showsConsent = true }
-                        .disabled(isBusy)
-                } else if store.notificationsEnabled, case .failed = store.status {
+                } else if store.notificationsEnabled, !store.sourceWarnings.isEmpty || isFailed {
                     Button(L10n.text("ui.retry")) { Task { await refresh() } }
                         .disabled(isBusy)
                 }
@@ -80,22 +74,30 @@ struct LockScreenApprovalSettingsView: View {
             }
             .settingsGroupRowStyle()
 
-            if let profileID = store.registeredProfileID {
+            if store.notificationsEnabled && !store.sourceWarnings.isEmpty {
                 Section {
-                    LabeledContent(L10n.text("ui.push_notification_computer")) {
-                        Text(appStore.connectionProfiles.first { $0.id == profileID }?.displayName
-                             ?? L10n.text("ui.push_previous_computer"))
-                    }
-                    // 关闭未完成时只能重试注销；换绑会隐式重新开启用户已关闭的通知。
-                    if store.notificationsEnabled, profileID != appStore.activeConnectionProfileID {
-                        Button(L10n.text("ui.push_rebind_to_this_computer")) {
-                            showsRebindConfirmation = true
+                    ForEach(appStore.connectionProfiles, id: \.id) { profile in
+                        if let warning = store.sourceWarnings[profile.id] {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(profile.displayName)
+                                    .font(themeStore.uiFont(.body))
+                                Text(L10n.text(warning))
+                                    .font(themeStore.uiFont(.footnote))
+                                    .foregroundStyle(tokens.secondaryText)
+                                if warning == "ui.push_consent_required",
+                                   let url = store.reportedProvider(for: profile.id) {
+                                    Button(L10n.text("ui.push_trust_custom_service")) {
+                                        consentID = profile.id
+                                        consentURL = url
+                                        showsConsent = true
+                                    }
+                                    .disabled(isBusy)
+                                }
+                            }
                         }
-                        .disabled(isBusy || !store.hostSupportsPush(for: appStore.activeConnectionProfileID))
-                        .accessibilityIdentifier("settings.lockScreenApproval.rebind")
                     }
                 } header: {
-                    SettingsGroupHeader()
+                    SettingsGroupHeader(title: L10n.text("ui.push_partial"))
                 }
                 .settingsGroupRowStyle()
             }
@@ -127,39 +129,27 @@ struct LockScreenApprovalSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("settings.lockScreenApproval.detail")
         .task {
-            guard case .connected = appStore.connectionStatus else { return }
             await refresh()
         }
         .sheet(isPresented: $showsConsent) {
             LockScreenApprovalConsentSheet(
-                providerHost: store.providerHost(for: appStore.activeConnectionProfileID) ?? "",
+                providerHost: consentURL,
                 isOfficialService: false,
                 onAgree: {
-                    store.recordConsent(for: appStore.activeConnectionProfileID)
                     showsConsent = false
-                    let rebind = rebindAfterConsent
-                    rebindAfterConsent = false
-                    Task { await enable(rebind: rebind) }
+                    guard let id = consentID, store.reportedProvider(for: id) == consentURL,
+                          store.notificationsEnabled else { return }
+                    store.recordConsent(for: id)
+                    Task { await refresh(requestPermission: true) }
                 },
-                onCancel: {
-                    rebindAfterConsent = false
-                    showsConsent = false
-                }
+                onCancel: { showsConsent = false }
             )
         }
-        .alert(L10n.text("ui.push_rebind_confirm_title"), isPresented: $showsRebindConfirmation) {
-            Button(L10n.text("ui.push_rebind_to_this_computer"), role: .destructive) {
-                if store.hasConsented(for: appStore.activeConnectionProfileID) {
-                    Task { await enable(rebind: true) }
-                } else {
-                    rebindAfterConsent = true
-                    showsConsent = true
-                }
-            }
-            Button(L10n.text("ui.cancel"), role: .cancel) {}
-        } message: {
-            Text(L10n.text("ui.push_rebind_confirm_message"))
-        }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = store.status { return true }
+        return false
     }
 
     private var toggleBinding: Binding<Bool> {
@@ -177,62 +167,14 @@ struct LockScreenApprovalSettingsView: View {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
-        guard let activeID = appStore.activeConnectionProfileID,
-              let activeClient = try? appStore.client() else { return }
-        await store.refreshHostSupport(client: activeClient, profileID: activeID)
-        let profileID = store.registeredProfileID ?? activeID
-        do {
-            let client = profileID == activeID ? activeClient
-                : try await LockScreenApprovalRouting.client(profileID: profileID, appStore: appStore)
-            if requestPermission && store.hostSupportsPush(for: profileID) && store.hasConsented(for: profileID) {
-                await store.requestPermissionIfNeeded()
-            }
-            await store.synchronize(client: client, profileID: profileID)
-        } catch {
-            if store.hasPendingDisable {
-                await store.disable(client: nil, profileID: profileID, previousHostUnavailable: true)
-            } else {
-                store.markRegistrationFailed()
-            }
-        }
-    }
-
-    private func enable(rebind: Bool) async {
-        isBusy = true
-        defer { isBusy = false }
-        guard let profileID = appStore.activeConnectionProfileID,
-              let client = try? appStore.client() else { return }
-        let previousID = store.registeredProfileID
-        let previousClient: AgentAPIClient?
-        if let previousID, previousID != profileID {
-            previousClient = try? await LockScreenApprovalRouting.client(profileID: previousID, appStore: appStore)
-        } else {
-            previousClient = nil
-        }
-        // 查询旧电脑期间，另一窗口可能已关闭通知；迟到的换绑不能改写这个选择。
-        guard store.notificationsEnabled else { return }
-        // 只有明确换绑且旧电脑不可用时，才直接撤销旧服务凭据。
-        let takeOver = rebind && (previousClient == nil || store.status == .previousHostUnavailable)
-        await store.requestPermissionIfNeeded()
-        guard store.notificationsEnabled else { return }
-        await store.enable(
-            client: client, profileID: profileID,
-            previousClient: previousClient, previousClientProfileID: previousID,
-            takeOverPreviousBinding: takeOver
-        )
+        if requestPermission { await store.requestPermissionIfNeeded() }
+        await store.maintainSources(appStore: appStore, force: true)
     }
 
     private func disable() async {
         isBusy = true
         defer { isBusy = false }
-        let profileID = store.registeredProfileID ?? appStore.activeConnectionProfileID
-        let client: AgentAPIClient?
-        if let profileID, profileID != appStore.activeConnectionProfileID {
-            client = try? await LockScreenApprovalRouting.client(profileID: profileID, appStore: appStore)
-        } else {
-            client = try? appStore.client()
-        }
-        await store.disable(client: client, profileID: profileID, previousHostUnavailable: client == nil)
+        await store.disableAll(appStore: appStore)
     }
 }
 

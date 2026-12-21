@@ -22,10 +22,11 @@ enum LockScreenApprovalRouting {
 		for notification: LockScreenApprovalNotification,
 		profiles: [ConnectionProfile]
 	) -> String? {
-		profiles.first { profile in
+        let matches = profiles.filter { profile in
 			guard let installationID = profile.installationID else { return false }
 			return profileTag(installationID: installationID) == notification.profileID
-		}?.id
+        }
+        return matches.count == 1 ? matches[0].id : nil
 	}
 
 	static func sourceClient(

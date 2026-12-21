@@ -152,9 +152,6 @@ struct UnifiedWorkbenchShell: View {
             .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
             }
-            .task(id: pendingManagedConnectionRouteTaskID) {
-                applyPendingManagedConnectionRoute(layout: layout)
-            }
             .onChange(
                 of: sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation),
                 initial: true
@@ -368,7 +365,7 @@ struct UnifiedWorkbenchShell: View {
 
     private func visibleSessionNotificationRoute(
         layout: WorkbenchLayout
-    ) -> SessionNotificationRoute? {
+    ) -> VisibleSessionNotificationRoute? {
         guard scenePhase == .active,
               sheetPresentationState.presentation == nil,
               !(showingInspector && !layout.usesAttachedInspector),
@@ -379,18 +376,25 @@ struct UnifiedWorkbenchShell: View {
         else {
             return nil
         }
-        return SessionNotificationRoute.current(
-            profileID: appStore.notificationRoutingProfileID,
-            projectID: session.projectID,
-            sessionID: session.id
+        let profileID = appStore.notificationRoutingProfileID
+        return VisibleSessionNotificationRoute(
+            route: .current(
+                profileID: profileID,
+                projectID: session.projectID,
+                sessionID: session.id,
+                runtimeProvider: session.runtimeProvider
+            ),
+            installationID: appStore.connectionProfiles.first { $0.id == profileID }?.installationID,
+            resumeID: session.resumeID
         )
     }
 
-    private func updateVisibleSessionNotificationRoute(_ route: SessionNotificationRoute?) {
+    private func updateVisibleSessionNotificationRoute(_ visible: VisibleSessionNotificationRoute?) {
         notificationResponseAdapter.setVisibleSessionRoute(
-            route,
+            visible?.route,
             for: notificationVisibilitySceneID,
-            installationID: appStore.connectionProfiles.first { $0.id == route?.profileID }?.installationID
+            installationID: visible?.installationID,
+            resumeID: visible?.resumeID
         )
     }
 

@@ -131,6 +131,7 @@ type Router struct {
 	codexBrokersClosing bool
 	codexBrokerMu       sync.Mutex
 	codexBrokers        map[string]*codexGatewayBroker
+	codexNotifications  *codexNotificationObserver
 	// push 是锁屏审批提醒（MIM-112）的安全层。nil 或未启用时所有入口都是空操作。
 	push *pushbridge.Manager
 	// claudeObservers 让 Claude bridge 会话在移动端离线后仍被观察；否则 agentd
@@ -336,6 +337,9 @@ func NewRouterWithInstallationIDAndOptions(
 		// 活动票据与设备注册表同目录（#830）。
 		ActivityTicketStorePath: pushLiveActivityStorePath(options.ConfigPath),
 	})
+	if r.pushEnabled() && cfg.Codex.IsEnabled() {
+		r.codexNotifications = newCodexNotificationObserver(r, options.ConfigPath)
+	}
 	mux := http.NewServeMux()
 	r.registerLocalDiagnostics(mux, options.DiagnosticControlToken)
 	mux.HandleFunc("/healthz", r.healthz)
@@ -394,6 +398,7 @@ func NewRouterWithInstallationIDAndOptions(
 	mux.Handle("/api/capabilities/list", authed(http.HandlerFunc(r.capabilityListHandler)))
 	mux.Handle("/api/push/status", authed(http.HandlerFunc(r.pushStatusHandler)))
 	mux.Handle("/api/push/devices", authed(http.HandlerFunc(r.pushDeviceHandler)))
+	mux.Handle("/api/push/v2/registration", authed(http.HandlerFunc(r.pushRegistrationHandler)))
 	mux.Handle("/api/push/live-activities", authed(http.HandlerFunc(r.pushLiveActivityHandler)))
 	mux.Handle("/api/push/actions/route", authed(http.HandlerFunc(r.pushActionRouteHandler)))
 	mux.Handle("/api/push/actions/decide", authed(http.HandlerFunc(r.pushDecideHandler)))
@@ -459,6 +464,7 @@ func (r *Router) Shutdown() {
 		// 观察订阅可能正在投递回合提醒，必须先于 push.Close 退出。
 		r.harnessTurnPush.shutdown()
 		r.shutdownCodexGateways()
+		r.codexNotifications.close()
 		if r.push != nil {
 			// 等在途通知投递结束并落盘定位记录，之后才拆运行时与临时目录。
 			r.push.Close()

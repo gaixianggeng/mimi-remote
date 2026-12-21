@@ -91,7 +91,7 @@ enum NotificationRouteDiagnostics {
     static func exportText() -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return entries().map { entry in
+        var lines = entries().map { entry in
             var parts = [
                 formatter.string(from: entry.at),
                 entry.stage,
@@ -101,7 +101,14 @@ enum NotificationRouteDiagnostics {
             if let correlation = entry.correlation { parts.append("ref=\(correlation)") }
             if let elapsed = entry.elapsedMilliseconds { parts.append("\(elapsed)ms") }
             return parts.joined(separator: " ")
-        }.joined(separator: "\n")
+        }
+        let counts = NotificationTitleCache.Statistics.counts()
+        for outcome in NotificationTitleCache.Lookup.Outcome.allCases {
+            if let count = counts[outcome] {
+                lines.append("notification_extension \(outcome.rawValue) count=\(count)")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// 关联标识统一截短，避免把完整 action_id 或线程 ID 写进日志。

@@ -100,7 +100,7 @@ func (u *brokerUpstream) emit(t *testing.T, conn *websocket.Conn, frame string) 
 func brokerTestServer(t *testing.T, upstreamURL string, enabled bool) (*httptest.Server, *Router) {
 	t.Helper()
 	handler, router, projectDir := buildAppServerGatewayFixture(t, upstreamURL, func(cfg *config.Config) {
-		cfg.AppServer.ApprovalBroker = enabled
+		cfg.AppServer.ApprovalBroker = &enabled
 	})
 	// 模拟此设备已通过 thread/read 或 thread/start 取得线程授权。
 	scope, ok := router.gatewayScopeForPath(projectDir)
@@ -268,7 +268,7 @@ func TestCodexGatewayBrokerSurvivesClientDetachAndReplaysApproval(t *testing.T) 
 func TestCodexGatewayBrokerSurvivesDetachBeforeTurnStarted(t *testing.T) {
 	up := newBrokerUpstream(t)
 	handler, router, projectDir := buildAppServerGatewayFixture(t, up.url, func(cfg *config.Config) {
-		cfg.AppServer.ApprovalBroker = true
+		cfg.AppServer.ApprovalBroker = brokerFlag(true)
 	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
