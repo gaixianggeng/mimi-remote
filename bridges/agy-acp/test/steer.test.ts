@@ -45,6 +45,7 @@ class SteerableFakeAcpServer {
   private nextServerReqId = 900;
   private readonly pendingServerReqs = new Map<string | number, (value: unknown) => void>();
   private sendFrameFn?: (frame: Record<string, unknown>) => void;
+  private dropTransportFn?: () => void;
   private readonly sessions = new Set<string>();
   listedSessions: Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }> = [];
   replayUpdatesBySession = new Map<string, AcpSessionUpdate[]>();
@@ -76,6 +77,10 @@ class SteerableFakeAcpServer {
     return this.promptCalls.filter((call) => call.sessionId === sessionId && !call.settled);
   }
 
+  dropTransport(): void {
+    this.dropTransportFn?.();
+  }
+
   readonly spawnTransport = (): AcpTransport => {
     const stdin = new PassThrough();
     const stdout = new PassThrough();
@@ -83,6 +88,10 @@ class SteerableFakeAcpServer {
       if (!stdout.destroyed) stdout.write(`${JSON.stringify(frame)}\n`);
     };
     this.sendFrameFn = sendFrame;
+    this.dropTransportFn = () => {
+      if (!stdout.destroyed) stdout.end();
+      if (!stdin.destroyed) stdin.end();
+    };
 
     let buffer = "";
     stdin.on("data", (chunk: Buffer | string) => {
@@ -1582,5 +1591,241 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
     expect(
       projectedArchived.turns.map((t) => t.items.find((i) => i.type === "userMessage")?.clientId ?? null),
     ).toEqual([null, "c-crash-steer"]);
+  });
+
+  test("propagates replacement failure and preserves steer identity after a timed-out steer hands off late", async () => {
+    const server1 = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+
+    server1.onPromptArrived = (call) => {
+      const idx = server1.promptCalls.length;
+      if (idx === 1) {
+        p1Seen.resolve(call);
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Pre-handoff output" },
+        });
+      } else if (idx === 2) {
+        p2Seen.resolve(call);
+        // 超过 steerHandoffTimeoutMs(40ms) 后原 prompt 才完成交接，并紧接着发出一条引导后增量。
+        setTimeout(() => {
+          server1.promptCalls[0]!.resolve({ stopReason: "end_turn" });
+          server1.emitUpdate(call.sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Post-handoff partial" },
+          });
+        }, 90);
+      }
+    };
+
+    const h1 = await setup(server1, { steerHandoffTimeoutMs: 40, externalWritePollMs: 30 });
+    let threadId = "";
+    let turnId = "";
+    try {
+      const started = await h1.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      threadId = started.thread.id;
+      const { turn } = await h1.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Initial task" }],
+        clientUserMessageId: "u-late-handoff-init",
+      });
+      turnId = turn.id;
+      await p1Seen.promise;
+
+      await expect(
+        h1.client.rpc("turn/steer", {
+          threadId,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: "Late handed-off steer" }],
+          clientUserMessageId: "u-late-handoff-steer",
+        }),
+      ).rejects.toMatchObject({ code: -32603, data: { reason: "steer_handoff_timeout" } });
+
+      const p2 = await p2Seen.promise;
+      // 等原 prompt 在 90ms 完成迟到交接；此时引导用户消息应已插入且位于引导后回复之前。
+      await h1.client.waitForNotification(
+        (n) =>
+          n.method === "item/completed"
+          && (n.params.item as { type?: string; clientId?: string | null })?.type === "userMessage"
+          && (n.params.item as { clientId?: string | null }).clientId === "u-late-handoff-steer",
+      );
+
+      // 模拟原生 transcript 已写入两条 USER_INPUT，验证不会误报外部并发写冲突。
+      await writeConversationDb(threadId);
+      await writeTranscriptSteps(threadId, [
+        { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Initial task</USER_REQUEST>", created_at: "2026-12-21T09:00:00.000Z" },
+        { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Pre-handoff output", created_at: "2026-12-21T09:00:01.000Z" },
+        { step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>Late handed-off steer</USER_REQUEST>", created_at: "2026-12-21T09:00:02.000Z" },
+        { step_index: 3, type: "ERROR_MESSAGE", content: "replacement prompt failed upstream", created_at: "2026-12-21T09:00:03.000Z" },
+      ]);
+      await Bun.sleep(60);
+      expect(h1.client.notifications.some((n) => n.method === "turn/completed")).toBe(false);
+
+      // 替代 prompt 随后报错失败：必须传播失败终态，绝不能沿用原 prompt 的 end_turn 报 completed。
+      p2.reject({ code: -32603, message: "replacement prompt failed upstream" });
+      const done = await h1.client.waitForNotification((n) => n.method === "turn/completed");
+      const finishedTurn = done.params.turn as { status: string; error: { message: string } | null };
+      expect(finishedTurn.status).toBe("failed");
+      expect(finishedTurn.error?.message).toContain("replacement prompt failed upstream");
+
+      // 核对迟到交接同样保证 userMessage 位于引导后增量之前。
+      const completedTimeline = h1.client.notifications
+        .filter((n) => n.method === "item/completed")
+        .map((n) => {
+          const item = n.params.item as { type: string; id: string; clientId?: string | null; text?: string };
+          return item.type === "agentMessage"
+            ? { type: item.type, id: item.id, text: item.text }
+            : { type: item.type, id: item.id, clientId: item.clientId };
+        });
+      expect(completedTimeline).toEqual([
+        { type: "userMessage", id: `${turnId}:user`, clientId: "u-late-handoff-init" },
+        { type: "agentMessage", id: `${turnId}:msg:1`, text: "Pre-handoff output" },
+        { type: "userMessage", id: `${turnId}:user:2`, clientId: "u-late-handoff-steer" },
+        { type: "agentMessage", id: `${turnId}:msg:2`, text: "Post-handoff partial" },
+      ]);
+
+      await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string; steerIdentities?: Array<{ clientId?: string; nativeUserStepIndex?: number }> }> }> | undefined;
+        const attempt = sessions?.[threadId]?.turnAttempts?.[0];
+        return attempt?.status === "failed"
+          && attempt.steerIdentities?.length === 1
+          && attempt.steerIdentities[0]?.clientId === "u-late-handoff-steer"
+          && attempt.steerIdentities[0]?.nativeUserStepIndex === 2;
+      });
+    } finally {
+      await h1.close();
+    }
+
+    // 适配器重启后，失败的迟到交接引导依然能按 clientId 恢复身份。
+    const server2 = new SteerableFakeAcpServer();
+    server2.listedSessions = [{ sessionId: threadId, cwd: workspaceDir, title: "Failed late handoff", updatedAt: "2026-12-21T09:00:03.000Z" }];
+    const h2 = await setup(server2);
+    try {
+      const items = await h2.client.rpc<{
+        data: Array<{ turnId: string; item: { type: string; clientId?: string | null } }>;
+      }>("thread/items/list", { threadId, limit: 20 });
+      const users = items.data
+        .filter((entry) => entry.item.type === "userMessage")
+        .map((entry) => ({ turnId: entry.turnId, clientId: entry.item.clientId }));
+      expect(users).toEqual([
+        { turnId: `${threadId}:turn:1`, clientId: "u-late-handoff-init" },
+        { turnId: `${threadId}:turn:2`, clientId: "u-late-handoff-steer" },
+      ]);
+    } finally {
+      await h2.close();
+    }
+  });
+
+  test("marks turn failed when ACP transport closes after a timed-out steer hands off late", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+      } else if (server.promptCalls.length === 2) {
+        p2Seen.resolve(call);
+        setTimeout(() => server.promptCalls[0]!.resolve({ stopReason: "end_turn" }), 90);
+      }
+    };
+
+    const h = await setup(server, { steerHandoffTimeoutMs: 40 });
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Start before disconnect" }],
+        clientUserMessageId: "u-disc-init",
+      });
+      await p1Seen.promise;
+
+      await expect(
+        h.client.rpc("turn/steer", {
+          threadId,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: "Steer before disconnect" }],
+          clientUserMessageId: "u-disc-steer",
+        }),
+      ).rejects.toMatchObject({ code: -32603, data: { reason: "steer_handoff_timeout" } });
+
+      await p2Seen.promise;
+      await h.client.waitForNotification(
+        (n) =>
+          n.method === "item/completed"
+          && (n.params.item as { type?: string; clientId?: string | null })?.type === "userMessage"
+          && (n.params.item as { clientId?: string | null }).clientId === "u-disc-steer",
+      );
+
+      // 迟到交接后 ACP 连接意外断开：不得静默报 completed。
+      server.dropTransport();
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      const finishedTurn = done.params.turn as { status: string; error: { message: string } | null };
+      expect(finishedTurn.status).toBe("failed");
+      expect(finishedTurn.error?.message).toBeTruthy();
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("does not fabricate late steer acceptance when turn is interrupted before handoff", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+      } else if (server.promptCalls.length === 2) {
+        p2Seen.resolve(call);
+      }
+    };
+    server.onCancelArrived = () => {
+      // 用户中断导致原 prompt 与在途引导先后以 cancelled 结束，并非交接。
+      server.promptCalls[0]?.resolve({ stopReason: "cancelled" });
+      setTimeout(() => server.promptCalls[1]?.resolve({ stopReason: "cancelled" }), 40);
+    };
+
+    const h = await setup(server, { steerHandoffTimeoutMs: 40 });
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Interruptible task" }],
+        clientUserMessageId: "u-int-init",
+      });
+      await p1Seen.promise;
+
+      await expect(
+        h.client.rpc("turn/steer", {
+          threadId,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: "Cancelled before handoff" }],
+          clientUserMessageId: "u-int-steer",
+        }),
+      ).rejects.toMatchObject({ code: -32603, data: { reason: "steer_handoff_timeout" } });
+      await p2Seen.promise;
+
+      await h.client.rpc("turn/interrupt", { threadId, turnId: turn.id });
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("interrupted");
+
+      const userClientIds = h.client.notifications
+        .filter((n) => n.method === "item/completed" && (n.params.item as { type?: string })?.type === "userMessage")
+        .map((n) => (n.params.item as { clientId: string | null }).clientId);
+      expect(userClientIds).toEqual(["u-int-init"]);
+
+      const overlayData = await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string }> }> | undefined;
+        return sessions?.[threadId]?.turnAttempts?.[0]?.status === "interrupted";
+      });
+      const sessions = overlayData.sessions as Record<string, { turnAttempts?: Array<{ steerIdentities?: unknown[] }> }>;
+      expect(sessions[threadId]?.turnAttempts?.[0]?.steerIdentities).toBeUndefined();
+    } finally {
+      await h.close();
+    }
   });
 });

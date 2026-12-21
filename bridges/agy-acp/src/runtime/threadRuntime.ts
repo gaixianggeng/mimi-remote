@@ -78,16 +78,19 @@ interface AcceptedSteerMeta {
 }
 
 interface UnconfirmedSteer {
+  readonly prevSeq: number;
+  readonly nextSeq: number;
   readonly promise: Promise<AcpPromptResult>;
-  readonly baselineToken: symbol;
+  readonly baseline: ExternalWriteBaseline | undefined;
+  readonly baselineToken: symbol | undefined;
+  readonly attempt: { attemptId: string; turnId: string; afterPersistedTurnCount: number } | undefined;
   readonly preview: string;
   readonly promptHash?: string;
   readonly promptTruncated: boolean;
   readonly startedAtMs: number;
   readonly clientUserMessageId: string | null;
   readonly input: UserInput[];
-  state: "timed_out" | "confirmed" | "rejected";
-  result?: AcpPromptResult;
+  state: "timed_out" | "handed_off" | "rejected";
 }
 
 interface ActivePromptChain {
@@ -622,6 +625,35 @@ export class ThreadRuntime {
     };
   }
 
+  private promoteUnconfirmedSteer(chain: ActivePromptChain, unconfirmed: UnconfirmedSteer): boolean {
+    if (unconfirmed.state !== "timed_out") return false;
+    unconfirmed.state = "handed_off";
+    chain.unconfirmedSteers.delete(unconfirmed);
+    chain.latestSeq = Math.max(chain.latestSeq, unconfirmed.nextSeq);
+    chain.latestPromise = unconfirmed.promise;
+    const turn = chain.turn;
+    const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, unconfirmed.attempt, {
+      preview: unconfirmed.preview,
+      ...(unconfirmed.promptHash ? { promptHash: unconfirmed.promptHash } : {}),
+      promptTruncated: unconfirmed.promptTruncated,
+      clientUserMessageId: unconfirmed.clientUserMessageId,
+      startedAtMs: unconfirmed.startedAtMs,
+    });
+    if (this.currentTurn === turn && !turn.finished && !turn.explicitlyInterrupted) {
+      turn.appendUserMessage(unconfirmed.clientUserMessageId, unconfirmed.input);
+    }
+    this.flushSteerUpdateBuffer(this.threadId);
+    if (steerIdentityUpdate || unconfirmed.preview) {
+      this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
+      this.host.onTurnPersisted?.(this.threadId, {
+        ...(unconfirmed.preview ? { preview: unconfirmed.preview } : {}),
+        updatedAt: this.updatedAt,
+        ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
+      });
+    }
+    return true;
+  }
+
   /**
    * 运行中引导：先同步占好 FIFO 队位再在队内做异步附件转换，随后通过 ACP 并发 `session/prompt`
    * 将补充输入注入当前活跃回合的下一步边界；必须观测到上游交接证据后才确认接受，超时与接受严格区分并保留回滚能力。
@@ -704,12 +736,15 @@ export class ThreadRuntime {
       }
 
       if (outcome.kind === "handoff_timeout") {
-        // 未观测到上游交接或拒绝：不伪造已接受、不提前发用户气泡、不覆写 latestPromise，
-        // 保留迟到拒绝时的 baseline 回滚能力并防止迟到拒绝破坏原回合。
-        this.flushSteerUpdateBuffer(this.threadId);
+        // 未观测到上游交接或拒绝：不伪造已接受、不提前发用户气泡、不覆写 latestPromise；
+        // 若在原 prompt 结算前迟到拒绝则回滚 baseline，一旦原 prompt 结算交接则由 runPrompt 提升并如实传播替代 prompt 的终态。
         const unconfirmed: UnconfirmedSteer = {
+          prevSeq,
+          nextSeq,
           promise: nextPromise,
-          baselineToken: baselineToken ?? Symbol("steer_prompt_untracked"),
+          baseline,
+          baselineToken,
+          attempt,
           preview,
           ...(promptHash ? { promptHash } : {}),
           promptTruncated,
@@ -721,33 +756,28 @@ export class ThreadRuntime {
         chain.unconfirmedSteers.add(unconfirmed);
         void nextPromise.then(
           (lateRes) => {
-            unconfirmed.state = "confirmed";
-            unconfirmed.result = lateRes;
             if (lateRes?.usage) chain.lastObservedUsage = lateRes.usage;
-            chain.unconfirmedSteers.delete(unconfirmed);
-            const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, attempt, {
-              preview,
-              ...(promptHash ? { promptHash } : {}),
-              promptTruncated,
-              clientUserMessageId: req.clientUserMessageId,
-              startedAtMs,
-            });
-            if (this.currentTurn === turn && !turn.finished && !turn.explicitlyInterrupted) {
-              turn.appendUserMessage(req.clientUserMessageId, req.input);
-            }
-            if (steerIdentityUpdate || preview) {
-              this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
-              this.host.onTurnPersisted?.(this.threadId, {
-                ...(preview ? { preview } : {}),
-                updatedAt: this.updatedAt,
-                ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
-              });
+            if (unconfirmed.state !== "timed_out") return;
+            if (
+              lateRes.stopReason !== "cancelled"
+              && !turn.explicitlyInterrupted
+              && !this.externalWriteConflict
+              && !turn.finished
+            ) {
+              this.promoteUnconfirmedSteer(chain, unconfirmed);
+            } else {
+              unconfirmed.state = "rejected";
+              chain.unconfirmedSteers.delete(unconfirmed);
+              this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+              this.flushSteerUpdateBuffer(this.threadId);
             }
           },
           () => {
+            if (unconfirmed.state !== "timed_out") return;
             unconfirmed.state = "rejected";
             chain.unconfirmedSteers.delete(unconfirmed);
             this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+            this.flushSteerUpdateBuffer(this.threadId);
           },
         );
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
@@ -929,30 +959,33 @@ export class ThreadRuntime {
             if (chain.latestSeq !== awaitedSeq) {
               continue;
             }
-            let finalRes = currentRes;
-            // 若此前有确认超时的引导仍在上游运行，等待其自然收尾以保护连接租约；
-            // 其迟到拒绝已被单独回滚且不得破坏已完成的原回合。
-            while (chain.unconfirmedSteers.size > 0) {
-              const pending = [...chain.unconfirmedSteers];
-              for (const entry of pending) {
-                const late = await entry.promise.then(
-                  (value) => ({ ok: true as const, value }),
-                  () => ({ ok: false as const }),
-                );
-                chain.unconfirmedSteers.delete(entry);
-                if (late.ok) {
-                  if (late.value?.usage) {
-                    lastObservedUsage = late.value.usage;
-                    chain.lastObservedUsage = late.value.usage;
-                  }
-                  finalRes = late.value;
-                }
+            // 原 prompt 正常完成时若仍有超时未决的替代 prompt 在途，说明上游已完成迟到交接：
+            // 立即提升为当前活跃 prompt 并继续等待，以如实传播其后续成功或失败结果（含断连/报错）。
+            const lateHandoff = [...chain.unconfirmedSteers].find(
+              (entry) => entry.state === "timed_out" && entry.prevSeq === awaitedSeq,
+            );
+            if (lateHandoff) {
+              if (
+                currentRes.stopReason !== "cancelled"
+                && !turn.explicitlyInterrupted
+                && !this.externalWriteConflict
+                && this.promoteUnconfirmedSteer(chain, lateHandoff)
+              ) {
+                continue;
               }
+              // 若因显式中断/冲突在交接前收尾，先终止未确认状态再等待在途请求自然结算以保护连接租约，绝不伪造已接受。
+              if (lateHandoff.state === "timed_out") {
+                lateHandoff.state = "rejected";
+                chain.unconfirmedSteers.delete(lateHandoff);
+                this.rollbackExpectedSteerPrompt(lateHandoff.baseline, lateHandoff.baselineToken);
+                this.flushSteerUpdateBuffer(this.threadId);
+              }
+              await lateHandoff.promise.catch(() => {});
             }
-            const resolvedUsage = finalRes?.usage ?? lastObservedUsage ?? chain.lastObservedUsage;
-            res = finalRes?.usage || !resolvedUsage
-              ? finalRes
-              : { ...finalRes, usage: resolvedUsage };
+            const resolvedUsage = currentRes?.usage ?? lastObservedUsage ?? chain.lastObservedUsage;
+            res = currentRes?.usage || !resolvedUsage
+              ? currentRes
+              : { ...currentRes, usage: resolvedUsage };
             break;
           }
         } finally {
@@ -1226,7 +1259,8 @@ export class ThreadRuntime {
     this.appliedEffort = undefined;
     this.unsubSession = client.onSession(sessionId, (update) => this.handleSessionUpdate(sessionId, update));
     this.unsubPromptFulfilled = client.onPromptFulfilled?.(sessionId, () => {
-      if (this.activePromptChain?.handoffBufferingArmed && !this.steerUpdateBuffer) {
+      const chain = this.activePromptChain;
+      if (chain && (chain.handoffBufferingArmed || chain.unconfirmedSteers.size > 0) && !this.steerUpdateBuffer) {
         this.steerUpdateBuffer = [];
       }
     });
