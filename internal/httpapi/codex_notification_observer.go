@@ -21,6 +21,7 @@ type codexNotificationObserver struct {
 	dirty  chan struct{}
 
 	mu         sync.Mutex
+	seq        uint64
 	pending    map[codexTaskKey]codexTask
 	consumed   map[codexTaskKey]time.Time
 	reason     string
@@ -47,10 +48,19 @@ type codexTask struct {
 	Since       time.Time `json:"since"`
 	Started     int64     `json:"started_at,omitempty"`
 	ReadOnly    bool      `json:"read_only,omitempty"`
+	seq         uint64
 	check       bool
 	identified  bool
 	superseded  bool
 	lastChecked time.Time
+}
+
+// 同一进程内按记录顺序比较，避免 Windows 粗粒度时钟或校时导致同毫秒事件顺序失真。
+func (t codexTask) observedBefore(other codexTask) bool {
+	if t.seq > 0 && other.seq > 0 {
+		return t.seq < other.seq
+	}
+	return !t.Since.IsZero() && t.Since.Before(other.Since)
 }
 
 type codexObservedTurn struct {
@@ -219,7 +229,11 @@ func (o *codexNotificationObserver) trackLocked(k codexTaskKey, route threadRout
 		o.reason = "task_capacity"
 		return
 	}
-	o.pending[k] = codexTask{codexTaskKey: k, Scope: route.scopeID, ReadOnly: route.readOnly, Since: time.Now().UTC(), Started: started, check: check}
+	o.seq++
+	o.pending[k] = codexTask{
+		codexTaskKey: k, Scope: route.scopeID, ReadOnly: route.readOnly,
+		Since: time.Now().UTC(), Started: started, seq: o.seq, check: check,
+	}
 	o.changedLocked()
 }
 
@@ -365,7 +379,7 @@ func (o *codexNotificationObserver) settleLive(frame *appServerGatewayFrame, m *
 		switch {
 		case k.Client != "":
 			// 本轮用户项尚未出现时，排队项可能就是本轮自己。
-			if identified || current.identified || (!current.Since.IsZero() && current.Since.Before(t.Since)) {
+			if identified || current.identified || current.observedBefore(t) {
 				m.Intermediate = true
 			} else {
 				uncertain = true

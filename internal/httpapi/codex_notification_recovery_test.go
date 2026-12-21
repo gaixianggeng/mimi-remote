@@ -120,6 +120,14 @@ func TestCodexNotificationQueueConsumedAcrossObservers(t *testing.T) {
 	one.observeUpstreamFrame(websocket.TextMessage, []byte(brokerTurnStartedFrame))
 	acceptCodexQueue(t, one, "middle", true)
 	acceptCodexQueue(t, one, "last", true)
+	// 模拟 Windows 粗粒度时钟下同一毫秒内连续观察到开始与排队。
+	sameTick := time.Now().UTC()
+	r.codexNotifications.mu.Lock()
+	for k, task := range r.codexNotifications.pending {
+		task.Since = sameTick
+		r.codexNotifications.pending[k] = task
+	}
+	r.codexNotifications.mu.Unlock()
 	two.observeUpstreamFrame(websocket.TextMessage, []byte(brokerTurnDoneFrame))
 	for _, client := range []string{"middle", "last"} {
 		item := fmt.Sprintf(`{"method":"item/started","params":{"threadId":"thread-1","turnId":%q,"item":{"type":"userMessage","clientId":%q}}}`, client, client)
