@@ -31,7 +31,7 @@
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <script src="/appearance.js?v=20261212"></script>
   <link rel="stylesheet" href="/styles.css?v=20261212">
-  <link rel="stylesheet" href="/workbench.css?v=20261212">
+  <link rel="stylesheet" href="/workbench.css?v=20261221">
   <script src="/site.js?v=20261212" defer></script>
 </head>
 <body id="top">
@@ -75,14 +75,15 @@
       <h2 data-zh="01　安装并选择代码目录">01　Install and choose a folder</h2>
       <p data-zh="先核对安装包的 SHA-256 校验值。请选择你愿意授权的项目文件夹，空目录也可以。">Check the installer’s SHA-256 digest first. Choose a folder you want to grant access to. It can be empty.</p>
       <h3>macOS 15+</h3>
-      <p data-zh="打开 DMG，将 Mimi Remote Mac 拖到「应用程序」并打开。跟随设置向导选择目录，如系统提示，请允许后台项目。之后从菜单栏进入。">Open the DMG, drag Mimi Remote Mac into Applications and launch it. Choose a folder and allow the background item if prompted. Use the menu bar icon afterward.</p>
+      <p data-zh="打开 DMG，将 Mimi Remote Mac 拖到「应用程序」并打开。在统一主窗口中选择代码目录、检查助手与连接状态，如系统提示请允许后台项目。之后可随时从程序坞或菜单栏重新打开主窗口。">Open the DMG, drag Mimi Remote Mac into Applications and launch it. Use the unified main window to choose a folder, check assistants and connections, and allow the background item if prompted. Reopen it anytime from the Dock or menu bar.</p>
       <h3>Windows 10 / 11 · x64</h3>
-      <p data-zh="当前 v1.1.19 的 Setup 未签名。先从正式发布页核验来源和摘要。用当前桌面用户安装，确认代码目录。如果跳过了这一步，重新运行安装程序确认目录，再回托盘刷新状态。">The v1.1.19 Setup package is unsigned. Check its source and digest on the official release page. Install as your desktop user. Choose a folder during setup. If you skipped this step, run the installer again to set the folder, then refresh the status in the system tray.</p>
+      <p data-zh="当前 v1.1.22 的 Setup 未签名。先从正式发布页核验来源和摘要。用当前桌面用户安装，确认代码目录。如果跳过了这一步，重新运行安装程序确认目录，再回托盘刷新状态。">The v1.1.22 Setup package is unsigned. Check its source and digest on the official release page. Install as your desktop user. Choose a folder during setup. If you skipped this step, run the installer again to set the folder, then refresh the status in the system tray.</p>
       <h3>Linux · x64 / ARM64</h3>
-      <p data-zh="需要 systemd 用户会话。用普通用户解压匹配架构的安装包，在解压后的目录运行以下命令，然后从桌面菜单打开 Mimi Remote。">Use a systemd user session. Extract the matching archive as a regular user. In that directory run the command below, then open Mimi Remote from the desktop menu.</p>
+      <p data-zh="需要 systemd 用户会话。用普通用户解压匹配架构的安装包，在解压后的目录运行以下命令，然后从桌面菜单打开 Mimi Remote（托盘与管理终端自动适配中英文）。">Use a systemd user session. Extract the matching archive as a regular user. In that directory run the command below, then open Mimi Remote from the desktop menu. The tray and management terminal adapt to English or Chinese.</p>
       <code>bash ./scripts/install-linux.sh install</code>
       <div class="row-links">
         <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/install-upgrade-rollback.md" data-zh="校验、升级与回滚说明">Verification, upgrades and rollback</a>
+        <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/tree/main/packaging/skill/install-mimi-remote" data-zh="用 Codex Skill 自动安装与排障">Install or diagnose with Codex Skill</a>
       </div>
     </section>
     <section id="assistants">
@@ -91,11 +92,14 @@
       <dl class="agents">
         <div><dt>Codex</dt><dd data-zh="登录受支持的 Codex CLI。Mac 也可用含兼容 CLI 的 ChatGPT 桌面版。">Sign in to a supported Codex CLI. On Mac, ChatGPT desktop with a compatible CLI also works.</dd></div>
         <div><dt>Claude Code</dt><dd data-zh="安装并登录 Claude Code。Mac App 与 Windows 安装包内置适配器，Linux 与 Homebrew 需要另配桥接。">Install Claude Code and sign in. Mac and Windows installers bundle the adapter. Linux and Homebrew require a separate bridge.</dd></div>
+        <div><dt>Antigravity</dt><dd data-zh="安装并登录兼容的 agy 命令行工具，再在电脑端检查助手状态。Linux 需另行安装可选适配器并启用通道。">Install and sign in to a compatible agy CLI, then check assistant status on the computer. On Linux, install the optional adapter and enable the channel separately.</dd></div>
         <div><dt>DeepSeek Harness</dt><dd data-zh="在电脑上启动 Harness，填入私有连接地址，检查至少一个模型可用。请勿分享此地址。仅支持完全文件访问，审批由 Harness 处理。">Start Harness on your computer, enter its private connection address and check for an available model. Keep the address private. Only Full File Access is supported. Harness handles approvals.</dd></div>
-        <div><dt>Antigravity</dt><dd data-zh="如电脑端与 App 均显示此选项，安装并登录兼容的 agy 命令行工具，再检查助手状态。">If listed in both apps, install and sign in to a compatible agy CLI, then check assistant status.</dd></div>
       </dl>
       <p data-zh="要与 Mac 或 Linux 的 Codex Desktop 共享会话，需另行接入同一个共享服务。「This Mac」里的普通会话不会自动共享。">To share sessions with Codex Desktop on Mac or Linux, configure a common App Server. Standard “This Mac” sessions aren’t shared automatically.</p>
-      <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/shared-ssh-app-server.md" data-zh="共享会话配置">Shared session setup</a>
+      <div class="row-links">
+        <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/shared-ssh-app-server.md" data-zh="共享会话配置">Shared session setup</a>
+        <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/blob/main/bridges/agy-acp/README.md#linux" data-zh="Linux Antigravity 适配器安装">Linux Antigravity adapter setup</a>
+      </div>
     </section>
     <section id="network">
       <h2 data-zh="03　选择连接方式">03　Choose a connection</h2>
@@ -109,7 +113,7 @@
     </section>
     <section id="pair">
       <h2 data-zh="04　扫码，开始第一次会话">04　Scan and start a session</h2>
-      <p data-zh="在电脑菜单栏或托盘选择「配对设备」，选择已就绪的通道。在 App 里添加电脑，扫描二维码或粘贴刚复制的临时配对链接。过期后重新生成，请勿分享二维码或链接。">Open Pair Device in the computer’s menu bar or tray and choose a ready connection. Add a computer in the mobile app. Scan the QR code or paste a fresh pairing link. Regenerate it if expired. Keep codes and links private.</p>
+      <p data-zh="在电脑端主窗口、菜单栏或托盘打开「配对设备」，选择已就绪的通道。在 App 里添加电脑，扫描二维码或粘贴刚复制的临时配对链接。过期后重新生成，请勿分享二维码或链接。">Open Pair Device in the desktop window, menu bar or tray and choose a ready connection. Add a computer in the mobile app. Scan the QR code or paste a fresh pairing link. Regenerate it if expired. Keep codes and links private.</p>
       <p data-zh="选一个项目，打开已有会话或新建。以 Codex 为例，新会话默认为「完全文件访问」，如需确认受限操作，请先在「我的 → 默认权限」选择「请求审批」。">Choose a project and resume a session or start a new one. New Codex sessions default to Full File Access. To confirm restricted actions, first choose Ask for Approval under Me → Default permissions.</p>
       <h3 data-zh="没出现配对码？">No pairing code?</h3>
       <p data-zh="依次确认代码目录、后台服务、助手可用状态和网络通道。已有连接请保留原配置和凭据，先查看设备页的诊断信息。">Check the folder, background service, assistant status and network in that order. For existing connections, keep your configuration and credentials and check diagnostics under Devices.</p>
