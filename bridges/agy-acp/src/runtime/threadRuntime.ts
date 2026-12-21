@@ -85,6 +85,7 @@ interface ActivePromptChain {
   settledSeq: number;
   latestPromise: Promise<AcpPromptResult>;
   pendingHandoff?: Promise<boolean>;
+  handoffBufferingArmed: boolean;
   readonly unconfirmedSteers: Set<UnconfirmedSteer>;
   steerTail: Promise<void>;
   steeredCount: number;
@@ -198,7 +199,9 @@ export interface TurnSteerRequest {
 export class ThreadRuntime {
   private client: AcpClient | undefined;
   private unsubSession: (() => void) | undefined;
+  private unsubPromptFulfilled: (() => void) | undefined;
   private unsubPermission: (() => void) | undefined;
+  private steerUpdateBuffer: AcpSessionUpdate[] | undefined;
   private appliedMode: string | undefined;
   private appliedModel: string | undefined;
   private appliedEffort: string | undefined;
@@ -573,12 +576,15 @@ export class ThreadRuntime {
         resolveHandoff = resolve;
       });
       chain.pendingHandoff = handoffPromise;
+      chain.handoffBufferingArmed = true;
 
       let nextPromise: Promise<AcpPromptResult>;
       try {
         nextPromise = chain.client.sessionPromptSteer(this.threadId, blocks, chain.promptAbort.signal);
       } catch (error) {
+        chain.handoffBufferingArmed = false;
         this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+        this.flushSteerUpdateBuffer(this.threadId);
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
         resolveHandoff(false);
         throw normalizeSteerUpstreamError(error);
@@ -615,8 +621,11 @@ export class ThreadRuntime {
         if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       }
 
+      chain.handoffBufferingArmed = false;
+
       if (outcome.kind === "next_rejected") {
         this.rollbackExpectedSteerPrompt(baseline, baselineToken);
+        this.flushSteerUpdateBuffer(this.threadId);
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
         resolveHandoff(false);
         throw normalizeSteerUpstreamError(outcome.error);
@@ -625,6 +634,7 @@ export class ThreadRuntime {
       if (outcome.kind === "handoff_timeout") {
         // 未观测到上游交接或拒绝：不伪造已接受、不提前发用户气泡、不覆写 latestPromise，
         // 保留迟到拒绝时的 baseline 回滚能力并防止迟到拒绝破坏原回合。
+        this.flushSteerUpdateBuffer(this.threadId);
         const unconfirmed: UnconfirmedSteer = {
           promise: nextPromise,
           baselineToken: baselineToken ?? Symbol("steer_prompt_untracked"),
@@ -665,10 +675,14 @@ export class ThreadRuntime {
       chain.latestPromise = nextPromise;
       chain.steeredCount += 1;
       if (preview) chain.lastSteeredPrompt = preview;
+
+      // 先插入引导用户消息，再按到达顺序回放交接边界后缓冲的 session/update，最后放行 runPrompt，
+      // 防止上游在结算旧 prompt 后立即发来的助手增量抢先落入引导前的消息气泡。
+      turn.appendUserMessage(req.clientUserMessageId, req.input);
+      this.flushSteerUpdateBuffer(this.threadId);
       if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
       resolveHandoff(true);
 
-      turn.appendUserMessage(req.clientUserMessageId, req.input);
       this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
       this.host.onTurnPersisted?.(this.threadId, {
         ...(preview ? { preview } : {}),
@@ -705,6 +719,7 @@ export class ThreadRuntime {
     this.stopBackgroundWait?.();
     this.stopBackgroundWait = undefined;
     this.activePromptChain = undefined;
+    this.steerUpdateBuffer = undefined;
     this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
@@ -795,6 +810,7 @@ export class ThreadRuntime {
           latestSeq: 1,
           settledSeq: 0,
           latestPromise: initialPrompt,
+          handoffBufferingArmed: false,
           unconfirmedSteers: new Set(),
           steerTail: Promise.resolve(),
           steeredCount: 0,
@@ -867,6 +883,7 @@ export class ThreadRuntime {
         }
       }
       if (turn.finished) return;
+      this.flushSteerUpdateBuffer(this.threadId);
       const conflict = this.externalWriteConflict;
       const finished = turn.finish(res, conflict, this.totalUsage);
       finishedTurn = finished.turn;
@@ -874,6 +891,7 @@ export class ThreadRuntime {
       this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
     } catch (error) {
       if (turn.finished) return;
+      this.flushSteerUpdateBuffer(this.threadId);
       const conflict = this.externalWriteConflict;
       if (conflict) this.persisted = true;
       if (client.isClosed && !turn.explicitlyInterrupted) turn.endTracking("processExit");
@@ -1064,14 +1082,31 @@ export class ThreadRuntime {
     this.appliedModel = undefined;
     this.appliedEffort = undefined;
     this.unsubSession = client.onSession(sessionId, (update) => this.handleSessionUpdate(sessionId, update));
+    this.unsubPromptFulfilled = client.onPromptFulfilled?.(sessionId, () => {
+      if (this.activePromptChain?.handoffBufferingArmed && !this.steerUpdateBuffer) {
+        this.steerUpdateBuffer = [];
+      }
+    });
     this.unsubPermission = client.onPermission(sessionId, (params, signal) => this.handlePermissionRequest(params, signal));
   }
 
   private detachSessionHandlers(): void {
     this.unsubSession?.();
     this.unsubSession = undefined;
+    this.unsubPromptFulfilled?.();
+    this.unsubPromptFulfilled = undefined;
     this.unsubPermission?.();
     this.unsubPermission = undefined;
+    this.steerUpdateBuffer = undefined;
+  }
+
+  private flushSteerUpdateBuffer(sessionId: string): void {
+    const buffered = this.steerUpdateBuffer;
+    if (!buffered) return;
+    this.steerUpdateBuffer = undefined;
+    for (const update of buffered) {
+      this.handleSessionUpdate(sessionId, update);
+    }
   }
 
   private async applySessionControls(
@@ -1124,6 +1159,10 @@ export class ThreadRuntime {
 
   private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
     if (this.threadId && sessionId !== this.threadId) return;
+    if (this.steerUpdateBuffer) {
+      this.steerUpdateBuffer.push(update);
+      return;
+    }
     if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
       this.availableCommands = update.availableCommands;
       this.host.onAvailableCommands?.(this.cwd, update.availableCommands);

@@ -38,6 +38,7 @@ export interface AcpClientOptions {
 
 interface PendingCall {
   method: string;
+  sessionId?: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
@@ -72,6 +73,7 @@ export class AcpClient {
   private readonly pending = new Map<RequestId, PendingCall>();
   private readonly inboundControllers = new Set<AbortController>();
   private readonly sessionListeners = new Map<string, Set<(update: AcpSessionUpdate) => void>>();
+  private readonly promptFulfilledListeners = new Map<string, Set<() => void>>();
   private readonly replayCaptures = new Map<string, ReplayCapture>();
   private readonly replayLoads = new Map<string, { load: ReplayLoad; result: Promise<ReplayResult> }>();
   private readonly abandonedReplaySessions = new Set<string>();
@@ -129,6 +131,25 @@ export class AcpClient {
       if (!existing) return;
       existing.delete(listener);
       if (existing.size === 0) this.sessionListeners.delete(sessionId);
+    };
+  }
+
+  /**
+   * 在 `pumpStdout` 解析到该会话的 `session/prompt` 成功响应时同步回调（早于后续同块 `session/update` 派发），
+   * 供运行时在交接边界缓冲后续流式更新，直到引导用户消息已插入时间线。
+   */
+  onPromptFulfilled(sessionId: string, listener: () => void): () => void {
+    let set = this.promptFulfilledListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.promptFulfilledListeners.set(sessionId, set);
+    }
+    set.add(listener);
+    return () => {
+      const existing = this.promptFulfilledListeners.get(sessionId);
+      if (!existing) return;
+      existing.delete(listener);
+      if (existing.size === 0) this.promptFulfilledListeners.delete(sessionId);
     };
   }
 
@@ -332,7 +353,7 @@ export class AcpClient {
   ): Promise<AcpPromptResult> {
     this.prompting.set(sessionId, (this.prompting.get(sessionId) ?? 0) + 1);
     try {
-      return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal)) as AcpPromptResult;
+      return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal, undefined, sessionId)) as AcpPromptResult;
     } finally {
       const remaining = (this.prompting.get(sessionId) ?? 1) - 1;
       if (remaining <= 0) this.prompting.delete(sessionId);
@@ -386,7 +407,14 @@ export class AcpClient {
     await this.closePromise;
   }
 
-  private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, onTimeout?: () => void): Promise<unknown> {
+  private call(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    onTimeout?: () => void,
+    sessionId?: string,
+  ): Promise<unknown> {
     if (method === "session/new" || method === "session/load" || method === "session/prompt") {
       this.options.assertAccountAvailable?.();
     }
@@ -398,7 +426,7 @@ export class AcpClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const pending: PendingCall = { method, resolve, reject };
+      const pending: PendingCall = { method, ...(sessionId ? { sessionId } : {}), resolve, reject };
       const finishReject = (err: Error) => {
         if (!this.pending.delete(id)) return;
         if (pending.timer) clearTimeout(pending.timer);
@@ -462,6 +490,12 @@ export class AcpClient {
               if (isAgySuspension(error)) this.options.onAccountSuspended?.();
               pending.reject(error);
             } else {
+              if (pending.method === "session/prompt" && pending.sessionId) {
+                const listeners = this.promptFulfilledListeners.get(pending.sessionId);
+                if (listeners) {
+                  for (const listener of [...listeners]) listener();
+                }
+              }
               pending.resolve(raw.result);
             }
             break;

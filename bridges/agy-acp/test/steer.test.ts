@@ -995,4 +995,141 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
       await h.close();
     }
   });
+
+  test("buffers post-handoff assistant updates until steer userMessage is appended without merging into pre-steer message", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+        server.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Pre-steer start" },
+        });
+      } else if (server.promptCalls.length === 2) {
+        // 先发出一条交接前增量（应留在引导前消息中），再同步结算旧 prompt 并立刻发出引导后回复（覆盖 PR #1582 新 P2）。
+        server.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: " + pre-handoff tail" },
+        });
+        server.promptCalls[0]!.resolve({ stopReason: "end_turn" });
+        server.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Post-steer reply" },
+        });
+        p2Seen.resolve(call);
+      }
+    };
+
+    const h = await setup(server);
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Initial question" }],
+        clientUserMessageId: "u-init",
+      });
+      await p1Seen.promise;
+
+      const steered = await h.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "Redirect now" }],
+        clientUserMessageId: "u-redirect",
+      });
+      expect(steered.turnId).toBe(turn.id);
+
+      const p2 = await p2Seen.promise;
+      p2.resolve({ stopReason: "end_turn" });
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("completed");
+
+      const completedTimeline = h.client.notifications
+        .filter((n) => n.method === "item/completed")
+        .map((n) => {
+          const item = n.params.item as { type: string; id: string; clientId?: string | null; text?: string };
+          return item.type === "agentMessage"
+            ? { type: item.type, id: item.id, text: item.text }
+            : { type: item.type, id: item.id, clientId: item.clientId };
+        });
+
+      expect(completedTimeline).toEqual([
+        { type: "userMessage", id: `${turn.id}:user`, clientId: "u-init" },
+        { type: "agentMessage", id: `${turn.id}:msg:1`, text: "Pre-steer start + pre-handoff tail" },
+        { type: "userMessage", id: `${turn.id}:user:2`, clientId: "u-redirect" },
+        { type: "agentMessage", id: `${turn.id}:msg:2`, text: "Post-steer reply" },
+      ]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("preserves steer userMessage before reply even when handoff, update, and next prompt completion arrive synchronously", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+        server.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Before steer" },
+        });
+      } else if (server.promptCalls.length === 2) {
+        server.promptCalls[0]!.resolve({ stopReason: "end_turn" });
+        server.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Instant steered answer" },
+        });
+        call.resolve({
+          stopReason: "end_turn",
+          usage: { inputTokens: 300, outputTokens: 40, thoughtTokens: 5, totalTokens: 345 },
+        });
+      }
+    };
+
+    const h = await setup(server);
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Start work" }],
+        clientUserMessageId: "u-start-sync",
+      });
+      await p1Seen.promise;
+
+      const steered = await h.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "Finish immediately" }],
+        clientUserMessageId: "u-finish-sync",
+      });
+      expect(steered.turnId).toBe(turn.id);
+
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("completed");
+
+      const completedTimeline = h.client.notifications
+        .filter((n) => n.method === "item/completed")
+        .map((n) => {
+          const item = n.params.item as { type: string; id: string; clientId?: string | null; text?: string };
+          return item.type === "agentMessage"
+            ? { type: item.type, id: item.id, text: item.text }
+            : { type: item.type, id: item.id, clientId: item.clientId };
+        });
+
+      expect(completedTimeline).toEqual([
+        { type: "userMessage", id: `${turn.id}:user`, clientId: "u-start-sync" },
+        { type: "agentMessage", id: `${turn.id}:msg:1`, text: "Before steer" },
+        { type: "userMessage", id: `${turn.id}:user:2`, clientId: "u-finish-sync" },
+        { type: "agentMessage", id: `${turn.id}:msg:2`, text: "Instant steered answer" },
+      ]);
+    } finally {
+      await h.close();
+    }
+  });
 });
