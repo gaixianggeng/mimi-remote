@@ -400,7 +400,14 @@ final class AgyHTMLPreviewUITests: XCTestCase {
     }
 
     private func retainScreenshot(_ app: XCUIApplication, as name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
+        // 模拟器横屏时 app.screenshot() 可能仍按竖屏窗口裁剪。真机只采集本 App。
+        #if targetEnvironment(simulator)
+        let frame = app.frame
+        let screenshot = frame.width > frame.height ? XCUIScreen.main.screenshot() : app.screenshot()
+        #else
+        let screenshot = app.screenshot()
+        #endif
+        let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)

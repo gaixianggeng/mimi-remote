@@ -187,9 +187,31 @@ final class HTMLWebSession {
     @ObservationIgnored weak var webView: WKWebView?
     var metadata: HTMLPreviewMetadata?
     var failure: HTMLPreviewFailure?
+    private(set) var retriedStartup = false
     private var revision = 0
 
     var ready: Bool { metadata != nil && failure == nil }
+
+    func contentProcessTerminated(in view: WKWebView) {
+        guard webView === view, failure == nil else { return }
+        // Invalidate the old bridge before SwiftUI mounts a fresh, isolated view.
+        webView = nil
+        revision += 1
+        guard metadata == nil, !retriedStartup else {
+            failure = .rendering
+            return
+        }
+        retriedStartup = true
+    }
+
+    func navigationFailed(in view: WKWebView, error: Error) {
+        guard webView === view, (error as? URLError)?.code != .cancelled else { return }
+        if (error as? WKError)?.code == .webContentProcessTerminated {
+            contentProcessTerminated(in: view)
+        } else {
+            failure = .rendering
+        }
+    }
 
     func update(_ action: String = "load", index: Int = 0, value: Double = 0) async {
         guard let webView, value.isFinite else { return }
@@ -207,6 +229,10 @@ final class HTMLWebSession {
             metadata = try HTMLPreviewMetadata.decode(result)
         } catch {
             guard !Task.isCancelled, self.webView === webView, current == revision else { return }
+            if (error as? WKError)?.code == .webContentProcessTerminated {
+                contentProcessTerminated(in: webView)
+                return
+            }
             guard action != "load", let metadata else {
                 failure = .rendering
                 return

@@ -224,13 +224,73 @@ final class HTMLArtifactTests: XCTestCase {
         await session.update()
         XCTAssertEqual(session.failure, .rendering)
         XCTAssertFalse(session.ready)
+        XCTAssertFalse(session.retriedStartup)
     }
 
-    private func loadPreview(_ html: String, previous: HTMLLastView? = nil) async throws -> WKWebView {
+    func testStartupProcessLossAllowsOneReplacementAndIgnoresOldCallbacks() async throws {
+        let session = HTMLWebSession()
+        let first = makeWebView()
+        session.webView = first
+        session.contentProcessTerminated(in: first)
+        XCTAssertTrue(session.retriedStartup)
+        XCTAssertNil(session.failure)
+        XCTAssertNil(session.webView)
+
+        let replacement = try await loadPreview("<title>Recovered</title><button>Ready</button>")
+        session.webView = replacement
+        session.navigationFailed(in: first, error: URLError(.cannotLoadFromNetwork))
+        session.contentProcessTerminated(in: first)
+        XCTAssertTrue(session.webView === replacement)
+        await session.update()
+        XCTAssertTrue(session.ready)
+        XCTAssertEqual(session.metadata?.title, "Recovered")
+    }
+
+    func testStartupDoesNotLoopOrRetryUnrelatedNavigationErrors() {
+        let session = HTMLWebSession()
+        let view = makeWebView()
+        session.webView = view
+        session.navigationFailed(in: view, error: URLError(.cancelled))
+        XCTAssertFalse(session.retriedStartup)
+        XCTAssertNil(session.failure)
+        let terminated = NSError(domain: WKErrorDomain, code: WKError.Code.webContentProcessTerminated.rawValue)
+        session.navigationFailed(in: view, error: terminated)
+        XCTAssertTrue(session.retriedStartup)
+        XCTAssertNil(session.failure)
+        let replacement = makeWebView()
+        session.webView = replacement
+        session.contentProcessTerminated(in: replacement)
+        XCTAssertEqual(session.failure, .rendering)
+        XCTAssertFalse(session.ready)
+
+        let rejected = HTMLWebSession()
+        rejected.webView = view
+        rejected.navigationFailed(in: view, error: URLError(.unsupportedURL))
+        XCTAssertEqual(rejected.failure, .rendering)
+        XCTAssertFalse(rejected.retriedStartup)
+    }
+
+    func testProcessLossOncePreviewIsReadyRequiresManualRetry() async throws {
+        let view = try await loadPreview("<button>Ready</button>")
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertTrue(session.ready)
+        session.contentProcessTerminated(in: view)
+        XCTAssertFalse(session.retriedStartup)
+        XCTAssertFalse(session.ready)
+        XCTAssertEqual(session.failure, .rendering)
+    }
+
+    private func makeWebView(previous: HTMLLastView? = nil) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.addUserScript(HTMLPreviewBridge.script(restoring: previous, visualization: true))
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 480), configuration: configuration)
+        return WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 480), configuration: configuration)
+    }
+
+    private func loadPreview(_ html: String, previous: HTMLLastView? = nil) async throws -> WKWebView {
+        let view = makeWebView(previous: previous)
         let source = try AgyHTMLPreviewSource(data: Data(html.utf8))
         try source.requireSupportedDependencies(artifact: .visualization(item, blockID: block))
         let finished = expectation(description: "HTML loaded")

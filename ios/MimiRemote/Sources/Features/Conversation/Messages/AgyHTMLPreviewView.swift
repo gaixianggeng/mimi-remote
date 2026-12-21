@@ -143,7 +143,9 @@ struct HTMLPreviewView: View {
                 }.buttonStyle(.bordered)
             }
         } else if let page {
+            // One startup retry reuses the validated bytes and the original timeout.
             AgyHTMLWebView(page: page, session: session)
+                .id(session.retriedStartup)
                 .overlay { if !session.ready { ProgressView() } }
         } else {
             ProgressView()
@@ -490,7 +492,10 @@ private struct AgyHTMLWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { await session.update() }
+            Task {
+                guard session.webView === webView, session.failure == nil else { return }
+                await session.update()
+            }
         }
 
         @available(iOS 18.4, macCatalyst 18.4, *)
@@ -521,15 +526,11 @@ private struct AgyHTMLWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if (error as? URLError)?.code != .cancelled {
-                session.failure = .rendering
-            }
+            session.navigationFailed(in: webView, error: error)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if (error as? URLError)?.code != .cancelled {
-                session.failure = .rendering
-            }
+            session.navigationFailed(in: webView, error: error)
         }
 
         func webView(
@@ -541,7 +542,7 @@ private struct AgyHTMLWebView: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            session.failure = .rendering
+            session.contentProcessTerminated(in: webView)
         }
     }
 }
