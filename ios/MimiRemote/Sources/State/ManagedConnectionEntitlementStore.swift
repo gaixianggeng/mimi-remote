@@ -103,8 +103,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         }
     }
 
-    // 首次送验期间仍显示购买进度。被另一笔交易抢占时才需要显示重试入口。
-    private var verifyingPurchase: WaitingPurchase?
+    // 支付弹窗和首次送验期间可能先收到 StoreKit 更新。只记当前操作见过的交易，不保存签名。
+    private var updatesDuringPurchase: [UInt64: String]?
     @Published private var waitingPurchase: WaitingPurchase?
 
     var purchaseWait: PurchaseWait? {
@@ -325,10 +325,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     }
 
     private func resolveTransactionUpdate(_ evidence: ManagedConnectionTransactionEvidence) async {
-        if let verifyingPurchase, !verifyingPurchase.matches(evidence) {
-            waitingPurchase = verifyingPurchase
-        }
-        verifyingPurchase = nil
+        updatesDuringPurchase?[evidence.transactionID] = evidence.productID
         restoreErrorMessage = nil
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
@@ -355,7 +352,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         do {
             let grant = try await resolve(evidence)
             guard isLatest(generation) else { return .superseded }
-            verifyingPurchase = nil
             currentGrant = grant
             currentEvidence = evidence
             authoritativeGeneration = generation
@@ -365,7 +361,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             return .purchased
         } catch {
             guard isLatest(generation) else { return .superseded }
-            verifyingPurchase = nil
             let terminal = isTerminalServerDecision(error)
             let unverified = (error as? ManagedConnectionEntitlementAPIError) == .rejected(code: "unverified_transaction")
             if terminal || unverified {
@@ -695,14 +690,31 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         productID: String, expected offer: ManagedConnectionProduct?, generation: Int
     ) async -> PurchaseResult {
         activeTransactionOperations += 1
-        defer { activeTransactionOperations -= 1 }
+        updatesDuringPurchase = [:]
+        defer {
+            updatesDuringPurchase = nil
+            activeTransactionOperations -= 1
+        }
         let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
         do {
             let outcome = try await storeKit.purchase(productID: productID, expected: offer)
-            guard isLatest(generation) else { return .superseded }
             switch outcome {
+            case .success(let evidence):
+                if isLatest(generation) {
+                    let result = await resolveVerifiedTransaction(
+                        evidence, generation: generation, previousGrant: previousGrant, previousStatus: previousStatus
+                    )
+                    if result != .superseded { return result }
+                }
+                // 同笔交易以监听器的最新裁决为准。异笔通知只能抢占操作，不能丢弃已付款的回执。
+                if updatesDuringPurchase?[evidence.transactionID] != evidence.productID, waitingPurchase == nil {
+                    waitingPurchase = .sync(evidence)
+                }
+                return .superseded
+            case _ where !isLatest(generation):
+                return .superseded
             case .cancelled:
                 restore(previousGrant, otherwise: .available)
                 return .cancelled
@@ -714,11 +726,6 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                 let message = L10n.text("ui.managed_subscription_unverified")
                 restore(previousGrant, otherwise: .failed(message))
                 return .failed(message)
-            case .success(let evidence):
-                verifyingPurchase = .sync(evidence)
-                return await resolveVerifiedTransaction(
-                    evidence, generation: generation, previousGrant: previousGrant, previousStatus: previousStatus
-                )
             }
         } catch is CancellationError {
             guard isLatest(generation) else { return .superseded }

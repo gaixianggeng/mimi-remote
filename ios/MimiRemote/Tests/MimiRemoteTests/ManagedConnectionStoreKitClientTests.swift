@@ -156,6 +156,31 @@ final class ManagedConnectionStoreKitClientTests: XCTestCase {
         )
     }
 
+    func testCatalogRefreshBeforePurchaseStartsRequiresNewConfirmation() async {
+        let confirmed = plan(.month, price: 2)
+        let withTrial = ManagedConnectionProduct(
+            id: confirmed.id, displayName: confirmed.displayName, displayPrice: confirmed.displayPrice,
+            displayPeriod: confirmed.displayPeriod, isEligibleForTrial: true, displayTrialPeriod: "1 week",
+            billing: confirmed.billing
+        )
+        for catalog in [[plan(.month, price: 3)], [withTrial], []] {
+            let kit = StoreKitFake()
+            let store = ManagedConnectionEntitlementStore(
+                storeKit: kit, entitlementAPI: EntitlementAPIFake(result: .failure(URLError(.notConnectedToInternet))),
+                redemptionCodes: InMemoryManagedConnectionRedemptionCodeStore()
+            )
+            await kit.setProducts([confirmed])
+            await store.load()
+            await kit.setProducts(catalog)
+            await store.refreshProducts()
+            let result = await store.purchase(productID: confirmed.id, expected: confirmed)
+            let payments = await kit.purchaseCount
+            XCTAssertEqual(result, .offerChanged)
+            XCTAssertEqual(payments, 0)
+            XCTAssertEqual(store.products, catalog)
+        }
+    }
+
     func testChangedPriceNeverOpensAPurchase() async throws {
         let (session, client) = try await makeSessionAndClient()
         let products = try await client.products()

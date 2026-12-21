@@ -1006,30 +1006,47 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertFalse(store.isBusy)
     }
 
-    func testUnrelatedRevocationDuringInitialVerificationPreservesPurchaseForRetry() async {
-        let fixture = makeRedemptionStore()
+    func testRevocationDuringPaymentOrFirstVerificationOnlySupersedesItsOwnTransaction() async {
         let other = ManagedConnectionTransactionEvidence(
             transactionID: 41, productID: Self.evidence.productID, signedTransaction: "old-purchase"
         )
-        await fixture.kit.setPurchase(.success(Self.evidence))
-        await fixture.api.pauseNextResolve()
-        let observer = Task { await fixture.store.observeTransactionUpdates() }
-        let purchase = Task { await fixture.store.purchase(productID: Self.evidence.productID) }
-        await waitUntil { await fixture.api.isResolvePaused }
-        XCTAssertNil(fixture.store.purchaseWait)
-        await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
-        await fixture.kit.sendTransactionUpdate(.verified(other))
-        await waitUntil { await fixture.kit.finishedTransactionIDs == [other.transactionID] }
-        await fixture.api.setResult(.success(Self.grant))
-        await fixture.api.resumeResolve()
-        let result = await purchase.value
-        observer.cancel()
-        await observer.value
-        XCTAssertEqual(result, .superseded)
-        XCTAssertEqual(fixture.store.purchaseWait, .sync)
-        await fixture.store.retryPurchase()
-        XCTAssertEqual(fixture.store.currentEvidence, Self.evidence)
-        XCTAssertNil(fixture.store.purchaseWait)
+        for duringPayment in [true, false] {
+            for revoked in [other, Self.evidence] {
+                let fixture = makeRedemptionStore()
+                await fixture.kit.setPurchase(.success(Self.evidence))
+                if duringPayment {
+                    await fixture.kit.pausePurchase()
+                } else {
+                    await fixture.api.pauseNextResolve()
+                }
+                let observer = Task { await fixture.store.observeTransactionUpdates() }
+                let purchase = Task { await fixture.store.purchase(productID: Self.evidence.productID) }
+                if duringPayment {
+                    await waitUntil { await fixture.kit.isPurchasePaused }
+                } else {
+                    await waitUntil { await fixture.api.isResolvePaused }
+                }
+                XCTAssertNil(fixture.store.purchaseWait)
+                await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
+                await fixture.kit.sendTransactionUpdate(.verified(revoked))
+                await waitUntil { await fixture.kit.finishedTransactionIDs == [revoked.transactionID] }
+                await fixture.api.setResult(.success(Self.grant))
+                if duringPayment {
+                    await fixture.kit.resumePurchase()
+                } else {
+                    await fixture.api.resumeResolve()
+                }
+                let result = await purchase.value
+                observer.cancel()
+                await observer.value
+                XCTAssertEqual(result, .superseded)
+                XCTAssertEqual(fixture.store.status, .revoked)
+                XCTAssertEqual(fixture.store.purchaseWait, revoked == other ? .sync : nil)
+                await fixture.store.retryPurchase()
+                XCTAssertEqual(fixture.store.currentEvidence, revoked == other ? Self.evidence : nil)
+                XCTAssertNil(fixture.store.purchaseWait)
+            }
+        }
     }
 
     func testPurchaseRestoreAndTransactionUpdateRefreshPricesAndTrialEligibility() async {
@@ -1061,27 +1078,6 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
             XCTAssertEqual(store.products, [Self.updatedProduct], operation)
             XCTAssertEqual(store.status, .entitled(Self.grant.entitlement), operation)
-        }
-    }
-
-    func testCatalogRefreshBeforePurchaseStartsRequiresNewConfirmation() async {
-        let withoutTrial = ManagedConnectionProduct(
-            id: Self.oldProduct.id, displayName: Self.oldProduct.displayName,
-            displayPrice: Self.oldProduct.displayPrice, displayPeriod: Self.oldProduct.displayPeriod,
-            isEligibleForTrial: false, displayTrialPeriod: nil
-        )
-        for catalog in [[Self.updatedProduct], [withoutTrial], []] {
-            let fixture = makeRedemptionStore()
-            await fixture.kit.setProducts([Self.oldProduct])
-            await fixture.store.load()
-            let confirmed = Self.oldProduct
-            await fixture.kit.setProducts(catalog)
-            await fixture.store.refreshProducts()
-            let result = await fixture.store.purchase(productID: confirmed.id, expected: confirmed)
-            let payments = await fixture.kit.purchaseCount
-            XCTAssertEqual(result, .offerChanged)
-            XCTAssertEqual(payments, 0)
-            XCTAssertEqual(fixture.store.products, catalog)
         }
     }
 
