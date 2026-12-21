@@ -15,6 +15,13 @@ struct PushStatusResponse: Decodable, Equatable {
     /// 支持 `/api/push/live-activities` 的 agentd 才回报 true（#830）；旧版缺字段。
     let liveActivity: Bool?
     let supportsTerminalOnly: Bool?
+    let supportsRegistrationV2: Bool?
+    let codexObservation: CodexObservation?
+
+    struct CodexObservation: Decodable, Equatable {
+        let mode: String
+        let reason: String?
+    }
     /// 这台 Mac 的 4 位匿名标签，与 Live Activity 的 attributes.hostTag 一致。
     let hostTag: String?
 
@@ -26,6 +33,8 @@ struct PushStatusResponse: Decodable, Equatable {
         case profileID = "profile_id"
         case actionableKinds = "actionable_kinds"
         case devices
+        case supportsRegistrationV2 = "supports_registration_v2"
+        case codexObservation = "codex_observation"
         case supportsTerminalOnly = "supports_terminal_only"
         case liveActivity = "live_activity"
         case hostTag = "host_tag"
@@ -39,6 +48,10 @@ struct PushDeviceSummary: Decodable, Equatable {
     let needsRefresh: Bool?
     let terminalOnly: Bool?
     let supportsDeepSeekMessages: Bool?
+    let status: String?
+    let reason: String?
+    let registrationVersion: Int64?
+    let operationID: String?
     let liveActivityStart: Bool?
     let liveActivityUpdate: Bool?
 
@@ -49,6 +62,9 @@ struct PushDeviceSummary: Decodable, Equatable {
         case needsRefresh = "needs_refresh"
         case terminalOnly = "terminal_only"
         case supportsDeepSeekMessages = "supports_deepseek_messages"
+        case status, reason
+        case registrationVersion = "registration_version"
+        case operationID = "operation_id"
         case liveActivityStart = "live_activity_start"
         case liveActivityUpdate = "live_activity_update"
     }
@@ -153,4 +169,16 @@ struct PushActionRouteResponse: Decodable, Equatable {
 		case state
 		case threadAuthorized = "thread_authorized"
 	}
+}
+
+extension PushActionRouteResponse {
+    func matches(_ notification: LockScreenApprovalNotification, requireAuthorization: Bool) -> Bool {
+        let message = notification.event.isMessage
+        guard runtime == notification.runtime.rawValue, !threadID.isEmpty,
+              kind == (message ? "message" : "approval") || (!requireAuthorization && kind == nil),
+              threadAuthorized == true || (!requireAuthorization && threadAuthorized == nil) else { return false }
+        let tag = message ? NotificationSessionTag.messageTag(threadID: threadID)
+            : NotificationSessionTag.approvalTag(threadID: threadID)
+        return tag == notification.sessionTag
+    }
 }

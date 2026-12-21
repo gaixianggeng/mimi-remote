@@ -69,6 +69,21 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 1)
     }
 
+    func testMissingOrPausedRegistrationReissuesLongLivedTicket() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        NotificationFlowURLProtocol.setDevices("[]")
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket"), 2)
+        NotificationFlowURLProtocol.setDevices(
+            #"[{"device_id":"\#(fixture.store.deviceID)","terminal_only":true,"status":"paused","reason":"invalid_ticket"}]"#
+        )
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket"), 3)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 3)
+    }
+
     func testColdStartTokenChangeRegistersAfterHostSupportLoads() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
@@ -350,6 +365,8 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var log: [String] = []
     private static var failures = Set<String>()
+    private static var devices = "null"
+    static func setDevices(_ value: String) { lock.withLock { devices = value } }
     private static var supported = true
     static var hasSupport: Bool {
         get { lock.withLock { supported } }
@@ -362,7 +379,7 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     static func clearFailures() { lock.withLock { failures.removeAll() } }
     static func setProvider(_ value: String) { lock.withLock { provider = value } }
     static func reset() {
-        lock.withLock { log = []; failures = []; supported = true; provider = PushProviderClient.defaultBaseURL }
+        lock.withLock { log = []; failures = []; devices = "null"; supported = true; provider = PushProviderClient.defaultBaseURL }
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -376,7 +393,8 @@ private final class NotificationFlowURLProtocol: URLProtocol {
         let body: String
         switch key {
         case "GET /api/push/status":
-            body = #"{"enabled":true,"provider_configured":true,"supports_terminal_only":\#(Self.hasSupport),"provider_url":"\#(provider)"}"#
+            let devices = Self.lock.withLock { Self.devices }
+            body = #"{"enabled":true,"devices":\#(devices),"provider_configured":true,"supports_terminal_only":\#(Self.hasSupport),"provider_url":"\#(provider)"}"#
         case "POST /api/push/devices":
             body = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false,"terminal_only":true}"#
         case "DELETE /api/push/devices":

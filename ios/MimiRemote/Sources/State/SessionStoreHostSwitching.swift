@@ -364,7 +364,9 @@ extension SessionStore {
     }
 
     func deleteConnectionProfile(id: String) async throws {
-        try await appStore.deleteConnectionProfile(id: id)
+        try await removePairedSource(id) {
+            try await appStore.deleteConnectionProfile(id: id)
+        }
         try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
         purgeConnectionProfileData(profileID: id)
         // 删除重复 endpoint 的非当前 Profile 后，旧版 endpoint 数据可能刚刚变为唯一可归属。
@@ -376,10 +378,25 @@ extension SessionStore {
     /// Profile namespace，确保 Keychain 失败时旧页面、Runtime 与本地数据都保持原样。
     func clearCurrentConnectionProfile() async throws {
         let removedProfileID = appStore.activeHostScope.profileID
-        try await appStore.clearPairing()
+        try await removePairedSource(removedProfileID) {
+            try await appStore.clearPairing()
+        }
         try? tailcatExperimentController?.deleteProfileRoute(profileID: removedProfileID)
         resetConnectionForSettingsChange(clearData: true)
         purgeConnectionProfileData(profileID: removedProfileID)
+    }
+
+    private func removePairedSource(_ id: String, commit: () async throws -> Void) async throws {
+        guard let store = pushRegistrationStore else { return try await commit() }
+        store.prepareForRemoval(id)
+        let client = try? await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+        do {
+            try await commit()
+        } catch {
+            store.cancelRemoval(id)
+            throw error
+        }
+        await store.forgetSource(id, client: client)
     }
 
     private func purgeConnectionProfileData(profileID: String) {

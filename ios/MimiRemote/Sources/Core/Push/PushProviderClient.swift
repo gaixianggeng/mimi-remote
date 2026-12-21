@@ -104,7 +104,7 @@ struct PushProviderClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: PushRedirectPolicy.shared)
         guard let http = response as? HTTPURLResponse else {
             throw PushProviderError.malformedResponse
         }
@@ -135,5 +135,17 @@ enum PushProviderError: Error, Equatable, LocalizedError {
         case .rejected(let status):
             return L10n.format("ui.push_provider_rejected_value", status)
         }
+    }
+}
+
+/// 服务地址由用户确认，携带票据或 APNs 登记信息的请求不能跟随重定向。
+final class PushRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    static let shared = PushRedirectPolicy()
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

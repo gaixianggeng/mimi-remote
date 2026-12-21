@@ -56,11 +56,7 @@ struct ConnectionSettingsView: View {
                 usesWorkbenchDevicePath: usesWorkbenchDevicePath,
                 notificationPresentation: showsAddComputerEntry
                     ? DeviceNotificationRowPresentation.resolve(
-                        notificationsEnabled: lockScreenApprovalStore.notificationsEnabled,
-                        registeredProfileID: lockScreenApprovalStore.registeredProfileID,
-                        activeProfileID: appStore.activeConnectionProfileID,
-                        statusDescription: lockScreenApprovalStore.notificationStatusDescription,
-                        savedProfiles: appStore.connectionProfiles
+                        statusDescription: lockScreenApprovalStore.notificationStatusDescription
                     )
                     : nil,
                 onPairingCompleted: { completion in
@@ -207,47 +203,14 @@ struct ConnectionSettingsView: View {
     }
 }
 
-/// 设备页「通知」分组展示模型：开启且已绑定电脑时外显「通知来源」与绑定电脑名；
-/// 当绑定电脑与当前工作电脑不一致时给出跨机脚注提示。
+/// 消息通知覆盖所有已授权来源，切换工作台不改变这一项的显示。
 struct DeviceNotificationRowPresentation: Equatable {
     let title: String
     let value: String
     let footer: String?
 
-    static func resolve(
-        notificationsEnabled: Bool,
-        registeredProfileID: String?,
-        activeProfileID: String?,
-        statusDescription: String,
-        savedProfiles: [ConnectionProfile]
-    ) -> Self {
-        guard notificationsEnabled,
-              let registeredProfileID,
-              !registeredProfileID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return Self(
-                title: L10n.text("ui.push_lock_screen_approval"),
-                value: statusDescription,
-                footer: nil
-            )
-        }
-
-        let matchedName = savedProfiles
-            .first { $0.id == registeredProfileID }?
-            .displayName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName = (matchedName?.isEmpty == false)
-            ? matchedName!
-            : L10n.text("ui.push_previous_computer")
-
-        let footer: String? = registeredProfileID != activeProfileID
-            ? L10n.format("ui.device_notifications_cross_host_footer", resolvedName)
-            : nil
-
-        return Self(
-            title: L10n.text("ui.push_notification_computer"),
-            value: resolvedName,
-            footer: footer
-        )
+    static func resolve(statusDescription: String) -> Self {
+        Self(title: L10n.text("ui.push_lock_screen_approval"), value: statusDescription, footer: nil)
     }
 }
 

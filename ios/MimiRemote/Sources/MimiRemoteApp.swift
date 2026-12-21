@@ -527,6 +527,7 @@ struct MimiRemoteApp: App {
         _notificationResponseAdapter = StateObject(wrappedValue: notificationResponseAdapter)
         _hostStatusStore = StateObject(wrappedValue: HostStatusStore())
 		let lockScreenApprovalStore = LockScreenApprovalStore()
+        sessionStore.pushRegistrationStore = lockScreenApprovalStore
 		_lockScreenApprovalStore = StateObject(wrappedValue: lockScreenApprovalStore)
 		// 会话标题缓存只在锁屏提醒开启时维护；写入防抖并在后台队列完成。
 		let notificationTitleCacheWriter = NotificationTitleCacheWriter()
@@ -588,24 +589,10 @@ struct MimiRemoteApp: App {
         )
         _sessionStore = StateObject(wrappedValue: sessionStore)
         // 桥接必须在 delegate 可能回调之前装好，否则冷启动拿到的 Token 会被丢弃。
-		PushDeviceTokenBridge.onToken = { [weak appStore, weak lockScreenApprovalStore] token in
-			guard let appStore, let lockScreenApprovalStore,
-				  lockScreenApprovalStore.handleDeviceToken(token),
-				  let profileID = lockScreenApprovalStore.registeredProfileID else { return }
-			Task { @MainActor in
-				guard let client = try? await LockScreenApprovalRouting.client(
-					profileID: profileID,
-					appStore: appStore
-				) else {
-					lockScreenApprovalStore.markRegistrationFailed()
-					return
-				}
-				await lockScreenApprovalStore.refreshRegistrationAfterDeviceTokenChange(
-					client: client,
-					profileID: profileID
-				)
-			}
-		}
+		PushDeviceTokenBridge.onToken = { [weak lockScreenApprovalStore] token in
+            // 只标记变化，等工作台首屏完成后再逐来源对账，冷启动不抢网络。
+            lockScreenApprovalStore?.handleDeviceToken(token)
+        }
         PushDeviceTokenBridge.onFailure = { [weak lockScreenApprovalStore] error in
             lockScreenApprovalStore?.handleDeviceTokenFailure(error)
         }
