@@ -4,6 +4,7 @@ import { hashNormalizedPrompt } from "../runtime/userInput.ts";
 import type { CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type SteerIdentityRecord, type TurnAttemptRecord } from "./overlay.ts";
 import { remapSwarmReferences } from "./swarmTracker.ts";
+import { agyPlanSnapshot } from "./tools.ts";
 import {
   copyNativeToolStepLifecycle,
   copyNativeTranscriptTurnMeta,
@@ -446,10 +447,28 @@ export function applySteerProjections(deps: SteerProjectionDeps): Turn[] {
         updatedTurns[matchedOutIndex] = nextTurn;
         mutated = true;
       }
-    } else if (task.clientId) {
-      const withClientId = applyUserMessageClientId(current, task.clientId);
-      if (withClientId !== current) {
-        updatedTurns[matchedOutIndex] = withClientId;
+    } else if (task.clientId || task.steerIdentity?.planEntries) {
+      let nextTurn = task.clientId ? applyUserMessageClientId(current, task.clientId) : current;
+      const steer = task.steerIdentity;
+      if (
+        steer?.planEntries
+        && steer.promptHash
+        && steer.nativeUserStepIndex !== undefined
+        && steer.nativeUserStepIndex === getNativeTranscriptTurnMeta(nextTurn)?.userStepIndex
+        && !nextTurn.items.some((item) => item.type === "plan")
+      ) {
+        const snapshot = agyPlanSnapshot(steer.planEntries);
+        if (snapshot) {
+          const restored: Turn = {
+            ...nextTurn,
+            items: [...nextTurn.items, { ...snapshot, id: `${nextTurn.id}:plan` }],
+          };
+          copyNativeTranscriptTurnMeta(nextTurn, restored);
+          nextTurn = restored;
+        }
+      }
+      if (nextTurn !== current) {
+        updatedTurns[matchedOutIndex] = nextTurn;
         mutated = true;
       }
     }

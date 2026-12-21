@@ -39,14 +39,17 @@ export class LiveTurn {
   private reasoningSeq = 0;
   private msgSeq = 0;
   private toolSeq = 0;
+  private planSeq = 0;
+  private currentSegmentIndex = 0;
   private openThought: { id: string; text: string } | null = null;
   private openMessage: { id: string; text: string } | null = null;
   private planIndex?: number;
-  private lastPlan?: ReturnType<typeof agyPlanSnapshot>;
+  private planItemId?: string;
+  private readonly planBySegment = new Map<number, ReturnType<typeof agyPlanSnapshot>>();
 
-  // Persist only ACP plan entries, not the turn's messages or tools.
-  planEntries() {
-    return this.lastPlan?.agyPlan.map(({ step, status, priority, rawStatus }) => ({
+  // Persist only ACP plan entries for the requested segment, not the turn's messages or tools.
+  planEntries(segmentIndex = 0) {
+    return this.planBySegment.get(segmentIndex)?.agyPlan.map(({ step, status, priority, rawStatus }) => ({
       content: step, priority,
       status: status === "inProgress" ? "in_progress" : status === "unknown" ? rawStatus : status,
     }));
@@ -54,6 +57,7 @@ export class LiveTurn {
   private planSignature?: string;
   private readonly toolItemIds = new Map<string, string>();
   private readonly rawIdByItemId = new Map<string, string>();
+  private readonly toolOriginSegment = new Map<string, number>();
   private readonly toolStates = new Map<string, AcpToolState>();
   // launch 完成前到达的前缀工具先等身份确认。没有确认时只保留普通工具行为。
   private readonly pendingPrefixedTools = new Map<string, AcpToolState>();
@@ -125,7 +129,8 @@ export class LiveTurn {
       if (this.swarm.observeChild(id, state)) {
         this.pendingPrefixedTools.delete(id);
       } else if (final) {
-        this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+        const item = acpToolToThreadItem(state, this.cwd, false, this.threadId);
+        this.emitCompleted(item, this.toolOriginSegment.get(item.id));
         this.pendingPrefixedTools.delete(id);
       }
     }
@@ -168,15 +173,21 @@ export class LiveTurn {
       : `${this.id}:tool:${++this.toolSeq}`;
     this.toolItemIds.set(rawToolCallId, itemId);
     this.rawIdByItemId.set(itemId, rawToolCallId);
+    if (!this.toolOriginSegment.has(itemId)) {
+      this.toolOriginSegment.set(itemId, this.currentSegmentIndex);
+    }
     return itemId;
   }
 
-  /** 导出本回合已观测到的工具映射（按调用顺序并携带输出指纹），供缺原生 ID 的 transcript 冷读精确关联（B15/C05）。 */
-  toolMappings(): PersistedToolMapping[] {
+  /** 导出本回合（或指定段）已观测到的工具映射（按调用顺序并携带输出指纹），供缺原生 ID 的 transcript 冷读精确关联（B15/C05）。 */
+  toolMappings(segmentIndex?: number): PersistedToolMapping[] {
     const mappings: PersistedToolMapping[] = [];
     const seen = new Set<string>();
     for (const item of this.completedItems) {
       if (item.type !== "commandExecution" && item.type !== "fileChange" && item.type !== "dynamicToolCall") {
+        continue;
+      }
+      if (segmentIndex !== undefined && (this.toolOriginSegment.get(item.id) ?? 0) !== segmentIndex) {
         continue;
       }
       if (seen.has(item.id)) continue;
@@ -207,8 +218,35 @@ export class LiveTurn {
     this.emit("item/started", this.scoped({ item }));
   }
 
-  private emitCompleted(item: ThreadItem): void {
-    this.completedItems.push(item);
+  private segmentInsertionIndex(items: readonly ThreadItem[], segmentIndex: number): number {
+    if (segmentIndex >= this.currentSegmentIndex) {
+      return items.length;
+    }
+    let seenUsers = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i]!.type === "userMessage") {
+        if (seenUsers === segmentIndex + 1) {
+          return i;
+        }
+        seenUsers += 1;
+      }
+    }
+    return items.length;
+  }
+
+  private emitCompleted(item: ThreadItem, originSegment?: number): void {
+    if (originSegment !== undefined && originSegment < this.currentSegmentIndex) {
+      const insertAt = this.segmentInsertionIndex(this.completedItems, originSegment);
+      this.completedItems.splice(insertAt, 0, item);
+      if (this.planIndex !== undefined && this.planIndex >= insertAt) {
+        this.planIndex += 1;
+      }
+      if (this.rosterIndex !== undefined && this.rosterIndex >= insertAt) {
+        this.rosterIndex += 1;
+      }
+    } else {
+      this.completedItems.push(item);
+    }
     this.emit("item/completed", this.scoped({ item }));
   }
 
@@ -257,13 +295,24 @@ export class LiveTurn {
           questions: null,
         });
       }
-      // 已分流的成员工具不会写入父会话工具表。
+      // 已分流的成员工具不会写入父会话工具表；跨引导仍在执行的工具归位到其发起段末尾。
+      let liveRosterIndex = this.rosterIndex;
       for (const state of this.toolStates.values()) {
-        liveItems.push(acpToolToThreadItem(state, this.cwd, !done, this.threadId));
+        const toolItem = acpToolToThreadItem(state, this.cwd, !done, this.threadId);
+        const originSegment = this.toolOriginSegment.get(toolItem.id);
+        if (originSegment !== undefined && originSegment < this.currentSegmentIndex) {
+          const insertAt = this.segmentInsertionIndex(liveItems, originSegment);
+          liveItems.splice(insertAt, 0, toolItem);
+          if (liveRosterIndex !== undefined && liveRosterIndex >= insertAt) {
+            liveRosterIndex += 1;
+          }
+        } else {
+          liveItems.push(toolItem);
+        }
       }
       // 逆序历史投影先读到最新花名册，不被更晚落盘的派发回执覆盖。
-      if (this.rosterIndex !== undefined && this.rosterIndex !== liveItems.length - 1) {
-        liveItems.push(...liveItems.splice(this.rosterIndex, 1));
+      if (liveRosterIndex !== undefined && liveRosterIndex !== liveItems.length - 1) {
+        liveItems.push(...liveItems.splice(liveRosterIndex, 1));
       }
     }
     return {
@@ -295,6 +344,11 @@ export class LiveTurn {
   appendUserMessage(clientId: string | null, input: UserInput[]): void {
     if (this.finished || this.explicitlyInterrupted) return;
     this.closeOpenText();
+    this.currentSegmentIndex += 1;
+    // 保留上一段已展示的计划项，为新的引导段开启独立的计划状态与项 ID。
+    this.planIndex = undefined;
+    this.planSignature = undefined;
+    this.planItemId = undefined;
     const userItem: ThreadItem = {
       type: "userMessage",
       id: this.nextUserItemId(),
@@ -405,7 +459,7 @@ export class LiveTurn {
             && lacksSwarmReceiver(merged.rawOutput)) {
             this.awaitingRoster = true;
           }
-          this.emitCompleted(item);
+          this.emitCompleted(item, this.toolOriginSegment.get(item.id));
         }
         this.swarm.observeParent(merged);
         this.flushPrefixedTools();
@@ -419,9 +473,13 @@ export class LiveTurn {
         const signature = JSON.stringify(snapshot.agyPlan);
         if (this.planSignature === signature) return;
         this.planSignature = signature;
-        this.lastPlan = snapshot;
+        this.planBySegment.set(this.currentSegmentIndex, snapshot);
         this.closeOpenText();
-        const item = { ...snapshot, id: this.id + ":plan" };
+        if (!this.planItemId) {
+          this.planSeq += 1;
+          this.planItemId = this.planSeq === 1 ? `${this.id}:plan` : `${this.id}:plan:${this.planSeq}`;
+        }
+        const item = { ...snapshot, id: this.planItemId };
         if (this.planIndex === undefined) {
           this.planIndex = this.completedItems.length;
           this.emitStarted(item);
@@ -466,7 +524,8 @@ export class LiveTurn {
     this.completedAt = nowSeconds();
     this.closeOpenText();
     for (const state of this.toolStates.values()) {
-      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+      const item = acpToolToThreadItem(state, this.cwd, false, this.threadId);
+      this.emitCompleted(item, this.toolOriginSegment.get(item.id));
     }
     this.toolStates.clear();
     this.flushPrefixedTools(true);

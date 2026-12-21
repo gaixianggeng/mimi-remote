@@ -10,8 +10,10 @@ import type { AcpTransport } from "../src/acp/client.ts";
 import type { AcpContentBlock, AcpPromptResult, AcpSessionUpdate } from "../src/acp/types.ts";
 import { AgyHistoryStore, type AgyCatalog, type AgySessionBackend } from "../src/agy/catalog.ts";
 import type { TurnAttemptRecord } from "../src/agy/overlay.ts";
+import { partitionSyntheticTurn } from "../src/agy/steerProjection.ts";
 import { readTranscriptTurns } from "../src/agy/transcript.ts";
 import { createApp, type App } from "../src/app.ts";
+import { LiveTurn } from "../src/runtime/liveTurn.ts";
 import { hashNormalizedPrompt } from "../src/runtime/userInput.ts";
 
 function formatItem(item: Turn["items"][number]): string {
@@ -663,5 +665,250 @@ describe("mimi-agy-adapter steer failed/interrupted snapshot projection (#1579)"
       await client2.disconnect();
       await app2.close();
     }
+  });
+
+  test("preserves pre-steer tool ownership across steer boundary without duplicating it into steer turn on failure", async () => {
+    const sessionId = "pre-steer-tool-ownership";
+    const turnId = `${sessionId}:turn:1`;
+    const liveTurn = new LiveTurn(turnId, sessionId, workspaceDir, () => {});
+
+    liveTurn.begin("c-init", [{ type: "text", text: "Run check", text_elements: [] }]);
+    // 引导前启动工具（仍处于 in_progress）。
+    liveTurn.onUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call-pre-1",
+      title: "Run echo hi",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "echo hi" },
+    });
+    // 引导到达，进入 segment 1。
+    liveTurn.appendUserMessage("c-steer", [{ type: "text", text: "Also summarize", text_elements: [] }]);
+    // 引导后才收到引导前工具的完成回执，同时再触发引导后的独立计划更新与回复。
+    liveTurn.onUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-pre-1",
+      title: "Run echo hi",
+      kind: "execute",
+      status: "completed",
+      rawInput: { command: "echo hi" },
+      rawOutput: "hi\n",
+    });
+    liveTurn.onUpdate({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Summary in progress" },
+    });
+
+    const { turn: syntheticTurn } = liveTurn.finish(undefined, "connection lost");
+    const segments = partitionSyntheticTurn(syntheticTurn);
+    expect(segments.length).toBe(2);
+    expect(segments[0]!.items.map((i) => i.type)).toEqual(["userMessage", "commandExecution"]);
+    expect(segments[1]!.items.map((i) => i.type)).toEqual(["userMessage", "agentMessage"]);
+    expect(liveTurn.toolMappings(0).map((m) => m.rawToolCallId)).toEqual(["call-pre-1"]);
+    expect(liveTurn.toolMappings(1)).toEqual([]);
+
+    const transcriptPath = await writeTranscriptSteps(sessionId, [
+      { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Run check</USER_REQUEST>", created_at: "2026-12-21T10:30:00.000Z" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ id: "call-pre-1", name: "run_command", args: { CommandLine: "echo hi" } }],
+        created_at: "2026-12-21T10:30:01.000Z",
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "hi\n", created_at: "2026-12-21T10:30:02.000Z" },
+      { step_index: 3, type: "USER_INPUT", content: "<USER_REQUEST>Also summarize</USER_REQUEST>", created_at: "2026-12-21T10:30:03.000Z" },
+      { step_index: 4, type: "PLANNER_RESPONSE", status: "ERROR", content: "Summary in progress", created_at: "2026-12-21T10:30:04.000Z" },
+    ]);
+    const nativeTurns = await readTranscriptTurns(sessionId, workspaceDir, transcriptPath, false, false);
+
+    const store = makeStore([
+      {
+        attemptId: `${sessionId}:attempt:1`,
+        turnId,
+        promptText: "Run check",
+        promptHash: hashNormalizedPrompt("Run check"),
+        promptTruncated: false,
+        clientId: "c-init",
+        afterPersistedTurnCount: 0,
+        status: "failed",
+        error: "connection lost",
+        persisted: true,
+        nativeUserStepIndex: 0,
+        syntheticTurn,
+        steerIdentities: [
+          {
+            steerOrder: 1,
+            clientId: "c-steer",
+            promptText: "Also summarize",
+            promptHash: hashNormalizedPrompt("Also summarize"),
+            promptTruncated: false,
+            afterPersistedTurnCount: 1,
+            nativeUserStepIndex: 3,
+            persisted: true,
+          },
+        ],
+        createdAt: 5000,
+      },
+    ]);
+
+    const { turns } = store.projectHistory(sessionId, nativeTurns);
+    expect(turns.length).toBe(2);
+    // 引导前工具仅归属初始回合，绝不重复落入引导回合。
+    expect(turns[0]!.items.filter((i) => i.type === "commandExecution").length).toBe(1);
+    expect(turns[1]!.items.filter((i) => i.type === "commandExecution").length).toBe(0);
+    expect(turns[1]!.status).toBe("failed");
+    expect(turns[1]!.items.map(formatItem)).toEqual(["userMessage:c-steer", "Summary in progress"]);
+  });
+
+  test("keeps plan state and item identity separate across steer segments (failed partition + completed persistence)", async () => {
+    const sessionId = "separate-plan-segments";
+    const turnId = `${sessionId}:turn:1`;
+    const events: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const liveTurn = new LiveTurn(turnId, sessionId, workspaceDir, (method, params) => {
+      events.push({ method, params });
+    });
+
+    liveTurn.begin("c-plan-0", [{ type: "text", text: "Plan first", text_elements: [] }]);
+    liveTurn.onUpdate({
+      sessionUpdate: "plan",
+      entries: [{ content: "Step A1", status: "in_progress", priority: "high" }],
+    });
+    liveTurn.onUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call-pre-plan",
+      title: "Run ls",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "ls" },
+    });
+    liveTurn.appendUserMessage("c-plan-1", [{ type: "text", text: "Now pivot", text_elements: [] }]);
+    liveTurn.onUpdate({
+      sessionUpdate: "plan",
+      entries: [{ content: "Step B1", status: "pending", priority: "medium" }],
+    });
+    // 在 segment 1 已有计划项之后，引导前工具才完成并插入到 segment 0 末尾，验证 planIndex 自动平移不覆盖错位。
+    liveTurn.onUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-pre-plan",
+      title: "Run ls",
+      kind: "execute",
+      status: "completed",
+      rawInput: { command: "ls" },
+      rawOutput: "README.md\n",
+    });
+    liveTurn.onUpdate({
+      sessionUpdate: "plan",
+      entries: [{ content: "Step B1", status: "completed", priority: "medium" }],
+    });
+
+    // 验证两段 planEntries 互相独立。
+    expect(liveTurn.planEntries(0)).toEqual([{ content: "Step A1", status: "in_progress", priority: "high" }]);
+    expect(liveTurn.planEntries(1)).toEqual([{ content: "Step B1", status: "completed", priority: "medium" }]);
+
+    const { turn: syntheticTurn } = liveTurn.finish(undefined, "interrupted after pivot");
+    const segments = partitionSyntheticTurn(syntheticTurn);
+    expect(segments.length).toBe(2);
+
+    const seg0Plans = segments[0]!.items.filter((i) => i.type === "plan");
+    const seg1Plans = segments[1]!.items.filter((i) => i.type === "plan");
+    expect(seg0Plans.length).toBe(1);
+    expect(seg1Plans.length).toBe(1);
+    expect(seg0Plans[0]!.id).toBe(`${turnId}:plan`);
+    expect(seg1Plans[0]!.id).toBe(`${turnId}:plan:2`);
+    expect(seg0Plans[0]!.text).toContain("Step A1");
+    expect(seg1Plans[0]!.text).toContain("Step B1");
+    expect(segments[0]!.items.some((i) => i.type === "commandExecution")).toBe(true);
+    expect(segments[1]!.items.some((i) => i.type === "commandExecution")).toBe(false);
+
+    // 验证实时事件中两段计划各自独立启动（不覆盖前一段）。
+    const startedPlanIds = events
+      .filter((e) => e.method === "item/started" && (e.params.item as { type?: string })?.type === "plan")
+      .map((e) => (e.params.item as { id: string }).id);
+    expect(startedPlanIds).toEqual([`${turnId}:plan`, `${turnId}:plan:2`]);
+
+    // 1) 失败/中断投影：两段计划分别归位到对应原生回合且标准化为各自回合的 `:plan`。
+    const transcriptPath = await writeTranscriptSteps(sessionId, [
+      { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Plan first</USER_REQUEST>", created_at: "2026-12-21T10:35:00.000Z" },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Done A", created_at: "2026-12-21T10:35:01.000Z" },
+      { step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>Now pivot</USER_REQUEST>", created_at: "2026-12-21T10:35:02.000Z" },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Done B", created_at: "2026-12-21T10:35:03.000Z" },
+    ]);
+    const nativeTurns = await readTranscriptTurns(sessionId, workspaceDir, transcriptPath, false, false);
+
+    const failedStore = makeStore([
+      {
+        attemptId: `${sessionId}:attempt:1`,
+        turnId,
+        promptText: "Plan first",
+        promptHash: hashNormalizedPrompt("Plan first"),
+        promptTruncated: false,
+        clientId: "c-plan-0",
+        afterPersistedTurnCount: 0,
+        status: "failed",
+        error: "interrupted after pivot",
+        persisted: true,
+        nativeUserStepIndex: 0,
+        syntheticTurn,
+        steerIdentities: [
+          {
+            steerOrder: 1,
+            clientId: "c-plan-1",
+            promptText: "Now pivot",
+            promptHash: hashNormalizedPrompt("Now pivot"),
+            promptTruncated: false,
+            afterPersistedTurnCount: 1,
+            nativeUserStepIndex: 2,
+            persisted: true,
+          },
+        ],
+        createdAt: 6000,
+      },
+    ]);
+    const failedProjected = failedStore.projectHistory(sessionId, nativeTurns).turns;
+    expect(failedProjected[0]!.items.filter((i) => i.type === "plan").map((i) => ({ id: i.id, text: i.text }))).toEqual([
+      { id: `${sessionId}:turn:1:plan`, text: expect.stringContaining("Step A1") },
+    ]);
+    expect(failedProjected[1]!.items.filter((i) => i.type === "plan").map((i) => ({ id: i.id, text: i.text }))).toEqual([
+      { id: `${sessionId}:turn:2:plan`, text: expect.stringContaining("Step B1") },
+    ]);
+
+    // 2) 成功回合冷投影：两段独立持久化的 planEntries 分别恢复到对应原生回合。
+    const completedStore = makeStore([
+      {
+        attemptId: `${sessionId}:attempt:2`,
+        turnId,
+        promptText: "Plan first",
+        promptHash: hashNormalizedPrompt("Plan first"),
+        promptTruncated: false,
+        clientId: "c-plan-0",
+        afterPersistedTurnCount: 0,
+        status: "completed",
+        persisted: true,
+        nativeUserStepIndex: 0,
+        planEntries: liveTurn.planEntries(0),
+        steerIdentities: [
+          {
+            steerOrder: 1,
+            clientId: "c-plan-1",
+            promptText: "Now pivot",
+            promptHash: hashNormalizedPrompt("Now pivot"),
+            promptTruncated: false,
+            afterPersistedTurnCount: 1,
+            nativeUserStepIndex: 2,
+            persisted: true,
+            planEntries: liveTurn.planEntries(1),
+          },
+        ],
+        createdAt: 6001,
+      },
+    ]);
+    const completedProjected = completedStore.projectHistory(sessionId, nativeTurns).turns;
+    expect(completedProjected[0]!.items.filter((i) => i.type === "plan").map((i) => ({ id: i.id, text: i.text }))).toEqual([
+      { id: `${sessionId}:turn:1:plan`, text: expect.stringContaining("Step A1") },
+    ]);
+    expect(completedProjected[1]!.items.filter((i) => i.type === "plan").map((i) => ({ id: i.id, text: i.text }))).toEqual([
+      { id: `${sessionId}:turn:2:plan`, text: expect.stringContaining("Step B1") },
+    ]);
   });
 });

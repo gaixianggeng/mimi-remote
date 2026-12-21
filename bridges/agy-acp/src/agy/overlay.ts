@@ -43,6 +43,8 @@ export interface SteerIdentityRecord {
   /** 发送该引导前的毫秒时间戳与回合结束时间戳，用于未确认落盘时的延迟刷盘时间窗校验。 */
   startedAtMs?: number;
   completedAtMs?: number;
+  /** 该引导段独立生成的 ACP 计划快照（原生长历史不保存 ACP 计划）。 */
+  planEntries?: AcpPlanEntry[];
 }
 
 export interface TurnAttemptRecord {
@@ -108,6 +110,7 @@ function compactSteerIdentity(steer: SteerIdentityRecord): SteerIdentityRecord {
     ...(steer.persisted !== undefined ? { persisted: steer.persisted } : {}),
     ...(steer.persisted === false && steer.startedAtMs !== undefined ? { startedAtMs: steer.startedAtMs } : {}),
     ...(steer.persisted === false && steer.completedAtMs !== undefined ? { completedAtMs: steer.completedAtMs } : {}),
+    ...(steer.planEntries ? { planEntries: steer.planEntries } : {}),
   };
 }
 
@@ -134,6 +137,7 @@ function mergeSteerIdentities(
     const persisted = update.persisted ?? prev.persisted;
     const startedAtMs = update.startedAtMs ?? prev.startedAtMs;
     const completedAtMs = update.completedAtMs ?? prev.completedAtMs;
+    const planEntries = update.planEntries ?? prev.planEntries;
     byOrder.set(update.steerOrder, {
       steerOrder: update.steerOrder,
       clientId: update.clientId || prev.clientId,
@@ -145,6 +149,7 @@ function mergeSteerIdentities(
       ...(persisted !== undefined ? { persisted } : {}),
       ...(startedAtMs !== undefined ? { startedAtMs } : {}),
       ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+      ...(planEntries ? { planEntries } : {}),
     });
   }
   return [...byOrder.values()].sort((a, b) => a.steerOrder - b.steerOrder);

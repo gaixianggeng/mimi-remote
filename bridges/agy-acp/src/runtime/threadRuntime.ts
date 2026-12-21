@@ -1211,6 +1211,13 @@ export class ThreadRuntime {
         } else if (finishedTurn.status === "completed") {
           steerPersisted = true;
         }
+        const steerPlanEntries =
+          attemptStatus === "completed"
+          && !finalExternalWriteConflict
+          && steerNativeUserStepIndex !== undefined
+          && steer.promptHash
+            ? turn.planEntries(steer.steerOrder)
+            : undefined;
         settledSteerIdentities.push({
           steerOrder: steer.steerOrder,
           clientId: steer.clientId,
@@ -1222,11 +1229,12 @@ export class ThreadRuntime {
           ...(steerPersisted !== undefined ? { persisted: steerPersisted } : {}),
           startedAtMs: steer.startedAtMs,
           completedAtMs,
+          ...(steerPlanEntries ? { planEntries: steerPlanEntries } : {}),
         });
       }
-      const toolEntries = turn.toolMappings();
+      const toolEntries = turn.toolMappings(0);
       const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
-        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
+        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries(0) : undefined;
       this.host.onTurnPersisted?.(this.threadId, {
         updatedAt: this.updatedAt,
         turnAttemptUpdate: {
