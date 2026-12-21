@@ -252,7 +252,52 @@ describe("loaded threads", () => {
       networkAccess: false,
     });
 
-    // 2. 运行时切入完全访问（bypassPermissions）后，被动重连同样回报 never + dangerFullAccess。
+    // 2. Plan 协作模式覆盖工作区/自动审批权限后，重连回报 readOnly，退出 Plan 后恢复 auto_review。
+    const planTurn = await client.call("turn/start", {
+      threadId,
+      input: text("run in plan mode"),
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [project], networkAccess: false },
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      collaborationMode: { mode: "plan" },
+    });
+    await client.turnCompleted(planTurn.turn.id);
+
+    const reconnectedPlan = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedPlan.approvalPolicy).toBe("on-request");
+    expect(reconnectedPlan.approvalsReviewer).toBe("user");
+    expect(reconnectedPlan.sandbox).toEqual({
+      type: "readOnly",
+      networkAccess: false,
+    });
+
+    const resumedAutoTurn = await client.call("turn/start", {
+      threadId,
+      input: text("back to auto mode"),
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [project], networkAccess: false },
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      collaborationMode: { mode: "default" },
+    });
+    await client.turnCompleted(resumedAutoTurn.turn.id);
+
+    const reconnectedAfterPlan = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedAfterPlan.approvalPolicy).toBe("on-request");
+    expect(reconnectedAfterPlan.approvalsReviewer).toBe("auto_review");
+
+    // 3. 运行时切入完全访问（bypassPermissions）后，被动重连同样回报 never + dangerFullAccess。
     const fullTurn = await client.call("turn/start", {
       threadId,
       input: text("run in full access"),

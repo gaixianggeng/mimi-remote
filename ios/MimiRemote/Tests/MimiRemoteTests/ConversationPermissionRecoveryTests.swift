@@ -157,6 +157,56 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(CodexAppServerActivePermissionProfile.resolved(from: workspace)?.id, ":workspace")
     }
 
+    func testActivePermissionProfileAccountsForAdapterPlanModeOverride() {
+        for mode in [ComposerPermissionMode.requestApproval, .autoApprove, .fullAccess] {
+            var claudePlan = CodexAppServerTurnOptions.default
+            claudePlan.runtimeProvider = "claude"
+            mode.apply(to: &claudePlan)
+            claudePlan.collaborationMode = .plan
+            XCTAssertEqual(
+                CodexAppServerActivePermissionProfile.resolved(
+                    from: claudePlan.sanitizedForRuntimePolicy(),
+                    runtimeProvider: "claude"
+                )?.id,
+                ":read-only",
+                "Claude Plan 模式应统一回显只读，与 claude-sdk 运行时及重连结果一致"
+            )
+
+            claudePlan.collaborationMode = .default
+            XCTAssertEqual(
+                CodexAppServerActivePermissionProfile.resolved(
+                    from: claudePlan.sanitizedForRuntimePolicy(),
+                    runtimeProvider: "claude"
+                ).flatMap { ComposerPermissionMode(builtInPermissionProfileID: $0.id) },
+                mode
+            )
+        }
+
+        var agyPlanAuto = CodexAppServerTurnOptions.default
+        agyPlanAuto.runtimeProvider = "agy"
+        ComposerPermissionMode.autoApprove.apply(to: &agyPlanAuto)
+        agyPlanAuto.collaborationMode = .plan
+        XCTAssertEqual(
+            CodexAppServerActivePermissionProfile.resolved(
+                from: agyPlanAuto.sanitizedForRuntimePolicy(),
+                runtimeProvider: "agy"
+            )?.id,
+            ":read-only"
+        )
+
+        var agyPlanFullAccess = CodexAppServerTurnOptions.default
+        agyPlanFullAccess.runtimeProvider = "agy"
+        ComposerPermissionMode.fullAccess.apply(to: &agyPlanFullAccess)
+        agyPlanFullAccess.collaborationMode = .plan
+        XCTAssertEqual(
+            CodexAppServerActivePermissionProfile.resolved(
+                from: agyPlanFullAccess.sanitizedForRuntimePolicy(),
+                runtimeProvider: "agy"
+            )?.id,
+            ":danger-full-access"
+        )
+    }
+
     func testPermissionMenuDetectsDivergentServerAndNextTurnPermissions() {
         XCTAssertTrue(ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
             preservesThreadSettings: false,

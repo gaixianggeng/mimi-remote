@@ -2891,16 +2891,22 @@ actor CodexAppServerSessionRuntime {
             return .superseded(turnID: turnID, activeTurnID: currentActiveTurnID)
         }
         if runtimeProvider != "codex",
-           !payload.options.preservesThreadPermissionSettings,
-           let appliedProfile = CodexAppServerActivePermissionProfile.resolved(
-            from: payload.options.sanitizedForRuntimePolicy()
-           ) {
-            // 非 Codex 适配器（如 Antigravity / Claude）的 turn/start 不会推送 thread/settings/updated；
-            // 显式权限在回合确认接收后即已在服务端落盘生效，同步更新当前会话权限回显。
-            emit(.permissionProfileUpdated(
-                appliedProfile,
-                metadata(threadID: sessionID, turnID: turnID)
-            ))
+           !payload.options.preservesThreadPermissionSettings {
+            var effectiveOptions = payload.options
+            if effectiveOptions.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                effectiveOptions.runtimeProvider = runtimeProvider
+            }
+            if let appliedProfile = CodexAppServerActivePermissionProfile.resolved(
+                from: effectiveOptions.sanitizedForRuntimePolicy(),
+                runtimeProvider: runtimeProvider
+            ) {
+                // 非 Codex 适配器（如 Antigravity / Claude）的 turn/start 不会推送 thread/settings/updated；
+                // 显式权限在回合确认接收后即已在服务端落盘生效，同步更新当前会话权限回显。
+                emit(.permissionProfileUpdated(
+                    appliedProfile,
+                    metadata(threadID: sessionID, turnID: turnID)
+                ))
+            }
         }
         let terminalFromNotification = responseObservation.map {
             turnStartObservationMatchesTerminal($0, turnID: turnID)

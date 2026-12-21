@@ -1359,12 +1359,27 @@ struct CodexAppServerActivePermissionProfile: Codable, Hashable {
         return CodexAppServerActivePermissionProfile(id: id, extends: nil)
     }
 
-    static func resolved(from options: CodexAppServerTurnOptions) -> CodexAppServerActivePermissionProfile? {
+    static func resolved(
+        from options: CodexAppServerTurnOptions,
+        runtimeProvider: String? = nil
+    ) -> CodexAppServerActivePermissionProfile? {
         guard !options.preservesThreadPermissionSettings else {
             return nil
         }
-        if let explicitID = options.permissionProfileID?
-            .trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty {
+        let explicitID = options.permissionProfileID?
+            .trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty
+        let provider = (runtimeProvider ?? options.runtimeProvider)
+            .map(CodexAppServerSessionRuntime.normalizedRuntimeProvider)
+        if options.collaborationMode == .plan {
+            let isFullAccess = explicitID == ":danger-full-access"
+                || (explicitID == nil && options.sandboxMode == .dangerFullAccess)
+            // Claude 适配器在 collaborationMode=plan 下优先级高于所有沙盒/审批档位，运行时切入只读 plan；
+            // Antigravity 适配器在非完全访问下同样切入 plan，并与 thread/resume 回报的只读语义保持一致。
+            if provider == "claude" || (provider == "agy" && !isFullAccess) {
+                return CodexAppServerActivePermissionProfile(id: ":read-only", extends: nil)
+            }
+        }
+        if let explicitID {
             return CodexAppServerActivePermissionProfile(id: explicitID, extends: nil)
         }
         let reviewer = normalizedPolicyToken(options.approvalsReviewer)
