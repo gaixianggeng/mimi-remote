@@ -527,7 +527,12 @@ struct QRCodeScannerSheet: View {
         scannerFailure = nil
         submissionTask?.cancel()
         submissionTask = Task { @MainActor in
-            let result = await onCode(value)
+            let result: QRCodeScannerSubmissionResult
+            if let rejection = ManagedRedemptionLink.scannerRejection(for: value) {
+                result = rejection
+            } else {
+                result = await onCode(value)
+            }
             guard !Task.isCancelled else {
                 return
             }

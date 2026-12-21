@@ -272,6 +272,7 @@ enum SettingsDestination: Hashable {
     case thirdPartyNotices
     case managedConnection
     case managedConnectionDevices
+    case relayDetail(MimiRelayDetail)
     case addComputer
     case speedTest
     case tailcat
@@ -368,6 +369,15 @@ final class SettingsNavigationState: ObservableObject {
         } else {
             guard mePath.last != destination else { return }
             mePath.append(destination)
+        }
+    }
+
+    func closeRelayDetail(_ detail: MimiRelayDetail, usesDevicePath: Bool) {
+        // 深链可在授权刷新期间重写路径，只允许仍在栈顶的原页面返回。
+        if usesDevicePath {
+            if devicePath.last == .relayDetail(detail) { devicePath.removeLast() }
+        } else if mePath.last == .relayDetail(detail) {
+            mePath.removeLast()
         }
     }
 
@@ -846,7 +856,13 @@ struct SettingsDestinationView: View {
         case .thirdPartyNotices:
             ThirdPartyNoticesView()
         case .managedConnection:
-            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
+            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation) { detail in
+                navigation.push(.relayDetail(detail), usesDevicePath: usesDevicePath)
+            }
+        case .relayDetail(let detail):
+            MimiRelayDetailView(detail: detail) {
+                navigation.closeRelayDetail(detail, usesDevicePath: usesDevicePath)
+            }
         case .managedConnectionDevices:
             ManagedConnectionDevicesView(qrScannerPresentation: qrScannerPresentation)
         case .addComputer:

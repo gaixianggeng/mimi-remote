@@ -110,6 +110,7 @@ echo "==> iOS conversation regressions"
 # - ConnectionSettingsSnapshotTests 的首启页：固定环境检查常显购买入口在紧凑、宽屏和深色下的布局。
 # - ManagedConnectionEntitlementStoreTests、ManagedConnectionEntitlementAPIClientTests、
 #   ManagedConnectionStoreKitClientTests：订阅状态机、服务端授权契约和 StoreKit 适配。
+# - ManagedConnectionDeviceStoreTests：切换权益时清空旧设备，隔离在途请求。
 # - LocalizationTests：日常单次 XCTest 内覆盖双语资源和 App 内显式语言切换。
 # - SwarmMemberPresentationTests：agy /swarm 成员昵称、审批归属与五态判定（#1420）。
 # - RuntimeRouteRetentionTests：回前台重建 bundle 后会话仍走所属 Runtime，重新授权不为别的 Runtime 翻列表（#784）。
@@ -428,7 +429,11 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnWideWidth \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnWideWidthInDarkAppearance \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
+  -only-testing:MimiRemoteTests/ManagedConnectionDeviceStoreTests/testChangingEntitlementClearsDevicesEvenWhenReplacementListFails \
+  -only-testing:MimiRemoteTests/ManagedConnectionDeviceStoreTests/testPreviousDeviceListCannotBlockOrOverwriteReplacementRefresh \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
+  -only-testing:MimiRemoteTests/MimiRelayConnectionCheckTests \
+  -only-testing:MimiRemoteTests/MimiRelayPresentationTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
   -only-testing:MimiRemoteTests/TurnProgressTests \
   -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \

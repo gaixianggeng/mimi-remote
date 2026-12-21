@@ -152,9 +152,6 @@ struct UnifiedWorkbenchShell: View {
             .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
             }
-            .task(id: pendingManagedConnectionRouteTaskID) {
-                applyPendingManagedConnectionRoute(layout: layout)
-            }
             .onChange(
                 of: sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation),
                 initial: true

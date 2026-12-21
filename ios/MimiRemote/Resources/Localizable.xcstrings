@@ -34406,6 +34406,2118 @@
         }
       }
     },
+    "ui.relay_annual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Annual"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年付"
+          }
+        }
+      }
+    },
+    "ui.relay_annual_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Billed yearly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每年支付一次"
+          }
+        }
+      }
+    },
+    "ui.relay_annual_saving": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save %@ a year vs. monthly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "比月付每年省 %@"
+          }
+        }
+      }
+    },
+    "ui.relay_back_account": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View subscription"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看订阅"
+          }
+        }
+      }
+    },
+    "ui.relay_beta_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta access is separate from an Apple subscription. Manage existing devices here. New devices require a subscription."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内测资格与 Apple 订阅分开。你仍可管理原有设备，接入新设备需订阅。"
+          }
+        }
+      }
+    },
+    "ui.relay_billing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription and billing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅与账单"
+          }
+        }
+      }
+    },
+    "ui.relay_billing_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change your plan or cancel renewal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改周期或取消续订"
+          }
+        }
+      }
+    },
+    "ui.relay_billing_note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removing a device or switching routes doesn’t cancel your subscription. Check Apple for renewal status."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除设备或更改线路不会取消订阅。续订状态以 Apple 显示为准。"
+          }
+        }
+      }
+    },
+    "ui.relay_cancel_terms": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To cancel, go to Apple subscriptions at least 24 hours before your trial or billing period ends."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需取消，请至少提前 24 小时在 Apple 订阅中操作。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_begin": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Test"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始试连"
+          }
+        }
+      }
+    },
+    "ui.relay_check_cellular": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using cellular data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在使用蜂窝网络"
+          }
+        }
+      }
+    },
+    "ui.relay_check_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The connection is changing or temporarily unavailable. Try again when Mimi Relay is ready."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接线路正在切换或暂时不可用。请等 Mimi 中转恢复后重试。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_detecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the network…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查网络…"
+          }
+        }
+      }
+    },
+    "ui.relay_check_direct": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This test used a direct connection. No relay was needed. You can turn Wi-Fi back on."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次是直连，不需要中转。现在可以重新打开 Wi-Fi 了。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_entry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test over cellular"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用手机流量试连"
+          }
+        }
+      }
+    },
+    "ui.relay_check_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次没能连上电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_check_identity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t verify your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认这台电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_check_keep": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stay on cellular data while Mimi waits for your computer to respond."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请保持蜂窝网络连接，等待电脑响应。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_manual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off Wi-Fi and allow Mimi to use cellular data. Mimi won’t switch networks for you."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请手动关闭 Wi-Fi，并允许 Mimi 使用蜂窝数据。Mimi 不会替你切换网络。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_pair": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the pairing details in Mimi on your computer. Scan a new code if needed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在电脑上打开 Mimi，核对配对信息。需要时重新扫码连接。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_prepare": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to cellular data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先切换到蜂窝网络"
+          }
+        }
+      }
+    },
+    "ui.relay_check_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try a cellular connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用手机流量试一次"
+          }
+        }
+      }
+    },
+    "ui.relay_check_recover": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check that your computer is awake, online, and running Mimi, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请确认电脑保持唤醒、已联网并运行 Mimi，然后再试一次。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_relay": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This test used a relay. You can turn Wi-Fi back on."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次通过中转连接。现在可以重新打开 Wi-Fi 了。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Testing the connection…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在试连电脑…"
+          }
+        }
+      }
+    },
+    "ui.relay_check_success": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected over cellular"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过蜂窝网络连上电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_check_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cellular Test"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流量试连"
+          }
+        }
+      }
+    },
+    "ui.relay_check_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cellular data unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蜂窝数据不可用"
+          }
+        }
+      }
+    },
+    "ui.relay_check_usage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep your computer awake, online, and running Mimi. This test uses a small amount of cellular data."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保持电脑开机、联网并运行 Mimi。试连会使用少量蜂窝数据。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_verified": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your computer responded. You can turn Wi-Fi back on."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已确认电脑响应。现在可以重新打开 Wi-Fi 了。"
+          }
+        }
+      }
+    },
+    "ui.relay_check_waiting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for a cellular connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待切换到蜂窝网络"
+          }
+        }
+      }
+    },
+    "ui.relay_check_wifi": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Still using Wi-Fi"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前仍在使用 Wi-Fi"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_away": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Away · Cellular"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出门 · 手机流量"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_direct": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direct"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地直连"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_fee": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What does the subscription pay for?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅费花在哪儿？"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_fee_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We run a relay in mainland China. The subscription covers the server, bandwidth and upkeep. If you host your own relay, Mimi charges nothing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我们在中国大陆搭了一个中转节点，负责服务器、带宽和日常维护。你也可以自己搭，Mimi 不收费。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_free": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try the free options first"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以先试试免费的"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_free_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The public relay is free, with bandwidth limits. If it works for you, there’s no need to subscribe. You can also use Tailscale."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公共中转免费，但有限速。如果够用就不用订阅。你也可以继续用 Tailscale。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_head": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What happens when you leave home?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换个网络，还能连上吗？"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_home": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Home · Wi-Fi"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在家 · 同一 Wi-Fi"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_hop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay if needed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必要时中转"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imagine your computer is on, online and running Mimi at home."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "假设家里的电脑开着，已联网并运行 Mimi。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_local": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On the same Wi-Fi, a free local connection is enough."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一个 Wi-Fi 下可以直连，免费连接就够了。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_network": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Example network"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模拟网络变化"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public, self-hosted and Mimi relays all work across networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公共、自建和 Mimi 中转都支持跨网连接。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_priority": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi still tries a direct connection first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "即使开通中转，Mimi 也会优先直连。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_remote": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Away from home, your local network address won’t work."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离开家里的 Wi-Fi，就不能再用局域网地址连接了。"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_return": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to plans"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回选择方案"
+          }
+        }
+      }
+    },
+    "ui.relay_compare_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Do I need a relay?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我需要中转吗？"
+          }
+        }
+      }
+    },
+    "ui.relay_continue_free": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue with free connections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续使用免费连接"
+          }
+        }
+      }
+    },
+    "ui.relay_device_index": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ %2$@"
+          }
+        }
+      }
+    },
+    "ui.relay_device_joined": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 接入"
+          }
+        }
+      }
+    },
+    "ui.relay_device_legacy_removal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device will lose relay access and can’t be linked again with beta access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除后，这台设备将失去中转权限，无法使用内测资格重新绑定。"
+          }
+        }
+      }
+    },
+    "ui.relay_device_privacy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For privacy, other devices are identified by type and date added."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为保护隐私，其他设备只显示类型和接入日期。"
+          }
+        }
+      }
+    },
+    "ui.relay_device_removal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device will lose relay access and will need to pair again. Your subscription, projects and sessions won’t change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台设备将失去 Mimi 中转权限，重新使用时需要再次配对。订阅、项目和会话都不受影响。"
+          }
+        }
+      }
+    },
+    "ui.relay_device_removed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed “%@” and released one slot."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移除「%@」，已释放 1 个名额。"
+          }
+        }
+      }
+    },
+    "ui.relay_device_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove “%@”?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除「%@」？"
+          }
+        }
+      }
+    },
+    "ui.relay_devices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linked devices"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已绑定设备"
+          }
+        }
+      }
+    },
+    "ui.relay_devices_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computers %1$@/%2$@ · Mobile %3$@/%4$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑 %1$@/%2$@ · 移动设备 %3$@/%4$@"
+          }
+        }
+      }
+    },
+    "ui.relay_devices_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage device slots"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理设备名额"
+          }
+        }
+      }
+    },
+    "ui.relay_ended_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi Relay has stopped. Free connections still work, and your projects and sessions are unaffected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi 中转已停止。你仍可使用免费连接，电脑上的项目和会话不受影响。"
+          }
+        }
+      }
+    },
+    "ui.relay_ended_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription expired"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅已到期"
+          }
+        }
+      }
+    },
+    "ui.relay_entry_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Want to reach your computer when you’re out? Try the free public relay or host your own."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "想在外面连回电脑？可以先试试免费的公共中转，也可以自己搭个节点。"
+          }
+        }
+      }
+    },
+    "ui.relay_free_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use a local connection on the same network. Away from home, try the free public relay, Tailscale or your own relay."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一网络可以用局域网。出门在外也能用免费的公共中转、Tailscale 或自己搭的节点。"
+          }
+        }
+      }
+    },
+    "ui.relay_free_options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explore free connections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看免费连接"
+          }
+        }
+      }
+    },
+    "ui.relay_grace_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before the grace period ends, open your Apple Account in Settings and update Payment & Shipping."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在宽限期结束前，打开「设置」中的 Apple 账户，在「付款与配送」更新付款方式。"
+          }
+        }
+      }
+    },
+    "ui.relay_help_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the Apple Account you purchased with. If you were charged but access hasn’t updated, restore purchases before trying to buy again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请用购买时的 Apple 账户恢复订阅。已扣款但权益没更新时，请先恢复购买，避免重复下单。"
+          }
+        }
+      }
+    },
+    "ui.relay_help_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Purchase help"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "购买帮助"
+          }
+        }
+      }
+    },
+    "ui.relay_hosting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Self-hosting"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自建指南"
+          }
+        }
+      }
+    },
+    "ui.relay_hosting_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’ll need a server with a public IP address and a domain name. You pay for the server and bandwidth. Mimi charges no subscription fee."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你需要一台有公网 IP 的服务器和一个域名。服务器和带宽费用由你承担，Mimi 不收订阅费。"
+          }
+        }
+      }
+    },
+    "ui.relay_hosting_guide": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read the guide on GitHub"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 GitHub 查看自建指南"
+          }
+        }
+      }
+    },
+    "ui.relay_hosting_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host your own relay"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自己搭一个中转节点"
+          }
+        }
+      }
+    },
+    "ui.relay_learn_more": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explore Mimi Relay"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "了解 Mimi 中转"
+          }
+        }
+      }
+    },
+    "ui.relay_manage_apple": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Apple subscription"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理 Apple 订阅"
+          }
+        }
+      }
+    },
+    "ui.relay_monthly": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月付"
+          }
+        }
+      }
+    },
+    "ui.relay_monthly_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Billed monthly"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月支付一次"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The App Store offer changed. Please check the price and trial eligibility again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Store 的方案有变化，请重新确认价格和试用资格。"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_computer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep your computer on, online and running Mimi"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑需保持开机、联网并运行 Mimi"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_cycle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Billing cycle"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择订阅周期"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_encryption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When a direct connection fails, we only forward encrypted data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直连不通时，我们只转发加密数据"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The public relay is free. You can also host your own. You only need a subscription if you use the relay we run."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认的公共中转免费，你也可以自己搭。\n只有用我们维护的中转节点才需要订阅。"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_limits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to %@ computers and %@ phones or tablets"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最多 %@ 台电脑、%@ 台手机或平板"
+          }
+        }
+      }
+    },
+    "ui.relay_offer_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reach your computer on the go"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出门在外，也能连上电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_paid_renewal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pay %@ today, then renews automatically at %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天支付 %@，之后按 %@ 自动续订"
+          }
+        }
+      }
+    },
+    "ui.relay_payment_restricted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In-app purchases are restricted on this device. You can still restore a subscription."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台设备已限制 App 内购买。你仍可以恢复已购订阅。"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_checked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No approval yet. You can keep using free connections while you wait."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未收到批准结果。你可以先继续使用免费连接。"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_confirm": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only return to plans if Apple has declined this request. Returning won’t cancel a pending purchase."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在确认 Apple 已拒绝这笔请求后返回方案页。返回不会取消待处理的购买。"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple is processing this request. Mimi will update your subscription once it’s approved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 还在处理这笔请求。批准后，Mimi 会自动更新订阅状态。"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_exit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Was your request declined?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求未获批准？"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_leave": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple declined my request"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已确认未获批准"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查状态"
+          }
+        }
+      }
+    },
+    "ui.relay_pending_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Apple approval"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 Apple 批准"
+          }
+        }
+      }
+    },
+    "ui.relay_plans": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View plans"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看订阅方案"
+          }
+        }
+      }
+    },
+    "ui.relay_refund": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request a refund"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "申请退款"
+          }
+        }
+      }
+    },
+    "ui.relay_region_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable in this storefront"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前商店暂不提供中转"
+          }
+        }
+      }
+    },
+    "ui.relay_restore_beta": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No active Apple subscription was found. Your existing beta access is still available."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到有效的 Apple 订阅。你仍可以使用原有的内测资格。"
+          }
+        }
+      }
+    },
+    "ui.relay_restore_no_plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No active subscription was found. Check that you’re using the Apple Account you purchased with or review your Apple subscriptions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到有效订阅。请确认使用了购买时的 Apple 账户，或在 Apple 订阅中查看状态。"
+          }
+        }
+      }
+    },
+    "ui.relay_restored_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription restored. Your connection is unchanged. Computer addresses and keys stay on the original device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复订阅。当前连接方式不变，其他设备上的电脑地址和密钥不会同步。"
+          }
+        }
+      }
+    },
+    "ui.relay_revoked_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscription revoked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅已撤销"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_again": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect. Check that the computer is online and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次没连上，请确认电脑在线后重试。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your subscription is active. Mimi tries a direct connection first and only uses the relay when needed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅已生效。启用后，设备依然优先直连，在需要时才使用 Mimi 中转。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscribed, setup incomplete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开通，电脑还没启用"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_fallback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Temporarily using a free connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前暂用免费线路"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_fallback_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your subscription is still active. Stay on the free route or reconnect to Mimi Relay."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅仍然有效。可以先继续使用免费线路，也可以重新连接 Mimi 中转。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_offline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnect to your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先连上电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_offline_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Make sure your computer is on, online and running Mimi. Reconnect using your original connection to enable the relay."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请确认电脑开机、联网并运行 Mimi。用原来的连接方式连上电脑后，即可启用中转。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_pair": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect a computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台设备上接入电脑"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_pair_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoring a subscription doesn’t copy computer addresses or keys. In Mimi on your computer, choose Pair Device and Built-in Connection, then scan the new QR code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复订阅不会同步电脑地址和连接密钥。请在电脑端打开 Mimi，选择「配对设备」和「内置连接」，再扫描新的二维码。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_preserve": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current connection kept"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保留当前连接方式"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay enabled on this computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑已启用中转"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_ready_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi will still use a direct connection when possible. Try connecting over cellular before heading out."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "能直连时，设备仍会优先直连。出门前，可以用手机流量实际试一次。"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry setup"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新启用"
+          }
+        }
+      }
+    },
+    "ui.relay_setup_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable relay on this computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为这台电脑启用中转"
+          }
+        }
+      }
+    },
+    "ui.relay_store_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn’t load plans from the App Store. Check your connection and retry, or restore an existing purchase."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从 App Store 获取商品。请检查网络后重试，已购用户可以直接恢复购买。"
+          }
+        }
+      }
+    },
+    "ui.relay_store_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t load plans right now"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法加载方案"
+          }
+        }
+      }
+    },
+    "ui.relay_subscribe_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscribe · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅 · %@"
+          }
+        }
+      }
+    },
+    "ui.relay_switch_requires_subscription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching this computer back to Mimi Relay will require an active subscription. Beta access won’t let you switch back."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换后，这台电脑需要有效订阅才能重新启用 Mimi 中转。原有内测资格无法用来切回。"
+          }
+        }
+      }
+    },
+    "ui.relay_switch_confirm": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to a free connection?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换回免费线路？"
+          }
+        }
+      }
+    },
+    "ui.relay_switch_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer will use the saved free route. The connection may drop briefly. Your subscription and device slots won’t change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑将使用已配置的免费线路，切换时可能暂时断开。订阅和已有设备名额都保留。"
+          }
+        }
+      }
+    },
+    "ui.relay_sync_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn’t sync your relay access. Check your connection and sync again. There’s no need to buy again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时没能同步中转权益。请检查网络后重新同步，无需再次购买。"
+          }
+        }
+      }
+    },
+    "ui.relay_sync_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新同步"
+          }
+        }
+      }
+    },
+    "ui.relay_sync_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Purchase confirmed, sync pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "购买已确认，等待同步"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_active": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscribed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "订阅有效"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_bound": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previously linked devices only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅限已绑定设备"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_grace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payment failed · Grace period"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扣款失败 · 宽限期内"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_legacy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内测资格"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi Relay · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi 中转 · %@"
+          }
+        }
+      }
+    },
+    "ui.relay_ticket_trial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trial ends %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试用至 %@"
+          }
+        }
+      }
+    },
+    "ui.relay_trial_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try free for %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "免费试用 %@"
+          }
+        }
+      }
+    },
+    "ui.relay_trial_renewal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free today, then renews automatically at %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天免费，试用结束后按 %@ 自动续订"
+          }
+        }
+      }
+    },
+    "ui.relay_verify_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to verify subscription"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法确认订阅"
+          }
+        }
+      }
+    },
+    "ui.relay_redemption_ended": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内测邀请码已停止兑换。已绑定的设备可以继续使用 Mimi 中转。要接入新设备，请通过 App Store 订阅。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta invite codes can no longer be redeemed. You can keep using Mimi Relay on linked devices. To connect a new device, subscribe through the App Store."
+          }
+        }
+      }
+    },
     "ui.relay_activating": {
       "localizations": {
         "en": {
@@ -34587,13 +36699,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Activate with an invitation code or subscription"
+            "value": "Optional subscription for the relay we run"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "邀请码或订阅开通，自动配置"
+            "value": "订阅后使用我们维护的中转节点"
           }
         }
       }
