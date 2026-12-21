@@ -592,6 +592,13 @@ struct AgentAPIClient {
         return response
     }
 
+    func desktopHandoff(_ input: DesktopHandoffRequest) async throws -> DesktopHandoffResponse {
+        try await request(
+            path: "/api/app-server/desktop-handoff", method: "POST",
+            body: JSONEncoder().encode(input), timeout: input.action == "status" ? 3 : 16
+        )
+    }
+
     func appServerConfig(
         timeout: TimeInterval = 20,
         preferCodex: Bool = false

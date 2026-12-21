@@ -260,6 +260,8 @@ final class SessionStore: ObservableObject {
     @Published var contextWindowUsageBySessionID: [SessionID: ContextWindowUsage] = [:]
     @Published var dismissedContextWindowNoticeSessionIDs: Set<SessionID> = []
     @Published var sessionControlStateByID: [SessionID: SessionControlState] = [:]
+    @Published var desktopRecovery: DesktopRecoveryBatch?
+    @Published var desktopHandoffInFlight: HostSessionLease?
     @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
     /// 仅记录 App Server 明确返回的单 writer 冲突。不能从 thread/list 的 idle/notLoaded
     /// 推断写权限，否则只读打开历史也会被误判为可写或被另一端占用。
@@ -430,8 +432,10 @@ final class SessionStore: ObservableObject {
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
     var idleHistoryAlignmentTask: Task<Void, Never>?
     var idleHistoryAlignmentPending = false
+    var pendingCodexTakeover: (selection: SessionSelectionLease, turnID: TurnID?)?
     var webSocketConnectionGeneration = 0 {
         didSet {
+            pendingCodexTakeover = nil
             idleHistoryAlignmentTask?.cancel()
             idleHistoryAlignmentTask = nil
             idleHistoryAlignmentPending = false
@@ -1380,15 +1384,9 @@ final class SessionStore: ObservableObject {
             return false
         }
         let item = queue[location.index]
-        let hasEarlierFreshTurnBoundary = queue[..<location.index].contains {
-            $0.requiresFreshTurn == true
-        }
-        guard item.dispatchState == .waiting,
-              item.intent.canGuideCurrentTurn,
-              item.requiresFreshTurn != true,
-              !hasEarlierFreshTurnBoundary,
+        guard queue.permitsManualSteer(item),
               pendingPermissionTurnBoundariesBySessionID[location.sessionID]?.isEmpty != false,
-              item.waitsForAcceptedTurnStart != true,
+              !hasActiveWriterConflict(sessionID: location.sessionID),
               let activeTurnID = session.activeTurnID,
               let socket = readyWebSocket(for: session)
         else {

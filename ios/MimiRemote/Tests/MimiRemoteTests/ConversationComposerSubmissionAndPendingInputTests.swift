@@ -1757,12 +1757,45 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
                 .sizeThatFits(in: CGSize(width: 358, height: 700)).height
         }
 
-        let header = ConversationMetrics.hitTarget + ConversationMetrics.composerSpacing
         let short = height(limit: 220)
-        XCTAssertGreaterThanOrEqual(short, header + 2 * ConversationMetrics.hitTarget)
-        XCTAssertLessThan(short, header + 220)
+        XCTAssertGreaterThanOrEqual(short, 2 * ConversationMetrics.hitTarget)
+        XCTAssertLessThan(short, 220)
         XCTAssertEqual(height(limit: 300), short, accuracy: 0.5, "屏幕变高不应给短详情增加留白")
-        XCTAssertEqual(height(limit: 72), header + 72, accuracy: 0.5, "键盘上方空间紧张时仅限高详情")
+        XCTAssertEqual(height(limit: 72), 72, accuracy: 0.5, "展开后不再叠简述行，键盘上方空间紧张时直接按限高收敛")
+    }
+
+    func testExpandedPhoneUsageReplacesSummaryRowWithoutDuplicatingUsageLine() throws {
+        let suite = "PhoneExpandedUsage.\(UUID().uuidString)"
+        let theme = ThemeStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let usage = CodexUsageDisplaySummary.make(
+            rateLimit: RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 88)
+        )
+        let collapsed = makeTray(
+            usage: usage,
+            usesPhoneLayout: true,
+            isGoalExpanded: false
+        )
+        .environmentObject(theme)
+        .environment(\.locale, Locale(identifier: "zh-Hans"))
+
+        let expanded = makeTray(
+            usage: usage,
+            usesPhoneLayout: true,
+            isGoalExpanded: true
+        )
+        .environmentObject(theme)
+        .environment(\.locale, Locale(identifier: "zh-Hans"))
+
+        let collapsedHeight = UIHostingController(rootView: collapsed)
+            .sizeThatFits(in: CGSize(width: 358, height: 300)).height
+        let expandedHeight = UIHostingController(rootView: expanded)
+            .sizeThatFits(in: CGSize(width: 358, height: 300)).height
+
+        XCTAssertEqual(collapsedHeight, ConversationMetrics.hitTarget, accuracy: 0.5)
+        // 若仍叠放简述行，展开总高度会超过 96pt；隐藏简述后仅保留单块详情（约 48~76pt）。
+        XCTAssertLessThan(expandedHeight, collapsedHeight + 44, "展开态应隐藏简述行，不再重复展示额度摘要")
     }
 
     func testPhoneStatusRowLeavesTheModelInTheToolbar() {
@@ -1802,8 +1835,13 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
 
         XCTAssertGreaterThan(
             expandedSize.height,
-            collapsedSize.height + 24,
-            "展开态应在摘要下方展示完整持有说明"
+            collapsedSize.height + 12,
+            "展开态应以完整持有说明取代单行简述并自然增高"
+        )
+        XCTAssertLessThan(
+            expandedSize.height,
+            collapsedSize.height + 44,
+            "展开态不应在完整持有说明上方重复叠放简述行"
         )
     }
 

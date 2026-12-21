@@ -234,6 +234,24 @@ final class AgentAPIClientRequestTests: XCTestCase {
             .init("app-server config", path: "/api/app-server/config", method: "GET") { client in
                 _ = try await client.appServerConfig()
             },
+            .init(
+                "desktop preview", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 16,
+                json: ["thread_id": "original", "action": "prepare", "confirmed": false]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original"))
+            },
+            .init(
+                "confirmed desktop quit", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 16,
+                json: ["thread_id": "original", "action": "quit", "confirmation_id": "preview", "confirmed": true]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original", confirming: "preview"))
+            },
+            .init(
+                "desktop quit status", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 3,
+                json: ["thread_id": "original", "action": "status", "confirmation_id": "preview", "confirmed": false]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original", checking: "preview"))
+            },
             .init("relay diagnostics", path: "/api/diagnostics/relay", method: "GET") { client in
                 _ = try await client.relayDiagnostics()
             },

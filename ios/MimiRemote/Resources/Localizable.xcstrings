@@ -11931,6 +11931,774 @@
         }
       }
     },
+    "ui.desktop_continue_busy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your computer is still using this session. Try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑仍在使用这个会话，稍后可重试。"
+          }
+        }
+      }
+    },
+    "ui.desktop_continue_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session changed. Check its current status."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话状态已变化，请重新查看。"
+          }
+        }
+      }
+    },
+    "ui.desktop_continue_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue the interrupted task from where you left off. Check progress and actual results first so you don’t repeat completed actions. Ask me before any step that needs confirmation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请从刚才中断的地方继续原任务。先核对已有进度和实际结果，避免重复执行已完成的操作。遇到需要确认的步骤，请先询问我。"
+          }
+        }
+      }
+    },
+    "ui.desktop_continue_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This connection doesn’t support this action. Update Mimi on your computer or keep using the original queue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接不支持这项操作。请更新电脑端的 Mimi，或继续在原会话排队。"
+          }
+        }
+      }
+    },
+    "ui.desktop_continue_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The result is unconfirmed. Check the session before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结果尚未确认，请先查看会话，避免重复操作。"
+          }
+        }
+      }
+    },
+    "ui.desktop_example_changes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review workspace changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查工作区改动"
+          }
+        }
+      }
+    },
+    "ui.desktop_example_messages": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Improve message layout"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优化消息展示"
+          }
+        }
+      }
+    },
+    "ui.desktop_example_progress": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Any updates?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "什么进度"
+          }
+        }
+      }
+    },
+    "ui.desktop_example_release": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pre-release checks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发布前检查"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_boundary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start from the last complete reply."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从最近一次完整回复继续"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_confirm": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认新开会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_creating": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening a new session…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在新开会话…"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Working directory"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作目录"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_original": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The original keeps running. Later replies won’t sync."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原会话继续运行，后续回复不会同步。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_pending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The original keeps running with its queue. Later replies won’t sync."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原会话继续运行，排队消息留在原处。后续回复不同步。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_rename_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new session is ready. Its name wasn’t saved. Rename it from the session menu."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已新开会话，标题未保存。可在会话菜单里重命名。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_share": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share original folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共用原目录"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue in Mimi"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Mimi 中继续"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_wait": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There’s no complete reply yet. Wait for the first turn to finish or queue a message in the original session."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有完整回复。请等第一轮完成后再试，或留在原会话排队。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_why": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT desktop currently limits Mimi to queuing messages. Start a new session to steer or stop tasks from your phone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受 ChatGPT 桌面端限制，消息只能排队。\n新开会话后，可在手机上引导或停止任务。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Git worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立工作树"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_worktree_created": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The worktree was created. Check the workspace for the new session before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作树已建好，但未能确认新会话。请先在工作区查看。"
+          }
+        }
+      }
+    },
+    "ui.desktop_fork_worktree_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The new worktree starts from committed code and excludes uncommitted changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新工作树从已提交的代码开始，不含未提交的改动。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_absent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check which sessions you can continue in Mimi."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查哪些中断的会话可以在 Mimi 继续。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_checking": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking sessions on your computer…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查电脑上的会话…"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_closed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT has closed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT 已退出"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_disabled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Or turn on “Allow paired devices to quit ChatGPT” in Mimi Remote Mac settings under Advanced, then check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "也可在 Mimi Remote Mac「设置 → 高级」允许已配对设备退出 ChatGPT，再重新检查。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_expired": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmation expired or ChatGPT reopened. Check again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认已过期，或 ChatGPT 已重新打开。请重新检查。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_limited": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only sessions accessible to Mimi are shown."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里只显示 Mimi 有权查看的会话。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_manual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check interrupted sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查中断的会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_manual_quit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit ChatGPT on your Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 Mac 上退出 ChatGPT"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_partial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some sessions couldn’t be checked. Only verified sessions appear in the recovery list."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分会话未能核对。只有 Mimi 能确认的会话会列入恢复清单。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_pending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT is still open"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT 尚未退出"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_question": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit ChatGPT on this Mac?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 Mac 上的 ChatGPT？"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_quit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit ChatGPT"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 ChatGPT"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_quitting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for ChatGPT to quit…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 ChatGPT 退出…"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_recheck": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check computer again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新检查电脑状态"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_reconnect": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnect to this session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新连接当前会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_running_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions that may be running · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现 %@ 个可能正在运行的会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_scanning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking for interrupted sessions…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查中断的会话…"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take over the original session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回原会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No quit confirmation was received. Check whether ChatGPT has closed on your Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未收到退出结果。请先在 Mac 上确认 ChatGPT 是否已退出。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote quit is unavailable. After quitting, check for interrupted sessions here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接不支持远程退出。退出后，回到这里检查中断的会话。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_verify": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check ChatGPT on your Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请确认 Mac 上的 ChatGPT 状态"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_waiting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Respond to any prompts on your Mac, then check again. Mimi won’t force quit ChatGPT."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在 Mac 上处理保存或退出提示，再回来检查。Mimi 不会强制退出。"
+          }
+        }
+      }
+    },
+    "ui.desktop_handoff_warning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All ChatGPT windows will close. Other running tasks may be interrupted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有 ChatGPT 窗口都会关闭，其他任务也可能中断。"
+          }
+        }
+      }
+    },
+    "ui.desktop_legacy_continue": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · Continue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · 续聊"
+          }
+        }
+      }
+    },
+    "ui.desktop_legacy_copy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · 副本"
+          }
+        }
+      }
+    },
     "ui.desktop_queue_access_unknown": {
       "localizations": {
         "en": {
@@ -11943,6 +12711,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "权限以电脑为准"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_blocked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can type again once your computer starts processing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑开始处理后可继续输入"
           }
         }
       }
@@ -12070,7 +12854,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已排队，等待电脑执行"
+            "value": "已排队，等待电脑处理"
           }
         }
       }
@@ -12080,13 +12864,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Message Codex on your computer"
+            "value": "Send to computer (text only)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "继续对话，仅支持文字"
+            "value": "发到电脑（仅支持文字）"
           }
         }
       }
@@ -12247,6 +13031,598 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区可写"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_all": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select all"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全选"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_attention": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions to check · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个会话需核对"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_check": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check interrupted tasks again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再次检查中断任务"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_confirm_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue selected (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续所选会话（%@）"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_continue": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue original task first"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先继续原任务"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ of %@ selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %@ / %@"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No sessions ready to resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时没有可接回的会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t reconnect. Try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能接回，请重试。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_finished": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Completed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_goal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continues the active goal"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将继续当前目标"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_info": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newly interrupted sessions are selected by default. They’ll keep their original permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认选中刚中断的会话，继续时沿用原权限。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_later": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not now"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不继续"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_manual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose which sessions to continue with their current permissions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择要继续的会话，原会话权限保持不变。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_mixed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resumed %@ · Check %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已接回 %@ 个，%@ 个需核对"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_mode": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How to resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复方式"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_none": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect all"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消全选"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_previous": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interrupted earlier. Select to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前已中断，请确认是否继续。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_progress": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resuming %@ of %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在接回第 %@ 个，共 %@ 个"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_queue": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start queued message first"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先处理排队消息"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_queue_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting the queued message skips the separate continuation request."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先处理排队消息时，不会另外发送续做指令。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_reopen": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review interrupted sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看待恢复会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_results": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can still select the remaining sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可继续选择下方其余会话。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_resumed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions resumed · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已接回 %@ 个会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_resuming": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resuming sessions…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在接回会话…"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_retry_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry selected (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试所选会话（%@）"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_selection": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ of %@ selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %@ 项，共 %@ 项"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_shared": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some sessions may edit the same files at the same time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些会话可能同时修改同一目录的文件。"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_started": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resumed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已继续运行"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_starting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnecting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在接回…"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_tasks_finished": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected tasks have finished"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选任务已完成"
+          }
+        }
+      }
+    },
+    "ui.desktop_recovery_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose sessions to resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择要继续的会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_steer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引导"
+          }
+        }
+      }
+    },
+    "ui.desktop_step_compact": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ / %@ · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ / %@ · %@"
+          }
+        }
+      }
+    },
+    "ui.desktop_step_computer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查电脑"
+          }
+        }
+      }
+    },
+    "ui.desktop_step_current": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Step %@ of %@ · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %@ 步，共 %@ 步 · %@"
+          }
+        }
+      }
+    },
+    "ui.desktop_step_result": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Results"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回结果"
+          }
+        }
+      }
+    },
+    "ui.desktop_step_selection": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择会话"
           }
         }
       }
@@ -46450,13 +47826,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This session is running in another client. Mimi Remote is currently observing only. Take over on this device to send messages or respond to approvals."
+            "value": "This task is running. Take over on this device to send messages or respond to approvals in the same session."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这个会话正在其他客户端运行，Mimi Remote 当前仅观察。在此设备上接管后才能发送消息或处理审批。"
+            "value": "任务正在运行。在此设备上接管后，就能在原会话发送消息或处理审批。"
           }
         }
       }

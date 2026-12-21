@@ -415,6 +415,56 @@ struct SessionOriginBadge: View {
     }
 }
 
+/// 等待回复/确认的轻量圆环问号图标：右上角开口嵌入暖琥珀提示点，与右轨时间戳同宽对齐。
+struct SessionAwaitingReplyIcon: View {
+    let size: CGFloat
+    let strokeColor: Color
+    let dotColor: Color
+
+    var body: some View {
+        let ringLineWidth = max(1.2, size * 0.082)
+        let dotDiameter = max(4.5, size * 0.285)
+        let radius = (size - ringLineWidth) / 2
+        // SwiftUI 坐标系 y 轴向下：-42° 落在右上角，与 [-70°, -14°] 的圆弧缺口居中对齐。
+        let dotAngle = Angle.degrees(-42)
+        let dotRadius = radius * 1.04
+
+        ZStack {
+            Canvas { context, canvasSize in
+                let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+                var arc = Path()
+                arc.addArc(
+                    center: center,
+                    radius: radius,
+                    startAngle: .degrees(-14),
+                    endAngle: .degrees(290),
+                    clockwise: false
+                )
+                context.stroke(
+                    arc,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: ringLineWidth, lineCap: .round)
+                )
+            }
+
+            Image(systemName: "questionmark")
+                .font(.system(size: size * 0.50, weight: .medium))
+                .foregroundStyle(strokeColor)
+
+            Circle()
+                .fill(dotColor)
+                .frame(width: dotDiameter, height: dotDiameter)
+                .offset(
+                    x: cos(dotAngle.radians) * dotRadius,
+                    y: sin(dotAngle.radians) * dotRadius
+                )
+        }
+        .frame(width: size, height: size)
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
+}
+
 /// 置顶属于用户主动设置的稳定状态，用品牌紫实底与白色钉子提升扫读辨识度。
 /// 组件统一服务规划 Tab、工作区最近规划和侧栏，避免三个入口各自使用不同强调方式。
 struct SessionPinnedBadge: View {
@@ -548,7 +598,8 @@ struct SessionIndexRow: View {
     @ScaledMetric(relativeTo: .footnote) private var metadataPointSize = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var timestampPointSize: CGFloat = 13
     @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 10
-    @ScaledMetric(relativeTo: .subheadline) private var computerIconPointSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .caption) private var compactStatusPillFontSize: CGFloat = 11
+    @ScaledMetric(relativeTo: .footnote) private var computerIconPointSize: CGFloat = 12.5
 
     let session: AgentSession
     let foregroundActivity: SessionForegroundActivity?
@@ -733,13 +784,109 @@ struct SessionIndexRow: View {
         return .statusText
     }
 
+    private var usesCompactStatusPill: Bool {
+        leadingSlot == .geometricGlyph && !dynamicTypeSize.isAccessibilitySize
+    }
+
+    private var suppressesObservingEyeIcon: Bool {
+        usesCompactStatusPill && titleMetadata == .statusText
+    }
+
+    private var showsObservingEyeIcon: Bool {
+        isObserving && !suppressesObservingEyeIcon
+    }
+
+    private var highlightsUnreadTitle: Bool {
+        leadingSlot == .geometricGlyph
+            && isUnread
+            && !isSelected
+            && SessionGeometricGlyphResolver.visualState(
+                for: session,
+                foregroundActivity: foregroundActivity
+            ) == .normal
+    }
+
+    static func showsGeometricStatusPip(for status: AgentSessionDisplayStatus) -> Bool {
+        status.tone == .danger
+    }
+
+    struct CompactStatusPillSpec: Equatable {
+        enum LeadingVisual: Equatable {
+            case systemImage(String)
+            case activeDot
+            case none
+        }
+
+        enum Tone: Equatable {
+            case computerRunningIcon
+            case localRunning
+            case awaitingReplyIcon
+            case danger
+            case neutral
+        }
+
+        let leading: LeadingVisual
+        let title: String
+        let accessibilityLabel: String
+        let tone: Tone
+    }
+
+    static func compactStatusPillSpec(
+        for session: AgentSession,
+        status: AgentSessionDisplayStatus
+    ) -> CompactStatusPillSpec {
+        switch status.tone {
+        case .active:
+            if status.systemImage == "desktopcomputer" {
+                return CompactStatusPillSpec(
+                    leading: .systemImage("desktopcomputer"),
+                    title: "",
+                    accessibilityLabel: status.title,
+                    tone: .computerRunningIcon
+                )
+            }
+            return CompactStatusPillSpec(
+                leading: .activeDot,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .localRunning
+            )
+        case .warning:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: "",
+                accessibilityLabel: status.title,
+                tone: .awaitingReplyIcon
+            )
+        case .danger:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .danger
+            )
+        case .complete, .neutral:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .neutral
+            )
+        }
+    }
+
     @ViewBuilder
     private func titleBlock(tokens: ThemeTokens) -> some View {
         let hasBadge = session.cwdMissing == true
         let metadata = titleMetadata
+        let keepsStatusPillInline = usesCompactStatusPill && metadata == .statusText
         let canMoveMetadata = isSessionLibrary && (
-            metadata == .statusText || isArchived || reminder != nil || isObserving ||
-                (showsWorkspacePin && isPinned) || (metadata == .timestamp && dynamicTypeSize.isAccessibilitySize)
+            (!keepsStatusPillInline && metadata == .statusText)
+                || isArchived
+                || reminder != nil
+                || showsObservingEyeIcon
+                || (showsWorkspacePin && isPinned)
+                || (metadata == .timestamp && dynamicTypeSize.isAccessibilitySize)
         )
         if hasBadge || canMoveMetadata {
             // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
@@ -768,17 +915,26 @@ struct SessionIndexRow: View {
         showsCwdMissingBadge: Bool,
         showsMetadata: Bool = true
     ) -> some View {
-        let alignment: VerticalAlignment = metadata == .computerIcon
+        let centersTrailingControls = metadata == .computerIcon || (usesCompactStatusPill && metadata == .statusText)
+        let alignment: VerticalAlignment = centersTrailingControls
             ? VerticalAlignment(TitleCenter.self)
             : (dynamicTypeSize.isAccessibilitySize ? .top : .firstTextBaseline)
+        let titleWeight: Font.Weight = if isSelected {
+            isSessionLibrary ? .medium : .semibold
+        } else if highlightsUnreadTitle {
+            .medium
+        } else {
+            .regular
+        }
+        let titleColor = (isSelected || highlightsUnreadTitle) ? tokens.primaryText : tokens.listTitleText
         return HStack(alignment: alignment, spacing: 7) {
             if isPinned && !isSessionLibrary {
                 SessionPinnedBadge(compact: true)
             }
 
             Text(visibleTitle)
-                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? (isSessionLibrary ? .medium : .semibold) : .regular))
-                .foregroundStyle(isSelected ? tokens.primaryText : tokens.listTitleText)
+                .font(themeStore.uiFont(size: titlePointSize, weight: titleWeight))
+                .foregroundStyle(titleColor)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
@@ -818,11 +974,11 @@ struct SessionIndexRow: View {
             // 即使置顶、提醒等标记换行，电脑图标也始终留在标题首行末尾。
             if metadata == .computerIcon {
                 let status = self.status
-                Image(systemName: status.systemImage)
-                    .font(themeStore.uiFont(size: computerIconPointSize))
-                    .foregroundStyle(tokens.conversationSecondaryText)
-                    .fixedSize()
-                    .accessibilityLabel(status.title)
+                computerStatusIcon(
+                    systemImage: status.systemImage,
+                    tint: tokens.conversationSecondaryText.opacity(0.82),
+                    accessibilityLabel: status.title
+                )
             }
         }
     }
@@ -1054,26 +1210,27 @@ struct SessionIndexRow: View {
                 sessionID: session.id,
                 state: glyphState,
                 size: glyphSize,
-                showsStatusPip: glyphState != .normal,
+                showsStatusPip: Self.showsGeometricStatusPip(for: status),
                 pipCutoutColor: tokens.workbenchCanvasBackground
             )
-            .overlay(alignment: .top) {
+            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
+            // 未读点落在图标左侧留白轨内，与标题同一水平中轴，避免垂挂在图标正下方打歪节奏。
+            .overlay(alignment: .leading) {
                 if isUnread && glyphState == .normal {
-                    unreadIndicator(tokens: tokens)
-                        .offset(y: glyphSize + 3)
+                    unreadIndicator(tokens: tokens, size: 5.5)
+                        .offset(x: density == .table ? -10 : -9)
                 }
             }
-            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
         case .none:
             // 不占位：HStack 不会为空视图留间距，标题从行内边距处开始。
             EmptyView()
         }
     }
 
-    private func unreadIndicator(tokens: ThemeTokens) -> some View {
+    private func unreadIndicator(tokens: ThemeTokens, size: CGFloat = 6) -> some View {
         Circle()
             .fill(tokens.sessionUnreadAccent)
-            .frame(width: 6, height: 6)
+            .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 
@@ -1097,7 +1254,7 @@ struct SessionIndexRow: View {
                 .foregroundStyle(tokens.warning)
                 .accessibilityLabel(L10n.text("ui.reminder"))
         }
-        if isObserving {
+        if showsObservingEyeIcon {
             Image(systemName: "eye")
                 .font(themeStore.uiFont(size: statusIconPointSize, weight: .semibold))
                 .foregroundStyle(tokens.conversationTertiaryText)
@@ -1127,15 +1284,127 @@ struct SessionIndexRow: View {
     private func animatedStatusLabel(tokens: ThemeTokens) -> some View {
         ZStack(alignment: .trailing) {
             if shouldShowStatusLabel(status) {
-                statusLabel(tokens: tokens)
-                    .id(status)
-                    .transition(.opacity)
+                if usesCompactStatusPill {
+                    compactStatusPill(tokens: tokens)
+                        .id(status)
+                        .transition(.opacity)
+                } else {
+                    statusLabel(tokens: tokens)
+                        .id(status)
+                        .transition(.opacity)
+                }
             }
         }
         .animation(
             MimiMotion.stateTransition.animation(reduceMotion: reduceMotion),
             value: status
         )
+    }
+
+    private func computerStatusIcon(
+        systemImage: String,
+        tint: Color,
+        accessibilityLabel: String
+    ) -> some View {
+        let iconSize = density == .table ? computerIconPointSize + 0.5 : computerIconPointSize
+        return Image(systemName: systemImage)
+            .font(themeStore.uiFont(size: iconSize, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(minWidth: 18, alignment: .trailing)
+            .fixedSize()
+            .layoutPriority(3)
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    @ViewBuilder
+    private func compactStatusPill(tokens: ThemeTokens) -> some View {
+        let spec = Self.compactStatusPillSpec(for: session, status: status)
+        switch spec.tone {
+        case .computerRunningIcon:
+            let runningColor = SessionGeometricGlyphResolver.strokeColor(
+                paletteIndex: 0,
+                state: .running,
+                colorScheme: colorScheme
+            )
+            computerStatusIcon(
+                systemImage: "desktopcomputer",
+                tint: runningColor,
+                accessibilityLabel: spec.accessibilityLabel
+            )
+        case .awaitingReplyIcon:
+            SessionAwaitingReplyIcon(
+                size: density == .table ? 19 : 18,
+                strokeColor: tokens.conversationSecondaryText,
+                dotColor: tokens.warning
+            )
+            .layoutPriority(3)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(spec.accessibilityLabel)
+        case .localRunning, .danger, .neutral:
+            compactStatusCapsule(spec: spec, tokens: tokens)
+        }
+    }
+
+    private func compactStatusCapsule(spec: CompactStatusPillSpec, tokens: ThemeTokens) -> some View {
+        let isDark = colorScheme == .dark
+        let runningColor = SessionGeometricGlyphResolver.strokeColor(
+            paletteIndex: 0,
+            state: .running,
+            colorScheme: colorScheme
+        )
+        let foreground: Color
+        let fill: Color
+        let border: Color
+        switch spec.tone {
+        case .localRunning:
+            foreground = tokens.conversationSecondaryText
+            fill = tokens.elevatedSurface.opacity(isDark ? 0.72 : 0.84)
+            border = tokens.border.opacity(0.60)
+        case .danger:
+            let dangerColor = Self.statusColor(for: status, tokens: tokens)
+            foreground = dangerColor
+            fill = dangerColor.opacity(isDark ? 0.14 : 0.10)
+            border = dangerColor.opacity(isDark ? 0.28 : 0.22)
+        case .computerRunningIcon, .awaitingReplyIcon, .neutral:
+            foreground = tokens.conversationSecondaryText
+            fill = tokens.elevatedSurface.opacity(isDark ? 0.64 : 0.78)
+            border = tokens.border.opacity(0.54)
+        }
+
+        return HStack(spacing: 4) {
+            switch spec.leading {
+            case .systemImage(let name):
+                Image(systemName: name)
+                    .font(themeStore.uiFont(size: compactStatusPillFontSize - 0.5, weight: .medium))
+                    .accessibilityHidden(true)
+            case .activeDot:
+                Circle()
+                    .fill(runningColor)
+                    .frame(width: 5.5, height: 5.5)
+                    .accessibilityHidden(true)
+            case .none:
+                EmptyView()
+            }
+
+            Text(spec.title)
+                .font(themeStore.uiFont(
+                    size: compactStatusPillFontSize,
+                    weight: spec.tone == .danger ? .semibold : .medium
+                ))
+                .lineLimit(1)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(fill, in: Capsule())
+        .overlay {
+            Capsule()
+                .stroke(border, lineWidth: 0.5)
+        }
+        .fixedSize()
+        .layoutPriority(3)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spec.accessibilityLabel)
     }
 
     /// 状态只出文案，不再自带图标或 spinner——前导槽已经画了同一件事的字形，

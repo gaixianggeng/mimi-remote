@@ -11,6 +11,7 @@ extension EnvironmentValues {
 
 struct ConversationView: View {
     @Environment(\.taskNotificationOffer) private var taskNotificationOffer
+    @State private var desktopSheet: DesktopConversationSheet?
     @State private var notificationOfferSession: SessionID?
     @AppStorage("messageNotifications.offerShown.v1") private var notificationOfferShown = false
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -140,15 +141,28 @@ struct ConversationView: View {
                 HStack {
                     Spacer(minLength: 0)
                     Group {
-                        if let lease = sessionStore.selectedWriterConflictLease {
-                            DesktopQueueContainer(lease: lease)
-                                .id(lease)
+                        if let batch = sessionStore.selectedDesktopRecovery, let id = sessionStore.selectedSessionID,
+                           sessionStore.awaitingDesktopRecovery(id) {
+                            recoveryButton(batch).controlSize(.large)
+                        } else if let lease = sessionStore.selectedWriterConflictLease {
+                            DesktopQueueContainer(lease: lease) { action in
+                                desktopSheet = DesktopConversationSheet(action: action, lease: lease)
+                            }
+                            .id(lease)
                         } else {
-                            ComposerView(
+                            let composer = ComposerView(
                                 availableWidth: composerWidth,
                                 initialGoalStatusExpanded: initialGoalStatusExpanded
                             )
                             .environment(\.phoneConversationAvailableHeight, phoneAvailableDetailHeight)
+                            if let batch = sessionStore.selectedDesktopRecovery {
+                                VStack(spacing: 4) {
+                                    recoveryButton(batch)
+                                    composer
+                                }
+                            } else {
+                                composer
+                            }
                         }
                     }
                         // 确定宽度阻止固定尺寸的工具按钮反向撑大输入卡和上方目标栏。
@@ -168,6 +182,10 @@ struct ConversationView: View {
                 LocalDraftAppStoreObserver(appStore: sessionStore.appStore) { snapshot in
                     hostConnectionSnapshot = snapshot
                 }
+            }
+            .sheet(item: $desktopSheet) { sheet in
+                DesktopContinuationSheet(presentation: sheet)
+                    .environmentObject(sessionStore)
             }
             .task(id: draftCheckRequest) {
                 await checkDraftRuntimeAvailability(draftCheckRequest)
@@ -207,6 +225,16 @@ struct ConversationView: View {
         // iPad 上切换会话后 SwiftUI 有时残留上一次的键盘高度，也可能只避开快捷栏。
         // 电脑执行输入框用当前窗口的停靠键盘范围避让，列表与回到底部按钮共享同一底边。
         .ignoresSafeArea(.keyboard, edges: usesDesktopKeyboardInset ? .bottom : [])
+    }
+
+    private func recoveryButton(_ batch: DesktopRecoveryBatch) -> some View {
+        Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
+            desktopSheet = DesktopConversationSheet(action: .recovery, lease: batch.source)
+        }
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.bordered)
+        .tint(themeStore.tokens(for: colorScheme).accentText)
+        .accessibilityIdentifier("desktopRecovery.reopen")
     }
 
     private var usesDesktopKeyboardInset: Bool {

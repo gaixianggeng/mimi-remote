@@ -14,14 +14,70 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     settings: DesktopQueueSettings(model: "gpt-6", access: .fullAccess, reasoningEffort: .medium)
                 ),
                 modelOptions: [CodexAppServerModelOption(id: "gpt-6", title: "GPT-6", runtimeProvider: "codex")],
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
             DesktopQueueComposer(
                 state: DesktopQueueState(
                     available: true, settings: DesktopQueueSettings(model: "gpt-6.3-astra", access: .workspaceWrite)
                 ),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testPhoneDesktopModeDark() async throws {
+        let settings = DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .medium)
+        let image = try await render(width: 390, scheme: .dark) {
+            DesktopQueueComposer(
+                state: DesktopQueueState(available: true, settings: settings),
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
+            )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testQueuedMessageOnPhoneDark() async throws {
+        let message = ConversationMessage(
+            clientMessageID: "queued", role: .user, content: "什么进度",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000), sendStatus: .sent, userDelivery: .desktopQueued
+        )
+        let queued = DesktopQueueState(
+            available: true, pendingText: message.content, pendingID: "queued", delivery: .queued
+        )
+        let showsStatus = queued.statusBubbleID(in: [message]) == message.id
+        let image = try await render(width: 390, scheme: .dark) {
+            MessageRow(
+                message: message, themeVersion: 0,
+                layout: ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact),
+                showsActiveDeliveryStatus: showsStatus, showsCrossSessionOrigin: false,
+                skills: [], retry: { _ in }, stop: {}, previewFile: { URL(fileURLWithPath: $0) }
+            )
+            .environment(\.conversationRepeatedTimestamp, true)
+            DesktopQueueComposer(
+                state: queued, showsStatusInBubble: showsStatus,
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
+            )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testLargeTextAndLongDraft() async throws {
+        let image = try await render(width: 320, scheme: .dark) {
+            DesktopQueueComposer(
+                state: DesktopQueueState(
+                    available: true, text: "检查提交，整理今天的进展并列出尚未完成的工作。",
+                    settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .sandboxDisabled, reasoningEffort: .medium)
+                ),
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
+            )
+            .dynamicTypeSize(.accessibility1)
+            .environment(\.phoneConversationKeyboardVisible, true)
         }
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
@@ -33,15 +89,18 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 state: DesktopQueueState(
                     available: true, text: text, settings: DesktopQueueSettings(model: "GPT-6", access: .fullAccess)
                 ),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
             DesktopQueueComposer(
                 state: DesktopQueueState(available: true, pendingText: text, pendingID: "sending"),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
             DesktopQueueComposer(
                 state: DesktopQueueState(available: true, pendingText: text, pendingID: "queued", delivery: .queued),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
         }
         assertSnapshot(of: image, as: .image(precision: 0.98))
@@ -54,31 +113,174 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 state: DesktopQueueState(
                     available: true, text: text, settings: DesktopQueueSettings(model: "gpt-6.3-astra", access: nil)
                 ),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
             DesktopQueueComposer(
                 state: DesktopQueueState(available: true, text: text, delivery: .rejected),
-                onEdit: { _ in }, onSend: {}, onCheck: {}
+                onEdit: { _ in }, onSend: {}, onCheck: {},
+                present: { _ in }
             )
             DesktopQueueComposer(
                 state: DesktopQueueState(available: true, pendingText: text, pendingID: "pending", delivery: .unconfirmed),
                 onEdit: { _ in }, onSend: {}, onCheck: {},
-                recovery: (L10n.text("ui.desktop_queue_dismiss"), {})
+                recovery: (L10n.text("ui.desktop_queue_dismiss"), {}),
+                present: { _ in }
             )
         }
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
 
+    func testForkAndManualSteerOnPhone() async throws {
+        let image = try await render(width: 390, scheme: .dark) {
+            DesktopForkContent(title: .constant("mimi · 发布前检查"), separateWorktree: .constant(false), hasPending: true)
+            HStack {
+                Text("什么进度")
+                Spacer()
+                QueuedTurnSteerButton {}
+            }
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    private func recoveryBatch(for lease: HostSessionLease, selected: Int) -> DesktopRecoveryBatch {
+        let candidates = ["发布前检查", "检查工作区改动", "优化消息展示"].enumerated().map { index, title in
+            let id = index == 0 ? "source" : "other-\(index)"
+            let session = makeSession(id: id, projectID: "Mobile", title: title, status: "history", source: "codex")
+            return DesktopCandidate(session: session, snapshot: DesktopTurnSnapshot(
+                sessionID: id, cwd: session.dir, turnID: "turn", interruptedAt: Date(timeIntervalSince1970: 2),
+                goal: index == 1 ? .active : nil,
+                firstQueued: index == 0 ? .init(id: "queued", clientID: "input", preview: "什么进度") : nil,
+                supportsQueueStart: true
+            ))
+        }
+        let rows = candidates.enumerated().map { index, candidate in
+            DesktopRecoveryBatch.Row(candidate: candidate, newlyInterrupted: true, selected: index < selected)
+        }
+        return DesktopRecoveryBatch(source: lease, rows: rows, partial: false)
+    }
+
+    func testExitPreviewAndRecoveryOnPhone() async throws {
+        let lease = HostSessionLease(
+            hostScope: HostScope(profileID: "test", installationID: "test", generation: 1), sessionID: "source"
+        )
+        let batch = recoveryBatch(for: lease, selected: 2)
+        let image = try await render(width: 390, scheme: .light) {
+            DesktopHandoffSteps(current: .computer, tokens: ThemeStore.tokens(colorScheme: .light))
+            DesktopQuitContent(plan: DesktopHandoffPlan(
+                lease: lease, candidates: [], partial: false,
+                response: DesktopHandoffResponse(state: "ready", confirmationID: "preview")
+            ))
+            Divider()
+            DesktopHandoffSteps(current: .selection, tokens: ThemeStore.tokens(colorScheme: .light))
+            DesktopRecoveryContent(batch: batch, onToggle: { _ in }, onSelectAll: { _ in }, onChangeAction: { _, _ in })
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testForkSheetOnPhoneDark() async throws {
+        let image = try await renderSheet(.fork, width: 390, height: 510)
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testRecoverySheetOnPhoneDark() async throws {
+        let image = try await renderSheet(.recovery, width: 390, height: 660)
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testRecoveryDoneOnPhoneLight() async throws {
+        let image = try await renderSheet(
+            .recovery, width: 390, height: 458, scheme: .light, states: [.started, .started, .started]
+        )
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testRecoveryResultsWithRetryOnPad() async throws {
+        let image = try await renderSheet(
+            .recovery, width: 540, height: 704, preset: .meadow, states: [.started, .unknown, .failed]
+        )
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testRecoveryResultDistinguishesUnconfirmedAndSkippedSessions() {
+        let lease = HostSessionLease(
+            hostScope: HostScope(profileID: "test", installationID: "test", generation: 1), sessionID: "source"
+        )
+        var batch = recoveryBatch(for: lease, selected: 2)
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .choosing)
+        batch.rows[0].state = .starting
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .resuming)
+        batch.rows[0].state = .started
+        batch.progress = .init(current: 2, total: 2)
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .resuming)
+        batch.progress = nil
+        batch.rows[1].state = .finished
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .resumed(1))
+        for state in [DesktopRecoveryBatch.Row.State.changed, .unknown, .busy, .failed] {
+            batch.rows[1].state = state
+            XCTAssertEqual(DesktopRecoveryPhase(batch), .attention(resumed: 1, review: 1))
+        }
+        batch.rows[0].state = .finished
+        batch.rows[1].state = .finished
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .finished)
+        batch.rows = []
+        XCTAssertEqual(DesktopRecoveryPhase(batch), .empty)
+    }
+
+    func testRecoveryAtAccessibilitySizeOnSmallPhone() async throws {
+        let image = try await render(width: 320, scheme: .light) {
+            let lease = HostSessionLease(
+                hostScope: HostScope(profileID: "test", installationID: "test", generation: 1), sessionID: "source"
+            )
+            VStack(alignment: .leading, spacing: 18) {
+                DesktopHandoffSteps(current: .selection, tokens: ThemeStore.tokens(colorScheme: .light))
+                DesktopRecoveryContent(
+                    batch: recoveryBatch(for: lease, selected: 3),
+                    onToggle: { _ in }, onSelectAll: { _ in }, onChangeAction: { _, _ in }
+                )
+            }
+            .dynamicTypeSize(.accessibility1)
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    private func renderSheet(
+        _ action: DesktopConversationSheet.Action, width: CGFloat, height: CGFloat,
+        scheme: ColorScheme = .dark, preset: ThemePreset = .codex, states: [DesktopRecoveryBatch.Row.State] = []
+    ) async throws -> UIImage {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { throw MockError.unimplemented }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "source")
+        var batch = recoveryBatch(for: lease, selected: 3)
+        for (index, state) in states.enumerated() { batch.rows[index].state = state }
+        store.sessions = batch.rows.map(\.candidate.session)
+        store.selectedSessionID = lease.sessionID
+        store.desktopQueues[lease] = DesktopQueueState(
+            available: true, pendingText: "什么进度", pendingID: "queued", delivery: .queued
+        )
+        if action == .recovery { store.desktopRecovery = batch }
+        return try await render(width: width, scheme: scheme, padding: 0, preset: preset) {
+            DesktopContinuationSheet(presentation: .init(action: action, lease: lease))
+                .environmentObject(store)
+                .environment(\.horizontalSizeClass, width > 500 ? .regular : .compact)
+                .frame(width: width, height: height)
+        }
+    }
+
     private func render<Content: View>(
-        width: CGFloat, scheme: ColorScheme, @ViewBuilder content: () -> Content
+        width: CGFloat, scheme: ColorScheme, padding: CGFloat = 16, preset: ThemePreset = .codex,
+        @ViewBuilder content: () -> Content
     ) async throws -> UIImage {
         let suite = "DesktopQueueSnapshotTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         let theme = ThemeStore(defaults: defaults)
+        theme.preset = preset
         theme.mode = scheme == .light ? .light : .dark
         let view = VStack(spacing: 16, content: content)
-            .padding(16)
+            .padding(padding)
             .frame(width: width)
             .background(theme.tokens(for: scheme).conversationCanvasBackground)
             .environmentObject(theme)

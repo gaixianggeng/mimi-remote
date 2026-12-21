@@ -108,7 +108,11 @@ struct ConversationTimelineView: View {
         let tailStatus: ConversationLiveStatusRow.Content?
         let incomingIdentity: ConversationTimelineSnapshotIdentity
         if isDetailActive {
-            let activeUserDeliveryMessageID = Self.activeUserDeliveryMessageID(in: source.messages)
+            let desktopQueue = sessionStore.selectedWriterConflictLease.flatMap { lease in
+                lease.sessionID == displayedSessionID ? sessionStore.desktopQueues[lease] : nil
+            }
+            let activeUserDeliveryMessageID = desktopQueue?.statusBubbleID(in: source.messages)
+                ?? Self.activeUserDeliveryMessageID(in: source.messages)
             let crossSessionOriginMessageID = Self.crossSessionOriginMessageID(
                 session: displayedSession,
                 messages: source.messages
@@ -624,6 +628,7 @@ struct ConversationTimelineView: View {
             }
             if message.role == .user,
                message.kind == .message,
+               message.userDelivery != .desktopQueued,
                message.sendStatus == .sending || message.sendStatus == .sent || message.sendStatus == .failed {
                 return message.id
             }
