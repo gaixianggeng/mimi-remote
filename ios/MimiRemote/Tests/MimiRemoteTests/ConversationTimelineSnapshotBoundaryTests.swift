@@ -704,6 +704,146 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         }
     }
 
+    func testUserMessageFooterPresentationUnifiesDeliveryStatusAndTimestamp() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func makeMessage(
+            sendStatus: MessageSendStatus,
+            userDelivery: UserMessageDelivery? = nil,
+            isFallback: Bool = false
+        ) -> ConversationMessage {
+            ConversationMessage(
+                role: .user,
+                content: "测试消息",
+                createdAt: time,
+                sendStatus: sendStatus,
+                userDelivery: userDelivery,
+                isTimestampFallback: isFallback
+            )
+        }
+
+        // 常规已确认消息只保留时间，不叠加额外状态；估算时间仍保留无障碍估算语义。
+        let confirmedFallback = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .confirmed, isFallback: true),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: true
+        )
+        XCTAssertNil(confirmedFallback.statusText)
+        XCTAssertFalse(confirmedFallback.isFailure)
+        XCTAssertNotNil(confirmedFallback.timestampText)
+        XCTAssertTrue(confirmedFallback.isTimestampFallback)
+        XCTAssertEqual(
+            confirmedFallback.timestampAccessibilityLabel,
+            L10n.format("ui.message_time_full_estimate_value", confirmedFallback.timestampText ?? "")
+        )
+
+        // 同分钟折叠且无状态时不渲染空脚标。
+        let hidden = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .confirmed),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: false
+        )
+        XCTAssertTrue(hidden.isEmpty)
+
+        // 活跃已送达与电脑排队统一使用简短状态词，并可在折叠时间时仅显示状态词。
+        let activeSent = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: true
+        )
+        XCTAssertEqual(activeSent.statusText, L10n.text("ui.message_status_sent"))
+        XCTAssertNotNil(activeSent.timestampText)
+
+        let inactiveSent = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: true
+        )
+        XCTAssertNil(inactiveSent.statusText)
+
+        let desktopQueued = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent, userDelivery: .desktopQueued),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: false
+        )
+        XCTAssertEqual(desktopQueued.statusText, L10n.text("ui.message_status_desktop_queued"))
+        XCTAssertNil(desktopQueued.timestampText)
+
+        // 发送中与排队态收口为简短一致的动词/状态短语。
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.sending")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending, userDelivery: .desktopQueued),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.sending")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending, userDelivery: .guided),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_steering")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .local, userDelivery: .queued),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_queued")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .local),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.to_be_sent")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .confirmed, userDelivery: .injected),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_steered")
+        )
+
+        // 待确认在普通模式显示简短状态，在桌面排队模式交由输入区处理；失败态标红。
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .uncertain),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_unconfirmed")
+        )
+        XCTAssertNil(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .uncertain, userDelivery: .desktopQueued),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText
+        )
+        let failed = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .failed),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: true
+        )
+        XCTAssertEqual(failed.statusText, L10n.text("ui.sending_failed"))
+        XCTAssertTrue(failed.isFailure)
+    }
+
     private static func history(
         id: String,
         content: String,

@@ -1688,6 +1688,56 @@ final class ConversationTimelineRebasePerformanceTests: XCTestCase {
         XCTAssertFalse(result.hadOrderingCycle)
     }
 
+    func testRebasePrefersCanonicalItemOverLeadingSummaryDuplicateInSameSnapshot() {
+        let turnID = "turn-summary-and-canonical"
+        let userSummary = ConversationMessage(
+            stableID: "appserver:\(turnID):u1", turnID: turnID, itemID: "u1",
+            role: .user, content: "检查状态", createdAt: Date(timeIntervalSince1970: 10),
+            sendStatus: .confirmed, isTimestampFallback: true
+        )
+        let finalSummary = ConversationMessage(
+            stableID: "appserver:\(turnID):f1", turnID: turnID, itemID: "f1",
+            role: .assistant, kind: .message, content: "最终结论", createdAt: Date(timeIntervalSince1970: 40),
+            sendStatus: .confirmed, isTimestampFallback: false
+        )
+        let userCanonical = ConversationMessage(
+            id: userSummary.id, stableID: "appserver:\(turnID):u1", turnID: turnID, itemID: "u1",
+            role: .user, content: "检查状态", createdAt: Date(timeIntervalSince1970: 10),
+            sendStatus: .confirmed, timelineOrdinal: 0, isTimestampFallback: false
+        )
+        let commentary1 = ConversationMessage(
+            stableID: "appserver:\(turnID):c1", turnID: turnID, itemID: "c1",
+            role: .assistant, kind: .commentary, content: "先检查日志", createdAt: Date(timeIntervalSince1970: 20),
+            sendStatus: .confirmed, timelineOrdinal: 1
+        )
+        let tool = ConversationMessage(
+            stableID: "appserver:\(turnID):t1", turnID: turnID, itemID: "t1",
+            role: .system, kind: .commandSummary, content: "执行检查", createdAt: Date(timeIntervalSince1970: 25),
+            sendStatus: .confirmed, timelineOrdinal: 2
+        )
+        let commentary2 = ConversationMessage(
+            stableID: "appserver:\(turnID):c2", turnID: turnID, itemID: "c2",
+            role: .assistant, kind: .commentary, content: "查到了原因", createdAt: Date(timeIntervalSince1970: 30),
+            sendStatus: .confirmed, timelineOrdinal: 3
+        )
+        let finalCanonical = ConversationMessage(
+            id: finalSummary.id, stableID: "appserver:\(turnID):f1", turnID: turnID, itemID: "f1",
+            role: .assistant, kind: .message, content: "最终结论", createdAt: Date(timeIntervalSince1970: 40),
+            sendStatus: .confirmed, timelineOrdinal: 4, isTimestampFallback: false
+        )
+
+        let result = ConversationTimelineReducer().rebase(
+            snapshot: [userSummary, finalSummary, userCanonical, commentary1, tool, commentary2, finalCanonical],
+            current: [],
+            snapshotOrdering: .incrementalFragments
+        )
+
+        XCTAssertFalse(result.hadOrderingCycle)
+        XCTAssertEqual(result.messages.map(\.itemID), ["u1", "c1", "t1", "c2", "f1"])
+        XCTAssertEqual(result.messages.compactMap(\.timelineOrdinal), [0, 1, 2, 3, 4])
+        XCTAssertEqual(result.messages.first?.isTimestampFallback, false)
+    }
+
     func testFirstAuthoritativeSnapshot() {
         let page = history(0..<300)
         let reducer = ConversationTimelineReducer()

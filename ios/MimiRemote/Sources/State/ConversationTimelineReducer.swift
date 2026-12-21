@@ -433,13 +433,48 @@ struct ConversationTimelineReducer {
     }
 
     private func deduplicatedSnapshot(_ snapshot: [ConversationMessage]) -> [ConversationMessage] {
-        var seenUUIDs = Set<UUID>()
-        var seenPrimaryKeys = Set<String>()
-        return snapshot.filter { message in
-            guard seenUUIDs.insert(message.id).inserted else { return false }
-            guard let key = primaryKey(for: message) else { return true }
-            return seenPrimaryKeys.insert(key).inserted
+        var keptIndices: [Int] = []
+        keptIndices.reserveCapacity(snapshot.count)
+        var removed = Set<Int>()
+        var keptIndexByUUID: [UUID: Int] = [:]
+        var keptIndexByPrimaryKey: [String: Int] = [:]
+
+        for index in snapshot.indices {
+            let message = snapshot[index]
+            let key = primaryKey(for: message)
+            var duplicateIndices: [Int] = []
+            if let uuidIndex = keptIndexByUUID[message.id] {
+                duplicateIndices.append(uuidIndex)
+            }
+            if let key, let keyIndex = keptIndexByPrimaryKey[key], !duplicateIndices.contains(keyIndex) {
+                duplicateIndices.append(keyIndex)
+            }
+            if !duplicateIndices.isEmpty {
+                // 同一快照里同时出现无序号 summary 占位与带规范 timelineOrdinal 的分页项时，
+                // 必须保留规范项及其所在位置，不能把 summary 锁在过程项之前并丢掉规范序号。
+                guard message.timelineOrdinal != nil,
+                      duplicateIndices.allSatisfy({ snapshot[$0].timelineOrdinal == nil }) else {
+                    continue
+                }
+                for duplicateIndex in duplicateIndices {
+                    let previous = snapshot[duplicateIndex]
+                    removed.insert(duplicateIndex)
+                    if keptIndexByUUID[previous.id] == duplicateIndex {
+                        keptIndexByUUID.removeValue(forKey: previous.id)
+                    }
+                    if let previousKey = primaryKey(for: previous),
+                       keptIndexByPrimaryKey[previousKey] == duplicateIndex {
+                        keptIndexByPrimaryKey.removeValue(forKey: previousKey)
+                    }
+                }
+            }
+            keptIndices.append(index)
+            keptIndexByUUID[message.id] = index
+            if let key {
+                keptIndexByPrimaryKey[key] = index
+            }
         }
+        return keptIndices.compactMap { removed.contains($0) ? nil : snapshot[$0] }
     }
 
     private func mergedMessage(
