@@ -6,7 +6,7 @@ import path from "node:path";
 import type { Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { executionPolicyFor, sandboxOptions } from "../src/runtime/sandboxPolicy.ts";
-import { runSettingsFor } from "../src/runtime/settings.ts";
+import { permissionMetaFor, runSettingsFor } from "../src/runtime/settings.ts";
 import { ThreadRuntime, type RuntimeHost } from "../src/runtime/threadRuntime.ts";
 
 let root: string;
@@ -108,6 +108,74 @@ describe("执行策略", () => {
     expect(await sandboxOptions(executionPolicyFor("danger-full-access"), cwd)).toEqual({});
     expect(runSettingsFor({ sandbox: "danger-full-access", approvalPolicy: "never" }).permissionMode).toBe("bypassPermissions");
     expect(runSettingsFor({ approvalPolicy: "never" }).permissionMode).toBe("default");
+  });
+
+  test("permissionMetaFor 按运行时实际 permissionMode 与 executionPolicy 回报权威权限字段", () => {
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "guardian_subagent",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+    }))).toEqual({
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: { type: "dangerFullAccess" },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "read-only",
+      approvalPolicy: "on-request",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+    });
+
+    expect(permissionMetaFor({
+      executionPolicy: { type: "workspaceWrite", networkAccess: false },
+      permissionMode: "plan",
+    })).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+    });
+
+    expect(permissionMetaFor({
+      executionPolicy: { type: "workspaceWrite", networkAccess: false },
+      permissionMode: "acceptEdits",
+    })).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "accept_edits",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
   });
 });
 

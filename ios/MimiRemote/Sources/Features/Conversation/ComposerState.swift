@@ -605,6 +605,10 @@ enum ComposerPermissionMode: String, CaseIterable, Identifiable, Codable {
             self = .readOnly
         case ":workspace":
             self = .requestApproval
+        case ":accept-edits":
+            self = .acceptEdits
+        case ":auto-approve":
+            self = .autoApprove
         case ":danger-full-access":
             self = .fullAccess
         default:
