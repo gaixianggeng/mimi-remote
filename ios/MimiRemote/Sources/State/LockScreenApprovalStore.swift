@@ -61,6 +61,7 @@ final class LockScreenApprovalStore: ObservableObject {
 
 	private enum Key {
         static let enabled = "lockScreenApproval.enabled"
+        static let pendingLegacyRemoval = "messageNotifications.pendingLegacyRemoval"
         static let deviceID = "lockScreenApproval.deviceID"
         static let installation = "lockScreenApproval.installation"
         static let consentedHost = "lockScreenApproval.consentedHost"
@@ -197,10 +198,17 @@ final class LockScreenApprovalStore: ObservableObject {
         }
     }
 
-    var isEnabled: Bool { defaults.bool(forKey: Key.enabled) || !(sources?.enabled.isEmpty ?? true) }
+    private var pendingLegacyRemoval: String? {
+        guard let id = registeredProfileID, defaults.string(forKey: Key.pendingLegacyRemoval) == id else { return nil }
+        return id
+    }
+
+    var isEnabled: Bool {
+        (defaults.bool(forKey: Key.enabled) && pendingLegacyRemoval == nil) || !(sources?.enabled.isEmpty ?? true)
+    }
 
     func isEnabled(for profileID: String?) -> Bool {
-        guard isEnabled, let profileID else { return false }
+        guard isEnabled, let profileID, profileID != pendingLegacyRemoval else { return false }
 		if sources?.enabled.contains(profileID) == true { return notificationsEnabled }
         guard registeredProfileID == profileID else { return false }
 		guard hostSupport(for: profileID) != nil else { return true }
@@ -241,7 +249,7 @@ final class LockScreenApprovalStore: ObservableObject {
 	var hasPendingDisable: Bool { !notificationsEnabled && (registeredProfileID != nil || sources?.index.isEmpty == false) }
 
 	var notificationStatusDescription: String {
-		if hasPendingDisable { return L10n.text("ui.push_disable_incomplete") }
+		if hasPendingDisable || pendingLegacyRemoval != nil { return L10n.text("ui.push_disable_incomplete") }
 		guard notificationsEnabled else { return L10n.text("ui.push_status_off") }
         if !sourceWarnings.isEmpty && !notificationProfileIDs.isEmpty { return L10n.text("ui.push_partial") }
         if !notificationProfileIDs.isEmpty, status == .off { return L10n.text("ui.push_status_on") }
@@ -262,7 +270,7 @@ final class LockScreenApprovalStore: ObservableObject {
     func synchronize(client: AgentAPIClient, profileID: String, expectedTag: String? = nil,
                      secondary: Bool = false) async {
         await withBindingOperation {
-            guard !forgotten.contains(profileID), !Task.isCancelled else { return }
+            guard !forgotten.contains(profileID), profileID != pendingLegacyRemoval, !Task.isCancelled else { return }
             restoreIdentityIfNeeded()
             guard identity != nil else { return }
             let previousStatus = status
@@ -757,6 +765,11 @@ final class LockScreenApprovalStore: ObservableObject {
 	/// 只在 Provider 已经撤销旧 Ticket 之后调用。
 	private func clearStoredBinding() {
 		try? ticketStore.delete()
+        clearLegacyRegistration()
+    }
+
+    private func clearLegacyRegistration() {
+        defaults.removeObject(forKey: Key.pendingLegacyRemoval)
 		defaults.removeObject(forKey: Key.registrationNeedsRepair)
 		defaults.set(false, forKey: Key.enabled)
 		for key in [Key.ticketExpiresAt, Key.registeredProfileID, Key.registeredProviderURL, Key.deviceTokenFingerprint] {
@@ -847,11 +860,7 @@ final class LockScreenApprovalStore: ObservableObject {
 			status = .failed(message: error.localizedDescription)
 			return
 		}
-		defaults.set(false, forKey: Key.enabled)
-		defaults.removeObject(forKey: Key.registrationNeedsRepair)
-		for key in [Key.ticketExpiresAt, Key.registeredProfileID, Key.registeredProviderURL, Key.deviceTokenFingerprint] {
-			defaults.removeObject(forKey: key)
-		}
+        clearLegacyRegistration()
 		status = .off
 		await clearOffStateArtifacts()
 	}
@@ -1295,6 +1304,7 @@ final class LockScreenApprovalStore: ObservableObject {
 			Key.registeredProviderURL,
 			Key.deviceTokenFingerprint,
 			Key.consentedHost,
+            Key.pendingLegacyRemoval,
 			Key.consentedProviderURL,
 		] {
 			defaults.removeObject(forKey: key)
@@ -1389,6 +1399,7 @@ extension LockScreenApprovalStore {
     private func publishSources() {
         var ids = sources?.enabled ?? []
         if let legacy = registeredProfileID, defaults.bool(forKey: Key.enabled) { ids.insert(legacy) }
+        if let pendingLegacyRemoval { ids.remove(pendingLegacyRemoval) }
         ids.subtract(forgotten)
         if !notificationsEnabled { ids.removeAll() }
         if notificationProfileIDs != ids { notificationProfileIDs = ids }
@@ -1428,7 +1439,7 @@ extension LockScreenApprovalStore {
                     defaults.set(url, forKey: consentKey(id))
                 }
                 try ticketStore.delete()
-                clearStoredBinding()
+                clearLegacyRegistration()
             }
             status = .active(expiresAt: expiry)
         } catch {
@@ -1460,7 +1471,9 @@ extension LockScreenApprovalStore {
         lastAuthorization = auth
         let fingerprint = cachedDeviceToken.map(Self.deviceTokenFingerprint)
         // 空列表也可能只是凭据恢复尚未提交，绝不根据列表缺项推断用户已删除配对。
-        for (id, info) in sources?.index ?? [:] where info.removing {
+        var pending = Set((sources?.index ?? [:]).compactMap { $0.value.removing ? $0.key : nil })
+        if let pendingLegacyRemoval { pending.insert(pendingLegacyRemoval) }
+        for id in pending where !forgotten.contains(id) {
             await forgetSource(id, client: nil)
         }
         let ordered = profiles.filter { $0.id == active } + profiles.filter { $0.id != active }
@@ -1533,6 +1546,9 @@ extension LockScreenApprovalStore {
     }
 
     func forgetSource(_ id: String, client: AgentAPIClient?) async {
+        // 只在配对删除已提交后记录撤销意图。即使此时断网或进程退出，也能按原服务重试。
+        if registeredProfileID == id { defaults.set(id, forKey: Key.pendingLegacyRemoval) }
+        sources?.markRemoving(id)
         forgotten.insert(id)
         publishSources()
         await withBindingOperation {
@@ -1551,7 +1567,8 @@ extension LockScreenApprovalStore {
                         guard let url = registeredProviderURL else { throw AgentAPIError.invalidResponse }
                         try await providerClientFactory(url).revokeTicket(value)
                     }
-                    clearStoredBinding()
+                    try ticketStore.delete()
+                    clearLegacyRegistration()
                 }
                 sourceWarnings[id] = nil
             } catch {
@@ -1574,7 +1591,7 @@ extension LockScreenApprovalStore {
     func isMultiSource(_ id: String) -> Bool { sources?.index[id] != nil }
 
     func ticketForRoute(_ notification: LockScreenApprovalNotification, id: String) throws -> String? {
-        guard notificationsEnabled, !forgotten.contains(id), !notification.isExpired(at: Date()) else {
+        guard notificationsEnabled, !forgotten.contains(id), id != pendingLegacyRemoval, !notification.isExpired(at: Date()) else {
             throw LockScreenApprovalRoutingError.sourceProfileUnavailable
         }
         if let sources, sources.index[id] != nil {

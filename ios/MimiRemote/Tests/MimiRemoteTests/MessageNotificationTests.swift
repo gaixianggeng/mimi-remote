@@ -204,6 +204,42 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 2)
     }
 
+    func testOfflineLegacyForgetRetriesOnlyCommittedRemovalAcrossRestart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let revoke = "POST /mimi-push/v1/ticket/revoke"
+        let id = "computer-a"
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        fixture.store.prepareForRemoval(id)
+        fixture.store.cancelRemoval(id)
+        await fixture.store.maintainSources(appStore: app)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 0)
+        XCTAssertEqual(fixture.store.notificationProfileIDs, [id])
+
+        NotificationFlowURLProtocol.fail(revoke)
+        await fixture.store.forgetSource(id, client: nil)
+        XCTAssertTrue(fixture.store.notificationProfileIDs.isEmpty)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 1)
+        NotificationFlowURLProtocol.clearFailures()
+        let restarted = LockScreenApprovalStore(
+            defaults: fixture.defaults, ticketStore: fixture.tickets,
+            identityStore: PushInstallationIdentityStore(keychain: fixture.keychain),
+            clearNotificationTitleCache: {},
+            providerClientFactory: { PushProviderClient(baseURL: $0, session: fixture.session) },
+            requestAuthorization: { true }
+        )
+        XCTAssertTrue(restarted.notificationProfileIDs.isEmpty)
+        XCTAssertFalse(restarted.isEnabled(for: id))
+        await restarted.maintainSources(appStore: app)
+        await restarted.maintainSources(appStore: app)
+        XCTAssertNil(restarted.registeredProfileID)
+        XCTAssertTrue(try fixture.tickets.loadRequired() == nil)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 2)
+        XCTAssertTrue(restarted.notificationsEnabled)
+    }
+
     func testAutomaticSyncDoesNotMoveExistingComputerBinding() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }

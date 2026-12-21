@@ -337,6 +337,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkbenchNavigationPushesSubagentWhileKeepingParentSelected \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeToolRequestUserInputRegistersLookupKeysForSubmit \
   -only-testing:MimiRemoteTests/LockScreenApprovalTests \
+  -only-testing:MimiRemoteTests/PushSourceRegistryTests \
   -only-testing:MimiRemoteTests/MessageNotificationTests \
   -only-testing:MimiRemoteTests/LockScreenApprovalRoutingTests \
   -only-testing:MimiRemoteTests/NotificationRoutingGateTests \
