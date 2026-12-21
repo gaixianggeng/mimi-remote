@@ -18,6 +18,7 @@ import (
 )
 
 type upstreamFrameDecision struct {
+	artifactHistory      *appServerGatewayPendingHistoryRequest
 	forwardPayload       []byte
 	upstreamRequest      []byte
 	abortUpstreamRequest func()

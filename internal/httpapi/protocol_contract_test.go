@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/protocolcontract"
 	"github.com/gaixianggeng/mimi-remote/internal/tailscaleinfo"
 )
@@ -43,7 +44,10 @@ type criticalJourneyFixture struct {
 }
 
 func TestVersionResponseMatchesSharedCurrentGoldenFixture(t *testing.T) {
-	server := newTestServer(t)
+	server := newTestServerWithConfig(t, func(cfg *config.Config) {
+		cfg.AppServer.Transport = "local"
+		cfg.Codex.Env["CODEX_HOME"] = t.TempDir()
+	})
 	rec := httptest.NewRecorder()
 	req := authedRequest(t, http.MethodGet, "/api/version", nil)
 	req.Header.Set(protocolcontract.ClientRevisionHeader, "2")
@@ -64,6 +68,14 @@ func TestVersionResponseMatchesSharedCurrentGoldenFixture(t *testing.T) {
 	}
 	// 共享 fixture 使用 darwin 供 iOS 解码测试；Go 端按实际构建目标验证动态平台值。
 	expected.(map[string]any)["platform"] = runtime.GOOS
+	if runtime.GOOS == "windows" {
+		// Windows 没有逐级无符号链接的文件打开保证，不提供额外的目录读取能力。
+		version := expected.(map[string]any)
+		version["capabilities"] = version["capabilities"].([]any)[:2]
+		status := version["capability_statuses"].([]any)[2].(map[string]any)
+		status["state"] = "dependency_unavailable"
+		status["reason"] = "storage_unavailable"
+	}
 	actualJSON, _ := json.Marshal(actual)
 	expectedJSON, _ := json.Marshal(expected)
 	if string(actualJSON) != string(expectedJSON) {

@@ -774,11 +774,18 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 	b.mu.Unlock()
 	// 不持有 b.mu 写客户端。切网后旧连接收不到 FIN，大帧写入最长要等 75 秒；
 	// 持锁写会让同名会话的新连接卡在 attach 上，连 initialize 都得不到应答。
+	forwardPayload, finishArtifacts := b.policy.prepareHTMLDelivery(sink.conn, sink.gen, forwardPayload, decision.artifactHistory)
 	writeStart := time.Now()
 	if err := writeWebSocketFrame(sink.conn, sink.writeMu, messageType, forwardPayload); err != nil {
+		if finishArtifacts != nil {
+			finishArtifacts(false)
+		}
 		// 客户端写失败只摘掉 sink：上游 turn 仍在跑，broker 必须活着接住后续审批。
 		sink.finish(gatewayCloseReason("client_write", err))
 		return false
+	}
+	if finishArtifacts != nil {
+		finishArtifacts(b.activeSinkGen.Load() == sink.gen)
 	}
 	pinGrace = appServerHistoryMediaReadGrace
 	sink.monitor.recordForward("upstream_to_client", len(payload), len(forwardPayload), policyDuration, time.Since(writeStart), forwardPayload)

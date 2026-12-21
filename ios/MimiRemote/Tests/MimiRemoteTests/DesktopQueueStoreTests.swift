@@ -59,6 +59,34 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertTrue(queue.writes.isEmpty)
     }
 
+    func testPreviewQuoteForDesktopIsExplicitTextOnlyAndNeverEnqueuesOrDropsOrdinaryAttachments() async throws {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "fixture"
+        let scope = ComposerDraftScopeKey.session(lease.sessionID)
+        let snapshot = ComposerDraftSnapshot(text: "local", attachments: [.image(url: "existing", detail: .auto)],
+                                             voiceDraftNeedsReview: false)
+        store.saveComposerDraft(snapshot, for: scope)
+        store.setErrorMessage("-32600 thread already has an active writer", sessionID: lease.sessionID)
+        await store.prepareDesktopQueue(for: lease)
+        let selection = store.currentSelectionLease()
+        let quote = ConversationQuote(selection: selection)
+        let destination = try XCTUnwrap(store.quoteDestination(for: selection))
+        XCTAssertEqual(destination, .desktop(lease))
+        store.updateDesktopText("existing", for: lease)
+        let image = PreparedImageAttachment(dataURL: "data:image/jpeg;base64,AA==", encodedByteCount: 1,
+                                            pixelWidth: 1, pixelHeight: 1)
+        XCTAssertThrowsError(try quote.append(to: store, destination: destination, text: "caption", image: image))
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "existing")
+        try quote.append(to: store, destination: destination, text: "caption")
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "existing\n\ncaption")
+        XCTAssertEqual(store.composerDraft(for: scope), snapshot)
+        XCTAssertTrue(queue.writes.isEmpty)
+    }
+
     func testDesktopQueueRequiresWriterConflictAndWaitsForMatchingHistory() async throws {
         let fixture = makeFixture(sourceStatus: "history")
         let store = fixture.store

@@ -51,6 +51,7 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 | `swift-snapshot-testing` | `1.19.2` | iOS 测试 |
 | `swift-custom-dump` | `1.6.0` | iOS 测试 |
 | `xctest-dynamic-overlay` | `1.9.0` | iOS 测试 |
+| `Tailwind CSS Play CDN` | `3.4.17` | iOS 与 Mac Catalyst 本地 agy HTML 预览 |
 | `Simple Icons Linux / Tux SVG` | `16.27.0` | iOS 运行时资源 |
 | `Simple Icons DeepSeek SVG` | `16.27.0` | macOS 运行时资源 |
 | `@anthropic-ai/claude-agent-sdk` | `0.3.296` | Claude 适配器（Mac App 与 Windows 安装包内的 `mimi-claude-adapter`） |
@@ -161,6 +162,34 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 公共领域状态仅覆盖本节列出的名画图像，不覆盖 App 内的其他角色资源；The Met 的名称和链接仅用于来源记录，不表示其为本产品背书。
 
 ## 许可证正文
+
+### Tailwind CSS Play CDN 3.4.17
+
+[官方运行时](https://cdn.tailwindcss.com/3.4.17)随 iOS 和 Mac Catalyst 应用分发，仅用于预览 agy 的 HTML。文件保留了原始版权声明。对应的 [Tailwind CSS 许可证](https://github.com/tailwindlabs/tailwindcss/blob/v3.4.17/LICENSE)如下。
+
+```text
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ### Go standard library/runtime go1.25.0
 

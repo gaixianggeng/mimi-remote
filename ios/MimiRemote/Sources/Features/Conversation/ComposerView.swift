@@ -182,6 +182,7 @@ struct ComposerView: View {
                 sessionStore.activeComposerInstanceID = composerInstanceID
             }
             switchComposerDraftScope(to: currentComposerDraftScope)
+            restoreUnobservedQuote()
             restoreFollowUpDeliveryForReappearance()
             composerState.setSendMode(
                 sessionStore.composerSendModeCache.modeForReappearance(of: activeComposerDraftScope)

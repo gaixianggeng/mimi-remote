@@ -33,6 +33,7 @@ struct ConversationView: View {
     @State private var measuredContentWidth: CGFloat?
     @State private var measuredTopStatusHeight: CGFloat = 0
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
+    @State private var htmlPreviews = ConversationHTMLPreviews()
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
     @State private var draftRuntimeRetryCount = 0
     @State private var draftRuntimeCheck: (request: NewSessionRuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
@@ -123,6 +124,10 @@ struct ConversationView: View {
                 .environment(\.presentConversationImageGallery) { presentation in
                     imageGalleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: sessionStore.appStore.activeHostScope)
                 }
+                .environment(\.conversationHTMLContext, ConversationHTMLContext(
+                    scope: sessionStore.htmlPreviewScope,
+                    previews: htmlPreviews
+                ))
             }
             // 测量层必须先占满 NavigationStack 实际分配的详情列，再把结果回写给
             // ConversationLayout。若跟随 List / Composer 的 intrinsic width 收缩，
@@ -191,6 +196,16 @@ struct ConversationView: View {
             .task(id: isPhoneDetailActive ? sessionStore.selectedSession?.id : nil) {
                 guard isPhoneDetailActive else { return }
                 await sessionStore.warmSelectedClaudeAuthentication()
+            }
+            .onChange(of: sessionStore.htmlPreviewScope) { _, _ in htmlPreviews.reset() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                htmlPreviews.releaseThumbnails()
+            }
+            .fullScreenCover(item: $htmlPreviews.presented) { request in
+                HTMLPreviewView(request: request, previews: htmlPreviews)
+                    // Catalyst can host the cover in a separate presentation environment.
+                    .environmentObject(sessionStore)
+                    .environmentObject(themeStore)
             }
             .fullScreenCover(item: $imageGalleryPresentation) { presentation in
                 ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {

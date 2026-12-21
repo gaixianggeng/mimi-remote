@@ -512,7 +512,7 @@ struct ConversationTimelineView: View {
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
                 },
-                supportsAgyHTML: provider == .agy
+                htmlProvider: provider
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
