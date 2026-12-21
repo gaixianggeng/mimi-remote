@@ -16,7 +16,8 @@ import {
 import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts";
 import { updatesToTurns } from "./history.ts";
 import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
-import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type SteerIdentityRecord, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
+import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
+import { applySteerProjections, buildSegmentSyntheticTurn, partitionSyntheticTurn } from "./steerProjection.ts";
 import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
 import { refreshHistoryRosters, remapSwarmReferences, restoreInterruptedMembers } from "./swarmTracker.ts";
 import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
@@ -31,7 +32,6 @@ import {
   resolveTranscriptPath,
   snapshotTranscriptState,
   snapshotTranscriptStateDetailed,
-  type NativeTranscriptTurnMeta,
   type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
   type TranscriptFirstUserPreviewResult,
@@ -982,13 +982,21 @@ export class AgyHistoryStore {
     let attemptControlledIds = new Set<string>();
     if (attempts.length > 0) {
       const merged = mergeTurnsWithAttempts(sessionId, turns, attempts, origins);
-      resolvedTurns = attachSteerClientIds(
-        merged.turns,
-        merged.outNativeIndices,
-        merged.attemptControlledIds,
-        merged.matchedNativeIndexByAttemptId,
+      resolvedTurns = applySteerProjections({
+        sessionId,
+        turns: merged.turns,
+        outNativeIndices: merged.outNativeIndices,
+        attemptControlledIds: merged.attemptControlledIds,
+        matchedNativeIndexByAttemptId: merged.matchedNativeIndexByAttemptId,
+        matchedOutIndexByAttemptId: merged.matchedOutIndexByAttemptId,
+        emittedSyntheticAttemptIds: merged.emittedSyntheticAttemptIds,
         attempts,
-      );
+        origins,
+        extractTurnUserPrompt,
+        promptsMatchAttempt,
+        applyUserMessageClientId,
+        mergeVisibleTurnItems,
+      });
       attemptControlledIds = merged.attemptControlledIds;
     }
     if (!this.turnOutcomeForTurn) return resolvedTurns;
@@ -1355,9 +1363,14 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   const aligned = rewriteTurnId(turn, attempt.turnId);
   if (aligned.status === "inProgress") return aligned;
 
+  const syntheticSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+  const hasSteerSegments = Boolean(syntheticSegments && syntheticSegments.length > 1);
+
   let mergedBase = aligned;
   if (attempt.syntheticTurn) {
-    const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+    const synthAligned = hasSteerSegments
+      ? buildSegmentSyntheticTurn(attempt.syntheticTurn, syntheticSegments![0]!, attempt.turnId)
+      : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
     const mergedItems = mergeVisibleTurnItems(aligned, synthAligned, attempt.clientId);
     if (
       mergedItems !== aligned.items
@@ -1375,6 +1388,11 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
     }
   } else if (attempt.clientId) {
     mergedBase = applyUserMessageClientId(aligned, attempt.clientId);
+  }
+
+  // 带引导的失败/中断回合中，初始段已完成交接，失败/中断终态归属最后一个引导段（由 applySteerProjections 归位）。
+  if (hasSteerSegments) {
+    return mergedBase;
   }
 
   if (attempt.status === "completed") {
@@ -1451,7 +1469,10 @@ function turnHasAssistantOrToolProgress(turn: Turn | undefined): boolean {
 function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttemptRecord): boolean {
   if (!attempt.syntheticTurn) return false;
   const aligned = rewriteTurnId(candidate, attempt.turnId);
-  const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+  const segments = partitionSyntheticTurn(attempt.syntheticTurn);
+  const synthAligned = segments.length > 1
+    ? buildSegmentSyntheticTurn(attempt.syntheticTurn, segments[0]!, attempt.turnId)
+    : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
   const candidateNonUsers = aligned.items.filter((item) => item.type !== "userMessage");
   if (candidateNonUsers.length === 0) return false;
 
@@ -1519,6 +1540,8 @@ function mergeTurnsWithAttempts(
   attemptControlledIds: Set<string>;
   outNativeIndices: Array<number | undefined>;
   matchedNativeIndexByAttemptId: Map<string, number>;
+  matchedOutIndexByAttemptId: Map<string, number>;
+  emittedSyntheticAttemptIds: Set<string>;
 } {
   const finishedAttempts = attempts.filter((entry) => entry.status !== "inProgress");
   if (finishedAttempts.length === 0) {
@@ -1527,12 +1550,16 @@ function mergeTurnsWithAttempts(
       attemptControlledIds: new Set(),
       outNativeIndices: nativeTurns.map((_, idx) => idx),
       matchedNativeIndexByAttemptId: new Map(),
+      matchedOutIndexByAttemptId: new Map(),
+      emittedSyntheticAttemptIds: new Set(),
     };
   }
 
   const out: Turn[] = [];
   const outNativeIndices: Array<number | undefined> = [];
   const matchedNativeIndexByAttemptId = new Map<string, number>();
+  const matchedOutIndexByAttemptId = new Map<string, number>();
+  const emittedSyntheticAttemptIds = new Set<string>();
   const usedIds = new Set<string>();
   const attemptControlledIds = new Set<string>();
   const reservedAttemptIds = new Set(finishedAttempts.map((entry) => entry.turnId));
@@ -1624,7 +1651,12 @@ function mergeTurnsWithAttempts(
     let shouldTreatAsUnpersisted = !candidate || !promptsCompatible || laterAttemptNeedsNative;
     if (!shouldTreatAsUnpersisted && candidate && attempt.status !== "completed") {
       const candidateHasProgress = turnHasAssistantOrToolProgress(candidate);
-      const attemptHasProgress = turnHasAssistantOrToolProgress(attempt.syntheticTurn);
+      const attemptSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+      const attemptHasSteerSegments = Boolean(attemptSegments && attemptSegments.length > 1);
+      const attemptSegment0 = attempt.syntheticTurn && attemptSegments
+        ? buildSegmentSyntheticTurn(attempt.syntheticTurn, attemptSegments[0]!, attempt.turnId)
+        : undefined;
+      const attemptHasProgress = turnHasAssistantOrToolProgress(attemptSegment0) || attemptHasSteerSegments;
       if (attempt.persisted === false) {
         // 兼容旧版 b36 或取消/报错瞬间 transcript 延迟刷盘：
         // - 必须符合尝试时间窗（避免吞并更晚发起的独立同文本重试）；
@@ -1659,6 +1691,7 @@ function mergeTurnsWithAttempts(
           : attempt.syntheticTurn;
         usedIds.add(synth.id);
         attemptControlledIds.add(synth.id);
+        emittedSyntheticAttemptIds.add(attempt.attemptId);
         advanceOrdinalPast(synth.id);
         origins?.set(synth.id, { attempt: attempt.attemptId });
         out.push(synth);
@@ -1675,9 +1708,11 @@ function mergeTurnsWithAttempts(
     attemptControlledIds.add(uniqueApplied.id);
     advanceOrdinalPast(uniqueApplied.id);
     origins?.set(uniqueApplied.id, { native: candidate!.id, attempt: attempt.attemptId });
+    const matchedOutIndex = out.length;
     out.push(uniqueApplied);
     outNativeIndices.push(nativeIdx);
     matchedNativeIndexByAttemptId.set(attempt.attemptId, nativeIdx);
+    matchedOutIndexByAttemptId.set(attempt.attemptId, matchedOutIndex);
     nativeIdx += 1;
   }
 
@@ -1685,179 +1720,12 @@ function mergeTurnsWithAttempts(
     emitNativeTurn(nativeTurns[nativeIdx]!, nativeIdx);
     nativeIdx += 1;
   }
-  return { turns: out, attemptControlledIds, outNativeIndices, matchedNativeIndexByAttemptId };
-}
-
-function attachSteerClientIds(
-  turns: Turn[],
-  outNativeIndices: readonly (number | undefined)[],
-  attemptControlledIds: ReadonlySet<string>,
-  matchedNativeIndexByAttemptId: ReadonlyMap<string, number>,
-  attempts: readonly TurnAttemptRecord[],
-): Turn[] {
-  interface SteerCandidateTask {
-    readonly parentNativeIndex: number | undefined;
-    readonly prevMatchedNativeIndex: number | undefined;
-    readonly nextMatchedNativeIndex: number | undefined;
-    readonly steer: SteerIdentityRecord;
-  }
-
-  const tasks: SteerCandidateTask[] = [];
-  for (let i = 0; i < attempts.length; i += 1) {
-    const attempt = attempts[i]!;
-    if (!attempt.steerIdentities?.length) continue;
-    const parentNativeIndex = matchedNativeIndexByAttemptId.get(attempt.attemptId);
-    let prevMatchedNativeIndex: number | undefined;
-    for (let j = i - 1; j >= 0; j -= 1) {
-      const matched = matchedNativeIndexByAttemptId.get(attempts[j]!.attemptId);
-      if (matched !== undefined) {
-        prevMatchedNativeIndex = matched;
-        break;
-      }
-    }
-    let nextMatchedNativeIndex: number | undefined;
-    for (let j = i + 1; j < attempts.length; j += 1) {
-      const matched = matchedNativeIndexByAttemptId.get(attempts[j]!.attemptId);
-      if (matched !== undefined) {
-        nextMatchedNativeIndex = matched;
-        break;
-      }
-    }
-    const orderedSteers = [...attempt.steerIdentities].sort((a, b) => a.steerOrder - b.steerOrder);
-    for (const steer of orderedSteers) {
-      if (!steer.clientId?.trim()) continue;
-      tasks.push({
-        parentNativeIndex,
-        prevMatchedNativeIndex,
-        nextMatchedNativeIndex,
-        steer,
-      });
-    }
-  }
-  if (tasks.length === 0) return turns;
-
-  interface NativeSlot {
-    readonly outIndex: number;
-    readonly nativeIndex: number;
-    readonly prompt: string;
-    readonly meta: NativeTranscriptTurnMeta | undefined;
-  }
-
-  const eligibleSlots: NativeSlot[] = [];
-  for (let outIndex = 0; outIndex < turns.length; outIndex += 1) {
-    const nativeIndex = outNativeIndices[outIndex];
-    if (nativeIndex === undefined) continue;
-    const turn = turns[outIndex]!;
-    if (attemptControlledIds.has(turn.id)) continue;
-    const hasUnassignedUser = turn.items.some((item) => item.type === "userMessage" && !item.clientId);
-    if (!hasUnassignedUser) continue;
-    eligibleSlots.push({
-      outIndex,
-      nativeIndex,
-      prompt: extractTurnUserPrompt(turn),
-      meta: getNativeTranscriptTurnMeta(turn),
-    });
-  }
-  if (eligibleSlots.length === 0) return turns;
-
-  const assignedClientIdByOutIndex = new Map<number, string>();
-  const usedOutIndices = new Set<number>();
-  const matchedNativeIndexByTask = new Map<number, number>();
-
-  const isTimingCompatible = (steer: SteerIdentityRecord, slot: NativeSlot): boolean => {
-    if (steer.persisted !== false) return true;
-    if (
-      steer.startedAtMs !== undefined
-      && steer.completedAtMs !== undefined
-      && slot.meta?.userCreatedAtMs !== undefined
-    ) {
-      return (
-        slot.meta.userCreatedAtMs >= steer.startedAtMs - 2_000
-        && slot.meta.userCreatedAtMs <= steer.completedAtMs + 2_000
-      );
-    }
-    return true;
+  return {
+    turns: out,
+    attemptControlledIds,
+    outNativeIndices,
+    matchedNativeIndexByAttemptId,
+    matchedOutIndexByAttemptId,
+    emittedSyntheticAttemptIds,
   };
-
-  const boundsForTask = (task: SteerCandidateTask): { minNative: number; maxNativeExclusive: number } => {
-    const minNative =
-      task.parentNativeIndex !== undefined
-        ? task.parentNativeIndex + task.steer.steerOrder
-        : Math.max(
-            task.steer.afterPersistedTurnCount,
-            task.prevMatchedNativeIndex !== undefined
-              ? task.prevMatchedNativeIndex + 1 + task.steer.steerOrder
-              : 0,
-          );
-    const maxNativeExclusive = task.nextMatchedNativeIndex ?? Number.POSITIVE_INFINITY;
-    return { minNative, maxNativeExclusive };
-  };
-
-  // Phase 1：结算时已确认 nativeUserStepIndex 的引导，优先按精确 step_index + 提示词身份绑定。
-  for (let taskIdx = 0; taskIdx < tasks.length; taskIdx += 1) {
-    const task = tasks[taskIdx]!;
-    const stepIndex = task.steer.nativeUserStepIndex;
-    if (stepIndex === undefined) continue;
-    const { maxNativeExclusive } = boundsForTask(task);
-    const minStrictAfterParent =
-      task.parentNativeIndex !== undefined ? task.parentNativeIndex + 1 : 0;
-    const slot = eligibleSlots.find(
-      (candidate) =>
-        !usedOutIndices.has(candidate.outIndex)
-        && candidate.meta?.userStepIndex === stepIndex
-        && candidate.nativeIndex >= minStrictAfterParent
-        && candidate.nativeIndex < maxNativeExclusive
-        && promptsMatchAttempt(task.steer, candidate.prompt),
-    );
-    if (slot) {
-      usedOutIndices.add(slot.outIndex);
-      matchedNativeIndexByTask.set(taskIdx, slot.nativeIndex);
-      assignedClientIdByOutIndex.set(slot.outIndex, task.steer.clientId);
-    }
-  }
-
-  // Phase 2：对无 step_index 的回放（如 session/load）或崩溃未结算记录，按父回合界限、顺序与提示词身份绑定。
-  let minSequentialNativeIndex = 0;
-  for (let taskIdx = 0; taskIdx < tasks.length; taskIdx += 1) {
-    const phase1Matched = matchedNativeIndexByTask.get(taskIdx);
-    if (phase1Matched !== undefined) {
-      minSequentialNativeIndex = Math.max(minSequentialNativeIndex, phase1Matched + 1);
-      continue;
-    }
-    const task = tasks[taskIdx]!;
-    const { minNative, maxNativeExclusive } = boundsForTask(task);
-    let nextPhase1Bound = Number.POSITIVE_INFINITY;
-    for (let j = taskIdx + 1; j < tasks.length; j += 1) {
-      const laterMatched = matchedNativeIndexByTask.get(j);
-      if (laterMatched !== undefined) {
-        nextPhase1Bound = laterMatched;
-        break;
-      }
-    }
-    const lowerBound = Math.max(minNative, minSequentialNativeIndex);
-    const upperBound = Math.min(maxNativeExclusive, nextPhase1Bound);
-    const slot = eligibleSlots.find((candidate) => {
-      if (usedOutIndices.has(candidate.outIndex)) return false;
-      if (candidate.nativeIndex < lowerBound || candidate.nativeIndex >= upperBound) return false;
-      const stepIndexMismatch =
-        task.steer.nativeUserStepIndex !== undefined
-        && candidate.meta?.userStepIndex !== undefined
-        && task.steer.nativeUserStepIndex !== candidate.meta.userStepIndex;
-      if (stepIndexMismatch) return false;
-      if (!promptsMatchAttempt(task.steer, candidate.prompt)) return false;
-      return isTimingCompatible(task.steer, candidate);
-    });
-    if (slot) {
-      usedOutIndices.add(slot.outIndex);
-      matchedNativeIndexByTask.set(taskIdx, slot.nativeIndex);
-      assignedClientIdByOutIndex.set(slot.outIndex, task.steer.clientId);
-      minSequentialNativeIndex = slot.nativeIndex + 1;
-    }
-  }
-
-  if (assignedClientIdByOutIndex.size === 0) return turns;
-  return turns.map((turn, outIndex) => {
-    const clientId = assignedClientIdByOutIndex.get(outIndex);
-    return clientId ? applyUserMessageClientId(turn, clientId) : turn;
-  });
 }
