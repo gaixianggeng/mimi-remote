@@ -62,7 +62,13 @@ async function check(browser, width, lang, colorScheme) {
   const nextTheme = colorScheme === "dark" ? "light" : "dark";
   assert.equal(await find("#preview img").getAttribute("src"), "/assets/demo/changes-" + nextLang + "-" + nextTheme + ".webp");
   assert.equal(new URL(p.url()).searchParams.get("lang"), nextLang);
+  const setupHintLink = find(".setup-hint a");
+  assert(await setupHintLink.isVisible());
+  const setupHintURL = new URL(await setupHintLink.getAttribute("href"), origin);
+  assert.equal(setupHintURL.pathname, "/start/");
+  assert.equal(setupHintURL.searchParams.get("lang"), nextLang);
   await click("[data-lang-toggle]");
+  assert.equal(new URL(await setupHintLink.getAttribute("href"), origin).searchParams.get("lang"), lang);
   await click("[data-theme-toggle]");
   await click("[data-preview=chat]");
   for (const scene of ["ask", "approve", "review", "progress"]) {

@@ -135,6 +135,8 @@ extension SessionStore {
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
         let queues = desktopQueues
+        desktopRecovery = nil
+        desktopHandoffInFlight = nil
         desktopQueues.removeAll()
         if !clearData {
             restoreDesktopQueues(queues, from: appStore.activeHostScope)
@@ -829,6 +831,8 @@ extension SessionStore {
             }
         }
         if didChange || appStore.activeHostScope != previousHostScope {
+            desktopRecovery = nil
+            desktopHandoffInFlight = nil
             desktopQueues.removeAll()
             restoreDesktopQueues(previousQueues, from: previousHostScope)
         }

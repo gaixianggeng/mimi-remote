@@ -13,6 +13,7 @@ struct SessionRowActionState: Equatable {
     let canChangeReadState: Bool
     let isProtocolReadOnly: Bool
     let isObserving: Bool
+    let canTakeOver: Bool
     let supportsCodexThreadManagement: Bool
     let isDuplicating: Bool
     let isCreatingWorktree: Bool
@@ -28,6 +29,7 @@ struct SessionRowActionState: Equatable {
         canChangeReadState: Bool = false,
         isProtocolReadOnly: Bool = false,
         isObserving: Bool = false,
+        allowsTakeOver: Bool = true,
         supportsCodexThreadManagement: Bool = false,
         isDuplicating: Bool = false,
         isCreatingWorktree: Bool = false,
@@ -42,6 +44,7 @@ struct SessionRowActionState: Equatable {
         self.canChangeReadState = canChangeReadState
         self.isProtocolReadOnly = isProtocolReadOnly
         self.isObserving = isObserving
+        self.canTakeOver = isObserving && !isProtocolReadOnly && allowsTakeOver
         self.supportsCodexThreadManagement = supportsCodexThreadManagement
         self.isDuplicating = isDuplicating
         self.isCreatingWorktree = isCreatingWorktree
@@ -60,6 +63,7 @@ struct SessionRowActionState: Equatable {
             canChangeReadState: sessionStore.canChangeHistoryReadState(session),
             isProtocolReadOnly: sessionStore.isProtocolReadOnlySession(session),
             isObserving: sessionStore.isSessionObserving(session),
+            allowsTakeOver: sessionStore.offersSessionTakeover(session),
             supportsCodexThreadManagement: sessionStore.supportsCodexThreadManagement(session),
             isDuplicating: sessionStore.duplicatingSessionIDs.contains(session.id),
             isCreatingWorktree: sessionStore.isCreatingWorktree,
@@ -174,7 +178,7 @@ enum SessionRowAction: Equatable {
     case togglePinned(AgentSession)
     case toggleReadState(AgentSession)
     case toggleArchived(AgentSession)
-    case takeOver(AgentSession)
+    case takeOver(AgentSession, hostScope: HostScope)
     case presentSheet(SessionActionPresentation)
     case duplicate(AgentSession)
     case compactContext(AgentSession)
@@ -207,8 +211,23 @@ enum SessionRowActionDispatcher {
             SessionRowActionController(sessionStore: sessionStore, session: session).toggleReadState()
         case let .toggleArchived(session):
             SessionRowActionController(sessionStore: sessionStore, session: session).toggleArchived()
-        case let .takeOver(session):
-            sessionStore.takeOverSession(session)
+        case let .takeOver(session, scope):
+            guard sessionStore.isSessionActionHostCurrent(scope),
+                  let current = sessionStore.sessionsByID[session.id], current.isRunning,
+                  session.activeTurnID == nil || current.activeTurnID == session.activeTurnID,
+                  !sessionStore.isProtocolReadOnlySession(current) else { return }
+            if sessionStore.selectedSessionID != session.id, sessionStore.supportsCodexThreadManagement(current) {
+                guard sessionStore.canRequestCodexTakeover(current) else { return }
+                let selection = sessionStore.currentSelectionLease()
+                Task {
+                    guard await sessionStore.selectSession(current, ifCurrent: selection),
+                          sessionStore.isSessionActionHostCurrent(selection.hostScope),
+                          sessionStore.selectedSessionID == current.id else { return }
+                    sessionStore.takeOverSession(current)
+                }
+            } else {
+                sessionStore.takeOverSession(current)
+            }
         case let .presentSheet(destination):
             guard sessionStore.isSessionActionHostCurrent(destination.hostScope) else { return }
             present(destination)
@@ -425,9 +444,9 @@ struct SessionActionMenuBody: View {
     @ViewBuilder
     private func managementActions(session: AgentSession) -> some View {
         Group {
-            if state.isObserving {
+            if state.canTakeOver {
                 Button {
-                    onAction(.takeOver(session))
+                    onAction(.takeOver(session, hostScope: hostScope))
                 } label: {
                     Label(L10n.text("ui.take_over_to_ipad"), systemImage: "hand.raised.fill")
                 }

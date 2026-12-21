@@ -1374,6 +1374,17 @@ extension ConversationDataFlowTests {
 
         XCTAssertEqual(sockets.count, 1)
         XCTAssertEqual(sockets[0].replayBufferedEventsByConnect, [false])
+        XCTAssertFalse(store.canControlSession(running))
+        XCTAssertNotEqual(store.statusMessage, L10n.text("ui.taken_over_to_ipad"))
+        store.takeOverSelectedSession()
+        XCTAssertEqual(sockets.count, 1)
+        sockets[0].emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertTrue(store.canControlSession(running))
+        XCTAssertEqual(store.statusMessage, L10n.text("ui.taken_over_to_ipad"))
+        XCTAssertTrue(sockets[0].sentTurns.isEmpty)
+        XCTAssertTrue(sockets[0].sentGuidance.isEmpty)
+        XCTAssertTrue(client.requestedSessionForks.isEmpty)
     }
 
     func testForegroundRefreshReattachDoesNotRequestContentReplay() async throws {

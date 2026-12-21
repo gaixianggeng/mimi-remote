@@ -103,7 +103,7 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(store.guideQueuedTurnNow(clientMessageID: clientMessageID))
 
         socket.onTurnSendOutcome?(clientMessageID, .accepted(turnID: "turn_fallback"))
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForSelectedActiveTurnID("turn_fallback", store: store)
 
         XCTAssertEqual(socket.sentGuidance.count, 1)
         XCTAssertEqual(store.selectedQueuedTurns.map(\.previewText), ["后续仍需等待"])

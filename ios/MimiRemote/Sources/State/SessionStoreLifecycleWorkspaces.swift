@@ -606,8 +606,26 @@ extension SessionStore {
     }
 
     func takeOverSession(_ session: AgentSession) {
-        guard !isProtocolReadOnlySession(session) else {
+        let current = sessionsByID[session.id] ?? session
+        guard !isProtocolReadOnlySession(current) else {
             setStatusMessage(L10n.text("ui.read_only"))
+            return
+        }
+        if session.id == selectedSessionID, supportsCodexThreadManagement(current) {
+            guard canRequestCodexTakeover(current), session.activeTurnID == nil || session.activeTurnID == current.activeTurnID,
+                  !isAppInBackground, !isNetworkUnavailable else { return }
+            let selection = currentSelectionLease()
+            if pendingCodexTakeover?.selection == selection { return }
+            // The existing history snapshot covers content. Attach only to the
+            // current turn, without replaying messages or submitting a new turn.
+            connectWebSocket(current, replayBufferedEvents: false)
+            guard connectedSessionID == current.id, connectedHostScope == selection.hostScope,
+                  webSocketStatus == .connecting || webSocketStatus == .connected else { return }
+            pendingCodexTakeover = (selection, current.activeTurnID)
+            if webSocketStatus == .connected {
+                let lease = HostSessionLease(hostScope: selection.hostScope, sessionID: current.id)
+                Task { [weak self] in await self?.flushRuntimeEvents(lease: lease) }
+            }
             return
         }
         setSessionControlState(.takenOver, sessionID: session.id)
@@ -616,6 +634,37 @@ extension SessionStore {
             // 回放（completed 内容仍会补播），完整回放会把旧 delta 再直播一遍。
             connectWebSocket(session, replayBufferedEvents: false)
         }
+        if session.id == selectedSessionID {
+            setStatusMessage(L10n.text("ui.taken_over_to_ipad"))
+        }
+    }
+
+    func canRequestCodexTakeover(_ session: AgentSession) -> Bool {
+        session.isRunning && supportsCodexThreadManagement(session) && !isConnectionSwitchInProgress
+            && !awaitingDesktopRecovery(session.id) && !hasActiveWriterConflict(sessionID: session.id)
+    }
+
+    // Waiting for the server is still observation. A history or list refresh
+    // must not tear down that connection merely because control is unconfirmed.
+    func isConnectingForCodexTakeover(_ session: AgentSession) -> Bool {
+        guard let request = pendingCodexTakeover, request.selection.sessionID == session.id,
+              connectedSessionID == session.id, connectedHostScope == request.selection.hostScope,
+              isSelectionLeaseCurrent(request.selection), canRequestCodexTakeover(session) else { return false }
+        return request.turnID == nil || session.activeTurnID == request.turnID
+    }
+
+    // The socket reports connected just before its opening events. A read-only
+    // snapshot, a finished turn or a changed selection must win over the tap.
+    func confirmPendingCodexTakeover(afterDraining lease: HostSessionLease) {
+        guard let request = pendingCodexTakeover, request.selection.hostScope == lease.hostScope,
+              request.selection.sessionID == lease.sessionID, webSocketStatus == .connected else { return }
+        defer { pendingCodexTakeover = nil }
+        guard isSessionHostCurrent(lease.hostScope),
+              !isAppInBackground, !isNetworkUnavailable,
+              connectionTermination == nil, !appStore.requiresRePairing,
+              let current = selectedSession, isConnectingForCodexTakeover(current),
+              current.writerHeldElsewhere != true else { return }
+        setSessionControlState(.takenOver, sessionID: current.id)
         setStatusMessage(L10n.text("ui.taken_over_to_ipad"))
     }
 

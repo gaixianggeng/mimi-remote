@@ -77,7 +77,10 @@ struct SessionListPartition: Equatable {
                 attentionList.append(session)
             } else {
                 let state = session.activityState
-                if state.isRunning || state == .draft || members[session] == .working {
+                if state.isRunning
+                    || state == .draft
+                    || members[session] == .working
+                    || (session.writerHeldElsewhere == true && session.isExternallyRunningOnComputer) {
                     activeList.append(session)
                 } else if pinnedIDs.contains(session.id) {
                     pinnedList.append(session)

@@ -33,6 +33,7 @@ import (
 )
 
 type Router struct {
+	desktopHandoff desktopHandoffControl
 	// codexWriterLocks 只在本机共享 App Server 上存在：SSH 与 Windows 受管模式没有可读的锁目录。
 	codexWriterLocks gatewayWriterLockInspector
 
@@ -261,6 +262,7 @@ func NewRouterWithInstallationIDAndOptions(
 		tailcatLocalToken, _ = ReadTailcatLocalControlToken(options.ConfigPath)
 	}
 	r := &Router{
+		desktopHandoff: desktopHandoffControl{run: bundledDesktopControl()},
 		cfg:            cfg,
 		configPath:     options.ConfigPath,
 		projects:       registry,
@@ -345,6 +347,7 @@ func NewRouterWithInstallationIDAndOptions(
 	}
 	coreAuth := auth.NewWithOptions(cfg.Auth.Token, false, auth.Options{})
 	mux.Handle("/api/local/pair/issue", coreAuth.Middleware(http.HandlerFunc(r.localPairIssue)))
+	mux.Handle(desktopHandoffPath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.controlDesktop))))
 	mux.Handle("/api/readyz", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readyz))))
 	mux.Handle(clientSessionScopePath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.reportClientSessionScope))))
 	mux.Handle("/api/version", authed(http.HandlerFunc(r.versionHandler)))

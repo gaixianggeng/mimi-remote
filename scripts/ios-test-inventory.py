@@ -842,7 +842,7 @@ def command_verify_pr(args: argparse.Namespace) -> int:
             print("UI 用例不得从 MimiRemoteTests 全量结果核验。")
             return 1
         expected = set()
-        for name, count in (("ConversationImageRecoveryUITests", 5), ("DesktopQueueUITests", 3)):
+        for name, count in (("ConversationImageRecoveryUITests", 5), ("DesktopQueueUITests", 6)):
             source = root / TEST_DIR.parent / "MimiRemoteUITests" / f"{name}.swift"
             methods = set(re.findall(r"^\s*func (test\w+)\(\)", source.read_text(encoding="utf-8"), re.M))
             if len(methods) != count:

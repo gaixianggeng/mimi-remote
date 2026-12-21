@@ -240,7 +240,7 @@ enum WorkspaceSessionRowMetrics {
         let leading = isPhone && showsRuntime
             ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
             : rowDensity.titleInset(showsRuntime: showsRuntime)
-        let spacing: CGFloat = isPhone ? 10 : sectionBoundarySpacing
+        let spacing: CGFloat = isPhone ? 16 : sectionBoundarySpacing
         return EdgeInsets(
             top: isFirst ? 0 : spacing,
             leading: leading,
@@ -308,7 +308,10 @@ enum WorkspaceSessionGroup: String, CaseIterable {
         if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
             return .needsAttention
         }
-        if state.isRunning || state == .draft || members[session] == .working {
+        if state.isRunning
+            || state == .draft
+            || members[session] == .working
+            || (session.writerHeldElsewhere == true && session.isExternallyRunningOnComputer) {
             return .running
         }
         return .recent

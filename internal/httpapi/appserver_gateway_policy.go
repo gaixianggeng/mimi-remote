@@ -135,6 +135,14 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 	scope := validated.cwdScope
 	scopeOK := validated.cwdScopeOK
 
+	// 续聊预览只需要 App Server 的状态。不读本地占用信息，也不改变旁观监听。
+	// 标记只留在本次请求的 pending 上，发往上游时由参数白名单去掉。
+	value, appServerOnly := params["mimiAppServerOnly"]
+	if appServerOnly && (value != true || p.runtimeID != appServerRuntimeCodexID ||
+		(method != "thread/list" && method != "thread/read")) {
+		return fmt.Errorf("mimiAppServerOnly 仅允许 Codex thread/list 或 thread/read 使用 true")
+	}
+
 	switch method {
 	case "thread/list", "thread/start":
 		if method == "thread/start" {
@@ -226,6 +234,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 					search.params = sanitizedGatewayThreadListParams(p.runtimeID, params)
 				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+					appServerOnly:    appServerOnly,
 					method:           method,
 					cwd:              cwd,
 					scopeID:          scope.id,
@@ -244,6 +253,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+			appServerOnly:       appServerOnly,
 			method:              method,
 			cwd:                 cwd,
 			scopeID:             scope.id,
@@ -333,7 +343,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		}); err != nil {
 			return err
 		}
-	case "thread/read", "thread/turns/list", "thread/items/list", "thread/queue/list", "thread/settings/update",
+	case "thread/read", "thread/turns/list", "thread/items/list", "thread/queue/list", "thread/queue/start", "thread/settings/update",
 		"thread/name/set", "thread/compact/start", "thread/unsubscribe", "thread/goal/get", "thread/goal/set",
 		"thread/goal/clear", "review/start":
 		threadID, ok := gatewayStringParam(params, "threadId")
@@ -347,11 +357,23 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		if gatewayMethodMutatesThread(method) && gatewayThreadRejectsWrites(thread) {
 			return gatewayWriteRejectionError(method, thread, "不能执行写操作")
 		}
+		if method == "thread/queue/start" {
+			// 上游允许省略 id 启动队首，但用户确认后队列可能已经变化。
+			id, valid := gatewayStringParam(params, "queuedSubmissionId")
+			if !valid || len(id) > 256 || len(threadID) > 256 || strings.ContainsAny(id+threadID, "\x00\r\n") ||
+				id != params["queuedSubmissionId"] || threadID != params["threadId"] {
+				return fmt.Errorf("%s 必须明确指定会话和已确认的排队消息", method)
+			}
+			if scope, ok := p.router.gatewayScopeForPath(thread.cwd); !ok || thread.cwdMissing || scope.id != thread.scopeID {
+				return fmt.Errorf("%s.threadId 不在当前授权工作区内", method)
+			}
+		}
 		if method == "thread/read" {
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+				appServerOnly:          appServerOnly,
 				method:                 method,
 				threadID:               threadID,
-				requireReadValidation:  thread.readOnly || thread.pushSeededOnly,
+				requireReadValidation:  appServerOnly || thread.readOnly || thread.pushSeededOnly,
 				expectedReadScopeID:    thread.scopeID,
 				expectedReadCWDMissing: thread.cwdMissing,
 			}); err != nil {
@@ -544,7 +566,7 @@ func gatewayWriteRejectionError(method string, thread appServerGatewayAllowedThr
 
 func gatewayMethodMutatesThread(method string) bool {
 	switch method {
-	case "thread/name/set", "thread/compact/start", "thread/goal/set", "thread/goal/clear", "thread/settings/update", "review/start":
+	case "thread/name/set", "thread/compact/start", "thread/goal/set", "thread/goal/clear", "thread/settings/update", "thread/queue/start", "review/start":
 		return true
 	default:
 		return false
@@ -918,6 +940,8 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = copyGatewayParams(params, "threadId", "turnId", "cursor", "limit", "sortDirection")
 	case "thread/queue/list":
 		sanitized = copyGatewayParams(params, "threadId", "cursor", "limit")
+	case "thread/queue/start":
+		sanitized = copyGatewayParams(params, "threadId", "queuedSubmissionId")
 	case "thread/queue/add":
 		sanitized = copyGatewayParams(params, "threadId", "input", "clientUserMessageId")
 	case "thread/settings/update":

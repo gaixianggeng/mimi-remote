@@ -165,6 +165,7 @@ var appServerAllowedMethods = map[string]struct{}{
 	"thread/items/list":       {},
 	"thread/queue/add":        {},
 	"thread/queue/list":       {},
+	"thread/queue/start":      {},
 	"thread/settings/update":  {},
 	"thread/name/set":         {},
 	"thread/compact/start":    {},
@@ -278,6 +279,8 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	AppServerOnlyReads          bool `json:"app_server_only_reads_v1,omitempty"`
+	DesktopHandoff              bool `json:"desktop_handoff_v1,omitempty"`
 	ReleaseWriterWhenIdle       bool `json:"release_writer_when_idle,omitempty"`
 	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
@@ -366,6 +369,7 @@ type appServerGatewayPolicy struct {
 }
 
 type appServerGatewayPendingThreadRequest struct {
+	appServerOnly          bool
 	pendingSeq             uint64
 	clientSinkGen          uint64
 	method                 string
@@ -604,6 +608,8 @@ func (r *Router) appServerGatewayURLForRuntime(req *http.Request, runtimeID stri
 func (r *Router) codexAppServerChannel(req *http.Request, gatewayAvailable bool) appServerChannel {
 	codexSpec, _ := appServerRuntimeSpecFor(appServerRuntimeCodexID)
 	codexSpec.Capabilities.ReleaseWriterWhenIdle = r.supportsCodexIdleRelease()
+	codexSpec.Capabilities.AppServerOnlyReads = gatewayAvailable
+	codexSpec.Capabilities.DesktopHandoff = gatewayAvailable && r.supportsDesktopHandoff()
 	return appServerChannel{
 		ID:               codexSpec.ID,
 		RuntimeID:        codexSpec.ID,

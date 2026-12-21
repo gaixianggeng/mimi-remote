@@ -188,6 +188,163 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
         XCTAssertGreaterThan(AdaptiveRuntimeFilterControl.minimumScrollableWidth, 100)
     }
 
+    func testGeometricGlyphStatusPipOnlyShowsForFailedStatus() {
+        let idle = makeSession(id: "s-idle", projectID: "p-1", status: "history", runtimeProvider: "codex")
+        let running = makeSession(id: "s-run", projectID: "p-1", status: "running", runtimeProvider: "codex")
+        let waiting = makeSession(id: "s-wait", projectID: "p-1", status: "waiting_for_input", runtimeProvider: "codex")
+        let failed = makeSession(id: "s-fail", projectID: "p-1", status: "failed", runtimeProvider: "codex")
+
+        XCTAssertFalse(SessionIndexRow.showsGeometricStatusPip(for: idle.displayStatus(foregroundActivity: nil)))
+        XCTAssertFalse(SessionIndexRow.showsGeometricStatusPip(for: running.displayStatus(foregroundActivity: nil)))
+        XCTAssertFalse(SessionIndexRow.showsGeometricStatusPip(for: waiting.displayStatus(foregroundActivity: nil)))
+        XCTAssertTrue(SessionIndexRow.showsGeometricStatusPip(for: failed.displayStatus(foregroundActivity: nil)))
+    }
+
+    func testCompactStatusPillSpecForComputerRunningWaitingAndLocalRunning() {
+        var computerRunning = makeSession(
+            id: "s-comp-run",
+            projectID: "p-1",
+            status: "history",
+            runtimeProvider: "agy"
+        )
+        computerRunning.writerHeldElsewhere = true
+        computerRunning.externalSyncState = ExternalSessionSyncState(activity: .busy)
+        let computerRunningStatus = computerRunning.displayStatus(foregroundActivity: nil)
+        let computerRunningPill = SessionIndexRow.compactStatusPillSpec(
+            for: computerRunning,
+            status: computerRunningStatus
+        )
+        XCTAssertEqual(computerRunningPill.leading, .systemImage("desktopcomputer"))
+        XCTAssertTrue(computerRunningPill.title.isEmpty)
+        XCTAssertEqual(computerRunningPill.accessibilityLabel, computerRunningStatus.title)
+        XCTAssertEqual(computerRunningPill.tone, .computerRunningIcon)
+        XCTAssertEqual(WorkspaceSessionGroup.of(computerRunning), .running)
+        let partition = SessionListPartition(sessions: [computerRunning])
+        XCTAssertEqual(partition.active.map(\.id), [computerRunning.id])
+
+        var computerWaiting = makeSession(
+            id: "s-comp-wait",
+            projectID: "p-1",
+            status: "running",
+            runtimeProvider: "claude"
+        )
+        computerWaiting.canAcceptDirectInput = false
+        computerWaiting.claudeOwner = ClaudeSessionOwner(
+            entrypoint: "cli",
+            kind: "interactive",
+            status: "waiting",
+            pid: 7,
+            waitingKind: .permission
+        )
+        let computerWaitingStatus = computerWaiting.displayStatus(foregroundActivity: nil)
+        let computerWaitingPill = SessionIndexRow.compactStatusPillSpec(
+            for: computerWaiting,
+            status: computerWaitingStatus
+        )
+        XCTAssertEqual(computerWaitingPill.tone, .awaitingReplyIcon)
+        XCTAssertEqual(computerWaitingPill.accessibilityLabel, computerWaitingStatus.title)
+
+        let localWaiting = makeSession(
+            id: "s-local-wait",
+            projectID: "p-1",
+            status: "waiting_for_input",
+            runtimeProvider: "codex"
+        )
+        let localWaitingStatus = localWaiting.displayStatus(foregroundActivity: nil)
+        let localWaitingPill = SessionIndexRow.compactStatusPillSpec(
+            for: localWaiting,
+            status: localWaitingStatus
+        )
+        XCTAssertEqual(localWaitingPill.tone, .awaitingReplyIcon)
+        XCTAssertEqual(localWaitingPill.accessibilityLabel, localWaitingStatus.title)
+
+        var localRunning = makeSession(
+            id: "s-local-run",
+            projectID: "p-1",
+            status: "running",
+            runtimeProvider: "codex"
+        )
+        localRunning.activeTurnID = "turn-1"
+        let localRunningStatus = localRunning.displayStatus(foregroundActivity: nil)
+        let localRunningPill = SessionIndexRow.compactStatusPillSpec(
+            for: localRunning,
+            status: localRunningStatus
+        )
+        XCTAssertEqual(localRunningPill.leading, .activeDot)
+        XCTAssertEqual(localRunningPill.title, localRunningStatus.title)
+        XCTAssertEqual(localRunningPill.tone, .localRunning)
+    }
+
+    func testGeometricGlyphComputerRunningAndUnreadRowsStaySingleLineOnPhoneWidth() throws {
+        let suite = "WideIPadSidebarAndGlyphTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+
+        var runningOnComputer = makeSession(
+            id: "s-agy-comp",
+            projectID: "p-1",
+            status: "history",
+            runtimeProvider: "agy"
+        )
+        runningOnComputer.title = "Ops 目录会话小红书文案"
+        runningOnComputer.sessionOrigin = "other"
+        runningOnComputer.writerHeldElsewhere = true
+        runningOnComputer.externalSyncState = ExternalSessionSyncState(activity: .busy)
+
+        let runningRow = SessionIndexRow(
+            session: runningOnComputer,
+            foregroundActivity: nil,
+            isSelected: false,
+            isPinned: false,
+            isArchived: false,
+            reminder: nil,
+            isObserving: true,
+            isUnread: false,
+            density: .compact,
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: false,
+            currentDate: { now }
+        )
+        .environmentObject(theme)
+        .environment(\.dynamicTypeSize, .large)
+        .frame(width: 350)
+
+        let runningHeight = try XCTUnwrap(ImageRenderer(content: runningRow).uiImage).size.height
+        XCTAssertEqual(runningHeight, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
+
+        var unreadHistory = makeSession(
+            id: "s-agy-unread",
+            projectID: "p-1",
+            status: "history",
+            runtimeProvider: "agy"
+        )
+        unreadHistory.title = "Grok 视频生成小红书文案"
+        unreadHistory.sessionOrigin = "other"
+
+        let unreadRow = SessionIndexRow(
+            session: unreadHistory,
+            foregroundActivity: nil,
+            isSelected: false,
+            isPinned: false,
+            isArchived: false,
+            reminder: nil,
+            isObserving: false,
+            isUnread: true,
+            density: .compact,
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: false,
+            currentDate: { now }
+        )
+        .environmentObject(theme)
+        .environment(\.dynamicTypeSize, .large)
+        .frame(width: 350)
+
+        let unreadHeight = try XCTUnwrap(ImageRenderer(content: unreadRow).uiImage).size.height
+        XCTAssertEqual(unreadHeight, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
+    }
+
     private func makeSession(
         id: String,
         projectID: String,

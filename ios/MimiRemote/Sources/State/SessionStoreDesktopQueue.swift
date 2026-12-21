@@ -16,7 +16,6 @@ struct DesktopQueueState: Equatable {
         DesktopQueueState(available: true, settings: settings, latestTurnID: latestTurnID)
     }
     var isSending: Bool { pendingID != nil && delivery == nil }
-    var displayPendingText: String { pendingText.isEmpty ? text : pendingText }
     var canSend: Bool {
         available && pendingID == nil && delivery != .unsupported
             && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

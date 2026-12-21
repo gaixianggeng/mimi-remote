@@ -16,11 +16,23 @@ enum CodexSubagentItemProjection {
         return (child?["thread_spawn"] ?? child?["threadSpawn"])?.objectValue ?? [:]
     }
 
+    /// A worker can report back to its parent or contact a peer. Only
+    /// lifecycle events describe a child, even if interaction arrives first.
+    static func lifecycleChildID(from item: Object, parent: SessionID) -> SessionID? {
+        guard item["agentPath"]?.stringValue != "/root",
+              let id = validID(item["agentThreadId"]?.stringValue), id != parent else { return nil }
+        // Older history omitted kind. Explicit null and unknown kinds are not lifecycle events.
+        if let kind = item["kind"], !["started", "completed", "interrupted"].contains(kind.stringValue ?? "") {
+            return nil
+        }
+        return id
+    }
+
     static func contextSubagents(from item: Object, parentThreadID: SessionID?) -> [SessionContextSubagent] {
         guard let parent = validID(parentThreadID) else { return [] }
         switch item["type"]?.stringValue {
         case "subAgentActivity":
-            guard let id = validID(item["agentThreadId"]?.stringValue), id != parent else { return [] }
+            guard let id = lifecycleChildID(from: item, parent: parent) else { return [] }
             let kind = item["kind"]?.stringValue
             let status: String?
             switch kind {
@@ -36,7 +48,8 @@ enum CodexSubagentItemProjection {
                 agentPath: text(item, "agentPath"), startsExecution: kind == "started"
             )]
         case "collabAgentToolCall":
-            guard (item["senderThreadId"]?.stringValue ?? parent) == parent else { return [] }
+            guard item["senderThreadId"] == nil || item["senderThreadId"]?.stringValue == parent,
+                  !["sendMessage", "sendInput", "send_message", "send_input"].contains(item["tool"]?.stringValue ?? "") else { return [] }
         default: return []
         }
 

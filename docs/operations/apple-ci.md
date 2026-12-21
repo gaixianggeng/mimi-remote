@@ -127,7 +127,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 
 `PR Gate` 仍是必需检查。所有命中任务都要成功。范围标记缺失、测试失败、取消或无凭证跳过会阻止合并。
 
-- 普通 iOS 改动使用 `Studio Apple / ios`，覆盖预检、核心和两组 UI。UI 一次启动，按方法核验图片恢复 5 项和桌面队列 3 项。
+- 普通 iOS 改动使用 `Studio Apple / ios`，覆盖预检、核心和两组 UI。UI 一次启动，按方法核验图片恢复 5 项和桌面队列 6 项。
 - `ios_full=true` 时，PR Gate 调用 `iOS Full Tests`。Studio 用 `ios_ui` 单独证明预检和 UI，核心由同一份全量结果核对。只有 `full` 的有效凭证或托管全量通过后，才能合并。两种 iOS 凭证不可互换。
 - 托管回退共用 M5 模拟器准备步骤，按 Git 模块树、构建脚本、依赖锁和工具链取缓存。只有 main 推送的核心回归通过后才保存模拟器缓存。
 
