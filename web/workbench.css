@@ -41,6 +41,8 @@ p { text-wrap: pretty; }
 :lang(zh) :is(.lede, .body) { line-height: 1.8; }
 .meta, .fine, figcaption { color: var(--ink-3); font-size: .86rem; }
 .meta { margin-top: 19px; }
+.setup-hint { margin-top: 8px; max-width: 38em; line-height: 1.6; text-wrap: balance; }
+.setup-hint .arrow { font-size: inherit; white-space: nowrap; }
 .fine { margin-top: 16px; max-width: 32em; }
 .row-links, .actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .row-links { gap: 12px 26px; margin-top: 22px; }
@@ -249,6 +251,7 @@ details[open] summary::after { content: "−"; }
   .intro .actions { justify-content: center; margin-top: 22px; gap: 9px; }
   .intro .pill { font-size: .91rem; padding: 7px 15px; gap: 6px; }
   .meta { font-size: .77rem; margin-top: 14px; }
+  .setup-hint { margin: 8px auto 0; max-width: 28em; }
   .eyebrow { font-size: .86rem; margin-bottom: 12px; }
   .stage { width: 100%; gap: 23px; }
   .stage .switch { order: -1; }
