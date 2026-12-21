@@ -528,9 +528,11 @@ struct CodexAppServerRequestBuilder {
     func controlledGlobalThreadList(
         limit: Int? = 50,
         cursor: String? = nil,
-        useStateDBOnly: Bool = false
+        useStateDBOnly: Bool = false,
+        appServerOnly: Bool = false
     ) -> CodexAppServerRequestSpec {
         CodexAppServerRequestSpec(method: "thread/list", params: CodexAppServerJSONValue.objectValue([
+            "mimiAppServerOnly": appServerOnly ? .bool(true) : nil,
             "limit": limit.map { .int(Int64($0)) },
             "cursor": cursor.map { .string($0) },
             "sortKey": .string("updated_at"),
@@ -810,8 +812,9 @@ struct CodexAppServerRequestBuilder {
         return CodexAppServerRequestSpec(method: "thread/takeover", params: .object(params))
     }
 
-    func threadRead(threadID: String, includeTurns: Bool = false) -> CodexAppServerRequestSpec {
+    func threadRead(threadID: String, includeTurns: Bool = false, appServerOnly: Bool = false) -> CodexAppServerRequestSpec {
         CodexAppServerRequestSpec(method: "thread/read", params: CodexAppServerJSONValue.objectValue([
+            "mimiAppServerOnly": appServerOnly ? .bool(true) : nil,
             "threadId": .string(threadID),
             "includeTurns": .bool(includeTurns)
         ]))

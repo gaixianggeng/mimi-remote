@@ -918,6 +918,7 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
+            if isConnectingForCodexTakeover(refreshed) { return true }
             if refreshed.cwdMissing == true
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
@@ -952,12 +953,15 @@ extension SessionStore {
         } else if session.isRunning {
             // 其他客户端正在运行：先加载历史。AGY / Claude 电脑端持有会话建立只读订阅以接收
             // `transcript_growth` / `released` 推送（输入框仍由 allowsDirectInput 锁定）；其他只读观察保持断链。
+            let generation = webSocketConnectionGeneration
             await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
+            let attachedDuringLoad = generation != webSocketConnectionGeneration && connectedSessionID == session.id
+                && (canControlSession(latestSession) || isConnectingForCodexTakeover(latestSession))
             if latestSession.isHeldOnComputer {
                 connectWebSocket(latestSession, replayBufferedEvents: false, allowNonRunning: true)
-            } else {
+            } else if !attachedDuringLoad {
                 disconnectWebSocket()
             }
         } else {
@@ -1004,6 +1008,7 @@ extension SessionStore {
             }
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
+            if isConnectingForCodexTakeover(latestSession) { return true }
             if latestSession.cwdMissing == true
                 || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()

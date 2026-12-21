@@ -95,7 +95,7 @@ func (b *codexGatewayBroker) observeTurnResponse(messageType int, payload []byte
 		return true
 	}
 	switch attempt.method {
-	case "turn/start":
+	case "turn/start", "thread/queue/start":
 		if result.Turn.Status == "inProgress" {
 			if _, ended := attempt.ended[result.Turn.ID]; ended {
 				break
@@ -127,7 +127,7 @@ func (b *codexGatewayBroker) observeTurnEventLocked(threadID, turnID string, end
 			continue
 		}
 		attempt.observed = true
-		if !ended || turnID == "" || attempt.method != "turn/start" {
+		if !ended || turnID == "" || (attempt.method != "turn/start" && attempt.method != "thread/queue/start") {
 			continue
 		}
 		if _, seen := attempt.ended[turnID]; seen {

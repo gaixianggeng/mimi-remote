@@ -650,9 +650,11 @@ extension UnifiedWorkbenchShell {
     ) -> some View {
         let session = item.session
         let isDuty = item.kind == .needYou || item.kind == .running
+        let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
+        let displayStatus = session.displayStatus(foregroundActivity: foregroundActivity)
         let glyphState = SessionGeometricGlyphResolver.visualState(
             for: session,
-            foregroundActivity: sessionStore.foregroundActivity(for: session.id),
+            foregroundActivity: foregroundActivity,
             kind: item.kind
         )
 
@@ -664,7 +666,7 @@ extension UnifiedWorkbenchShell {
                     sessionID: session.id,
                     state: glyphState,
                     size: 20,
-                    showsStatusPip: isDuty,
+                    showsStatusPip: item.kind == .needYou && SessionIndexRow.showsGeometricStatusPip(for: displayStatus),
                     pipCutoutColor: tokens.sidebarBackground
                 )
 
@@ -720,31 +722,59 @@ extension UnifiedWorkbenchShell {
     ) -> some View {
         switch item.kind {
         case .needYou:
-            let color = SessionGeometricGlyphResolver.strokeColor(
-                paletteIndex: 0,
-                state: .needsAttention,
-                colorScheme: colorScheme
+            let status = item.session.displayStatus(
+                foregroundActivity: sessionStore.foregroundActivity(for: item.session.id)
             )
-            Text(item.session.displayStatus(foregroundActivity: nil).title)
-                .font(themeStore.uiFont(size: 10.5, weight: .semibold))
-                .foregroundStyle(color)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
+            let pillSpec = SessionIndexRow.compactStatusPillSpec(for: item.session, status: status)
+            if pillSpec.tone == .awaitingReplyIcon {
+                SessionAwaitingReplyIcon(
+                    size: 17,
+                    strokeColor: tokens.secondaryText,
+                    dotColor: tokens.warning
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(pillSpec.accessibilityLabel)
+            } else {
+                let color = SessionGeometricGlyphResolver.strokeColor(
+                    paletteIndex: 0,
+                    state: .needsAttention,
+                    colorScheme: colorScheme
+                )
+                Text(pillSpec.title)
+                    .font(themeStore.uiFont(size: 10.5, weight: .semibold))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.15), in: Capsule())
+                    .fixedSize()
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(pillSpec.accessibilityLabel)
+            }
         case .running:
             let color = SessionGeometricGlyphResolver.strokeColor(
                 paletteIndex: 0,
                 state: .running,
                 colorScheme: colorScheme
             )
-            Text(L10n.text("ui.in_progress"))
-                .font(themeStore.uiFont(size: 10.5, weight: .semibold))
-                .foregroundStyle(color)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
+            let status = item.session.displayStatus(
+                foregroundActivity: sessionStore.foregroundActivity(for: item.session.id)
+            )
+            if status.systemImage == "desktopcomputer" {
+                Image(systemName: "desktopcomputer")
+                    .font(themeStore.uiFont(size: 12, weight: .medium))
+                    .foregroundStyle(color)
+                    .fixedSize()
+                    .accessibilityLabel(status.title)
+            } else {
+                Text(L10n.text("ui.in_progress"))
+                    .font(themeStore.uiFont(size: 10.5, weight: .semibold))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.15), in: Capsule())
+                    .fixedSize()
+                    .accessibilityLabel(L10n.text("ui.in_progress"))
+            }
         case .justCompleted, .pinned, .recent:
             if let date = item.session.recencyAt ?? item.session.updatedAt ?? item.session.createdAt {
                 Text(SessionListPresentation.timestampText(for: date, now: now))

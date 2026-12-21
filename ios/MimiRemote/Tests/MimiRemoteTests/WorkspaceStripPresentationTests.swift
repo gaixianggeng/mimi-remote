@@ -2224,6 +2224,15 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             guard visited.insert(objectID).inserted else { return nil }
 
             if accessibilityIdentifier(of: object) == identifier {
+                // iOS 26 的工具栏容器可能和内部按钮共用标识。等待可用状态
+                // 和触发操作都应使用按钮本身，容器没有禁用状态，也无法点击。
+                if !object.isAccessibilityElement,
+                   let children = object.accessibilityElements, children.count == 1,
+                   let button = children.first as? NSObject,
+                   button.isAccessibilityElement, button.accessibilityTraits.contains(.button),
+                   accessibilityIdentifier(of: button) == identifier {
+                    return button
+                }
                 return object
             }
 

@@ -18,7 +18,7 @@ final class DesktopQueueUITests: XCTestCase {
         app.terminate()
     }
 
-    func testDesktopConversationOffersSendWithoutLockOrBranchAndKeepsRejectedText() {
+    func testDesktopConversationOffersSendAndForkAndKeepsRejectedText() {
         app.launch()
         let send = app.buttons["desktopQueue.send"]
         XCTAssertTrue(send.waitForExistence(timeout: 15))
@@ -44,6 +44,154 @@ final class DesktopQueueUITests: XCTestCase {
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         XCTAssertEqual(input.value as? String, "Review the changes")
         XCTAssertTrue(send.isEnabled)
+    }
+
+    func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
+        app.launch()
+        let fork = app.buttons["desktopQueue.fork"]
+        XCTAssertTrue(fork.waitForExistence(timeout: 15))
+        XCTAssertTrue(fork.isHittable)
+        fork.tap()
+        XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
+        let title = app.textFields["desktopFork.title"]
+        XCTAssertEqual(title.value as? String, "mimi · Desktop Queue")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ChatGPT")).firstMatch.exists)
+        let sheet = XCTAttachment(screenshot: app.screenshot())
+        sheet.name = "DesktopFork"
+        sheet.lifetime = .keepAlways
+        add(sheet)
+        app.buttons["desktopHandoff.cancel"].tap()
+        XCTAssertTrue(fork.waitForExistence(timeout: 5))
+        let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
+        XCTAssertEqual(input.value as? String, "Review the changes")
+        XCTAssertFalse(app.buttons["desktopFork.confirm"].exists)
+    }
+
+    func testQueuedRowHasTrailingForkAndCancelKeepsOriginalSubmission() throws {
+        app.launchArguments.append("--debug-desktop-pending")
+        app.launch()
+        let pending = app.descendants(matching: .any)["desktopQueue.pending"].firstMatch
+        XCTAssertTrue(pending.waitForExistence(timeout: 15))
+        let more = app.buttons["desktopQueue.more"]
+        let fork = app.buttons["desktopQueue.fork"]
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        XCTAssertLessThanOrEqual(pending.frame.maxX, more.frame.minX)
+        XCTAssertLessThanOrEqual(more.frame.maxX, fork.frame.minX)
+        XCTAssertFalse(app.buttons["queuedTurn.steer"].exists)
+        fork.tap()
+        let title = app.textFields["desktopFork.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "排队消息留在原处")).firstMatch.exists)
+        title.tap()
+        title.typeText("!")
+        XCTAssertTrue((title.value as? String)?.contains("!") == true)
+        app.buttons["desktopFork.directory"].tap()
+        let worktree = app.buttons["独立工作树"]
+        XCTAssertTrue(worktree.waitForExistence(timeout: 4))
+        worktree.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        let hint = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "不含未提交的改动")).firstMatch
+        XCTAssertTrue(hint.waitForExistence(timeout: 4))
+        XCTAssertLessThan(hint.frame.maxY, app.buttons["desktopFork.confirm"].frame.minY)
+        XCTAssertTrue((title.value as? String)?.contains("!") == true)
+        app.buttons["desktopHandoff.cancel"].tap()
+        XCTAssertTrue(pending.waitForExistence(timeout: 5))
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        more.tap()
+        XCTAssertTrue(app.buttons["desktopQueue.handoff"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["desktopQueue.check"].exists)
+        XCTAssertFalse(app.buttons["desktopHandoff.quit"].exists)
+    }
+
+    func testRecoveryStartsSelectedAllowsQueueChoiceAndCanBePostponed() throws {
+        app.launchArguments.append("--debug-desktop-recovery")
+        app.launch()
+        let recovery = app.buttons["desktopRecovery.reopen"]
+        XCTAssertTrue(recovery.waitForExistence(timeout: 15))
+        recovery.tap()
+        let confirm = app.buttons["desktopRecovery.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirm.label.contains("3"))
+        let step = app.descendants(matching: .any)["desktopHandoff.step"].firstMatch
+        XCTAssertTrue(step.label.contains("选择会话"))
+        let later = app.buttons["desktopHandoff.cancel"]
+        XCTAssertEqual(later.label, "暂不继续")
+        XCTAssertLessThan(later.frame.midX, confirm.frame.midX)
+        XCTAssertFalse(app.buttons["desktopHandoff.done"].exists)
+        let rows = app.buttons.matching(identifier: "desktopRecovery.row")
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertTrue(rows.element(boundBy: 1).isSelected)
+        let sheet = XCTAttachment(screenshot: app.screenshot())
+        sheet.name = "DesktopRecovery"
+        sheet.lifetime = .keepAlways
+        add(sheet)
+        app.buttons["desktopRecovery.all"].tap()
+        XCTAssertFalse(confirm.isEnabled)
+        rows.element(boundBy: 0).tap()
+        XCTAssertTrue(confirm.isEnabled)
+        XCTAssertTrue(confirm.label.contains("1"))
+        app.buttons["desktopRecovery.mode"].tap()
+        let prioritize = app.buttons["先处理排队消息"]
+        XCTAssertTrue(prioritize.waitForExistence(timeout: 3))
+        prioritize.tap()
+        XCTAssertTrue(app.staticTexts["先处理排队消息时，不会另外发送续做指令。"].waitForExistence(timeout: 4))
+        app.buttons["desktopHandoff.cancel"].tap()
+        XCTAssertTrue(recovery.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["desktopQueue.send"].exists)
+        recovery.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirm.label.contains("1"))
+        XCTAssertTrue(rows.element(boundBy: 0).isSelected)
+        XCTAssertFalse(rows.element(boundBy: 1).isSelected)
+
+        // The offline fixture rejects the request. Review must still show a
+        // distinct result step, keep retry available, and dismiss on the right.
+        confirm.tap()
+        let done = app.buttons["desktopHandoff.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertEqual(done.label, "完成")
+        XCTAssertFalse(later.exists)
+        XCTAssertTrue(step.label.contains("接回结果"))
+        XCTAssertTrue(app.staticTexts["1 个会话需核对"].exists)
+        XCTAssertTrue(confirm.isEnabled)
+        XCTAssertTrue(confirm.label.contains("重试"))
+        XCTAssertGreaterThan(done.frame.midX, confirm.frame.midX)
+        let result = XCTAttachment(screenshot: app.screenshot())
+        result.name = "DesktopRecoveryResult"
+        result.lifetime = .keepAlways
+        add(result)
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(recovery.waitForExistence(timeout: 5))
+
+        app.launchArguments.append("--debug-desktop-recovery-result")
+        app.launch()
+        XCTAssertTrue(done.waitForExistence(timeout: 15))
+        let summary = app.staticTexts["已接回 3 个会话"]
+        XCTAssertTrue(summary.exists)
+        XCTAssertGreaterThan(done.frame.midX, summary.frame.midX)
+        XCTAssertFalse(later.exists)
+        XCTAssertFalse(confirm.exists)
+        XCTAssertEqual(rows.count, 0)
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+
+        // With one short row the form must shrink instead of leaving a large
+        // empty region between the session and the confirmation button.
+        app.launchArguments.removeAll { $0.hasPrefix("--debug-desktop-recovery") }
+        app.launchArguments.append("--debug-desktop-recovery-single")
+        app.launch()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 15))
+        XCTAssertEqual(rows.count, 1)
+        let row = rows.element(boundBy: 0)
+        XCTAssertTrue(row.isSelected && confirm.isHittable)
+        let gap = confirm.frame.minY - row.frame.maxY
+        XCTAssertGreaterThan(gap, 0)
+        XCTAssertLessThan(gap, 64)
+        let single = XCTAttachment(screenshot: app.screenshot())
+        single.name = "DesktopRecoverySingle"
+        single.lifetime = .keepAlways
+        add(single)
     }
 
     func testLandscapeKeyboardReturnsToBottomWithDraft() throws {

@@ -35,6 +35,7 @@
 		447AEF667C411AD868EC73A0 /* OnboardingCopyCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D4B7DCB2B42F920D777483 /* OnboardingCopyCatalog.swift */; };
 		46A365270584A3428ABC7936 /* HostStoreFrontDoorRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4B237B273C4752F1393B508 /* HostStoreFrontDoorRestoreTests.swift */; };
 		4A86FAFC7F5F7B340CEBA701 /* SessionsWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B526F006E20276DF010C80F /* SessionsWindowView.swift */; };
+		529F955EB38C0E4E4F96CFE0 /* DesktopHandoffSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DB7DC861979BFC926CB59BF /* DesktopHandoffSettings.swift */; };
 		557B0984658C638BB34263B1 /* CodexRuntimeUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A42A71A178E9201DF22627CF /* CodexRuntimeUpdateTests.swift */; };
 		55890CE55F1490D69AEE1311 /* CodexRuntimeUpdateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38D15A7C1D953F0F40CFC76 /* CodexRuntimeUpdateStore.swift */; };
 		56C9079C59B6E5BA524D68C8 /* ModuleControlsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD1EB9E7DF5E2AD9AE3FFAF5 /* ModuleControlsTests.swift */; };
@@ -97,6 +98,8 @@
 		E1ABB08A98F543D0B14D9A0C /* CodexDesktopLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0E629BBF09C51B704E1BEBD /* CodexDesktopLink.swift */; };
 		E1BE3D2E8D8A4F2E50236DC3 /* SystemPrivacySettingsClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C3BE1BEFF7B67CA613F386C /* SystemPrivacySettingsClient.swift */; };
 		E315A720A10E9DC2DEC52514 /* AgentModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC7976BAA1C4222A9CE0CF24 /* AgentModels.swift */; };
+		E35BC104D8F354E1B43406FC /* DesktopHandoffControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 884605A7FD537E6312248016 /* DesktopHandoffControl.swift */; };
+		E625C155F0CD8235333E4385 /* DesktopHandoffControlTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5517F8F7BDD82896DCC8BC43 /* DesktopHandoffControlTests.swift */; };
 		E69A1AE53A6D6F073F9718B0 /* AppUpdateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD370321E5A2003E97312162 /* AppUpdateStore.swift */; };
 		E9A8B8DA59B78B70513CE94B /* ModuleChangePresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 509C3157F7B0D582B0E2633D /* ModuleChangePresentation.swift */; };
 		EA4504D90D7C7CFD68E2A4EE /* CodexLocalSSHTransactions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 965C47FF03ACCF0B92A0B95A /* CodexLocalSSHTransactions.swift */; };
@@ -134,6 +137,7 @@
 		1986CF55627D6A29668B3B10 /* TailcatRelaySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailcatRelaySettings.swift; sourceTree = "<group>"; };
 		1AE25E5AEC2D1798E2848DB9 /* AgentdSupervisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentdSupervisor.swift; sourceTree = "<group>"; };
 		1DAB18AEF5855C9B0874A235 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
+		1DB7DC861979BFC926CB59BF /* DesktopHandoffSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopHandoffSettings.swift; sourceTree = "<group>"; };
 		1F17DD694E825499E8C8965E /* AgentDiagnosticsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDiagnosticsModels.swift; sourceTree = "<group>"; };
 		22B9EB7B9243BF6303A6265E /* TerminalLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLauncher.swift; sourceTree = "<group>"; };
 		23F74B5D9E56A3A1D935771F /* OnboardingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingStore.swift; sourceTree = "<group>"; };
@@ -159,6 +163,7 @@
 		4A4847134E49077F02AF8BBE /* StatusComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusComponents.swift; sourceTree = "<group>"; };
 		4B526F006E20276DF010C80F /* SessionsWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionsWindowView.swift; sourceTree = "<group>"; };
 		509C3157F7B0D582B0E2633D /* ModuleChangePresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleChangePresentation.swift; sourceTree = "<group>"; };
+		5517F8F7BDD82896DCC8BC43 /* DesktopHandoffControlTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopHandoffControlTests.swift; sourceTree = "<group>"; };
 		5F99C0872C5C1DA7EEA3DA0F /* AgentDiagnosticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentDiagnosticsTests.swift; sourceTree = "<group>"; };
 		63E0418360C87C9E75E7C24A /* MimiRemoteMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MimiRemoteMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		65A1F6C9083100B357785093 /* CodexLocalSSHConfiguratorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexLocalSSHConfiguratorTests.swift; sourceTree = "<group>"; };
@@ -173,6 +178,7 @@
 		7FFA7B23F33434FE3B8F6711 /* DiagnosticsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsStore.swift; sourceTree = "<group>"; };
 		8337E599BD68DA0390E39BF0 /* WorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTests.swift; sourceTree = "<group>"; };
 		844F62A484FAA73C3726BD98 /* OnboardingChecklistStepView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingChecklistStepView.swift; sourceTree = "<group>"; };
+		884605A7FD537E6312248016 /* DesktopHandoffControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopHandoffControl.swift; sourceTree = "<group>"; };
 		8BE4D38858D995BC12D0856A /* QRCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeView.swift; sourceTree = "<group>"; };
 		8BE60EA7F49423B973B9EB6F /* RuntimeBrandMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeBrandMark.swift; sourceTree = "<group>"; };
 		8C1717DA793AF3CE77106578 /* HostStoreCodexSessionRepairTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostStoreCodexSessionRepairTests.swift; sourceTree = "<group>"; };
@@ -285,6 +291,7 @@
 		4851EC28A741A7D1F86397E2 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
+				1DB7DC861979BFC926CB59BF /* DesktopHandoffSettings.swift */,
 				0B8B42F16AE872A2164A2C14 /* MacSettingsView.swift */,
 				1986CF55627D6A29668B3B10 /* TailcatRelaySettings.swift */,
 			);
@@ -333,6 +340,7 @@
 				A42A71A178E9201DF22627CF /* CodexRuntimeUpdateTests.swift */,
 				93545430E8B4FE9B385BB5F4 /* DashboardAndSettingsTests.swift */,
 				9C35C5D9E56DB2D5E11CC261 /* DeepSeekConfigurationTests.swift */,
+				5517F8F7BDD82896DCC8BC43 /* DesktopHandoffControlTests.swift */,
 				24B06CDBE2D2236E362381FA /* DesktopSessionsTests.swift */,
 				CD9C769FE0C720F90A362AAB /* ExtraSessionSourcesTests.swift */,
 				8C1717DA793AF3CE77106578 /* HostStoreCodexSessionRepairTests.swift */,
@@ -415,6 +423,7 @@
 			isa = PBXGroup;
 			children = (
 				1AE25E5AEC2D1798E2848DB9 /* AgentdSupervisor.swift */,
+				884605A7FD537E6312248016 /* DesktopHandoffControl.swift */,
 				0665418B45A53032B38134E3 /* MimiRemoteMacApp.swift */,
 				180AAB313BFE0847249E42C9 /* WorkspaceDelegate.swift */,
 			);
@@ -619,6 +628,8 @@
 				B1BDA8FB929DF39C4003E85C /* CodexSharedSetupView.swift in Sources */,
 				78843D42483895178C480F25 /* DashboardView.swift in Sources */,
 				646E5B1D36C74B419372EBE4 /* DeepSeekConfiguration.swift in Sources */,
+				E35BC104D8F354E1B43406FC /* DesktopHandoffControl.swift in Sources */,
+				529F955EB38C0E4E4F96CFE0 /* DesktopHandoffSettings.swift in Sources */,
 				4418436C88B37CA2D8829E94 /* DesktopSessionModels.swift in Sources */,
 				232D0769A032A5FA168CDDAF /* DiagnosticsStore.swift in Sources */,
 				0CA331176F893C656E0CCDA1 /* DiagnosticsView.swift in Sources */,
@@ -687,6 +698,7 @@
 				557B0984658C638BB34263B1 /* CodexRuntimeUpdateTests.swift in Sources */,
 				8BFD2B74CC51555B629389F2 /* DashboardAndSettingsTests.swift in Sources */,
 				9819A85F69F0BCD02F07153B /* DeepSeekConfigurationTests.swift in Sources */,
+				E625C155F0CD8235333E4385 /* DesktopHandoffControlTests.swift in Sources */,
 				3E0E63586C6760C342523BAF /* DesktopSessionsTests.swift in Sources */,
 				BF47C9DA516C6242CE72A68E /* ExtraSessionSourcesTests.swift in Sources */,
 				C8B87ED3A455F4D40A2441AC /* HostStoreCodexSessionRepairTests.swift in Sources */,

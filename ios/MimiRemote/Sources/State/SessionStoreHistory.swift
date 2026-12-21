@@ -1095,6 +1095,7 @@ extension SessionStore {
                     clearForegroundActivity(sessionID: session.id)
                     clearRuntimeActivity(sessionID: session.id)
                 } else if !canControlSession(refreshed),
+                          !isConnectingForCodexTakeover(refreshed),
                           !refreshed.isHeldOnComputer,
                           connectedSessionID == refreshed.id {
                     disconnectWebSocket()

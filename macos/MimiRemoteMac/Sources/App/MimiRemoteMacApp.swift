@@ -7,6 +7,9 @@ import SwiftUI
 enum MimiRemoteMacMain {
     @MainActor
     static func main() {
+        if CommandLine.arguments.dropFirst().contains(DesktopHandoffControl.flag) {
+            Darwin.exit(DesktopHandoffControl.run())
+        }
 #if DEBUG
         if let testHome = ProcessInfo.processInfo.environment["MIMI_TEST_SSH_CRASH_STAGING_HOME"],
            !testHome.isEmpty {

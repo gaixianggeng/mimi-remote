@@ -15,6 +15,7 @@ struct DesktopQueueContainer: View {
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var store: SessionStore
     let lease: HostSessionLease
+    let present: (DesktopConversationSheet.Action) -> Void
 
     var body: some View {
         let eligibleLease = store.desktopQueueLease
@@ -39,7 +40,9 @@ struct DesktopQueueContainer: View {
                         guard let id = state.pendingID else { return }
                         Task { await store.checkDesktopQueue(for: lease, id: id) }
                     },
-                    recovery: recoveryAction(for: state)
+                    recovery: recoveryAction(for: state),
+                    hasRecovery: store.desktopRecovery?.hasRemaining == true,
+                    present: present
                 )
                 .task(id: state.latestTurnID) {
                     await store.refreshDesktopSettings(for: lease)
@@ -117,6 +120,8 @@ struct DesktopQueueComposer: View {
     let onSend: () -> Void
     let onCheck: () -> Void
     let recovery: (title: String, action: () -> Void)?
+    let hasRecovery: Bool
+    let present: (DesktopConversationSheet.Action) -> Void
 
     init(
         state: DesktopQueueState,
@@ -125,7 +130,9 @@ struct DesktopQueueComposer: View {
         onEdit: @escaping (String) -> Void,
         onSend: @escaping () -> Void,
         onCheck: @escaping () -> Void,
-        recovery: (title: String, action: () -> Void)? = nil
+        recovery: (title: String, action: () -> Void)? = nil,
+        hasRecovery: Bool = false,
+        present: @escaping (DesktopConversationSheet.Action) -> Void
     ) {
         self.state = state
         self.showsStatusInBubble = showsStatusInBubble
@@ -134,6 +141,8 @@ struct DesktopQueueComposer: View {
         self.onSend = onSend
         self.onCheck = onCheck
         self.recovery = recovery
+        self.hasRecovery = hasRecovery
+        self.present = present
     }
 
     private var status: String {
@@ -236,6 +245,7 @@ struct DesktopQueueComposer: View {
                 HStack(spacing: 4) {
                     DesktopQueueSettingsBar(settings: state.settings, modelOptions: modelOptions, tokens: tokens)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    desktopActions(tokens: tokens)
                     if !usesPhoneChrome {
                         sendButton(tokens: tokens)
                     }
@@ -333,24 +343,89 @@ struct DesktopQueueComposer: View {
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityIdentifier("desktopQueue.recover")
             Spacer(minLength: 0)
+            if state.pendingID != nil { desktopActions(tokens: tokens) }
         }
         .padding(.leading, 10)
     }
 
     private func pendingRow(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 8) {
-            if showsStatusInBubble && !isWarningStatus {
-                Text(L10n.text("ui.desktop_queue_blocked"))
-                    .font(themeStore.uiFont(.subheadline))
-                    .foregroundStyle(tokens.conversationSecondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 4) {
+            if state.delivery == .queued, !isWarningStatus, !state.pendingText.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.append")
+                        .font(themeStore.uiFont(.subheadline))
+                        .foregroundStyle(tokens.conversationSecondaryText)
+                    Text(state.pendingText)
+                        .font(themeStore.uiFont(.subheadline))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(status) · \(state.pendingText)")
+                .accessibilityIdentifier("desktopQueue.pending")
+            } else if showsStatusInBubble && state.isSending {
+                Text(state.pendingText)
+                    .lineLimit(1)
                     .padding(.leading, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                // 重连尚未载入气泡、超时或结果不明时，保留核对提示和恢复入口。
                 embeddedStatusRow(tokens: tokens)
             }
-            trailingPendingControl(tokens: tokens, increasedContrast: colorSchemeContrast == .increased)
+            if state.isSending {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(tokens.conversationSecondaryText)
+                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+            } else if recovery == nil {
+                desktopActions(tokens: tokens)
+            }
+        }
+    }
+
+    private func desktopActions(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 0) {
+            Menu {
+                if state.pendingID != nil {
+                    Button(L10n.text("ui.desktop_queue_check"), systemImage: "arrow.clockwise", action: onCheck)
+                        .disabled(state.isChecking)
+                        .accessibilityIdentifier("desktopQueue.check")
+                }
+                if hasRecovery {
+                    Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
+                        dismissInput()
+                        present(.recovery)
+                    }
+                    .accessibilityIdentifier("desktopQueue.recovery")
+                }
+                Button(L10n.text("ui.desktop_handoff_title"), systemImage: "laptopcomputer.and.iphone") {
+                    dismissInput()
+                    present(.handoff)
+                }
+                .accessibilityIdentifier("desktopQueue.handoff")
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(themeStore.uiFont(size: 16, weight: .semibold))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(L10n.text("ui.more_actions"))
+            .accessibilityIdentifier("desktopQueue.more")
+            Button {
+                dismissInput()
+                present(.fork)
+            } label: {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(themeStore.uiFont(size: 18, weight: .medium))
+                    .foregroundStyle(tokens.accentText)
+                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(L10n.text("ui.desktop_fork_title"))
+            .accessibilityIdentifier("desktopQueue.fork")
         }
     }
 
@@ -451,50 +526,6 @@ struct DesktopQueueComposer: View {
         .accessibilityLabel(L10n.text("ui.desktop_queue_send"))
         .accessibilityIdentifier("desktopQueue.send")
         .disabled(!enabled)
-    }
-
-    @ViewBuilder
-    private func trailingPendingControl(tokens: ThemeTokens, increasedContrast: Bool) -> some View {
-        let pillFill = ComposerEmbeddedPillPalette.fill(
-            tokens: tokens,
-            reduceTransparency: reduceTransparency,
-            increasedContrast: increasedContrast
-        )
-        let pillBorder = ComposerEmbeddedPillPalette.border(
-            tokens: tokens,
-            reduceTransparency: reduceTransparency,
-            increasedContrast: increasedContrast
-        )
-
-        if state.isSending || state.isChecking {
-            ProgressView()
-                .controlSize(.small)
-                .tint(tokens.conversationSecondaryText)
-                .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                .background {
-                    Circle()
-                        .fill(pillFill)
-                        .overlay(Circle().strokeBorder(pillBorder, lineWidth: 0.75))
-                        .padding(2)
-                }
-        } else {
-            Button(action: onCheck) {
-                Image(systemName: "arrow.clockwise")
-                    .font(themeStore.uiFont(size: 15, weight: .semibold))
-                    .foregroundStyle(tokens.conversationSecondaryText)
-                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                    .background {
-                        Circle()
-                            .fill(pillFill)
-                            .overlay(Circle().strokeBorder(pillBorder, lineWidth: 0.75))
-                            .padding(2)
-                    }
-                    .contentShape(Circle())
-            }
-            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .accessibilityLabel(L10n.text("ui.desktop_queue_check"))
-            .accessibilityIdentifier("desktopQueue.check")
-        }
     }
 }
 

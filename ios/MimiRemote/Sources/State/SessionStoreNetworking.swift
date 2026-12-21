@@ -4,6 +4,7 @@ import Network
 enum AgentSessionForkReason: String, Hashable, Sendable {
     case worktreeHandoff = "worktree_handoff"
     case duplicate = "duplicate"
+    case desktopContinuation = "desktop_continuation"
 }
 
 // API 外观、网络状态源与事件批处理从 SessionStore 生命周期实现中解耦。

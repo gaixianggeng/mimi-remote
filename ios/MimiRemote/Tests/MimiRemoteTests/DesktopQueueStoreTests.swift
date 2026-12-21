@@ -668,6 +668,531 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertFalse(store.duplicatingSessionIDs.contains(source.id))
     }
 
+    private func prepareDesktopFixture(
+        sourceStatus: String = "running", forkResult: Result<AgentSession, Error>? = nil
+    ) -> (DesktopQueueFixture, TestDesktopQueue) {
+        let fixture = makeFixture(sourceStatus: sourceStatus, forkResult: forkResult)
+        let desktop = TestDesktopQueue()
+        fixture.client.desktopQueueClient = desktop
+        fixture.store.appStore.token = "fixture"
+        fixture.store.setActiveWriterConflict(true, sessionID: fixture.source.id)
+        fixture.store.desktopQueues[fixture.sourceLease] = DesktopQueueState(available: true)
+        return (fixture, desktop)
+    }
+
+    func testDesktopForkOnlyCopiesCompleteHistoryAndNeverReplaysAnAcceptedMessage() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("already queued", for: lease)
+        await store.sendDesktopText(for: lease)
+        let pending = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        let title = DesktopForkTitle.suggested(fixture.source.title)
+        try await store.forkDesktopSession(lease, title: title, separateWorktree: false)
+        XCTAssertEqual(desktop.completedReads, ["source-resume"])
+        XCTAssertEqual(fixture.client.requestedSessionForks, [
+            RequestedSessionFork(threadID: "source-resume", workspaceID: fixture.workspace.id,
+                                 reason: .desktopContinuation, lastTurnID: "complete")
+        ])
+        XCTAssertEqual(fixture.client.requestedThreadNames, [
+            RequestedThreadName(threadID: fixture.forked.id, name: "mimi · Desktop source")
+        ])
+        XCTAssertTrue(store.hasActiveWriterConflict(sessionID: lease.sessionID))
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, pending)
+        XCTAssertEqual(store.desktopQueues[lease]?.delivery, .queued)
+        XCTAssertTrue(store.composerDraft(for: .session(fixture.forked.id)).isEmpty)
+        XCTAssertEqual(store.selectedSessionID, fixture.forked.id)
+        XCTAssertEqual(desktop.writes, ["already queued"])
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        XCTAssertTrue(fixture.client.createPayloads.isEmpty)
+    }
+
+    func testDesktopForkTransfersUnsentDraftAndSurvivesRenameFailure() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        store.updateDesktopText("continue here", for: fixture.sourceLease)
+        fixture.client.setThreadNameError = MockError.unimplemented
+        try await store.forkDesktopSession(fixture.sourceLease, title: "Custom", separateWorktree: false)
+        XCTAssertEqual(store.selectedSessionID, fixture.forked.id)
+        XCTAssertEqual(store.composerDraft(for: .session(fixture.forked.id)).text, "continue here")
+        XCTAssertEqual(store.desktopQueues[fixture.sourceLease]?.text, "")
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertEqual(fixture.client.requestedThreadNames.first?.name, "Custom")
+        XCTAssertEqual(fixture.client.requestedSessionForks.count, 1)
+    }
+
+    func testDesktopWorktreeForkKeepsOriginalAttachmentsAndSendsOnlyTheChosenTitle() async throws {
+        let target = makeSession(id: "other", projectID: "new-worktree", title: "copy", status: "history", source: "codex")
+        let (fixture, desktop) = prepareDesktopFixture(forkResult: .success(target))
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let original = ComposerDraftSnapshot(
+            text: "original", attachments: [.localImage(path: "/tmp/proj-writer-fork/image.png")],
+            voiceDraftNeedsReview: false
+        )
+        store.saveComposerDraft(original, for: .session(lease.sessionID))
+        store.updateDesktopText("only text", for: lease)
+        try await store.forkDesktopSession(lease, title: "  新标题  ", separateWorktree: true)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(fixture.client.requestedWorktreeCreates.count, 1)
+        XCTAssertEqual(fixture.client.requestedSessionForks.first?.workspaceID, target.projectID)
+        XCTAssertEqual(fixture.client.requestedThreadNames, [.init(threadID: target.id, name: "新标题")])
+        XCTAssertEqual(store.composerDraft(for: .session(lease.sessionID)), original)
+        XCTAssertEqual(store.composerDraft(for: .session(target.id)).text, "only text")
+        XCTAssertTrue(store.composerDraft(for: .session(target.id)).attachments.isEmpty)
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertFalse(store.isCreatingWorktree)
+    }
+
+    func testDesktopForkRejectsSourceEchoBeforeRenaming() async {
+        let source = makeSession(id: "source-resume", projectID: "proj-writer-fork", title: "source",
+                                 status: "running", source: "codex")
+        let (fixture, _) = prepareDesktopFixture(forkResult: .success(source))
+        await XCTAssertThrowsErrorAsync(
+            try await fixture.store.forkDesktopSession(fixture.sourceLease, title: "new", separateWorktree: false)
+        )
+        XCTAssertTrue(fixture.client.requestedThreadNames.isEmpty)
+        XCTAssertEqual(fixture.store.selectedSessionID, fixture.sourceLease.sessionID)
+    }
+
+    func testDesktopForkRequiresCompleteTurnBeforeAnyCreation() async {
+        let (fixture, desktop) = prepareDesktopFixture()
+        desktop.completed = nil
+        let store = fixture.store
+        store.updateDesktopText("draft", for: fixture.sourceLease)
+        do {
+            try await store.forkDesktopSession(fixture.sourceLease, title: "new", separateWorktree: true)
+            XCTFail("must not fork at an in-flight turn")
+        } catch DesktopContinuationError.noCompleteTurn {}
+        catch { XCTFail("unexpected error \(error)") }
+        XCTAssertTrue(fixture.client.requestedWorktreeCreates.isEmpty)
+        XCTAssertTrue(fixture.client.requestedSessionForks.isEmpty)
+        XCTAssertTrue(fixture.client.requestedThreadNames.isEmpty)
+        XCTAssertEqual(store.selectedSessionID, fixture.source.id)
+        XCTAssertEqual(store.desktopQueues[fixture.sourceLease]?.text, "draft")
+        XCTAssertTrue(store.duplicatingSessionIDs.isEmpty)
+        XCTAssertFalse(store.isCreatingWorktree)
+    }
+
+    func testDesktopForkRejectsOrdinaryThreadsAndStaleSelection() async {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        store.setActiveWriterConflict(false, sessionID: lease.sessionID)
+        await XCTAssertThrowsErrorAsync(try await store.forkDesktopSession(lease, title: "new", separateWorktree: false))
+        XCTAssertTrue(desktop.completedReads.isEmpty)
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        desktop.onReadBoundary = { @MainActor in store.selectedSessionID = "other" }
+        await XCTAssertThrowsErrorAsync(try await store.forkDesktopSession(lease, title: "new", separateWorktree: false))
+        XCTAssertTrue(fixture.client.requestedSessionForks.isEmpty)
+        XCTAssertEqual(store.selectedSessionID, "other")
+    }
+
+    func testDesktopTitleStripsRepeatedPrefixAndKeepsUnicodeBoundaries() {
+        XCTAssertEqual(DesktopForkTitle.suggested("  mimi · MIMI · A\nB · 副本 "), "mimi · A B")
+        XCTAssertEqual(DesktopForkTitle.suggested("mimi · Chat · Copy"), "mimi · Chat")
+        XCTAssertTrue(DesktopForkTitle.suggested("").hasPrefix("mimi · "))
+        XCTAssertEqual(DesktopForkTitle.suggested("mimi · "), DesktopForkTitle.suggested(""))
+        XCTAssertEqual(DesktopForkTitle.suggested("发布 · 副本 · Copy · 续聊"), "mimi · 发布")
+        let title = DesktopForkTitle.suggested(String(repeating: "🥑", count: 300))
+        XCTAssertLessThanOrEqual(title.utf8.count, 256)
+        XCTAssertTrue(title.hasSuffix("🥑"))
+        XCTAssertEqual(DesktopForkTitle.limited("  新标题  "), "新标题")
+    }
+
+    func testDesktopHandoffChecksAgainBeforeQuitAndNeverResumesAnUncheckedGoal() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let names = ["goal", "manual", "completed", "old", "changed", "other", "paused"]
+        for id in names {
+            store.sessions.append(makeSession(
+                id: id, projectID: fixture.source.projectID, title: id, status: "history", source: "codex"
+            ))
+        }
+        let originals = store.sessions
+        // A recent thread can be missing from the current sidebar. The
+        // selected source may also be returned by the same discovery page.
+        desktop.recent = [fixture.source, try XCTUnwrap(originals.first { $0.id == "other" })]
+        store.sessions.removeAll { $0.id == "other" }
+        func snapshot(_ session: AgentSession, _ ended: Bool, turn: String = "turn") -> DesktopTurnSnapshot {
+            DesktopTurnSnapshot(
+                sessionID: session.id, cwd: session.dir, turnID: turn,
+                interruptedAt: ended ? Date(timeIntervalSince1970: 3) : nil,
+                goal: session.id == "goal" ? .active : (session.id == "paused" ? .paused : nil),
+                firstQueued: nil, supportsQueueStart: true
+            )
+        }
+        for session in originals { desktop.snapshots[session.id] = snapshot(session, session.id == "old") }
+        let plan = try await store.prepareDesktopHandoff(for: lease)
+        XCTAssertTrue(plan.canQuit)
+        XCTAssertEqual(plan.candidates.filter { $0.id == lease.sessionID }.count, 1)
+        XCTAssertTrue(plan.candidates.contains { $0.id == "other" })
+        XCTAssertNil(store.sessionsByID["other"])
+        XCTAssertFalse(plan.candidates.contains(where: { $0.id == "old" }))
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        let manual = try XCTUnwrap(originals.first(where: { $0.id == "manual" }))
+        desktop.snapshots["manual"] = snapshot(manual, true)
+        let result = try await store.confirmDesktopQuit(plan)
+        XCTAssertFalse(result.candidates.contains(where: { $0.id == "manual" }))
+        XCTAssertEqual(desktop.handoff.map(\.action), ["prepare", "quit"])
+        XCTAssertEqual(desktop.handoff.last?.confirmationID, "preview")
+        XCTAssertEqual(desktop.handoff.last?.confirmed, true)
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        for session in originals {
+            desktop.snapshots[session.id] = snapshot(session, true, turn: session.id == "changed" ? "new" : "turn")
+        }
+        desktop.snapshots["completed"] = nil
+        try await store.checkDesktopInterruptions(result)
+        let batch = try XCTUnwrap(store.desktopRecovery)
+        XCTAssertEqual(Set(batch.selection.map(\.id)), [lease.sessionID, "goal", "other"])
+        XCTAssertTrue(batch.allSelected)
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        store.desktopRecovery?.selectAll(false)
+        XCTAssertEqual(store.desktopRecovery?.selection.count, 0)
+        store.desktopRecovery?.selectAll(true)
+        let goalIndex = try XCTUnwrap(batch.rows.firstIndex(where: { $0.id == "goal" }))
+        store.desktopRecovery?.rows[goalIndex].selected = false
+        desktop.failures["other"] = .busy
+        desktop.outcomes[lease.sessionID] = .finished
+        await store.startSelectedDesktopTasks(batchID: batch.id)
+        XCTAssertEqual(Set(desktop.resumed), [lease.sessionID, "other"])
+        XCTAssertEqual(store.desktopRecovery?.selection.map(\.id), ["other"])
+        XCTAssertEqual(store.sessionsByID[lease.sessionID]?.status, "completed")
+        XCTAssertNil(store.sessionsByID[lease.sessionID]?.activeTurnID)
+        desktop.failures["other"] = nil
+        desktop.outcomes["other"] = .unknown
+        await store.startSelectedDesktopTasks(batchID: batch.id)
+        store.desktopRecovery?.selectAll(true)
+        XCTAssertEqual(store.desktopRecovery?.selection.map(\.id), ["goal"])
+        XCTAssertEqual(desktop.resumed.filter { $0 == "other" }.count, 2)
+        XCTAssertEqual(desktop.resumed.filter { $0 == lease.sessionID }.count, 1)
+        XCTAssertFalse(desktop.resumed.contains("goal"))
+        for id in [lease.sessionID, "other", "goal"] {
+            XCTAssertNil(store.sessionControlStateByID[id], "finished, uncertain and unselected rows must not claim control")
+        }
+        let goalSession = try XCTUnwrap(store.sessionsByID["goal"])
+        store.selectedSessionID = goalSession.id
+        XCTAssertTrue(store.awaitingDesktopRecovery(goalSession.id))
+        XCTAssertFalse(store.canControlSession(goalSession))
+        store.disconnectWebSocket()
+        store.connectWebSocket(goalSession, allowNonRunning: true)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertFalse(store.shouldAutoReconnectWebSocket(sessionID: goalSession.id))
+        XCTAssertEqual(store.selectedDesktopRecovery?.id, batch.id)
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertTrue(fixture.client.requestedSessionForks.isEmpty)
+    }
+
+    func testDesktopQuitRejectionOrExpiredSelectionNeverStartsRecovery() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let plan = try await store.prepareDesktopHandoff(for: fixture.sourceLease)
+        desktop.quitState = "waiting"
+        let waiting = try await store.confirmDesktopQuit(plan)
+        await XCTAssertThrowsErrorAsync(try await store.checkDesktopInterruptions(waiting))
+        await XCTAssertThrowsErrorAsync(try await store.checkDesktopInterruptions(waiting, manual: true))
+        XCTAssertNil(store.desktopRecovery)
+        store.selectedSessionID = "other"
+        await XCTAssertThrowsErrorAsync(try await store.confirmDesktopQuit(plan))
+        XCTAssertEqual(desktop.handoff.map(\.action), ["prepare", "quit", "status", "status", "status"])
+        XCTAssertTrue(desktop.resumed.isEmpty)
+    }
+
+    func testDelayedQuitAndLostReceiptAutomaticallyReachSelectionWithoutResendingQuit() async throws {
+        for scenario in ["waiting", "lost", "not_running"] {
+            let (fixture, desktop) = prepareDesktopFixture()
+            let store = fixture.store
+            let lease = fixture.sourceLease
+            func snapshot(_ ended: Date?) -> DesktopTurnSnapshot {
+                .init(sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: "original", interruptedAt: ended,
+                      goal: nil, firstQueued: nil, supportsQueueStart: true)
+            }
+            desktop.snapshots[lease.sessionID] = snapshot(nil)
+            let plan = try await store.prepareDesktopHandoff(for: lease)
+            desktop.quitState = scenario
+            desktop.statuses = scenario == "waiting" ? ["waiting", "not_running"] : ["not_running"]
+            desktop.onStatus = { store.setActiveWriterConflict(false, sessionID: lease.sessionID) }
+            let result = try await store.confirmDesktopQuit(plan)
+            XCTAssertTrue(result.desktopClosed, scenario)
+            desktop.snapshots[lease.sessionID] = snapshot(Date(timeIntervalSince1970: 4))
+            try await store.checkDesktopInterruptions(result)
+            XCTAssertEqual(store.desktopRecovery?.selection.map(\.id), [lease.sessionID])
+            let count = scenario == "waiting" ? 2 : (scenario == "lost" ? 1 : 0)
+            XCTAssertEqual(desktop.handoff.map(\.action), ["prepare", "quit"] + Array(repeating: "status", count: count))
+            XCTAssertTrue(desktop.handoff.dropFirst(2).allSatisfy { !$0.confirmed && $0.confirmationID == "preview" })
+            XCTAssertTrue(desktop.resumed.isEmpty)
+        }
+    }
+
+    func testQuitRecheckStopsAtRelaunchOrSelectionChange() async throws {
+        for changed in [false, true] {
+            let (fixture, desktop) = prepareDesktopFixture()
+            let store = fixture.store
+            let plan = try await store.prepareDesktopHandoff(for: fixture.sourceLease)
+            desktop.quitState = "unknown"
+            desktop.statuses = [changed ? "not_running" : "changed", "not_running"]
+            if changed {
+                desktop.onStatus = { store.selectedSessionID = "other" }
+                await XCTAssertThrowsErrorAsync(try await store.confirmDesktopQuit(plan))
+            } else {
+                let result = try await store.confirmDesktopQuit(plan)
+                XCTAssertEqual(result.response.state, "changed")
+                XCTAssertFalse(result.canCheckInterruptions)
+            }
+            XCTAssertEqual(desktop.handoff.map(\.action), ["prepare", "quit", "status"])
+            XCTAssertNil(store.desktopRecovery)
+            XCTAssertNil(store.desktopHandoffInFlight)
+            XCTAssertTrue(desktop.resumed.isEmpty)
+        }
+    }
+
+    func testPendingQuitRecheckPreservesOriginalTurnAndExplicitDeselection() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        func snapshot(_ ended: Date?) -> DesktopTurnSnapshot {
+            .init(sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: "same", interruptedAt: ended,
+                  goal: nil, firstQueued: nil, supportsQueueStart: true)
+        }
+        desktop.snapshots[lease.sessionID] = snapshot(nil)
+        let plan = try await store.prepareDesktopHandoff(for: lease)
+        desktop.quitState = "unknown"
+        desktop.statuses = ["unsupported"]
+        let uncertain = try await store.confirmDesktopQuit(plan)
+        XCTAssertFalse(uncertain.canCheckInterruptions)
+        desktop.prepareState = "not_running"
+        desktop.snapshots[lease.sessionID] = snapshot(Date(timeIntervalSince1970: 4))
+        let checked = try await store.refreshDesktopHandoff(uncertain)
+        try await store.checkDesktopInterruptions(checked, manual: true)
+        XCTAssertEqual(store.desktopRecovery?.selection.map(\.id), [lease.sessionID])
+        store.desktopRecovery?.selectAll(false)
+        try await store.checkDesktopInterruptions(checked, manual: true)
+        XCTAssertEqual(store.desktopRecovery?.selection.count, 0)
+        XCTAssertEqual(desktop.handoff.map(\.action), ["prepare", "quit", "status", "prepare"])
+        XCTAssertTrue(desktop.resumed.isEmpty)
+    }
+
+    func testAnotherTurnAfterPreviewPreventsQuit() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let lease = fixture.sourceLease
+        func snapshot(_ id: String) -> DesktopTurnSnapshot {
+            .init(sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: id, interruptedAt: nil,
+                  goal: nil, firstQueued: nil, supportsQueueStart: true)
+        }
+        desktop.snapshots[lease.sessionID] = snapshot("before")
+        let plan = try await fixture.store.prepareDesktopHandoff(for: lease)
+        desktop.snapshots[lease.sessionID] = snapshot("new")
+        await XCTAssertThrowsErrorAsync(try await fixture.store.confirmDesktopQuit(plan))
+        XCTAssertEqual(desktop.handoff.map(\.action), ["prepare"])
+        XCTAssertNil(fixture.store.desktopRecovery)
+    }
+
+    func testUnconfirmedForkNeverRenamesOrMovesTheDraft() async throws {
+        let (fixture, _) = prepareDesktopFixture(
+            forkResult: .failure(CodexAppServerSessionRuntimeError.forkResultUnconfirmed)
+        )
+        let lease = fixture.sourceLease
+        let store = fixture.store
+        store.updateDesktopText("draft", for: lease)
+        do {
+            try await store.forkDesktopSession(lease, title: "copy", separateWorktree: false)
+            XCTFail("Missing copy confirmation")
+        } catch DesktopContinuationError.uncertain {}
+        XCTAssertEqual(fixture.client.requestedSessionForks.count, 1)
+        XCTAssertTrue(fixture.client.requestedThreadNames.isEmpty)
+        XCTAssertEqual(store.selectedSessionID, lease.sessionID)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "draft")
+    }
+
+    func testCorrectedInputCapabilityRestoresOnlyInitiatingDeviceControl() throws {
+        let phone = makeFixture(sourceStatus: "running")
+        let pad = makeFixture(source: phone.source)
+        phone.store.setSessionControlState(.takenOver, sessionID: phone.source.id)
+        var snapshot = phone.source
+        snapshot.canAcceptDirectInput = false
+        for device in [phone, pad] {
+            device.store.applyLiveSessionIndexUpdate(snapshot)
+            XCTAssertFalse(device.store.canControlSession(device.store.selectedSession))
+            XCTAssertFalse(device.store.selectedSessionAllowsTakeOver)
+            let row = SessionRowActionState(session: snapshot, sessionStore: device.store)
+            XCTAssertTrue(row.isObserving)
+            XCTAssertFalse(row.canTakeOver)
+        }
+        snapshot.canAcceptDirectInput = true
+        for device in [phone, pad] { device.store.applyLiveSessionIndexUpdate(snapshot) }
+        XCTAssertTrue(phone.store.canControlSession(phone.store.selectedSession))
+        XCTAssertFalse(pad.store.canControlSession(pad.store.selectedSession))
+        XCTAssertTrue(pad.store.selectedSessionAllowsTakeOver)
+        XCTAssertTrue(SessionRowActionState(session: snapshot, sessionStore: pad.store).canTakeOver)
+        snapshot.cwdMissing = true
+        phone.store.applyLiveSessionIndexUpdate(snapshot)
+        XCTAssertFalse(phone.store.canControlSession(phone.store.selectedSession))
+        XCTAssertFalse(phone.store.selectedSessionAllowsTakeOver)
+    }
+
+    func testTakeoverMenuRejectsOldHostAndOldTurnBeforeConnecting() {
+        let fixture = makeFixture(sourceStatus: "running")
+        let store = fixture.store
+        store.appStore.token = "fixture"
+        var session = fixture.source
+        session.activeTurnID = "live"
+        store.upsert(session)
+        let host = store.appStore.activeHostScope
+        let old = HostScope(profileID: "previous", installationID: "other", generation: 1)
+        var stale = session
+        stale.activeTurnID = "previous"
+        for action in [SessionRowAction.takeOver(stale, hostScope: host), .takeOver(session, hostScope: old)] {
+            SessionRowActionDispatcher.perform(action, in: store) { _ in XCTFail("unexpected sheet") }
+            XCTAssertNil(store.connectedSessionID)
+            XCTAssertNil(store.sessionControlStateByID[session.id])
+        }
+        SessionRowActionDispatcher.perform(.takeOver(session, hostScope: host), in: store) { _ in XCTFail("unexpected sheet") }
+        XCTAssertEqual(store.connectedSessionID, session.id)
+        XCTAssertFalse(store.canControlSession(session))
+        store.disconnectWebSocket()
+    }
+
+    func testSlowObservationHistoryCannotDetachAnInFlightOrConfirmedTakeover() async throws {
+        let project = makeProject(id: "desktop")
+        let running = makeSession(id: "main", projectID: project.id, title: "Running",
+                                  status: "running", source: "codex", activeTurnID: "current")
+        for alreadyConnected in [false, true] {
+            let client = OrderedHistoryPageClient(projects: [project], page: SessionsPage(sessions: [running]))
+            let appStore = makeIsolatedAppStore()
+            appStore.token = "test-token"
+            let socket = MockWebSocketClient()
+            let store = SessionStore(
+                appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { socket }
+            )
+            await store.refreshAll(autoAttach: false)
+            let opening = Task { await store.selectSession(running) }
+            await client.waitForHistoryRequestCount(1)
+            store.takeOverSelectedSession()
+            if alreadyConnected {
+                socket.emitStatus(.connected)
+                try await waitForWebSocketStatus(.connected, store: store)
+            }
+            client.resolveHistoryRequest(at: 0, with: HistoryMessagesPage(messages: []))
+            let opened = await opening.value
+            XCTAssertTrue(opened)
+            XCTAssertEqual(store.connectedSessionID, running.id)
+            if !alreadyConnected {
+                XCTAssertFalse(store.canControlSession(running))
+                socket.emitStatus(.connected)
+                try await waitForWebSocketStatus(.connected, store: store)
+            }
+            XCTAssertTrue(store.canControlSession(running))
+            XCTAssertEqual(socket.connectedSessionIDs, [running.id])
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            store.disconnectWebSocket()
+        }
+    }
+
+    func testCodexTakeoverRejectsConflictStaleConnectionAndReadOnlyOpeningState() async throws {
+        let project = makeProject(id: "takeover")
+        let running = makeSession(id: "main", projectID: project.id, title: "Running",
+                                  status: "running", source: "codex", activeTurnID: "turn")
+        for scenario in ["conflict", "replaced", "ended", "readOnly", "differentTurn", "selection"] {
+            let appStore = makeIsolatedAppStore()
+            appStore.token = "test-token"
+            let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+            let socket = MockWebSocketClient()
+            let store = SessionStore(
+                appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { socket }
+            )
+            store.sessions = [running]
+            store.selectedSessionID = running.id
+            store.takeOverSelectedSession()
+            let callback = try XCTUnwrap(socket.onStatus)
+            if scenario == "conflict" {
+                let conflict = "app-server -32600: already has an active writer"
+                callback(.failed(conflict))
+                try await waitForWebSocketStatus(.failed(conflict), store: store)
+                XCTAssertTrue(store.hasActiveWriterConflict(sessionID: running.id))
+            } else if scenario == "replaced" {
+                store.disconnectWebSocket()
+                store.connectWebSocket(running)
+                callback(.connected)
+                socket.emitStatus(.connected)
+                try await waitForWebSocketStatus(.connected, store: store)
+            } else {
+                var latest = running
+                switch scenario {
+                case "ended":
+                    latest.status = "completed"
+                    latest.activeTurnID = nil
+                case "differentTurn": latest.activeTurnID = "next"
+                case "selection": _ = store.reserveSelectionIntent()
+                default: latest.canAcceptDirectInput = false
+                }
+                callback(.connected)
+                socket.emitEvent(.session(latest))
+                try await waitForWebSocketStatus(.connected, store: store)
+                await store.flushRuntimeEvents(lease: .init(hostScope: appStore.activeHostScope, sessionID: running.id))
+            }
+            XCTAssertNil(store.sessionControlStateByID[running.id], scenario)
+            XCTAssertNotEqual(store.statusMessage, L10n.text("ui.taken_over_to_ipad"), scenario)
+            XCTAssertTrue(socket.sentTurns.isEmpty, scenario)
+            XCTAssertTrue(socket.sentGuidance.isEmpty, scenario)
+            store.disconnectWebSocket()
+        }
+    }
+
+    func testManualResumeOfOldInterruptedQueueRequiresExplicitSelectionAndExactAction() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.prepareState = "not_running"
+        desktop.snapshots[lease.sessionID] = .init(
+            sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: "old", interruptedAt: Date(timeIntervalSince1970: 5),
+            goal: nil, firstQueued: .init(id: "first", clientID: "mobile", preview: "queued"), supportsQueueStart: true
+        )
+        let plan = try await store.prepareDesktopHandoff(for: lease)
+        XCTAssertFalse(plan.canQuit)
+        try await store.checkDesktopInterruptions(plan, manual: true)
+        let batch = try XCTUnwrap(store.desktopRecovery)
+        XCTAssertEqual(batch.rows.count, 1)
+        XCTAssertTrue(batch.selection.isEmpty)
+        await store.startSelectedDesktopTasks(batchID: batch.id)
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        store.desktopRecovery?.selectAll(true)
+        store.desktopRecovery?.rows[0].action = .startQueued
+        await store.startSelectedDesktopTasks(batchID: batch.id)
+        XCTAssertEqual(desktop.actions, [.startQueued])
+        XCTAssertEqual(desktop.resumed, [lease.sessionID])
+        XCTAssertFalse(store.hasActiveWriterConflict(sessionID: lease.sessionID))
+        let resumed = try XCTUnwrap(store.sessionsByID[lease.sessionID])
+        XCTAssertEqual(resumed.activeTurnID, "new")
+        XCTAssertEqual(store.controlState(for: resumed), .takenOver)
+        XCTAssertTrue(store.canControlSession(resumed))
+        let observer = makeFixture(source: resumed).store
+        XCTAssertEqual(observer.controlState(for: resumed), .observing)
+        XCTAssertFalse(observer.canControlSession(resumed))
+        XCTAssertTrue(desktop.writes.isEmpty)
+    }
+
+    func testManualSteerExcludesSubmittedItemsAndPriorPermissionBoundaries() {
+        var entry = QueuedTurnEntry(sessionID: "source", payload: .init(prompt: "hi"), clientMessageID: "one", intent: .standard)
+        XCTAssertTrue([entry].permitsManualSteer(entry))
+        entry.serverSubmissionID = "server"
+        XCTAssertFalse([entry].permitsManualSteer(entry))
+        entry.serverSubmissionID = nil
+        entry.waitsForAcceptedTurnStart = true
+        XCTAssertFalse([entry].permitsManualSteer(entry))
+        entry.waitsForAcceptedTurnStart = nil
+        entry.dispatchState = .needsConfirmation
+        XCTAssertFalse([entry].permitsManualSteer(entry))
+        entry.dispatchState = .waiting
+        let boundary = QueuedTurnEntry(sessionID: "source", payload: .init(prompt: "boundary"),
+                                       clientMessageID: "first", intent: .standard, requiresFreshTurn: true)
+        XCTAssertFalse([boundary, entry].permitsManualSteer(entry))
+        XCTAssertFalse([boundary, entry].permitsManualSteer(boundary))
+    }
+
     private func select(source: AgentSession, project: AgentProject, in store: SessionStore) {
         store.projects = [project]
         store.sidebarProjects = [project]
@@ -709,11 +1234,22 @@ final class DesktopQueueStoreTests: XCTestCase {
             resumeID: "forked-thread"
         )
         let sourceThreadID = source.resumeID ?? source.id
+        let target = AgentWorkspace(
+            id: "new-worktree", name: "new-worktree", path: "/tmp/new-worktree",
+            rootProjectID: project.id, rootProjectName: project.name, rootProjectPath: project.path
+        )
+        let descriptor = WorktreeDescriptor(
+            path: target.path, repositoryPath: project.path, base: "main", branch: "test",
+            rootProjectID: project.id, rootProjectName: project.name, rootProjectPath: project.path
+        )
         let client = MockSessionStoreClient(
             projects: [project],
             sessions: [source],
             sessionForkResults: [sourceThreadID: forkResult ?? .success(forked)],
             resolveResults: [project.path: .success(workspace)],
+            worktreeCreateResults: [
+                WorkspacePathIdentity.normalizedPath(project.path): .success(.init(workspace: target, worktree: descriptor))
+            ],
             latestTurnHistoryHandler: latest
         )
         let appStore = makeIsolatedAppStore()
@@ -721,7 +1257,8 @@ final class DesktopQueueStoreTests: XCTestCase {
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
-            clientFactory: { client }
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
         )
         store.projects = [project]
         store.sidebarProjects = [project]
@@ -793,7 +1330,55 @@ private final class WorkspaceResolveGate: @unchecked Sendable {
     }
 }
 
-private final class TestDesktopQueue: DesktopQueueClient {
+private final class TestDesktopQueue: DesktopContinuationClient {
+    var completed: TurnID? = "complete"
+    var completedReads: [SessionID] = []
+    var onReadBoundary: (@MainActor () -> Void)?
+    var prepareState = "ready"
+    var quitState = "exited"
+    var statuses: [String] = []
+    var onStatus: (@MainActor () -> Void)?
+    var snapshots: [SessionID: DesktopTurnSnapshot] = [:]
+    var handoff: [DesktopHandoffRequest] = []
+    var resumed: [SessionID] = []
+    var actions: [DesktopResumeAction] = []
+    var failures: [SessionID: DesktopContinuationError] = [:]
+    var outcomes: [SessionID: DesktopResumeResult] = [:]
+
+    var recent: [AgentSession] = []
+    func desktopSessionsPage() async throws -> SessionsPage { SessionsPage(sessions: recent) }
+
+    func latestCompletedTurn(sessionID: SessionID) async throws -> TurnID? {
+        completedReads.append(sessionID)
+        await onReadBoundary?()
+        return completed
+    }
+    func desktopHandoff(_ request: DesktopHandoffRequest) async throws -> DesktopHandoffResponse {
+        handoff.append(request)
+        if request.action == "status" {
+            await onStatus?()
+            let state = statuses.isEmpty ? "waiting" : statuses.removeFirst()
+            if state == "unsupported" { throw AgentAPIError.server(status: 400, message: "unsupported") }
+            return .init(state: state, confirmationID: nil)
+        }
+        if request.confirmed && quitState == "lost" { throw URLError(.timedOut) }
+        return .init(state: request.confirmed ? quitState : prepareState,
+                     confirmationID: !request.confirmed && prepareState == "ready" ? "preview" : nil)
+    }
+    func desktopSnapshot(sessionID: SessionID, includeInterrupted: Bool) async throws -> DesktopTurnSnapshot? {
+        await MainActor.run { snapshots[sessionID] }
+    }
+    func resumeDesktopTurn(
+        _ snapshot: DesktopTurnSnapshot, action: DesktopResumeAction,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool
+    ) async throws -> DesktopResumeResult {
+        guard await isCurrent() else { throw DesktopContinuationError.stale }
+        resumed.append(snapshot.sessionID)
+        actions.append(action)
+        if let error = failures[snapshot.sessionID] { throw error }
+        return outcomes[snapshot.sessionID] ?? .started("new")
+    }
+
     var writes: [String] = []
     var probeError: Error?
     var response = DesktopQueueDelivery.unconfirmed

@@ -1011,6 +1011,11 @@ struct ComposerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if canUseGuidedFollowUp && sessionStore.selectedQueuedTurns.permitsManualSteer(turn) {
+                QueuedTurnSteerButton {
+                    _ = sessionStore.guideQueuedTurnNow(clientMessageID: turn.id)
+                }
+            }
             Menu {
                 Button {
                     editingQueuedTurn = QueuedTurnEditorDraft(turn: turn)
@@ -1018,16 +1023,6 @@ struct ComposerView: View {
                     Label(L10n.text("ui.edit"), systemImage: "pencil")
                 }
                 .disabled(turn.dispatchState == .dispatching)
-
-                if turn.intent.canGuideCurrentTurn,
-                   sessionStore.supportsTurnSteer(runtimeProvider: composerRuntimeProvider) {
-                    Button {
-                        _ = sessionStore.guideQueuedTurnNow(clientMessageID: turn.id)
-                    } label: {
-                        Label(L10n.text("ui.direct_current_reply_now"), systemImage: "text.bubble")
-                    }
-                    .disabled(!canUseGuidedFollowUp || turn.dispatchState != .waiting)
-                }
 
                 if turn.dispatchState == .needsConfirmation {
                     Button {

@@ -8,6 +8,8 @@ extension SessionStore {
         replayBufferedEvents: Bool = true,
         allowNonRunning: Bool = false
     ) {
+        // 自动重连不得绕开用户对中断会话的选择。历史仍可通过只读接口查看。
+        guard !awaitingDesktopRecovery(session.id) else { return }
         // 本地草稿尚无远端 thread id，任何 history/resume/WebSocket 请求都会把 local: id
         // 误送给 app-server。首条消息创建真实 thread 后再按正常路径连接。
         guard !session.isLocalDraft else {
@@ -73,6 +75,7 @@ extension SessionStore {
                 }
                 switch status {
                 case .failed, .disconnected, .terminated:
+                    self?.pendingCodexTakeover = nil
                     await self?.flushRuntimeEvents(lease: eventLease)
                     // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
                     guard self?.isCurrentWebSocketConnection(
@@ -90,6 +93,9 @@ extension SessionStore {
                     sessionID: session.id,
                     credentialFingerprint: credentialFingerprint
                 )
+                if status == .connected, self?.pendingCodexTakeover != nil {
+                    await self?.flushRuntimeEvents(lease: eventLease)
+                }
             }
         }
         let terminalStreamStore = terminalStreamStore
@@ -732,6 +738,7 @@ extension SessionStore {
     func shouldAutoReconnectWebSocket(sessionID: SessionID) -> Bool {
         // 状态可能刚被瞬时 idle 误读降级，但 gateway 连接本身仍可重连。
         guard connectionTermination == nil,
+              !awaitingDesktopRecovery(sessionID),
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
               connectedSessionID == sessionID,
@@ -989,6 +996,7 @@ extension SessionStore {
         }
         defer {
             runtimeEventDrainingLeases.remove(lease)
+            confirmPendingCodexTakeover(afterDraining: lease)
         }
 
         while appStore.activeHostScope == lease.hostScope {
@@ -2838,6 +2846,8 @@ extension SessionStore {
         }
         // endpoint 切换后 session/project ID 可能重复；旧 Mac 的草稿不能恢复到新连接。
         clearFileUploadsForConnectionChange()
+        desktopRecovery = nil
+        desktopHandoffInFlight = nil
         desktopQueues.removeAll()
         composerDraftCache.removeAll()
         invalidateNativePromptSuggestion()
