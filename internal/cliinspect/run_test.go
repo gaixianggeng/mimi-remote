@@ -127,6 +127,7 @@ func TestVersionProbeEnvironment(t *testing.T) {
 func TestInspectionCleansDescendants(t *testing.T) {
 	for _, mode := range []string{"closed-output", "inherited-output", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Cleanup(func() { waitForInspectionWorkers(t) })
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				t.Fatal(err)
@@ -167,6 +168,28 @@ func TestInspectionCleansDescendants(t *testing.T) {
 				t.Fatalf("child connection still open after cleanup: %v", err)
 			}
 		})
+	}
+}
+
+func waitForInspectionWorkers(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	acquired := 0
+	defer func() {
+		for range acquired {
+			<-processSlots
+		}
+	}()
+	// A worker releases its slot only after Wait and process-group cleanup.
+	// TCP EOF alone does not prove the executable can already be removed.
+	for acquired < cap(processSlots) {
+		select {
+		case processSlots <- struct{}{}:
+			acquired++
+		case <-ctx.Done():
+			t.Fatal("CLI inspection workers did not finish process cleanup")
+		}
 	}
 }
 

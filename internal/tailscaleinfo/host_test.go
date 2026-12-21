@@ -107,9 +107,6 @@ func TestTailscaleHelperProcess(t *testing.T) {
 		}
 		code, _ := strconv.Atoi(os.Getenv("MIMI_HELPER_EXIT"))
 		os.Exit(code)
-	case "sleep":
-		time.Sleep(10 * time.Second)
-		os.Exit(0)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode: %s\n", mode)
 		os.Exit(2)
@@ -119,6 +116,25 @@ func TestTailscaleHelperProcess(t *testing.T) {
 func helperCommandBuilder(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	helperArgs := append([]string{"-test.run=^TestTailscaleHelperProcess$", "--"}, args...)
 	return newCommandContext(ctx, os.Args[0], helperArgs...), nil
+}
+
+func canceledCommandBuilder(t *testing.T) func(context.Context, ...string) (*exec.Cmd, error) {
+	t.Helper()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("超时探测的辅助任务未退出")
+		}
+	})
+	// These tests cover fallback policy. cliinspect tests own subprocess cleanup;
+	// its deadline can return before a helper executable has been reaped.
+	return func(ctx context.Context, _ ...string) (*exec.Cmd, error) {
+		defer close(done)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 }
 
 func TestCommandContextForcesCLIModeAndPreservesOtherEnv(t *testing.T) {
@@ -444,8 +460,8 @@ func TestFirstIPv4RespectsParentContextCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("parent context deadline exceeded on subprocess skips fallback", func(t *testing.T) {
-		t.Setenv("MIMI_TAILSCALE_HELPER_MODE", "sleep")
+	t.Run("parent context deadline during CLI startup skips fallback", func(t *testing.T) {
+		buildCmd := canceledCommandBuilder(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 
@@ -453,7 +469,7 @@ func TestFirstIPv4RespectsParentContextCancellation(t *testing.T) {
 		got := firstIPv4(
 			ctx,
 			func(runCtx context.Context) ([]byte, []byte, error) {
-				return runIPv4CommandWithTimeout(runCtx, helperCommandBuilder, 5*time.Second)
+				return runIPv4CommandWithTimeout(runCtx, buildCmd, 5*time.Second)
 			},
 			func() string {
 				fallbackCalled = true
@@ -466,12 +482,12 @@ func TestFirstIPv4RespectsParentContextCancellation(t *testing.T) {
 	})
 
 	t.Run("internal CLI timeout with live parent context allows fallback", func(t *testing.T) {
-		t.Setenv("MIMI_TAILSCALE_HELPER_MODE", "sleep")
+		buildCmd := canceledCommandBuilder(t)
 		fallbackCalled := false
 		got := firstIPv4(
 			context.Background(),
 			func(runCtx context.Context) ([]byte, []byte, error) {
-				return runIPv4CommandWithTimeout(runCtx, helperCommandBuilder, 200*time.Millisecond)
+				return runIPv4CommandWithTimeout(runCtx, buildCmd, 200*time.Millisecond)
 			},
 			func() string {
 				fallbackCalled = true
