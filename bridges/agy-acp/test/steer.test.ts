@@ -1828,4 +1828,135 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
       await h.close();
     }
   });
+
+  test("rejects steer confirmation when turn/interrupt cancels pending prompts before handoff", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+    let p2ResolvedAt = 0;
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+      } else if (server.promptCalls.length === 2) {
+        p2Seen.resolve(call);
+      }
+    };
+    server.onCancelArrived = () => {
+      // 模拟中断在引导确认窗口内到达，上游先后以 cancelled 结束两条 pending prompt。
+      server.promptCalls[0]?.resolve({ stopReason: "cancelled" });
+      setTimeout(() => {
+        p2ResolvedAt = Date.now();
+        server.promptCalls[1]?.resolve({ stopReason: "cancelled" });
+      }, 60);
+    };
+
+    const h = await setup(server, { steerHandoffTimeoutMs: 5_000 });
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Original prompt" }],
+        clientUserMessageId: "u-cancel-init",
+      });
+      await p1Seen.promise;
+
+      const steerPromise = h.client.rpc("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "Cancelled during confirmation" }],
+        clientUserMessageId: "u-cancel-steer",
+      });
+      await p2Seen.promise;
+
+      await h.client.rpc("turn/interrupt", { threadId, turnId: turn.id });
+      await expect(steerPromise).rejects.toMatchObject({
+        code: -32602,
+        data: { accepted: false, reason: "no_active_turn" },
+      });
+
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("interrupted");
+      // runPrompt 必须等待在途已取消引导结算后再结束回合，保护共享 ACP 连接租约。
+      expect(p2ResolvedAt).toBeGreaterThan(0);
+
+      const userClientIds = h.client.notifications
+        .filter((n) => n.method === "item/completed" && (n.params.item as { type?: string })?.type === "userMessage")
+        .map((n) => (n.params.item as { clientId: string | null }).clientId);
+      expect(userClientIds).toEqual(["u-cancel-init"]);
+
+      const overlayData = await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { preview?: string; turnAttempts?: Array<{ status?: string }> }> | undefined;
+        return sessions?.[threadId]?.turnAttempts?.[0]?.status === "interrupted";
+      });
+      const sessions = overlayData.sessions as Record<string, { preview?: string; turnAttempts?: Array<{ steerIdentities?: unknown[] }> }>;
+      expect(sessions[threadId]?.preview).toBe("Original prompt");
+      expect(sessions[threadId]?.turnAttempts?.[0]?.steerIdentities).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("rejects steer confirmation when external write conflict stops the turn during confirmation", async () => {
+    const server = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+
+    server.onPromptArrived = (call) => {
+      if (server.promptCalls.length === 1) {
+        p1Seen.resolve(call);
+      } else if (server.promptCalls.length === 2) {
+        p2Seen.resolve(call);
+      }
+    };
+    server.onCancelArrived = () => {
+      // 外部冲突触发 session/cancel 后，即便原 prompt 返回 end_turn，也不能把引导判为已接受。
+      server.promptCalls[0]?.resolve({ stopReason: "end_turn" });
+      server.promptCalls[1]?.resolve({ stopReason: "cancelled" });
+    };
+
+    const h = await setup(server, { steerHandoffTimeoutMs: 5_000, externalWritePollMs: 30 });
+    try {
+      const started = await h.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const threadId = started.thread.id;
+      const { turn } = await h.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Initial turn" }],
+        clientUserMessageId: "u-ext-init",
+      });
+      await p1Seen.promise;
+
+      const steerPromise = h.client.rpc("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "Steer during conflict" }],
+        clientUserMessageId: "u-ext-steer",
+      });
+      await p2Seen.promise;
+
+      // 写入不匹配的外部用户输入触发 externalWriteConflict。
+      await writeTranscriptSteps(threadId, [
+        { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Initial turn</USER_REQUEST>" },
+        { step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>Unexpected desktop prompt</USER_REQUEST>" },
+      ]);
+
+      await expect(steerPromise).rejects.toMatchObject({
+        code: -32602,
+        data: { accepted: false, reason: "no_active_turn" },
+      });
+
+      const done = await h.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("failed");
+
+      const overlayData = await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string }> }> | undefined;
+        return sessions?.[threadId]?.turnAttempts?.[0]?.status === "failed";
+      });
+      const sessions = overlayData.sessions as Record<string, { turnAttempts?: Array<{ steerIdentities?: unknown[] }> }>;
+      expect(sessions[threadId]?.turnAttempts?.[0]?.steerIdentities).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
 });

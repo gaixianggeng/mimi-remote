@@ -103,6 +103,7 @@ interface ActivePromptChain {
   pendingHandoff?: Promise<boolean>;
   handoffBufferingArmed: boolean;
   readonly unconfirmedSteers: Set<UnconfirmedSteer>;
+  readonly drainingSteers: Set<Promise<AcpPromptResult>>;
   steerTail: Promise<void>;
   steeredCount: number;
   readonly acceptedSteers: AcceptedSteerMeta[];
@@ -627,11 +628,14 @@ export class ThreadRuntime {
 
   private promoteUnconfirmedSteer(chain: ActivePromptChain, unconfirmed: UnconfirmedSteer): boolean {
     if (unconfirmed.state !== "timed_out") return false;
+    const turn = chain.turn;
+    if (this.currentTurn !== turn || turn.finished || turn.explicitlyInterrupted || this.externalWriteConflict) {
+      return false;
+    }
     unconfirmed.state = "handed_off";
     chain.unconfirmedSteers.delete(unconfirmed);
     chain.latestSeq = Math.max(chain.latestSeq, unconfirmed.nextSeq);
     chain.latestPromise = unconfirmed.promise;
-    const turn = chain.turn;
     const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, unconfirmed.attempt, {
       preview: unconfirmed.preview,
       ...(unconfirmed.promptHash ? { promptHash: unconfirmed.promptHash } : {}),
@@ -699,18 +703,18 @@ export class ThreadRuntime {
       const timeoutMs = this.host.steerHandoffTimeoutMs ?? DEFAULT_STEER_HANDOFF_TIMEOUT_MS;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       type SteerOutcome =
-        | { kind: "prev_fulfilled" }
-        | { kind: "next_fulfilled" }
+        | { kind: "prev_fulfilled"; result: AcpPromptResult }
+        | { kind: "next_fulfilled"; result: AcpPromptResult }
         | { kind: "next_rejected"; error: unknown }
         | { kind: "handoff_timeout" };
 
       const prevFulfilled: Promise<SteerOutcome> = prevPromise.then(
-        () => ({ kind: "prev_fulfilled" as const }),
+        (result) => ({ kind: "prev_fulfilled" as const, result }),
         // 前一条 prompt 异常（如连接断开）不算引导被接受，交由 nextPromise 的拒绝分支决策。
         () => new Promise<SteerOutcome>(() => {}),
       );
       const nextSettled: Promise<SteerOutcome> = nextPromise.then(
-        () => ({ kind: "next_fulfilled" as const }),
+        (result) => ({ kind: "next_fulfilled" as const, result }),
         (error: unknown) => ({ kind: "next_rejected" as const, error }),
       );
       const handoffTimedOut: Promise<SteerOutcome> = new Promise<SteerOutcome>((resolve) => {
@@ -727,12 +731,39 @@ export class ThreadRuntime {
 
       chain.handoffBufferingArmed = false;
 
-      if (outcome.kind === "next_rejected") {
+      const rejectUnacceptedSteer = (err: unknown, drainNextPrompt: boolean): never => {
         this.rollbackExpectedSteerPrompt(baseline, baselineToken);
         this.flushSteerUpdateBuffer(this.threadId);
+        if (drainNextPrompt) {
+          chain.drainingSteers.add(nextPromise);
+        }
         if (chain.pendingHandoff === handoffPromise) chain.pendingHandoff = undefined;
         resolveHandoff(false);
-        throw normalizeSteerUpstreamError(outcome.error);
+        throw err;
+      };
+
+      if (outcome.kind === "next_rejected") {
+        rejectUnacceptedSteer(normalizeSteerUpstreamError(outcome.error), false);
+      }
+
+      const turnUnavailable =
+        turn.explicitlyInterrupted
+        || turn.finished
+        || Boolean(this.externalWriteConflict)
+        || this.currentTurn !== turn;
+
+      if (
+        turnUnavailable
+        || ((outcome.kind === "prev_fulfilled" || outcome.kind === "next_fulfilled")
+          && outcome.result.stopReason === "cancelled")
+      ) {
+        rejectUnacceptedSteer(
+          new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${this.threadId} 当前回合已中断或结束，无法接受引导。`, {
+            accepted: false,
+            reason: "no_active_turn",
+          }),
+          outcome.kind !== "next_fulfilled",
+        );
       }
 
       if (outcome.kind === "handoff_timeout") {
@@ -937,6 +968,7 @@ export class ThreadRuntime {
           latestPromise: initialPrompt,
           handoffBufferingArmed: false,
           unconfirmedSteers: new Set(),
+          drainingSteers: new Set(),
           steerTail: Promise.resolve(),
           steeredCount: 0,
           acceptedSteers: [],
@@ -989,6 +1021,11 @@ export class ThreadRuntime {
             break;
           }
         } finally {
+          if (chain.drainingSteers.size > 0) {
+            const draining = [...chain.drainingSteers];
+            chain.drainingSteers.clear();
+            await Promise.allSettled(draining);
+          }
           steeredCount = chain.steeredCount;
           acceptedSteers = [...chain.acceptedSteers];
           lastSteeredPrompt = chain.lastSteeredPrompt;
