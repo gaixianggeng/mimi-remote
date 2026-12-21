@@ -88,18 +88,18 @@ final class MimiTurnActivityPresentationTests: XCTestCase {
         let profileB = "0123456789abcdef"
         let cases: [(name: String, cache: NotificationTitleCache, title: String, hasTitle: Bool, subtitle: String?)] = [
             ("cache hit", NotificationTitleCache(profileCount: 1, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
             ]), "Fix login", true, "repo"),
             ("cache miss", NotificationTitleCache(profileCount: 1, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "6F84B51598A477A0"): entry("Other"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "6F84B51598A477A0"): entry("Other"),
             ]), "GENERIC", false, nil),
             ("empty cache", .empty, "GENERIC", false, nil),
             ("ambiguous across profiles", NotificationTitleCache(profileCount: 2, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("One"),
-                NotificationSessionTag.cacheKey(profileTag: profileB, sessionTag: "9E61BAD1E6C4DDAF"): entry("Two"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("One"),
+                NotificationSessionTag.cacheKey(profileTag: profileB, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Two"),
             ]), "GENERIC", false, nil),
             ("host name only with several profiles", NotificationTitleCache(profileCount: 2, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
             ]), "Fix login", true, "repo · Studio"),
         ]
         for testCase in cases {
@@ -115,7 +115,7 @@ final class MimiTurnActivityPresentationTests: XCTestCase {
     /// 4 位审批标签或格式错误的标签不能凭前缀命中某条会话。
     func testShortOrMalformedTagsNeverMatch() {
         let cache = NotificationTitleCache(profileCount: 1, entries: [
-            NotificationSessionTag.cacheKey(profileTag: "8fce1e1296c1575c", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+            NotificationSessionTag.cacheKey(profileTag: "8fce1e1296c1575c", runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
         ])
         for tag in ["9E61", "", "9e61bad1e6c4ddaf0", "6AF3"] {
             XCTAssertNil(cache.entry(liveActivitySessionTag: tag), tag)

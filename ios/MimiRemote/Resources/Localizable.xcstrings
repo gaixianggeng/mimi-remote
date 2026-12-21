@@ -1115,13 +1115,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn complete"
+            "value": "Turn complete. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮已完成"
+            "value": "本轮已完成，点按查看"
           }
         }
       }
@@ -1148,13 +1148,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn failed"
+            "value": "Turn failed. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮执行失败"
+            "value": "本轮执行失败，点按查看"
           }
         }
       }
@@ -1181,13 +1181,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn stopped"
+            "value": "Turn stopped. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮已停止"
+            "value": "本轮已停止，点按查看"
           }
         }
       }
@@ -1205,6 +1205,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "本轮已停止"
+          }
+        }
+      }
+    },
+    "push.message.body.no_title_or_source": {
+      "comment": "No cached conversation or computer name. %@ is the runtime display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The %@ task has ended. Tap to view."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 的任务已结束，点按查看"
           }
         }
       }

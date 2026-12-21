@@ -53,6 +53,7 @@ enum NotificationContentRewriter {
         notification: LockScreenApprovalNotification,
         entry: NotificationTitleCache.Entry?,
         showsHostName: Bool = false,
+        sourceName: String? = nil,
         localize: (String) -> String
     ) -> Bool {
         switch notification.event {
@@ -62,13 +63,21 @@ enum NotificationContentRewriter {
             if notification.event != .failed { content.sound = nil }
             content.interruptionLevel = .active
             guard result != key, !result.isEmpty else { return true }
-            var details: [String] = []
-            if let entry, !entry.title.isEmpty { details.append(entry.title) }
-            details.append(runtimeDisplayName(notification.runtime))
-            if showsHostName, let entry, !entry.hostName.isEmpty { details.append(entry.hostName) }
+            let runtime = runtimeDisplayName(notification.runtime)
+            let host = sourceName ?? entry?.hostName ?? ""
+            let title = entry?.title ?? ""
             content.title = result
             content.subtitle = ""
-            content.body = details.joined(separator: " · ")
+            if title.isEmpty, host.isEmpty {
+                let fallbackKey = "push.message.body.no_title_or_source"
+                let format = localize(fallbackKey)
+                if format != fallbackKey, !format.isEmpty {
+                    content.body = String(format: format, runtime)
+                }
+                return true
+            }
+            let details = [title, runtime, showsHostName || title.isEmpty ? host : ""]
+            content.body = details.filter { !$0.isEmpty }.joined(separator: " · ")
             return true
         case .pending, .holderWaiting, .resolved:
             break
