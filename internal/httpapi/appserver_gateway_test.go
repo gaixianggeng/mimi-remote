@@ -3056,6 +3056,7 @@ func writeTestBridge(t *testing.T, body string) string {
 	if err := os.WriteFile(bodyPath, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	checkFreshTestExecutable(t, path)
 	return path
 }
 

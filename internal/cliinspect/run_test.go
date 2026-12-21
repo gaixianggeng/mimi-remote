@@ -125,8 +125,12 @@ func TestVersionProbeEnvironment(t *testing.T) {
 }
 
 func TestInspectionCleansDescendants(t *testing.T) {
-	for _, mode := range []string{"closed-output", "inherited-output", "timeout"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, scenario := range []string{"closed-output", "inherited-output", "timeout", "timeout-separate-pipes"} {
+		t.Run(scenario, func(t *testing.T) {
+			mode := scenario
+			if scenario == "timeout-separate-pipes" {
+				mode = "timeout"
+			}
 			t.Cleanup(func() { waitForInspectionWorkers(t) })
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -145,6 +149,12 @@ func TestInspectionCleansDescendants(t *testing.T) {
 			go func() {
 				// Avoid the race detector's one-second exit delay in the helper.
 				env := append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+				if scenario == "timeout-separate-pipes" {
+					// Stdout uses the same two-pipe Output path as Tailscale probes.
+					_, err := Stdout(ctx, os.Args[0], env, helperFlag, "--", mode, listener.Addr().String())
+					done <- err
+					return
+				}
 				output, err := Run(ctx, os.Args[0], env, helperFlag, "--", mode, listener.Addr().String())
 				if err == nil && strings.TrimSpace(output) != "codex-cli 0.155.0" {
 					err = errors.New("missing shim version")
@@ -181,6 +191,7 @@ func waitForInspectionWorkers(t *testing.T) {
 			<-processSlots
 		}
 	}()
+	// Keep these subtests serial. This barrier uses every process slot.
 	// A worker releases its slot only after Wait and process-group cleanup.
 	// TCP EOF alone does not prove the executable can already be removed.
 	for acquired < cap(processSlots) {
