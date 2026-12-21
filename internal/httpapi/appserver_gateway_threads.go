@@ -595,8 +595,10 @@ func (p *appServerGatewayPolicy) finishUpstreamThreadResponse(payload []byte, fr
 		// 先按本次最新响应更新授权缓存（含目录恢复后解除 cwdMissing/readOnly 状态），
 		// 再按最新缓存决定是否强制只读，避免目录恢复后详情仍被旧缺失缓存卡在只读（C14）。
 		p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
-		payload = p.enforceReadOnlyThreadResponse(payload, pending.threadID)
-		payload = p.observeCodexThreadReadWriterHolder(payload, pending.threadID)
+		payload = p.enforceReadOnlyThreadResponse(payload, pending)
+		if !pending.appServerOnly {
+			payload = p.observeCodexThreadReadWriterHolder(payload, pending.threadID)
+		}
 		return payload, true, nil
 	}
 	p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
@@ -848,10 +850,11 @@ func gatewayResolutionRequestKeys(rawParams json.RawMessage) []string {
 	return nil
 }
 
-func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, threadID string) []byte {
+func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, pending appServerGatewayPendingThreadRequest) []byte {
+	threadID := pending.threadID
 	allowed, ok := p.allowedThread(threadID)
 	denyDirectInput := ok && (allowed.readOnly || allowed.explicitDirectInputDenied || (allowed.directInputKnown && !allowed.canAcceptDirectInput))
-	if !denyDirectInput {
+	if !denyDirectInput && !pending.appServerOnly {
 		return payload
 	}
 	var response map[string]any
@@ -875,7 +878,12 @@ func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, t
 	if actualID != "" && actualID != strings.TrimSpace(threadID) {
 		return payload
 	}
-	thread["canAcceptDirectInput"] = false
+	if pending.appServerOnly {
+		clearGatewayDesktopAnnotations(thread)
+	}
+	if denyDirectInput {
+		thread["canAcceptDirectInput"] = false
+	}
 	if allowed.readOnly {
 		annotation, _ := thread["mimiRemote"].(map[string]any)
 		if annotation == nil {

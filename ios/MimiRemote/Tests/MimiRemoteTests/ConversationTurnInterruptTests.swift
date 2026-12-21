@@ -121,7 +121,7 @@ extension ConversationDataFlowTests {
         )
         store.sessions = [session]
         store.selectedSessionID = session.id
-        store.takeOverSession(session)
+        store.setSessionControlState(.takenOver, sessionID: session.id)
         let stop = Task { await store.stopSelectedSession() }
         await gate.waitUntilStarted()
         _ = try await store.commitPreparedConnection(PreparedConnectionSettings(

@@ -252,7 +252,7 @@ enum AgentdSupervisor {
         var childPID = pid_t()
         let spawnStatus = command.executableURL.path.withCString { executablePath in
             withCStringArray(command.arguments) { argv in
-                withCStringArray(sanitizedEnvironment()) { environment in
+                withCStringArray(sanitizedEnvironment() + ["MIMI_MAC_DESKTOP_HANDOFF=1"]) { environment in
                     argv.withUnsafeBufferPointer { argvBuffer in
                         environment.withUnsafeBufferPointer { environmentBuffer in
                             posix_spawn(
@@ -336,7 +336,7 @@ enum AgentdSupervisor {
         return 128 + terminationSignal
     }
 
-    private static func validateRunningAgentd(pid: pid_t, teamIdentifier: String) -> Bool {
+    static func validateRunningAgentd(pid: pid_t, teamIdentifier: String) -> Bool {
         var code: SecCode?
         let attributes = [kSecGuestAttributePid as String: pid] as CFDictionary
         guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess,

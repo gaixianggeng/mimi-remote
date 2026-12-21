@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -107,9 +108,6 @@ func TestTailscaleHelperProcess(t *testing.T) {
 		}
 		code, _ := strconv.Atoi(os.Getenv("MIMI_HELPER_EXIT"))
 		os.Exit(code)
-	case "sleep":
-		time.Sleep(10 * time.Second)
-		os.Exit(0)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode: %s\n", mode)
 		os.Exit(2)
@@ -444,44 +442,39 @@ func TestFirstIPv4RespectsParentContextCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("parent context deadline exceeded on subprocess skips fallback", func(t *testing.T) {
-		t.Setenv("MIMI_TAILSCALE_HELPER_MODE", "sleep")
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-
-		fallbackCalled := false
-		got := firstIPv4(
-			ctx,
-			func(runCtx context.Context) ([]byte, []byte, error) {
-				return runIPv4CommandWithTimeout(runCtx, helperCommandBuilder, 5*time.Second)
-			},
-			func() string {
-				fallbackCalled = true
-				return "100.64.10.42"
-			},
-		)
-		if got != "" || fallbackCalled {
-			t.Fatalf("父上下文超时后不得回退网卡：got=%q fallback=%v", got, fallbackCalled)
-		}
-	})
-
-	t.Run("internal CLI timeout with live parent context allows fallback", func(t *testing.T) {
-		t.Setenv("MIMI_TAILSCALE_HELPER_MODE", "sleep")
-		fallbackCalled := false
-		got := firstIPv4(
-			context.Background(),
-			func(runCtx context.Context) ([]byte, []byte, error) {
-				return runIPv4CommandWithTimeout(runCtx, helperCommandBuilder, 200*time.Millisecond)
-			},
-			func() string {
-				fallbackCalled = true
-				return "100.64.10.43"
-			},
-		)
-		if got != "100.64.10.43" || !fallbackCalled {
-			t.Fatalf("仅内部 CLI 探测超时且父上下文有效时应允许回退：got=%q fallback=%v", got, fallbackCalled)
-		}
-	})
+	for _, tc := range []struct {
+		name                      string
+		parentTimeout, cliTimeout time.Duration
+		want                      string
+	}{
+		{"parent context deadline during CLI startup skips fallback", time.Second, 5 * time.Second, ""},
+		{"internal CLI timeout with live parent context allows fallback", 5 * time.Second, time.Second, "100.64.10.43"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.parentTimeout)
+				defer cancel()
+				// Block discovery until its real probe context expires. The test
+				// clock only advances once the worker has reached this point.
+				var started atomic.Bool
+				build := func(ctx context.Context, _ ...string) (*exec.Cmd, error) {
+					started.Store(true)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				fallbackCalled := false
+				got := firstIPv4(ctx, func(ctx context.Context) ([]byte, []byte, error) {
+					return runIPv4CommandWithTimeout(ctx, build, tc.cliTimeout)
+				}, func() string {
+					fallbackCalled = true
+					return "100.64.10.43"
+				})
+				if !started.Load() || got != tc.want || fallbackCalled != (tc.want != "") {
+					t.Fatalf("started=%v IP=%q fallback=%v, want IP=%q", started.Load(), got, fallbackCalled, tc.want)
+				}
+			})
+		})
+	}
 }
 
 func TestSelectInterfaceIPv4PrefersTailscaleAndIgnoresPhysicalCGNAT(t *testing.T) {

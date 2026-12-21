@@ -265,7 +265,7 @@ import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 cases = []
-for name, count in (("ConversationImageRecoveryUITests", 5), ("DesktopQueueUITests", 3)):
+for name, count in (("ConversationImageRecoveryUITests", 5), ("DesktopQueueUITests", 6)):
     methods = [f"testItem{i}()" for i in range(count)]
     (root / f"{name}.swift").write_text("".join(f"func {method} {{}}\n" for method in methods))
     for method in methods:

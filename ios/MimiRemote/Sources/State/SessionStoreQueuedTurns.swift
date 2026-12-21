@@ -1609,3 +1609,15 @@ extension SessionStore {
         }
     }
 }
+
+// Only local, unsent instructions can be converted. A durable server receipt
+// cannot be withdrawn and resent atomically, even with the same client ID.
+extension Array where Element == QueuedTurnEntry {
+    func permitsManualSteer(_ turn: QueuedTurnEntry) -> Bool {
+        guard turn.dispatchState == .waiting, turn.intent.canGuideCurrentTurn,
+              turn.serverSubmissionID == nil, turn.serverStartedTurnID == nil,
+              turn.requiresFreshTurn != true, turn.waitsForAcceptedTurnStart != true,
+              let index = firstIndex(where: { $0.id == turn.id }) else { return false }
+        return !self[..<index].contains { $0.requiresFreshTurn == true }
+    }
+}

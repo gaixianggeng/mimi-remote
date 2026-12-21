@@ -30,35 +30,47 @@ extension CodexAppServerSessionRuntime: DesktopQueueClient {
         return response.message.contains("未由当前 gateway 连接授权")
     }
 
-    private func desktopQueueBuilder(
-        for sessionID: SessionID, refreshThread: Bool = false
-    ) async throws -> CodexAppServerRequestBuilder {
-        let config = try await ensureConfig()
+    func requireDesktopQueue(_ config: CodexAppServerConfigResponse) throws {
         let methods = ["thread/queue/add", "thread/queue/list", "thread/items/list"]
         guard runtimeProvider == "codex",
               config.runtime.transport.lowercased() == "local",
               methods.allSatisfy({ runtimeSupportsMethod($0, in: config) }) else {
             throw CodexAppServerSessionRuntimeError.serverQueueUnavailable("thread/queue/add")
         }
+    }
+
+    @discardableResult
+    func authorizeDesktopThread(
+        _ read: CodexAppServerJSONValue?, sessionID: SessionID, config: CodexAppServerConfigResponse
+    ) throws -> AgentSession {
+        guard let thread = threadObject(from: read), thread["id"]?.stringValue == sessionID else {
+            throw AgentAPIError.invalidResponse
+        }
+        let session = try agentSession(from: thread, projects: config.projects, fallbackProject: nil)
+        guard session.allowsDirectInput, !session.isSubagentThread else {
+            throw CodexAppServerSessionRuntimeError.serverQueueUnavailable("thread/queue/add")
+        }
+        if let context = contextsBySessionID[sessionID] {
+            guard session.dir == context.cwd else { throw AgentAPIError.invalidResponse }
+        } else {
+            contextsBySessionID[sessionID] = CodexAppServerSessionContext(
+                session: session, cwd: session.dir, activeTurnID: session.activeTurnID
+            )
+        }
+        desktopQueueAuthorizedThreads.insert(sessionID)
+        return session
+    }
+
+    func desktopQueueBuilder(
+        for sessionID: SessionID, refreshThread: Bool = false
+    ) async throws -> CodexAppServerRequestBuilder {
+        let config = try await ensureConfig()
+        try requireDesktopQueue(config)
         if refreshThread || contextsBySessionID[sessionID] == nil {
             // 只读请求可在重连后恢复工作区授权，也向网关登记桌面 transcript_growth 监听。
             let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
             let read = try await sendRecoveringFromStaleInitialization(builder.threadRead(threadID: sessionID))
-            guard let thread = threadObject(from: read), thread["id"]?.stringValue == sessionID else {
-                throw AgentAPIError.invalidResponse
-            }
-            let session = try agentSession(from: thread, projects: config.projects, fallbackProject: nil)
-            guard session.allowsDirectInput, !session.isSubagentThread else {
-                throw CodexAppServerSessionRuntimeError.serverQueueUnavailable("thread/queue/add")
-            }
-            if let context = contextsBySessionID[sessionID] {
-                guard session.dir == context.cwd else { throw AgentAPIError.invalidResponse }
-            } else {
-                contextsBySessionID[sessionID] = CodexAppServerSessionContext(
-                    session: session, cwd: session.dir, activeTurnID: session.activeTurnID
-                )
-            }
-            desktopQueueAuthorizedThreads.insert(sessionID)
+            try authorizeDesktopThread(read, sessionID: sessionID, config: config)
         }
         guard let context = contextsBySessionID[sessionID],
               context.session.allowsDirectInput, !context.session.isSubagentThread else {

@@ -957,7 +957,7 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 			b.mu.Unlock()
 		}, nil
 	}
-	if method == "turn/start" || method == "thread/resume" {
+	if method == "turn/start" || method == "thread/resume" || method == "thread/queue/start" {
 		return b.trackTurnRequest(&frame, method)
 	}
 	return nil, nil

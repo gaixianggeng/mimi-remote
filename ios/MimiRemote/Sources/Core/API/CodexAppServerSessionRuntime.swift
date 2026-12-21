@@ -134,7 +134,7 @@ struct CodexMimiTaskExpectedDelivery {
 struct CodexAppServerThreadResumeTask {
     let connection: CodexAppServerConnection
     let token: UUID
-    let task: Task<Void, Error>
+    let task: Task<CodexAppServerJSONValue?, Error>
 }
 
 struct CodexAppServerThreadSubscriptionLease: Equatable {
@@ -189,7 +189,7 @@ enum CodexAppServerTurnSubmissionOutcome: Equatable {
 
 struct CodexAppServerPendingTurnStartObservation {
     let attemptID: UUID
-    var terminalTurnIDs: Set<TurnID> = []
+    var terminalStatusByTurnID: [TurnID: String] = [:]
     var sawUnidentifiedTerminal = false
     var threadClosed = false
 }
@@ -2922,7 +2922,7 @@ actor CodexAppServerSessionRuntime {
                 }
             }
             let knownTerminalWasAlreadyProjected = turnID.map {
-                responseObservation?.terminalTurnIDs.contains($0) == true
+                responseObservation?.terminalStatusByTurnID[$0] != nil
             } ?? false
             if !knownTerminalWasAlreadyProjected {
                 let lifecycle = responseTurn.map {
@@ -3119,28 +3119,31 @@ actor CodexAppServerSessionRuntime {
     // 直连发送路径下，thread 可能只在 thread/list 或 thread/start 里出现过，但没有在当前 gateway
     // 连接上执行过 thread/resume。真实 app-server 只有 resume 后才稳定建立 live listener；
     // 否则 turn/start 虽然被接受，iPad 也可能收不到 turn/started、delta 和 completed，界面就会一直等待。
+    /// A fresh resume returns its initial turns page to callers that need an
+    /// authoritative boundary. An already-bound connection has no new receipt.
+    @discardableResult
     func ensureThreadResumedOnConnection(
         sessionID: SessionID,
         cwd: String,
         builder: CodexAppServerRequestBuilder,
         connection: CodexAppServerConnection
-    ) async throws {
+    ) async throws -> CodexAppServerJSONValue? {
         if idleWriterReleases[sessionID] != nil {
             try await waitForIdleWriterRelease(sessionID)
             guard self.connection === connection else { throw CancellationError() }
         }
         guard !threadsResumedOnConnection.contains(sessionID) else {
-            return
+            return nil
         }
         if let existing = threadResumeTasksBySessionID[sessionID] {
             if existing.connection === connection {
-                try await existing.task.value
+                let receipt = try await existing.task.value
                 clearThreadResumeTask(
                     sessionID: sessionID,
                     connection: connection,
                     token: existing.token
                 )
-                return
+                return receipt
             }
             // 理论上连接替换路径会统一清理；这里再做代次防线，避免旧任务迟到后把新连接误标为已 resume。
             existing.task.cancel()
@@ -3162,8 +3165,9 @@ actor CodexAppServerSessionRuntime {
             task: task
         )
         do {
-            try await task.value
+            let receipt = try await task.value
             clearThreadResumeTask(sessionID: sessionID, connection: connection, token: token)
+            return receipt
         } catch {
             clearThreadResumeTask(sessionID: sessionID, connection: connection, token: token)
             throw error
@@ -3175,7 +3179,7 @@ actor CodexAppServerSessionRuntime {
         cwd: String,
         builder: CodexAppServerRequestBuilder,
         connection: CodexAppServerConnection
-    ) async throws {
+    ) async throws -> CodexAppServerJSONValue? {
         let usesSharedServerQueue = try await turnDeliveryMode() == .sharedServerQueue
         let collaborationModeGeneration = collaborationModeGenerationBySessionID[sessionID, default: 0]
         let config = try await ensureConfig()
@@ -3227,7 +3231,7 @@ actor CodexAppServerSessionRuntime {
                 try Task.checkCancellation()
                 idleWriterObservedAt.removeValue(forKey: sessionID)
                 threadsResumedOnConnection.insert(sessionID)
-                return
+                return nil
             } else {
                 throw error
             }
@@ -3261,6 +3265,7 @@ actor CodexAppServerSessionRuntime {
         pendingIdleUnsubscribes.remove(sessionID)
         idleWriterObservedAt.removeValue(forKey: sessionID)
         threadsResumedOnConnection.insert(sessionID)
+        return result
     }
 
     func emitActivePermissionProfile(from result: CodexAppServerJSONValue?, threadID: SessionID) {

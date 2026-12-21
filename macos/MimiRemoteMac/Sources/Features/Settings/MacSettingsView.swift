@@ -6,6 +6,7 @@ struct MacSettingsView: View {
     let store: HostStore
     let updates: AppUpdateStore
     @AppStorage("showMenuBarExtra") private var showsMenu = true
+    @AppStorage(DesktopHandoffControl.preference) private var allowsDesktopHandoff = false
     @State private var confirmsCodexSessionRepair = false
     @State private var confirmsRestore = false
     @State private var workspaceScopeStore: WorkspaceScopeStore?
@@ -36,7 +37,11 @@ struct MacSettingsView: View {
                 .disabled(workspace.isDemo)
             }
             Tab("高级", systemImage: "slider.horizontal.3", value: SettingsTab.advanced) {
-                Form { serviceSection }
+                Form {
+                    serviceSection
+                    DesktopHandoffSettings(isEnabled: $allowsDesktopHandoff)
+                        .disabled(workspace.isDemo || (!allowsDesktopHandoff && store.owner != .macApp))
+                }
             }
         }
         .formStyle(.grouped)

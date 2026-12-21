@@ -192,7 +192,7 @@ extension SessionStore {
         guard !isProtocolReadOnlySession(session) else {
             return false
         }
-        guard !hasActiveWriterConflict(sessionID: session.id) else {
+        guard !hasActiveWriterConflict(sessionID: session.id), !awaitingDesktopRecovery(session.id) else {
             return false
         }
         guard session.isRunning else {
@@ -414,10 +414,13 @@ extension SessionStore {
     }
 
     var selectedSessionAllowsTakeOver: Bool {
-        guard let session = selectedSession else {
-            return false
-        }
-        return !isProtocolReadOnlySession(session)
+        guard let session = selectedSession else { return false }
+        return offersSessionTakeover(session)
+    }
+
+    func offersSessionTakeover(_ session: AgentSession) -> Bool {
+        if supportsCodexThreadManagement(session) { return canRequestCodexTakeover(session) }
+        return session.isRunning && !isProtocolReadOnlySession(session)
     }
 
     func isProtocolReadOnlySession(_ session: AgentSession) -> Bool {

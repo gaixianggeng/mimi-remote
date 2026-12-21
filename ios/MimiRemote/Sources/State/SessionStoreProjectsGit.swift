@@ -779,7 +779,12 @@ extension SessionStore {
     }
 
     func isSessionActionHostCurrent(_ scope: HostScope) -> Bool {
-        guard !Task.isCancelled, appStore.activeHostScope == scope else { return false }
+        !Task.isCancelled && isSessionHostCurrent(scope)
+    }
+
+    /// A server receipt belongs to its host even if the task draining it was cancelled.
+    func isSessionHostCurrent(_ scope: HostScope) -> Bool {
+        guard appStore.activeHostScope == scope else { return false }
         // 淘汰临时连接时，新档案与凭据可能先于新的 HostScope 生效。拒绝混合状态。
         if let activeProfileID = appStore.activeConnectionProfileID {
             return activeProfileID == scope.profileID

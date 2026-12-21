@@ -825,7 +825,7 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 			}
 		}
 	}
-	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs)
+	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs, binding.pendingThread.appServerOnly)
 	return stageA, nil
 }
 
@@ -976,7 +976,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 			}
 		}
 	}
-	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs)
+	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs, binding.pendingThread.appServerOnly)
 	return stageA, nil
 }
 

@@ -116,6 +116,26 @@ struct QueuedTurnEditorSheet: View {
     }
 }
 
+struct QueuedTurnSteerButton: View {
+    let onSteer: () -> Void
+
+    var body: some View {
+        Button(action: onSteer) {
+            ViewThatFits(in: .horizontal) {
+                Label(L10n.text("ui.desktop_steer"), systemImage: "arrow.turn.down.right")
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "arrow.turn.down.right")
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(L10n.text("ui.direct_current_reply_now"))
+        .accessibilityIdentifier("queuedTurn.steer")
+    }
+}
+
 struct QueuedTurnManagerSheet: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -153,17 +173,14 @@ struct QueuedTurnManagerSheet: View {
                                             .foregroundStyle(turn.displayTint(tokens: tokens))
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    if showsGuideCurrentTurn && canGuideCurrentTurn && turns.permitsManualSteer(turn) {
+                                        QueuedTurnSteerButton { onGuideNow(turn) }
+                                    }
                                     Menu {
                                         Button(L10n.text("ui.edit"), systemImage: "pencil") {
                                             editingTurn = QueuedTurnEditorDraft(turn: turn)
                                         }
                                         .disabled(turn.dispatchState == .dispatching)
-                                        if showsGuideCurrentTurn && turn.intent.canGuideCurrentTurn {
-                                            Button(L10n.text("ui.direct_current_reply_now"), systemImage: "text.bubble") {
-                                                onGuideNow(turn)
-                                            }
-                                            .disabled(!canGuideCurrentTurn || turn.dispatchState != .waiting)
-                                        }
                                         if turn.dispatchState == .needsConfirmation {
                                             Button(L10n.text("ui.confirm_and_try_again"), systemImage: "arrow.clockwise") {
                                                 onRetry(turn)
@@ -518,40 +535,67 @@ struct ComposerStatusTray: View {
     @ViewBuilder
     private func phoneHeader(tokens: ThemeTokens) -> some View {
         let title = phoneSummaryTitle
-        if hasExpandableDetail {
-            Button(action: onToggleGoalExpanded) {
-                phoneSummaryLabel(title, tokens: tokens)
-                    .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .accessibilityLabel(title)
-            .accessibilityValue(usage?.primaryText ?? "")
-            .accessibilityHint(showsExpandedLayout ? L10n.text("ui.collapse_state") : L10n.text("ui.expanded_state"))
-            .accessibilityIdentifier("composer.statusSummary")
-        } else if !title.isEmpty {
-            phoneSummaryLabel(title, tokens: tokens)
-                .accessibilityElement(children: .combine)
-                .accessibilityHint(sessionControlNotice ?? "")
-        }
-
         if showsExpandedLayout {
-            // 键盘上方空间紧张时只滚动详情，收起按钮、编辑器和操作栏保持可见。
-            PhoneStatusDetailLayout(heightLimit: phoneDetailHeightLimit) {
-                ViewThatFits(in: .vertical) {
-                    phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
-                    ScrollView {
-                        phoneDetails(tokens: tokens)
+            // 展开后直接以详情取代简述行，避免「已用 88%」等简述与展开文案重复展示；
+            // 收起按钮固定在右上角，详情超限时仅左侧内容滚动，收起入口始终可见。
+            HStack(alignment: .top, spacing: 0) {
+                PhoneStatusDetailLayout(heightLimit: phoneDetailHeightLimit) {
+                    ViewThatFits(in: .vertical) {
+                        phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            phoneDetails(tokens: tokens)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                phoneCollapseButton(title: title, tokens: tokens)
             }
         } else {
+            if hasExpandableDetail {
+                Button(action: onToggleGoalExpanded) {
+                    phoneSummaryLabel(title, tokens: tokens)
+                        .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                .accessibilityLabel(title)
+                .accessibilityValue(usage?.primaryText ?? "")
+                .accessibilityHint(L10n.text("ui.expanded_state"))
+                .accessibilityIdentifier("composer.statusSummary")
+            } else if !title.isEmpty {
+                phoneSummaryLabel(title, tokens: tokens)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityHint(sessionControlNotice ?? "")
+            }
+
             if let missingDirectoryNotice {
                 missingDirectoryBanner(missingDirectoryNotice, tokens: tokens)
             }
             goalErrorLabel(tokens: tokens)
         }
+    }
+
+    private func phoneCollapseButton(title: String, tokens: ThemeTokens) -> some View {
+        Button(action: onToggleGoalExpanded) {
+            Image(systemName: "chevron.down")
+                .font(themeStore.uiFont(size: 12, weight: .medium))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .rotationEffect(.degrees(180))
+                .padding(.trailing, 10)
+                .frame(
+                    width: ConversationMetrics.hitTarget,
+                    height: ConversationMetrics.hitTarget,
+                    alignment: .trailing
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityLabel(title.isEmpty ? L10n.text("ui.collapse_state") : title)
+        .accessibilityValue(usage?.primaryText ?? "")
+        .accessibilityHint(L10n.text("ui.collapse_state"))
+        .accessibilityIdentifier("composer.statusSummary")
     }
 
     @ViewBuilder
