@@ -248,6 +248,11 @@ struct InitialConnectionSettingsSections: View {
                     guard automaticLANRouteProbeTarget != nil else { return }
                     await DeviceLANRouteProbeTarget.pollWhileVisible { await refreshRouteProbe() }
                 }
+            // 内置连接可选择中转。已有资格或待确认购买时，无论电脑走哪条线路都可以直接管理。
+            if currentConnectionRoute?.usesTailcat == true || managedConnectionEntitlementStore.hasActiveEntitlement
+                || managedConnectionEntitlementStore.purchaseWait != nil {
+                relaySubscriptionSection(tokens: tokens)
+            }
             connectionSettingsSection(tokens: tokens)
             otherComputersSection(model.others, ownsPresentation: false, tokens: tokens)
         } else if !model.others.isEmpty {
@@ -268,6 +273,7 @@ struct InitialConnectionSettingsSections: View {
                 .settingsGroupRowStyle()
             }
             otherComputersSection(model.others, ownsPresentation: true, tokens: tokens)
+            relaySubscriptionSection(tokens: tokens)
             if let notificationPresentation {
                 standaloneNotificationSection(notificationPresentation)
             }
@@ -341,6 +347,35 @@ struct InitialConnectionSettingsSections: View {
         } footer: {
             EmptyView()
         }
+    }
+
+    private func relaySubscriptionSection(tokens: ThemeTokens) -> some View {
+        Section {
+            NavigationLink(value: SettingsDestination.managedConnection) {
+                if managedConnectionEntitlementStore.status == .available,
+                   managedConnectionEntitlementStore.purchaseWait == nil {
+                    VStack(alignment: .leading, spacing: 10) {
+                        MimiRelayArtwork()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        Text(L10n.text("ui.managed_subscription_title")).font(.headline)
+                        Text(L10n.text("ui.relay_entry_message"))
+                            .font(.subheadline)
+                            .foregroundStyle(tokens.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(L10n.text("ui.relay_learn_more")).font(.subheadline.bold()).foregroundStyle(tokens.accentText)
+                    }
+                    .frame(maxWidth: 480, alignment: .leading)
+                    .padding(.vertical, 14)
+                } else {
+                    MimiRelayAccountRow()
+                }
+            }
+            .settingsRow(.descriptive)
+            .accessibilityIdentifier("settings.connection.relaySubscription")
+        } header: {
+            SettingsGroupHeader(title: L10n.text("ui.relay_service_optional"))
+        }
+        .settingsGroupRowStyle()
     }
 
     /// 「连接设置」分组：连接方式（合并原连接线路与中转服务）、连接诊断、通知来源，全部严格单行。
@@ -738,7 +773,7 @@ struct InitialConnectionSettingsSections: View {
         // 新用户可能先点了兑换链接：告诉他结果和下一步，配对后工作台会接着带他走完。
         if managedConnectionEntitlementStore.isRedemptionEntitlement {
             Section {
-                Label(L10n.text("ui.managed_redemption_first_connection"), systemImage: "checkmark.circle.fill")
+                Label(L10n.text("ui.relay_beta_detail"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(tokens.success)
                     .accessibilityIdentifier("settings.firstConnection.redeemed")
             }
@@ -909,7 +944,7 @@ struct InitialConnectionSettingsSections: View {
 
             manualConnectionRow(tokens: tokens)
 
-            // 中转是扫码之外的可选服务，可以购买订阅，也可以输入邀请码。
+            // 换机时可以先恢复订阅，再扫描电脑二维码。
             NavigationLink(value: SettingsDestination.managedConnection) {
                 ConnectionRowLabel(title: L10n.text("ui.managed_subscription_title"), systemImage: "network")
             }

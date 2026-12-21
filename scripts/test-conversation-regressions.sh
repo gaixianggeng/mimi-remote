@@ -427,6 +427,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnWideWidthInDarkAppearance \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
+  -only-testing:MimiRemoteTests/MimiRelayConnectionCheckTests \
+  -only-testing:MimiRemoteTests/MimiRelayPresentationTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
   -only-testing:MimiRemoteTests/TurnProgressTests \
   -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \

@@ -10,6 +10,7 @@ final class AppExternalLinksTests: XCTestCase {
             AppExternalLinks.windowsRelease,
             AppExternalLinks.privacyPolicy,
             AppExternalLinks.termsOfUse,
+            AppExternalLinks.selfHostedRelay,
             AppExternalLinks.support
         ]
 

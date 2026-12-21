@@ -406,6 +406,20 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertNil(fixture.store.managementRedemptionCode)
     }
 
+    func testColdLaunchOnlyUsesLapseHistoryWhenCurrentAccessIsAbsent() async {
+        let fixture = makeRedemptionStore()
+        await fixture.kit.setLapse(.expired)
+        await fixture.store.refreshEntitlement()
+        XCTAssertEqual(fixture.store.status, .expired)
+        await fixture.kit.setLapse(.revoked)
+        await fixture.store.refreshEntitlement()
+        XCTAssertEqual(fixture.store.status, .revoked)
+        XCTAssertFalse(fixture.store.hasActiveEntitlement)
+        await fixture.kit.setCurrent(.verified(Self.evidence), productID: Self.evidence.productID)
+        await fixture.store.refreshEntitlement()
+        XCTAssertEqual(fixture.store.status, .entitled(Self.grant.entitlement))
+    }
+
     func testColdStartRenewsFromSavedCode() async {
         let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
         await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
@@ -527,8 +541,44 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
         let result = await fixture.store.restorePurchases()
 
-        XCTAssertEqual(result, .restored)
+        XCTAssertEqual(result, .redemptionOnly)
         XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+        XCTAssertNil(fixture.store.currentEvidence)
+    }
+
+    func testRestoreReportsOnlyTheEntitlementConfirmedByThisRestore() async {
+        let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
+        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+        await fixture.kit.setCurrent(.verified(Self.evidence), productID: Self.evidence.productID)
+
+        let paid = await fixture.store.restorePurchases()
+        XCTAssertEqual(paid, .restored)
+        XCTAssertEqual(fixture.store.currentEvidence, Self.evidence)
+        XCTAssertFalse(fixture.store.isRedemptionEntitlement)
+
+        await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
+        let fallback = await fixture.store.restorePurchases()
+        XCTAssertEqual(fallback, .redemptionOnly)
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+        XCTAssertNil(fixture.store.currentEvidence)
+    }
+
+    func testRevokedSubscriptionCannotReturnWhenCheckingSavedRedemptionFails() async {
+        for error in [TestError.serverUnavailable as Error, CancellationError()] {
+            let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
+            await fixture.kit.setCurrent(.verified(Self.evidence), productID: Self.evidence.productID)
+            await fixture.store.refreshEntitlement()
+            XCTAssertEqual(fixture.store.currentGrant, Self.grant)
+
+            await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
+            await fixture.api.setRedeemResult(.failure(error))
+            let result = await fixture.store.restorePurchases()
+
+            XCTAssertNil(result)
+            XCTAssertNil(fixture.store.currentEvidence)
+            XCTAssertNil(fixture.store.currentGrant)
+            XCTAssertNil(fixture.store.purchaseWait)
+        }
     }
 
     func testRedemptionRejectsGrantForAnotherProduct() async {
@@ -584,6 +634,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
             let resolves = await api.resolveCount
             XCTAssertEqual(resolves, 1)
             XCTAssertEqual(finished, code == "unverified_transaction" ? [] : [Self.evidence.transactionID], code)
+            XCTAssertNil(store.purchaseWait, code)
             XCTAssertNil(store.currentGrant)
             XCTAssertFalse(store.isBusy)
         }
@@ -626,10 +677,30 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
                 let result = await store.restorePurchases()
 
                 XCTAssertNil(result, phase)
+                XCTAssertEqual(store.restoreErrorMessage, error is CancellationError ? nil : "server unavailable", phase)
                 XCTAssertEqual(store.currentGrant, Self.grant)
                 XCTAssertFalse(store.isBusy)
             }
         }
+    }
+
+    func testFailedRestoreWithExistingRedemptionReportsErrorUntilNextAttempt() async {
+        let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
+        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+        await fixture.store.refreshEntitlement()
+        let originalGrant = fixture.store.currentGrant
+        await fixture.api.setRedeemResult(.failure(TestError.serverUnavailable))
+
+        let failed = await fixture.store.restorePurchases()
+        XCTAssertNil(failed)
+        XCTAssertEqual(fixture.store.restoreErrorMessage, "server unavailable")
+        XCTAssertEqual(fixture.store.currentGrant, originalGrant)
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+
+        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+        let checked = await fixture.store.restorePurchases()
+        XCTAssertEqual(checked, .redemptionOnly)
+        XCTAssertNil(fixture.store.restoreErrorMessage)
     }
 
     func testRestoreDoesNotReportOldEmptyResultAfterNewEntitlementArrives() async {
@@ -682,7 +753,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         // 支付弹窗关闭的前台通知也可能先于购买回调；重复通知应合并。
         await store.refreshEntitlement()
         await kit.resumePurchase()
-        await purchase.value
+        _ = await purchase.value
 
         let resolveCount = await api.resolveCount
         let syncCount = await kit.syncCount
@@ -721,9 +792,9 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
             await kit.setSyncError(CancellationError())
             let transaction = Task {
                 if operation == "purchase" {
-                    await store.purchase(productID: ManagedConnectionProductID.monthly)
+                    _ = await store.purchase(productID: ManagedConnectionProductID.monthly)
                 } else {
-                    await store.restorePurchases()
+                    _ = await store.restorePurchases()
                 }
             }
             await waitUntil {
@@ -836,7 +907,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertEqual(store.status, .resolving)
         XCTAssertTrue(store.isBusy)
         await storeKit.resumePurchase()
-        await purchase.value
+        _ = await purchase.value
 
         let resolveCount = await api.resolveCount
         let finished = await storeKit.finishedTransactionIDs
@@ -886,7 +957,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         await waitUntil { await storeKit.isPurchasePaused }
         currentTime = grant.tokenExpiresAt.addingTimeInterval(1)
         await storeKit.resumePurchase()
-        await purchase.value
+        _ = await purchase.value
 
         XCTAssertNil(store.currentGrant)
         XCTAssertEqual(store.status, .available)
@@ -907,7 +978,9 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         await store.refreshEntitlement()
         XCTAssertEqual(store.status, .revoked)
         await api.completeFirstRequest(with: Self.grant)
-        await purchase.value
+        let result = await purchase.value
+        XCTAssertEqual(result, .superseded)
+        XCTAssertNil(store.purchaseWait)
         observer.cancel()
         await observer.value
 
@@ -967,7 +1040,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertEqual(store.status, .resolving)
         XCTAssertTrue(store.isBusy)
         await storeKit.resumePurchase()
-        await purchase.value
+        _ = await purchase.value
         observer.cancel()
         await observer.value
         XCTAssertEqual(store.products, [Self.updatedProduct])
@@ -1112,10 +1185,12 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         await storeKit.setPurchase(.success(Self.evidence))
         let store = ManagedConnectionEntitlementStore(storeKit: storeKit, entitlementAPI: api)
 
-        await store.purchase(productID: ManagedConnectionProductID.monthly)
+        let result = await store.purchase(productID: ManagedConnectionProductID.monthly)
 
         let finishedTransactionIDs = await storeKit.finishedTransactionIDs
         let resolveCount = await api.resolveCount
+        XCTAssertEqual(result, .purchased)
+        XCTAssertNil(store.purchaseWait)
         XCTAssertEqual(store.status, .entitled(Self.grant.entitlement))
         XCTAssertEqual(store.currentGrant, Self.grant)
         XCTAssertEqual(finishedTransactionIDs, [42])
@@ -1134,6 +1209,209 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         XCTAssertEqual(store.status, .failed("server unavailable"))
         XCTAssertNil(store.currentGrant)
         XCTAssertEqual(finishedTransactionIDs, [])
+    }
+
+    func testSyncWaitRetriesVerifiedPurchaseWithoutNewPaymentOrRestorePrompt() async {
+        for error in [TestError.serverUnavailable as Error, CancellationError()] {
+            let fixture = makeRedemptionStore()
+            await fixture.api.setResult(.failure(error))
+            await fixture.kit.setPurchase(.success(Self.evidence))
+
+            let result = await fixture.store.purchase(productID: Self.evidence.productID)
+            XCTAssertEqual(result, .sync)
+            XCTAssertEqual(fixture.store.purchaseWait, .sync)
+            XCTAssertEqual(fixture.store.waitingProductID, Self.evidence.productID)
+            XCTAssertNil(fixture.store.currentGrant)
+            XCTAssertNil(fixture.store.currentEvidence)
+
+            // 回前台时当前列表可能尚未更新，不能清空已验证交易、展示购买页或提前 finish。
+            await fixture.store.refreshEntitlement()
+            fixture.store.leavePendingPurchase()
+            let duplicate = await fixture.store.purchase(productID: ManagedConnectionProductID.annual)
+            XCTAssertEqual(duplicate, .superseded)
+            XCTAssertEqual(fixture.store.purchaseWait, .sync)
+            let beforeRetry = await fixture.kit.finishedTransactionIDs
+            XCTAssertTrue(beforeRetry.isEmpty)
+
+            await fixture.api.setResult(.success(Self.grant))
+            await fixture.store.retryPurchase()
+            await fixture.store.retryPurchase()
+
+            XCTAssertNil(fixture.store.purchaseWait)
+            XCTAssertNil(fixture.store.waitingProductID)
+            XCTAssertEqual(fixture.store.currentGrant, Self.grant)
+            XCTAssertEqual(fixture.store.currentEvidence, Self.evidence)
+            let alreadyOwned = await fixture.store.purchase(productID: Self.evidence.productID)
+            XCTAssertEqual(alreadyOwned, .superseded)
+            let payments = await fixture.kit.purchaseCount
+            let restores = await fixture.kit.syncCount
+            let finished = await fixture.kit.finishedTransactionIDs
+            let requests = await fixture.api.resolveCount
+            XCTAssertEqual(payments, 1)
+            XCTAssertEqual(restores, 0)
+            XCTAssertEqual(finished, [Self.evidence.transactionID])
+            XCTAssertEqual(requests, 2)
+        }
+    }
+
+    func testColdStartVerifiedTransactionWaitsForSyncAndFinishesAfterServerDecision() async {
+        for revoked in [false, true] {
+            let fixture = makeRedemptionStore()
+            await fixture.kit.setCurrent(.verified(Self.evidence), productID: Self.evidence.productID)
+            await fixture.api.setResult(.failure(TestError.serverUnavailable))
+            await fixture.store.refreshEntitlement()
+
+            XCTAssertEqual(fixture.store.purchaseWait, .sync)
+            XCTAssertNil(fixture.store.currentGrant)
+            if revoked {
+                await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
+            } else {
+                await fixture.api.setResult(.success(Self.grant))
+            }
+            await fixture.store.retryPurchase()
+
+            XCTAssertNil(fixture.store.purchaseWait)
+            XCTAssertEqual(fixture.store.status, revoked ? .revoked : .entitled(Self.grant.entitlement))
+            let finished = await fixture.kit.finishedTransactionIDs
+            let payments = await fixture.kit.purchaseCount
+            XCTAssertEqual(finished, [Self.evidence.transactionID])
+            XCTAssertEqual(payments, 0)
+        }
+    }
+
+    func testPendingSurvivesChecksAndRestoreUntilExplicitExitAndLateApprovalStillWorks() async {
+        let fixture = makeRedemptionStore()
+        await fixture.kit.setPurchase(.pending)
+        let result = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(result, .pending)
+        await fixture.store.refreshEntitlement()
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        XCTAssertEqual(fixture.store.status, .pending)
+        XCTAssertEqual(fixture.store.waitingProductID, Self.evidence.productID)
+        let duplicate = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(duplicate, .superseded)
+
+        await fixture.store.retryPurchase()
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        let restored = await fixture.store.restorePurchases()
+        XCTAssertNil(restored)
+        XCTAssertNil(fixture.store.restoreErrorMessage)
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        XCTAssertEqual(fixture.store.status, .pending)
+        let stillWaiting = await fixture.store.purchase(productID: ManagedConnectionProductID.annual)
+        XCTAssertEqual(stillWaiting, .superseded)
+
+        fixture.store.leavePendingPurchase()
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertEqual(fixture.store.status, .available)
+        let payments = await fixture.kit.purchaseCount
+        let resolves = await fixture.api.resolveCount
+        XCTAssertEqual(payments, 1)
+        XCTAssertEqual(resolves, 0)
+
+        let observer = Task { await fixture.store.observeTransactionUpdates() }
+        await fixture.kit.sendTransactionUpdate(.verified(Self.evidence))
+        await waitUntil { await fixture.kit.finishedTransactionIDs.count == 1 }
+        observer.cancel()
+        await observer.value
+        XCTAssertEqual(fixture.store.currentGrant, Self.grant)
+        XCTAssertNil(fixture.store.purchaseWait)
+    }
+
+    func testPendingApprovalMovesToSyncWhenTheServerIsUnavailable() async {
+        let fixture = makeRedemptionStore()
+        await fixture.kit.setPurchase(.pending)
+        await fixture.store.purchase(productID: Self.evidence.productID)
+        await fixture.api.setResult(.failure(TestError.serverUnavailable))
+        let observer = Task { await fixture.store.observeTransactionUpdates() }
+
+        await fixture.kit.sendTransactionUpdate(.verified(Self.evidence))
+        await waitUntil { fixture.store.purchaseWait == .sync && !fixture.store.isBusy }
+        XCTAssertNil(fixture.store.currentGrant)
+
+        await fixture.api.setResult(.success(Self.grant))
+        await fixture.store.retryPurchase()
+        observer.cancel()
+        await observer.value
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertEqual(fixture.store.currentGrant, Self.grant)
+    }
+
+    func testPaymentOutcomesRemainDistinctWhileOldRedemptionKeepsWorking() async {
+        let fixture = makeRedemptionStore(savedCode: "MIMI-SAVED")
+        await fixture.api.setRedeemResult(.success(Self.redemptionGrant))
+        await fixture.store.refreshEntitlement()
+        let original = fixture.store.currentGrant
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+
+        await fixture.kit.setPurchase(.cancelled)
+        let cancelled = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertEqual(fixture.store.currentGrant, original)
+
+        await fixture.kit.setPurchase(.unverified)
+        let rejected = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(rejected, .failed(L10n.text("ui.managed_subscription_unverified")))
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertEqual(fixture.store.currentGrant, original)
+
+        await fixture.kit.setPurchase(.pending)
+        let pending = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(pending, .pending)
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        XCTAssertEqual(fixture.store.currentGrant, original)
+        await fixture.store.retryPurchase()
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        let restored = await fixture.store.restorePurchases()
+        XCTAssertNil(restored)
+        XCTAssertEqual(fixture.store.purchaseWait, .pending)
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+        fixture.store.leavePendingPurchase()
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+
+        await fixture.kit.setPurchase(.success(Self.evidence))
+        await fixture.api.setResult(.failure(TestError.serverUnavailable))
+        let waiting = await fixture.store.purchase(productID: Self.evidence.productID)
+        XCTAssertEqual(waiting, .sync)
+        XCTAssertEqual(fixture.store.purchaseWait, .sync)
+        XCTAssertTrue(fixture.store.isRedemptionEntitlement)
+        XCTAssertNil(fixture.store.currentEvidence)
+        await fixture.api.setResult(.success(Self.grant))
+        await fixture.store.retryPurchase()
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertEqual(fixture.store.currentGrant, Self.grant)
+        XCTAssertFalse(fixture.store.isRedemptionEntitlement)
+    }
+
+    func testRevocationOverridesInFlightSyncAndDiscardsRetryEvidence() async {
+        let fixture = makeRedemptionStore()
+        await fixture.api.setResult(.failure(TestError.serverUnavailable))
+        await fixture.kit.setPurchase(.success(Self.evidence))
+        await fixture.store.purchase(productID: Self.evidence.productID)
+        let observer = Task { await fixture.store.observeTransactionUpdates() }
+        await fixture.api.pauseNextResolve()
+        let retry = Task { await fixture.store.retryPurchase() }
+        await waitUntil { await fixture.api.isResolvePaused }
+        await fixture.store.retryPurchase()
+
+        await fixture.api.setResult(.failure(ManagedConnectionEntitlementAPIError.rejected(code: "revoked")))
+        await fixture.kit.sendTransactionUpdate(.verified(Self.evidence))
+        await waitUntil { await fixture.kit.finishedTransactionIDs.count == 1 }
+        await fixture.api.setResult(.success(Self.grant))
+        await fixture.api.resumeResolve()
+        await retry.value
+        await fixture.store.retryPurchase()
+        observer.cancel()
+        await observer.value
+
+        let requests = await fixture.api.resolveCount
+        XCTAssertEqual(requests, 3)
+        XCTAssertEqual(fixture.store.status, .revoked)
+        XCTAssertNil(fixture.store.currentGrant)
+        XCTAssertNil(fixture.store.purchaseWait)
+        XCTAssertFalse(fixture.store.isBusy)
     }
 
     func testCancelledPurchaseReturnsToAvailableWithoutResolving() async {
@@ -1474,6 +1752,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
 
         XCTAssertEqual(store.status, .entitled(Self.grant.entitlement))
         XCTAssertEqual(store.currentGrant, Self.grant)
+        XCTAssertNil(store.purchaseWait)
     }
 
     func testTransientRefreshFailureClearsExpiredToken() async {
@@ -1694,6 +1973,7 @@ actor StoreKitFake: ManagedConnectionStoreKitClient {
     private var currentByProductID: [String: ManagedConnectionCurrentEntitlementOutcome] = [:]
     private(set) var finishedTransactionIDs: [UInt64] = []
     private(set) var syncCount = 0
+    private(set) var purchaseCount = 0
     private var syncError: Error?
     private var productsError: Error?
     private var purchaseError: Error?
@@ -1759,7 +2039,12 @@ actor StoreKitFake: ManagedConnectionStoreKitClient {
         return result
     }
 
-    func purchase(productID: String) async throws -> ManagedConnectionPurchaseOutcome {
+    private var lapse: ManagedConnectionLapse?
+    func setLapse(_ value: ManagedConnectionLapse?) { lapse = value }
+    func latestLapse() async -> ManagedConnectionLapse? { lapse }
+
+    func purchase(productID: String, expected: ManagedConnectionProduct?) async throws -> ManagedConnectionPurchaseOutcome {
+        purchaseCount += 1
         if shouldPausePurchase {
             shouldPausePurchase = false
             await withCheckedContinuation { purchaseContinuation = $0 }

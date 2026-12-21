@@ -12,6 +12,8 @@ enum AppExternalLinks {
     static let privacyPolicy = makeURL("https://github.com/gaixianggeng/mimi-remote/blob/main/docs/privacy-policy.md")
     static let termsOfUse = makeURL("https://github.com/gaixianggeng/mimi-remote/blob/main/docs/terms-of-use.md")
     static let support = makeURL("https://github.com/gaixianggeng/mimi-remote/blob/main/docs/support.md")
+    static let selfHostedRelay = makeURL("https://github.com/gaixianggeng/mimi-remote/blob/main/docs/self-hosted-relay.md")
+    static let refund = makeURL("https://reportaproblem.apple.com/")
     /// 首次连接引导的前置条件：电脑上要先有能用的 Codex。与 README「Get started」第一步同一链接。
     static let codexSetup = makeURL("https://learn.chatgpt.com/docs/codex/cli")
     /// Mac Catalyst 没有系统的订阅管理表单，改为打开 App Store 账户里的订阅页。

@@ -64,7 +64,48 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
 
     enum RestoreResult: Equatable {
         case restored
+        case redemptionOnly
         case noActiveSubscription
+    }
+
+    /// 只描述这一次用户操作。已有内测资格不等于刚买到了 Apple 订阅。
+    enum PurchaseResult: Equatable {
+        case purchased
+        case pending
+        case sync
+        case cancelled
+        case failed(String)
+        case superseded
+    }
+
+    enum PurchaseWait: Equatable {
+        case pending
+        case sync
+    }
+
+    /// 购买进度和已有的使用资格相互独立。原有内测资格仍可用时，也可能正在等待 Apple 批准。
+    /// 交易凭据只保存在内存，重启后由 StoreKit 当前权益和未结束交易的监听重新提供。
+    private enum WaitingPurchase {
+        case pending(productID: String)
+        case sync(ManagedConnectionTransactionEvidence)
+    }
+
+    @Published private var waitingPurchase: WaitingPurchase?
+
+    var purchaseWait: PurchaseWait? {
+        switch waitingPurchase {
+        case .pending: .pending
+        case .sync: .sync
+        case nil: nil
+        }
+    }
+
+    var waitingProductID: String? {
+        switch waitingPurchase {
+        case .pending(let productID): productID
+        case .sync(let evidence): evidence.productID
+        case nil: nil
+        }
     }
 
     enum Status: Equatable {
@@ -85,6 +126,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         didSet { stateRevision &+= 1 }
     }
     @Published private(set) var currentGrant: ManagedConnectionEntitlementGrant?
+    /// 即使旧授权仍可用，也要能说明这次恢复未能完成。用户取消和查无购买不算错误。
+    @Published private(set) var restoreErrorMessage: String?
     @Published private(set) var redemptionErrorMessage: String?
     @Published private(set) var pendingRoute: PendingRoute?
     private(set) var currentEvidence: ManagedConnectionTransactionEvidence?
@@ -101,6 +144,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     // 操作开始序号不能识别同一操作稍后提交的结果；页面回滚还须检查状态版本。
     private var stateRevision = 0
     private var authoritativeGeneration: Int?
+    private var restoringGeneration: Int?
     private var needsEntitlementRefresh = false
     // 购买等待期间仍须处理撤销事件，因此用计数覆盖这两个操作的重叠区间。
     @Published private var activeTransactionOperations = 0
@@ -261,42 +305,94 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     }
 
     private func resolveTransactionUpdate(_ evidence: ManagedConnectionTransactionEvidence) async {
+        restoreErrorMessage = nil
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
         let generation = beginOperation()
-        let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
+        await resolveVerifiedTransaction(
+            evidence, generation: generation, previousGrant: usableCurrentGrant, previousStatus: previousStatus
+        )
+    }
+
+    /// 新购、交易监听和当前权益统一交给服务端裁决。Apple 已确认但尚未获得授权时不能再次扣款。
+    @discardableResult
+    private func resolveVerifiedTransaction(
+        _ evidence: ManagedConnectionTransactionEvidence,
+        generation: Int,
+        previousGrant: ManagedConnectionEntitlementGrant?,
+        previousStatus: Status,
+        fromCurrentEntitlement: Bool = false
+    ) async -> PurchaseResult {
+        let isRetry = purchaseWait == .sync && waitingProductID == evidence.productID
+        let shouldFinishOnRejection = !fromCurrentEntitlement || isRetry
         do {
             let grant = try await resolve(evidence)
-            guard isLatest(generation) else { return }
+            guard isLatest(generation) else { return .superseded }
             currentGrant = grant
             currentEvidence = evidence
             authoritativeGeneration = generation
+            if purchaseWait != .pending || waitingProductID == evidence.productID {
+                waitingPurchase = nil
+            }
             status = .entitled(grant.entitlement)
             await storeKit.finish(transactionID: evidence.transactionID)
-        } catch is CancellationError {
-            guard isLatest(generation) else { return }
-            restore(previousGrant, otherwise: .available)
+            return .purchased
         } catch {
-            guard isLatest(generation) else { return }
+            guard isLatest(generation) else { return .superseded }
+            let terminal = isTerminalServerDecision(error)
+            let unverified = (error as? ManagedConnectionEntitlementAPIError) == .rejected(code: "unverified_transaction")
+            if terminal || unverified {
+                if purchaseWait != .pending || waitingProductID == evidence.productID {
+                    waitingPurchase = nil
+                }
+            } else if previousGrant == nil || currentEvidence?.transactionID != evidence.transactionID {
+                // 已有同一笔有效授权的日常续签短暂失败，不应把订阅管理切成购买等待页。
+                waitingPurchase = .sync(evidence)
+            }
+            if error is CancellationError {
+                restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
+                return purchaseWait == .sync ? .sync : .cancelled
+            }
             if await fallBackToRedemption(
                 after: error,
-                evidence: evidence,
+                evidence: shouldFinishOnRejection ? evidence : nil,
                 generation: generation,
                 previousGrant: previousGrant,
                 previousStatus: previousStatus
             ) {
-                return
+                return .failed(userFacingMessage(for: error))
             }
             applyFailure(error, fallbackGrant: previousGrant)
-            if isTerminalServerDecision(error) {
+            if terminal && shouldFinishOnRejection {
                 await storeKit.finish(transactionID: evidence.transactionID)
             }
+            return purchaseWait == .sync ? .sync : .failed(userFacingMessage(for: error))
         }
     }
 
-    private func refreshEntitlement(generation: Int) async {
+    /// Apple 没有返回当前交易不能证明申请已被拒。只有用户明确确认未获批准，才允许重新选方案。
+    /// 已购待同步的回执不能通过此入口丢弃；迟到的批准仍由交易监听处理。
+    func leavePendingPurchase() {
+        guard purchaseWait == .pending, !isBusy else { return }
+        waitingPurchase = nil
+        restoreErrorMessage = nil
+        if status == .pending { status = .available }
+    }
+
+    /// 用户主动检查批准结果或重新同步。不会调用购买，也不会弹出恢复购买的 Apple 鉴权。
+    func retryPurchase() async {
+        guard waitingPurchase != nil, activeTransactionOperations == 0 else { return }
+        restoreErrorMessage = nil
+        activeTransactionOperations += 1
+        await refreshEntitlement(generation: beginOperation(), checkingPurchase: true)
+        activeTransactionOperations -= 1
+        await refreshDeferredEntitlement()
+        await refreshProducts()
+    }
+
+    private func refreshEntitlement(generation: Int, checkingPurchase: Bool = false) async {
         let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
@@ -311,37 +407,35 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                 currentGrant = nil
                 currentEvidence = nil
                 authoritativeGeneration = generation
-                status = .failed(L10n.text("ui.managed_subscription_unverified"))
+                let message = L10n.text("ui.managed_subscription_unverified")
+                if restoringGeneration == generation { restoreErrorMessage = message }
+                status = .failed(message)
                 return
             case .verified(let evidence):
-                do {
-                    let grant = try await resolve(evidence)
-                    guard isLatest(generation) else { return }
-                    currentGrant = grant
-                    currentEvidence = evidence
-                    authoritativeGeneration = generation
-                    status = .entitled(grant.entitlement)
-                    await storeKit.finish(transactionID: evidence.transactionID)
-                    return
-                } catch is CancellationError {
-                    guard isLatest(generation) else { return }
-                    restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
-                    return
-                } catch {
-                    guard isLatest(generation) else { return }
-                    if await fallBackToRedemption(
-                        after: error,
-                        evidence: nil,
-                        generation: generation,
-                        previousGrant: previousGrant,
-                        previousStatus: previousStatus
-                    ) {
-                        return
-                    }
-                    applyRefreshFailure(error)
-                    return
+                // 刚换方案时 StoreKit 可能暂时只返回旧订阅，不能用它覆盖正在同步的新交易。
+                if case .sync(let pending) = waitingPurchase,
+                   pending.transactionID != evidence.transactionID,
+                   currentEvidence?.transactionID == evidence.transactionID {
+                    continue
                 }
+                await resolveVerifiedTransaction(
+                    evidence, generation: generation, previousGrant: previousGrant,
+                    previousStatus: previousStatus, fromCurrentEntitlement: true
+                )
+                return
             }
+        }
+
+        if case .sync(let evidence) = waitingPurchase {
+            // 已经有 Apple 验证过的购买回执，列表暂时为空时保留等待状态，主动重试仍可送验。
+            if checkingPurchase {
+                await resolveVerifiedTransaction(
+                    evidence, generation: generation, previousGrant: previousGrant, previousStatus: previousStatus
+                )
+            } else {
+                restore(previousGrant, otherwise: .failed(L10n.text("ui.managed_subscription_network_error")))
+            }
+            return
         }
 
         // 真实订阅优先；没有订阅时才用保存的内测兑换码续签（#949）。
@@ -350,10 +444,20 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             return
         }
 
+        let lapse = purchaseWait == nil ? await storeKit.latestLapse() : nil
+        guard isLatest(generation) else { return }
         currentGrant = nil
         currentEvidence = nil
         authoritativeGeneration = generation
-        status = .available
+        if purchaseWait == .pending {
+            status = .pending
+            return
+        }
+        switch lapse {
+        case .expired: status = .expired
+        case .revoked: status = .revoked
+        case nil: status = .available
+        }
     }
 
     /// Apple 交易被判定失效只说明这笔交易不可用，不代表兑换码失效：结束交易后重新核对保存的码。
@@ -366,6 +470,12 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         previousStatus: Status
     ) async -> Bool {
         guard isTerminalServerDecision(error), let code = savedRedemptionCode else { return false }
+        // 服务端已撤销的 Apple 授权不能在重新核对内测资格遇到断网或取消时被回滚恢复。
+        let keepRedemption = previousGrant?.entitlement.productID == ManagedConnectionProductID.betaRedemption
+        if !keepRedemption {
+            currentGrant = nil
+            currentEvidence = nil
+        }
         if let evidence {
             await storeKit.finish(transactionID: evidence.transactionID)
         }
@@ -373,8 +483,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         await refreshRedemption(
             code: code,
             generation: generation,
-            previousGrant: previousGrant,
-            previousStatus: previousStatus
+            previousGrant: keepRedemption ? previousGrant : nil,
+            previousStatus: keepRedemption ? previousStatus : status(for: error)
         )
         return true
     }
@@ -547,7 +657,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         savedRedemptionCode != nil
     }
 
-    /// 权益来自内测兑换码时，订阅管理和购买入口没有意义。
+    /// 内测资格与 Apple 订阅单独展示，只有真实订阅可以管理续费。
     var isRedemptionEntitlement: Bool {
         guard case .entitled(let entitlement) = status else { return false }
         return entitlement.productID == ManagedConnectionProductID.betaRedemption
@@ -562,71 +672,57 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         )
     }
 
-    func purchase(productID: String) async {
-        guard activeTransactionOperations == 0,
-              ManagedConnectionProductID.all.contains(productID) else { return }
-        await performPurchase(productID: productID)
+    @discardableResult
+    func purchase(productID: String) async -> PurchaseResult {
+        guard activeTransactionOperations == 0, waitingPurchase == nil,
+              usableCurrentGrant?.entitlement.productID != productID,
+              ManagedConnectionProductID.all.contains(productID) else { return .superseded }
+        restoreErrorMessage = nil
+        let generation = beginOperation()
+        let result = await performPurchase(productID: productID, generation: generation)
         await refreshDeferredEntitlement()
         await refreshProducts()
+        // 用户关闭 Apple 弹窗期间可能已有新交易或撤销生效，不能再显示过时的购买结果。
+        guard isLatest(generation) else { return .superseded }
+        return result
     }
 
-    private func performPurchase(productID: String) async {
+    private func performPurchase(productID: String, generation: Int) async -> PurchaseResult {
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
-        let generation = beginOperation()
         let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
         do {
-            let outcome = try await storeKit.purchase(productID: productID)
-            guard isLatest(generation) else { return }
+            let offer = products.first { $0.id == productID }
+            let outcome = try await storeKit.purchase(productID: productID, expected: offer)
+            guard isLatest(generation) else { return .superseded }
             switch outcome {
             case .cancelled:
                 restore(previousGrant, otherwise: .available)
+                return .cancelled
             case .pending:
+                waitingPurchase = .pending(productID: productID)
                 restore(previousGrant, otherwise: .pending)
+                return .pending
             case .unverified:
-                restore(
-                    previousGrant,
-                    otherwise: .failed(L10n.text("ui.managed_subscription_unverified"))
-                )
+                let message = L10n.text("ui.managed_subscription_unverified")
+                restore(previousGrant, otherwise: .failed(message))
+                return .failed(message)
             case .success(let evidence):
-                do {
-                    let grant = try await resolve(evidence)
-                    guard isLatest(generation) else { return }
-                    currentGrant = grant
-                    currentEvidence = evidence
-                    authoritativeGeneration = generation
-                    status = .entitled(grant.entitlement)
-                    // 服务端确认授权后结束交易；明确的失效决定在错误分支处理。
-                    await storeKit.finish(transactionID: evidence.transactionID)
-                } catch is CancellationError {
-                    guard isLatest(generation) else { return }
-                    restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
-                } catch {
-                    guard isLatest(generation) else { return }
-                    if await fallBackToRedemption(
-                        after: error,
-                        evidence: evidence,
-                        generation: generation,
-                        previousGrant: previousGrant,
-                        previousStatus: previousStatus
-                    ) {
-                        return
-                    }
-                    applyFailure(error, fallbackGrant: previousGrant)
-                    if isTerminalServerDecision(error) {
-                        // 旧交易已被服务端确认失效，必须结束，否则后续购买仍可能重放它。
-                        await storeKit.finish(transactionID: evidence.transactionID)
-                    }
-                }
+                return await resolveVerifiedTransaction(
+                    evidence, generation: generation, previousGrant: previousGrant, previousStatus: previousStatus
+                )
             }
         } catch is CancellationError {
-            guard isLatest(generation) else { return }
+            guard isLatest(generation) else { return .superseded }
             restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
+            return .cancelled
         } catch {
-            guard isLatest(generation) else { return }
-            restore(previousGrant, otherwise: .failed(userFacingMessage(for: error)))
+            guard isLatest(generation) else { return .superseded }
+            let message = userFacingMessage(for: error)
+            restore(previousGrant, otherwise: .failed(message))
+            return .failed(message)
         }
     }
 
@@ -645,8 +741,13 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
 
     private func performRestore() async -> RestoreResult? {
         activeTransactionOperations += 1
-        defer { activeTransactionOperations -= 1 }
         let generation = beginOperation()
+        restoringGeneration = generation
+        restoreErrorMessage = nil
+        defer {
+            restoringGeneration = nil
+            activeTransactionOperations -= 1
+        }
         let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
@@ -654,13 +755,13 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             // AppStore.sync 会弹出系统鉴权，只能由用户明确点击“恢复购买”触发。
             try await storeKit.syncPurchases()
             guard isLatest(generation) else { return nil }
-            await refreshEntitlement(generation: generation)
+            await refreshEntitlement(generation: generation, checkingPurchase: true)
             // 校验取消或失败时不能把保留的旧状态误当成本次恢复成功。
             guard isLatest(generation), authoritativeGeneration == generation,
-                  !Task.isCancelled else { return nil }
+                  purchaseWait == nil, !Task.isCancelled else { return nil }
             switch status {
             case .entitled:
-                return .restored
+                return isRedemptionEntitlement ? .redemptionOnly : .restored
             case .available, .expired, .revoked:
                 return .noActiveSubscription
             default:
@@ -671,7 +772,9 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             restoreAfterCancellation(previousGrant, previousStatus: previousStatus)
         } catch {
             guard isLatest(generation) else { return nil }
-            restore(previousGrant, otherwise: .failed(userFacingMessage(for: error)))
+            let message = userFacingMessage(for: error)
+            restoreErrorMessage = message
+            restore(previousGrant, otherwise: .failed(message))
         }
         return nil
     }
@@ -806,7 +909,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
             currentEvidence = nil
             authoritativeGeneration = operationGeneration
             status = failureStatus
-        case .failed:
+        case .failed(let message):
+            if restoringGeneration == operationGeneration { restoreErrorMessage = message }
             if let apiError = error as? ManagedConnectionEntitlementAPIError,
                case .rejected(let code) = apiError,
                code == "unverified_transaction"

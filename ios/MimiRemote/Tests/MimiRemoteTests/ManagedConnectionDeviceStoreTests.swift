@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -696,6 +697,66 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         XCTAssertTrue(fixture.identity.rotatedDeviceIDs.isEmpty, "旧列表快照不得撤销并发新登记的设备")
     }
 
+    func testNativeMembershipAndSetupWithNoComputer() async throws {
+        let previous = AppLanguage.stored()
+        defer { AppLanguage.store(previous) }
+        AppLanguage.store(.simplifiedChinese)
+        let suite = "RelayMembership.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let tokens = theme.tokens(for: .light)
+        let storage = TokenStore(keychain: TestKeychainOperations())
+        let app = MimiRemote.AppStore(defaults: defaults, tokenStore: storage, prefersLocalConnection: false)
+        let controller = TailcatExperimentController(appStore: app, defaults: defaults, tokenStore: storage)
+        let session = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                   tailcatExperimentController: controller)
+        let fixture = await makeFixture()
+        await fixture.api.setDevices([
+            ManagedConnectionDevice(id: "laptop", deviceType: .mac, createdAt: now),
+            ManagedConnectionDevice(id: "phone", deviceType: .mobile, createdAt: now)
+        ])
+        await fixture.store.refreshDevices()
+        let access = try XCTUnwrap(fixture.entitlementStore.currentGrant?.entitlement)
+        XCTAssertEqual(fixture.store.macCount, 1)
+        XCTAssertEqual(fixture.store.mobileCount, 1)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for setup in [false, true] {
+            let page = NavigationStack {
+                ScrollView {
+                    MimiRelayMembershipView(
+                        entitlement: access, showSetup: .constant(setup), scan: {}, manage: {}, restore: {}, plans: {}, busy: false
+                    )
+                }
+                .background(tokens.background)
+                .navigationTitle(L10n.text("ui.managed_subscription_title"))
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .foregroundStyle(tokens.primaryText)
+            .tint(tokens.accent)
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .environmentObject(theme).environmentObject(app).environmentObject(controller)
+            .environmentObject(session).environmentObject(fixture.entitlementStore)
+            .environmentObject(fixture.store)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            window.overrideUserInterfaceStyle = .light
+            window.rootViewController = UIHostingController(rootView: page)
+            window.isHidden = false
+            defer { window.isHidden = true }
+            try await Task.sleep(for: .milliseconds(180))
+            window.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            XCTAssertNil(fixture.store.errorMessage)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = setup ? "RelaySetup" : "RelayAccount"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     private func makeFixture() async -> (
         store: ManagedConnectionDeviceStore,
         api: MIM260DeviceAPIFake,
@@ -785,7 +846,8 @@ private actor MIM260StoreKitFake: ManagedConnectionStoreKitClient {
     }
 
     func products() async throws -> [ManagedConnectionProduct] { [] }
-    func purchase(productID: String) async throws -> ManagedConnectionPurchaseOutcome { .cancelled }
+    func latestLapse() async -> ManagedConnectionLapse? { nil }
+    func purchase(productID: String, expected: ManagedConnectionProduct?) async throws -> ManagedConnectionPurchaseOutcome { .cancelled }
     func currentEntitlement(productID: String) async -> ManagedConnectionCurrentEntitlementOutcome {
         productID == evidence.productID ? .verified(evidence) : .none
     }
