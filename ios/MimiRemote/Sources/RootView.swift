@@ -689,9 +689,12 @@ struct RootView: View {
         await Task.yield()
         guard !Task.isCancelled else { return }
         await lockScreenApprovalStore.maintainSources(appStore: appStore)
-        guard !Task.isCancelled, let id = appStore.activeConnectionProfileID,
-              let client = try? appStore.client() else { return }
-        liveActivityCoordinator.synchronize(client: client, profileID: id)
+        guard !Task.isCancelled else { return }
+        let activeID = appStore.activeConnectionProfileID
+        let activeClient = try? appStore.client()
+        // 实时活动可能仍绑定在另一台已维护来源上；传入当前连接，由协调器按实际绑定来源补检与补登记。
+        liveActivityCoordinator.synchronize(client: activeClient, profileID: activeID)
+        guard let id = activeID, let client = activeClient else { return }
         let installation = appStore.connectionProfiles.first { $0.id == id }?.installationID
         await lockScreenApprovalStore.reconcileDeliveredNotifications(
             client: client, sourceProfileTag: installation.map(NotificationSessionTag.profileTag)

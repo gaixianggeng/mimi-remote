@@ -85,6 +85,7 @@ final class LiveActivityCoordinator: ObservableObject {
     /// 前台同步时读当前会话列表：前台恢复刚刷新过它，比节流后的订阅值新。
     private weak var sessionStore: SessionStore?
     private weak var appStore: AppStore?
+    private var sourceWriteCancellable: AnyCancellable?
     private var cancellables: Set<AnyCancellable> = []
 
     init(
@@ -137,6 +138,10 @@ final class LiveActivityCoordinator: ObservableObject {
 
     func attach(lockScreenStore: LockScreenApprovalStore) {
         self.lockScreenStore = lockScreenStore
+        sourceWriteCancellable = lockScreenStore.sourceRegistrationDidWrite
+            .sink { [weak self] profileID in
+                self?.sourceRegistrationDidWrite(profileID: profileID)
+            }
         // 上次关闭（本开关或消息通知）或删掉绑定的那台 Mac 之后，进程可能在清理排队前就被结束：
         // 启动时补做，票据才会被撤销。放进队列里判断，用的是 App 注入完的档案查询。只有关闭本开关
         // 时才另外注销 agentd；关闭消息通知时设备注销会一并删掉，档案删了也无处可注销。
@@ -203,48 +208,74 @@ final class LiveActivityCoordinator: ObservableObject {
     }
 
     /// 前台生命周期刷新：在锁屏审批同步之后调用，确认绑定、agentd 能力并补登记。
-    func synchronize(client: AgentAPIClient, profileID: String) {
+    func synchronize(client: AgentAPIClient?, profileID: String?) {
         // 前台恢复刚刷新过会话列表：更新票据没登记上的活动先按它收口，不等下面可能很慢的补登记。
         settleFromStores()
         enqueue {
-            // 先取 agentd 能力与 host_tag：档案没存 installation_id 时，绑定要靠它才能算出 hostTag。
-            var repair = LiveActivityRegistrationRepair()
-            if self.isToggleOn,
-               let store = self.lockScreenStore,
-               let source = self.resolvedSourceBinding(in: store, synchronizing: profileID),
-               source.profileID == profileID {
-                self.preferredProfileID = profileID
-                if let status = try? await client.pushStatus() {
-                    self.hostSupport[profileID] = (status.liveActivity == true, status.hostTag)
-                    let matchingRecord = self.ticketStore.load().flatMap {
-                        $0.profileID == profileID ? $0 : nil
-                    }
-                    var device = status.devices?.first { $0.deviceID == source.deviceID }
-                    if device == nil, source.isMultiSource, matchingRecord != nil {
-                        device = await store.liveActivityDeviceSummary(
-                            for: profileID, expectedTag: status.profileID, client: client
-                        )
-                    }
-                    repair = LiveActivityRegistrationRepair(device: device, record: matchingRecord)
-                }
-            }
-            await self.reconcileBinding()
-            guard self.currentBinding()?.profileID == profileID else { return }
-            // agentd 那边丢了票据（例如它的活动票据文件被重置）而本机记录还新：按状态接口强制补登记。
-            await self.registerStartTokenIfNeeded(force: repair.start)
-            var confirmed: Set<String> = []
-            for activityID in Array(self.latestUpdateTokens.keys) {
-                if await self.registerUpdateTokenIfNeeded(activityID: activityID, force: repair.update) {
-                    confirmed.insert(activityID)
-                }
-            }
-            if repair.update {
-                // agentd 报告手里没有更新票据，这一轮也没补上（例如手机连不上推送服务）：本机条目不再
-                // 代表 agentd 能更新那张卡，留着会让本机兜底一直跳过它。
-                self.discardUpdateEntries(except: confirmed)
-            }
-            self.settleFromStores()
+            await self.performSynchronize(client: client, profileID: profileID)
         }
+    }
+
+    private func sourceRegistrationDidWrite(profileID: String) {
+        guard isToggleOn else { return }
+        enqueue {
+            guard self.isToggleOn,
+                  let store = self.lockScreenStore,
+                  self.resolvedSourceBinding(in: store)?.profileID == profileID else {
+                return
+            }
+            await self.performSynchronize(client: nil, profileID: profileID)
+        }
+    }
+
+    private func performSynchronize(client: AgentAPIClient?, profileID: String?) async {
+        // 先取 agentd 能力与 host_tag：档案没存 installation_id 时，绑定要靠它才能算出 hostTag。
+        var repair = LiveActivityRegistrationRepair()
+        var targetProfileID = profileID
+        var targetClient: AgentAPIClient?
+        if isToggleOn,
+           let store = lockScreenStore,
+           let source = resolvedSourceBinding(in: store, synchronizing: profileID) {
+            targetProfileID = source.profileID
+            if source.profileID == profileID {
+                preferredProfileID = profileID
+                targetClient = client
+            }
+            if targetClient == nil {
+                targetClient = try? await makeClient?(source.profileID)
+            }
+            if let targetClient, let status = try? await targetClient.pushStatus() {
+                hostSupport[source.profileID] = (status.liveActivity == true, status.hostTag)
+                let matchingRecord = ticketStore.load().flatMap {
+                    $0.profileID == source.profileID ? $0 : nil
+                }
+                var device = status.devices?.first { $0.deviceID == source.deviceID }
+                if device == nil, source.isMultiSource, matchingRecord != nil {
+                    device = await store.liveActivityDeviceSummary(
+                        for: source.profileID, expectedTag: status.profileID, client: targetClient
+                    )
+                }
+                repair = LiveActivityRegistrationRepair(device: device, record: matchingRecord)
+            }
+        }
+        await reconcileBinding()
+        guard targetClient != nil,
+              let targetProfileID,
+              currentBinding()?.profileID == targetProfileID else { return }
+        // agentd 那边丢了票据（例如它的活动票据文件被重置）而本机记录还新：按状态接口强制补登记。
+        await registerStartTokenIfNeeded(force: repair.start)
+        var confirmed: Set<String> = []
+        for activityID in Array(latestUpdateTokens.keys) {
+            if await registerUpdateTokenIfNeeded(activityID: activityID, force: repair.update) {
+                confirmed.insert(activityID)
+            }
+        }
+        if repair.update {
+            // agentd 报告手里没有更新票据，这一轮也没补上（例如手机连不上推送服务）：本机条目不再
+            // 代表 agentd 能更新那张卡，留着会让本机兜底一直跳过它。
+            discardUpdateEntries(except: confirmed)
+        }
+        settleFromStores()
     }
 
     /// 按 Store 里的当前会话列表做本机兜底。前台同步时调用：前台恢复刚刷新过列表。

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UserNotifications
@@ -102,6 +103,8 @@ final class LockScreenApprovalStore: ObservableObject {
     @Published private(set) var notificationProfileIDs = Set<String>()
     @Published private(set) var sourceWarnings = [String: String]()
     @Published private(set) var tokenRevision = 0
+    /// v2 来源成功写入远端登记后发送 profileID，供实时活动协调器及时补检该来源的远端票据。
+    let sourceRegistrationDidWrite = PassthroughSubject<String, Never>()
     private var sources: PushSourceRegistry?
     private var preferenceGeneration = 0
     private var checked = [String: Date]()
@@ -1494,7 +1497,7 @@ extension LockScreenApprovalStore {
                                  operation: "legacy")
             }
             registerNotificationInfrastructure()
-            let expiry = try await sources.sync(
+            let result = try await sources.sync(
                 id: id, tag: tag, url: url, client: client, environment: environment,
                 legacy: previous, fingerprint: cachedDeviceToken.map(Self.deviceTokenFingerprint),
                 token: { try await self.obtainDeviceToken() },
@@ -1510,7 +1513,10 @@ extension LockScreenApprovalStore {
                 try ticketStore.delete()
                 clearLegacyRegistration()
             }
-            status = .active(expiresAt: expiry)
+            status = .active(expiresAt: result.expiry)
+            if result.wrote {
+                sourceRegistrationDidWrite.send(id)
+            }
         } catch {
             if generation != preferenceGeneration {
                 sources.markRemoving(id)

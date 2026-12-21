@@ -201,6 +201,53 @@ final class PushSourceRegistryTests: XCTestCase {
         XCTAssertEqual(SourceTransport.liveActivityUnregistrations, [v2DeviceID])
     }
 
+    func testLiveActivityRepairsBoundSourceWhenSynchronizingAnotherActiveProfile() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let hostTagA = NotificationSessionTag.hostTag(installationID: "install-a")
+        LiveActivityPreferences.setToggle(true, in: flow.defaults)
+
+        await flow.sync("a")
+        await flow.sync("b")
+        let deviceA = try flow.record("a").deviceID
+
+        let liveTickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let coordinator = flow.makeLiveActivityCoordinator(tickets: liveTickets, profiles: ["a", "b"])
+        coordinator.synchronize(client: flow.client("a"), profileID: "a")
+        coordinator.didReceiveStartToken("deadbeef")
+        coordinator.didReceiveUpdateToken("ab12", activityID: "act-a", hostTag: hostTagA)
+        await coordinator.waitForPendingOperations()
+        let initialStart = try XCTUnwrap(liveTickets.load()?.start?.ticket)
+        let initialUpdate = try XCTUnwrap(liveTickets.load()?.updates["act-a"]?.ticket)
+        XCTAssertEqual(SourceTransport.liveActivityRegistrations.count, 2)
+
+        // 模拟用户在电脑 B 上工作时，电脑 A 的 v2 通知续签清空了 A 侧的实时活动票据。
+        SourceTransport.clearLiveActivityOnWrite = true
+        SourceTransport.pause("a")
+        await flow.sync("a")
+        await coordinator.waitForPendingOperations()
+        let autoRepairedStart = try XCTUnwrap(liveTickets.load()?.start?.ticket)
+        let autoRepairedUpdate = try XCTUnwrap(liveTickets.load()?.updates["act-a"]?.ticket)
+        XCTAssertNotEqual(autoRepairedStart, initialStart, "v2 登记写入清空活动票据后应自动向原绑定电脑 A 补登记 start")
+        XCTAssertNotEqual(autoRepairedUpdate, initialUpdate, "v2 登记写入清空活动票据后应自动向原绑定电脑 A 补登记 update")
+
+        // 即使没有触发通知续签，A 侧活动票据独立丢失后，在电脑 B 上同步也应修复 A。
+        SourceTransport.clearLiveActivityTickets("a")
+        coordinator.synchronize(client: flow.client("b"), profileID: "b")
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(coordinator.availability, .ready)
+        XCTAssertEqual(liveTickets.load()?.profileID, "a")
+        XCTAssertEqual(liveTickets.load()?.deviceID, deviceA)
+        XCTAssertNotEqual(liveTickets.load()?.start?.ticket, autoRepairedStart, "应向原绑定电脑 A 强制补登记 start 票据")
+        XCTAssertNotEqual(liveTickets.load()?.updates["act-a"]?.ticket, autoRepairedUpdate, "应向原绑定电脑 A 强制补登记 update 票据")
+        let repaired = Array(SourceTransport.liveActivityRegistrations.dropFirst(2))
+        XCTAssertEqual(repaired.map(\.sourceID), ["a", "a", "a", "a"])
+        XCTAssertEqual(repaired.map(\.deviceID), [deviceA, deviceA, deviceA, deviceA])
+        XCTAssertEqual(repaired.filter { $0.kind == "start" }.count, 2)
+        XCTAssertEqual(repaired.filter { $0.kind == "update" }.count, 2)
+    }
+
     @MainActor
     private final class Flow {
         let suite = UUID().uuidString
@@ -283,6 +330,7 @@ final class PushSourceRegistryTests: XCTestCase {
 /// 全部流量由 URLProtocol 在本进程响应，包括签发和撤销。
 private final class SourceTransport: URLProtocol {
     struct LiveActivityCall {
+        let sourceID: String
         let deviceID: String
         let kind: String
     }
@@ -298,11 +346,16 @@ private final class SourceTransport: URLProtocol {
     private static var writes = 0
     private static var laRegistrations: [LiveActivityCall] = []
     private static var laUnregistrations: [String] = []
+    private static var clearsLAOnWrite = false
     static var issues: Int { lock.withLock { issued } }
     static var revoked: Int { lock.withLock { deletions } }
     static var puts: Int { lock.withLock { writes } }
     static var liveActivityRegistrations: [LiveActivityCall] { lock.withLock { laRegistrations } }
     static var liveActivityUnregistrations: [String] { lock.withLock { laUnregistrations } }
+    static var clearLiveActivityOnWrite: Bool {
+        get { lock.withLock { clearsLAOnWrite } }
+        set { lock.withLock { clearsLAOnWrite = newValue } }
+    }
     static func contains(_ id: String) -> Bool { lock.withLock { entries[id] != nil } }
     static func loseResponse() { lock.withLock { lost = true } }
     static func retire(_ id: String) { lock.withLock { entries[id] = nil } }
@@ -325,10 +378,16 @@ private final class SourceTransport: URLProtocol {
             entries[id]?.response["reason"] = "invalid_ticket"
         }
     }
+    static func clearLiveActivityTickets(_ id: String) {
+        lock.withLock {
+            entries[id]?.response["live_activity_start"] = false
+            entries[id]?.response["live_activity_update"] = false
+        }
+    }
     static func reset() {
         lock.withLock {
             entries = [:]; lost = false; issued = 0; deletions = 0; writes = 0
-            laRegistrations = []; laUnregistrations = []
+            laRegistrations = []; laUnregistrations = []; clearsLAOnWrite = false
         }
     }
 
@@ -381,7 +440,9 @@ private final class SourceTransport: URLProtocol {
             let fields = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             let device = fields["device_id"] as? String ?? ""
             let kind = fields["kind"] as? String ?? ""
-            Self.laRegistrations.append(LiveActivityCall(deviceID: device, kind: kind))
+            if kind == "start" { Self.entries[id]?.response["live_activity_start"] = true }
+            if kind == "update" { Self.entries[id]?.response["live_activity_update"] = true }
+            Self.laRegistrations.append(LiveActivityCall(sourceID: id, deviceID: device, kind: kind))
             return (200, ["device_id": device, "kind": kind, "expires_at": "2099-01-01T00:00:00Z"])
         }
         guard url.path == "/api/push/v2/registration" else { return (404, [:]) }
@@ -414,6 +475,10 @@ private final class SourceTransport: URLProtocol {
         Self.writes += 1
         fields["registration_version"] = version + 1
         fields["status"] = "active"
+        if Self.clearsLAOnWrite {
+            fields["live_activity_start"] = false
+            fields["live_activity_update"] = false
+        }
         Self.entries[id] = Entry(proof: proof, response: fields)
         if Self.lost {
             Self.lost = false

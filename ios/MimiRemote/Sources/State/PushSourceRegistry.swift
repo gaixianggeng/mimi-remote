@@ -214,7 +214,7 @@ final class PushSourceRegistry {
         id: String, tag: String, url: String, client: AgentAPIClient, environment: PushEnvironment,
         legacy: Grant?, fingerprint: String?, token: () async throws -> String,
         authorized: () -> Bool
-    ) async throws -> Date {
+    ) async throws -> (expiry: Date, wrote: Bool) {
         var item: Registration
         if let saved = try read(id) {
             guard saved.tag == tag, index[id]?.removing != true else {
@@ -298,7 +298,7 @@ final class PushSourceRegistry {
             try persist(item, id: id)
         }
         guard authorized(), let expiry = item.current?.expiry else { throw CancellationError() }
-        return expiry
+        return (expiry, needsWrite)
     }
 
     private func revoke(_ grants: [Grant]) async -> [Grant] {
