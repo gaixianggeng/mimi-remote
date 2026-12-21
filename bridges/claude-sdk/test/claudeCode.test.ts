@@ -56,6 +56,29 @@ describe("version probe", () => {
     answer = { status: "missing" };
     expect((await new ClaudeCodeVersionGate(() => "claude", async () => answer).ensure().catch((caught) => caught)).data.reason).toBe("claude_missing");
   });
+
+  test("deliveryOptions gates stdin initialize delivery on verified CLI versions", async () => {
+    let version = "2.1.296";
+    const gate = new ClaudeCodeVersionGate(() => "/opt/claude", async () => ({ status: "ok", version }), "2.1.294");
+    expect(gate.deliveryOptions()).toEqual({ settingsDelivery: "argv", mcpServersDelivery: "argv" });
+    await gate.ensure();
+    expect(gate.deliveryOptions()).toEqual({ settingsDelivery: "argv", mcpServersDelivery: "argv" });
+
+    version = "2.1.326";
+    const gate326 = new ClaudeCodeVersionGate(() => "/opt/claude", async () => ({ status: "ok", version }), "2.1.294");
+    await gate326.ensure();
+    expect(gate326.deliveryOptions()).toEqual({ settingsDelivery: "argv", mcpServersDelivery: "initialize" });
+
+    version = "2.1.327";
+    const gate327 = new ClaudeCodeVersionGate(() => "/opt/claude", async () => ({ status: "ok", version }), "2.1.294");
+    await gate327.ensure();
+    expect(gate327.deliveryOptions()).toEqual({ settingsDelivery: "initialize", mcpServersDelivery: "initialize" });
+
+    version = "2.1.353";
+    const gate353 = new ClaudeCodeVersionGate(() => "/opt/claude", async () => ({ status: "ok", version }), "2.1.294");
+    await gate353.ensure();
+    expect(gate353.deliveryOptions()).toEqual({ settingsDelivery: "initialize", mcpServersDelivery: "initialize" });
+  });
 });
 
 describe("turn/start", () => {

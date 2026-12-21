@@ -50,7 +50,7 @@ export class Catalog {
       : await this.deps.sessions.list({});
     const unique = new Map<string, SessionInfo>();
     for (const info of infos) {
-      if (archived !== undefined && this.deps.overlay.isArchived(info.sessionId) !== archived) continue;
+      if (archived !== undefined && this.isArchived(info) !== archived) continue;
       if (!unique.has(info.sessionId)) unique.set(info.sessionId, info);
     }
     return Promise.all([...unique.values()].map((info) => this.toRecord(info)));
@@ -64,6 +64,12 @@ export class Catalog {
 
   private async prepare(): Promise<void> {
     await Promise.all([this.deps.overlay.load(), this.deps.transcripts.refresh(), this.deps.desktopSpawns?.refresh()]);
+  }
+
+  /** SDK 0.3.353 起支持原生 archived 标记；存在明确值时优先遵循，否则回退 Mimi 本地覆盖层。 */
+  private isArchived(info: SessionInfo): boolean {
+    if (typeof info.archived === "boolean") return info.archived;
+    return this.deps.overlay.isArchived(info.sessionId);
   }
 
   private async toRecord(info: SessionInfo): Promise<SessionRecord> {
@@ -83,7 +89,7 @@ export class Catalog {
       updatedAt: toSeconds(updatedMs),
       gitBranch: info.gitBranch ?? null,
       path: file?.path ?? null,
-      archived: this.deps.overlay.isArchived(info.sessionId),
+      archived: this.isArchived(info),
       spawnedFromId: this.deps.overlay.spawnedFrom(info.sessionId)
         ?? this.deps.desktopSpawns?.parentOf(info.sessionId)
         ?? null,

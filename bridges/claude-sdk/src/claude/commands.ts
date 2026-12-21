@@ -7,6 +7,7 @@ import { RpcError } from "../rpc/frames.ts";
 import { sandboxOptions, type ExecutionPolicy } from "../runtime/sandboxPolicy.ts";
 import { errorText, logger } from "../util/logging.ts";
 import { createSkillPlugin, SKILL_PLUGIN_NAME } from "./skillPlugin.ts";
+import { mergeUserProviderEnv, readUserProviderEnv } from "./providerEnv.ts";
 import { claudeConfigDir } from "./transcripts.ts";
 
 export interface CommandEntry {
@@ -84,6 +85,7 @@ export function sdkCommandDiscovery(
   claudeExecutable: () => string,
   startQuery: typeof sdkQuery = sdkQuery,
   configDir: () => string = claudeConfigDir,
+  deliveryOptions?: () => { settingsDelivery: "argv" | "initialize"; mcpServersDelivery: "argv" | "initialize" },
 ): DiscoverCommands {
   return async (cwd, policy, timeoutMs) => {
     // 生成失败只是目录里少了这些技能，与运行时一样照常读取。
@@ -95,6 +97,9 @@ export function sdkCommandDiscovery(
         });
     try {
       const { settingSources, plugins, skills, settings } = await sandboxOptions(policy, cwd, process.platform, plugin?.path);
+      const providerEnv = loadsSettings(policy) ? {} : await readUserProviderEnv(configDir());
+      const hasProviderEnv = Object.keys(providerEnv).length > 0;
+      const delivery = deliveryOptions?.() ?? { settingsDelivery: "argv" as const, mcpServersDelivery: "argv" as const };
       const abortController = new AbortController();
       const idle: AsyncIterable<never> = {
         [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }),
@@ -109,6 +114,8 @@ export function sdkCommandDiscovery(
           strictMcpConfig: true,
           persistSession: false,
           settings: { ...(settings && typeof settings === "object" ? settings : {}), disableAllHooks: true },
+          ...delivery,
+          ...(hasProviderEnv ? { env: mergeUserProviderEnv(process.env, providerEnv) } : {}),
           ...(settingSources ? { settingSources } : {}),
           ...(plugins ? { plugins } : {}),
           ...(skills ? { skills } : {}),

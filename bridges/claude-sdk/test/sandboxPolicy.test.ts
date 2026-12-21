@@ -49,6 +49,7 @@ describe("执行策略", () => {
     expect(options.strictMcpConfig).toBe(true);
     expect(options.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, excludedCommands: [], filesystem: { allowWrite: [cwd], denyWrite: [], disabled: false }, network: { allowedDomains: [], deniedDomains: ["*"], strictAllowlist: true, allowAllUnixSockets: false } });
     expect(await decision(options, "Bash", { command: "echo ok" })).toBeUndefined();
+    expect(await decision(options, "ToolSearch", { query: "select:Read" })).toBeUndefined();
     expect(await decision(options, "WebFetch", { url: "https://example.com" })).toBe("deny");
     expect(await decision(options, "WebSearch", { query: "query" })).toBe("deny");
     expect(await decision(options, "mcp__server__write", {})).toBe("deny");
@@ -303,5 +304,73 @@ test("受限档位提前合成插件里的技能并改写成插件前缀，插�
       else process.env[key] = value;
     }
     await fallback.close();
+  }
+});
+
+test("ThreadRuntime enables askWhenAutoModeCannotCheck, adopts effective permissionMode, and strips persistent suggestions when unchecked or suppressed", async () => {
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const calls: Options[] = [];
+  const completed: string[] = [];
+  let canUseToolRef: Options["canUseTool"];
+  const host: RuntimeHost = {
+    publish: (_id, method, params) => { if (method === "turn/completed") completed.push((params.turn as { id: string }).id); },
+    request: async (_id, method, params) => {
+      requests.push({ method, params });
+      return { decision: "accept" };
+    },
+    claudeExecutable: () => "unused",
+    deliveryOptions: () => ({ settingsDelivery: "initialize", mcpServersDelivery: "initialize" }),
+    log: () => {},
+    ownPids: new Set(),
+    processReady: () => {},
+    turnFinished: () => {},
+    idleCloseMs: 60_000,
+    startQuery: ({ prompt, options }) => {
+      calls.push(options!);
+      canUseToolRef = options!.canUseTool;
+      const input = prompt as AsyncIterable<SDKUserMessage> & { close(): void };
+      return {
+        async *[Symbol.asyncIterator]() {
+          for await (const message of input) {
+            if (message.message.content === "check-approvals" && canUseToolRef) {
+              const suggestion = [{ type: "addRules" as const, rules: [{ toolName: "Bash" }], behavior: "allow" as const, destination: "localSettings" as const }];
+              await canUseToolRef("Bash", { command: "echo 1" }, { signal: new AbortController().signal, toolUseID: "t1", requestId: "r1", suggestions: suggestion, autoModeUnchecked: true });
+              await canUseToolRef("Bash", { command: "echo 2" }, { signal: new AbortController().signal, toolUseID: "t2", requestId: "r2", suggestions: suggestion, suppressAlwaysAllowRule: true });
+              await canUseToolRef("Bash", { command: "echo 3" }, { signal: new AbortController().signal, toolUseID: "t3", requestId: "r3", suggestions: suggestion });
+            }
+            yield { type: "result", subtype: "success", user_message_uuids: [message.uuid], usage: {} } as unknown as SDKMessage;
+          }
+        },
+        initializationResult: async () => ({}),
+        close: () => input.close(),
+        setModel: async () => {},
+        // 模拟网关/策略不支持 auto，CLI 实际保持 default。
+        setPermissionMode: async () => ({ mode: "default" }),
+        applyFlagSettings: async () => {},
+      } as unknown as Query;
+    },
+  };
+  const runtime = new ThreadRuntime("sdk353", cwd, host, runSettingsFor({ sandbox: "danger-full-access", approvalPolicy: "on-request" }), false);
+  try {
+    const t1 = await runtime.startTurn({ input: [{ type: "text", text: "check-approvals", text_elements: [] }], clientUserMessageId: null, settings: {} });
+    for (let i = 0; i < 100 && !completed.includes(t1.id); i++) await Bun.sleep(1);
+    expect(calls[0]!.askWhenAutoModeCannotCheck).toBe(true);
+    expect(calls[0]!.settingsDelivery).toBe("initialize");
+    expect(calls[0]!.mcpServersDelivery).toBe("initialize");
+    expect(requests.map((r) => r.params.availableDecisions)).toEqual([
+      ["accept", "decline"],
+      ["accept", "decline"],
+      ["accept", "acceptWithPermissionUpdate", "decline"],
+    ]);
+
+    const t2 = await runtime.startTurn({
+      input: [{ type: "text", text: "switch-mode", text_elements: [] }],
+      clientUserMessageId: null,
+      settings: { permissionMode: "auto" },
+    });
+    for (let i = 0; i < 100 && !completed.includes(t2.id); i++) await Bun.sleep(1);
+    expect(runtime.currentSettings.permissionMode).toBe("default");
+  } finally {
+    await runtime.close();
   }
 });

@@ -114,6 +114,7 @@ export function createApp(options: AppOptions): App {
     previousTasks: id => history.previousTasks(id),
     claudeExecutable,
     promptSuggestionsSupported: () => claudeCode.supportsPromptSuggestions,
+    deliveryOptions: () => claudeCode.deliveryOptions(),
     log: options.log,
     ...(options.startQuery ? { startQuery: options.startQuery } : {}),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
@@ -167,11 +168,12 @@ export function createApp(options: AppOptions): App {
     async (threadId) => isHolderWorking((await holders()).get(threadId)),
   );
   const turns = createTurnHandlers({ manager, catalog, sessions, holders, claudeCode, overlay });
-  const models = new ModelCatalog({ discover: options.discoverModels ?? sdkModelDiscovery(claudeExecutable), log: options.log });
+  const deliveryOptions = () => claudeCode.deliveryOptions();
+  const models = new ModelCatalog({ discover: options.discoverModels ?? sdkModelDiscovery(claudeExecutable, deliveryOptions), log: options.log });
   const account = createAccountHandlers(models, () => manager.observedRateLimits ?? unavailableRateLimits());
   const commands = createCommandHandlers(
     new CommandCatalog({
-      discover: options.discoverCommands ?? sdkCommandDiscovery(claudeExecutable),
+      discover: options.discoverCommands ?? sdkCommandDiscovery(claudeExecutable, undefined, undefined, deliveryOptions),
       live: (cwd, loadsSettings) => manager.liveCommands(cwd, loadsSettings),
       terminal: () => manager.terminalCommands,
       log: options.log,

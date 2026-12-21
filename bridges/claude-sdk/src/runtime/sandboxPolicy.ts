@@ -56,7 +56,7 @@ function contains(root: string, target: string): boolean {
 }
 
 const FILE_WRITES: Record<string, string> = { Write: "file_path", Edit: "file_path", NotebookEdit: "notebook_path" };
-const LOCAL_TOOLS = new Set(["Read", "Glob", "Grep", "Bash", "AskUserQuestion", "TodoWrite", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "EnterPlanMode", "ExitPlanMode"]);
+const LOCAL_TOOLS = new Set(["Read", "Glob", "Grep", "Bash", "AskUserQuestion", "TodoWrite", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "EnterPlanMode", "ExitPlanMode", "ToolSearch"]);
 
 /** skillPlugin：用户与项目技能的合成插件目录（见 claude/skillPlugin），只在受限档位使用。 */
 export async function sandboxOptions(policy: ExecutionPolicy, cwd: string, platform: NodeJS.Platform = process.platform, skillPlugin?: string): Promise<Partial<Options>> {
