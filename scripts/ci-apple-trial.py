@@ -183,8 +183,10 @@ def counts(out, name):
         devices = data.get("devicesAndConfigurations", [])
         if not devices or any(d["device"]["osVersion"] != "26.2" for d in devices):
             raise ValueError("Unexpected XCTest runtime")
-        if name == "image" and (data["totalTestCount"] != 8 or data["passedTests"] != 8):
-            raise ValueError("Expected all eight image and desktop queue UI tests")
+        if name == "image":
+            expected = proof_module().IOS_UI_TEST_COUNT
+            if data["totalTestCount"] != expected or data["passedTests"] != expected or data["skippedTests"]:
+                raise ValueError(f"Expected all {expected} image and desktop queue UI tests to pass")
         if data["passedTests"] < 1 or data["failedTests"] or data["result"] != "Passed":
             raise ValueError("Missing or failed XCTest results")
         results.append({k: data[k] for k in ("totalTestCount", "passedTests", "skippedTests", "failedTests")})
