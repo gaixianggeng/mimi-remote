@@ -8,9 +8,9 @@
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
 	<array>
-		<!-- 只有用户显式开启「锁屏审批提醒」后，本次安装的 APNs 设备 Token 才会
+		<!-- 只有用户允许系统通知并开启「接收消息通知」后，本次安装的 APNs 设备 Token 才会
 		     发送给转发提醒的最小推送服务。它不与账号关联、不用于追踪，也不随
-		     任何会话内容一同发送。功能默认关闭，关闭时不产生该采集。 -->
+		     任何会话内容一同发送。关闭通知时不产生该采集。 -->
 		<dict>
 			<key>NSPrivacyCollectedDataType</key>
 			<string>NSPrivacyCollectedDataTypeDeviceID</string>

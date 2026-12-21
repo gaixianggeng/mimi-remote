@@ -100,7 +100,7 @@ func pushTestFixtureWith(t *testing.T, upstreamURL string, providerURL string, o
 	cfg.AppServer = config.AppServerConfig{
 		Transport:      "ssh",
 		SSHTarget:      upstreamURL,
-		ApprovalBroker: true,
+		ApprovalBroker: brokerFlag(true),
 	}
 	cfg.Push = config.PushConfig{
 		Enabled:     true,

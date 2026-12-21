@@ -624,12 +624,22 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             expectedTitle: String? = nil,
             context: String
         ) throws {
+            // UIKit 先改栈深度，SwiftUI 随后回写 path。需等可见控制器和路径都完成
+            // 转场，再模拟下一次点按，否则上次 pop 的回写可能覆盖下一次 push。
             let settled = waitUntil {
                 nav.viewControllers.count == expectedCount
+                    && navigation.devicePath.count + 1 == expectedCount
+                    && nav.visibleViewController === nav.topViewController
+                    && nav.topViewController?.viewIfLoaded?.window != nil
                     && nav.transitionCoordinator == nil
                     && !(nav.topViewController?.view.subviews.isEmpty ?? true)
                     && !((nav.topViewController?.navigationItem.title ?? "").isEmpty)
                     && (expectedTitle == nil || nav.topViewController?.navigationItem.title == expectedTitle)
+            }
+            if settled {
+                var nextRunLoop = false
+                DispatchQueue.main.async { nextRunLoop = true }
+                XCTAssertTrue(waitUntil { nextRunLoop })
             }
             XCTAssertTrue(settled, "\(context): 顶层页面应完成转场并带标题和内容子视图")
             let top = try XCTUnwrap(nav.topViewController, context)
@@ -905,102 +915,14 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         )
     }
 
-    func testDeviceNotificationRowPresentationShowsSourceAndCrossHostFooter() {
-        let studio = ConnectionProfile(
-            id: "mac-studio",
-            displayName: "工作室 Mac",
-            endpoint: "http://100.64.0.10:8787",
-            lastSuccessfulAt: Date(),
-            installationID: "inst-studio",
-            hostPlatform: .apple
-        )
-        let linux = ConnectionProfile(
-            id: "linux-box",
-            displayName: "Linux 工作站",
-            endpoint: "http://100.64.0.20:8787",
-            lastSuccessfulAt: Date(),
-            installationID: "inst-linux",
-            hostPlatform: .linux
-        )
-
-        // 未开启或关闭未完成时保持「消息通知」与状态文案，不显示跨机脚注。
-        let disabled = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: false,
-            registeredProfileID: studio.id,
-            activeProfileID: linux.id,
-            statusDescription: L10n.text("ui.push_disable_incomplete"),
-            savedProfiles: [studio, linux]
-        )
-        XCTAssertEqual(disabled.title, L10n.text("ui.push_lock_screen_approval"))
-        XCTAssertEqual(disabled.value, L10n.text("ui.push_disable_incomplete"))
-        XCTAssertNil(disabled.footer)
-
-        // 已开启但尚未绑定电脑时同样保持「消息通知」与状态文案。
-        let unbound = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: true,
-            registeredProfileID: nil,
-            activeProfileID: studio.id,
-            statusDescription: L10n.text("ui.push_status_waiting"),
-            savedProfiles: [studio, linux]
-        )
-        XCTAssertEqual(unbound.title, L10n.text("ui.push_lock_screen_approval"))
-        XCTAssertEqual(unbound.value, L10n.text("ui.push_status_waiting"))
-        XCTAssertNil(unbound.footer)
-
-        // 已开启且绑定当前电脑：外显「通知来源」与电脑名，无跨机提示。
-        let boundCurrent = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: true,
-            registeredProfileID: studio.id,
-            activeProfileID: studio.id,
-            statusDescription: L10n.text("ui.push_status_on"),
-            savedProfiles: [studio, linux]
-        )
-        XCTAssertEqual(boundCurrent.title, L10n.text("ui.push_notification_computer"))
-        XCTAssertEqual(boundCurrent.value, "工作室 Mac")
-        XCTAssertNil(boundCurrent.footer)
-
-        // 已开启但已切换到另一台电脑：外显「通知来源」并在分组脚注提醒跨机绑定。
-        let boundOther = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: true,
-            registeredProfileID: studio.id,
-            activeProfileID: linux.id,
-            statusDescription: L10n.text("ui.push_status_on"),
-            savedProfiles: [studio, linux]
-        )
-        XCTAssertEqual(boundOther.title, L10n.text("ui.push_notification_computer"))
-        XCTAssertEqual(boundOther.value, "工作室 Mac")
-        XCTAssertEqual(
-            boundOther.footer,
-            L10n.format("ui.device_notifications_cross_host_footer", "工作室 Mac")
-        )
-
-        // 已绑定档案已从本地列表删除时回退「之前连接的电脑」，同时保留跨机脚注。
-        let boundRemoved = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: true,
-            registeredProfileID: "deleted-host",
-            activeProfileID: linux.id,
-            statusDescription: L10n.text("ui.push_status_on"),
-            savedProfiles: [linux]
-        )
-        XCTAssertEqual(boundRemoved.title, L10n.text("ui.push_notification_computer"))
-        XCTAssertEqual(boundRemoved.value, L10n.text("ui.push_previous_computer"))
-        XCTAssertEqual(
-            boundRemoved.footer,
-            L10n.format("ui.device_notifications_cross_host_footer", L10n.text("ui.push_previous_computer"))
-        )
-
-        // 忘记当前电脑后 activeProfileID 为 nil，仍保留跨机提示。
-        let boundNoActive = DeviceNotificationRowPresentation.resolve(
-            notificationsEnabled: true,
-            registeredProfileID: studio.id,
-            activeProfileID: nil,
-            statusDescription: L10n.text("ui.push_status_on"),
-            savedProfiles: [studio]
-        )
-        XCTAssertEqual(
-            boundNoActive.footer,
-            L10n.format("ui.device_notifications_cross_host_footer", "工作室 Mac")
-        )
+    func testDeviceNotificationRowShowsPreferenceInsteadOfBindingToCurrentComputer() {
+        for key in ["ui.push_disable_incomplete", "ui.push_status_waiting", "ui.push_status_on", "ui.push_partial"] {
+            let status = L10n.text(key)
+            let row = DeviceNotificationRowPresentation.resolve(statusDescription: status)
+            XCTAssertEqual(row.title, L10n.text("ui.push_lock_screen_approval"))
+            XCTAssertEqual(row.value, status)
+            XCTAssertNil(row.footer)
+        }
     }
 
     func testSettingsNavigationPushTargetsDeviceOrMePathWithoutDuplicates() {

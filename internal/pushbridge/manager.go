@@ -44,6 +44,7 @@ type Manager struct {
 	pendingInFlight    map[string]chan struct{}
 	resolvedDispatched map[string]struct{}
 	resolvedOrder      []string
+	stats              deliveryStats
 }
 
 type Options struct {
@@ -91,7 +92,7 @@ func NewManager(options Options) *Manager {
 			return false
 		}
 		device, ok := manager.devices.Get(id)
-		return ok && !device.TerminalOnly
+		return ok && !device.Paused && !device.TerminalOnly
 	}
 	engine.enabled = manager.Enabled
 	engine.lifecycle = &manager.deviceLifecycle
@@ -132,8 +133,7 @@ func (m *Manager) RegisterDevice(device Device) (Device, error) {
 	registered, err := m.devices.Register(device)
 	if err == nil && registered.TerminalOnly {
 		// 从旧版升级时，已经登记的活动票据和未决审批也要停止。
-		m.actions.RevokeDevice(device.ID)
-		m.liveActivities.RemoveDevice(device.ID)
+		m.clearDeviceActions(device.ID)
 	}
 	return registered, err
 }
@@ -154,18 +154,6 @@ func (m *Manager) RetireDevice(deviceID string) error {
 	}
 	m.liveActivities.RemoveDevice(deviceID)
 	return nil
-}
-
-// retireDeviceIfTicket 只在本地登记仍是投递所用票据时退役设备。
-func (m *Manager) retireDeviceIfTicket(deviceID string, ticket string) {
-	m.deviceLifecycle.Lock()
-	defer m.deviceLifecycle.Unlock()
-	if _, removed, err := m.devices.RemoveIfTicket(deviceID, ticket); err != nil {
-		log.Printf("push bridge 删除失效设备失败 err=%v", err)
-	} else if removed {
-		m.actions.RevokeDevice(deviceID)
-		m.liveActivities.RemoveDevice(deviceID)
-	}
 }
 
 func (m *Manager) LiveActivities() *LiveActivityEngine {
@@ -453,16 +441,21 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 		deliveries.Add(1)
 		go func() {
 			defer deliveries.Done()
-			// 准备和实际发送之间，旧客户端可能已换成只接收结果的版本。
+			// 仅沿同一连续订阅刷新票据。退役后同 ID 重建的登记不能接收旧通知。
 			current, ok := m.devices.Get(device.ID)
-			if !ok || (current.TerminalOnly && (!device.TerminalOnly || !isTerminalEvent(event))) {
+			if !ok || current.Paused || current.SubscriptionID != device.SubscriptionID ||
+				!current.RegisteredAt.Equal(device.RegisteredAt) ||
+				(current.TerminalOnly && (!device.TerminalOnly || !isTerminalEvent(event))) ||
+				(action.Runtime == RuntimeDeepSeek && !current.SupportsDeepSeekMessages) ||
+				(event == EventHolderWaiting && !current.SupportsHolderWaiting) {
+				m.stats.count("subscription_changed")
 				return
 			}
 			deviceCtx, cancel := context.WithTimeout(ctx, providerTimeout)
 			defer cancel()
 			notification := Notification{
 				Event:        event,
-				Ticket:       device.Ticket,
+				Ticket:       current.Ticket,
 				ActionID:     action.ID,
 				DeviceID:     device.ID,
 				ProfileID:    m.profile,
@@ -472,14 +465,8 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 				SessionTag:   notificationSessionTag(event, action.ThreadID),
 				ExpiresAt:    expiresAt,
 			}
-			if err := m.notifyer(deviceCtx, notification); err != nil {
-				if errors.Is(err, ErrDeviceUnregistered) {
-					m.retireDeviceIfTicket(device.ID, device.Ticket)
-					return
-				}
-				// 推送失败绝不阻塞 runtime，也不重试：前台链路仍然可用。
-				log.Printf("push bridge 投递失败 event=%s err=%v", event, err)
-			}
+			m.stats.count("requested")
+			m.recordDelivery(current, m.notifyer(deviceCtx, notification))
 		}()
 	}
 	deliveries.Wait()

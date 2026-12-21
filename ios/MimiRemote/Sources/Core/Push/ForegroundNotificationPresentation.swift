@@ -45,6 +45,28 @@ enum ForegroundNotificationPresentation: Equatable {
     }
 }
 
+/// SwiftUI 同时观察来源、运行时与别名，草稿获得远端 ID 后立即更新可见会话。
+struct VisibleSessionNotificationRoute: Equatable {
+    let route: SessionNotificationRoute
+    let installationID: String?
+    let resumeID: String?
+
+    var messageTargets: Set<ForegroundSessionNotice.Target> {
+        guard let installationID, !installationID.isEmpty else { return [] }
+        let profileTag = NotificationSessionTag.profileTag(installationID: installationID)
+        let tags = NotificationSessionTag.messageTags(id: route.sessionID, resumeID: resumeID)
+        return Set(tags.map {
+            .message(profileTag: profileTag, runtime: route.runtimeProvider ?? "codex", sessionTag: $0)
+        })
+    }
+
+    func matches(_ local: SessionNotificationRoute) -> Bool {
+        guard local.profileID == route.profileID, local.projectID == route.projectID,
+              local.sessionID == route.sessionID || local.sessionID == resumeID else { return false }
+        return local.runtimeProvider == nil || local.runtimeProvider == (route.runtimeProvider ?? "codex")
+    }
+}
+
 /// 前台回复提醒的一条轻提示。所有前台窗口共用同一条，后到的替换先到的。
 struct ForegroundSessionNotice: Identifiable, Equatable {
     enum Tone: String, Equatable {
@@ -75,7 +97,7 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
         /// 本机运行态通知：带完整会话路由。
         case route(SessionNotificationRoute)
         /// agentd 推送：只有匿名的电脑标签与会话标签，真正的会话由通知收件箱解析。
-        case message(profileTag: String, sessionTag: String)
+        case message(profileTag: String, runtime: String, sessionTag: String)
     }
 
     let id: UUID
@@ -101,7 +123,7 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
         userInfo: [AnyHashable: Any],
         hostSceneID: UUID? = nil
     ) {
-        // 远程推送经通知扩展改写后标题是会话名、正文是结果；未改写时标题是通用文案。
+        // 扩展改写后的终态标题只写结果，正文展示会话名和来源。
         // 卡片只有两行：标题为空时依次顺延到副标题、正文，保证第一行永远有字。
         let lines = [title, subtitle, body]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

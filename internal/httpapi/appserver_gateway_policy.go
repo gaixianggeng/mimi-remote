@@ -101,7 +101,7 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 			}
 		} else {
-			p.rememberPendingClientRequest(frame.ID, method)
+			p.rememberPendingClientRequest(frame.ID, method, params)
 		}
 	}
 	if method == "initialize" {

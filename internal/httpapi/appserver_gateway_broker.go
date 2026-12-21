@@ -172,15 +172,36 @@ func codexGatewayBrokerKey(req *http.Request) string {
 	if req == nil {
 		return ""
 	}
-	return sanitizedClaudeSessionKey(strings.TrimSpace(req.URL.Query().Get("session")))
+	session := strings.TrimSpace(req.URL.Query().Get("session"))
+	if strings.HasSuffix(session, "-probe") {
+		return ""
+	}
+	return sanitizedClaudeSessionKey(session)
 }
 
 func (r *Router) codexGatewayBrokerEnabled() bool {
-	return r != nil && r.cfg.AppServer.ApprovalBroker
+	if r == nil {
+		return false
+	}
+	if enabled := r.cfg.AppServer.ApprovalBroker; enabled != nil {
+		return *enabled
+	}
+	// 设备可能在握手后才登记。直到离开页面或断线才判断是否要保留订阅。
+	return r.pushEnabled()
+}
+
+func (b *codexGatewayBroker) canObserveOffline() bool {
+	if b.router == nil {
+		return true
+	}
+	if enabled := b.router.cfg.AppServer.ApprovalBroker; enabled != nil {
+		return *enabled
+	}
+	return b.router.pushEnabled() && len(b.router.push.Devices().Active()) > 0
 }
 
 // registerCodexGatewayBroker 把新建的上游连接交给 broker 管理。达到上限时回收
-// 最久未使用的已离线 broker；全部在线则拒绝托管，调用方退回一对一代理。
+// 最久未使用的空闲 broker。占满时新连接退回一对一代理，保留在途任务的连接。
 func (r *Router) registerCodexGatewayBroker(
 	ctx context.Context,
 	key string,
@@ -284,8 +305,17 @@ func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
 	}
 }
 
-func (b *codexGatewayBroker) evictableLocked() bool {
+func (b *codexGatewayBroker) detachedLocked() bool {
 	return !b.closed && b.sink == nil && b.attachSeq == b.sinkSeq
+}
+
+func (b *codexGatewayBroker) hasWorkLocked() bool {
+	b.removeCompletedLocked()
+	return len(b.startingTurns) > 0 || len(b.queuedTurns) > 0 || len(b.activeTurns) > 0 || len(b.pendingOrder) > 0
+}
+
+func (b *codexGatewayBroker) evictableLocked() bool {
+	return b.detachedLocked() && !b.hasWorkLocked()
 }
 
 func oldestDetachedCodexBroker(brokers map[string]*codexGatewayBroker) *codexGatewayBroker {
@@ -517,7 +547,11 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		b.activeSinkGen.CompareAndSwap(sink.gen, 0)
 	}
 	b.detachedAt = time.Now()
-	keepAlive := len(b.startingTurns) > 0 || len(b.queuedTurns) > 0 || len(b.activeTurns) > 0 || len(b.pendingOrder) > 0
+	keepAlive := b.hasWorkLocked() && b.canObserveOffline()
+	if keepAlive && b.router != nil && b.router.codexNotifications != nil {
+		// 可能先有运行回合，随后才登记接收端。离开时补一份可恢复的快照。
+		b.router.codexNotifications.requestSnapshot()
+	}
 	if !keepAlive {
 		const reason = "broker_idle_detached"
 		sinkToClose := b.beginCloseLocked(reason)
@@ -530,7 +564,7 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		b.policy.clearCodexExternalWatches()
 	}
 
-	log.Printf("codex gateway broker detached session=%s pending=%d", sanitizeGatewayDiagnostic(b.key), b.pendingCount())
+	log.Printf("codex gateway broker detached pending=%d", b.pendingCount())
 	// 审批「到达时用户在看」不等于「用户一直会看」。带着未应答的审批走开是这个
 	// 需求要解决的核心场景，所以客户端离开时必须为仍然挂着的审批补一条提醒。
 	// NotifyPending 按请求去重，已经提醒过的不会重复打扰。
@@ -750,6 +784,7 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 	}
 	forwardPayload := b.rewriteInitializeResponse(decision.forwardPayload)
 	b.observeLifecycle(messageType, forwardPayload)
+	b.closeIfFinished()
 	pendingKey := serverRequestFrameKey(forwardPayload)
 	// 接管途中（旧 sink 已断开、新 sink 未发布）读到的帧会写给旧 sink 并失败，与离线
 	// 期间一样丢弃：新连接的请求要等接管完成才会发出，会话内容由重连后的权威历史
@@ -801,6 +836,22 @@ func (b *codexGatewayBroker) pingUpstream(ctx context.Context) {
 	}
 }
 
+// 终态归并在 policy 内完成，之后才能释放已离线的最后一条订阅。
+func (b *codexGatewayBroker) closeIfFinished() {
+	if b.router == nil || b.router.cfg.AppServer.ApprovalBroker != nil {
+		return
+	}
+	b.mu.Lock()
+	if !b.evictableLocked() {
+		b.mu.Unlock()
+		return
+	}
+	const reason = "broker_task_finished"
+	sink := b.beginCloseLocked(reason)
+	b.mu.Unlock()
+	b.finishClose(sink, reason)
+}
+
 // sweep 是有界性的兜底：客户端可能永远不再回来，被系统挂起的会话不能无限期
 // 占住上游连接。
 func (b *codexGatewayBroker) sweep(ctx context.Context) {
@@ -811,6 +862,7 @@ func (b *codexGatewayBroker) sweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			b.releaseIdleThreadSubscriptions()
 			b.mu.Lock()
 			reason := b.sweepCloseReasonLocked(now)
 			if reason != "" {
@@ -825,15 +877,18 @@ func (b *codexGatewayBroker) sweep(ctx context.Context) {
 }
 
 func (b *codexGatewayBroker) sweepCloseReasonLocked(now time.Time) string {
-	if !b.evictableLocked() {
+	if !b.detachedLocked() {
 		return ""
 	}
 	if !b.detachedAt.IsZero() && now.Sub(b.detachedAt) > codexGatewayBrokerDetachTTL {
 		return "broker_detach_ttl"
 	}
 	b.prunePendingLocked()
-	if len(b.startingTurns) == 0 && len(b.queuedTurns) == 0 && len(b.activeTurns) == 0 && len(b.pendingOrder) == 0 {
+	if !b.hasWorkLocked() {
 		return "broker_idle_expired"
+	}
+	if !b.canObserveOffline() {
+		return "broker_no_recipients"
 	}
 	return ""
 }
@@ -877,7 +932,7 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 			b.mu.Unlock()
 		}
 	case "turn/completed", "thread/closed", "error":
-		if gatewayErrorWillRetry(&frame) {
+		if gatewayErrorWillRetry(&frame) || (method == "error" && b.router != nil && b.router.codexNotifications != nil) {
 			return
 		}
 		b.mu.Lock()
@@ -1065,7 +1120,7 @@ func (r *Router) serveAttachedCodexGatewayBroker(req *http.Request, client *webs
 	}
 	configureGatewayReadConn(client)
 	defer r.trackConnectedClient(req, appServerRuntimeCodexID)()
-	log.Printf("codex gateway broker reattached session=%s pending=%d", sanitizeGatewayDiagnostic(key), broker.pendingCount())
+	log.Printf("codex gateway broker reattached pending=%d", broker.pendingCount())
 	r.runCodexGatewayBrokerClient(req.Context(), broker, client, &clientWriteMu, sink, monitor)
 	return true
 }
@@ -1086,6 +1141,7 @@ func (r *Router) serveNewCodexGatewayBroker(
 	configureGatewayReadConn(upstream)
 	broker := r.registerCodexGatewayBroker(req.Context(), key, upstream, policy, sink)
 	if broker == nil {
+		r.codexNotifications.note("broker_capacity")
 		policy.close()
 		return false
 	}

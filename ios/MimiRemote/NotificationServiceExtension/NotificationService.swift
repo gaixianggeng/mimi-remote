@@ -1,13 +1,10 @@
 import Foundation
 import UserNotifications
 
-/// 通知服务扩展：推送到达后、展示之前，在设备上把通用文案改写成会话标题。
+/// 在设备上补全提醒正文。终态的标题只写结果，名称受通知预览设置保护。
 ///
 /// 隐私边界：Provider 与 APNs 只见枚举与摘要；标题、项目、主机名来自 App 写进
-/// App Group 的本地缓存，这里只读不写，也不发起任何网络请求。
-///
-/// 时间预算：系统只给扩展约 30 秒，超时就按原始内容展示。这里的工作只有一次
-/// 文件读取加字典查找，全程同步完成；任何失败都把原始内容原样交回。
+/// App Group 的本地缓存。只记无内容的枚举计数，不发起任何网络请求。
 final class NotificationService: UNNotificationServiceExtension {
     private let lock = NSLock()
     private var contentHandler: ((UNNotificationContent) -> Void)?
@@ -30,22 +27,28 @@ final class NotificationService: UNNotificationServiceExtension {
         let content = lock.withLock { bestAttemptContent }
         if let content {
             deliver(content)
+            NotificationTitleCache.Statistics.record(.timeout)
         }
     }
 
-    /// 命中缓存才返回改写后的副本；解码失败、缓存未命中或文案缺失都返回 nil。
+    /// 缺少标题时仍可使用独立来源索引，缺少可信来源时不显示孤立标题。
     static func rewrittenContent(for content: UNNotificationContent) -> UNNotificationContent? {
         guard let notification = LockScreenApprovalNotification(userInfo: content.userInfo),
               let mutable = content.mutableCopy() as? UNMutableNotificationContent else {
             return nil
         }
-        let cache = NotificationTitleCache.load()
-        let entry = cache.entry(profileTag: notification.profileID, sessionTag: notification.sessionTag)
+        let lookup = NotificationTitleCache.lookup(
+            profileTag: notification.profileID,
+            runtime: notification.runtime.rawValue,
+            sessionTag: notification.sessionTag
+        )
+        NotificationTitleCache.Statistics.record(lookup.outcome)
         guard NotificationContentRewriter.rewrite(
             mutable,
             notification: notification,
-            entry: entry,
-            showsHostName: cache.showsHostName,
+            entry: lookup.entry,
+            showsHostName: lookup.showsHostName,
+            sourceName: lookup.hostName,
             localize: localize
         ) else {
             return nil

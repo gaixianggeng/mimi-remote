@@ -1020,9 +1020,59 @@ struct AgentAPIClient {
         )
 	}
 
+    // 只有已核验的来源能拿到自己的原票，不把原票拼到定位或状态查询 URL。
+    private static func pushHeaders(_ ticket: String?) -> [String: String] {
+        ticket.map { ["X-Mimi-Push-Ticket": $0] } ?? [:]
+    }
+
+    func pushRegistration(deviceID: String, ticket: String?) async throws -> PushDeviceSummary {
+        let result: PushDeviceSummary = try await request(
+            path: "/api/push/v2/registration?device_id=\(deviceID)", method: "GET",
+            headers: Self.pushHeaders(ticket), body: nil, timeout: 8
+        )
+        guard result.deviceID == deviceID, result.registrationVersion != nil,
+              ["active", "paused", "missing", "retired"].contains(result.status ?? "")
+        else { throw AgentAPIError.invalidResponse }
+        return result
+    }
+
+    func updatePushRegistration(
+        deviceID: String, previous: String?, ticket: String, expiresAt: Date,
+        platform: String, version: Int64, operation: String
+    ) async throws -> PushDeviceSummary {
+        let body: [String: Any] = [
+            "device_id": deviceID, "ticket": ticket,
+            "expires_at": ISO8601DateFormatter().string(from: expiresAt),
+            "terminal_only": true, "supports_deepseek_messages": true,
+            "platform": platform, "registration_version": version, "operation_id": operation
+        ]
+        let result: PushDeviceSummary = try await request(
+            path: "/api/push/v2/registration", method: "PUT",
+            headers: Self.pushHeaders(previous), body: JSONSerialization.data(withJSONObject: body), timeout: 10
+        )
+        guard result.deviceID == deviceID, result.operationID == operation,
+              result.registrationVersion.map({ $0 > version }) == true,
+              result.status == "active", result.terminalOnly == true else { throw AgentAPIError.invalidResponse }
+        return result
+    }
+
+    func removePushRegistration(
+        deviceID: String, ticket: String, version: Int64, operation: String
+    ) async throws {
+        struct Response: Decodable { let removed: Bool }
+        let body: [String: Any] = [
+            "device_id": deviceID, "registration_version": version, "operation_id": operation
+        ]
+        let _: Response = try await request(
+            path: "/api/push/v2/registration", method: "DELETE",
+            headers: Self.pushHeaders(ticket), body: JSONSerialization.data(withJSONObject: body), timeout: 8
+        )
+    }
+
 	func pushActionRoute(
 		actionID: String,
 		deviceID: String,
+        ticket: String? = nil,
 		timeout: TimeInterval = 10
 	) async throws -> PushActionRouteResponse {
 		let action = actionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? actionID
@@ -1030,6 +1080,7 @@ struct AgentAPIClient {
 		return try await request(
 			path: "/api/push/actions/route?action_id=\(action)&device_id=\(device)",
 			method: "GET",
+            headers: Self.pushHeaders(ticket),
 			body: Optional<Data>.none,
 			timeout: timeout
 		)
@@ -1069,7 +1120,9 @@ struct AgentAPIClient {
         }
 
         if let onRequestStart { try await onRequestStart() }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(
+            for: request, delegate: path.hasPrefix("/api/push/") ? PushRedirectPolicy.shared : nil
+        )
         guard let http = response as? HTTPURLResponse else {
             throw AgentAPIError.invalidResponse
         }

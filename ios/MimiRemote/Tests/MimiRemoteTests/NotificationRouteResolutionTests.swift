@@ -11,6 +11,22 @@ final class NotificationRouteResolutionTests: XCTestCase {
 
     // MARK: - 本地标签匹配
 
+    func testRemoteMessageRequiresMatchingThreadRuntimeKindAndAccess() throws {
+        let notification = try messageNotification(threadID: "source-thread")
+        func result(_ thread: String = "source-thread", runtime: String = "codex",
+                    kind: String? = "message", access: Bool? = true) -> PushActionRouteResponse {
+            PushActionRouteResponse(runtime: runtime, threadID: thread, projectID: "source-project",
+                                    kind: kind, threadAuthorized: access)
+        }
+        XCTAssertTrue(result().matches(notification, requireAuthorization: true))
+        XCTAssertFalse(result("unrelated").matches(notification, requireAuthorization: true))
+        XCTAssertFalse(result(runtime: "claude").matches(notification, requireAuthorization: true))
+        XCTAssertFalse(result(kind: "approval").matches(notification, requireAuthorization: true))
+        XCTAssertFalse(result(access: false).matches(notification, requireAuthorization: false))
+        XCTAssertFalse(result(access: nil).matches(notification, requireAuthorization: true))
+        XCTAssertTrue(result(kind: nil, access: nil).matches(notification, requireAuthorization: false))
+    }
+
     func testLocalMessageTagResolvesUniqueSession() throws {
         let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: []))
         let project = makeProject(id: "proj_local_tag")

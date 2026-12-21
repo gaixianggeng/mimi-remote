@@ -3,6 +3,7 @@ package pushbridge
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 const (
@@ -25,14 +26,16 @@ func isTerminalEvent(event string) bool {
 type Message struct {
 	// 同会话还有已知后续回合时，不把这轮误报为最终结果。仅参与本机筛选。
 	Intermediate bool `json:"-"`
-	Runtime      string
-	ThreadID     string
-	ProjectID    string
-	ScopeID      string
-	CWD          string
-	ReadOnly     bool
-	MessageID    string `json:"message_id,omitempty"`
-	Event        string
+	// 仅在历史核对时填写。时间无法确认的历史不进入 PrepareMessage。
+	CompletedAt time.Time `json:"-"`
+	Runtime     string
+	ThreadID    string
+	ProjectID   string
+	ScopeID     string
+	CWD         string
+	ReadOnly    bool
+	MessageID   string `json:"message_id,omitempty"`
+	Event       string
 }
 
 // PrepareMessage 按 runtime/thread/message identity 去重。错误事件和随后的失败终态
@@ -57,6 +60,12 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 	}
 	devices := make([]Device, 0, MaxDevices)
 	active := m.devices.Active()
+	if len(active) == 0 {
+		m.stats.count("no_receiver")
+	}
+	if message.Intermediate {
+		m.stats.count("intermediate")
+	}
 	for _, device := range active {
 		if device.acceptsMessage(message) {
 			devices = append(devices, device)
@@ -86,9 +95,16 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 	}
 	for _, device := range devices {
 		record.DeviceIDs = append(record.DeviceIDs, device.ID)
+		if device.SubscriptionID != "" {
+			if record.Subscriptions == nil {
+				record.Subscriptions = make(map[string]string)
+			}
+			record.Subscriptions[device.ID] = device.SubscriptionID
+		}
 	}
 	// 去重覆盖重启前落盘的记录：同一 turn 在 agentd 重启后不会再推第二次。
 	if !m.routes.Insert(now, record) {
+		m.stats.count("duplicate")
 		return nil
 	}
 	if len(devices) == 0 {
@@ -134,6 +150,11 @@ func (m *Manager) MessageRoute(id, deviceID string) (Message, bool) {
 // 设备既要在记录的签发快照里，也要仍处于注册状态 —— 推送后注销的设备不再
 // 被服务，推送后才注册的设备也拿不到别人的通知。
 func (m *Manager) LocateRoute(id, deviceID string) (LocateRecord, Outcome) {
+	return m.LocateRouteForTicket(id, deviceID, "")
+}
+
+// LocateRouteForTicket 对 v2 同时核对原接收端订阅和当前票据，允许连续订阅中的正常续签。
+func (m *Manager) LocateRouteForTicket(id, deviceID, proof string) (LocateRecord, Outcome) {
 	if !m.Enabled() {
 		return LocateRecord{}, OutcomeNotFound
 	}
@@ -144,9 +165,18 @@ func (m *Manager) LocateRoute(id, deviceID string) (LocateRecord, Outcome) {
 	if !m.now().Before(record.ExpiresAt) {
 		return LocateRecord{}, OutcomeGone
 	}
-	if !record.allowsDevice(deviceID) || !m.deviceActive(deviceID) {
+	device, ok := m.devices.Get(deviceID)
+	if !record.allowsDevice(deviceID) || !ok || device.Paused {
 		return LocateRecord{}, OutcomeForbidden
 	}
+	subscription := record.Subscriptions[deviceID]
+	if subscription != "" && subscription != device.SubscriptionID {
+		return LocateRecord{}, OutcomeForbidden
+	}
+	if device.Version > 0 && (subscription == "" || !device.holds(proof)) {
+		return LocateRecord{}, OutcomeForbidden
+	}
+	record.Protected = device.Version > 0
 	return record, OutcomeProceed
 }
 

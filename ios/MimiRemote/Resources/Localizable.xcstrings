@@ -1115,13 +1115,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn complete"
+            "value": "Turn complete. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮已完成"
+            "value": "本轮已完成，点按查看"
           }
         }
       }
@@ -1148,13 +1148,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn failed"
+            "value": "Turn failed. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮执行失败"
+            "value": "本轮执行失败，点按查看"
           }
         }
       }
@@ -1181,13 +1181,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn stopped"
+            "value": "Turn stopped. Tap to view."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本轮已停止"
+            "value": "本轮已停止，点按查看"
           }
         }
       }
@@ -1205,6 +1205,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "本轮已停止"
+          }
+        }
+      }
+    },
+    "push.message.body.no_title_or_source": {
+      "comment": "No cached conversation or computer name. %@ is the runtime display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The %@ task has ended. Tap to view."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 的任务已结束，点按查看"
           }
         }
       }
@@ -32023,19 +32040,99 @@
         }
       }
     },
+    "ui.push_missing_proof": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The notification credential is missing. Registration will resume after the previous one expires."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机缺少通知凭据，原登记到期后将自动重新登记。"
+          }
+        }
+      }
+    },
+    "ui.push_partial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some computers can’t send notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分电脑暂时无法提醒"
+          }
+        }
+      }
+    },
+    "ui.push_online_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex can only send notifications while connected. Enable background monitoring on this computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 仅在连接时提醒。可在这台电脑上开启后台观察。"
+          }
+        }
+      }
+    },
+    "ui.push_reconnect_source": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to this computer to restore notifications."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接这台电脑后即可恢复提醒。"
+          }
+        }
+      }
+    },
+    "ui.push_source_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check this computer’s pairing before resuming notifications."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请核对这台电脑的配对信息后再恢复通知。"
+          }
+        }
+      }
+    },
     "ui.push_lock_screen_approval_summary": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One notification when a turn completes, fails, or stops. Only failures play a sound. Questions and approvals stay in the conversation. Scheduled reminders are separate."
+            "value": "Get one notification when a turn completes, fails, or stops on any paired computer. Only failures play a sound. Questions and approvals stay in the conversation. Scheduled reminders are separate."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "每轮完成、失败或停止时只提醒一次，仅失败时有提示音。审批和提问留在会话里，手动设置的定时提醒不受影响。"
+            "value": "已配对电脑上的会话每轮完成、失败或停止时提醒一次，只有失败时有提示音。审批和提问留在会话里，手动设置的定时提醒不受影响。"
           }
         }
       }

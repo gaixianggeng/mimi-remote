@@ -115,8 +115,8 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
 	let approvalInbox = LockScreenApprovalInbox()
 	var handleApprovalAction: ((LockScreenApprovalDelivery) async -> Void)?
     private var approvalInboxObservation: AnyCancellable?
-    private var visibleSessionRoutesByScene: [UUID: SessionNotificationRoute] = [:]
-    private var visibleMessageTagsByScene: [UUID: (profile: String, session: String)] = [:]
+    private var visibleSessionRoutesByScene: [UUID: VisibleSessionNotificationRoute] = [:]
+    private var visibleMessageTargetsByScene: [UUID: Set<ForegroundSessionNotice.Target>] = [:]
     /// 此刻处于前台、挂着工作台的 Scene，以及“现在能否让用户看到轻提示”的判断。
     /// 没有任何一个能显示时（还没进入工作台；控制中心、通知中心盖住 App 使 Scene 变为
     /// inactive；工作台上正盖着 sheet 等模态页面）回复类通知仍交给系统横幅，不能静默丢掉。
@@ -162,20 +162,15 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
 
     /// 每个 Scene 独立登记当前真正可见的会话；任一窗口正在展示目标会话时，
     /// 对应运行态通知都不应再用横幅和声音重复打断用户。
-    func setVisibleSessionRoute(_ route: SessionNotificationRoute?, for sceneID: UUID, installationID: String? = nil) {
-        if let route, let installationID {
-            visibleMessageTagsByScene[sceneID] = (
-                LockScreenApprovalRouting.profileTag(installationID: installationID),
-                LockScreenApprovalRouting.messageSessionTag(threadID: route.sessionID)
-            )
-        } else {
-            visibleMessageTagsByScene.removeValue(forKey: sceneID)
-        }
-        if let route {
-            visibleSessionRoutesByScene[sceneID] = route
-        } else {
-            visibleSessionRoutesByScene.removeValue(forKey: sceneID)
-        }
+    func setVisibleSessionRoute(
+        _ route: SessionNotificationRoute?,
+        for sceneID: UUID,
+        installationID: String? = nil,
+        resumeID: String? = nil
+    ) {
+        let visible = route.map { VisibleSessionNotificationRoute(route: $0, installationID: installationID, resumeID: resumeID) }
+        visibleSessionRoutesByScene[sceneID] = visible
+        visibleMessageTargetsByScene[sceneID] = visible?.messageTargets
         // 用户自己打开了提示对应的会话，轻提示已经没有意义。
         if let notice = foregroundNotice, isTargetVisible(notice.target) {
             foregroundNotice = nil
@@ -227,7 +222,11 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
             }
             return replyPresentation(
                 tone: tone,
-                target: .message(profileTag: message.profileID, sessionTag: message.sessionTag)
+                target: .message(
+                    profileTag: message.profileID,
+                    runtime: message.runtime.rawValue,
+                    sessionTag: message.sessionTag
+                )
             )
         }
         guard isRuntimeNotification, let route = SessionNotificationRoute(userInfo: userInfo) else {
@@ -330,11 +329,9 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
     private func isTargetVisible(_ target: ForegroundSessionNotice.Target) -> Bool {
         switch target {
         case .route(let route):
-            return visibleSessionRoutesByScene.values.contains(route)
-        case .message(let profileTag, let sessionTag):
-            return visibleMessageTagsByScene.values.contains {
-                $0.profile == profileTag && $0.session == sessionTag
-            }
+            return visibleSessionRoutesByScene.values.contains { $0.matches(route) }
+        case .message:
+            return visibleMessageTargetsByScene.values.contains { $0.contains(target) }
         }
     }
 
@@ -527,6 +524,7 @@ struct MimiRemoteApp: App {
         _notificationResponseAdapter = StateObject(wrappedValue: notificationResponseAdapter)
         _hostStatusStore = StateObject(wrappedValue: HostStatusStore())
 		let lockScreenApprovalStore = LockScreenApprovalStore()
+        sessionStore.pushRegistrationStore = lockScreenApprovalStore
 		_lockScreenApprovalStore = StateObject(wrappedValue: lockScreenApprovalStore)
 		// 会话标题缓存只在锁屏提醒开启时维护；写入防抖并在后台队列完成。
 		let notificationTitleCacheWriter = NotificationTitleCacheWriter()
@@ -588,24 +586,10 @@ struct MimiRemoteApp: App {
         )
         _sessionStore = StateObject(wrappedValue: sessionStore)
         // 桥接必须在 delegate 可能回调之前装好，否则冷启动拿到的 Token 会被丢弃。
-		PushDeviceTokenBridge.onToken = { [weak appStore, weak lockScreenApprovalStore] token in
-			guard let appStore, let lockScreenApprovalStore,
-				  lockScreenApprovalStore.handleDeviceToken(token),
-				  let profileID = lockScreenApprovalStore.registeredProfileID else { return }
-			Task { @MainActor in
-				guard let client = try? await LockScreenApprovalRouting.client(
-					profileID: profileID,
-					appStore: appStore
-				) else {
-					lockScreenApprovalStore.markRegistrationFailed()
-					return
-				}
-				await lockScreenApprovalStore.refreshRegistrationAfterDeviceTokenChange(
-					client: client,
-					profileID: profileID
-				)
-			}
-		}
+		PushDeviceTokenBridge.onToken = { [weak lockScreenApprovalStore] token in
+            // 只标记变化，等工作台首屏完成后再逐来源对账，冷启动不抢网络。
+            lockScreenApprovalStore?.handleDeviceToken(token)
+        }
         PushDeviceTokenBridge.onFailure = { [weak lockScreenApprovalStore] error in
             lockScreenApprovalStore?.handleDeviceTokenFailure(error)
         }

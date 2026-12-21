@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UserNotifications
@@ -61,6 +62,7 @@ final class LockScreenApprovalStore: ObservableObject {
 
 	private enum Key {
         static let enabled = "lockScreenApproval.enabled"
+        static let pendingLegacyRemoval = "messageNotifications.pendingLegacyRemoval"
         static let deviceID = "lockScreenApproval.deviceID"
         static let installation = "lockScreenApproval.installation"
         static let consentedHost = "lockScreenApproval.consentedHost"
@@ -73,6 +75,10 @@ final class LockScreenApprovalStore: ObservableObject {
     }
 
 	private struct HostSupport {
+        let registrationV2: Bool
+        let tag: String?
+        let needsReissue: Bool
+        let observationLimited: Bool
 		let enabled: Bool
 		let providerBaseURL: String?
 		let providerHost: String?
@@ -94,6 +100,17 @@ final class LockScreenApprovalStore: ObservableObject {
 		let resetCopiedBinding: Bool
 	}
 
+    @Published private(set) var notificationProfileIDs = Set<String>()
+    @Published private(set) var sourceWarnings = [String: String]()
+    @Published private(set) var tokenRevision = 0
+    /// v2 来源成功写入远端登记后发送 profileID，供实时活动协调器及时补检该来源的远端票据。
+    let sourceRegistrationDidWrite = PassthroughSubject<String, Never>()
+    private var sources: PushSourceRegistry?
+    private var preferenceGeneration = 0
+    private var checked = [String: Date]()
+    private var lastAuthorization: UNAuthorizationStatus?
+    private var forgotten = Set<String>()
+
     @Published private(set) var status: Status = .off
 	@Published private(set) var notificationsEnabled: Bool
 	@Published private var hostSupportByProfileID: [String: HostSupport] = [:]
@@ -111,7 +128,8 @@ final class LockScreenApprovalStore: ObservableObject {
 	private let providerClientFactory: ProviderClientFactory
 	private let requestAuthorization: NotificationAuthorizationRequest
 	private let permissionUndetermined: () async -> Bool
-	private let identity: PushInstallationIdentity?
+	private let identityStore: PushInstallationIdentityStore
+    private var identity: PushInstallationIdentity?
 	private var deviceTokenContinuations: [CheckedContinuation<String, Error>] = []
 	private var cachedDeviceToken: String?
 	// MainActor 会在 await 期间重入。注册、Profile 切换和关闭必须经过同一条队列，
@@ -125,7 +143,7 @@ final class LockScreenApprovalStore: ObservableObject {
         ticketStore: PushTicketStore = PushTicketStore(),
 		identityStore: PushInstallationIdentityStore = PushInstallationIdentityStore(),
         environment: PushEnvironment = .current(),
-		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCache.clear() },
+		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCacheWriter.clear() },
 		providerClientFactory: @escaping ProviderClientFactory = { PushProviderClient(baseURL: $0) },
 		permissionUndetermined: (() async -> Bool)? = nil,
 		requestAuthorization: NotificationAuthorizationRequest? = nil
@@ -144,6 +162,12 @@ final class LockScreenApprovalStore: ObservableObject {
 		self.requestAuthorization = requestAuthorization ?? {
 			try await NotificationAuthorizationController.shared.authorize(requestIfNeeded: false)
 		}
+        self.identityStore = identityStore
+        restoreIdentityIfNeeded()
+    }
+
+    private func restoreIdentityIfNeeded() {
+        guard identity == nil else { return }
 		do {
 			let resolution = try Self.resolveIdentity(
 				defaults: defaults,
@@ -164,6 +188,11 @@ final class LockScreenApprovalStore: ObservableObject {
 			identity = nil
 			status = .failed(message: L10n.text("ui.push_approval_result_unknown"))
 		}
+        if let identity {
+            sources = PushSourceRegistry(defaults: defaults, tickets: ticketStore,
+                                         identity: identity, provider: providerClientFactory)
+            publishSources()
+        }
         if identity != nil,
 		   isEnabled,
 		   let expiry = defaults.object(forKey: Key.ticketExpiresAt) as? Date,
@@ -172,26 +201,41 @@ final class LockScreenApprovalStore: ObservableObject {
         }
     }
 
-    var isEnabled: Bool { defaults.bool(forKey: Key.enabled) }
+    private var pendingLegacyRemoval: String? {
+        guard let id = registeredProfileID, defaults.string(forKey: Key.pendingLegacyRemoval) == id else { return nil }
+        return id
+    }
+
+    var isEnabled: Bool {
+        (defaults.bool(forKey: Key.enabled) && pendingLegacyRemoval == nil) || !(sources?.enabled.isEmpty ?? true)
+    }
 
     func isEnabled(for profileID: String?) -> Bool {
-        guard isEnabled, let profileID else { return false }
-		guard registeredProfileID == profileID else { return false }
+        guard isEnabled, let profileID, profileID != pendingLegacyRemoval else { return false }
+		if sources?.enabled.contains(profileID) == true { return notificationsEnabled }
+        guard registeredProfileID == profileID else { return false }
 		guard hostSupport(for: profileID) != nil else { return true }
 		return registeredProviderMatchesCurrentProvider(for: profileID)
     }
 
 	/// 同意绑定规范化后的完整 Provider URL。即使 host 相同，端口或路径改变也要重来。
 	func hasConsented(for profileID: String?) -> Bool {
-		guard let providerURL = hostSupport(for: profileID)?.providerBaseURL else { return false }
+		guard let profileID, let providerURL = hostSupport(for: profileID)?.providerBaseURL else { return false }
 		return providerIsOfficial(for: profileID)
-			|| defaults.string(forKey: Key.consentedProviderURL) == providerURL
+			|| defaults.string(forKey: consentKey(profileID)) == providerURL
+            || (registeredProfileID == profileID && defaults.string(forKey: Key.consentedProviderURL) == providerURL)
 	}
 
 	/// 不等待网络就保存用户意愿，本地通知和并发注册均读取同一个选择。
 	func setNotificationsEnabled(_ enabled: Bool) {
-		defaults.set(enabled, forKey: MessageNotificationPreferences.key)
+		if notificationsEnabled != enabled { preferenceGeneration &+= 1 }
+        defaults.set(enabled, forKey: MessageNotificationPreferences.key)
 		notificationsEnabled = enabled
+        if !enabled {
+            for id in sources?.index.keys.map({ $0 }) ?? [] { sources?.markRemoving(id) }
+            sourceWarnings.removeAll()
+        }
+        publishSources()
 		if !enabled {
 			clearNotificationTitleCache()
 			// 本地待发通知立即开始清理；回调重新读取偏好，避免清理后来重新开启的通知。
@@ -205,11 +249,13 @@ final class LockScreenApprovalStore: ObservableObject {
 		}
 	}
 
-	var hasPendingDisable: Bool { !notificationsEnabled && registeredProfileID != nil }
+	var hasPendingDisable: Bool { !notificationsEnabled && (registeredProfileID != nil || sources?.index.isEmpty == false) }
 
 	var notificationStatusDescription: String {
-		if hasPendingDisable { return L10n.text("ui.push_disable_incomplete") }
+		if hasPendingDisable || pendingLegacyRemoval != nil { return L10n.text("ui.push_disable_incomplete") }
 		guard notificationsEnabled else { return L10n.text("ui.push_status_off") }
+        if !sourceWarnings.isEmpty && !notificationProfileIDs.isEmpty { return L10n.text("ui.push_partial") }
+        if !notificationProfileIDs.isEmpty, status == .off { return L10n.text("ui.push_status_on") }
 		switch status {
 		case .active: return L10n.text("ui.push_status_on")
 		case .permissionRequired: return L10n.text("ui.push_permission_required")
@@ -223,41 +269,70 @@ final class LockScreenApprovalStore: ObservableObject {
 		}
 	}
 
-	/// 前台的首次连接和恢复共用此入口；已有绑定永远不会随当前电脑自动转移。
-	func synchronize(client: AgentAPIClient, profileID: String) async {
-		await withBindingOperation {
+    /// 只有经认证的来源才可加入多机登记。旧主机维持原有的单来源兼容模式。
+    func synchronize(client: AgentAPIClient, profileID: String, expectedTag: String? = nil,
+                     secondary: Bool = false) async {
+        await withBindingOperation {
+            guard !forgotten.contains(profileID), profileID != pendingLegacyRemoval, !Task.isCancelled else { return }
+            restoreIdentityIfNeeded()
+            guard identity != nil else { return }
+            let previousStatus = status
+            defer {
+                publishSources()
+                if secondary { status = previousStatus }
+            }
 			if !notificationsEnabled {
 				await clearOffStateArtifacts()
 				await performDisable(client: client, profileID: profileID, previousHostUnavailable: false)
 				return
 			}
-			guard registeredProfileID == nil || registeredProfileID == profileID else { return }
-			await refreshHostSupport(client: client, profileID: profileID)
-			guard notificationsEnabled else { return }
+            guard expectedTag != nil || registeredProfileID == nil || registeredProfileID == profileID else { return }
+            await refreshHostSupport(client: client, profileID: profileID)
+            guard notificationsEnabled, !Task.isCancelled, !forgotten.contains(profileID) else { return }
+            guard let support = hostSupport(for: profileID) else {
+                sourceWarnings[profileID] = "ui.push_status_unavailable"
+                return
+            }
+            if let expectedTag, support.tag != expectedTag {
+                sourceWarnings[profileID] = "ui.push_source_changed"
+                markRegistrationFailed()
+                return
+            }
+            if !support.registrationV2 && (sources?.index[profileID] != nil ||
+                (registeredProfileID != profileID && (secondary || registeredProfileID != nil || sources?.index.isEmpty == false))) {
+                status = .hostUpdateRequired
+                sourceWarnings[profileID] = "ui.push_update_host"
+                return
+            }
+            checked[profileID] = Date()
+            sourceWarnings[profileID] = nil
 			if hostSupport(for: profileID)?.needsHostUpdate == true {
 				// 仅暂停旧电脑的投递。保留绑定归属，避免切换工作台时自动换绑。
-				if registeredProfileID == profileID, isEnabled {
+				if registeredProfileID == profileID, defaults.bool(forKey: Key.enabled) {
 					guard let identity else { markRegistrationFailed(); return }
 					do {
 						try await client.unregisterPushDevice(deviceID: identity.deviceID)
 						defaults.set(false, forKey: Key.enabled)
 						defaults.set(true, forKey: Key.registrationNeedsRepair)
-						await clearOffStateArtifacts()
+                        if sources?.enabled.isEmpty != false { await clearOffStateArtifacts() }
 					} catch {
 						markRegistrationFailed()
 						return
 					}
 				}
-				status = .hostUpdateRequired
-				return
+                sourceWarnings[profileID] = "ui.push_update_host"
+                status = .hostUpdateRequired
+                return
 			}
 			guard hostSupportsPush(for: profileID) else {
-				status = .unavailableOnHost
-				return
+                sourceWarnings[profileID] = "ui.push_status_unavailable_on_host"
+                status = .unavailableOnHost
+                return
 			}
 			guard hasConsented(for: profileID) else {
-				status = .failed(message: L10n.text("ui.push_consent_required"))
-				return
+                sourceWarnings[profileID] = "ui.push_consent_required"
+                status = .failed(message: L10n.text("ui.push_consent_required"))
+                return
 			}
 			if await permissionUndetermined() {
 				status = .permissionRequired
@@ -273,8 +348,14 @@ final class LockScreenApprovalStore: ObservableObject {
 				return
 			}
 			guard notificationsEnabled else { return }
-			if isEnabled,
-			   !defaults.bool(forKey: Key.registrationNeedsRepair),
+            if support.observationLimited { sourceWarnings[profileID] = "ui.push_online_only" }
+            if support.registrationV2 {
+                guard let expectedTag else { markRegistrationFailed(); return }
+                await synchronizeSource(client, id: profileID, tag: expectedTag)
+                return
+            }
+            if defaults.bool(forKey: Key.enabled), !support.needsReissue,
+               !defaults.bool(forKey: Key.registrationNeedsRepair),
 			   registeredProviderMatchesCurrentProvider(for: profileID),
 			   // 冷启动的 APNs 回调可能早于主机配置查询；不能用旧 Token 的有效期跳过补注册。
 			   cachedDeviceToken.map({ defaults.string(forKey: Key.deviceTokenFingerprint)
@@ -349,8 +430,14 @@ final class LockScreenApprovalStore: ObservableObject {
 			let providerBaseURL = Self.normalizedProviderURL(advertisedProviderURL)
 			let providerHost = providerBaseURL.flatMap { URL(string: $0)?.host }
 			let registeredDevice = response.devices?.first { $0.deviceID == deviceID }
-			let support = HostSupport(
-				enabled: response.enabled && response.providerConfigured && providerBaseURL != nil && response.supportsTerminalOnly == true,
+            let support = HostSupport(
+                registrationV2: response.supportsRegistrationV2 == true,
+                tag: response.profileID,
+                needsReissue: (response.devices != nil && registeredDevice == nil) ||
+                    registeredDevice?.needsRefresh == true ||
+                    (registeredDevice?.status == "paused" && registeredDevice?.reason == "invalid_ticket"),
+                observationLimited: response.codexObservation?.mode == "online_only",
+                enabled: response.enabled && response.providerConfigured && providerBaseURL != nil && response.supportsTerminalOnly == true,
 				providerBaseURL: providerBaseURL,
 				providerHost: providerHost,
 				providerIsOfficial: providerBaseURL == Self.normalizedProviderURL(
@@ -376,15 +463,7 @@ final class LockScreenApprovalStore: ObservableObject {
 				status = .active(expiresAt: expiry)
 			}
 		} catch {
-			hostSupportByProfileID[profileID] = HostSupport(
-				enabled: false,
-				providerBaseURL: nil,
-				providerHost: nil,
-				providerIsOfficial: false,
-				needsHostUpdate: false,
-				registeredDeviceTerminalOnly: nil,
-				registeredDeviceSupportsDeepSeekMessages: nil
-			)
+            hostSupportByProfileID.removeValue(forKey: profileID)
 			if !isEnabled || registeredProfileID == profileID {
 				status = .unavailableOnHost
 			}
@@ -395,8 +474,9 @@ final class LockScreenApprovalStore: ObservableObject {
 
 	/// 记录用户对当前完整 Provider URL 的同意。没有这一步不会注册任何东西。
 	func recordConsent(for profileID: String?) {
-		guard let providerURL = hostSupport(for: profileID)?.providerBaseURL else { return }
-		defaults.set(providerURL, forKey: Key.consentedProviderURL)
+        guard let profileID, let providerURL = hostSupport(for: profileID)?.providerBaseURL else { return }
+        defaults.set(providerURL, forKey: consentKey(profileID))
+        if profileID == registeredProfileID { defaults.set(providerURL, forKey: Key.consentedProviderURL) }
 		defaults.removeObject(forKey: Key.consentedHost)
 	}
 
@@ -472,7 +552,7 @@ final class LockScreenApprovalStore: ObservableObject {
 			status = .failed(message: L10n.text("ui.push_approval_result_unknown"))
 			return
 		}
-		let wasEnabled = isEnabled
+        let wasEnabled = defaults.bool(forKey: Key.enabled)
 		let previousProfileID = registeredProfileID
 		let previousTicket = ticketStore.load()
 		let previousProviderURL = registeredProviderURL
@@ -688,6 +768,11 @@ final class LockScreenApprovalStore: ObservableObject {
 	/// 只在 Provider 已经撤销旧 Ticket 之后调用。
 	private func clearStoredBinding() {
 		try? ticketStore.delete()
+        clearLegacyRegistration()
+    }
+
+    private func clearLegacyRegistration() {
+        defaults.removeObject(forKey: Key.pendingLegacyRemoval)
 		defaults.removeObject(forKey: Key.registrationNeedsRepair)
 		defaults.set(false, forKey: Key.enabled)
 		for key in [Key.ticketExpiresAt, Key.registeredProfileID, Key.registeredProviderURL, Key.deviceTokenFingerprint] {
@@ -778,11 +863,7 @@ final class LockScreenApprovalStore: ObservableObject {
 			status = .failed(message: error.localizedDescription)
 			return
 		}
-		defaults.set(false, forKey: Key.enabled)
-		defaults.removeObject(forKey: Key.registrationNeedsRepair)
-		for key in [Key.ticketExpiresAt, Key.registeredProfileID, Key.registeredProviderURL, Key.deviceTokenFingerprint] {
-			defaults.removeObject(forKey: key)
-		}
+        clearLegacyRegistration()
 		status = .off
 		await clearOffStateArtifacts()
 	}
@@ -860,7 +941,8 @@ final class LockScreenApprovalStore: ObservableObject {
 		let fingerprint = Self.deviceTokenFingerprint(hex)
 		let shouldRefresh = notificationsEnabled && isEnabled &&
 			defaults.string(forKey: Key.deviceTokenFingerprint) != fingerprint
-		cachedDeviceToken = hex
+        if cachedDeviceToken != hex && deviceTokenContinuations.isEmpty { tokenRevision &+= 1 }
+        cachedDeviceToken = hex
         let waiting = deviceTokenContinuations
         deviceTokenContinuations = []
 		for continuation in waiting {
@@ -1029,7 +1111,8 @@ final class LockScreenApprovalStore: ObservableObject {
                 expired += 1
                 continue
             }
-            guard let client, let sourceProfileTag else { continue }
+            // 已送达的结果只按过期时间回收。定位在用户点按时凭原来源校验。
+            guard !payload.event.isMessage, let client, let sourceProfileTag else { continue }
             // 其他 Mac 的通知不能拿当前 Mac 的“找不到”结果来删除。
             guard payload.profileID == sourceProfileTag else {
                 otherMac += 1
@@ -1077,6 +1160,11 @@ final class LockScreenApprovalStore: ObservableObject {
         #if canImport(UIKit)
         UIApplication.shared.registerForRemoteNotifications()
         #endif
+        let timeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.handleDeviceTokenFailure(URLError(.timedOut))
+        }
+        defer { timeout.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             deviceTokenContinuations.append(continuation)
         }
@@ -1219,6 +1307,7 @@ final class LockScreenApprovalStore: ObservableObject {
 			Key.registeredProviderURL,
 			Key.deviceTokenFingerprint,
 			Key.consentedHost,
+            Key.pendingLegacyRemoval,
 			Key.consentedProviderURL,
 		] {
 			defaults.removeObject(forKey: key)
@@ -1300,5 +1389,293 @@ final class LockScreenApprovalStore: ObservableObject {
         default:
             return L10n.text("ui.push_approval_result_unknown")
         }
+    }
+}
+
+// MARK: - 按已配对电脑维护会话通知
+
+extension LockScreenApprovalStore {
+    private func consentKey(_ id: String) -> String {
+        "messageNotifications.consent." + id
+    }
+
+    private func publishSources() {
+        var ids = sources?.enabled ?? []
+        if let legacy = registeredProfileID, defaults.bool(forKey: Key.enabled) { ids.insert(legacy) }
+        if let pendingLegacyRemoval { ids.remove(pendingLegacyRemoval) }
+        ids.subtract(forgotten)
+        if !notificationsEnabled { ids.removeAll() }
+        if notificationProfileIDs != ids { notificationProfileIDs = ids }
+    }
+
+    func reportedProvider(for id: String) -> String? {
+        hostSupport(for: id)?.providerBaseURL
+    }
+
+    struct LiveActivitySourceBinding: Equatable {
+        let profileID: String
+        let providerURL: String
+        let deviceID: String
+        let installationID: String
+        let isMultiSource: Bool
+    }
+
+    var liveActivityCandidateProfileIDs: [String] {
+        guard notificationsEnabled, identity != nil else { return [] }
+        var ids = sources?.enabled ?? []
+        if let legacy = registeredProfileID,
+           defaults.bool(forKey: Key.enabled),
+           legacy != pendingLegacyRemoval {
+            ids.insert(legacy)
+        }
+        ids.subtract(forgotten)
+        return ids.sorted()
+    }
+
+    /// 优先解析已迁入或新建的 v2 来源登记，再回退旧单机登记，避免清理旧键后丢失实时活动绑定。
+    func liveActivityBinding(for profileID: String) -> LiveActivitySourceBinding? {
+        guard notificationsEnabled,
+              !forgotten.contains(profileID),
+              profileID != pendingLegacyRemoval,
+              let identity,
+              !identity.installationID.isEmpty else {
+            return nil
+        }
+        if let source = sources?.binding(for: profileID) {
+            return LiveActivitySourceBinding(
+                profileID: source.profileID,
+                providerURL: source.providerURL,
+                deviceID: source.deviceID,
+                installationID: identity.installationID,
+                isMultiSource: true
+            )
+        }
+        guard defaults.bool(forKey: Key.enabled),
+              registeredProfileID == profileID,
+              let providerURL = registeredProviderURL,
+              !identity.deviceID.isEmpty else {
+            return nil
+        }
+        return LiveActivitySourceBinding(
+            profileID: profileID,
+            providerURL: providerURL,
+            deviceID: identity.deviceID,
+            installationID: identity.installationID,
+            isMultiSource: false
+        )
+    }
+
+    func liveActivityDeviceID(for profileID: String) -> String? {
+        if let deviceID = sources?.deviceID(for: profileID) {
+            return deviceID
+        }
+        guard let identity, !identity.deviceID.isEmpty else { return nil }
+        return identity.deviceID
+    }
+
+    func liveActivityDeviceSummary(
+        for profileID: String,
+        expectedTag: String?,
+        client: AgentAPIClient
+    ) async -> PushDeviceSummary? {
+        await sources?.fetchSummary(profileID, expectedTag: expectedTag, client: client)
+    }
+
+    private func synchronizeSource(_ client: AgentAPIClient, id: String, tag: String) async {
+        guard let sources, let url = reportedProvider(for: id), let identity else {
+            markRegistrationFailed()
+            return
+        }
+        let generation = preferenceGeneration
+        do {
+            var previous: PushSourceRegistry.Grant?
+            if registeredProfileID == id, let ticket = try ticketStore.loadRequired(),
+               let previousURL = registeredProviderURL,
+               let expiry = defaults.object(forKey: Key.ticketExpiresAt) as? Date {
+                previous = .init(ticket: ticket, expiry: expiry, provider: previousURL,
+                                 fingerprint: defaults.string(forKey: Key.deviceTokenFingerprint),
+                                 operation: "legacy")
+            }
+            registerNotificationInfrastructure()
+            let result = try await sources.sync(
+                id: id, tag: tag, url: url, client: client, environment: environment,
+                legacy: previous, fingerprint: cachedDeviceToken.map(Self.deviceTokenFingerprint),
+                token: { try await self.obtainDeviceToken() },
+                authorized: {
+                    self.notificationsEnabled && self.preferenceGeneration == generation &&
+                    !self.forgotten.contains(id) && self.providerIsAuthorized(url, for: id)
+                }
+            )
+            if registeredProfileID == id {
+                if defaults.string(forKey: Key.consentedProviderURL) == url {
+                    defaults.set(url, forKey: consentKey(id))
+                }
+                try ticketStore.delete()
+                clearLegacyRegistration()
+            }
+            status = .active(expiresAt: result.expiry)
+            if result.wrote {
+                sourceRegistrationDidWrite.send(id)
+            }
+        } catch {
+            if generation != preferenceGeneration {
+                sources.markRemoving(id)
+            } else if !Task.isCancelled {
+                sourceWarnings[id] = (error as? PushSourceRegistry.RegistrationError) == .missingProof
+                    ? "ui.push_missing_proof" : "ui.push_status_unavailable"
+                markRegistrationFailed()
+                NotificationRouteDiagnostics.record(stage: "registration", outcome: "pending")
+            }
+        }
+    }
+
+    /// 调用方已经经过冷启动和前台恢复门禁。先检查廉价索引，非当前电脑不启动业务连接。
+    func maintainSources(appStore: AppStore, force: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        restoreIdentityIfNeeded()
+        guard identity != nil else { return }
+        let profiles = appStore.connectionProfiles
+        let active = appStore.activeConnectionProfileID
+        if !notificationsEnabled {
+            if hasPendingDisable { await disableAll(appStore: appStore) }
+            return
+        }
+        guard !appStore.hasPendingKeychainRecovery else { return }
+        let auth = await center.notificationSettings().authorizationStatus
+        let authorizationChanged = lastAuthorization != auth
+        lastAuthorization = auth
+        let fingerprint = cachedDeviceToken.map(Self.deviceTokenFingerprint)
+        // 空列表也可能只是凭据恢复尚未提交，绝不根据列表缺项推断用户已删除配对。
+        var pending = Set((sources?.index ?? [:]).compactMap { $0.value.removing ? $0.key : nil })
+        if let pendingLegacyRemoval { pending.insert(pendingLegacyRemoval) }
+        for id in pending where !forgotten.contains(id) {
+            await forgetSource(id, client: nil)
+        }
+        let ordered = profiles.filter { $0.id == active } + profiles.filter { $0.id != active }
+        for profile in ordered {
+            guard !Task.isCancelled, notificationsEnabled, active == appStore.activeConnectionProfileID else { return }
+            let id = profile.id
+            guard !forgotten.contains(id), let installation = profile.installationID,
+                  !installation.isEmpty,
+                  appStore.connectionProfiles.contains(where: { $0.id == id && $0.installationID == installation })
+            else { continue }
+            let tag = NotificationSessionTag.profileTag(installationID: installation)
+            guard profiles.filter({ $0.installationID == installation }).count == 1,
+                  sources?.index[id].map({ $0.tag == tag }) != false else {
+                sourceWarnings[id] = "ui.push_source_changed"
+                continue
+            }
+            if id != active && profile.connectionRoute.usesTailcat {
+                if sources?.due(id, tokenFingerprint: fingerprint) != false {
+                    sourceWarnings[id] = "ui.push_reconnect_source"
+                }
+                continue
+            }
+            let last = checked[id] ?? .distantPast
+            let known = sources?.index[id] != nil
+            let due = known ? sources?.due(id, tokenFingerprint: fingerprint) == true :
+                Date().timeIntervalSince(last) >= 3600 ||
+                (id == registeredProfileID && (defaults.string(forKey: Key.deviceTokenFingerprint) != fingerprint ||
+                    (defaults.object(forKey: Key.ticketExpiresAt) as? Date ?? .distantPast).timeIntervalSinceNow < 7 * 86400))
+            let needsRepair = sourceWarnings[id] == "ui.push_status_unavailable" ||
+                sourceWarnings[id] == "ui.push_reconnect_source"
+            guard force || due || authorizationChanged || needsRepair else { continue }
+            do {
+                let client = try await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+                guard !Task.isCancelled, notificationsEnabled, active == appStore.activeConnectionProfileID else { return }
+                await synchronize(client: client, profileID: id, expectedTag: tag, secondary: id != active)
+            } catch {
+                if !Task.isCancelled { sourceWarnings[id] = "ui.push_status_unavailable" }
+            }
+        }
+    }
+
+    func disableAll(appStore: AppStore) async {
+        guard !notificationsEnabled else { return }
+        await withBindingOperation {
+            guard !notificationsEnabled else { return }
+            await clearOffStateArtifacts()
+            for id in sources?.index.keys.map({ $0 }) ?? [] {
+                let client = try? await LockScreenApprovalRouting.client(profileID: id, appStore: appStore)
+                try? await sources?.remove(id, client: client)
+            }
+            if let legacy = registeredProfileID {
+                let client = try? await LockScreenApprovalRouting.client(profileID: legacy, appStore: appStore)
+                await performDisable(client: client, profileID: legacy, previousHostUnavailable: client == nil)
+            }
+            publishSources()
+            if !notificationsEnabled {
+                status = hasPendingDisable ? .failed(message: L10n.text("ui.push_disable_incomplete")) : .off
+            }
+        }
+    }
+
+    /// 先冻结登记，只有配对删除提交成功才撤票。主机不可达时仍可独立撤销。
+    func prepareForRemoval(_ id: String) {
+        forgotten.insert(id)
+    }
+
+    func cancelRemoval(_ id: String) {
+        forgotten.remove(id)
+        publishSources()
+    }
+
+    func forgetSource(_ id: String, client: AgentAPIClient?) async {
+        // 只在配对删除已提交后记录撤销意图。即使此时断网或进程退出，也能按原服务重试。
+        if registeredProfileID == id { defaults.set(id, forKey: Key.pendingLegacyRemoval) }
+        sources?.markRemoving(id)
+        forgotten.insert(id)
+        publishSources()
+        // 排队期间被取消时操作体不会执行。释放临时冻结，保留持久的撤销标记供下次重试。
+        defer {
+            defaults.removeObject(forKey: consentKey(id))
+            hostSupportByProfileID[id] = nil
+            checked[id] = nil
+            forgotten.remove(id)
+            publishSources()
+        }
+        await withBindingOperation {
+            do {
+                if sources?.index[id] != nil { try await sources?.remove(id, client: client) }
+                if registeredProfileID == id {
+                    if let client { try? await client.unregisterPushDevice(deviceID: deviceID) }
+                    if let value = try ticketStore.loadRequired() {
+                        guard let url = registeredProviderURL else { throw AgentAPIError.invalidResponse }
+                        try await providerClientFactory(url).revokeTicket(value)
+                    }
+                    try ticketStore.delete()
+                    clearLegacyRegistration()
+                }
+                sourceWarnings[id] = nil
+            } catch {
+                sourceWarnings[id] = "ui.push_disable_incomplete"
+            }
+        }
+    }
+
+    func verifiedRouteTicket(
+        _ notification: LockScreenApprovalNotification, id: String, client: AgentAPIClient
+    ) async throws -> String? {
+        guard let sources, sources.index[id] != nil else { return try ticketForRoute(notification, id: id) }
+        guard try await client.pushStatus(timeout: 5).profileID == notification.profileID else {
+            throw LockScreenApprovalRoutingError.sourceProfileUnavailable
+        }
+        _ = try ticketForRoute(notification, id: id)
+        return try await sources.resolvedProof(id, client: client)
+    }
+
+    func isMultiSource(_ id: String) -> Bool { sources?.index[id] != nil }
+
+    func ticketForRoute(_ notification: LockScreenApprovalNotification, id: String) throws -> String? {
+        guard notificationsEnabled, !forgotten.contains(id), id != pendingLegacyRemoval, !notification.isExpired(at: Date()) else {
+            throw LockScreenApprovalRoutingError.sourceProfileUnavailable
+        }
+        if let sources, sources.index[id] != nil {
+            return try sources.routeTicket(id, tag: notification.profileID, deviceID: notification.deviceID)
+        }
+        guard id == registeredProfileID, deviceID == notification.deviceID, isEnabled else {
+            throw LockScreenApprovalRoutingError.sourceCredentialUnavailable
+        }
+        return nil
     }
 }
