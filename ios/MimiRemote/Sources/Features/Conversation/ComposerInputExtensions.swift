@@ -441,6 +441,18 @@ enum PhoneComposerPresentation {
             && draft.draft.isEmpty && draft.attachments.isEmpty && !draft.voiceDraftNeedsReview
     }
 
+    /// 仅在需要用户立即知晓只读原因、接管入口或目标异常时撑开单行输入卡；
+    /// 非阻断的额度接近上限提示改在展开输入时通过状态托盘展示，避免单一运行时
+    /// 额度偏高时让所有空闲会话都呈展开态。
+    static func needsAttention(
+        hasSessionControlNotice: Bool,
+        hasOwnershipNotice: Bool,
+        hasWarningGoal: Bool,
+        hasGoalError: Bool
+    ) -> Bool {
+        hasSessionControlNotice || hasOwnershipNotice || hasWarningGoal || hasGoalError
+    }
+
     /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
     static func trailingAction(
         canSubmitDraft: Bool,
@@ -1269,6 +1281,7 @@ extension ComposerView {
     }
 
     var permissionTitle: String {
+        let baseTitle: String
         switch ComposerPermissionMenuLabel.resolve(
             preservesThreadSettings: composerState.turnOptions.preservesThreadPermissionSettings,
             selectedMode: composerState.permissionMode,
@@ -1276,14 +1289,23 @@ extension ComposerView {
             activeProfileID: activePermissionProfile?.id
         ) {
         case .inherited:
-            return L10n.text("ui.follow_the_current_thread_permissions")
+            baseTitle = L10n.text("ui.follow_the_current_thread_permissions")
         case .sessionProfile(let id):
-            return L10n.format("ui.session_permission_settings_value", id)
+            baseTitle = L10n.format("ui.session_permission_settings_value", permissionDisplayName(for: id))
         case .nextMode(let mode):
-            return L10n.format("ui.next_turn_permission_value", mode.title)
+            baseTitle = L10n.format("ui.next_turn_permission_value", mode.title)
         case .nextProfile(let id):
-            return L10n.format("ui.next_turn_permission_value", permissionDisplayName(for: id))
+            baseTitle = L10n.format("ui.next_turn_permission_value", permissionDisplayName(for: id))
         }
+        if !composerState.turnOptions.preservesThreadPermissionSettings,
+           let activeProfileID = activePermissionProfile?.id {
+            let activeSummary = L10n.format(
+                "ui.session_permission_settings_value",
+                permissionDisplayName(for: activeProfileID)
+            )
+            return "\(activeSummary) · \(baseTitle)"
+        }
+        return baseTitle
     }
 
     var permissionTint: Color {
@@ -1301,7 +1323,7 @@ extension ComposerView {
             : themeStore.tokens(for: colorScheme).accent
     }
 
-    private func permissionTint(for mode: ComposerPermissionMode) -> Color {
+    func permissionTint(for mode: ComposerPermissionMode) -> Color {
         switch mode {
         case .requestApproval:
             return themeStore.tokens(for: colorScheme).accent

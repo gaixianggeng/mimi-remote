@@ -108,12 +108,18 @@ extension ComposerView {
         return AnyView(
             HStack(spacing: 2) {
                 contextWindowControlBox()
+                narrowPermissionControlBox()
                 CompactComposerToolControlsShell(
                     optionsControl: optionsControlBox(),
                     microphoneControl: includesMicrophone ? microphoneControlBox() : nil
                 )
             }
         )
+    }
+
+    @inline(never)
+    func narrowPermissionControlBox() -> AnyView {
+        AnyView(narrowPermissionToolbarControl)
     }
 
     @inline(never)

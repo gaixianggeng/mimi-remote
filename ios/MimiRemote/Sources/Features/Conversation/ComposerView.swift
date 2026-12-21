@@ -1445,8 +1445,11 @@ struct ComposerView: View {
                 .accessibilityIdentifier("composer.mode.goal")
             }
 
-            // 窄档没有上下文行，权限按「怎么跑」的语义收进这里（#835 D3）。
-            if usesNarrowComposerLayout && composerTurnSettingsPolicy.allowsTurnSettingsEditing {
+            // 窄档没有上下文行，权限按「怎么跑」的语义收进这里（#835 D3）；
+            // iPhone 标准宽度展开栏已直接外露权限图标，不再重复放进二级菜单。
+            if usesNarrowComposerLayout,
+               composerTurnSettingsPolicy.allowsTurnSettingsEditing,
+               !showsInlineNarrowPermissionControl {
                 Divider()
                 makePermissionMenu(presentsAsSubmenu: true)
             }
@@ -1867,7 +1870,10 @@ struct ComposerView: View {
         makePermissionMenu(presentsAsSubmenu: false)
     }
 
-    func makePermissionMenu(presentsAsSubmenu: Bool) -> ComposerPermissionMenu {
+    func makePermissionMenu(
+        presentsAsSubmenu: Bool,
+        iconOnlyToolbar: Bool = false
+    ) -> ComposerPermissionMenu {
         ComposerPermissionMenu(
             permissionModes: availablePermissionModes,
             permissionProfiles: availablePermissionProfiles,
@@ -1877,9 +1883,11 @@ struct ComposerView: View {
             preservesThreadPermissionSettings: composerState.turnOptions.preservesThreadPermissionSettings,
             permissionAccessibilityValue: permissionTitle,
             tint: permissionTint,
+            activePermissionTint: activePermissionTint,
             reduceMotion: reduceMotion,
             usesPhoneStyle: usesNarrowComposerLayout,
             presentsAsSubmenu: presentsAsSubmenu,
+            iconOnlyToolbar: iconOnlyToolbar,
             onSelectMode: { setPermissionMode($0) },
             onSelectProfile: { setPermissionProfile($0) }
         )

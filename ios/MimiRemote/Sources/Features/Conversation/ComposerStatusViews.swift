@@ -1475,13 +1475,14 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
 }
 
 extension ComposerView {
-    /// 空草稿也要看得见只读原因、接管入口和需要处理的警告。
+    /// 空草稿也要看得见只读原因、接管入口和目标异常；非阻断额度接近上限提示不强撑开单行输入卡。
     var phoneComposerNeedsAttention: Bool {
-        sessionStore.selectedSessionControlNotice != nil ||
-            sessionStore.selectedOwnershipNotice != nil ||
-            selectedComposerUsageNotice != nil ||
-            selectedVisibleThreadGoal?.status.sessionStatusTone == .warning ||
-            sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: sessionStore.selectedSessionControlNotice != nil,
+            hasOwnershipNotice: sessionStore.selectedOwnershipNotice != nil,
+            hasWarningGoal: selectedVisibleThreadGoal?.status.sessionStatusTone == .warning,
+            hasGoalError: sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        )
     }
 
     /// 语音准备、录音和转写期间，用状态色替换常态玻璃描边。

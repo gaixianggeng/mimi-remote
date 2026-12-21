@@ -260,9 +260,9 @@ extension CodexAppServerSessionRuntime {
                 return
             }
             let settings = params["threadSettings"]?.objectValue ?? [:]
-            if settings.keys.contains("activePermissionProfile") {
+            if CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: settings) {
                 emit(.permissionProfileUpdated(
-                    CodexAppServerActivePermissionProfile(value: settings["activePermissionProfile"]),
+                    CodexAppServerActivePermissionProfile.resolved(from: settings),
                     metadata(threadID: threadID, turnID: nil)
                 ))
             }

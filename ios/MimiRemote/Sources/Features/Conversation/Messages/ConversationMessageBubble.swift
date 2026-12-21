@@ -34,8 +34,8 @@ struct ConversationMessageContent: View {
                 userImageBubbleSurface
             } else if isAssistantDocument {
                 assistantDocumentSurface
-            } else if isPlainUserMessage {
-                plainUserBubbleSurface
+            } else if message.role == .user {
+                userBubbleSurface
             } else {
                 bubbleSurface
             }
@@ -87,70 +87,51 @@ struct ConversationMessageContent: View {
             )
     }
 
-    private var plainUserBubbleSurface: some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            renderContent
-                // 纯文本用户消息只把正文放进气泡；时间单独落在下方，避免正文右下角
-                // 被时间占位挤出不必要的空白。context menu 仍锚定真实气泡边界。
-                .foregroundStyle(foreground)
-                .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
-                .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
-                .background(background, in: shape)
-                .contentShape(.interaction, shape)
-                .contentShape(.contextMenuPreview, shape)
-                .messageContextMenu(
-                    for: message,
-                    retry: {
-                        retry(message)
-                    },
-                    stop: stop
-                )
-
-            if showsTimestamp {
-                MessageTimestampCaption(
-                    text: message.displayTimestampText,
-                    isFallback: message.isTimestampFallback,
-                    foreground: timestampForeground,
-                    details: message.timestampCaptionText
-                )
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// 异步提问的答复在投影层已映射为独立类型，正文只有答案。用“已回答”标识与普通
-    /// 用户请求区分，避免与紧随其后的引导消息看起来像两条独立请求。
-    private var questionReplySurface: some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .imageScale(.small)
-                    Text(L10n.text("ui.question_reply_label"))
-                }
-                .font(themeStore.uiFont(.caption, weight: .semibold))
-                .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
-                renderContent
-            }
+    private var userBubbleSurface: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return renderContent
+            // 所有用户消息的时间与投递状态统一放在 MessageRow 气泡外下方单行展示，
+            // 气泡本身只承载正文与附件卡片，避免结构化消息在气泡内额外挤出“发送于 xx:xx”。
             .foregroundStyle(foreground)
             .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
             .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
             .background(background, in: shape)
             .contentShape(.interaction, shape)
             .contentShape(.contextMenuPreview, shape)
-            .messageContextMenu(for: message)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("conversation.message.questionReply")
-
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: timestampForeground,
-                details: message.timestampCaptionText
+            .messageContextMenu(
+                for: message,
+                hasSelectableBody: !shouldRenderStructuredUserPayload || !structuredPayloadText.isEmpty,
+                retry: {
+                    retry(message)
+                },
+                stop: stop
             )
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 异步提问的答复在投影层已映射为独立类型，正文只有答案。用“已回答”标识与普通
+    /// 用户请求区分，避免与紧随其后的引导消息看起来像两条独立请求。
+    private var questionReplySurface: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .imageScale(.small)
+                Text(L10n.text("ui.question_reply_label"))
+            }
+            .font(themeStore.uiFont(.caption, weight: .semibold))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            renderContent
         }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+        .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
+        .background(background, in: shape)
+        .contentShape(.interaction, shape)
+        .contentShape(.contextMenuPreview, shape)
+        .messageContextMenu(for: message)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("conversation.message.questionReply")
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -200,7 +181,7 @@ struct ConversationMessageContent: View {
     private var contentWithTimestamp: some View {
         VStack(alignment: .trailing, spacing: 3) {
             renderContent
-            MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback, foreground: timestampForeground)
+            MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback)
         }
     }
 
@@ -283,15 +264,6 @@ struct ConversationMessageContent: View {
             userImageGallery(sources: sources, style: style, context: context)
 
             userPayloadAccessories(style: style)
-
-            if showsTimestamp {
-                MessageTimestampCaption(
-                    text: message.displayTimestampText,
-                    isFallback: message.isTimestampFallback,
-                    foreground: tokens.secondaryText,
-                    details: message.timestampCaptionText
-                )
-            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -451,13 +423,6 @@ struct ConversationMessageContent: View {
 
     private var isQuestionReply: Bool {
         message.role == .user && message.kind == .questionReply
-    }
-
-    private var isPlainUserMessage: Bool {
-        message.role == .user
-            && message.kind == .message
-            && !shouldRenderUserImages
-            && !shouldRenderStructuredUserPayload
     }
 
     private var shouldRenderMarkdownMessage: Bool {
@@ -747,14 +712,6 @@ struct ConversationMessageContent: View {
     private var foreground: Color {
         let tokens = themeStore.tokens(for: colorScheme)
         return message.role == .user ? userBubbleForeground : tokens.conversationPrimaryText
-    }
-
-    private var timestampForeground: Color? {
-        guard message.role == .user else {
-            return nil
-        }
-        return themeStore.tokens(for: colorScheme)
-            .userMessageTimestampForeground(isSending: message.sendStatus == .sending)
     }
 
     private var userBubbleForeground: Color {
