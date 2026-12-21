@@ -369,7 +369,7 @@ struct ManagedConnectionSubscriptionView: View {
         purchaseInProgress = true
         Task {
             defer { purchaseInProgress = false }
-            switch await entitlementStore.purchase(productID: product.id) {
+            switch await entitlementStore.purchase(productID: product.id, expected: product) {
             case .purchased:
                 guard entitlementStore.currentGrant?.entitlement.productID == product.id,
                       entitlementStore.hasActiveEntitlement else { return }

@@ -165,17 +165,67 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         XCTAssertEqual(request?.mobileTailcatPublicKey, "nodekey:mobile")
     }
 
+    func testChangingEntitlementClearsDevicesEvenWhenReplacementListFails() async {
+        let fixture = await makeFixture()
+        let oldDevices = [
+            ManagedConnectionDevice(id: "old-mac", deviceType: .mac, createdAt: now),
+            ManagedConnectionDevice(id: "old-phone", deviceType: .mobile, createdAt: now)
+        ]
+        await fixture.api.setDevices(oldDevices)
+        await fixture.store.refreshDevices()
+        XCTAssertEqual(fixture.store.macCount, 1)
+        XCTAssertEqual(fixture.store.mobileCount, 1)
+
+        await fixture.entitlementStore.refreshEntitlement()
+        await fixture.api.setListFailures([.invalidResponse])
+        await fixture.store.refreshDevices()
+        XCTAssertEqual(fixture.store.devices.count, 2)
+        XCTAssertNotNil(fixture.store.errorMessage)
+
+        await fixture.entitlementAPI.setGrant(replacementGrant)
+        await fixture.entitlementStore.refreshEntitlement()
+        XCTAssertNil(fixture.store.errorMessage)
+        XCTAssertTrue(fixture.store.devices.isEmpty)
+        await fixture.api.setListFailures([.invalidResponse])
+        await fixture.store.refreshDevices()
+        XCTAssertNotNil(fixture.store.errorMessage)
+        XCTAssertTrue(fixture.store.devices.isEmpty)
+        XCTAssertEqual(fixture.store.macCount, 0)
+        XCTAssertEqual(fixture.store.mobileCount, 0)
+    }
+
+    func testPreviousDeviceListCannotBlockOrOverwriteReplacementRefresh() async {
+        for lateFailure in [true, false] {
+            let fixture = await makeFixture()
+            await fixture.api.blockNextDeviceList()
+            let oldRequest = Task { await fixture.store.refreshDevices() }
+            await fixture.api.waitForBlockedDeviceList()
+
+            await fixture.entitlementAPI.setGrant(replacementGrant)
+            await fixture.entitlementStore.refreshEntitlement()
+            XCTAssertFalse(fixture.store.isRefreshing)
+            let newDevice = ManagedConnectionDevice(id: "new-phone", deviceType: .mobile, createdAt: now)
+            await fixture.api.setDevices([newDevice])
+            await fixture.store.refreshDevices()
+            XCTAssertEqual(fixture.store.devices, [newDevice])
+
+            await fixture.api.setDevices([])
+            if lateFailure { await fixture.api.setListFailures([.invalidResponse]) }
+            await fixture.api.releaseBlockedDeviceList()
+            await oldRequest.value
+            XCTAssertEqual(fixture.store.devices, [newDevice])
+            XCTAssertNil(fixture.store.errorMessage)
+            XCTAssertFalse(fixture.store.isRefreshing)
+        }
+    }
+
     func testChangingEntitlementDoesNotReuseOldPairingSession() async throws {
         let fixture = await makeFixture()
         _ = try await fixture.store.authorizeManagedPairing(
             macInstallationID: "20000000-0000-4000-8000-000000000001", macTailcatPublicKey: "nodekey:mac",
             pairingMacTailcatPublicKey: "nodekey:pair", mobileTailcatPublicKey: "nodekey:mobile"
         )
-        let newGrant = ManagedConnectionEntitlementGrant(
-            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.monthly,
-                status: .active, expiresAt: now.addingTimeInterval(3600)),
-            token: "new-token-that-is-long-enough", tokenExpiresAt: now.addingTimeInterval(600)
-        )
+        let newGrant = replacementGrant
         await fixture.entitlementAPI.setGrant(newGrant)
         await fixture.storeKit.setEvidence(.init(
             transactionID: 43, productID: ManagedConnectionProductID.monthly, signedTransaction: "fixture-second"
@@ -814,6 +864,14 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
             makeToken: { Self.token(byte: 4) }
         )
         return (store, api, identity, entitlementStore, storeKit, entitlementAPI)
+    }
+
+    private var replacementGrant: ManagedConnectionEntitlementGrant {
+        ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.monthly,
+                status: .active, expiresAt: now.addingTimeInterval(3600)),
+            token: "new-token-that-is-long-enough", tokenExpiresAt: now.addingTimeInterval(600)
+        )
     }
 
     private var grant: ManagedConnectionEntitlementGrant {

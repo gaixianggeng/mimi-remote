@@ -91,8 +91,20 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     private enum WaitingPurchase {
         case pending(productID: String)
         case sync(ManagedConnectionTransactionEvidence)
+
+        func matches(_ evidence: ManagedConnectionTransactionEvidence) -> Bool {
+            switch self {
+            case .pending(let productID):
+                // Apple 批准前还没有交易号。
+                productID == evidence.productID
+            case .sync(let pending):
+                pending.transactionID == evidence.transactionID && pending.productID == evidence.productID
+            }
+        }
     }
 
+    // 首次送验期间仍显示购买进度。被另一笔交易抢占时才需要显示重试入口。
+    private var verifyingPurchase: WaitingPurchase?
     @Published private var waitingPurchase: WaitingPurchase?
 
     var purchaseWait: PurchaseWait? {
@@ -313,6 +325,10 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     }
 
     private func resolveTransactionUpdate(_ evidence: ManagedConnectionTransactionEvidence) async {
+        if let verifyingPurchase, !verifyingPurchase.matches(evidence) {
+            waitingPurchase = verifyingPurchase
+        }
+        verifyingPurchase = nil
         restoreErrorMessage = nil
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
@@ -333,30 +349,30 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         previousStatus: Status,
         fromCurrentEntitlement: Bool = false
     ) async -> PurchaseResult {
-        let isRetry = purchaseWait == .sync && waitingProductID == evidence.productID
+        let matchesWait = waitingPurchase?.matches(evidence) == true
+        let isRetry = purchaseWait == .sync && matchesWait
         let shouldFinishOnRejection = !fromCurrentEntitlement || isRetry
         do {
             let grant = try await resolve(evidence)
             guard isLatest(generation) else { return .superseded }
+            verifyingPurchase = nil
             currentGrant = grant
             currentEvidence = evidence
             authoritativeGeneration = generation
-            if purchaseWait != .pending || waitingProductID == evidence.productID {
-                waitingPurchase = nil
-            }
+            if matchesWait { waitingPurchase = nil }
             status = .entitled(grant.entitlement)
             await storeKit.finish(transactionID: evidence.transactionID)
             return .purchased
         } catch {
             guard isLatest(generation) else { return .superseded }
+            verifyingPurchase = nil
             let terminal = isTerminalServerDecision(error)
             let unverified = (error as? ManagedConnectionEntitlementAPIError) == .rejected(code: "unverified_transaction")
             if terminal || unverified {
-                if purchaseWait != .pending || waitingProductID == evidence.productID {
-                    waitingPurchase = nil
-                }
-            } else if currentEvidence?.transactionID != evidence.transactionID ||
-                        currentEvidence?.productID != evidence.productID {
+                if matchesWait { waitingPurchase = nil }
+            } else if waitingPurchase == nil || matchesWait,
+                      currentEvidence?.transactionID != evidence.transactionID ||
+                      currentEvidence?.productID != evidence.productID {
                 // 已经签发过的交易续签失败不算新购。短期授权过期仍由 applyFailure 收回。
                 waitingPurchase = .sync(evidence)
             }
@@ -407,6 +423,8 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         status = .resolving
 
         for productID in ManagedConnectionProductID.all.reversed() {
+            // 等待同步的交易已经由 Apple 验证过，其他套餐的未验证结果不能阻断重试。
+            if case .sync(let pending) = waitingPurchase, pending.productID != productID { continue }
             let outcome = await storeKit.currentEntitlement(productID: productID)
             guard isLatest(generation) else { return }
             switch outcome {
@@ -422,9 +440,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                 return
             case .verified(let evidence):
                 // 刚换方案时 StoreKit 可能暂时只返回旧订阅，不能用它覆盖正在同步的新交易。
-                if case .sync(let pending) = waitingPurchase,
-                   pending.transactionID != evidence.transactionID,
-                   currentEvidence?.transactionID == evidence.transactionID {
+                if case .sync = waitingPurchase, waitingPurchase?.matches(evidence) == false {
                     continue
                 }
                 await resolveVerifiedTransaction(
@@ -655,13 +671,15 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
     }
 
     @discardableResult
-    func purchase(productID: String) async -> PurchaseResult {
+    func purchase(productID: String, expected offer: ManagedConnectionProduct? = nil) async -> PurchaseResult {
         guard activeTransactionOperations == 0, waitingPurchase == nil,
               usableCurrentGrant?.entitlement.productID != productID,
               ManagedConnectionProductID.all.contains(productID) else { return .superseded }
+        // 点击确认与异步任务启动之间可能已换区或刷新了试用资格。只允许送出确认时的报价。
+        guard products.first(where: { $0.id == productID }) == offer else { return .offerChanged }
         restoreErrorMessage = nil
         let generation = beginOperation()
-        let result = await performPurchase(productID: productID, generation: generation)
+        let result = await performPurchase(productID: productID, expected: offer, generation: generation)
         await refreshDeferredEntitlement()
         await refreshProducts()
         // 前台刷新也会递增代次。若仍在看同一类报价，提醒用户重新确认，绝不自动重购。
@@ -673,14 +691,15 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
         return result
     }
 
-    private func performPurchase(productID: String, generation: Int) async -> PurchaseResult {
+    private func performPurchase(
+        productID: String, expected offer: ManagedConnectionProduct?, generation: Int
+    ) async -> PurchaseResult {
         activeTransactionOperations += 1
         defer { activeTransactionOperations -= 1 }
         let previousGrant = usableCurrentGrant
         let previousStatus = status
         status = .resolving
         do {
-            let offer = products.first { $0.id == productID }
             let outcome = try await storeKit.purchase(productID: productID, expected: offer)
             guard isLatest(generation) else { return .superseded }
             switch outcome {
@@ -696,6 +715,7 @@ final class ManagedConnectionEntitlementStore: ObservableObject {
                 restore(previousGrant, otherwise: .failed(message))
                 return .failed(message)
             case .success(let evidence):
+                verifyingPurchase = .sync(evidence)
                 return await resolveVerifiedTransaction(
                     evidence, generation: generation, previousGrant: previousGrant, previousStatus: previousStatus
                 )

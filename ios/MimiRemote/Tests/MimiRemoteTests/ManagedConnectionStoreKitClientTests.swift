@@ -173,6 +173,33 @@ final class ManagedConnectionStoreKitClientTests: XCTestCase {
         }
     }
 
+    func testOnlyFreeTrialOfferIsPresentedAsTrial() {
+        XCTAssertTrue(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .freeTrial
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .payAsYouGo
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .payUpFront
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: false,
+                paymentMode: .freeTrial
+            )
+        )
+    }
+
     func testProductsRefreshTrialEligibilityAfterPurchaseInSubscriptionGroup() async throws {
         let (session, client) = try await makeSessionAndClient()
         let initialProducts = try await client.products()
