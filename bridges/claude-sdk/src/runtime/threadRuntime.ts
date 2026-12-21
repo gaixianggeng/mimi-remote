@@ -15,7 +15,9 @@ import type { Plan } from "../claude/checklist.ts";
 import { ClaudeTaskProgress } from "../claude/taskProgress.ts";
 import { notificationTurnId } from "../claude/itemIds.ts";
 import { runsAsClaudeCommand } from "../claude/skillCommand.ts";
+import { mergeUserProviderEnv, readUserProviderEnv } from "../claude/providerEnv.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
+import type { SdkDeliveryOptions } from "../claude/claudeCode.ts";
 import { promptSuggestionsAllowed } from "../claude/promptSuggestions.ts";
 import { RpcError } from "../rpc/frames.ts";
 import { serverRequestFor } from "./approvals.ts";
@@ -39,6 +41,7 @@ export interface RuntimeHost {
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   claudeExecutable(): string;
   promptSuggestionsSupported?(): boolean;
+  deliveryOptions?(): SdkDeliveryOptions;
   log(message: string): void;
   ownPids: Set<number>;
   /** 自己的 Claude 进程拿到 pid：此前被当作"可能是自己"的登记需要重新判断。 */
@@ -381,6 +384,7 @@ export class ThreadRuntime {
       await this.startQuery(wanted);
       return;
     }
+    let effectivePermissionMode = wanted.permissionMode;
     const steps: Array<() => Promise<unknown>> = [];
     logger.debug("claude.settings", {
       thread: this.threadId,
@@ -389,7 +393,12 @@ export class ThreadRuntime {
       effort: wanted.effort && wanted.effort !== applied?.effort ? wanted.effort : undefined,
     });
     if (wanted.model && wanted.model !== applied?.model) steps.push(() => query.setModel(wanted.model));
-    if (wanted.permissionMode !== applied?.permissionMode) steps.push(() => query.setPermissionMode(wanted.permissionMode));
+    if (wanted.permissionMode !== applied?.permissionMode) {
+      steps.push(async () => {
+        const result = await query.setPermissionMode(wanted.permissionMode);
+        if (result?.mode) effectivePermissionMode = result.mode;
+      });
+    }
     if (wanted.effort && wanted.effort !== applied?.effort) steps.push(() => query.applyFlagSettings({ effortLevel: wanted.effort }));
     try {
       for (const step of steps) {
@@ -401,7 +410,10 @@ export class ThreadRuntime {
       if (this.query === query && this.input) throw error;
       return;
     }
-    if (this.query === query && this.input) this.applied = { ...wanted };
+    if (this.query === query && this.input) {
+      this.settings = { ...wanted, permissionMode: effectivePermissionMode };
+      this.applied = { ...this.settings };
+    }
   }
 
   private async startQuery(settings: RunSettings): Promise<void> {
@@ -419,10 +431,19 @@ export class ThreadRuntime {
       : undefined;
     const promptSuggestions = this.host.promptSuggestionsSupported?.()
       && await promptSuggestionsAllowed(claudeConfigDir(), this.cwd);
+    // 受限档位设了 settingSources: []，补入用户级 settings.json 中白名单内的第三方模型端点变量，
+    // 让 DeepSeek / 自定义网关在受限沙箱下也能生效，同时绝不读项目 settings.json。
+    const providerEnv = settings.executionPolicy.type === "dangerFullAccess"
+      ? {}
+      : await readUserProviderEnv(claudeConfigDir());
+    const delivery = this.host.deliveryOptions?.();
     const options: Options = {
       ...policyOptions,
+      ...(delivery ? delivery : {}),
       cwd: this.cwd,
       includePartialMessages: true,
+      // 第三方兼容端点不支持 auto 分类器时回退到 canUseTool 由人工审批，而不是直接拒绝。
+      askWhenAutoModeCannotCheck: true,
       // 不覆盖用户/组织的关闭配置，也不设置强制启用建议的环境变量。
       ...(promptSuggestions ? { promptSuggestions: true } : {}),
       pathToClaudeCodeExecutable: this.host.claudeExecutable(),
@@ -439,7 +460,7 @@ export class ThreadRuntime {
       ...(settings.effort ? { effort: settings.effort } : {}),
       ...(this.transcriptExists ? { resume: this.threadId } : { sessionId: this.threadId }),
       canUseTool: (toolName, toolInput, context) => this.canUseTool(toolName, toolInput, context),
-      env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
+      env: { ...mergeUserProviderEnv(process.env, providerEnv), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
       stderr: (data) => logger.debug("claude.stderr", { thread: this.threadId, text: data.trimEnd().slice(0, 500) }),
     };
     logger.debug("claude.start", {
@@ -789,8 +810,13 @@ export class ThreadRuntime {
         input,
         toolUseID: context.toolUseID,
         member: this.progress.approval(context.agentID, context.toolUseID),
-        // 会话授权建议可能增加可写目录或网络范围，受限档位只能批准本次调用。
-        ...(this.settings.executionPolicy.type === "dangerFullAccess" && context.suggestions ? { suggestions: context.suggestions } : {}),
+        // 会话授权建议可能增加可写目录或网络范围，受限档位、auto 未经分类器检查或 CLI 明确抑制持久规则时只能批准本次调用。
+        ...(this.settings.executionPolicy.type === "dangerFullAccess"
+          && !context.autoModeUnchecked
+          && !context.suppressAlwaysAllowRule
+          && context.suggestions
+          ? { suggestions: context.suggestions }
+          : {}),
         ...(context.decisionReason ? { decisionReason: context.decisionReason } : {}),
         ...(context.blockedPath ? { blockedPath: context.blockedPath } : {}),
       },

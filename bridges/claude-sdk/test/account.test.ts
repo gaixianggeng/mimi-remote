@@ -61,6 +61,41 @@ describe("model catalog", () => {
     expect(models.find((model) => model.id === "claude-opus-4-6")).toMatchObject({ hidden: true });
   });
 
+  test("custom non-Claude default with context suffix shows its resolved name and deduplicates bare aliases", () => {
+    const customCatalog: ModelInfo[] = [
+      info("default", "deepseek-v4.1-flash[1m]", "Default (recommended)"),
+      info("opus", "deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+      info("fable", "claude-fable-5-2", "Fable"),
+      info("sonnet", "deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+      info("haiku", "deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+    ];
+    const models = catalogModels(customCatalog);
+    const visible = models.filter((model) => !model.hidden);
+    expect(visible.map((model) => [model.id, model.displayName, model.isDefault])).toEqual([
+      ["default", "deepseek-v4.1-flash (1M)", true],
+      ["fable", "Claude Fable 5.2", false],
+    ]);
+    expect(models.find((model) => model.id === "opus")).toMatchObject({ hidden: true, isDefault: false });
+    expect(models.find((model) => model.id === "sonnet")).toMatchObject({ hidden: true, isDefault: false });
+    expect(models.find((model) => model.id === "haiku")).toMatchObject({ hidden: true, isDefault: false });
+
+    const exactCustom: ModelInfo[] = [
+      info("default", "deepseek-v4.1-flash", "Default (recommended)"),
+      info("opus", "deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+      info("sonnet", "deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+    ];
+    const exactModels = catalogModels(exactCustom);
+    expect(exactModels.filter((model) => !model.hidden).map((model) => [model.id, model.displayName, model.isDefault])).toEqual([
+      ["opus", "deepseek-v4.1-flash", true],
+    ]);
+    expect(exactModels.some((model) => model.id === "default")).toBe(false);
+  });
+
+  test("fallbackModels advertises effort levels for haiku", () => {
+    const haiku = fallbackModels().find((model) => model.id === "haiku");
+    expect(haiku?.supportedReasoningEfforts.map((entry) => entry.reasoningEffort)).toEqual(["medium", "high", "xhigh", "max"]);
+  });
+
   test("efforts come from the CLI; models without effort support offer none", () => {
     const models = catalogModels(CATALOG);
     expect(models.find((model) => model.id === "sonnet")!.supportedReasoningEfforts.map((entry) => entry.reasoningEffort)).toEqual([

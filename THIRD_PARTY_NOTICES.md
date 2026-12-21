@@ -53,7 +53,7 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 | `xctest-dynamic-overlay` | `1.9.0` | iOS 测试 |
 | `Simple Icons Linux / Tux SVG` | `16.27.0` | iOS 运行时资源 |
 | `Simple Icons DeepSeek SVG` | `16.27.0` | macOS 运行时资源 |
-| `@anthropic-ai/claude-agent-sdk` | `0.3.296` | Claude 适配器（Mac App 与 Windows 安装包内的 `mimi-claude-adapter`） |
+| `@anthropic-ai/claude-agent-sdk` | `0.3.353` | Claude 适配器（Mac App 与 Windows 安装包内的 `mimi-claude-adapter`） |
 | `zod` | `4.1.12` | Claude 适配器 |
 | `Bun runtime` | `1.2.22` | Claude 适配器单文件内嵌的运行时 |
 
@@ -2568,7 +2568,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### @anthropic-ai/claude-agent-sdk 0.3.296
+### @anthropic-ai/claude-agent-sdk 0.3.353
 
 Anthropic 专有许可，不是开源许可；随安装包正式发布前由维护者确认许可（#660）。适配器只驱动用户自己安装、未修改的 Claude Code，由用户用自己的账号登录，不读取 Claude 的登录凭据。
 
