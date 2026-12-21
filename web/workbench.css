@@ -157,12 +157,13 @@ p { text-wrap: pretty; }
 .recording { width: min(74%, 270px); margin-inline: auto; }
 .movie figcaption { margin-top: 27px; }
 .play {
-  position: absolute; top: 63%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
-  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 90%);
-  border-radius: 50%; box-shadow: 0 4px 30px #0003; transition: transform .18s var(--ease);
+  position: absolute; top: 74%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
+  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 92%);
+  border: 1px solid rgb(41 17 44 / 10%);
+  border-radius: 50%; box-shadow: 0 4px 28px #0002; transition: transform .18s var(--ease);
 }
 .play:hover { transform: translate(-50%, -50%) scale(1.08); }
-.play:focus-visible { outline-color: #fff; }
+.play:focus-visible { outline-color: #4a144a; }
 .tablet-band {
   overflow: clip; text-align: center;
   background: radial-gradient(ellipse 67% 55% at 50% 72%, var(--aura), transparent),var(--panel);

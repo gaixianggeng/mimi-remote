@@ -79,7 +79,7 @@
   </script>
   <script src="/appearance.js?v=20261212" data-hero="chat"></script>
   <link rel="stylesheet" href="/styles.css?v=20261212">
-  <link rel="stylesheet" href="/workbench.css?v=20261212">
+  <link rel="stylesheet" href="/workbench.css?v=20261221">
   <script src="/site.js?v=20261212" defer></script>
 </head>
 <body id="top">
@@ -187,9 +187,10 @@
         <h2 id="overview-title"><span data-zh="几台电脑，">Multiple computers.</span><br><span data-zh="一个工作台。">One workspace.</span></h2>
         <p class="body" data-zh="在工作室的 Mac 和家里的 Windows 或 Linux 电脑之间切换。每台电脑独立配对，选定一台，就能按项目找到它的会话。">Switch between your Mac at work and a Windows or Linux computer at home. Pair each separately, then browse the current computer’s sessions by project.</p>
         <dl class="agents">
-          <div><dt>Codex</dt><dd data-zh="会话、审批、任务队列、Diff、Git 与 Worktree。">Chat, approvals, queued instructions, diffs, Git and worktrees.</dd></div>
-          <div><dt>Claude Code</dt><dd data-zh="会话与审批。实验性支持，可用操作少于 Codex。">Chat and approvals. Experimental, with fewer controls than Codex.</dd></div>
-          <div><dt>DeepSeek Harness</dt><dd data-zh="可选接入，支持文本会话和实时进度。">Optional text chat and live progress.</dd></div>
+          <div><dt>Codex</dt><dd data-zh="会话、子 Agent 进度、审批、任务队列、Diff、Git 与 Worktree。">Chat, subagent progress, approvals, queued instructions, diffs, Git and worktrees.</dd></div>
+          <div><dt>Claude Code</dt><dd data-zh="会话、本轮清单、子 Agent 进度与审批。实验性支持，可用操作少于 Codex。">Chat, live checklists, subagent progress and approvals. Experimental, with fewer controls than Codex.</dd></div>
+          <div><dt>Antigravity</dt><dd data-zh="新建会话、实时计划、子 Agent 进度与审批。实验性支持，需登录 agy。">New sessions, live plans, subagent progress and approvals. Experimental; requires agy.</dd></div>
+          <div><dt>DeepSeek Harness</dt><dd data-zh="可选接入，支持文本会话、本轮清单、团队任务与授权成员进度。">Optional text chat, live checklists, team tasks and read-only member activity.</dd></div>
         </dl>
         <a href="/start/#assistants" class="arrow" data-preserve-lang data-zh="查看助手与平台要求">Assistant and platform requirements</a>
       </div>
@@ -198,9 +199,9 @@
           <button class="play js-only" type="button" aria-label="Play workspace demo" data-label-zh="播放工作区演示">
             <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M7 4Q7 2 9 3L22 11Q23.5 12 22 13L9 21Q7 22 7 20Z" fill="currentColor"/></svg>
           </button>
-          <video playsinline muted preload="none" controls poster="/assets/demo/glass.webp" src="/assets/demo/glass.mp4" width="736" height="1602" aria-label="Silent demo in Chinese showing sessions and workspaces in the glass style" data-label-zh="无声演示，在玻璃风格下切换会话列表和工作区"></video>
+          <video playsinline muted preload="none" controls poster="/assets/demo/glass.webp?v=20261221" src="/assets/demo/glass.mp4?v=20261221" width="736" height="1600" aria-label="Silent demo in Chinese showing the single-canvas workspace and swiping between all sessions and a project" data-label-zh="无声演示，在单画布工作台横滑切换全部会话与项目工作区"></video>
         </div>
-        <figcaption data-zh="iPhone 实录 · 玻璃风格 · 8 秒">Glass style · 8s iPhone demo in Chinese</figcaption>
+        <figcaption data-zh="iPhone 实录 · 玻璃风格 · 7 秒">Glass style · 7s iPhone demo in Chinese</figcaption>
       </figure>
     </section>
 
@@ -320,30 +321,30 @@
             </div>
             <div aria-live="polite">
               <div data-package="mac">
-                <p>macOS 15+ · v1.1.19</p>
-                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Mac.dmg" data-zh="下载 Mac 版 · DMG">Download for Mac · DMG</a>
+                <p>macOS 15+ · v1.1.22</p>
+                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/Mimi-Remote-Mac.dmg" data-zh="下载 Mac 版 · DMG">Download for Mac · DMG</a>
                 <div class="row-links">
-                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Mac.dmg.sha256" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/Mimi-Remote-Mac.dmg.sha256" data-zh="SHA-256 校验值">SHA-256</a>
                   <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
                 </div>
               </div>
               <div data-package="windows">
-                <p data-zh="Windows 10/11 x64 · v1.1.19 · 未签名，安装前请校验">Windows 10/11 x64 · v1.1.19 · Unsigned, verify first</p>
-                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe" data-zh="下载 Windows 版 · EXE">Windows setup · EXE</a>
+                <p data-zh="Windows 10/11 x64 · v1.1.22 · 未签名，安装前请校验">Windows 10/11 x64 · v1.1.22 · Unsigned, verify first</p>
+                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/Mimi-Remote-Setup-1.1.22-unsigned.exe" data-zh="下载 Windows 版 · EXE">Windows setup · EXE</a>
                 <div class="row-links">
-                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe.sha256" data-zh="SHA-256 校验值">SHA-256</a>
-                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe.metadata.json" data-zh="安装包信息">Package details</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/Mimi-Remote-Setup-1.1.22-unsigned.exe.sha256" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/Mimi-Remote-Setup-1.1.22-unsigned.exe.metadata.json" data-zh="安装包信息">Package details</a>
                   <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
                 </div>
               </div>
               <div data-package="linux">
-                <p data-zh="Linux · 需 systemd 用户会话 · v1.1.19">Linux · systemd user session · v1.1.19</p>
+                <p data-zh="Linux · 需 systemd 用户会话 · v1.1.22">Linux · systemd user session · v1.1.22</p>
                 <div class="actions">
-                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/mimi-remote_1.1.19_linux_amd64.tar.gz">Linux x64</a>
-                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/mimi-remote_1.1.19_linux_arm64.tar.gz">Linux ARM64</a>
+                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/mimi-remote_1.1.22_linux_amd64.tar.gz">Linux x64</a>
+                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/mimi-remote_1.1.22_linux_arm64.tar.gz">Linux ARM64</a>
                 </div>
                 <div class="row-links">
-                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/checksums.txt" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.22/checksums.txt" data-zh="SHA-256 校验值">SHA-256</a>
                   <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
                 </div>
               </div>
