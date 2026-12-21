@@ -5,7 +5,7 @@ import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type { AcpAvailableCommand, AcpSessionOpenResult } from "../acp/types.ts";
-import type { PersistedToolMapping } from "../agy/overlay.ts";
+import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { unavailableAgyRateLimits } from "../agy/rateLimits.ts";
 import type { OwnTurnTranscriptWatermark, TranscriptActivityInfo, TranscriptSnapshotResult, TranscriptTurnSnapshot } from "../agy/transcript.ts";
 import { desktopOwnerSummary } from "../handlers/threads.ts";
@@ -40,6 +40,12 @@ export interface ManagerOptions {
       preview?: string;
       updatedAt?: number;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      steerIdentityUpdate?: {
+        attemptId: string;
+        turnId: string;
+        afterPersistedTurnCount: number;
+        entry: SteerIdentityRecord;
+      };
       turnAttemptUpdate?: {
         attemptId: string;
         turnId: string;
@@ -56,6 +62,7 @@ export interface ManagerOptions {
         completedAtMs?: number;
         syntheticTurn?: Turn;
         planEntries?: AcpPlanEntry[];
+        steerIdentities?: SteerIdentityRecord[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;

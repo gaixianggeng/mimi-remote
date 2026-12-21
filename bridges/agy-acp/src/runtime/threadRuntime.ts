@@ -15,7 +15,7 @@ import type {
 } from "../acp/types.ts";
 import { updatesToTurns } from "../agy/history.ts";
 import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
-import type { PersistedToolMapping } from "../agy/overlay.ts";
+import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { parseAgyChildToolCallId, type SwarmSnapshot } from "../agy/swarm.ts";
@@ -32,7 +32,7 @@ import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
 import { transcriptRevisionOf } from "./externalWatcher.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
-import { toAcpPromptBlocks } from "./userInput.ts";
+import { hashNormalizedPrompt, toAcpPromptBlocks } from "./userInput.ts";
 
 export const EXTERNAL_WRITE_CONFLICT_MESSAGE =
   "Another Antigravity process on this computer wrote to this session; this turn and any pending approval were stopped to avoid conflicting changes. Refresh to view the latest messages.";
@@ -67,10 +67,23 @@ const INTERRUPT_GRACE_MS = 3_000;
 const SWARM_BACKGROUND_POLL_MS = 1_500;
 const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
 
+interface AcceptedSteerMeta {
+  readonly steerOrder: number;
+  readonly clientId?: string;
+  readonly promptText: string;
+  readonly promptHash?: string;
+  readonly promptTruncated: boolean;
+  readonly afterPersistedTurnCount: number;
+  readonly startedAtMs: number;
+}
+
 interface UnconfirmedSteer {
   readonly promise: Promise<AcpPromptResult>;
   readonly baselineToken: symbol;
   readonly preview: string;
+  readonly promptHash?: string;
+  readonly promptTruncated: boolean;
+  readonly startedAtMs: number;
   readonly clientUserMessageId: string | null;
   readonly input: UserInput[];
   state: "timed_out" | "confirmed" | "rejected";
@@ -89,6 +102,7 @@ interface ActivePromptChain {
   readonly unconfirmedSteers: Set<UnconfirmedSteer>;
   steerTail: Promise<void>;
   steeredCount: number;
+  readonly acceptedSteers: AcceptedSteerMeta[];
   lastSteeredPrompt?: string;
   lastObservedUsage?: AcpPromptUsage;
 }
@@ -137,6 +151,12 @@ export interface RuntimeHost {
       preview?: string;
       updatedAt?: number;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      steerIdentityUpdate?: {
+        attemptId: string;
+        turnId: string;
+        afterPersistedTurnCount: number;
+        entry: SteerIdentityRecord;
+      };
       turnAttemptUpdate?: {
         attemptId: string;
         turnId: string;
@@ -153,6 +173,7 @@ export interface RuntimeHost {
         completedAtMs?: number;
         syntheticTurn?: Turn;
         planEntries?: AcpPlanEntry[];
+        steerIdentities?: SteerIdentityRecord[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -552,6 +573,55 @@ export class ThreadRuntime {
     }
   }
 
+  private recordAcceptedSteer(
+    chain: ActivePromptChain,
+    turn: LiveTurn,
+    attempt: { attemptId: string; turnId: string; afterPersistedTurnCount: number } | undefined,
+    info: {
+      preview: string;
+      promptHash?: string;
+      promptTruncated: boolean;
+      clientUserMessageId: string | null;
+      startedAtMs: number;
+    },
+  ): {
+    attemptId: string;
+    turnId: string;
+    afterPersistedTurnCount: number;
+    entry: SteerIdentityRecord;
+  } | undefined {
+    chain.steeredCount += 1;
+    const steerOrder = chain.steeredCount;
+    if (info.preview) chain.lastSteeredPrompt = info.preview;
+    const clientId = info.clientUserMessageId?.trim() ? info.clientUserMessageId : undefined;
+    const basePersistedCount = attempt?.afterPersistedTurnCount ?? this.historyNativeCount;
+    const afterPersistedTurnCount = basePersistedCount + steerOrder;
+    chain.acceptedSteers.push({
+      steerOrder,
+      ...(clientId ? { clientId } : {}),
+      promptText: info.preview,
+      ...(info.promptHash ? { promptHash: info.promptHash } : {}),
+      promptTruncated: info.promptTruncated,
+      afterPersistedTurnCount,
+      startedAtMs: info.startedAtMs,
+    });
+    if (!clientId) return undefined;
+    return {
+      attemptId: attempt?.attemptId ?? `${turn.id}:attempt`,
+      turnId: attempt?.turnId ?? turn.id,
+      afterPersistedTurnCount: basePersistedCount,
+      entry: {
+        steerOrder,
+        clientId,
+        promptText: info.preview,
+        ...(info.promptHash ? { promptHash: info.promptHash } : {}),
+        promptTruncated: info.promptTruncated,
+        afterPersistedTurnCount,
+        startedAtMs: info.startedAtMs,
+      },
+    };
+  }
+
   /**
    * 运行中引导：先同步占好 FIFO 队位再在队内做异步附件转换，随后通过 ACP 并发 `session/prompt`
    * 将补充输入注入当前活跃回合的下一步边界；必须观测到上游交接证据后才确认接受，超时与接受严格区分并保留回滚能力。
@@ -561,8 +631,10 @@ export class ThreadRuntime {
 
     const runSteer = async (): Promise<{ turnId: string }> => {
       this.assertSteerable(req.expectedTurnId);
-      const { blocks, preview } = await toAcpPromptBlocks(req.input);
+      const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
       const { turn, chain } = this.assertSteerable(req.expectedTurnId);
+      const attempt = this.currentAttempt;
+      const startedAtMs = Date.now();
       const prevSeq = chain.latestSeq;
       const prevPromise = chain.latestPromise;
       const nextSeq = prevSeq + 1;
@@ -639,6 +711,9 @@ export class ThreadRuntime {
           promise: nextPromise,
           baselineToken: baselineToken ?? Symbol("steer_prompt_untracked"),
           preview,
+          ...(promptHash ? { promptHash } : {}),
+          promptTruncated,
+          startedAtMs,
           clientUserMessageId: req.clientUserMessageId,
           input: req.input,
           state: "timed_out",
@@ -650,10 +725,23 @@ export class ThreadRuntime {
             unconfirmed.result = lateRes;
             if (lateRes?.usage) chain.lastObservedUsage = lateRes.usage;
             chain.unconfirmedSteers.delete(unconfirmed);
-            chain.steeredCount += 1;
-            if (preview) chain.lastSteeredPrompt = preview;
+            const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, attempt, {
+              preview,
+              ...(promptHash ? { promptHash } : {}),
+              promptTruncated,
+              clientUserMessageId: req.clientUserMessageId,
+              startedAtMs,
+            });
             if (this.currentTurn === turn && !turn.finished && !turn.explicitlyInterrupted) {
               turn.appendUserMessage(req.clientUserMessageId, req.input);
+            }
+            if (steerIdentityUpdate || preview) {
+              this.updatedAt = Math.max(this.updatedAt, Math.floor(Date.now() / 1000));
+              this.host.onTurnPersisted?.(this.threadId, {
+                ...(preview ? { preview } : {}),
+                updatedAt: this.updatedAt,
+                ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
+              });
             }
           },
           () => {
@@ -673,8 +761,13 @@ export class ThreadRuntime {
 
       chain.latestSeq = nextSeq;
       chain.latestPromise = nextPromise;
-      chain.steeredCount += 1;
-      if (preview) chain.lastSteeredPrompt = preview;
+      const steerIdentityUpdate = this.recordAcceptedSteer(chain, turn, attempt, {
+        preview,
+        ...(promptHash ? { promptHash } : {}),
+        promptTruncated,
+        clientUserMessageId: req.clientUserMessageId,
+        startedAtMs,
+      });
 
       // 先插入引导用户消息，再按到达顺序回放交接边界后缓冲的 session/update，最后放行 runPrompt，
       // 防止上游在结算旧 prompt 后立即发来的助手增量抢先落入引导前的消息气泡。
@@ -687,6 +780,7 @@ export class ThreadRuntime {
       this.host.onTurnPersisted?.(this.threadId, {
         ...(preview ? { preview } : {}),
         updatedAt: this.updatedAt,
+        ...(steerIdentityUpdate ? { steerIdentityUpdate } : {}),
       });
       return { turnId: turn.id };
     };
@@ -779,6 +873,7 @@ export class ThreadRuntime {
     let finishedTurn: Turn | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let steeredCount = 0;
+    let acceptedSteers: AcceptedSteerMeta[] = [];
     let lastSteeredPrompt: string | undefined;
     try {
       let res: AcpPromptResult | undefined;
@@ -814,6 +909,7 @@ export class ThreadRuntime {
           unconfirmedSteers: new Set(),
           steerTail: Promise.resolve(),
           steeredCount: 0,
+          acceptedSteers: [],
         };
         this.activePromptChain = chain;
         let lastObservedUsage: AcpPromptUsage | undefined;
@@ -861,6 +957,7 @@ export class ThreadRuntime {
           }
         } finally {
           steeredCount = chain.steeredCount;
+          acceptedSteers = [...chain.acceptedSteers];
           lastSteeredPrompt = chain.lastSteeredPrompt;
           if (this.activePromptChain === chain) {
             this.activePromptChain = undefined;
@@ -1012,6 +1109,51 @@ export class ThreadRuntime {
         }
         this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
       }
+      const settledSteerIdentities: SteerIdentityRecord[] = [];
+      for (const steer of acceptedSteers) {
+        if (!steer.clientId) continue;
+        let steerPersisted: boolean | undefined;
+        let steerNativeUserStepIndex: number | undefined;
+        const slot = beforeCount + steer.steerOrder;
+        if (
+          !finalExternalWriteConflict
+          && afterSnapshot !== undefined
+          && afterSnapshot.userInputs.length <= beforeCount + 1 + steeredCount
+        ) {
+          if (slot < afterSnapshot.userInputs.length) {
+            const observed = afterSnapshot.userInputs[slot] ?? "";
+            const exactCountMatch = afterSnapshot.userInputs.length === beforeCount + 1 + steeredCount;
+            const promptMatchesObserved = steer.promptHash
+              ? Boolean(observed) && hashNormalizedPrompt(observed) === steer.promptHash
+              : steer.promptText === ""
+                ? observed === ""
+                : observed === steer.promptText || (steer.promptTruncated && observed.startsWith(steer.promptText));
+            if (exactCountMatch || promptMatchesObserved) {
+              steerPersisted = true;
+              const stepIdx = afterSnapshot.userInputStepIndices?.[slot];
+              if (typeof stepIdx === "number") {
+                steerNativeUserStepIndex = stepIdx;
+              }
+            }
+          } else if (finishedTurn.status !== "completed") {
+            steerPersisted = false;
+          }
+        } else if (finishedTurn.status === "completed") {
+          steerPersisted = true;
+        }
+        settledSteerIdentities.push({
+          steerOrder: steer.steerOrder,
+          clientId: steer.clientId,
+          promptText: steer.promptText,
+          ...(steer.promptHash ? { promptHash: steer.promptHash } : {}),
+          promptTruncated: steer.promptTruncated,
+          afterPersistedTurnCount: slot,
+          ...(steerNativeUserStepIndex !== undefined ? { nativeUserStepIndex: steerNativeUserStepIndex } : {}),
+          ...(steerPersisted !== undefined ? { persisted: steerPersisted } : {}),
+          startedAtMs: steer.startedAtMs,
+          completedAtMs,
+        });
+      }
       const toolEntries = turn.toolMappings();
       const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
         && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
@@ -1032,6 +1174,7 @@ export class ThreadRuntime {
           startedAtMs: attemptMeta.startedAtMs,
           completedAtMs,
           ...(planEntries ? { planEntries } : {}),
+          ...(settledSteerIdentities.length > 0 ? { steerIdentities: settledSteerIdentities } : {}),
           ...(attemptStatus !== "completed" && finishedTurn ? { syntheticTurn: finishedTurn } : {}),
         },
         ...(toolEntries.length > 0 ? { toolMappings: { turnId: finishedTurn?.id ?? attemptMeta.turnId, entries: toolEntries } } : {}),

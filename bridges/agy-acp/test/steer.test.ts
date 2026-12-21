@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -7,7 +7,9 @@ import { serveConnection } from "@mimi/appserver-kit/server/connection.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import type { AcpTransport } from "../src/acp/client.ts";
 import type { AcpContentBlock, AcpPermissionOption, AcpPromptResult, AcpSessionUpdate } from "../src/acp/types.ts";
-import { detectExternalConcurrentWrite, type ExternalWriteBaseline, type TranscriptTurnSnapshot } from "../src/agy/transcript.ts";
+import { AgyHistoryStore, type AgyCatalog, type AgySessionBackend } from "../src/agy/catalog.ts";
+import { AgyOverlay } from "../src/agy/overlay.ts";
+import { detectExternalConcurrentWrite, readTranscriptTurns, type ExternalWriteBaseline, type TranscriptTurnSnapshot } from "../src/agy/transcript.ts";
 import { capabilityDeclaration, createApp, type App } from "../src/app.ts";
 
 interface Deferred<T> {
@@ -44,6 +46,8 @@ class SteerableFakeAcpServer {
   private readonly pendingServerReqs = new Map<string | number, (value: unknown) => void>();
   private sendFrameFn?: (frame: Record<string, unknown>) => void;
   private readonly sessions = new Set<string>();
+  listedSessions: Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }> = [];
+  replayUpdatesBySession = new Map<string, AcpSessionUpdate[]>();
   onPromptArrived?: (call: RecordedPromptCall, server: SteerableFakeAcpServer) => void;
   onCancelArrived?: (sessionId: string, server: SteerableFakeAcpServer) => void;
 
@@ -138,7 +142,23 @@ class SteerableFakeAcpServer {
           continue;
         }
         if (method === "session/list") {
-          sendFrame({ jsonrpc: "2.0", id, result: { sessions: [] } });
+          sendFrame({ jsonrpc: "2.0", id, result: { sessions: this.listedSessions } });
+          continue;
+        }
+        if (method === "session/load") {
+          const sid = String(params.sessionId ?? "");
+          for (const update of this.replayUpdatesBySession.get(sid) ?? []) {
+            sendFrame({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update } });
+          }
+          sendFrame({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" }], currentModelId: "gemini-4-neon-high" },
+              modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+              configOptions: [],
+            },
+          });
           continue;
         }
         if (method === "session/set_mode" || method === "session/set_config_option" || method === "session/close") {
@@ -310,6 +330,30 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
   afterEach(async () => {
     if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
   });
+
+  async function writeConversationDb(sessionId: string) {
+    const dbPath = path.join(fakeHome, ".gemini", "antigravity-cli", "conversations", `${sessionId}.db`);
+    await writeFile(dbPath, "", "utf8");
+  }
+
+  async function waitForOverlayCondition(
+    predicate: (data: Record<string, unknown>) => boolean,
+    timeoutMs = 3_000,
+  ) {
+    const overlayPath = path.join(stateDir, "overlay.json");
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      try {
+        const raw = await readFile(overlayPath, "utf8");
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (predicate(parsed)) return parsed;
+      } catch {
+        // 等待落盘完成。
+      }
+      await Bun.sleep(10);
+    }
+    throw new Error("Timed out waiting for overlay.json settlement condition");
+  }
 
   async function writeTranscriptSteps(sessionId: string, steps: Array<Record<string, unknown>>) {
     const logsDir = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
@@ -1131,5 +1175,412 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
     } finally {
       await h.close();
     }
+  });
+
+  test("persists accepted steer clientUserMessageId across refresh and adapter restart with transcript history", async () => {
+    const server1 = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+    const p3Seen = deferred<RecordedPromptCall>();
+    const longSteerPrompt = `${"Please keep the existing API contract intact and also update the pagination cursor tests ".repeat(4)}tail-marker`;
+    expect(longSteerPrompt.length).toBeGreaterThan(240);
+
+    server1.onPromptArrived = (call) => {
+      const idx = server1.promptCalls.length;
+      if (idx === 1) {
+        p1Seen.resolve(call);
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Working on initial task" },
+        });
+      } else if (idx === 2) {
+        server1.promptCalls[0]!.resolve({ stopReason: "end_turn" });
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Handling first steer" },
+        });
+        p2Seen.resolve(call);
+      } else if (idx === 3) {
+        server1.promptCalls[1]!.resolve({ stopReason: "end_turn" });
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Handling long second steer" },
+        });
+        p3Seen.resolve(call);
+      }
+    };
+
+    const h1 = await setup(server1);
+    let threadId = "";
+    try {
+      const started = await h1.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      threadId = started.thread.id;
+      const { turn } = await h1.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Initial task" }],
+        clientUserMessageId: "client-initial",
+      });
+      await p1Seen.promise;
+
+      await h1.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "Steer one" }],
+        clientUserMessageId: "client-steer-1",
+      });
+      await p2Seen.promise;
+
+      await h1.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: longSteerPrompt }],
+        clientUserMessageId: "client-steer-long-2",
+      });
+      const p3 = await p3Seen.promise;
+
+      // 模拟原生 transcript 将初始输入和两次引导拆分为 3 个独立 USER_INPUT 回合落盘。
+      await writeConversationDb(threadId);
+      await writeTranscriptSteps(threadId, [
+        { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Initial task</USER_REQUEST>", created_at: "2026-12-21T08:00:00.000Z" },
+        { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Working on initial task", created_at: "2026-12-21T08:00:01.000Z" },
+        { step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>Steer one</USER_REQUEST>", created_at: "2026-12-21T08:00:02.000Z" },
+        { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Handling first steer", created_at: "2026-12-21T08:00:03.000Z" },
+        { step_index: 4, type: "USER_INPUT", content: `<USER_REQUEST>${longSteerPrompt}</USER_REQUEST>`, created_at: "2026-12-21T08:00:04.000Z" },
+        { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "Handling long second steer", created_at: "2026-12-21T08:00:05.000Z" },
+      ]);
+      server1.listedSessions = [{ sessionId: threadId, cwd: workspaceDir, title: "Steered session", updatedAt: "2026-12-21T08:00:05.000Z" }];
+
+      p3.resolve({ stopReason: "end_turn" });
+      const done = await h1.client.waitForNotification((n) => n.method === "turn/completed");
+      expect((done.params.turn as { status: string }).status).toBe("completed");
+
+      // 1) 同进程刷新（thread/items/list）：即使在落盘完成前后也必须保留全部 3 条 clientId。
+      const sameProcessItems = await h1.client.rpc<{
+        data: Array<{ turnId: string; item: { type: string; clientId?: string | null } }>;
+      }>("thread/items/list", { threadId, limit: 20 });
+      const sameProcessUsers = sameProcessItems.data
+        .filter((entry) => entry.item.type === "userMessage")
+        .map((entry) => ({ turnId: entry.turnId, clientId: entry.item.clientId }));
+      expect(sameProcessUsers).toEqual([
+        { turnId: `${threadId}:turn:1`, clientId: "client-initial" },
+        { turnId: `${threadId}:turn:2`, clientId: "client-steer-1" },
+        { turnId: `${threadId}:turn:3`, clientId: "client-steer-long-2" },
+      ]);
+
+      await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string; steerIdentities?: Array<{ nativeUserStepIndex?: number }> }> }> | undefined;
+        const attempt = sessions?.[threadId]?.turnAttempts?.[0];
+        return attempt?.status === "completed"
+          && attempt.steerIdentities?.length === 2
+          && attempt.steerIdentities[0]?.nativeUserStepIndex === 2
+          && attempt.steerIdentities[1]?.nativeUserStepIndex === 4;
+      });
+    } finally {
+      await h1.close();
+    }
+
+    // 2) 模拟适配器重启：全新 createApp 复用同一 stateDir 与 transcript，核对冷投影恢复。
+    const server2 = new SteerableFakeAcpServer();
+    server2.listedSessions = [{ sessionId: threadId, cwd: workspaceDir, title: "Steered session", updatedAt: "2026-12-21T08:00:05.000Z" }];
+    const h2 = await setup(server2);
+    try {
+      const reopenedItems = await h2.client.rpc<{
+        data: Array<{ turnId: string; item: { type: string; clientId?: string | null } }>;
+      }>("thread/items/list", { threadId, limit: 20 });
+      const reopenedUsers = reopenedItems.data
+        .filter((entry) => entry.item.type === "userMessage")
+        .map((entry) => ({ turnId: entry.turnId, clientId: entry.item.clientId }));
+      expect(reopenedUsers).toEqual([
+        { turnId: `${threadId}:turn:1`, clientId: "client-initial" },
+        { turnId: `${threadId}:turn:2`, clientId: "client-steer-1" },
+        { turnId: `${threadId}:turn:3`, clientId: "client-steer-long-2" },
+      ]);
+    } finally {
+      await h2.close();
+    }
+  });
+
+  test("restores steer clientId after restart via ACP replay without misbinding identical-text steers lacking clientId", async () => {
+    const server1 = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+    const p3Seen = deferred<RecordedPromptCall>();
+
+    server1.onPromptArrived = (call) => {
+      const idx = server1.promptCalls.length;
+      if (idx === 1) {
+        p1Seen.resolve(call);
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Reply 0" },
+        });
+      } else if (idx === 2) {
+        server1.promptCalls[0]!.resolve({ stopReason: "end_turn" });
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Reply 1" },
+        });
+        p2Seen.resolve(call);
+      } else if (idx === 3) {
+        server1.promptCalls[1]!.resolve({ stopReason: "end_turn" });
+        server1.emitUpdate(call.sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Reply 2" },
+        });
+        p3Seen.resolve(call);
+      }
+    };
+
+    const h1 = await setup(server1);
+    let threadId = "";
+    try {
+      const started = await h1.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      threadId = started.thread.id;
+      const { turn } = await h1.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "continue" }],
+        clientUserMessageId: "c-init",
+      });
+      await p1Seen.promise;
+
+      // 第一条引导不带 clientUserMessageId，第二条引导与第一条文本完全相同但带 clientUserMessageId。
+      await h1.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "continue" }],
+      });
+      await p2Seen.promise;
+
+      await h1.client.rpc<{ turnId: string }>("turn/steer", {
+        threadId,
+        expectedTurnId: turn.id,
+        input: [{ type: "text", text: "continue" }],
+        clientUserMessageId: "c-steer-2",
+      });
+      const p3 = await p3Seen.promise;
+      await writeConversationDb(threadId);
+      p3.resolve({ stopReason: "end_turn" });
+      await h1.client.waitForNotification((n) => n.method === "turn/completed");
+      await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string; steerIdentities?: Array<{ clientId?: string }> }> }> | undefined;
+        const attempt = sessions?.[threadId]?.turnAttempts?.[0];
+        return attempt?.status === "completed"
+          && attempt.steerIdentities?.length === 1
+          && attempt.steerIdentities[0]?.clientId === "c-steer-2";
+      });
+    } finally {
+      await h1.close();
+    }
+
+    // 无 transcript 文件，仅通过 ACP session/load 回放投影历史。
+    const server2 = new SteerableFakeAcpServer();
+    server2.listedSessions = [{ sessionId: threadId, cwd: workspaceDir, title: "Replay session", updatedAt: "2026-12-21T08:10:00.000Z" }];
+    server2.replayUpdatesBySession.set(threadId, [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "continue" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Reply 0" } },
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "continue" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Reply 1" } },
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "continue" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Reply 2" } },
+    ]);
+
+    const h2 = await setup(server2);
+    try {
+      const items = await h2.client.rpc<{
+        data: Array<{ turnId: string; item: { type: string; clientId?: string | null } }>;
+      }>("thread/items/list", { threadId, limit: 20 });
+      const users = items.data
+        .filter((entry) => entry.item.type === "userMessage")
+        .map((entry) => ({ turnId: entry.turnId, clientId: entry.item.clientId }));
+      expect(users).toEqual([
+        { turnId: `${threadId}:turn:1`, clientId: "c-init" },
+        { turnId: `${threadId}:turn:2`, clientId: null },
+        { turnId: `${threadId}:turn:3`, clientId: "c-steer-2" },
+      ]);
+    } finally {
+      await h2.close();
+    }
+  });
+
+  test("persists late-confirmed timed-out steer clientId and never persists rejected steer clientId", async () => {
+    const server1 = new SteerableFakeAcpServer();
+    const p1Seen = deferred<RecordedPromptCall>();
+    const p2Seen = deferred<RecordedPromptCall>();
+    const p3Seen = deferred<RecordedPromptCall>();
+
+    server1.onPromptArrived = (call) => {
+      const idx = server1.promptCalls.length;
+      if (idx === 1) {
+        p1Seen.resolve(call);
+      } else if (idx === 2) {
+        // 拒绝本次引导：绝不能持久化其 clientId。
+        call.reject({ code: -32603, message: "waiting for a permission" });
+        p2Seen.resolve(call);
+      } else if (idx === 3) {
+        // 交接超时后才迟到确认：必须持久化其 clientId 供客户端对账。
+        p3Seen.resolve(call);
+        setTimeout(() => server1.promptCalls[0]!.resolve({ stopReason: "end_turn" }), 90);
+      }
+    };
+
+    const h1 = await setup(server1, { steerHandoffTimeoutMs: 40 });
+    let threadId = "";
+    try {
+      const started = await h1.client.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      threadId = started.thread.id;
+      const { turn } = await h1.client.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input: [{ type: "text", text: "Initial work" }],
+        clientUserMessageId: "c-base",
+      });
+      await p1Seen.promise;
+
+      await expect(
+        h1.client.rpc("turn/steer", {
+          threadId,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: "Same text steer" }],
+          clientUserMessageId: "c-rejected-must-not-persist",
+        }),
+      ).rejects.toMatchObject({ code: -32602, data: { accepted: false, reason: "waiting_on_approval" } });
+      await p2Seen.promise;
+
+      await expect(
+        h1.client.rpc("turn/steer", {
+          threadId,
+          expectedTurnId: turn.id,
+          input: [{ type: "text", text: "Same text steer" }],
+          clientUserMessageId: "c-late-confirmed",
+        }),
+      ).rejects.toMatchObject({ code: -32603, data: { reason: "steer_handoff_timeout" } });
+
+      const p3 = await p3Seen.promise;
+      await writeConversationDb(threadId);
+      await writeTranscriptSteps(threadId, [
+        { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Initial work</USER_REQUEST>", created_at: "2026-12-21T08:20:00.000Z" },
+        { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Part 1", created_at: "2026-12-21T08:20:01.000Z" },
+        { step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>Same text steer</USER_REQUEST>", created_at: "2026-12-21T08:20:02.000Z" },
+        { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Part 2", created_at: "2026-12-21T08:20:03.000Z" },
+      ]);
+      await Bun.sleep(110);
+      p3.resolve({ stopReason: "end_turn" });
+      await h1.client.waitForNotification((n) => n.method === "turn/completed");
+      await waitForOverlayCondition((data) => {
+        const sessions = data.sessions as Record<string, { turnAttempts?: Array<{ status?: string; steerIdentities?: Array<{ clientId?: string; nativeUserStepIndex?: number }> }> }> | undefined;
+        const attempt = sessions?.[threadId]?.turnAttempts?.[0];
+        return attempt?.status === "completed"
+          && attempt.steerIdentities?.length === 1
+          && attempt.steerIdentities[0]?.clientId === "c-late-confirmed"
+          && attempt.steerIdentities[0]?.nativeUserStepIndex === 2;
+      });
+    } finally {
+      await h1.close();
+    }
+
+    const server2 = new SteerableFakeAcpServer();
+    server2.listedSessions = [{ sessionId: threadId, cwd: workspaceDir, title: "Late confirm", updatedAt: "2026-12-21T08:20:03.000Z" }];
+    const h2 = await setup(server2);
+    try {
+      const items = await h2.client.rpc<{
+        data: Array<{ turnId: string; item: { type: string; clientId?: string | null } }>;
+      }>("thread/items/list", { threadId, limit: 20 });
+      const users = items.data
+        .filter((entry) => entry.item.type === "userMessage")
+        .map((entry) => ({ turnId: entry.turnId, clientId: entry.item.clientId }));
+      expect(users).toEqual([
+        { turnId: `${threadId}:turn:1`, clientId: "c-base" },
+        { turnId: `${threadId}:turn:2`, clientId: "c-late-confirmed" },
+      ]);
+    } finally {
+      await h2.close();
+    }
+  });
+
+  test("retains steer clientId after mid-turn crash before settlement and after archivedTurnAttempts compaction", async () => {
+    const overlayPath = path.join(stateDir, "overlay.json");
+    const sessionId = "crash-and-archive-session";
+    const overlay1 = new AgyOverlay(overlayPath);
+
+    // 1) 回合尚处于 inProgress（模拟接受引导后进程崩溃未执行结算）时，新加载的 overlay 仍能恢复引导 clientId。
+    const reserved = await overlay1.reserveTurnAttempt(sessionId, {
+      minTurnOrdinal: 1,
+      afterPersistedTurnCount: 0,
+      promptText: "First message",
+      clientId: "c-first",
+      startedAtMs: 1_000,
+    });
+    await overlay1.recordSession(sessionId, {
+      steerIdentityUpdate: {
+        attemptId: reserved.attemptId,
+        turnId: reserved.turnId,
+        afterPersistedTurnCount: 0,
+        entry: {
+          steerOrder: 1,
+          clientId: "c-crash-steer",
+          promptText: "First message",
+          afterPersistedTurnCount: 1,
+          startedAtMs: 1_500,
+        },
+      },
+    });
+    await overlay1.flush();
+
+    // 写入与初始提示词完全同文本的引导转写，验证不会错绑到原生下标 0。
+    await writeTranscriptSteps(sessionId, [
+      { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>First message</USER_REQUEST>", created_at: "2026-12-21T08:30:00.000Z" },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Part A", created_at: "2026-12-21T08:30:01.000Z" },
+      { step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>First message</USER_REQUEST>", created_at: "2026-12-21T08:30:02.000Z" },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "Part B", created_at: "2026-12-21T08:30:03.000Z" },
+    ]);
+    const transcriptPath = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+    const nativeTurns = await readTranscriptTurns(sessionId, workspaceDir, transcriptPath, false, false);
+
+    const overlayReloaded = new AgyOverlay(overlayPath);
+    await overlayReloaded.load();
+    const store1 = new AgyHistoryStore(
+      {} as AgyCatalog,
+      {} as AgySessionBackend,
+      undefined,
+      undefined,
+      undefined,
+      (sid) => overlayReloaded.getTurnAttempts(sid),
+    );
+    const projectedCrash = store1.projectHistory(sessionId, nativeTurns);
+    expect(
+      projectedCrash.turns.map((t) => t.items.find((i) => i.type === "userMessage")?.clientId ?? null),
+    ).toEqual([null, "c-crash-steer"]);
+
+    // 2) 追加超过 200 条后续回合触发 archivedTurnAttempts 紧凑化后，原引导 clientId 仍保留。
+    for (let i = 0; i < 205; i += 1) {
+      const next = await overlayReloaded.reserveTurnAttempt(sessionId, {
+        minTurnOrdinal: i + 3,
+        afterPersistedTurnCount: i + 2,
+        promptText: `Later prompt ${i}`,
+        clientId: `c-later-${i}`,
+      });
+      await overlayReloaded.recordSession(sessionId, {
+        turnAttemptUpdate: {
+          attemptId: next.attemptId,
+          turnId: next.turnId,
+          status: "completed",
+        },
+      });
+    }
+    await overlayReloaded.flush();
+
+    const overlayAfterArchive = new AgyOverlay(overlayPath);
+    await overlayAfterArchive.load();
+    const store2 = new AgyHistoryStore(
+      {} as AgyCatalog,
+      {} as AgySessionBackend,
+      undefined,
+      undefined,
+      undefined,
+      (sid) => overlayAfterArchive.getTurnAttempts(sid),
+    );
+    const projectedArchived = store2.projectHistory(sessionId, nativeTurns);
+    expect(
+      projectedArchived.turns.map((t) => t.items.find((i) => i.type === "userMessage")?.clientId ?? null),
+    ).toEqual([null, "c-crash-steer"]);
   });
 });
