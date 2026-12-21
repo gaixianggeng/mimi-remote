@@ -395,9 +395,14 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
 	var forwardedHistory *appServerGatewayPendingHistoryRequest
+	var notificationRequest appServerGatewayPendingClientRequest
 	if strings.TrimSpace(frame.Method) == "" && frame.ID != nil {
 		claim := p.claimUpstreamResponse(payload, &frame)
+		notificationRequest = claim.clientRequest
 		if claim.dropReason != "" {
+			if claim.dropReason == "late" && (notificationRequest.method == "turn/start" || notificationRequest.method == "thread/queue/add") {
+				p.observeCodexReceipt(notificationRequest, &frame)
+			}
 			logGatewayDroppedResponse(p.runtimeID, claim.dropReason, frame.ID, claim.clientRequest.method, claim.droppedPending)
 			return upstreamFrameDecision{forwardPayload: payload, forward: false}
 		}
@@ -494,6 +499,9 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		}
 	}
 	forwardPayload, forward, policyErr := p.finishUpstreamThreadResponse(payload, frame)
+	if forward && policyErr == nil && notificationRequest.notificationThread != "" {
+		p.observeCodexReceipt(notificationRequest, &frame)
+	}
 	// 会话引用授权只能来自最终真正转发给客户端的历史：thread/read 作用域校验、
 	// list/search 裁剪都通过之后才登记，被拒绝或阻断的响应不能留下文件授权。
 	var releasePins func(time.Duration)
@@ -1105,7 +1113,7 @@ func gatewayFrameIsResponse(frame *appServerGatewayFrame) bool {
 
 // rememberPendingClientRequest 登记一条即将转发给上游的请求。成功响应要由这张表、
 // pendingThreads 或 pendingHistory 认领，都对不上就丢弃（见 unroutableResponseReason）。
-func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessage, method string) {
+func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessage, method string, params map[string]any) {
 	key := gatewayRequestIDKey(id)
 	if key == "" {
 		return
@@ -1118,7 +1126,15 @@ func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessag
 		p.pendingClientRequests = map[string]appServerGatewayPendingClientRequest{}
 	}
 	// 容量与 id 复用已在 admitClientRequest 把关；这里不再淘汰任何条目。
-	p.pendingClientRequests[key] = appServerGatewayPendingClientRequest{method: method, createdAt: now}
+	request := appServerGatewayPendingClientRequest{method: method, createdAt: now}
+	if p.runtimeID == appServerRuntimeCodexID && p.router != nil && p.router.codexNotifications != nil {
+		switch method {
+		case "turn/start", "thread/queue/add", "thread/resume", "thread/read":
+			request.notificationThread, _ = gatewayStringParam(params, "threadId")
+			request.notificationClient, _ = gatewayStringParam(params, "clientUserMessageId")
+		}
+	}
+	p.pendingClientRequests[key] = request
 }
 
 func (p *appServerGatewayPolicy) consumePendingClientRequest(id *json.RawMessage) (appServerGatewayPendingClientRequest, bool) {
@@ -1465,6 +1481,7 @@ func (p *appServerGatewayPolicy) pendingServerRequest(id *json.RawMessage) (appS
 // 可能改写注册表。projectID 优先取作用域 id —— iOS 用 /api/workspaces/resolve
 // 的 ws_… 标识 worktree 与子目录会话，退回根项目 id 会让它认不出这条路由。
 type threadRouteFacts struct {
+	subagent  bool
 	runtime   string
 	cwd       string
 	scopeID   string
@@ -1481,6 +1498,7 @@ func (p *appServerGatewayPolicy) threadRouteFacts(threadID string) threadRouteFa
 		return threadRouteFacts{}
 	}
 	facts := threadRouteFacts{
+		subagent: thread.readOnlySubagent,
 		runtime:  normalizeAppServerRuntimeID(thread.runtimeID),
 		cwd:      thread.cwd,
 		scopeID:  thread.scopeID,

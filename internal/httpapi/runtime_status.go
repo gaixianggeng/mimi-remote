@@ -1002,6 +1002,8 @@ type runtimeWebSocketRPC struct {
 	// 状态探针需要保留通知供后续消费；handoff 只轮询单个 thread，丢弃其他
 	// thread 的广播可避免长时间等待用户输入时无界积累内存。
 	dropNotifications bool
+	// 只读终态核对不拥有上游反向请求，连拒绝也不能代替原会话回复。
+	ignoreServerRequests bool
 }
 
 type runtimeWebSocketFrame struct {
@@ -1055,6 +1057,9 @@ func (c *runtimeWebSocketRPC) call(ctx context.Context, method string, params an
 			// 因此不能处理服务端 request；返回标准错误后继续等待原调用的响应，
 			// 避免相同 id 的服务端 request 被误判成成功 response。
 			if runtimeRPCFrameHasID(frame.ID) {
+				if c.ignoreServerRequests {
+					continue
+				}
 				if err := c.write(ctx, map[string]any{
 					"id": frame.ID,
 					"error": map[string]any{

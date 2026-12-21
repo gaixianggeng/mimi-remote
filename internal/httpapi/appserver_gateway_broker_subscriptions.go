@@ -16,6 +16,10 @@ type brokerSubscriptionRelease struct {
 
 // 调用方持有 b.mu。只读取任务标识，不缓存对话内容。
 func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool {
+	b.removeCompletedLocked()
+	if !b.canObserveOffline() {
+		return false
+	}
 	if b.threadHasActiveTurnLocked(threadID) {
 		return true
 	}

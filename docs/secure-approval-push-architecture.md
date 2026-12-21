@@ -271,7 +271,7 @@ Provider 只记录：请求计数、延迟、限速、APNs HTTP 状态/原因、
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
-| 一：`agentd` approval broker | 已完成 | Codex gateway 的上游连接升级为具名会话所有，客户端离线期间继续接住审批请求；Claude 复用常驻 bridge，并新增只读观察连接补上「agentd 不再读 bridge」的缺口。由 `app_server.approval_broker` 控制，默认关闭。 |
+| 一：`agentd` approval broker | 已完成 | Codex gateway 的上游连接升级为具名会话所有，客户端离线期间继续接住审批请求；Claude 复用常驻 bridge，并新增只读观察连接补上「agentd 不再读 bridge」的缺口。Codex 默认按有效接收端和在途任务自动托管，可通过 `app_server.approval_broker` 显式关闭。 |
 | 二：`agentd` 安全动作层 | 已完成 | `internal/pushbridge`：设备注册表、一次性动作句柄状态机、Provider 客户端。由 `push.enabled` 控制，默认使用官方服务；显式关闭或 Provider 不可用时不发送通知。 |
 | 三：iOS / iPadOS | 已完成 | 远程通知授权与 `aps-environment`、Device Token 生命周期、通知类别与两个需身份验证的动作、默认开启的通知偏好与自定义服务地址信任确认、Payload 白名单解码、前台恢复后的通知对账。 |
 | 四：最小 Provider | 已完成并部署 | `cmd/mimi-push-provider`。 |
@@ -378,9 +378,9 @@ SIGSEGV 打死整个 agentd。而「客户端离线、sink 为 nil」恰恰是 b
 「已被处理」，iOS 的 API 客户端对非 2xx 一律抛错，被一个 catch 兜住后全变成
 「结果未知」。这违反了本文档自己写的「UI 必须能表达已经由其他设备处理的状态」。
 
-**这三个里有两个直接打断了主消息通道**——broker 改的是 gateway 的连接生命周期，
-不是旁路。这也是 `app_server.approval_broker` 必须独立成开关并默认关闭的理由：
-推送本身是纯附加的，broker 不是。
+其中两个问题曾打断主消息通道。broker 改变了 gateway 的连接生命周期，
+因此保留独立开关。新版自动模式仅为有有效接收端的在途任务保留离线观察。
+升级和关闭方式见[运维手册](operations/push-provider-ops.zh-CN.md)。
 
 ### 一处运维上的坑
 

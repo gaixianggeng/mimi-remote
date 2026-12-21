@@ -198,7 +198,8 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 		// 支持 /api/push/live-activities 的 agentd 才回报；旧版缺字段时 App 不登记活动票据。
 		"live_activity": true,
 		// host_tag 与活动 attributes.hostTag 一致，App 据此把活动归到正确的 Mac。
-		"host_tag": r.push.HostTag(),
+		"host_tag":          r.push.HostTag(),
+		"codex_observation": r.codexObservationStatus(),
 	})
 }
 
