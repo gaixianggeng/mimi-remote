@@ -124,7 +124,8 @@ final class LockScreenApprovalStore: ObservableObject {
 	private let providerClientFactory: ProviderClientFactory
 	private let requestAuthorization: NotificationAuthorizationRequest
 	private let permissionUndetermined: () async -> Bool
-	private let identity: PushInstallationIdentity?
+	private let identityStore: PushInstallationIdentityStore
+    private var identity: PushInstallationIdentity?
 	private var deviceTokenContinuations: [CheckedContinuation<String, Error>] = []
 	private var cachedDeviceToken: String?
 	// MainActor 会在 await 期间重入。注册、Profile 切换和关闭必须经过同一条队列，
@@ -138,7 +139,7 @@ final class LockScreenApprovalStore: ObservableObject {
         ticketStore: PushTicketStore = PushTicketStore(),
 		identityStore: PushInstallationIdentityStore = PushInstallationIdentityStore(),
         environment: PushEnvironment = .current(),
-		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCache.clear() },
+		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCacheWriter.clear() },
 		providerClientFactory: @escaping ProviderClientFactory = { PushProviderClient(baseURL: $0) },
 		permissionUndetermined: (() async -> Bool)? = nil,
 		requestAuthorization: NotificationAuthorizationRequest? = nil
@@ -157,6 +158,12 @@ final class LockScreenApprovalStore: ObservableObject {
 		self.requestAuthorization = requestAuthorization ?? {
 			try await NotificationAuthorizationController.shared.authorize(requestIfNeeded: false)
 		}
+        self.identityStore = identityStore
+        restoreIdentityIfNeeded()
+    }
+
+    private func restoreIdentityIfNeeded() {
+        guard identity == nil else { return }
 		do {
 			let resolution = try Self.resolveIdentity(
 				defaults: defaults,
@@ -237,6 +244,7 @@ final class LockScreenApprovalStore: ObservableObject {
 		if hasPendingDisable { return L10n.text("ui.push_disable_incomplete") }
 		guard notificationsEnabled else { return L10n.text("ui.push_status_off") }
         if !sourceWarnings.isEmpty && !notificationProfileIDs.isEmpty { return L10n.text("ui.push_partial") }
+        if !notificationProfileIDs.isEmpty, status == .off { return L10n.text("ui.push_status_on") }
 		switch status {
 		case .active: return L10n.text("ui.push_status_on")
 		case .permissionRequired: return L10n.text("ui.push_permission_required")
@@ -255,6 +263,8 @@ final class LockScreenApprovalStore: ObservableObject {
                      secondary: Bool = false) async {
         await withBindingOperation {
             guard !forgotten.contains(profileID), !Task.isCancelled else { return }
+            restoreIdentityIfNeeded()
+            guard identity != nil else { return }
             let previousStatus = status
             defer {
                 publishSources()
@@ -293,7 +303,7 @@ final class LockScreenApprovalStore: ObservableObject {
 						try await client.unregisterPushDevice(deviceID: identity.deviceID)
 						defaults.set(false, forKey: Key.enabled)
 						defaults.set(true, forKey: Key.registrationNeedsRepair)
-						await clearOffStateArtifacts()
+                        if sources?.enabled.isEmpty != false { await clearOffStateArtifacts() }
 					} catch {
 						markRegistrationFailed()
 						return
@@ -919,7 +929,7 @@ final class LockScreenApprovalStore: ObservableObject {
 		let fingerprint = Self.deviceTokenFingerprint(hex)
 		let shouldRefresh = notificationsEnabled && isEnabled &&
 			defaults.string(forKey: Key.deviceTokenFingerprint) != fingerprint
-        if cachedDeviceToken != hex { tokenRevision &+= 1 }
+        if cachedDeviceToken != hex && deviceTokenContinuations.isEmpty { tokenRevision &+= 1 }
         cachedDeviceToken = hex
         let waiting = deviceTokenContinuations
         deviceTokenContinuations = []
@@ -1138,6 +1148,11 @@ final class LockScreenApprovalStore: ObservableObject {
         #if canImport(UIKit)
         UIApplication.shared.registerForRemoteNotifications()
         #endif
+        let timeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.handleDeviceTokenFailure(URLError(.timedOut))
+        }
+        defer { timeout.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             deviceTokenContinuations.append(continuation)
         }
@@ -1417,10 +1432,11 @@ extension LockScreenApprovalStore {
             }
             status = .active(expiresAt: expiry)
         } catch {
-            if generation != preferenceGeneration || forgotten.contains(id) {
+            if generation != preferenceGeneration {
                 sources.markRemoving(id)
             } else if !Task.isCancelled {
-                sourceWarnings[id] = "ui.push_status_unavailable"
+                sourceWarnings[id] = (error as? PushSourceRegistry.RegistrationError) == .missingProof
+                    ? "ui.push_missing_proof" : "ui.push_status_unavailable"
                 markRegistrationFailed()
                 NotificationRouteDiagnostics.record(stage: "registration", outcome: "pending")
             }
@@ -1430,9 +1446,10 @@ extension LockScreenApprovalStore {
     /// 调用方已经经过冷启动和前台恢复门禁。先检查廉价索引，非当前电脑不启动业务连接。
     func maintainSources(appStore: AppStore, force: Bool = false) async {
         guard !Task.isCancelled else { return }
+        restoreIdentityIfNeeded()
+        guard identity != nil else { return }
         let profiles = appStore.connectionProfiles
         let active = appStore.activeConnectionProfileID
-        let paired = Set(profiles.map(\.id))
         if !notificationsEnabled {
             if hasPendingDisable { await disableAll(appStore: appStore) }
             return
@@ -1442,11 +1459,9 @@ extension LockScreenApprovalStore {
         let authorizationChanged = lastAuthorization != auth
         lastAuthorization = auth
         let fingerprint = cachedDeviceToken.map(Self.deviceTokenFingerprint)
-        for (id, info) in sources?.index ?? [:] where info.removing || !paired.contains(id) {
+        // 空列表也可能只是凭据恢复尚未提交，绝不根据列表缺项推断用户已删除配对。
+        for (id, info) in sources?.index ?? [:] where info.removing {
             await forgetSource(id, client: nil)
-        }
-        if let legacy = registeredProfileID, !paired.contains(legacy) {
-            await forgetSource(legacy, client: nil)
         }
         let ordered = profiles.filter { $0.id == active } + profiles.filter { $0.id != active }
         for profile in ordered {
@@ -1474,7 +1489,9 @@ extension LockScreenApprovalStore {
                 Date().timeIntervalSince(last) >= 3600 ||
                 (id == registeredProfileID && (defaults.string(forKey: Key.deviceTokenFingerprint) != fingerprint ||
                     (defaults.object(forKey: Key.ticketExpiresAt) as? Date ?? .distantPast).timeIntervalSinceNow < 7 * 86400))
-            guard force || due || authorizationChanged || sourceWarnings[id] != nil else { continue }
+            let needsRepair = sourceWarnings[id] == "ui.push_status_unavailable" ||
+                sourceWarnings[id] == "ui.push_reconnect_source"
+            guard force || due || authorizationChanged || needsRepair else { continue }
             do {
                 let client = try await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
                 guard !Task.isCancelled, notificationsEnabled, active == appStore.activeConnectionProfileID else { return }
@@ -1541,6 +1558,17 @@ extension LockScreenApprovalStore {
                 sourceWarnings[id] = "ui.push_disable_incomplete"
             }
         }
+    }
+
+    func verifiedRouteTicket(
+        _ notification: LockScreenApprovalNotification, id: String, client: AgentAPIClient
+    ) async throws -> String? {
+        guard let sources, sources.index[id] != nil else { return try ticketForRoute(notification, id: id) }
+        guard try await client.pushStatus(timeout: 5).profileID == notification.profileID else {
+            throw LockScreenApprovalRoutingError.sourceProfileUnavailable
+        }
+        _ = try ticketForRoute(notification, id: id)
+        return try await sources.resolvedProof(id, client: client)
     }
 
     func isMultiSource(_ id: String) -> Bool { sources?.index[id] != nil }

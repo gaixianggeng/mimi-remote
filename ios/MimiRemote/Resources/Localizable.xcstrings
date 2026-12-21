@@ -30664,6 +30664,22 @@
         }
       }
     },
+    "ui.push_missing_proof": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The notification credential is missing. Registration will resume after the previous one expires."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机缺少通知凭据，原登记到期后将自动重新登记。"
+          }
+        }
+      }
+    },
     "ui.push_partial": {
       "localizations": {
         "en": {

@@ -108,6 +108,10 @@ struct PushProviderClient {
         guard let http = response as? HTTPURLResponse else {
             throw PushProviderError.malformedResponse
         }
+        // 密钥已轮换时原票已无法投递，Provider 也无法为它创建撤销条目。
+        if path == "/v1/ticket/revoke", http.statusCode == 400,
+           let fields = try? JSONDecoder().decode([String: String].self, from: data),
+           fields["error"] == "invalid_ticket" { return data }
         guard (200..<300).contains(http.statusCode) else {
             throw PushProviderError.rejected(status: http.statusCode)
         }

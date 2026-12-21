@@ -3,6 +3,8 @@ import Foundation
 /// 只在读写这台电脑时访问对应的 Keychain 槽。索引可用于启动时排程，不能代替票据授权。
 @MainActor
 final class PushSourceRegistry {
+    enum RegistrationError: Error { case missingProof }
+
     struct Index: Codable {
         let tag: String
         let expires: Date?
@@ -107,7 +109,7 @@ final class PushSourceRegistry {
 
     func routeTicket(_ id: String, tag: String, deviceID: String) throws -> String {
         guard index[id]?.removing == false, let item = try read(id), item.tag == tag,
-              item.deviceID == deviceID, let current = item.current, current.expiry > Date()
+              item.deviceID == deviceID, let current = item.candidate ?? item.current, current.expiry > Date()
         else { throw LockScreenApprovalRoutingError.sourceCredentialUnavailable }
         return current.ticket
     }
@@ -125,6 +127,21 @@ final class PushSourceRegistry {
         return try await client.pushRegistration(deviceID: item.deviceID, ticket: item.current?.ticket)
     }
 
+    func resolvedProof(_ id: String, client: AgentAPIClient) async throws -> String {
+        guard let item = try read(id), index[id]?.removing == false else {
+            throw LockScreenApprovalRoutingError.sourceCredentialUnavailable
+        }
+        if let candidate = item.candidate {
+            let remote = try await lookup(item, client: client)
+            guard remote.status == "active", index[id]?.removing == false else {
+                throw LockScreenApprovalRoutingError.sourceCredentialUnavailable
+            }
+            if remote.operationID == candidate.operation { return candidate.ticket }
+        }
+        guard let current = item.current else { throw LockScreenApprovalRoutingError.sourceCredentialUnavailable }
+        return current.ticket
+    }
+
     func sync(
         id: String, tag: String, url: String, client: AgentAPIClient, environment: PushEnvironment,
         legacy: Grant?, fingerprint: String?, token: () async throws -> String,
@@ -137,6 +154,10 @@ final class PushSourceRegistry {
             }
             item = saved
         } else {
+            if let expiry = index[id]?.expires, expiry > Date() {
+                // 未确认原槽退役前再开一槽可能导致重复通知。
+                throw RegistrationError.missingProof
+            }
             // 仅升级原登记时沿用原 ID。新订阅不能继承已丢失票据的旧通知。
             item = Registration(tag: tag, deviceID: legacy == nil
                 ? PushInstallationIdentity.make().deviceID : identity.deviceID, current: legacy)
@@ -225,7 +246,8 @@ final class PushSourceRegistry {
     func remove(_ id: String, client: AgentAPIClient?) async throws {
         markRemoving(id)
         if var item = try read(id) {
-            if let client, let remote = try? await lookup(item, client: client),
+            if let client, (try? await client.pushStatus(timeout: 5))?.profileID == item.tag,
+               let remote = try? await lookup(item, client: client),
                let version = remote.registrationVersion, version > 0 {
                 if item.candidate != nil && remote.operationID == item.candidate?.operation {
                     try item.confirm(remote)

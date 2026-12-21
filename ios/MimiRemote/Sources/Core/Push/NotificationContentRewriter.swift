@@ -59,6 +59,10 @@ enum NotificationContentRewriter {
         switch notification.event {
         case .completed, .interrupted, .failed:
             guard let key = bodyLocalizationKey(for: notification) else { return false }
+            // 旧 Provider 只用 session_tag 分组。扩展可用现有匿名字段补齐来源，
+            // 让同名、同线程号的两台电脑在通知中心保持独立。
+            content.threadIdentifier = [notification.profileID, notification.runtime.rawValue,
+                                        notification.sessionTag].joined(separator: ".")
             let result = localize(key)
             if notification.event != .failed { content.sound = nil }
             content.interruptionLevel = .active

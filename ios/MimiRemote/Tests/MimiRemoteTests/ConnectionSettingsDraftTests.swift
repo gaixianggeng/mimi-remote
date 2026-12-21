@@ -624,12 +624,22 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             expectedTitle: String? = nil,
             context: String
         ) throws {
+            // UIKit 先改栈深度，SwiftUI 随后回写 path。需等可见控制器和路径都完成
+            // 转场，再模拟下一次点按，否则上次 pop 的回写可能覆盖下一次 push。
             let settled = waitUntil {
                 nav.viewControllers.count == expectedCount
+                    && navigation.devicePath.count + 1 == expectedCount
+                    && nav.visibleViewController === nav.topViewController
+                    && nav.topViewController?.viewIfLoaded?.window != nil
                     && nav.transitionCoordinator == nil
                     && !(nav.topViewController?.view.subviews.isEmpty ?? true)
                     && !((nav.topViewController?.navigationItem.title ?? "").isEmpty)
                     && (expectedTitle == nil || nav.topViewController?.navigationItem.title == expectedTitle)
+            }
+            if settled {
+                var nextRunLoop = false
+                DispatchQueue.main.async { nextRunLoop = true }
+                XCTAssertTrue(waitUntil { nextRunLoop })
             }
             XCTAssertTrue(settled, "\(context): 顶层页面应完成转场并带标题和内容子视图")
             let top = try XCTUnwrap(nav.topViewController, context)

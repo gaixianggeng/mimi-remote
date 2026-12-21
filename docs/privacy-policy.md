@@ -61,7 +61,7 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 #### 消息通知
 
-消息通知偏好默认开启。首次查看运行中的会话时，如尚未授权，App 会显示一次可关闭的提示。点按开启或主动设置定时提醒时，App 才会请求系统权限。已授权且电脑支持时，App 自动登记会话结束通知。新版仅在本轮完成、失败或中断时提醒。审批、提问和等待状态留在会话内。旧版设备仍可能接收下文列出的审批和等待通知。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
+消息通知偏好默认开启。首次查看运行中的会话时，如尚未授权，App 会显示一次可关闭的提示。点按开启或主动设置定时提醒时，App 才会请求系统权限。已授权后，App 会在每台支持多电脑通知的已配对电脑上分别登记会话结束通知。切换电脑不影响其他来源。各来源凭据分别保存在本机钥匙串中。忘记电脑时仅撤销该来源的通知凭据。新版仅在本轮完成、失败或中断时提醒。审批、提问和等待状态留在会话内。旧版设备仍可能接收下文列出的审批和等待通知。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
 
 官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后，实时发送给该服务的字段仅限：
 
@@ -170,7 +170,7 @@ Canceling auto-renewal does not immediately delete records or end access for a p
 
 #### Message notifications
 
-The notification preference defaults to on. If permission is undecided, a dismissible suggestion appears once in a running session. The app requests permission when you choose to enable notifications or schedule a reminder. With permission and a supported computer, registration is automatic. The current app only notifies you when a turn completes, fails, or stops. Questions and approvals stay in the session. Earlier versions can still receive approval and waiting notifications as described below. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
+The notification preference defaults to on. If permission is undecided, a dismissible suggestion appears once in a running session. The app requests permission when you choose to enable notifications or schedule a reminder. Once you grant permission, the app registers each paired computer that supports multi-computer notifications. Switching computers keeps other registrations active. Credentials are stored separately in the device’s Keychain. Forgetting a computer revokes its notification credentials only. The current app only notifies you when a turn completes, fails, or stops. Questions and approvals stay in the session. Earlier versions can still receive approval and waiting notifications as described below. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
 
 The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled, the fields sent to the service in real time are limited to:
 

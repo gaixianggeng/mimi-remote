@@ -674,6 +674,7 @@ struct RootView: View {
             appStore.activeConnectionProfileID ?? "",
             String(lockScreenApprovalStore.tokenRevision),
             foregroundResume.isInFlight ? "resuming" : "settled",
+            appStore.hasPendingKeychainRecovery ? "locked" : "ready",
             appStore.connectionProfiles.map(\.id).joined(separator: ","),
 			lockScreenApprovalStore.notificationsEnabled ? "on" : "off",
 			hasCompletedInitialBootstrap ? "ready" : "bootstrapping",
@@ -951,7 +952,7 @@ struct RootView: View {
             let destination = try await client.pushActionRoute(
                 actionID: notification.actionID,
                 deviceID: notification.deviceID,
-                ticket: try lockScreenApprovalStore.ticketForRoute(notification, id: id)
+                ticket: try await lockScreenApprovalStore.verifiedRouteTicket(notification, id: id, client: client)
             )
             guard destination.matches(notification, requireAuthorization: lockScreenApprovalStore.isMultiSource(id)) else {
                 throw AgentAPIError.server(status: 403, message: "")

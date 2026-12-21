@@ -43,7 +43,7 @@ final class NotificationContentRewriterTests: XCTestCase {
         XCTAssertEqual(content.title, "本轮已完成")
         XCTAssertEqual(content.subtitle, "")
         XCTAssertEqual(content.body, "重构登录页 · Codex")
-        XCTAssertEqual(content.threadIdentifier, messageTag)
+        XCTAssertEqual(content.threadIdentifier, "\(notification.profileID).codex.\(messageTag)")
         XCTAssertEqual(content.categoryIdentifier, "MIMI_APPROVAL_DETAILS")
         XCTAssertNil(content.sound)
         XCTAssertEqual(content.interruptionLevel, .active)
@@ -132,7 +132,7 @@ final class NotificationContentRewriterTests: XCTestCase {
             XCTAssertEqual(content.title, "本轮已完成")
             XCTAssertEqual(content.body, "Codex 的任务已结束，点按查看")
             XCTAssertNil(content.sound)
-            XCTAssertEqual(content.threadIdentifier, messageTag)
+            XCTAssertEqual(content.threadIdentifier, "\(notification.profileID).codex.\(messageTag)")
         }
     }
 
