@@ -10,10 +10,13 @@ struct ComposerPermissionMenu: View {
     let preservesThreadPermissionSettings: Bool
     let permissionAccessibilityValue: String
     let tint: Color
+    var activePermissionTint: Color? = nil
     let reduceMotion: Bool
     let usesPhoneStyle: Bool
     /// 窄档收进「选项」菜单时作为子菜单出现，入口用普通菜单行而不是工具栏胶囊（#835 D3）。
     var presentsAsSubmenu = false
+    /// iPhone 展开态输入栏直接外露纯图标权限按钮，省去进「选项」二级菜单的步骤。
+    var iconOnlyToolbar = false
     let onSelectMode: (ComposerPermissionMode) -> Void
     let onSelectProfile: (CodexAppServerPermissionProfileSummary) -> Void
 
@@ -43,7 +46,7 @@ struct ComposerPermissionMenu: View {
             }
             Section(L10n.text("ui.permission_status")) {
                 if let activeProfileID {
-                    Text(L10n.format("ui.session_permission_settings_value", activeProfileID))
+                    Text(L10n.format("ui.session_permission_settings_value", displayName(for: activeProfileID)))
                 }
                 if preservesThreadPermissionSettings {
                     Text(L10n.text("ui.follow_the_current_thread_permissions"))
@@ -61,11 +64,13 @@ struct ComposerPermissionMenu: View {
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.permission_mode"))
         .accessibilityValue(permissionAccessibilityValue)
+        .accessibilityIdentifier(presentsAsSubmenu ? "" : "composer.permission")
     }
 
+    @ViewBuilder
     private var toolbarLabel: some View {
-        ComposerToolbarControlLabel(
-            title: labelTitle,
+        let base = ComposerToolbarControlLabel(
+            title: iconOnlyToolbar ? nil : labelTitle,
             systemImage: labelSystemImage,
             trailingSystemImage: nil,
             isSelected: false,
@@ -74,6 +79,27 @@ struct ComposerPermissionMenu: View {
             accessibilityLabel: L10n.text("ui.permission_mode"),
             usesPhoneStyle: usesPhoneStyle,
             usesCondensedTitle: false
+        )
+        if iconOnlyToolbar && hasDivergentActiveSessionPermission {
+            // 当前会话服务端权限与下回合本地选择不同，在图标右上角用当前权限色点提示差异。
+            base.overlay(alignment: .topTrailing) {
+                Circle()
+                    .fill(activePermissionTint ?? tint)
+                    .frame(width: 6, height: 6)
+                    .offset(x: -9, y: 10)
+                    .accessibilityHidden(true)
+            }
+        } else {
+            base
+        }
+    }
+
+    private var hasDivergentActiveSessionPermission: Bool {
+        ComposerPermissionMenuLabel.hasDivergentActiveSessionPermission(
+            preservesThreadSettings: preservesThreadPermissionSettings,
+            selectedMode: selectedMode,
+            selectedProfileID: selectedProfileID,
+            activeProfileID: activeProfileID
         )
     }
 
@@ -101,7 +127,7 @@ struct ComposerPermissionMenu: View {
             activeProfileID: activeProfileID
         ) {
         case .inherited: L10n.text("ui.follow_the_current_thread_permissions")
-        case .sessionProfile(let id): id
+        case .sessionProfile(let id): displayName(for: id)
         case .nextMode(let mode): L10n.format("ui.next_turn_permission_value", mode.title)
         case .nextProfile(let id): L10n.format("ui.next_turn_permission_value", displayName(for: id))
         }
@@ -137,5 +163,54 @@ enum ComposerPermissionMenuLabel: Equatable {
             return activeProfileID.map(Self.sessionProfile) ?? .inherited
         }
         return selectedProfileID.map(Self.nextProfile) ?? .nextMode(selectedMode)
+    }
+
+    static func hasDivergentActiveSessionPermission(
+        preservesThreadSettings: Bool,
+        selectedMode: ComposerPermissionMode,
+        selectedProfileID: String?,
+        activeProfileID: String?
+    ) -> Bool {
+        guard !preservesThreadSettings,
+              let activeProfileID = activeProfileID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !activeProfileID.isEmpty else {
+            return false
+        }
+        if let selectedProfileID = selectedProfileID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !selectedProfileID.isEmpty {
+            return activeProfileID.caseInsensitiveCompare(selectedProfileID) != .orderedSame
+        }
+        if let activeMode = ComposerPermissionMode(builtInPermissionProfileID: activeProfileID) {
+            return activeMode != selectedMode
+        }
+        return true
+    }
+}
+
+extension ComposerView {
+    var showsInlineNarrowPermissionControl: Bool {
+        ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: composerTier,
+            usesIntegratedPhoneComposer: usesIntegratedPhoneComposer,
+            availableWidth: availableWidth,
+            allowsTurnSettingsEditing: composerTurnSettingsPolicy.allowsTurnSettingsEditing
+        )
+    }
+
+    var activePermissionTint: Color? {
+        guard let activeProfileID = activePermissionProfile?.id else {
+            return nil
+        }
+        if let mode = ComposerPermissionMode(builtInPermissionProfileID: activeProfileID) {
+            return permissionTint(for: mode)
+        }
+        return themeStore.tokens(for: colorScheme).accent
+    }
+
+    @ViewBuilder
+    var narrowPermissionToolbarControl: some View {
+        if showsInlineNarrowPermissionControl {
+            makePermissionMenu(presentsAsSubmenu: false, iconOnlyToolbar: true)
+        }
     }
 }

@@ -26,6 +26,8 @@ struct SessionsResponse: Codable {
 
 struct SessionsPage: Equatable {
     let sessions: [AgentSession]
+    /// 本地开始取页的时间，只用于合并迟到的状态，不参与列表内容判等。
+    let requestedAt: Date?
     let nextCursor: String?
     let hasMore: Bool
     let listMeta: SessionListMeta?
@@ -58,6 +60,7 @@ struct SessionsPage: Equatable {
 
     init(response: SessionsResponse) {
         self.sessions = response.sessions
+        self.requestedAt = nil
         self.nextCursor = response.nextCursor
         self.hasMore = response.hasMore ?? false
         self.listMeta = nil
@@ -67,6 +70,7 @@ struct SessionsPage: Equatable {
 
     init(
         sessions: [AgentSession],
+        requestedAt: Date? = nil,
         nextCursor: String? = nil,
         hasMore: Bool = false,
         listMeta: SessionListMeta? = nil,
@@ -74,6 +78,7 @@ struct SessionsPage: Equatable {
         observedAdvancedPageCount: Int? = nil
     ) {
         self.sessions = sessions
+        self.requestedAt = requestedAt
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.listMeta = listMeta
@@ -1317,6 +1322,11 @@ struct CodexAppServerActivePermissionProfile: Codable, Hashable {
     let id: String
     let extends: String?
 
+    init(id: String, extends: String? = nil) {
+        self.id = id
+        self.extends = extends
+    }
+
     init?(value: CodexAppServerJSONValue?) {
         guard let object = value?.objectValue,
               let id = object["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1327,6 +1337,111 @@ struct CodexAppServerActivePermissionProfile: Codable, Hashable {
         self.id = id
         self.extends = object["extends"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty
+    }
+
+    static func hasPermissionStateFields(in source: [String: CodexAppServerJSONValue]) -> Bool {
+        source.keys.contains("activePermissionProfile")
+            || source.keys.contains("sandbox")
+            || source.keys.contains("sandboxPolicy")
+            || source.keys.contains("sandbox_policy")
+    }
+
+    /// 优先采用服务端显式返回的 `activePermissionProfile`；适配器或旧服务端返回 `null`/缺省时，
+    /// 根据服务端权威返回的 `sandbox` / `sandboxPolicy`、`approvalPolicy` 与 `approvalsReviewer`
+    /// 推导出当前会话实际生效的内建权限档位，避免 iOS 仅显示本地「下回合」缓存。
+    static func resolved(from source: [String: CodexAppServerJSONValue]) -> CodexAppServerActivePermissionProfile? {
+        if let explicit = CodexAppServerActivePermissionProfile(value: source["activePermissionProfile"]) {
+            return explicit
+        }
+        guard let id = inferredBuiltInProfileID(from: source) else {
+            return nil
+        }
+        return CodexAppServerActivePermissionProfile(id: id, extends: nil)
+    }
+
+    static func resolved(
+        from options: CodexAppServerTurnOptions,
+        runtimeProvider: String? = nil
+    ) -> CodexAppServerActivePermissionProfile? {
+        guard !options.preservesThreadPermissionSettings else {
+            return nil
+        }
+        let explicitID = options.permissionProfileID?
+            .trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty
+        let provider = (runtimeProvider ?? options.runtimeProvider)
+            .map(CodexAppServerSessionRuntime.normalizedRuntimeProvider)
+        if options.collaborationMode == .plan {
+            let isFullAccess = explicitID == ":danger-full-access"
+                || (explicitID == nil && options.sandboxMode == .dangerFullAccess)
+            // Claude 适配器在 collaborationMode=plan 下优先级高于所有沙盒/审批档位，运行时切入只读 plan；
+            // Antigravity 适配器在非完全访问下同样切入 plan，并与 thread/resume 回报的只读语义保持一致。
+            if provider == "claude" || (provider == "agy" && !isFullAccess) {
+                return CodexAppServerActivePermissionProfile(id: ":read-only", extends: nil)
+            }
+        }
+        if let explicitID {
+            return CodexAppServerActivePermissionProfile(id: explicitID, extends: nil)
+        }
+        let reviewer = normalizedPolicyToken(options.approvalsReviewer)
+        switch options.sandboxMode {
+        case .readOnly:
+            return CodexAppServerActivePermissionProfile(id: ":read-only", extends: nil)
+        case .dangerFullAccess:
+            return CodexAppServerActivePermissionProfile(id: ":danger-full-access", extends: nil)
+        case .workspaceWrite:
+            if options.approvalPolicy == .onRequest {
+                if reviewer == "acceptedits" {
+                    return CodexAppServerActivePermissionProfile(id: ":accept-edits", extends: nil)
+                }
+                if reviewer == "autoreview" || reviewer == "guardiansubagent" {
+                    return CodexAppServerActivePermissionProfile(id: ":auto-approve", extends: nil)
+                }
+            }
+            return CodexAppServerActivePermissionProfile(id: ":workspace", extends: nil)
+        }
+    }
+
+    private static func inferredBuiltInProfileID(from source: [String: CodexAppServerJSONValue]) -> String? {
+        let rawSandbox = source["sandbox"] ?? source["sandboxPolicy"] ?? source["sandbox_policy"]
+        let sandboxTypeRaw = rawSandbox?.stringValue ?? rawSandbox?.objectValue?["type"]?.stringValue
+        guard let sandboxType = normalizedPolicyToken(sandboxTypeRaw) else {
+            return nil
+        }
+        let approvalPolicy = normalizedPolicyToken(
+            source["approvalPolicy"]?.stringValue ?? source["approval_policy"]?.stringValue
+        )
+        let reviewer = normalizedPolicyToken(
+            source["approvalsReviewer"]?.stringValue ?? source["approvals_reviewer"]?.stringValue
+        )
+
+        switch sandboxType {
+        case "readonly":
+            return ":read-only"
+        case "dangerfullaccess":
+            return ":danger-full-access"
+        case "workspacewrite":
+            if approvalPolicy == "onrequest" {
+                if reviewer == "acceptedits" {
+                    return ":accept-edits"
+                }
+                if reviewer == "autoreview" || reviewer == "guardiansubagent" {
+                    return ":auto-approve"
+                }
+            }
+            return ":workspace"
+        default:
+            return nil
+        }
+    }
+
+    private static func normalizedPolicyToken(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        return normalized.isEmpty ? nil : normalized
     }
 }
 

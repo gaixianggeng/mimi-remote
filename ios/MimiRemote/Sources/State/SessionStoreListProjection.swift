@@ -247,8 +247,19 @@ extension SessionStore {
         }
     }
 
-    func sessions(_ items: [AgentSession], in workspace: AgentWorkspace) -> [AgentSession] {
-        items.map { session($0, in: workspace) }
+    func sessions(_ page: SessionsPage, in workspace: AgentWorkspace) -> [AgentSession] {
+        page.sessions.map { session(sessionPreservingObservedCompletion($0, requestedAt: page.requestedAt), in: workspace) }
+    }
+
+    // AGY 可能在结束前取到 running，等其它目录读完或滚动停下才提交。
+    // 只忽略跨过这次结束且无更新证据的旧行，后续请求仍能发现同秒启动的新任务。
+    func sessionPreservingObservedCompletion(_ incoming: AgentSession, requestedAt: Date?) -> AgentSession {
+        guard incoming.runtimeProvider == "agy", incoming.activityState.isRunning, incoming.activeTurnID == nil,
+              let requestedAt, let finishedAt = historyCompletionObservedAtBySessionID[incoming.id],
+              requestedAt < finishedAt, let current = sessionsByID[incoming.id],
+              (incoming.updatedAt ?? .distantPast) <= (current.updatedAt ?? .distantPast)
+        else { return incoming }
+        return current
     }
 
     func sessionPreservingHarnessModel(_ incoming: AgentSession) -> AgentSession {

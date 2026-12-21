@@ -25,7 +25,7 @@ func TestDeepSeekRuntimeStatusRequiresAuthenticatedModels(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness := newFakeDeepSeekHarness(t)
-			harness.handle(harnessclient.MethodSessionModelCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
+			harness.handle(harnessclient.MethodModelsCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
 				return json.RawMessage(tc.models), nil
 			})
 			hs := harness.serve()

@@ -194,7 +194,12 @@ func (r *Router) harnessNativeRPCHandler(w http.ResponseWriter, req *http.Reques
 		writeHarnessNativeResult(w, rpcID, raw)
 
 	case harnessNativeMethodSessionModelCatalog:
-		raw, catalogErr := upstream.CallRaw(ctx, harnessclient.MethodSessionModelCatalog, parsed.Forward)
+		// 移动端的动作名保持 session/modelCatalog 不变，但 DSH 0.3 的上游方法
+		// 已改名为 models/catalog；只在明确的 404 下回退旧名字，兼容旧版 Harness。
+		raw, catalogErr := upstream.CallRaw(ctx, harnessclient.MethodModelsCatalog, parsed.Forward)
+		if errors.Is(catalogErr, harnessclient.ErrMethodNotFound) {
+			raw, catalogErr = upstream.CallRaw(ctx, harnessclient.MethodSessionModelCatalog, parsed.Forward)
+		}
 		if catalogErr != nil {
 			writeHarnessNativeUpstreamFailure(w, rpcID, catalogErr)
 			return

@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -176,12 +179,28 @@ func (c *Client) SearchSessions(ctx context.Context, query string) (SessionSearc
 	return result, nil
 }
 
+// ModelCatalogRaw 取模型目录的原始 value，供原生中继原样下发。
+//
+// DeepSeek Harness 0.3 将方法从 session/modelCatalog 改名为 models/catalog。先调用
+// 新名字，只有上游明确回答 HTTP 404 时才回退旧名字；业务错误不能掩盖也不能重试。
+// 该方法的描述符没有参数，必须传空对象而不是省略。
+func (c *Client) ModelCatalogRaw(ctx context.Context) (json.RawMessage, error) {
+	raw, err := c.CallRaw(ctx, MethodModelsCatalog, map[string]any{})
+	if err == nil || !errors.Is(err, ErrMethodNotFound) {
+		return raw, err
+	}
+	return c.CallRaw(ctx, MethodSessionModelCatalog, map[string]any{})
+}
+
 // ModelCatalog 取模型目录。
 func (c *Client) ModelCatalog(ctx context.Context) (ModelCatalogResult, error) {
-	var result ModelCatalogResult
-	// 该方法描述符里没有参数，必须传空对象而不是省略。
-	if err := c.Call(ctx, MethodSessionModelCatalog, map[string]any{}, &result); err != nil {
+	raw, err := c.ModelCatalogRaw(ctx)
+	if err != nil {
 		return ModelCatalogResult{}, err
+	}
+	var result ModelCatalogResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return ModelCatalogResult{}, fmt.Errorf("harnessclient: 解析模型目录失败：%w", err)
 	}
 	return result, nil
 }

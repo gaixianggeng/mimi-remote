@@ -18,9 +18,18 @@ enum WideSidebarPolicy {
     }
 
     struct SessionRowItem: Identifiable, Equatable {
+        struct PresentationID: Hashable {
+            let kind: SessionSidebarSectionKind
+            let sessionID: SessionID
+        }
+
         let session: AgentSession
         let kind: SessionSidebarSectionKind
         var id: SessionID { session.id }
+
+        // 两个 ForEach 共用 LazyVStack。跨组时重建行，避免保留上一组的角标、焦点和按钮动作。
+        // 导航、去重和键盘快捷键仍使用会话本身的 ID。
+        var presentationID: PresentationID { .init(kind: kind, sessionID: id) }
     }
 
     struct SessionBuckets: Equatable {
@@ -434,7 +443,7 @@ extension UnifiedWorkbenchShell {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 4)
 
-                        ForEach(buckets.dutyRows) { item in
+                        ForEach(buckets.dutyRows, id: \.presentationID) { item in
                             wideSidebarSessionRow(
                                 item: item,
                                 isFocused: openSessionID == item.session.id && isViewingSession,
@@ -469,7 +478,7 @@ extension UnifiedWorkbenchShell {
                             .padding(.horizontal, 8)
                             .padding(.bottom, 4)
 
-                        ForEach(buckets.recentRows) { item in
+                        ForEach(buckets.recentRows, id: \.presentationID) { item in
                             wideSidebarSessionRow(
                                 item: item,
                                 isFocused: openSessionID == item.session.id && isViewingSession,
@@ -619,14 +628,17 @@ extension UnifiedWorkbenchShell {
         .accessibilityIdentifier("sidebar.workspace.\(project.id)")
     }
 
-    func openWideSidebarSession(_ session: AgentSession, layout: WorkbenchLayout) {
+    func openWideSidebarSession(_ id: SessionID, layout: WorkbenchLayout) {
+        guard let session = sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == id }) else {
+            return
+        }
         let projectID = session.projectID
         if sessionStore.sidebarProjects.contains(where: { $0.id == projectID }) {
             wideSelectedWorkspaceID = projectID
             workspaceBrowseSelection.record(projectID)
         }
         let source: WorkbenchRootPage = activeWideSelectedProject == nil ? .sessions : .workspaces
-        openSession(session, source: source, layout: layout)
+        open(.session(id), source: source, layout: layout)
     }
 
     private func wideSidebarSessionRow(
@@ -645,7 +657,7 @@ extension UnifiedWorkbenchShell {
         )
 
         return Button {
-            openWideSidebarSession(session, layout: layout)
+            openWideSidebarSession(session.id, layout: layout)
         } label: {
             HStack(spacing: 9) {
                 SessionGeometricGlyph(

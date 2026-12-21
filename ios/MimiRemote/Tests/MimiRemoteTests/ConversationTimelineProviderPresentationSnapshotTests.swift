@@ -469,6 +469,123 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         )
     }
 
+    func testUserMessageFooterStatesStayUnifiedOnSingleLine() async throws {
+        let dependencies = makeDependencies()
+        let time = Date(timeIntervalSince1970: 1_751_343_660)
+        let layout = ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
+        let skill = SkillCapability(
+            name: "review",
+            description: "检查改动与风险",
+            scope: "user",
+            path: "/workspace/skills/review",
+            enabled: true
+        )
+        let rows: [(ConversationMessage, Bool)] = [
+            (
+                ConversationMessage(
+                    role: .user, content: "帮我看下线上日志",
+                    createdAt: time, sendStatus: .confirmed, isTimestampFallback: true
+                ),
+                false
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "检查这次改动",
+                    createdAt: time, sendStatus: .confirmed,
+                    turnPayload: CodexAppServerTurnPayload(input: [
+                        .text("检查这次改动"),
+                        .skill(name: skill.name, path: skill.path)
+                    ])
+                ),
+                false
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条刚送达",
+                    createdAt: time, sendStatus: .sent
+                ),
+                true
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条正在发送",
+                    createdAt: time, sendStatus: .sending
+                ),
+                true
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条在队列里等待",
+                    createdAt: time, sendStatus: .local, userDelivery: .queued
+                ),
+                false
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条在电脑排队",
+                    createdAt: time, sendStatus: .sent, userDelivery: .desktopQueued
+                ),
+                true
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "先看下日志里最前面的报错",
+                    createdAt: time, sendStatus: .confirmed, userDelivery: .injected
+                ),
+                false
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条发送结果待确认",
+                    createdAt: time, sendStatus: .uncertain
+                ),
+                false
+            ),
+            (
+                ConversationMessage(
+                    role: .user, content: "这条发送失败了",
+                    createdAt: time, sendStatus: .failed
+                ),
+                true
+            )
+        ]
+
+        let view = VStack(spacing: 10) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, entry in
+                MessageRow(
+                    message: entry.0,
+                    themeVersion: dependencies.themeStore.themeVersion,
+                    layout: layout,
+                    showsActiveDeliveryStatus: entry.1,
+                    showsCrossSessionOrigin: false,
+                    skills: [skill],
+                    retry: { _ in },
+                    stop: {},
+                    previewFile: { URL(fileURLWithPath: $0) }
+                )
+            }
+        }
+        .padding(16)
+        .frame(width: 390, alignment: .trailing)
+        .background(dependencies.themeStore.tokens(for: .dark).conversationCanvasBackground)
+        .environmentObject(dependencies.sessionStore)
+        .environmentObject(dependencies.sessionStore.conversationStore)
+        .environmentObject(dependencies.themeStore)
+        .environment(\.colorScheme, .dark)
+
+        assertSnapshot(
+            of: view,
+            as: .image(
+                precision: 0.99,
+                layout: .sizeThatFits,
+                traits: UITraitCollection(traitsFrom: [
+                    UITraitCollection(userInterfaceStyle: .dark),
+                    UITraitCollection(displayScale: 2)
+                ])
+            )
+        )
+    }
+
     private func makeDependencies() -> (sessionStore: SessionStore, themeStore: ThemeStore) {
         let suiteName = "ConversationTimelineProviderSnapshots.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
