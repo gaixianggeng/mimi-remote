@@ -204,6 +204,53 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 2)
     }
 
+    func testCancelledForgetResumesDuringNextMaintenanceWithoutRestart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let id = "computer-a"
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        let cancellation = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await fixture.store.forgetSource(id, client: nil)
+        }
+        await cancellation.value
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 0)
+        XCTAssertTrue(fixture.store.notificationProfileIDs.isEmpty)
+        await fixture.store.maintainSources(appStore: app)
+        XCTAssertNil(fixture.store.registeredProfileID)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 1)
+    }
+
+    func testClearPairingRetiresOldWorkspaceBeforeWaitingForRevocation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let id = app.activeHostScope.profileID
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        let sessions = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                    clientFactory: { fixture.client }, webSocketFactory: { MockWebSocketClient() })
+        sessions.lastPairingLinkRoute = .tailscale
+        let registration = LockScreenApprovalStore(
+            defaults: fixture.defaults, ticketStore: fixture.tickets,
+            identityStore: PushInstallationIdentityStore(keychain: fixture.keychain),
+            clearNotificationTitleCache: {},
+            providerClientFactory: { url in
+                XCTAssertNil(sessions.lastPairingLinkRoute, "撤票前必须完成旧工作台清理")
+                // 模拟撤票期间用户打开新的配对链接。
+                sessions.lastPairingLinkRoute = .tailscale
+                return PushProviderClient(baseURL: url, session: fixture.session)
+            },
+            requestAuthorization: { true }
+        )
+        sessions.pushRegistrationStore = registration
+        try await sessions.clearCurrentConnectionProfile()
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 1)
+        XCTAssertEqual(sessions.lastPairingLinkRoute, .tailscale)
+    }
+
     func testOfflineLegacyForgetRetriesOnlyCommittedRemovalAcrossRestart() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }

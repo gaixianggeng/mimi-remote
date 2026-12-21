@@ -1551,14 +1551,15 @@ extension LockScreenApprovalStore {
         sources?.markRemoving(id)
         forgotten.insert(id)
         publishSources()
+        // 排队期间被取消时操作体不会执行。释放临时冻结，保留持久的撤销标记供下次重试。
+        defer {
+            defaults.removeObject(forKey: consentKey(id))
+            hostSupportByProfileID[id] = nil
+            checked[id] = nil
+            forgotten.remove(id)
+            publishSources()
+        }
         await withBindingOperation {
-            defer {
-                defaults.removeObject(forKey: consentKey(id))
-                hostSupportByProfileID[id] = nil
-                checked[id] = nil
-                forgotten.remove(id)
-                publishSources()
-            }
             do {
                 if sources?.index[id] != nil { try await sources?.remove(id, client: client) }
                 if registeredProfileID == id {
