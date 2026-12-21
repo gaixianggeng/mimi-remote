@@ -244,7 +244,9 @@ struct DesktopContinuationSheet: View {
                     perform(.quitting) {
                         let result = try await store.confirmDesktopQuit(plan)
                         self.plan = result
-                        if result.desktopClosed { try await reviewInterruptions(result) }
+                        // Offer an older source alongside newly interrupted tasks.
+                        // It stays unselected until the user explicitly chooses it.
+                        if result.desktopClosed { try await reviewInterruptions(result, manual: true) }
                     }
                 }
             } else if plan.canCheckInterruptions {
