@@ -230,8 +230,9 @@ final class MessageNotificationTests: XCTestCase {
                            prefersLocalConnection: false)
         let id = app.activeHostScope.profileID
         await fixture.store.synchronize(client: fixture.client, profileID: id)
+        let client = MockSessionStoreClient(projects: [], sessions: [], messagesResult: [])
         let sessions = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
-                                    clientFactory: { fixture.client }, webSocketFactory: { MockWebSocketClient() })
+                                    clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
         sessions.lastPairingLinkRoute = .tailscale
         let registration = LockScreenApprovalStore(
             defaults: fixture.defaults, ticketStore: fixture.tickets,
