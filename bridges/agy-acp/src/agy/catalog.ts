@@ -17,6 +17,7 @@ import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts
 import { updatesToTurns } from "./history.ts";
 import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
+import { applySteerProjections, buildSegmentSyntheticTurn, partitionSyntheticTurn } from "./steerProjection.ts";
 import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
 import { refreshHistoryRosters, remapSwarmReferences, restoreInterruptedMembers } from "./swarmTracker.ts";
 import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
@@ -981,7 +982,21 @@ export class AgyHistoryStore {
     let attemptControlledIds = new Set<string>();
     if (attempts.length > 0) {
       const merged = mergeTurnsWithAttempts(sessionId, turns, attempts, origins);
-      resolvedTurns = merged.turns;
+      resolvedTurns = applySteerProjections({
+        sessionId,
+        turns: merged.turns,
+        outNativeIndices: merged.outNativeIndices,
+        attemptControlledIds: merged.attemptControlledIds,
+        matchedNativeIndexByAttemptId: merged.matchedNativeIndexByAttemptId,
+        matchedOutIndexByAttemptId: merged.matchedOutIndexByAttemptId,
+        emittedSyntheticAttemptIds: merged.emittedSyntheticAttemptIds,
+        attempts,
+        origins,
+        extractTurnUserPrompt,
+        promptsMatchAttempt,
+        applyUserMessageClientId,
+        mergeVisibleTurnItems,
+      });
       attemptControlledIds = merged.attemptControlledIds;
     }
     if (!this.turnOutcomeForTurn) return resolvedTurns;
@@ -1348,9 +1363,14 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   const aligned = rewriteTurnId(turn, attempt.turnId);
   if (aligned.status === "inProgress") return aligned;
 
+  const syntheticSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+  const hasSteerSegments = Boolean(syntheticSegments && syntheticSegments.length > 1);
+
   let mergedBase = aligned;
   if (attempt.syntheticTurn) {
-    const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+    const synthAligned = hasSteerSegments
+      ? buildSegmentSyntheticTurn(attempt.syntheticTurn, syntheticSegments![0]!, attempt.turnId)
+      : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
     const mergedItems = mergeVisibleTurnItems(aligned, synthAligned, attempt.clientId);
     if (
       mergedItems !== aligned.items
@@ -1368,6 +1388,11 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
     }
   } else if (attempt.clientId) {
     mergedBase = applyUserMessageClientId(aligned, attempt.clientId);
+  }
+
+  // 带引导的失败/中断回合中，初始段已完成交接，失败/中断终态归属最后一个引导段（由 applySteerProjections 归位）。
+  if (hasSteerSegments) {
+    return mergedBase;
   }
 
   if (attempt.status === "completed") {
@@ -1412,7 +1437,10 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   return mergedBase;
 }
 
-function promptsMatchAttempt(attempt: TurnAttemptRecord, candidatePrompt: string): boolean {
+function promptsMatchAttempt(
+  attempt: Pick<TurnAttemptRecord, "promptText" | "promptHash" | "promptTruncated">,
+  candidatePrompt: string,
+): boolean {
   if (attempt.promptHash) {
     if (!candidatePrompt) return false;
     return hashNormalizedPrompt(candidatePrompt) === attempt.promptHash;
@@ -1441,7 +1469,10 @@ function turnHasAssistantOrToolProgress(turn: Turn | undefined): boolean {
 function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttemptRecord): boolean {
   if (!attempt.syntheticTurn) return false;
   const aligned = rewriteTurnId(candidate, attempt.turnId);
-  const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+  const segments = partitionSyntheticTurn(attempt.syntheticTurn);
+  const synthAligned = segments.length > 1
+    ? buildSegmentSyntheticTurn(attempt.syntheticTurn, segments[0]!, attempt.turnId)
+    : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
   const candidateNonUsers = aligned.items.filter((item) => item.type !== "userMessage");
   if (candidateNonUsers.length === 0) return false;
 
@@ -1504,13 +1535,31 @@ function mergeTurnsWithAttempts(
   nativeTurns: readonly Turn[],
   attempts: readonly TurnAttemptRecord[],
   origins?: CursorOrigins,
-): { turns: Turn[]; attemptControlledIds: Set<string> } {
+): {
+  turns: Turn[];
+  attemptControlledIds: Set<string>;
+  outNativeIndices: Array<number | undefined>;
+  matchedNativeIndexByAttemptId: Map<string, number>;
+  matchedOutIndexByAttemptId: Map<string, number>;
+  emittedSyntheticAttemptIds: Set<string>;
+} {
   const finishedAttempts = attempts.filter((entry) => entry.status !== "inProgress");
   if (finishedAttempts.length === 0) {
-    return { turns: [...nativeTurns], attemptControlledIds: new Set() };
+    return {
+      turns: [...nativeTurns],
+      attemptControlledIds: new Set(),
+      outNativeIndices: nativeTurns.map((_, idx) => idx),
+      matchedNativeIndexByAttemptId: new Map(),
+      matchedOutIndexByAttemptId: new Map(),
+      emittedSyntheticAttemptIds: new Set(),
+    };
   }
 
   const out: Turn[] = [];
+  const outNativeIndices: Array<number | undefined> = [];
+  const matchedNativeIndexByAttemptId = new Map<string, number>();
+  const matchedOutIndexByAttemptId = new Map<string, number>();
+  const emittedSyntheticAttemptIds = new Set<string>();
   const usedIds = new Set<string>();
   const attemptControlledIds = new Set<string>();
   const reservedAttemptIds = new Set(finishedAttempts.map((entry) => entry.turnId));
@@ -1535,17 +1584,19 @@ function mergeTurnsWithAttempts(
     return id;
   };
 
-  const emitNativeTurn = (turn: Turn) => {
+  const emitNativeTurn = (turn: Turn, nativeIndex: number) => {
     if (!usedIds.has(turn.id) && !reservedAttemptIds.has(turn.id)) {
       usedIds.add(turn.id);
       advanceOrdinalPast(turn.id);
       out.push(turn);
+      outNativeIndices.push(nativeIndex);
       return;
     }
     const uniqueId = allocateUniqueTurnId();
     usedIds.add(uniqueId);
     origins?.set(uniqueId, { native: turn.id });
     out.push(rewriteTurnId(turn, uniqueId));
+    outNativeIndices.push(nativeIndex);
   };
 
   let nativeIdx = 0;
@@ -1553,7 +1604,7 @@ function mergeTurnsWithAttempts(
   for (let i = 0; i < finishedAttempts.length; i += 1) {
     const attempt = finishedAttempts[i]!;
     while (nativeIdx < nativeTurns.length && nativeIdx < attempt.afterPersistedTurnCount) {
-      emitNativeTurn(nativeTurns[nativeIdx]!);
+      emitNativeTurn(nativeTurns[nativeIdx]!, nativeIdx);
       nativeIdx += 1;
     }
 
@@ -1600,7 +1651,12 @@ function mergeTurnsWithAttempts(
     let shouldTreatAsUnpersisted = !candidate || !promptsCompatible || laterAttemptNeedsNative;
     if (!shouldTreatAsUnpersisted && candidate && attempt.status !== "completed") {
       const candidateHasProgress = turnHasAssistantOrToolProgress(candidate);
-      const attemptHasProgress = turnHasAssistantOrToolProgress(attempt.syntheticTurn);
+      const attemptSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+      const attemptHasSteerSegments = Boolean(attemptSegments && attemptSegments.length > 1);
+      const attemptSegment0 = attempt.syntheticTurn && attemptSegments
+        ? buildSegmentSyntheticTurn(attempt.syntheticTurn, attemptSegments[0]!, attempt.turnId)
+        : undefined;
+      const attemptHasProgress = turnHasAssistantOrToolProgress(attemptSegment0) || attemptHasSteerSegments;
       if (attempt.persisted === false) {
         // 兼容旧版 b36 或取消/报错瞬间 transcript 延迟刷盘：
         // - 必须符合尝试时间窗（避免吞并更晚发起的独立同文本重试）；
@@ -1635,9 +1691,11 @@ function mergeTurnsWithAttempts(
           : attempt.syntheticTurn;
         usedIds.add(synth.id);
         attemptControlledIds.add(synth.id);
+        emittedSyntheticAttemptIds.add(attempt.attemptId);
         advanceOrdinalPast(synth.id);
         origins?.set(synth.id, { attempt: attempt.attemptId });
         out.push(synth);
+        outNativeIndices.push(undefined);
       }
       continue;
     }
@@ -1650,13 +1708,24 @@ function mergeTurnsWithAttempts(
     attemptControlledIds.add(uniqueApplied.id);
     advanceOrdinalPast(uniqueApplied.id);
     origins?.set(uniqueApplied.id, { native: candidate!.id, attempt: attempt.attemptId });
+    const matchedOutIndex = out.length;
     out.push(uniqueApplied);
+    outNativeIndices.push(nativeIdx);
+    matchedNativeIndexByAttemptId.set(attempt.attemptId, nativeIdx);
+    matchedOutIndexByAttemptId.set(attempt.attemptId, matchedOutIndex);
     nativeIdx += 1;
   }
 
   while (nativeIdx < nativeTurns.length) {
-    emitNativeTurn(nativeTurns[nativeIdx]!);
+    emitNativeTurn(nativeTurns[nativeIdx]!, nativeIdx);
     nativeIdx += 1;
   }
-  return { turns: out, attemptControlledIds };
+  return {
+    turns: out,
+    attemptControlledIds,
+    outNativeIndices,
+    matchedNativeIndexByAttemptId,
+    matchedOutIndexByAttemptId,
+    emittedSyntheticAttemptIds,
+  };
 }

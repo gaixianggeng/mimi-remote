@@ -38,6 +38,7 @@ export interface AcpClientOptions {
 
 interface PendingCall {
   method: string;
+  sessionId?: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
@@ -72,10 +73,11 @@ export class AcpClient {
   private readonly pending = new Map<RequestId, PendingCall>();
   private readonly inboundControllers = new Set<AbortController>();
   private readonly sessionListeners = new Map<string, Set<(update: AcpSessionUpdate) => void>>();
+  private readonly promptFulfilledListeners = new Map<string, Set<() => void>>();
   private readonly replayCaptures = new Map<string, ReplayCapture>();
   private readonly replayLoads = new Map<string, { load: ReplayLoad; result: Promise<ReplayResult> }>();
   private readonly abandonedReplaySessions = new Set<string>();
-  private readonly prompting = new Set<string>();
+  private readonly prompting = new Map<string, number>();
   private readonly replayShutdown = new AbortController();
   private readonly permissionHandlers = new Map<
     string,
@@ -129,6 +131,25 @@ export class AcpClient {
       if (!existing) return;
       existing.delete(listener);
       if (existing.size === 0) this.sessionListeners.delete(sessionId);
+    };
+  }
+
+  /**
+   * 在 `pumpStdout` 解析到该会话的 `session/prompt` 成功响应时同步回调（早于后续同块 `session/update` 派发），
+   * 供运行时在交接边界缓冲后续流式更新，直到引导用户消息已插入时间线。
+   */
+  onPromptFulfilled(sessionId: string, listener: () => void): () => void {
+    let set = this.promptFulfilledListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.promptFulfilledListeners.set(sessionId, set);
+    }
+    set.add(listener);
+    return () => {
+      const existing = this.promptFulfilledListeners.get(sessionId);
+      if (!existing) return;
+      existing.delete(listener);
+      if (existing.size === 0) this.promptFulfilledListeners.delete(sessionId);
     };
   }
 
@@ -206,7 +227,7 @@ export class AcpClient {
     if (this.closed) throw new RpcError(ErrorCode.internalError, "ACP connection closed before session/load");
     if (waitSignal?.aborted) throw new RpcError(ErrorCode.internalError, "ACP session/load timed out in replay queue");
     this.assertReplayAvailable(sessionId);
-    if (this.prompting.has(sessionId)) {
+    if (this.isPrompting(sessionId)) {
       throw new RpcError(ErrorCode.invalidParams, "ACP session is already prompting; retry the history request after it finishes");
     }
 
@@ -321,6 +342,25 @@ export class AcpClient {
     };
   }
 
+  private isPrompting(sessionId: string): boolean {
+    return (this.prompting.get(sessionId) ?? 0) > 0;
+  }
+
+  private async dispatchSessionPrompt(
+    sessionId: string,
+    prompt: AcpContentBlock[],
+    signal?: AbortSignal,
+  ): Promise<AcpPromptResult> {
+    this.prompting.set(sessionId, (this.prompting.get(sessionId) ?? 0) + 1);
+    try {
+      return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal, undefined, sessionId)) as AcpPromptResult;
+    } finally {
+      const remaining = (this.prompting.get(sessionId) ?? 1) - 1;
+      if (remaining <= 0) this.prompting.delete(sessionId);
+      else this.prompting.set(sessionId, remaining);
+    }
+  }
+
   async sessionPrompt(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
     this.assertReplayAvailable(sessionId);
     // An ordinary load may still be draining history after its reply.
@@ -330,15 +370,26 @@ export class AcpClient {
       else await settled;
       this.assertReplayAvailable(sessionId);
     }
-    if (this.prompting.has(sessionId)) {
+    if (this.isPrompting(sessionId)) {
       throw new RpcError(ErrorCode.invalidParams, "ACP session is already prompting");
     }
-    this.prompting.add(sessionId);
-    try {
-      return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal)) as AcpPromptResult;
-    } finally {
-      this.prompting.delete(sessionId);
+    return this.dispatchSessionPrompt(sessionId, prompt, signal);
+  }
+
+  /**
+   * 在已有 `session/prompt` 运行期间并发发送一条引导 `session/prompt`。
+   * 上游 `agy acp` 会立即结算前一条 prompt 并把本回合终态归属移交到新请求；
+   * 若当前回合正等待权限审批或提问回复，上游会拒绝新请求并保持原 prompt 不受影响。
+   */
+  async sessionPromptSteer(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
+    this.assertReplayAvailable(sessionId);
+    if (!this.isPrompting(sessionId)) {
+      throw new RpcError(ErrorCode.invalidParams, "ACP session has no active prompt to steer", {
+        accepted: false,
+        reason: "no_active_turn",
+      });
     }
+    return this.dispatchSessionPrompt(sessionId, prompt, signal);
   }
 
   sessionCancel(sessionId: string): void {
@@ -356,7 +407,14 @@ export class AcpClient {
     await this.closePromise;
   }
 
-  private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, onTimeout?: () => void): Promise<unknown> {
+  private call(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    onTimeout?: () => void,
+    sessionId?: string,
+  ): Promise<unknown> {
     if (method === "session/new" || method === "session/load" || method === "session/prompt") {
       this.options.assertAccountAvailable?.();
     }
@@ -368,7 +426,7 @@ export class AcpClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const pending: PendingCall = { method, resolve, reject };
+      const pending: PendingCall = { method, ...(sessionId ? { sessionId } : {}), resolve, reject };
       const finishReject = (err: Error) => {
         if (!this.pending.delete(id)) return;
         if (pending.timer) clearTimeout(pending.timer);
@@ -432,6 +490,12 @@ export class AcpClient {
               if (isAgySuspension(error)) this.options.onAccountSuspended?.();
               pending.reject(error);
             } else {
+              if (pending.method === "session/prompt" && pending.sessionId) {
+                const listeners = this.promptFulfilledListeners.get(pending.sessionId);
+                if (listeners) {
+                  for (const listener of [...listeners]) listener();
+                }
+              }
               pending.resolve(raw.result);
             }
             break;
