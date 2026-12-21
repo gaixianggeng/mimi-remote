@@ -975,18 +975,22 @@ final class DesktopQueueStoreTests: XCTestCase {
     }
 
     func testAnotherTurnAfterPreviewPreventsQuit() async throws {
-        let (fixture, desktop) = prepareDesktopFixture()
-        let lease = fixture.sourceLease
-        func snapshot(_ id: String) -> DesktopTurnSnapshot {
-            .init(sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: id, interruptedAt: nil,
-                  goal: nil, firstQueued: nil, supportsQueueStart: true)
+        for state in ["running", "interrupted", "idle"] {
+            let (fixture, desktop) = prepareDesktopFixture()
+            let lease = fixture.sourceLease
+            func snapshot(_ id: String, ended: Date? = nil) -> DesktopTurnSnapshot {
+                .init(sessionID: lease.sessionID, cwd: fixture.source.dir, turnID: id, interruptedAt: ended,
+                      goal: nil, firstQueued: nil, supportsQueueStart: true)
+            }
+            if state != "idle" {
+                desktop.snapshots[lease.sessionID] = snapshot("before", ended: state == "interrupted" ? Date() : nil)
+            }
+            let plan = try await fixture.store.prepareDesktopHandoff(for: lease)
+            desktop.snapshots[lease.sessionID] = snapshot("new")
+            await XCTAssertThrowsErrorAsync(try await fixture.store.confirmDesktopQuit(plan))
+            XCTAssertEqual(desktop.handoff.map(\.action), ["prepare"], state)
+            XCTAssertNil(fixture.store.desktopRecovery)
         }
-        desktop.snapshots[lease.sessionID] = snapshot("before")
-        let plan = try await fixture.store.prepareDesktopHandoff(for: lease)
-        desktop.snapshots[lease.sessionID] = snapshot("new")
-        await XCTAssertThrowsErrorAsync(try await fixture.store.confirmDesktopQuit(plan))
-        XCTAssertEqual(desktop.handoff.map(\.action), ["prepare"])
-        XCTAssertNil(fixture.store.desktopRecovery)
     }
 
     func testUnconfirmedForkNeverRenamesOrMovesTheDraft() async throws {

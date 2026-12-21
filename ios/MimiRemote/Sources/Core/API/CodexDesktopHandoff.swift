@@ -264,12 +264,18 @@ extension CodexAppServerSessionRuntime {
                 response.data?["accepted"]?.boolValue == false { throw DesktopContinuationError.stale }
             return .unknown
         }
-        let observation = takePendingTurnStartObservation(sessionID: id, attemptID: attempt)
-        guard observation?.threadClosed != true, let turn = result?["turn"], let turnID = turn["id"]?.stringValue,
+        guard let observation = takePendingTurnStartObservation(sessionID: id, attemptID: attempt),
+              !observation.threadClosed, !observation.sawUnidentifiedTerminal,
+              !isRetired, self.connection === connection,
+              let turn = result?["turn"], let turnID = turn["id"]?.stringValue,
               !turnID.isEmpty, turnID != snapshot.turnID else { return .unknown }
         turnsStartedByThisRuntime.insert(turnID)
-        if let active = contextsBySessionID[id]?.activeTurnID, active != turnID { return .started(active) }
-        if observation?.terminalTurnIDs.contains(turnID) == true { return .finished }
+        // A later turn may belong to a different client. This receipt only
+        // identifies the requested turn, and a terminal event may be a failure.
+        if let active = contextsBySessionID[id]?.activeTurnID, active != turnID { return .unknown }
+        if let status = observation.terminalStatusByTurnID[turnID] {
+            return status == "completed" ? .finished : .unknown
+        }
         switch turn["status"]?.stringValue {
         case "inProgress":
             _ = withUpdatedSession(id) { $0.status = "running"; $0.activeTurnID = turnID }

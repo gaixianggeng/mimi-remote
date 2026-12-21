@@ -183,17 +183,25 @@ extension SessionStore {
     func confirmDesktopQuit(_ plan: DesktopHandoffPlan) async throws -> DesktopHandoffPlan {
         let lease = plan.lease
         let selection = currentSelectionLease()
-        guard desktopQueueLease == lease, desktopHandoffInFlight == nil, plan.canQuit,
+        guard desktopQueueLease == lease, let source = selectedSession, source.id == lease.sessionID,
+              desktopHandoffInFlight == nil, plan.canQuit,
               let confirmation = plan.response.confirmationID, desktopQueues[lease]?.isSending != true
         else { throw DesktopContinuationError.stale }
         desktopHandoffInFlight = lease
         defer { if desktopHandoffInFlight == lease { desktopHandoffInFlight = nil } }
-        let running = plan.candidates.filter { $0.snapshot.interruptedAt == nil }
-        let current = try await readDesktopCandidates(running.map(\.session), lease: lease)
+        // The source can start a new turn while the confirmation is open,
+        // even if it was idle or already interrupted at preview.
+        let others = plan.candidates.filter { $0.id != lease.sessionID }.map(\.session)
+        let current = try await readDesktopCandidates(others + [source], lease: lease, preview: true)
         guard desktopQueueLease == lease, isSelectionLeaseCurrent(selection), desktopQueues[lease]?.isSending != true,
               !current.partial else { throw DesktopContinuationError.stale }
         let checked = current.values.filter { $0.snapshot.interruptedAt == nil }
-        guard checked.allSatisfy({ now in running.contains { $0.snapshot == now.snapshot } }) else {
+        guard checked.allSatisfy({ now in plan.candidates.contains { $0.snapshot == now.snapshot } }) else {
+            throw DesktopContinuationError.stale
+        }
+        if let previous = plan.candidates.first(where: { $0.id == lease.sessionID }),
+           previous.snapshot.interruptedAt != nil,
+           !current.values.contains(where: { $0.snapshot == previous.snapshot }) {
             throw DesktopContinuationError.stale
         }
         try Task.checkCancellation()

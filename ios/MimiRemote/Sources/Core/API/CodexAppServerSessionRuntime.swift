@@ -189,7 +189,7 @@ enum CodexAppServerTurnSubmissionOutcome: Equatable {
 
 struct CodexAppServerPendingTurnStartObservation {
     let attemptID: UUID
-    var terminalTurnIDs: Set<TurnID> = []
+    var terminalStatusByTurnID: [TurnID: String] = [:]
     var sawUnidentifiedTerminal = false
     var threadClosed = false
 }
@@ -2919,7 +2919,7 @@ actor CodexAppServerSessionRuntime {
                 }
             }
             let knownTerminalWasAlreadyProjected = turnID.map {
-                responseObservation?.terminalTurnIDs.contains($0) == true
+                responseObservation?.terminalStatusByTurnID[$0] != nil
             } ?? false
             if !knownTerminalWasAlreadyProjected {
                 let lifecycle = responseTurn.map {

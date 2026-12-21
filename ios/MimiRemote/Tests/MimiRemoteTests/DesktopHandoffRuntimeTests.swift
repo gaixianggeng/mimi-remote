@@ -151,6 +151,33 @@ final class DesktopHandoffRuntimeTests: XCTestCase {
         XCTAssertEqual(methods.filter { $0 == "thread/turns/list" }.count, 2)
     }
 
+    func testLateRecoveryReceiptNeverClaimsAnotherTurnOrReportsAnInterruptionAsSuccess() async throws {
+        for status in ["completed", "interrupted", "failed", "superseded"] {
+            let script = DesktopRPCScript()
+            let snapshot = try await script.snapshot()
+            let task = Task { try await script.runtime.resumeDesktopTurn(snapshot, action: .continueTask) { true } }
+            try await script.preflight()
+            try await script.resume()
+            try await script.verifyResumed()
+            let request = try await waitForFakeAppServerRequest(script.transport, method: "turn/start")
+            await script.runtime.handle(CodexAppServerNotification(method: "turn/completed", params: .object([
+                "threadId": .string("original"),
+                "turn": .object(["id": .string("mine"), "status": .string(status == "superseded" ? "completed" : status)])
+            ])))
+            if status == "superseded" {
+                await script.runtime.handle(CodexAppServerNotification(method: "turn/started", params: .object([
+                    "threadId": .string("original"),
+                    "turn": .object(["id": .string("another"), "status": .string("inProgress")])
+                ])))
+            }
+            transportResponse(script.transport, id: request.id, result: #"{"turn":{"id":"mine","status":"inProgress"}}"#)
+            let result = try await task.value
+            XCTAssertEqual(result, status == "completed" ? .finished : .unknown, status)
+            let methods = await script.methods()
+            XCTAssertEqual(methods.filter { $0 == "turn/start" }.count, 1)
+        }
+    }
+
     func testChangedQueueBeforeAndAfterResumeNeverStartsAnotherMessage() async throws {
         for beforeResume in [true, false] {
             let script = DesktopRPCScript()
