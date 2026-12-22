@@ -293,4 +293,16 @@ final class A2UIDocumentTests: XCTestCase {
         XCTAssertEqual(decoded.nodes["tc"], .text("Note", style: .caption))
         invalid(message(#"{"id":"root","component":"Text","text":"Bad","variant":"markdown"}"#), .unsupported)
     }
+
+    func testKebabCaseComponentIDsAreAcceptedWhileLeadingHyphenIsRejected() throws {
+        let components = [
+            #"{"id":"root","component":"Column","children":["intro-text","focus-minutes"]}"#,
+            #"{"id":"intro-text","component":"Text","text":"Ready","variant":"caption"}"#,
+            #"{"id":"focus-minutes","component":"Slider","label":"Minutes","min":5,"max":60,"steps":11,"value":25}"#
+        ].joined(separator: ",")
+        let decoded = try surface(message(components))
+        XCTAssertEqual(decoded.nodes["intro-text"], .text("Ready", style: .caption))
+        XCTAssertEqual(decoded.fields.map(\.id), ["focus-minutes"])
+        invalid(message(#"{"id":"root","component":"Column","children":["-bad"]},{"id":"-bad","component":"Text","text":"No"}"#))
+    }
 }

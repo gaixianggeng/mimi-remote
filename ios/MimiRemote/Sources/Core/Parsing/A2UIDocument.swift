@@ -165,10 +165,10 @@ enum A2UIDocument {
 
     static func validName(_ text: String, component: Bool = false) -> Bool {
         guard !text.isEmpty, text.utf8.count <= 64 else { return false }
-        if component, text.first?.isNumber == true { return false }
+        if component, text.first?.isNumber == true || text.first == "-" { return false }
         return text.utf8.allSatisfy {
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) ||
-                $0 == 95 || (!component && $0 == 45)
+                $0 == 95 || $0 == 45
         }
     }
 
