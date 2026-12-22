@@ -55,6 +55,11 @@ func (c *runtimeStatusSnapshotCache) pairingSnapshot(ctx context.Context, genera
 		case <-done:
 		}
 		c.mu.Lock()
+		// Once another generation has become live, a waiter for the superseded
+		// generation must not start another probe or overwrite current evidence.
+		if joined && c.pairingGeneration != generation {
+			return runtimeStatusResponse{}
+		}
 		// A waiter for another generation may start or join its refresh using
 		// the time remaining from its original 20-second budget.
 		if !joined || (c.refreshing && c.refreshGen != target) {
