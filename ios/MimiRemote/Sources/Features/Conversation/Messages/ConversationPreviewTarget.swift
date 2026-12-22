@@ -38,13 +38,20 @@ struct AutomaticConversationPreview: ViewModifier {
     private var target: Target? {
         guard preferred, visible, phase == .active, latest == key.messageID,
               let context, context.scope.permits(key.artifact) else { return nil }
+        if case .controls = key.artifact {
+            guard !context.previews.controls.busy else { return nil }
+        } else {
+            guard !context.previews.switching else { return nil }
+        }
         return Target(key: key, scope: context.scope)
     }
 
     func body(content: Content) -> some View {
         let current = target
         content
+            .onAppear { visible = true }
             .onScrollVisibilityChange(threshold: 0.04) { visible = $0 }
+            .onDisappear { visible = false }
             .task(id: current) {
                 guard let current, let context else { return }
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }

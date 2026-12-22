@@ -244,4 +244,111 @@ final class A2UIIntegrationTests: XCTestCase {
         cache.releaseThumbnails()
         XCTAssertNil(cache.previousImage(for: newRequest, excluding: "D"))
     }
+
+    func testAutomaticOpenQueuesWhileBusyAndDrainsWhenSlotFrees() async throws {
+        let (store, client) = fixture("codex")
+        let scope = store.htmlPreviewScope
+        let panels = ConversationA2UIPanels()
+        let first = HTMLPreviewKey(messageID: "m1", artifact: .controls(.init(path: "/project/one.a2ui.jsonl", name: "one.a2ui.jsonl")), ordinal: 0)
+        let second = HTMLPreviewKey(messageID: "m2", artifact: .controls(.init(path: "/project/two.a2ui.jsonl", name: "two.a2ui.jsonl")), ordinal: 0)
+        let automatic = HTMLPreviewKey(messageID: "m3", artifact: .controls(file), ordinal: 0)
+
+        var continuations: [String: CheckedContinuation<FileReadResponse, Error>] = [:]
+        client.fileReadHandler = { [self] path, _ in
+            if path == file.path { return response() }
+            return try await withCheckedThrowingContinuation { continuation in
+                continuations[path] = continuation
+            }
+        }
+
+        panels.open(first, in: scope, store: store)
+        panels.open(second, in: scope, store: store)
+        let waitBusy = Date().addingTimeInterval(2)
+        while continuations.count < 2 && Date() < waitBusy {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(panels.busy)
+
+        panels.openAutomatically(automatic, in: scope, store: store)
+        XCTAssertNil(panels.panel(for: automatic, in: scope))
+
+        let oneData = Data(A2UIPrompt.example.utf8)
+        let oneResp = FileReadResponse(path: "/project/one.a2ui.jsonl", name: "one.a2ui.jsonl", contentType: "application/jsonl",
+                                       size: Int64(oneData.count), contentBase64: oneData.base64EncodedString())
+        continuations.removeValue(forKey: "/project/one.a2ui.jsonl")?.resume(returning: oneResp)
+
+        let deadline = Date().addingTimeInterval(3)
+        while (panels.panel(for: automatic, in: scope)?.form == nil) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let opened = try XCTUnwrap(panels.panel(for: automatic, in: scope))
+        XCTAssertTrue(opened.isExpanded)
+        XCTAssertNotNil(opened.form)
+
+        let twoResp = FileReadResponse(path: "/project/two.a2ui.jsonl", name: "two.a2ui.jsonl", contentType: "application/jsonl",
+                                       size: Int64(oneData.count), contentBase64: oneData.base64EncodedString())
+        continuations.removeValue(forKey: "/project/two.a2ui.jsonl")?.resume(returning: twoResp)
+        panels.reset()
+    }
+
+    func testBoundedPreviewReadsPassByteLimitAndAbortOversizedStreams() async throws {
+        let (store, client) = fixture("codex")
+        let htmlFile = ConversationFileReference(path: "/project/huge.html", name: "huge.html")
+        client.fileReadHandler = { _, _ in
+            throw AgentAPIError.server(status: 413, message: "too large")
+        }
+
+        let scope = store.htmlPreviewScope
+        do {
+            _ = try await store.readA2UI(HTMLPreviewRequest(key: key, scope: scope))
+            XCTFail("Expected A2UI limit error")
+        } catch let error as A2UIDocument.Failure {
+            XCTAssertEqual(error, .limit)
+        }
+        let htmlKey = HTMLPreviewKey(messageID: "reply", artifact: .file(htmlFile, embedded: false), ordinal: 0)
+        do {
+            _ = try await store.readHTML(HTMLPreviewRequest(key: htmlKey, scope: scope))
+            XCTFail("Expected HTML tooLarge error")
+        } catch let error as HTMLPreviewFailure {
+            XCTAssertEqual(error, .tooLarge)
+        }
+        XCTAssertEqual(client.requestedFileReadMaxBytes, [A2UIDocument.byteLimit, HTMLPreviewDocument.maximumSize])
+
+        let panel = try await open(key, in: ConversationA2UIPanels(), store: store)
+        XCTAssertEqual(panel.problem, .large)
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BoundedFileReadProtocol.self]
+        let apiClient = AgentAPIClient(endpoint: "https://bounded.invalid", token: "tok", session: URLSession(configuration: configuration))
+        do {
+            _ = try await apiClient.readFile(path: "/project/huge.html", maxBytes: 1024)
+            XCTFail("Expected client streaming cap to abort with 413")
+        } catch let AgentAPIError.server(status, _) {
+            XCTAssertEqual(status, 413)
+        }
+        XCTAssertEqual(BoundedFileReadProtocol.lastQuery, "max_bytes=1024")
+    }
+}
+
+private final class BoundedFileReadProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var capturedQuery: String?
+    static var lastQuery: String? { lock.withLock { capturedQuery } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.lock.withLock { Self.capturedQuery = request.url?.query }
+        let oversized = Data(repeating: UInt8(ascii: "A"), count: 24_000)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json", "Content-Length": "\(oversized.count)"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: oversized)
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }

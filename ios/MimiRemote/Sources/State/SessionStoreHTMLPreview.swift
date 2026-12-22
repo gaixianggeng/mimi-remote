@@ -87,7 +87,12 @@ extension SessionStore {
                 throw HTMLPreviewFailure.unavailable
             }
             let lease = try captureWorkspaceHostLease()
-            let response = try await lease.client.readFile(path: file.path)
+            let response: FileReadResponse
+            do {
+                response = try await lease.client.readFile(path: file.path, maxBytes: HTMLPreviewDocument.maximumSize)
+            } catch AgentAPIError.server(status: 413, _) {
+                throw HTMLPreviewFailure.tooLarge
+            }
             try requireCurrentWorkspaceHost(lease)
             if automatic, !response.path.utf8.elementsEqual(file.path.utf8) { throw HTMLPreviewFailure.unavailable }
             document = try await Task.detached(priority: .userInitiated) {

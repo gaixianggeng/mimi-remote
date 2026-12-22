@@ -36,6 +36,7 @@ final class A2UIDocumentTests: XCTestCase {
         XCTAssertEqual(parsed.paths, [path, "/project/other.A2UI.JSONL"])
         let inline = String(UnicodeScalar(96))
         for text in [path, "~~~json\n\(link)\n~~~", "\(inline)\(link)\(inline)", "> \(link)", "!\(link)",
+                     "![preview \(link) and [page](page.html)](/project/pic.png)",
                      "[External](https://example.invalid/options.a2ui.jsonl)", A2UIPrompt.example] {
             XCTAssertTrue(plan(text).insertions.isEmpty)
         }
@@ -240,6 +241,35 @@ final class A2UIDocumentTests: XCTestCase {
         XCTAssertNil(invalidated.summary(asJSON: false))
         invalidated.set(.number(25), for: changed.fields[0])
         XCTAssertEqual(invalidated.summary(asJSON: false), "Minutes · 25")
+    }
+
+    func testDecimalSliderReloadWithMatchingValueDoesNotRaiseConflict() throws {
+        func decimalSlider(_ value: String) -> String {
+            #"{"component":"Slider","id":"root","label":"Opacity","min":0,"max":1,"value":\#(value),"steps":10}"#
+        }
+        let firstSurface = try surface(message(decimalSlider("0.1")))
+        let firstField = firstSurface.fields[0]
+        guard case .slider(let scale) = firstField.kind else { return XCTFail() }
+        let snapped = scale.snapped(0.3)
+        XCTAssertEqual(snapped, 0.3)
+
+        var form = A2UIForm(firstSurface)
+        form.set(.number(snapped), for: firstField)
+        XCTAssertEqual(form.summary(asJSON: false), "Opacity · 0.3")
+
+        // Agent adopts 0.3; even if an edit held IEEE-754 drift (3 * 0.1), reload must not conflict.
+        let updatedSurface = try surface(message(decimalSlider("0.3")))
+        let reloaded = A2UIForm(updatedSurface, restoring: form)
+        XCTAssertTrue(reloaded.conflicts.isEmpty)
+        XCTAssertTrue(reloaded.edits.isEmpty)
+        XCTAssertTrue(reloaded.canQuote)
+
+        var drifted = A2UIForm(firstSurface)
+        drifted.set(.number(3 * 0.1), for: firstField)
+        let driftedReload = A2UIForm(updatedSurface, restoring: drifted)
+        XCTAssertTrue(driftedReload.conflicts.isEmpty)
+        XCTAssertTrue(driftedReload.edits.isEmpty)
+        XCTAssertTrue(driftedReload.canQuote)
     }
 
     func testTextHeadingVariantsDecodeAndRejectUnknownVariants() throws {
