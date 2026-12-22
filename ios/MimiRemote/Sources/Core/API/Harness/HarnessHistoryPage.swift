@@ -275,6 +275,9 @@ enum HarnessHistoryProjection {
                 filePaths: newerPayload.filePaths.isEmpty
                     ? (olderPayload?.filePaths ?? [])
                     : newerPayload.filePaths,
+                fileChanges: newerPayload.fileChanges.isEmpty
+                    ? (olderPayload?.fileChanges ?? [])
+                    : newerPayload.fileChanges,
                 exitCode: newerPayload.exitCode ?? olderPayload?.exitCode,
                 outputPreview: newerPayload.outputPreview ?? olderPayload?.outputPreview,
                 outputDigest: newerPayload.outputDigest ?? olderPayload?.outputDigest,

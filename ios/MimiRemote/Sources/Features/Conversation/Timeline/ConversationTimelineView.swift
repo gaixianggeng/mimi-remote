@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -52,6 +53,10 @@ struct ConversationTimelineView: View {
     @State private var scrollController = ConversationTimelineScrollController()
     @State private var frozenRowContextBox = ConversationTimelineFrozenRowContextBox()
     @State private var timestampFormattingGeneration = 0
+    @State private var presentedTurnFiles: TurnFilesSheetContext?
+    @State private var turnFilePreviewURL: URL?
+    @State private var previewingTurnFilePath: String?
+    @State private var turnFilePreviewError: String?
     @State private var topEdgeSample = ConversationTimelineTopEdgeSample()
     @Environment(\.conversationDetailedTranscript) private var detailedTranscript
 
@@ -307,11 +312,19 @@ struct ConversationTimelineView: View {
         .onDisappear {
             scrollController.invalidate()
         }
+        .sheet(item: $presentedTurnFiles) { context in
+            TurnFilesSheet(context: context) { changes in
+                showFileChanges(changes)
+            }
+        }
+        .quickLookPreview($turnFilePreviewURL)
     }
 
     @ViewBuilder
     private func timelineListRow(
         _ item: ConversationTimelineItem,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
         insets: EdgeInsets,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
@@ -336,6 +349,8 @@ struct ConversationTimelineView: View {
                         .accessibilityIdentifier("conversation.timeline.timestampSeparator")
                     timelineRow(
                         item,
+                        at: index,
+                        in: timelineItems,
                         provider: provider,
                         activeUserDeliveryMessageID: activeUserDeliveryMessageID,
                         crossSessionOriginMessageID: crossSessionOriginMessageID,
@@ -345,6 +360,8 @@ struct ConversationTimelineView: View {
             } else {
                 timelineRow(
                     item,
+                    at: index,
+                    in: timelineItems,
                     provider: provider,
                     activeUserDeliveryMessageID: activeUserDeliveryMessageID,
                     crossSessionOriginMessageID: crossSessionOriginMessageID,
@@ -376,6 +393,8 @@ struct ConversationTimelineView: View {
     @ViewBuilder
     private func timelineRow(
         _ item: ConversationTimelineItem,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
         crossSessionOriginMessageID: UUID?,
@@ -432,7 +451,11 @@ struct ConversationTimelineView: View {
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
                 },
-                htmlProvider: provider
+                htmlProvider: provider,
+                suppressesDocumentFileReferences: isAssistantDocumentFollowedByFileChanges(
+                    at: index,
+                    in: timelineItems
+                )
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
@@ -458,14 +481,133 @@ struct ConversationTimelineView: View {
             )
             .equatable()
         case .fileChanges(let changes):
-            Button {
-                showFileChanges(changes)
-            } label: {
-                ConversationTranscriptLabel(title: L10n.text("ui.view_file_changes"))
-                    .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
+            let workspacePath = sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir
+            let summary = turnFileChangesSummary(
+                for: changes,
+                at: index,
+                in: timelineItems,
+                provider: provider,
+                workspacePath: workspacePath
+            )
+            TurnFilesCapsuleBar(
+                summary: summary,
+                maxWidth: layout.assistantBubbleMaxWidth,
+                previewingPath: previewingTurnFilePath,
+                previewError: turnFilePreviewError,
+                onOpenChangesSheet: {
+                    if summary.modifiedFiles.isEmpty && summary.referencedFiles.isEmpty {
+                        showFileChanges(changes)
+                    } else {
+                        presentedTurnFiles = TurnFilesSheetContext(summary: summary, workspacePath: workspacePath)
+                    }
+                },
+                onPreviewReference: { reference in
+                    Task { await previewTurnFileReference(reference) }
+                }
+            )
+        }
+    }
+
+    private func isAssistantDocumentFollowedByFileChanges(
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem]
+    ) -> Bool {
+        guard index + 1 < timelineItems.count,
+              case .fileChanges = timelineItems[index + 1],
+              case .message(let message) = timelineItems[index] else {
+            return false
+        }
+        return message.role == .assistant
+            && message.kind == .message
+            && message.activityPayload == nil
+            && message.sendStatus != .sending
+    }
+
+    private func turnFileChangesSummary(
+        for changes: ConversationFileChanges,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
+        provider: ConversationTimelineProvider,
+        workspacePath: String?
+    ) -> TurnFileChangesSummary {
+        let neededIDs = Set(changes.messageIDs)
+        var matchedMessages: [UUID: ConversationMessage] = [:]
+        var cursor = index - 1
+        while cursor >= 0 && matchedMessages.count < neededIDs.count {
+            switch timelineItems[cursor] {
+            case .processGroup(let group):
+                for msg in group.messages where neededIDs.contains(msg.id) {
+                    matchedMessages[msg.id] = msg
+                }
+            case .activity(let msg), .processMessage(let msg):
+                if neededIDs.contains(msg.id) {
+                    matchedMessages[msg.id] = msg
+                }
+            case .message(let msg):
+                if msg.role == .user {
+                    cursor = -1
+                    continue
+                }
+                if neededIDs.contains(msg.id) {
+                    matchedMessages[msg.id] = msg
+                }
+            case .fileChanges, .progress:
+                break
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("conversation.fileChanges.\(changes.id)")
+            cursor -= 1
+        }
+
+        var documentReferences: [ConversationFileReference] = []
+        if index > 0,
+           case .message(let previous) = timelineItems[index - 1],
+           previous.role == .assistant,
+           previous.kind == .message,
+           previous.activityPayload == nil,
+           previous.sendStatus != .sending {
+            let displayContent = ConversationMarkdownPresentation.displayContent(from: previous.content)
+            let plan = MessageRenderPlanCache.shared.plan(for: previous, rendering: displayContent)
+            let allRefs = ConversationFileReferencePresentation.references(in: previous.content, renderedBlocks: plan.blocks)
+            let htmlEnabled = previous.sendStatus == .confirmed && provider != .deepseek
+                && (displayContent.contains("<mimi-visualization ")
+                    || displayContent.range(of: ".html", options: .caseInsensitive) != nil)
+            let htmlPaths: Set<String> = htmlEnabled
+                ? HTMLArtifactPresentation(
+                    blocks: plan.blocks,
+                    references: allRefs,
+                    codexItem: provider == .codex
+                        ? HTMLArtifact.Item(turnID: previous.turnID, itemID: previous.itemID)
+                        : nil,
+                    workspace: workspacePath,
+                    acceptsEmbeds: provider == .agy
+                ).paths
+                : []
+            documentReferences = allRefs.filter {
+                !ConversationFileReferenceDetector.isImagePath($0.path) && !htmlPaths.contains($0.path)
+            }
+        }
+
+        return TurnFileChangesSummary.build(
+            for: changes,
+            messagesByID: matchedMessages,
+            references: documentReferences,
+            workspacePath: workspacePath
+        )
+    }
+
+    @MainActor
+    private func previewTurnFileReference(_ reference: ConversationFileReference) async {
+        guard previewingTurnFilePath == nil else { return }
+        previewingTurnFilePath = reference.path
+        turnFilePreviewError = nil
+        defer {
+            if previewingTurnFilePath == reference.path {
+                previewingTurnFilePath = nil
+            }
+        }
+        do {
+            turnFilePreviewURL = try await sessionStore.previewFile(path: reference.path)
+        } catch {
+            turnFilePreviewError = FilePreviewErrorPresentation.message(for: error)
         }
     }
 
@@ -987,6 +1129,8 @@ struct ConversationTimelineView: View {
             let minRowHeight = item.isActivityStep ? 0 : defaultMinListRowHeight
             let contentHash = rowContentHash(
                 item: item,
+                at: index,
+                in: timelineItems,
                 timestamp: timestamp,
                 repeatsTimestamp: repeatsTimestamp,
                 insets: insets,
@@ -1011,6 +1155,8 @@ struct ConversationTimelineView: View {
                     AnyView(
                         timelineListRow(
                             item,
+                            at: index,
+                            in: timelineItems,
                             insets: insets,
                             provider: rowContext.provider,
                             activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
@@ -1074,6 +1220,8 @@ struct ConversationTimelineView: View {
 
     private func rowContentHash(
         item: ConversationTimelineItem,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
         timestamp: String?,
         repeatsTimestamp: Bool,
         insets: EdgeInsets,
@@ -1102,6 +1250,7 @@ struct ConversationTimelineView: View {
             hasher.combine(message.renderFingerprint)
             hasher.combine(message.id == rowContext.activeUserDeliveryMessageID)
             hasher.combine(message.id == rowContext.crossSessionOriginMessageID)
+            hasher.combine(isAssistantDocumentFollowedByFileChanges(at: index, in: timelineItems))
             hasher.combine(message.turnPayload != nil)
             if let payload = message.turnPayload {
                 hasher.combine(payload.input.count)
@@ -1129,6 +1278,54 @@ struct ConversationTimelineView: View {
         case .fileChanges(let changes):
             hasher.combine(changes.id)
             hasher.combine(changes.messageIDs)
+            hasher.combine(previewingTurnFilePath)
+            hasher.combine(turnFilePreviewError)
+            hasher.combine(sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir)
+            if index > 0,
+               case .message(let previous) = timelineItems[index - 1],
+               previous.role == .assistant,
+               previous.kind == .message,
+               previous.activityPayload == nil {
+                hasher.combine(previous.id)
+                hasher.combine(previous.revision)
+                hasher.combine(previous.sendStatus)
+                hasher.combine(previous.renderFingerprint)
+            }
+            let neededIDs = Set(changes.messageIDs)
+            var matched = 0
+            var cursor = index - 1
+            while cursor >= 0 && matched < neededIDs.count {
+                switch timelineItems[cursor] {
+                case .processGroup(let group):
+                    for msg in group.messages where neededIDs.contains(msg.id) {
+                        hasher.combine(msg.id)
+                        hasher.combine(msg.revision)
+                        hasher.combine(msg.activityPayload)
+                        matched += 1
+                    }
+                case .activity(let msg), .processMessage(let msg):
+                    if neededIDs.contains(msg.id) {
+                        hasher.combine(msg.id)
+                        hasher.combine(msg.revision)
+                        hasher.combine(msg.activityPayload)
+                        matched += 1
+                    }
+                case .message(let msg):
+                    if msg.role == .user {
+                        cursor = -1
+                        continue
+                    }
+                    if neededIDs.contains(msg.id) {
+                        hasher.combine(msg.id)
+                        hasher.combine(msg.revision)
+                        hasher.combine(msg.activityPayload)
+                        matched += 1
+                    }
+                case .fileChanges, .progress:
+                    break
+                }
+                cursor -= 1
+            }
         case .progress(let turnID):
             hasher.combine(turnID)
             if let scope = presentedSnapshot.scope,

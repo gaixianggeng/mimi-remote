@@ -20,6 +20,7 @@ struct ConversationMessageContent: View {
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
     var htmlProvider: ConversationTimelineProvider?
+    var suppressesDocumentFileReferences = false
     @Environment(\.conversationHTMLContext) private var htmlContext
     @State private var previewURL: URL?
     @State private var previewingPath: String?
@@ -217,8 +218,11 @@ struct ConversationMessageContent: View {
                 acceptsEmbeds: htmlProvider == .agy
             )
             let references = files.filter { !artifacts.paths.contains($0.path) }
-            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
-            if references.isEmpty {
+            let visibleReferences: [ConversationFileReference] = suppressesDocumentFileReferences
+                ? references.filter { ConversationFileReferenceDetector.isImagePath($0.path) }
+                : references
+            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
+            if visibleReferences.isEmpty {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
                     artifacts: artifacts.insertions,
@@ -234,7 +238,7 @@ struct ConversationMessageContent: View {
                         )
                     }
                     FileReferencePreviewStrip(
-                        references: references,
+                        references: visibleReferences,
                         imageGallery: context,
                         style: style,
                         availableWidth: layout.assistantBubbleMaxWidth,
