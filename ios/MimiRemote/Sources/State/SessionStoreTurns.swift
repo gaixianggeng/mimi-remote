@@ -627,6 +627,7 @@ extension SessionStore {
         if let previousSession {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
+        writerConflictRetryLease = nil
         if let previousSession, previousSession.isLocalDraft {
             discardLocalDraft(previousSession)
         }
@@ -880,6 +881,9 @@ extension SessionStore {
             discardLocalDraft(previousSession)
         }
         stopQueuedSessionMonitoring(sessionID: session.id)
+        if let previousSession, previousSession.id != session.id {
+            writerConflictRetryLease = nil
+        }
         if let projectID { revealProjectInSidebar(projectID) }
         setErrorMessage(nil)
         if connectedSessionID != nil, connectedSessionID != session.id {
@@ -922,7 +926,7 @@ extension SessionStore {
             if refreshed.cwdMissing == true
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
-            } else {
+            } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: refreshed) {
                 connectWebSocket(
                     refreshed,
                     replayBufferedEvents: !didRefreshHistory,
@@ -969,6 +973,11 @@ extension SessionStore {
             // 已有缓存时先展示缓存、后台补一次最新页；失败和 savings notice 仍保持静默，
             // 同时仍恢复页面连接。这里保持持久化历史只读；直到首次发送才由 gateway
             // 按当前 owner 取得 writer，不要求手动刷新历史。
+            if shouldEnterDesktopHeldModeWithoutWriterAttach(session) {
+                // 已知电脑端占用的本机 Codex 会话首帧即切入桌面队列态，避免先闪普通输入框、
+                // 再等历史与被拒的 thread/resume 串行结束后才出现队列输入（#1600）。
+                activateDesktopHeldModeOnOpen(for: session)
+            }
             let didRefreshHistory: Bool
             let hasUnreconciledForegroundActivity: Bool
             switch foregroundActivityBySessionID[session.id] {
@@ -1012,7 +1021,7 @@ extension SessionStore {
             if latestSession.cwdMissing == true
                 || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()
-            } else {
+            } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latestSession) {
                 connectWebSocket(latestSession, replayBufferedEvents: !didRefreshHistory, allowNonRunning: true)
             }
         }
@@ -1891,12 +1900,14 @@ extension SessionStore {
         }
         // 首屏已对账时合并旧状态，Item 明细继续按需补齐；读取失败仍需 full replay，不能静默
         // 丢掉 detached 期间的 assistant/process 内容。
-        connectWebSocket(
-            session,
-            isReconnectAttempt: true,
-            replayBufferedEvents: !didReconcileHistorySnapshot,
-            allowNonRunning: true
-        )
+        if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: session, refreshInBackground: true) {
+            connectWebSocket(
+                session,
+                isReconnectAttempt: true,
+                replayBufferedEvents: !didReconcileHistorySnapshot,
+                allowNonRunning: true
+            )
+        }
     }
 
     func stopSelectedSession() async {

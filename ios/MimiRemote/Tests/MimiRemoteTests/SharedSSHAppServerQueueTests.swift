@@ -647,13 +647,22 @@ extension ConversationDataFlowTests {
             methods,
             ["thread/queue/list", "thread/queue/add", "thread/queue/add", "thread/read", "thread/queue/add", "thread/queue/add", "thread/queue/list", "thread/items/list"]
         )
+        final class ObservedSessionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var latest: AgentSession?
+            func record(_ session: AgentSession) { lock.withLock { latest = session } }
+            var value: AgentSession? { lock.withLock { latest } }
+        }
+        let observedSessions = ObservedSessionBox()
+        await runtime.setSessionIndexObserver { observedSessions.record($0) }
         let settingsTask = Task { try await runtime.desktopQueueSettings(sessionID: threadID) }
         let settingsRead = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: offset)
         let saved = sharedIdleThreadJSON(id: threadID, cwd: project.path)
-            .replacingOccurrences(of: #""turns":[]"#, with: #""turns":[],"model":"desktop","reasoningEffort":"high","mimiLastDesktopSettings":{"access":"readOnly"}"#)
+            .replacingOccurrences(of: #""turns":[]"#, with: #""turns":[],"writerHeldElsewhere":false,"model":"desktop","reasoningEffort":"high","mimiLastDesktopSettings":{"access":"readOnly"}"#)
         transportResponse(transport, id: settingsRead.id, result: saved)
         let settings = try await settingsTask.value
         XCTAssertEqual(settings, DesktopQueueSettings(model: "desktop", access: .readOnly, reasoningEffort: .high))
+        XCTAssertEqual(observedSessions.value?.writerHeldElsewhere, false)
 
         let startProbe = await transport.sentMessages().count
         let oldServer = Task { try await runtime.probeDesktopQueue(sessionID: threadID) }

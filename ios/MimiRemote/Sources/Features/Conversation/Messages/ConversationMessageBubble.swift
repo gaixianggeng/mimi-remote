@@ -19,9 +19,9 @@ struct ConversationMessageContent: View {
     let retry: (ConversationMessage) -> Void
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
-    var supportsAgyHTML = false
+    var htmlProvider: ConversationTimelineProvider?
     var suppressesDocumentFileReferences = false
-    @State private var agyHTMLPreview: AgyHTMLPreview?
+    @Environment(\.conversationHTMLContext) private var htmlContext
     @State private var previewURL: URL?
     @State private var previewingPath: String?
     @State private var previewError: String?
@@ -43,9 +43,6 @@ struct ConversationMessageContent: View {
         }
             .frame(maxWidth: maxContentWidth, alignment: contentAlignment)
             .quickLookPreview($previewURL)
-            .sheet(item: $agyHTMLPreview) { preview in
-                AgyHTMLPreviewView(preview: preview)
-            }
             .onChange(of: message.id) { _, _ in
                 expandedFoldedBlockIDs.removeAll()
             }
@@ -195,37 +192,48 @@ struct ConversationMessageContent: View {
             fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
+        let allowsHTML = htmlContext != nil && isAssistantDocument && message.sendStatus == .confirmed
+            && htmlProvider != nil && htmlProvider != .deepseek
+        let codexItem = allowsHTML && htmlProvider == .codex
+            ? HTMLArtifact.Item(turnID: message.turnID, itemID: message.itemID) : nil
         let presentationContent = message.role == .user
             ? ConversationUserMessagePresentation.displayContent(from: message.content)
-            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(from: message.content) : message.content)
+            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(
+                from: message.content, preservingVisualizations: codexItem != nil
+            ) : message.content)
         if shouldRenderUserImages {
             userImageContent(style: style)
         } else if shouldRenderStructuredUserPayload {
             structuredUserContent(style: style)
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
-            let references = fileReferences(renderedBlocks: plan.blocks)
-            let artifacts = AgyHTMLArtifactPresentation(
+            let files = fileReferences(in: presentationContent, renderedBlocks: plan.blocks)
+            let htmlEnabled = allowsHTML && (presentationContent.contains("<mimi-visualization ")
+                || presentationContent.range(of: ".html", options: .caseInsensitive) != nil)
+            let artifacts = HTMLArtifactPresentation(
                 blocks: plan.blocks,
-                references: supportsAgyHTML ? references : []
+                references: htmlEnabled ? files : [],
+                codexItem: htmlEnabled ? codexItem : nil,
+                workspace: htmlEnabled ? htmlContext?.workspace : nil,
+                acceptsEmbeds: htmlProvider == .agy
             )
+            let references = files.filter { !artifacts.paths.contains($0.path) }
             let visibleReferences: [ConversationFileReference] = suppressesDocumentFileReferences
-                ? references.filter {
-                    ConversationFileReferenceDetector.isImagePath($0.path)
-                        || artifacts.paths.contains($0.path)
-                }
+                ? references.filter { ConversationFileReferenceDetector.isImagePath($0.path) }
                 : references
             let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
             if visibleReferences.isEmpty {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
+                    artifacts: artifacts.insertions,
                     isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                 )
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    if !artifacts.blocks.isEmpty {
+                    if !artifacts.blocks.isEmpty || !artifacts.insertions.isEmpty {
                         markdownContent(
                             blocks: artifacts.blocks, style: style, context: context,
+                            artifacts: artifacts.insertions,
                             isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                         )
                     }
@@ -242,7 +250,7 @@ struct ConversationMessageContent: View {
                                 presentConversationImageGallery(presentation)
                                 return
                             }
-                            Task { await preview(reference, interactiveHTML: artifacts.paths.contains(reference.path)) }
+                            Task { await preview(reference) }
                         }
                     )
                 }
@@ -335,9 +343,10 @@ struct ConversationMessageContent: View {
     @ViewBuilder
     private func markdownContent(
         blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
+        artifacts: [Int: [HTMLArtifact]] = [:],
         isProvisionalPlainStreaming: Bool = false
     ) -> some View {
-        let chunks = Self.markdownContentChunks(for: blocks)
+        let chunks = Self.markdownContentChunks(for: blocks, artifacts: artifacts)
         if chunks.count == 1, case .standard(_, let singleBlocks) = chunks[0] {
             MessageMarkdownBody(
                 blocks: singleBlocks, style: style, fillsWidth: message.role == .assistant,
@@ -348,6 +357,8 @@ struct ConversationMessageContent: View {
             VStack(alignment: .leading, spacing: style.blockSpacing) {
                 ForEach(chunks) { chunk in
                     switch chunk {
+                    case .artifact(let artifact, let index):
+                        artifactCard(artifact, ordinal: index)
                     case .standard(let startIndex, let runBlocks):
                         MessageMarkdownBody(
                             blocks: runBlocks,
@@ -390,9 +401,12 @@ struct ConversationMessageContent: View {
     enum MarkdownContentChunk: Identifiable {
         case standard(startIndex: Int, blocks: [MarkdownBlock])
         case foldableDiff(MessageTextDocument.FoldableDiffBlock)
+        case artifact(HTMLArtifact, ordinal: Int)
 
         var id: String {
             switch self {
+            case .artifact(_, let ordinal):
+                return "artifact-\(ordinal)"
             case .standard(_, let blocks):
                 return "standard-\(blocks.first?.id ?? 0)"
             case .foldableDiff(let diff):
@@ -401,19 +415,30 @@ struct ConversationMessageContent: View {
         }
     }
 
-    static func markdownContentChunks(for blocks: [MarkdownBlock]) -> [MarkdownContentChunk] {
+    static func markdownContentChunks(
+        for blocks: [MarkdownBlock], artifacts: [Int: [HTMLArtifact]] = [:]
+    ) -> [MarkdownContentChunk] {
         var chunks: [MarkdownContentChunk] = []
         var standardStartIndex = 0
-        for (index, block) in blocks.enumerated() {
-            guard let diff = MessageTextDocument.foldableDiffBlock(for: block) else { continue }
+        var ordinal = 0
+        for index in 0...blocks.count {
+            let diff = index < blocks.count ? MessageTextDocument.foldableDiffBlock(for: blocks[index]) : nil
+            guard diff != nil || artifacts[index] != nil else { continue }
             if standardStartIndex < index {
                 chunks.append(.standard(
                     startIndex: standardStartIndex,
                     blocks: Array(blocks[standardStartIndex..<index])
                 ))
             }
-            chunks.append(.foldableDiff(diff))
-            standardStartIndex = index + 1
+            for artifact in artifacts[index] ?? [] {
+                chunks.append(.artifact(artifact, ordinal: ordinal))
+                ordinal += 1
+            }
+            standardStartIndex = index
+            if let diff {
+                chunks.append(.foldableDiff(diff))
+                standardStartIndex += 1
+            }
         }
         if standardStartIndex < blocks.endIndex {
             chunks.append(.standard(
@@ -662,14 +687,30 @@ struct ConversationMessageContent: View {
         } ?? []
     }
 
-    private func fileReferences(renderedBlocks: [MarkdownBlock]) -> [ConversationFileReference] {
+    private func fileReferences(in content: String, renderedBlocks: [MarkdownBlock]) -> [ConversationFileReference] {
         guard isAssistantDocument, message.sendStatus != .sending else {
             return []
         }
-        return ConversationFileReferencePresentation.references(in: message.content, renderedBlocks: renderedBlocks)
+        return ConversationFileReferencePresentation.references(in: content, renderedBlocks: renderedBlocks)
     }
 
-    private func preview(_ reference: ConversationFileReference, interactiveHTML: Bool) async {
+    private var htmlMessageID: String { message.stableID ?? message.id.uuidString }
+
+    @ViewBuilder
+    private func artifactCard(_ artifact: HTMLArtifact, ordinal: Int) -> some View {
+        let key = HTMLPreviewKey(messageID: htmlMessageID, artifact: artifact, ordinal: ordinal)
+        if case .file(let reference, false) = artifact {
+            HTMLPreviewCard(key: key) { Task { await preview(reference) } }
+                .disabled(previewingPath != nil)
+            if let previewError {
+                Text(previewError).foregroundStyle(.red).font(.caption)
+            }
+        } else {
+            HTMLPreviewCard(key: key)
+        }
+    }
+
+    private func preview(_ reference: ConversationFileReference) async {
         previewingPath = reference.path
         previewError = nil
         defer {
@@ -678,12 +719,7 @@ struct ConversationMessageContent: View {
             }
         }
         do {
-            let url = try await previewFile(reference.path)
-            if interactiveHTML {
-                agyHTMLPreview = AgyHTMLPreview(name: reference.name, fileURL: url)
-            } else {
-                previewURL = url
-            }
+            previewURL = try await previewFile(reference.path)
         } catch {
             previewError = userFacingPreviewError(error)
         }

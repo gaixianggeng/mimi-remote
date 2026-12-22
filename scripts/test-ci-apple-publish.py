@@ -25,7 +25,7 @@ def counts(passed, skipped=0):
 
 
 def trial(names):
-    bundles = {"image": [counts(8)], "core": [counts(2000, 4)], "full": [counts(3800, 4)]}
+    bundles = {"image": [counts(11)], "core": [counts(2000, 4)], "full": [counts(3800, 4)]}
     return {
         "base": BASE, "head": HEAD, "tree": TREE, "merge": MERGE,
         "xcode": "Xcode 27.3\nBuild version 27C47", "simulator_sdk": "24C60", "runtime": "26.2",
@@ -101,6 +101,7 @@ class ApplePublishTests(unittest.TestCase):
 
     def test_bundle_counts_and_success(self):
         for name, bad in (("core", [counts(30), counts(3)]), ("image", [counts(7, 1)]), ("image", [counts(5)]), ("mac", [counts(20)]),
+                          ("image", [counts(8)]), ("image", [counts(10, 1)]), ("image", [counts(12)]),
                           ("full", []), ("full", [{"passedTests": 2}]), ("full", [counts(0, 50)]),
                           ("full", [dict(counts(10), totalTestCount=12)]),
                           ("full", [dict(counts(10), failedTests=1)]),

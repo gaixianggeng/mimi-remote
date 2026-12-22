@@ -419,6 +419,10 @@ extension SessionStore {
         credentialFingerprint: String? = nil
     ) {
         let correlation = diagnosticCorrelation(sessionID: sessionID)
+        if writerConflictRetryLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID),
+           status != .connecting {
+            writerConflictRetryLease = nil
+        }
         switch status {
         case .connected:
             AppDiagnostics.record(stage: .connection, result: .succeeded, correlation: correlation)
@@ -2848,6 +2852,8 @@ extension SessionStore {
         clearFileUploadsForConnectionChange()
         desktopRecovery = nil
         desktopHandoffInFlight = nil
+        writerConflictRetryLease = nil
+        desktopQueueVerifiedHostScopes.removeAll()
         desktopQueues.removeAll()
         composerDraftCache.removeAll()
         invalidateNativePromptSuggestion()

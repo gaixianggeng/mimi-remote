@@ -1211,6 +1211,7 @@ struct ConversationFoldableOutputView: View {
     var italic: Bool = false
     var selectable: Bool = false
     var accessibilityIDPrefix: String = "conversation.foldableOutput"
+    var onQuote: ((String, Bool) -> Void)? = nil
     @State private var isExpanded = false
 
     var body: some View {
@@ -1219,6 +1220,16 @@ struct ConversationFoldableOutputView: View {
         VStack(alignment: .leading, spacing: 4) {
             outputText(displayed)
 
+            if let onQuote {
+                Button { onQuote(displayed, folded.isFoldable && !isExpanded) } label: {
+                    Label(L10n.text("ui.output_quote"), systemImage: "quote.opening")
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote)
+                .accessibilityIdentifier("conversation.output.quote")
+            }
             if folded.isFoldable {
                 ConversationFoldToggleButton(
                     isExpanded: isExpanded,

@@ -205,6 +205,7 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 }
 
 actor CodexAppServerSessionRuntime {
+    let htmlReader: CodexHTMLReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
@@ -358,6 +359,7 @@ actor CodexAppServerSessionRuntime {
         token: String,
         runtimeProvider: String = "codex",
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
+        htmlReader: CodexHTMLReader = CodexHTMLReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -374,6 +376,7 @@ actor CodexAppServerSessionRuntime {
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
         self.transportFactory = transportFactory
+        self.htmlReader = htmlReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds
@@ -1892,6 +1895,9 @@ actor CodexAppServerSessionRuntime {
                 cwd: session.dir,
                 activeTurnID: session.activeTurnID
             )
+            if runtimeProvider == "codex", session.allowsDirectInput, !session.isSubagentThread {
+                desktopQueueAuthorizedThreads.insert(sessionID)
+            }
             // 打开详情时把最新 thread/read 的运行态、外部持有方与路径缺失状态同步回列表与详情投影（C11/C14）。
             emit(.session(session))
         }

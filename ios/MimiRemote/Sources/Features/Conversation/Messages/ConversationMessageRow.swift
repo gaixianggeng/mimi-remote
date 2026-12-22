@@ -105,7 +105,7 @@ struct MessageRow: View, Equatable {
     let retry: (ConversationMessage) -> Void
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
-    var supportsAgyHTML = false
+    var htmlProvider: ConversationTimelineProvider?
     var suppressesDocumentFileReferences = false
 
     // 只有内容 fingerprint / 状态变化时才重绘；长消息内容本身不参与这里的逐行比较。
@@ -127,7 +127,7 @@ struct MessageRow: View, Equatable {
             && lhs.showsActiveDeliveryStatus == rhs.showsActiveDeliveryStatus
             && lhs.showsCrossSessionOrigin == rhs.showsCrossSessionOrigin
             && lhs.skills == rhs.skills
-            && lhs.supportsAgyHTML == rhs.supportsAgyHTML
+            && lhs.htmlProvider == rhs.htmlProvider
             && lhs.suppressesDocumentFileReferences == rhs.suppressesDocumentFileReferences
     }
 
@@ -190,7 +190,7 @@ struct MessageRow: View, Equatable {
                     retry: retry,
                     stop: stop,
                     previewFile: previewFile,
-                    supportsAgyHTML: supportsAgyHTML,
+                    htmlProvider: htmlProvider,
                     suppressesDocumentFileReferences: suppressesDocumentFileReferences
                 )
             }

@@ -537,7 +537,7 @@ struct ConversationTimelineView: View {
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
                 },
-                supportsAgyHTML: provider == .agy,
+                htmlProvider: provider,
                 suppressesDocumentFileReferences: isAssistantDocumentFollowedByFileChanges(
                     at: index,
                     in: timelineItems
@@ -653,11 +653,22 @@ struct ConversationTimelineView: View {
             let displayContent = ConversationMarkdownPresentation.displayContent(from: previous.content)
             let plan = MessageRenderPlanCache.shared.plan(for: previous, rendering: displayContent)
             let allRefs = ConversationFileReferencePresentation.references(in: previous.content, renderedBlocks: plan.blocks)
-            let agyHTMLPaths: Set<String> = provider == .agy
-                ? AgyHTMLArtifactPresentation(blocks: plan.blocks, references: allRefs).paths
+            let htmlEnabled = previous.sendStatus == .confirmed && provider != .deepseek
+                && (displayContent.contains("<mimi-visualization ")
+                    || displayContent.range(of: ".html", options: .caseInsensitive) != nil)
+            let htmlPaths: Set<String> = htmlEnabled
+                ? HTMLArtifactPresentation(
+                    blocks: plan.blocks,
+                    references: allRefs,
+                    codexItem: provider == .codex
+                        ? HTMLArtifact.Item(turnID: previous.turnID, itemID: previous.itemID)
+                        : nil,
+                    workspace: workspacePath,
+                    acceptsEmbeds: provider == .agy
+                ).paths
                 : []
             documentReferences = allRefs.filter {
-                !ConversationFileReferenceDetector.isImagePath($0.path) && !agyHTMLPaths.contains($0.path)
+                !ConversationFileReferenceDetector.isImagePath($0.path) && !htmlPaths.contains($0.path)
             }
         }
 

@@ -45,7 +45,12 @@ extension ComposerView {
 
     @inline(never)
     func composerDraftObserversBox(_ content: AnyView) -> AnyView {
-        AnyView(composerDraftObservers(content))
+        // Keep the synchronous quote preflight out of the draft observer's generic nesting budget.
+        let preflight = AnyView(content.onReceive(sessionStore.composerQuotePreflights) { request in
+            guard isPhoneDetailActive else { return }
+            captureDraftForQuote(request)
+        })
+        return AnyView(composerDraftObservers(preflight))
     }
 
     // MARK: 输入卡

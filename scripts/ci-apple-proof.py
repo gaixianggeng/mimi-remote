@@ -13,6 +13,9 @@ REPO = "gaixianggeng/mimi-remote"
 LANES = ("ios", "ios_ui", "macos", "darwin_go", "full", "tailcat", "linux_go")
 ALL_LANES = frozenset(LANES)
 GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
+# Keep the trusted publisher's expectation independent of worker-supplied counts.
+# verify-pr ui also checks the identity of every recovery and desktop queue test.
+IOS_UI_TEST_COUNT = 5 + 6
 SHA = re.compile(r"[0-9a-f]{40}")
 
 # 仅当改动触及某 lane 实际执行的 workflow / action、共享门禁或未知 .github 路径时，

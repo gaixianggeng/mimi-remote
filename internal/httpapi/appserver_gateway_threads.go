@@ -510,10 +510,11 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		p.router.observeAgentProducedFiles(forwardPayload)
 	}
 	return upstreamFrameDecision{
-		forwardPayload: forwardPayload,
-		releasePins:    releasePins,
-		forward:        forward,
-		policyErr:      policyErr,
+		forwardPayload:  forwardPayload,
+		releasePins:     releasePins,
+		artifactHistory: forwardedHistory,
+		forward:         forward,
+		policyErr:       policyErr,
 	}
 }
 

@@ -1,12 +1,13 @@
 import Combine
 import Foundation
 
-/// 输入框之外的入口（例如改动面板的审阅备注）向某个草稿末尾追加的一段文字。
+/// 输入框之外的入口向某个草稿追加内容。
 /// `id` 让连续两次追加相同文字也能被仍在层级里的 Composer 各收一次。
 struct ComposerDraftAppendEvent: Equatable {
     let id: UUID
     let text: String
     let targetScope: ComposerDraftScopeKey
+    var committedQuote: ComposerDraftSnapshot? = nil
 }
 
 enum ComposerDraftTextAppend {

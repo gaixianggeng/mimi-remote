@@ -905,6 +905,11 @@ func normalizePolicyValue(value string) string {
 }
 
 func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *appServerGatewayPolicyError) bool {
+	payload, err := gatewayPolicyErrorPayload(policyErr)
+	return err == nil && writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
+}
+
+func gatewayPolicyErrorPayload(policyErr *appServerGatewayPolicyError) ([]byte, error) {
 	id := json.RawMessage("null")
 	if policyErr.id != nil && len(*policyErr.id) > 0 {
 		id = *policyErr.id
@@ -916,14 +921,10 @@ func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *ap
 	if len(policyErr.data) > 0 {
 		errorBody["data"] = policyErr.data
 	}
-	payload, err := json.Marshal(map[string]any{
+	return json.Marshal(map[string]any{
 		"id":    id,
 		"error": errorBody,
 	})
-	if err != nil {
-		return false
-	}
-	return writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
 }
 
 func sanitizeGatewayURL(raw string) string {
