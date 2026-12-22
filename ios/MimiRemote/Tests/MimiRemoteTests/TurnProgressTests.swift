@@ -1975,6 +1975,136 @@ extension TurnProgressTests {
         }
     }
 
+    func testPrepareRelatedSessionSurvivesParentHistoryRefreshWithoutFlickeringToLocalDetails() async throws {
+        let project = makeProject(id: "project-subagent-refresh")
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "completed", source: "codex")
+        var child = makeSession(
+            id: "worker", projectID: project.id, title: "Release delta review",
+            status: "completed", source: "codex"
+        )
+        child.parentThreadID = parent.id
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [parent],
+            sessionHandler: { id, _ in
+                if id == parent.id { return try makeSessionResponse(session: parent, recentOutput: nil) }
+                return try makeSessionResponse(session: child, recentOutput: nil)
+            },
+            messagesResult: []
+        )
+        let store = SessionStore(
+            appStore: app,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(parent)
+
+        // Simulate a subagent populated by asynchronous history item enrichment or an earlier page.
+        var enrichedMember = SessionContextSubagent(
+            id: child.id, parentThreadID: parent.id,
+            status: "completed", agentPath: "/root/release_delta_review"
+        )
+        enrichedMember.isHistory = true
+        enrichedMember.historyPosition = MemberHistoryPosition(page: 0, turn: 2, offset: 1)
+        var enrichedDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [enrichedMember])
+        enrichedDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-enriched", members: [enrichedMember], isHistory: true)
+        ]
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+
+        var selected = enrichedMember
+        selected.displayedTurn = "turn-enriched"
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Refreshing parent first-page history without this member (still awaiting enrichment / on earlier page)
+        // must not wipe ownership or flip usesLocalMemberDetails to true and abort prepareRelatedSession.
+        let opened = await store.prepareRelatedSession(selected, parentSessionID: parent.id)
+        XCTAssertEqual(opened?.id, child.id)
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+
+        // Re-ingesting the same turn from background enrichment keeps ownership stable.
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Connection retirement invalidates live ownership (for live questions) without falsely marking
+        // the viewed turn as a superseded prior run.
+        store.contextStore.clearLiveApprovals(parent: parent.id)
+        XCTAssertFalse(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Only a newer turn taking ownership marks the older displayedTurn as superseded.
+        var newerMember = enrichedMember
+        newerMember.historyPosition = MemberHistoryPosition(page: 0, turn: 5, offset: 0)
+        var newerDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [newerMember])
+        newerDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-newer", members: [newerMember], isHistory: true)
+        ]
+        store.contextStore.upsert(newerDelta, fallbackSessionID: parent.id)
+        XCTAssertTrue(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertTrue(store.usesLocalMemberDetails(selected, parent: parent.id))
+    }
+
+    func testQuietHistoryRefreshDoesNotBlacklistRetainedOwnerWhenOlderTurnReplaysFirst() throws {
+        let store = store()
+        func historyMember(status: String, turn: Int) -> SessionContextSubagent {
+            var member = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: status)
+            member.isHistory = true
+            member.historyPosition = MemberHistoryPosition(page: 0, turn: turn, offset: 0)
+            return member
+        }
+
+        // Start with only turn-b known from history enrichment (turn-a has not been seen yet).
+        let memberB = historyMember(status: "running", turn: 5)
+        var initialB = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberB])
+        initialB.progressChanges = [.init(turnID: "turn-b", members: [memberB], isHistory: true)]
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        // Quiet refresh clears turn-b's position and replays older turn-a before turn-b's enrichment arrives.
+        let memberA = historyMember(status: "completed", turn: 1)
+        var replayA = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberA])
+        replayA.progressChanges = [.init(turnID: "turn-a", members: [memberA], isHistory: true)]
+        let preparedA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(preparedA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-a", in: scope))
+
+        // A subsequent live update for turn-b must NOT be blacklisted by provisional replay of turn-a.
+        var liveB = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running", startsExecution: true)
+        liveB.liveInputCount = 1
+        let liveChange = TurnProgressUpdate(turnID: "turn-b", members: [liveB], sequence: 20)
+        XCTAssertTrue(store.turnProgress.mayUpdateDirectory("worker", change: liveChange, in: scope))
+        var liveSnapshot = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [liveB])
+        liveSnapshot.progressChanges = [liveChange]
+        store.upsert(liveSnapshot, fallbackSessionID: nil)
+
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "running")
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.liveInputCount, 1)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "turn-b")?.content.members.first?.status, .awaitingInput)
+
+        // When turn-b already proved turn-a is earlier, a subsequent quiet refresh replaying turn-a first
+        // keeps turn-b as owner without temporarily flipping ownership back to turn-a.
+        store.clearLiveApprovals(parent: scope.sessionID)
+        store.upsert(replayA, fallbackSessionID: nil)
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        let secondReplayA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(secondReplayA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertFalse(store.turnProgress.isSuperseded("worker", turn: "turn-b", in: scope))
+    }
+
     func testCompletedProgressCollapsesToCompactStripAndHumanizesCodexAgentPaths() throws {
         let darwin = SessionContextSubagent(
             id: "ci-1", parentThreadID: scope.sessionID,
