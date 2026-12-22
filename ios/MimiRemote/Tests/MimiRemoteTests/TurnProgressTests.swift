@@ -2023,6 +2023,16 @@ extension TurnProgressTests {
         let doneSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "done"))
         XCTAssertTrue(doneSlot.content.isAllCompleted)
         XCTAssertFalse(doneSlot.content.defaultExpanded)
+
+        let partialPlan = TurnPlanSnapshot(steps: [.init(title: "Done", status: "completed")], isCompleteList: false)
+        apply(.init(turnID: "partial-plan", plan: partialPlan, members: [darwin]), to: store)
+        let partialPlanSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "partial-plan"))
+        XCTAssertFalse(partialPlanSlot.content.isAllCompleted)
+
+        let frozenTeam = TurnPlanSnapshot(steps: [], isCompleteList: false)
+        apply(.init(turnID: "frozen-team", harnessReplacement: true, team: frozenTeam), to: store)
+        let frozenTeamSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "frozen-team"))
+        XCTAssertFalse(frozenTeamSlot.content.isAllCompleted)
         XCTAssertEqual(doneSlot.content.summary, L10n.plural("ui.turn_progress_subtasks_completed", count: 3))
         XCTAssertFalse(doneSlot.content.summary.contains(L10n.format("ui.turn_progress_loaded_members", 3)))
         XCTAssertFalse(try XCTUnwrap(doneSlot.content.members.first).needsStatusPill)

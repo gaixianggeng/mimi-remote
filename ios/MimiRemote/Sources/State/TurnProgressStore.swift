@@ -217,6 +217,8 @@ struct TurnProgressContent: Equatable {
     var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
     var hasPendingSteps: Bool {
         planNeedsSync
+            || plan?.isCompleteList == false
+            || team?.isCompleteList == false
             || plan?.steps.contains { $0.status != "completed" } == true
             || team?.steps.contains { $0.status != "completed" } == true
     }
