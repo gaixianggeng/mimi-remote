@@ -32,6 +32,39 @@ extension A2UISurface {
         let input: Input
         let label: String
         let tint: UInt32
+
+        static func accepts(_ field: Field) -> Bool {
+            switch field.kind {
+            case .slider, .countdown:
+                return true
+            case .picker(let options, let multiple):
+                return multiple || options.allSatisfy { choiceFraction($0.value) != nil }
+            }
+        }
+
+        /// Parse a single-select ChoicePicker option value for a ProgressRing:
+        /// either a 0...1 decimal fraction ("0.25", "1") or a 0%...100% percentage ("25%", "100%").
+        static func choiceFraction(_ raw: String) -> Double? {
+            let isPercent = raw.hasSuffix("%")
+            let body = isPercent ? String(raw.dropLast()) : raw
+            guard !body.isEmpty, body.first != ".", body.last != "." else { return nil }
+            var sawDot = false
+            for byte in body.utf8 {
+                if byte == 46 {
+                    guard !sawDot else { return nil }
+                    sawDot = true
+                } else if !(48...57).contains(byte) {
+                    return nil
+                }
+            }
+            guard let value = Double(body), value.isFinite else { return nil }
+            if isPercent {
+                guard (0...100).contains(value) else { return nil }
+                return value / 100
+            }
+            guard (0...1).contains(value) else { return nil }
+            return value
+        }
     }
 
     struct Branch: Equatable, Sendable {
@@ -105,9 +138,20 @@ extension A2UIForm {
         switch ring.input {
         case .fraction(let value): return value
         case .field(let id):
-            guard case .field(let field) = surface.nodes[id], case .slider(let scale) = field.kind,
-                  case .number(let value) = value(for: field) else { return nil }
-            return min(1, max(0, (value - scale.min) / (scale.max - scale.min)))
+            guard case .field(let field) = surface.nodes[id] else { return nil }
+            switch (field.kind, value(for: field)) {
+            case (.slider(let scale), .number(let value)):
+                return min(1, max(0, (value - scale.min) / (scale.max - scale.min)))
+            case (.picker(let options, let multiple), .choices(let selection)):
+                if multiple {
+                    guard !options.isEmpty else { return nil }
+                    return min(1, max(0, Double(selection.count) / Double(options.count)))
+                }
+                guard let chosen = selection.first else { return 0 }
+                return A2UISurface.Ring.choiceFraction(chosen)
+            default:
+                return nil
+            }
         }
     }
 }

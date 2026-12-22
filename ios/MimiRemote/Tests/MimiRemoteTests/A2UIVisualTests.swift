@@ -314,4 +314,65 @@ final class A2UIVisualTests: XCTestCase {
         XCTAssertEqual(presets.target, "progress-control")
         XCTAssertEqual(presets.label, "快捷进度（%）")
     }
+
+    func testProgressRingReadsSingleSelectPercentageAndDecimalChoicePickers() throws {
+        let percentDoc = ##"{"version":"1.0","createSurface":{"surfaceId":"ring-buttons","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["ring","stage"]},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"进度","source":"stage","tint":"#23534A"},{"id":"stage","component":"ChoicePicker","label":"进度档位","displayStyle":"chips","options":[{"label":"25%","value":"25%"},{"label":"50%","value":"50%"},{"label":"75%","value":"75%"},{"label":"100%","value":"100%"}],"value":["25%"]}],"dataModel":{}}}"##
+        var form = try A2UIForm(surface(percentDoc))
+        guard case .ring(let ring) = form.surface.nodes["ring"] else { return XCTFail("missing ring") }
+        let stage = try field("stage", form)
+        XCTAssertEqual(form.fraction(for: ring), 0.25)
+        form.choose(.init(value: "75%", label: "75%"), for: stage)
+        XCTAssertEqual(form.fraction(for: ring), 0.75)
+        form.choose(.init(value: "100%", label: "100%"), for: stage)
+        XCTAssertEqual(form.fraction(for: ring), 1.0)
+        XCTAssertEqual(form.summary(asJSON: false), "进度档位 · 100%")
+
+        let decimalDoc = ##"{"version":"1.0","createSurface":{"surfaceId":"ring-decimals","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["ring","level"]},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"进度","source":"level"},{"id":"level","component":"ChoicePicker","label":"比例","displayStyle":"chips","options":[{"label":"开始","value":"0"},{"label":"八分之一","value":"12.5%"},{"label":"四分之一","value":"0.25"},{"label":"完成","value":"1"}],"value":[]}],"dataModel":{}}}"##
+        var decimalForm = try A2UIForm(surface(decimalDoc))
+        guard case .ring(let decimalRing) = decimalForm.surface.nodes["ring"] else { return XCTFail("missing ring") }
+        let level = try field("level", decimalForm)
+        XCTAssertEqual(decimalForm.fraction(for: decimalRing), 0)
+        decimalForm.choose(.init(value: "12.5%", label: "八分之一"), for: level)
+        XCTAssertEqual(try XCTUnwrap(decimalForm.fraction(for: decimalRing)), 0.125, accuracy: 1e-9)
+        decimalForm.choose(.init(value: "0.25", label: "四分之一"), for: level)
+        XCTAssertEqual(decimalForm.fraction(for: decimalRing), 0.25)
+        decimalForm.choose(.init(value: "1", label: "完成"), for: level)
+        XCTAssertEqual(decimalForm.fraction(for: decimalRing), 1.0)
+    }
+
+    func testProgressRingTracksMultipleSelectionChecklistRatio() throws {
+        let checklistDoc = ##"{"version":"1.0","createSurface":{"surfaceId":"checklist-ring","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["ring","tasks"]},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"完成度","source":"tasks","tint":"#385BBA"},{"id":"tasks","component":"ChoicePicker","label":"发布检查","variant":"multipleSelection","options":[{"label":"单测通过","value":"unit"},{"label":"真机安装","value":"device"},{"label":"视觉核对","value":"visual"},{"label":"推送分支","value":"push"}],"value":[]}],"dataModel":{}}}"##
+        var form = try A2UIForm(surface(checklistDoc))
+        guard case .ring(let ring) = form.surface.nodes["ring"] else { return XCTFail("missing ring") }
+        let tasks = try field("tasks", form)
+        XCTAssertEqual(form.fraction(for: ring), 0)
+        form.choose(.init(value: "unit", label: "单测通过"), for: tasks)
+        XCTAssertEqual(form.fraction(for: ring), 0.25)
+        form.choose(.init(value: "device", label: "真机安装"), for: tasks)
+        XCTAssertEqual(form.fraction(for: ring), 0.5)
+        form.choose(.init(value: "visual", label: "视觉核对"), for: tasks)
+        XCTAssertEqual(form.fraction(for: ring), 0.75)
+        form.choose(.init(value: "push", label: "推送分支"), for: tasks)
+        XCTAssertEqual(form.fraction(for: ring), 1.0)
+        form.choose(.init(value: "device", label: "真机安装"), for: tasks)
+        XCTAssertEqual(form.fraction(for: ring), 0.75)
+
+        let thirdsDoc = ##"{"version":"1.0","createSurface":{"surfaceId":"thirds","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["ring","steps"]},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"步骤","source":"steps"},{"id":"steps","component":"ChoicePicker","label":"检查项","variant":"multipleSelection","options":[{"label":"构建","value":"build"},{"label":"测试","value":"test"},{"label":"安装","value":"install"}],"value":["build"]}],"dataModel":{}}}"##
+        let thirds = try A2UIForm(surface(thirdsDoc))
+        guard case .ring(let thirdRing) = thirds.surface.nodes["ring"] else { return XCTFail("missing ring") }
+        XCTAssertEqual(try XCTUnwrap(thirds.fraction(for: thirdRing)), 1.0 / 3.0, accuracy: 1e-9)
+    }
+
+    func testProgressRingRejectsInvalidOrAmbiguousSingleSelectChoiceValues() {
+        let invalidValues = [
+            "25", "101%", "1.01", "-0.25", "-10%", "+0.5", "1e-1",
+            "25%%", ".5", "5.", " 25%", "nan", "inf", "done", "%"
+        ]
+        for bad in invalidValues {
+            let doc = ##"{"version":"1.0","createSurface":{"surfaceId":"bad-ring","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["ring","stage"]},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"进度","source":"stage"},{"id":"stage","component":"ChoicePicker","label":"进度档位","displayStyle":"chips","options":[{"label":"25%","value":"25%"},{"label":"异常项","value":"\##(bad)"}],"value":["25%"]}],"dataModel":{}}}"##
+            XCTAssertThrowsError(try surface(doc), "Expected malformed for option value \(bad)") { error in
+                XCTAssertEqual(error as? A2UIDocument.Failure, .malformed, "Unexpected error for \(bad)")
+            }
+        }
+    }
 }

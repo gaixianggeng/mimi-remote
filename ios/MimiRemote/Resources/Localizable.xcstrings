@@ -2145,13 +2145,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create an interactive graphic for my request. Use this A2UI 1.0 example as a guide. Write a UTF-8 .a2ui.jsonl project file with one JSON message per line. In the reply, include a relative Markdown link like [Explore](./scene.a2ui.jsonl) and a short explanation. Use only Column, Row, Text, Divider, ChoicePicker, Slider and the five Mimi components in the example. Keep @catalogId on those components. Illustration layers use 0–1000 coordinates. ProgressRing reads a Slider or Countdown by ID. Countdown uses whole seconds or minutes. Presets target the same components. Conditional can switch captions and presets from a single choice. Give each input a unique visible label. Do not use scripts, external resources or actions. Keep IDs stable on revisions."
+            "value": "Create an interactive graphic for my request. Use this A2UI 1.0 example as a guide. Write a UTF-8 .a2ui.jsonl project file with one JSON message per line. In the reply, include a relative Markdown link like [Explore](./scene.a2ui.jsonl) and a short explanation. Use only Column, Row, Text, Divider, ChoicePicker, Slider and the five Mimi components in the example. Keep @catalogId on those components. Illustration layers use 0–1000 coordinates. ProgressRing reads a Slider, Countdown, or ChoicePicker by ID (single-select uses 0–1 or 0%–100% option values; multipleSelection tracks checked ratio). Countdown uses whole seconds or minutes. Presets target a Slider or Countdown. Conditional can switch captions and presets from a single choice. Give each input a unique visible label. Do not use scripts, external resources or actions. Keep IDs stable on revisions."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请按当前需求做一张可直接操作的原生交互图。参考下面的 A2UI 1.0 示例，在项目中新建 UTF-8 编码的 .a2ui.jsonl 文件，每行一条 JSON 消息。回复中简要说明用法，附相对路径链接，例如 [查看交互图](./scene.a2ui.jsonl)。仅使用 Column、Row、Text、Divider、ChoicePicker、Slider 和示例中的五个 Mimi 扩展组件。扩展组件要保留 @catalogId。Illustration 图层坐标范围为 0 到 1000。ProgressRing 通过 ID 读取 Slider 或 Countdown，倒计时使用整数秒或分钟。Presets 为它们提供快捷值。Conditional 可以按单选结果切换提示与快捷值。每个输入项都要有唯一的可见标签。不要使用脚本、外部资源或动作。修改时保留原有 ID。"
+            "value": "请按当前需求做一张可直接操作的原生交互图。参考下面的 A2UI 1.0 示例，在项目中新建 UTF-8 编码的 .a2ui.jsonl 文件，每行一条 JSON 消息。回复中简要说明用法，附相对路径链接，例如 [查看交互图](./scene.a2ui.jsonl)。仅使用 Column、Row、Text、Divider、ChoicePicker、Slider 和示例中的五个 Mimi 扩展组件。扩展组件要保留 @catalogId。Illustration 图层坐标范围为 0 到 1000。ProgressRing 可通过 ID 读取 Slider、Countdown 或 ChoicePicker（单选的选项 value 用 0 到 1 或 0% 到 100% 表示进度，multipleSelection 按勾选比例计算）。Countdown 使用整数秒或分钟。Presets 为 Slider 或 Countdown 提供快捷值。Conditional 可以按单选结果切换提示与快捷值。每个输入项都要有唯一的可见标签。不要使用脚本、外部资源或动作。修改时保留原有 ID。"
           }
         }
       }

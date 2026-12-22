@@ -126,7 +126,9 @@ extension A2UIDocument {
             case .ring(let ring):
                 rings += 1
                 if case .field(let id) = ring.input {
-                    guard case .field(let field) = nodes[id], case .number = field.initial else { throw Failure.malformed }
+                    guard case .field(let field) = nodes[id], A2UISurface.Ring.accepts(field) else {
+                        throw Failure.malformed
+                    }
                 }
             case .field(let field):
                 if field.intervalUnit != nil { timers += 1 }

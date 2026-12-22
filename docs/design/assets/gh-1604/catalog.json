@@ -62,7 +62,7 @@
     },
     "ProgressRing": {
       "type": "object",
-      "description": "Use either a fraction or the component ID of a Slider or Countdown. The host computes the percentage or remaining time.",
+      "description": "Use either a fraction or the component ID of a Slider, Countdown, or ChoicePicker (single-select with 0–1 or 0%–100% option values, or multipleSelection for checked ratio). The host computes the percentage or remaining time.",
       "properties": {
         "id": {
           "$ref": "#/$defs/ID"
