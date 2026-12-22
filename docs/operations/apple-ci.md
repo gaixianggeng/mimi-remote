@@ -42,6 +42,18 @@ limactl shell --workdir=/tmp mimi-go
 - `tailcat=true` 时，Studio 在 macOS 验证原生文件权限并构建桌面程序，发布 `Studio Apple / tailcat`。GitHub 继续验证 Linux 和 Windows 的原生权限、构建及 Linux 本地配对。没有可信的 Mac 结果时矩阵补跑 macOS。
 - 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
 
+## 一次安装，覆盖同一克隆的新旧工作树
+
+在已同步且干净的可信 `main` 运行 `python3 -I -B scripts/ci-apple-hook.py --install`。
+仓库公共 `pre-push` 先把原始参数和输入交给原 hook，再检查 `origin` 上每个 `codex/*` 分支更新。
+缺少适用证明时拒绝推送，按提示从主题工作树调用主线版提交器。它不会自动执行未经审阅的候选代码。
+不需要 Studio 的变更、删除分支和推送标签不受此检查限制。移动主线目录后重新安装。
+`--uninstall` 恢复原 hook。自定义 `core.hooksPath` 或符号链接需要单独核实，安装器不会覆盖。
+
+这是防误操作措施。另一份克隆需另装；网页操作不经过本机。明确需要托管时，
+`MIMI_ALLOW_HOSTED_PUSH=1 git push origin HEAD` 仅跳过 Studio 检查，`--no-verify` 会跳过所有 pre-push 检查。
+GitHub 仍只认完整有效的成功状态，否则运行托管任务。没有新增常驻服务或等待本机上线的必需检查。
+
 ## 开 PR 前
 
 先完成日常分层验证，提交并审阅改动。在同一仓库中保留独立、干净的 `main` 工作树，
@@ -54,13 +66,16 @@ python3 -I -B scripts/ci-apple-submit.py
 
 1. 脚本拉取 `origin/main`，与 GitHub 仓库的主线提交核对，只快进本地 `main`。本地主线领先或分叉时停止。
 2. 脚本先预合并并判断验证范围。需要 Studio 且主题分支尚未包含最新主线时，自动生成普通双亲合并提交，保留已有提交历史。工作树有未提交改动或预合并冲突时停止，先手动处理、复核改动再运行。仅需托管的分支不会因此多出合并提交。
-3. 核对实际合并的父提交和文件树后，以新 SHA 重新计算范围并检查已有证明。已有 PR 先推临时 `codex/studio-pre-<sha>` 分支，验证完成后清理临时分支并快进原分支。新 PR 先推主题分支，证明发布后再开 PR。
-4. 如果验证期间远端主线或本地主题提交变化，脚本会在更新原 PR 前停止。重新核对后再次提交，不能将旧证明用于新基线。
+3. 核对合并双亲与文件树后，以新 SHA 重新计算范围并检查已有证明。需要补证时先在已审阅的主题工作树检查源码行数，涉及 iOS 时同时检查本地化。失败就停止，不推送、不占 Studio。
+4. 已有 PR 先推带随机后缀的临时 `codex/studio-pre-*` 分支。出证后仅清理本地有归属记录、尖端仍为预期 SHA 的临时分支，再快进原分支。新 PR 先推主题分支，证明发布后再开 PR。
+5. 如果验证期间远端主线或本地主题提交变化，脚本会在更新原 PR 前停止。重新核对后再次提交，不能将旧证明用于新基线。
 
 `--dry-run` 不更新本地或远端分支。遇到需要同步的分支时，预览只报告下一步，不预测新提交的证明。
 从其他工作树调用时用 `--branch` 指定主题分支，自动合并需要该分支已检出。`--head` 可锁定同步前已审阅的分支尖端。
 如指定 `--main-dir`，请使用同一仓库的主线工作树根目录，确保控制器能读取尚未推送的新合并提交。
-默认会尝试将已抢跑的托管任务切回 Studio，`--no-rescue` 可关闭该行为。`--rescue-only` 只处理指定提交的在途运行，不同步分支。
+默认会尝试将已抢跑的托管任务切回 Studio，`--no-rescue` 可关闭该行为。
+`--fallback-hosted` 只在首次提交前，本机 Tailscale 正常且确认同一所有者的目标 Mac 离线时允许托管。
+SSH 失败、忙碌、任务结果未知、工具链不匹配或测试失败都不能据此自动回退。
 
 如需手动分步执行，先将最新主线同步到主题分支并审阅结果，按上面的新旧 PR 规则推送待验证分支，再在可信主线目录运行下列命令。
 `BUILD_MAC` 是本地 SSH 别名，`TOPIC` 是已推送的分支，`REVIEWED_HEAD` 是已核实的完整提交 SHA。
@@ -71,13 +86,36 @@ python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPI
 python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPIC" --head "$REVIEWED_HEAD" --publish
 ```
 
-第一条只在专用副本准备合并并核对范围。第二条实际运行并在全部通过后逐项发布
+第一条在可信主线计算范围并核对远端引用，不占 Studio 的锁。一键提交器直接执行第二条，全部通过后逐项发布
 `Studio Apple / <任务>` 或 `Studio Go / linux` 提交状态。省略两个可选开关时只测试，不写 GitHub。
-执行端只通过匿名 HTTPS 拉取固定仓库，核对两端计算的合并树，串行复用缓存和模拟器。
-控制端只接受当前 SSH 调用的结果，复核阶段、测试计数、工具链、提交、两条远端分支和仓库所有者。
-失败时检查专用副本旁 `results` 下的私有汇总与测试结果包，不上传原始日志。
-若写入中断，先核对目标提交已有状态。已有匹配的有效成功记录时会拒绝重新发布，
-避免复测中断后沿用旧结果。纯计时试跑不会更新或撤销已发状态。
+执行端只通过匿名 HTTPS 拉取固定仓库，核对两端计算的合并树。PR 先检查本地化，再按顺序跑预检、核心与 UI。
+Darwin Go 和 Linux VM 可与这条链并发。任何阶段失败都停止启动后续任务，并等待已启动的进程退出。
+控制端显示阶段、错误类型和退出码；详细结果留在执行端 `results`，不传原始日志。
+
+## 断线后接管原任务
+
+短 SSH 只负责提交、查状态、取结果和请求取消。Studio 独立进程在 `checkout.lock` 前按 PR 入队时间等候，
+持锁后才切换副本，再等 `trial.lock`。显示的名次只统计 PR；定时任务仍按原有共享锁互斥，不占 PR 序号。
+以下命令在可信主线运行。主线已推进时，查询和取消可追加 `--base` 指定原基线的完整 SHA。
+
+```bash
+BUILD_MAC="$(git config --local --get mimi.studioHost)"
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --health
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --head "$REVIEWED_HEAD" --status
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --head "$REVIEWED_HEAD" --cancel
+```
+
+`--health` 显示持锁方、Xcode、SDK、模拟器和虚拟机检查结果。`--cancel` 仅在确需停止时运行，
+请求发出不代表锁已释放。中断本地等待不会取消远端任务。恢复连接后，在同一克隆的主题工作树重新运行提交器。
+公共 Git 目录的 `mimi-studio` 和 Studio 私有 `jobs` 目录按完整基线、主题提交、合并树及随机值关联同一轮验证。
+七天内可继续等待或认领结果。不要复制私有记录、手删锁或按名称批量删除临时分支。结果未知时保留临时分支供远端拉取。
+
+控制器复核全部适用阶段、测试计数、工具链、提交、远端引用及所有者。发布中断后，仅凭同一份完整报告补发缺失项。
+若报告已变化、证据被撤销或没有对应本地记录，请复核状态并提交新版本。任一阶段失败都不能单独发布其他阶段。
+
+`--rescue-only` 不同步分支。救援先核对本次 PR、基线、提交、完整证明及可替代的托管任务。
+只有同一轮尝试达到 `completed` 且结论为 `cancelled`，才复核后重跑。等满 120 秒仍未结束时保留本地记录，
+核实 GitHub 状态后重新运行 `python3 -I -B scripts/ci-apple-submit.py --rescue-only`。不会仅因 Windows、Linux 集成或 Go 打包仍在运行就取消整轮。
 
 确认状态已发布再开 PR。GitHub 在每个 Apple 任务启动前读取一次记录。
 已打开的 PR 推送新提交会立即触发 GitHub，迟到的记录不会取消在途任务。
@@ -138,6 +176,10 @@ Studio 发现差异时不发布成功证据，也不在 Studio 上重录。
 需要重录时，仍用托管完整 XCTest 的 `--record-failed-snapshots` 生成失败快照。
 
 ## Studio 每日全量测试
+
+**升级时要同步两个定时脚本。** 每日全量与 [Nightly](../nightly-release.md#安装和排查) 在取得共享锁后写入持锁类型和开始时间。
+两者都会逐字节核对安装副本与主线。合并后需在下一次调度前，从已审阅的新主线分别更新两个已安装的脚本并运行 `--check`，
+否则旧副本会拒绝执行。已加载的 LaunchAgent 不重复 bootstrap，不用 `--run` 验证安装，也不触发上传。
 
 每日全量 XCTest 也可在 Studio 上用与 Nightly 相同的 LaunchAgent 模式于北京时间 03:40 运行（复用 `Developer/mimi-ci/checkout.lock` 与 `trial.lock`，不注册 GitHub Runner、无写入凭据）。相同 SHA 或自上次通过以来未命中 `ios` / `ios_full` 范围时自动跳过，结果保存在 `~/Developer/mimi-daily-full/runs/<SHA>/`。
 

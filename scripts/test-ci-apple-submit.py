@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for race-free Studio submit and hosted queue rescue."""
+"""Offline tests for Studio scope, proof checks and PR Gate rescue."""
 from datetime import datetime, timezone
 import importlib.util
 from pathlib import Path
@@ -11,9 +11,9 @@ spec = importlib.util.spec_from_file_location("submit", Path(__file__).with_name
 submit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(submit)
 proof = submit.proof
-
 BASE, HEAD, TREE = (c * 40 for c in "abc")
 OWNER_ID = 42
+BRANCH = "codex/gh-7-demo"
 
 
 class SubmitTests(unittest.TestCase):
@@ -43,146 +43,90 @@ class SubmitTests(unittest.TestCase):
         with patch.object(submit.subprocess, "run", return_value=fake):
             self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), proof.ALL_LANES)
 
-    def test_partial_published_proofs_stop_before_pushing_or_calling_controller(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            main_dir = Path(tmp) / "main"
-            topic_dir = Path(tmp) / "topic"
-            main_dir.mkdir()
-            topic_dir.mkdir()
-
-            def fake_git(cwd, *args, check=True):
-                if args == ("rev-parse", "--show-toplevel"):
-                    return str(topic_dir)
-                if args == ("symbolic-ref", "--short", "HEAD"):
-                    return "main" if Path(cwd) == main_dir else "codex/gh-7-partial"
-                if args == ("status", "--porcelain", "--untracked-files=all"):
-                    return ""
-                if args == ("rev-parse", "HEAD"):
-                    return BASE if Path(cwd) == main_dir else HEAD
-                if args == ("rev-parse", "refs/heads/codex/gh-7-partial"):
-                    return HEAD
-                if args in (("rev-parse", "refs/remotes/origin/main"), ("merge-base", BASE, HEAD)):
-                    return BASE
-                if args == ("merge-tree", "--write-tree", BASE, HEAD):
-                    return TREE
-                if args == ("config", "--local", "--get", "mimi.studioHost"):
-                    return "studio-alias"
-                return ""
-
-            with patch.object(submit, "git", side_effect=fake_git), \
-                    patch.object(submit, "find_worktree", return_value=main_dir), \
-                    patch.object(submit, "remote_main", return_value=BASE), \
-                    patch.object(submit, "scoped_lanes", return_value=(["ios", "linux_go"], [])), \
-                    patch.object(submit, "owner_id", return_value=OWNER_ID), \
-                    patch.object(submit, "missing_lanes", return_value=["linux_go"]), \
-                    patch.object(submit, "open_pr_number", return_value=77), \
-                    patch.object(submit, "run_controller") as ctrl:
-                with self.assertRaisesRegex(RuntimeError, "部分 Studio 证明"):
-                    submit.main([])
-                ctrl.assert_not_called()
-
     def test_missing_lanes_detects_existing_valid_status(self):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        statuses = [{
-            "context": proof.context("ios"),
-            "creator": {"id": OWNER_ID},
-            "state": "success",
-            "description": proof.description(BASE, HEAD, TREE, "ios"),
-            "created_at": now,
-        }]
+        statuses = [{"context": proof.context("ios"), "creator": {"id": OWNER_ID}, "state": "success",
+                     "description": proof.description(BASE, HEAD, TREE, "ios"), "created_at": now}]
         with patch.object(submit, "gh_api", return_value=statuses):
             self.assertEqual(submit.missing_lanes(OWNER_ID, BASE, HEAD, TREE, ["ios", "macos"]), ["macos"])
             self.assertEqual(submit.missing_lanes(OWNER_ID, BASE, HEAD, TREE, ["ios"]), [])
 
-    def test_should_rescue_only_active_studio_delegable_hosted_jobs(self):
-        run = {"id": 99, "status": "in_progress"}
-        self.assertTrue(submit.should_rescue_run(run, [
-            {"name": "iOS / ios-preflight", "status": "queued"},
-        ]))
-        self.assertTrue(submit.should_rescue_run(run, [
-            {"name": "iOS Full Tests / Full MimiRemoteTests", "status": "in_progress"},
-        ]))
-        self.assertFalse(submit.should_rescue_run(run, [
-            {"name": "iOS / ios-preflight", "status": "completed", "conclusion": "skipped"},
-            {"name": "Repository safety / verify", "status": "in_progress"},
-        ]))
-        self.assertFalse(submit.should_rescue_run({"id": 99, "status": "completed"}, [
-            {"name": "iOS / ios-preflight", "status": "queued"},
-        ]))
+    def test_only_active_covered_jobs_trigger_rescue(self):
+        run = {"status": "in_progress"}
+        for name, lane in (("iOS / ios-preflight", "ios"), ("iOS Full Tests / Full MimiRemoteTests", "full"),
+                           ("Tailcat desktop / native (macos-26)", "tailcat")):
+            jobs = [{"name": name, "status": "queued"}]
+            self.assertTrue(submit.should_rescue_run(run, jobs, [lane]))
+            self.assertFalse(submit.should_rescue_run(run, jobs, ["linux_go"]))
+            self.assertFalse(submit.should_rescue_run({"status": "completed"}, jobs, [lane]))
+            self.assertFalse(submit.should_rescue_run(run, jobs + [{"conclusion": "failure"}], [lane]))
+        for name in ("Go and release / verify", "Repository safety / verify", "Tailcat desktop / native (windows-latest)"):
+            self.assertFalse(submit.should_rescue_run(run, [{"name": name, "status": "queued"}], proof.LANES))
 
-    def test_rescue_hosted_runs_cancels_waits_and_reruns(self):
-        calls = []
 
-        def fake_api(path, method="GET"):
-            calls.append((method, path))
-            if path.startswith("actions/workflows/pr-gate.yml/runs"):
-                return {"workflow_runs": [{"id": 501, "status": "queued"}]}
-            if path == "actions/runs/501/jobs?filter=latest&per_page=100":
-                return {"jobs": [{"name": "iOS Full Tests / Full MimiRemoteTests", "status": "queued"}]}
-            if path == "actions/runs/501":
-                return {"id": 501, "status": "completed"}
-            return {}
+class RescueTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.posts = []
+        self.pr = {"number": 7, "state": "open", "user": {"id": OWNER_ID}, "base": {"sha": BASE, "ref": "main"},
+                   "head": {"sha": HEAD, "ref": BRANCH, "repo": {"full_name": proof.REPO}}}
+        self.run_info = {"event": "pull_request", "path": ".github/workflows/pr-gate.yml", "head_sha": HEAD,
+                         "head_branch": BRANCH, "head_repository": {"full_name": proof.REPO}, "id": 501,
+                         "pull_requests": [self.pr], "status": "in_progress", "run_attempt": 3}
+        self.after = {"status": "completed", "conclusion": "cancelled"}
+        self.missing = []
 
-        with patch.object(submit, "gh_api", side_effect=fake_api), patch.object(submit.time, "sleep"):
-            rescued = submit.rescue_hosted_runs(HEAD, dry_run=False, poll_seconds=0, wait_limit=5)
-        self.assertEqual(rescued, [501])
-        self.assertIn(("POST", "actions/runs/501/cancel"), calls)
-        self.assertIn(("POST", "actions/runs/501/rerun"), calls)
+    def api(self, path, method="GET"):
+        if method == "POST":
+            self.posts.append(path.split("/")[-1])
+        elif path.startswith("actions/workflows/pr-gate.yml/runs"):
+            return {"workflow_runs": [self.run_info]}
+        elif path == "actions/runs/501/attempts/3/jobs?per_page=100":
+            return {"jobs": [{"name": "Darwin Go / test", "status": "queued"}]}
+        elif path == "actions/runs/501":
+            return dict(self.run_info, **self.after) if self.posts else self.run_info
+        elif path == "pulls/7":
+            return self.pr
+        else:
+            self.fail(path)
 
-    def test_open_pr_uses_temp_pre_branch_then_fast_forwards_and_cleans_up(self):
-        git_calls = []
-        ctrl_calls = []
+    def rescue(self, **kwargs):
+        with patch.object(submit, "gh_api", side_effect=self.api), \
+                patch.object(submit, "state_dir", return_value=self.root), \
+                patch.object(submit.publisher, "check_remote", return_value=OWNER_ID), \
+                patch.object(submit, "candidate_tree", return_value=TREE), \
+                patch.object(submit, "missing_lanes", return_value=self.missing):
+            return submit.rescue_hosted_runs(self.root, BRANCH, BASE, HEAD, TREE, ["darwin_go"], 7,
+                                             wait_limit=0, **kwargs)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            main_dir = Path(tmp) / "main"
-            topic_dir = Path(tmp) / "topic"
-            main_dir.mkdir()
-            topic_dir.mkdir()
+    def test_timeout_then_resume_without_recancelling(self):
+        self.after = {"status": "in_progress"}
+        with self.assertRaisesRegex(RuntimeError, "--rescue-only"):
+            self.rescue()
+        self.assertEqual(self.posts, ["cancel"])
+        self.after = {"status": "completed", "conclusion": "cancelled"}
+        self.assertEqual(self.rescue(), [501])
+        self.assertEqual(self.posts, ["cancel", "rerun"])
+        self.assertEqual(self.rescue(), [])
 
-            def fake_git(cwd, *args, check=True):
-                git_calls.append((Path(cwd).name, args))
-                if args == ("rev-parse", "--show-toplevel"):
-                    return str(topic_dir)
-                if args == ("symbolic-ref", "--short", "HEAD"):
-                    return "main" if Path(cwd) == main_dir else "codex/gh-7-fast"
-                if args == ("status", "--porcelain", "--untracked-files=all"):
-                    return ""
-                if args == ("rev-parse", "HEAD"):
-                    return BASE if Path(cwd) == main_dir else HEAD
-                if args == ("rev-parse", "refs/heads/codex/gh-7-fast"):
-                    return HEAD
-                if args in (("rev-parse", "refs/remotes/origin/main"), ("merge-base", BASE, HEAD)):
-                    return BASE
-                if args == ("merge-tree", "--write-tree", BASE, HEAD):
-                    return TREE
-                if args == ("config", "--local", "--get", "mimi.studioHost"):
-                    return "studio-alias"
-                return ""
+    def test_no_blind_rerun_when_attempt_changes_or_finishes_naturally(self):
+        self.after["run_attempt"] = 4
+        with self.assertRaisesRegex(RuntimeError, "尝试已变化"):
+            self.rescue()
+        self.after = {"status": "completed", "conclusion": "success"}
+        self.assertEqual(self.rescue(), [])
+        self.assertEqual(self.posts, ["cancel"])
 
-            def fake_ctrl(mdir, host, branch, head, flag):
-                ctrl_calls.append((branch, head, flag))
-
-            with patch.object(submit, "git", side_effect=fake_git), \
-                    patch.object(submit, "find_worktree", return_value=main_dir), \
-                    patch.object(submit, "remote_main", return_value=BASE), \
-                    patch.object(submit, "scoped_lanes", return_value=(["ios"], [])), \
-                    patch.object(submit, "owner_id", return_value=OWNER_ID), \
-                    patch.object(submit, "missing_lanes", return_value=["ios"]), \
-                    patch.object(submit, "open_pr_number", return_value=77), \
-                    patch.object(submit, "run_controller", side_effect=fake_ctrl), \
-                    patch.object(submit, "rescue_hosted_runs", return_value=[]) as rescue:
-                rc = submit.main([])
-
-        self.assertEqual(rc, 0)
-        pre = submit.pre_branch_name(HEAD)
-        self.assertEqual(ctrl_calls, [(pre, HEAD, "--plan"), (pre, HEAD, "--publish")])
-        pushes = [args for _, args in git_calls if args and args[0] == "push"]
-        self.assertEqual(pushes, [
-            ("push", "--force", "origin", f"{HEAD}:refs/heads/{pre}"),
-            ("push", "origin", f":refs/heads/{pre}"),
-            ("push", "origin", f"{HEAD}:refs/heads/codex/gh-7-fast"),
-        ])
-        rescue.assert_called_once_with(HEAD, dry_run=False)
+    def test_no_cancel_with_wrong_ref_missing_proof_or_dry_run(self):
+        self.assertEqual(self.rescue(dry_run=True), [501])
+        self.missing = ["darwin_go"]
+        with self.assertRaisesRegex(RuntimeError, "证明"):
+            self.rescue()
+        self.run_info["head_branch"] = "codex/other"
+        self.assertEqual(self.rescue(), [])
+        self.assertEqual(self.posts, [])
 
 
 if __name__ == "__main__":

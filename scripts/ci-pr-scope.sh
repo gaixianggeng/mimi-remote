@@ -176,7 +176,7 @@ else
       .github/workflows/pr-gate.yml|.github/workflows/main-ci.yml|.github/workflows/pr-metadata.yml|\
       .github/workflows/apple-route.yml|.github/workflows/codex-protocol.yml|.github/workflows/public-repo-safety.yml|\
       scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/check-critical-regressions.sh|\
-      scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|\
+      scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|scripts/ci-apple-hook.py|\
       scripts/ci-apple-controller.py|scripts/ci-apple-proof.py|scripts/ci-apple-publish.py|scripts/ci-apple-trial.py|scripts/ci-apple-worker.py|scripts/ci-apple-submit.py|scripts/ci-apple-daily-full.py)
         continue ;;
       scripts/ci-apple-go.sh|scripts/ci-apple-go-format.sh) go_scope=true; continue ;;
