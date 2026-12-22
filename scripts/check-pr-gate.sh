@@ -194,6 +194,47 @@ assert_scope unknown_workflow true true true true true .github/workflows/new.yml
 assert_scope shared_action true true true true true .github/actions/example/action.yml
 assert_scope mixed_control true true false false false scripts/check-pr-gate.sh internal/httpapi/router.go ios/MimiRemote/project.yml
 assert_scope docs_push false false false false true README.md README.zh-CN.md docs/example.md
+assert_scope release_workflow true false true true false .github/workflows/release.yml
+assert_scope go_workflow_only true false false false false .github/workflows/go-ci.yml
+assert_scope ios_workflow_only false true false false false .github/workflows/ios-ci.yml
+
+assert_tailcat_integration() {
+  local expected="$1"
+  shift
+  local paths="$test_root/tailcat-integration.paths"
+  printf '%s\0' "$@" > "$paths"
+  local result
+  result="$(bash ./scripts/ci-pr-scope.sh --paths-file "$paths")"
+  printf '%s\n' "$result" | grep -Fqx "tailcat_integration=$expected" \
+    || fail "Tailcat integration scope 分类错误：$*（$result）。"
+}
+assert_tailcat_integration false ios/MimiRemote/Sources/App/MimiRemoteApp.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/FooTests.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/A/test.png
+assert_tailcat_integration false README.md docs/support.md
+assert_tailcat_integration false internal/httpapi/router.go
+assert_tailcat_integration false contracts/mimi-protocol/fixtures/version-current.json
+assert_tailcat_integration true experiments/tailcat/mobile/tailcatmobile/tailcatmobile.go
+assert_tailcat_integration true scripts/build-tailcat-mobile.sh
+assert_tailcat_integration true scripts/test-tailcat-mobile-build.sh
+assert_tailcat_integration true scripts/ios-tailcat-cache-key.sh
+assert_tailcat_integration true scripts/ci-ios-cache-keys.sh
+assert_tailcat_integration true scripts/ios-build-evidence.sh
+assert_tailcat_integration true scripts/ios-dev.sh
+assert_tailcat_integration true scripts/ios_testflight_ci.sh
+assert_tailcat_integration true scripts/ios_testflight_nightly.py
+assert_tailcat_integration true scripts/testdata/tailcat-mobile/fake-go.sh
+assert_tailcat_integration true .github/actions/setup-ios-simulator/action.yml
+assert_tailcat_integration true .github/workflows/ios-ci.yml
+assert_tailcat_integration true .github/workflows/ios-full-tests.yml
+assert_tailcat_integration true .github/workflows/tailcat-desktop.yml
+assert_tailcat_integration true .github/workflows/release.yml
+assert_tailcat_integration true .github/workflows/nightly.yml
+assert_tailcat_integration true .github/workflows/new.yml
+assert_tailcat_integration true .goreleaser.yml
+assert_tailcat_integration true scripts/test-linux-tailcat-package.sh
+assert_tailcat_integration true scripts/testdata/linux-tailcat/packaged_test.go.in
+assert_tailcat_integration true ios/MimiRemote/Sources/App/MimiRemoteApp.swift scripts/build-tailcat-mobile.sh
 for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
   file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
   mux_carrier_fixture host_cli_contract host_cli_contract_ndjson phase0_accepted_fixture \
@@ -628,7 +669,8 @@ scope_checkout = Array(scope_job["steps"]).find { |step| step["name"] == "Checko
 unless scope_checkout&.dig("with", "fetch-depth") == 0
   check_fail("Change scope 必须保留 fetch-depth: 0。")
 end
-expected_scope_outputs = %w[go darwin_go ios ios_full tailcat rust macos windows docs]
+expected_scope_outputs = %w[go darwin_go ios ios_full tailcat tailcat_integration rust macos windows docs]
+expected_scope_jobs = expected_scope_outputs - %w[tailcat_integration]
 unless scope_job.fetch("outputs").keys.sort == expected_scope_outputs.sort
   check_fail("Change scope 输出集合不完整。")
 end
@@ -794,7 +836,7 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
     end
   end
 
-  expected_scope_outputs.each do |scope|
+  expected_scope_jobs.each do |scope|
     job_id = scope.tr("_", "-")
     unless jobs.dig(job_id, "if") == "needs.scope.outputs.#{scope} == 'true'" &&
            gate_env["#{scope.upcase}_REQUIRED"] == "${{ needs.scope.outputs.#{scope} }}" &&
@@ -932,6 +974,11 @@ required_windows_commands.each do |command|
 end
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
+ios_triggers = triggers(ios_workflow, ".github/workflows/ios-ci.yml")
+tailcat_input = ios_triggers.dig("workflow_call", "inputs", "tailcat_integration")
+unless tailcat_input.is_a?(Hash) && tailcat_input["type"] == "string" && tailcat_input["default"] == "true"
+  check_fail("iOS CI 必须声明 fail-closed 的 tailcat_integration 输入。")
+end
 full_path = ".github/workflows/ios-full-tests.yml"
 full = load_workflow(full_path)
 full_events = triggers(full, full_path)
@@ -940,6 +987,7 @@ full_steps = full_job.fetch("steps")
 suite = full_steps.find { |step| step["id"] == "suite" }
 projection = full_steps.find { |step| step["name"] == "Require first-pass PR core results" }
 unless jobs.dig("ios", "with", "core_in_full") == "${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}" &&
+       jobs.dig("ios", "with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}" &&
        full_job["if"] == "needs.apple-route.outputs.route == 'hosted'" && !full_job["continue-on-error"] && suite && !suite["if"] && !suite["continue-on-error"] &&
        suite["run"].include?("--record-failed-snapshots") && projection &&
        full_steps.index(projection) > full_steps.index(suite) && projection["if"] == "github.event_name == 'pull_request'" &&
@@ -990,6 +1038,10 @@ unless main_scope["permissions"] == {"contents" => "read", "actions" => "read", 
        main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
        main_scope.dig("steps", 1) == {"id" => "scope", "env" => {"GH_TOKEN" => "${{ github.token }}"}, "run" => "python3 -I -B scripts/ci-main.py"}
   check_fail("Main CI 必须核对合并双亲、树和 PR 结果。")
+end
+unless main_scope.dig("outputs", "tailcat_integration") == "${{ steps.scope.outputs.tailcat_integration }}" &&
+       main.fetch("jobs").fetch("ios").dig("with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}"
+  check_fail("Main CI 必须把 Tailcat 集成范围传给 iOS 工作流。")
 end
 expected_calls.each do |job_id, workflow_path|
   called = triggers(load_workflow(workflow_path), workflow_path)

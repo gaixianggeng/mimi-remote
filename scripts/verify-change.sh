@@ -147,6 +147,7 @@ docs_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "docs" { print $2 }
 windows_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "windows" { print $2 }')"
 ios_full_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "ios_full" { print $2 }')"
 tailcat_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "tailcat" { print $2 }')"
+tailcat_integration_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "tailcat_integration" { print $2 }')"
 darwin_go_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "darwin_go" { print $2 }')"
 
 # config.example.json 与 README/示例文档同类：对外发布的配置示例，不是产品源码。
@@ -774,7 +775,7 @@ print_plan() {
     echo "- 来源计数：committed=${committed_count}, staged=${staged_count}, unstaged=${unstaged_count}, untracked=${untracked_count}"
   fi
   echo "- 去重后路径：${#changed_paths[@]}"
-  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}, ios_full=${ios_full_scope}, tailcat=${tailcat_scope}"
+  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}, ios_full=${ios_full_scope}, tailcat=${tailcat_scope}, tailcat_integration=${tailcat_integration_scope}"
   echo
 
   echo "验证阶段："
