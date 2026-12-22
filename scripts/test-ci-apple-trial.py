@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -52,28 +53,29 @@ class AppleTrialTests(unittest.TestCase):
             with patch.object(trial, "read", read), patch.object(trial.subprocess, "check_output", output):
                 return [n for n, _, _ in trial.plan("b" * 40, "c" * 40, blocked=blocked)]
 
-        ios = ["preflight", "localization", "core", "image"]
+        ios = ["localization", "preflight", "core", "image"]
         self.assertEqual(simulate("false", "false", "true", "internal/httpapi/router.go", "true"),
                          ["darwin", "linux"])
         self.assertEqual(simulate("false", "false", "false", "cmd/service_windows.go", "true"), ["linux"])
         self.assertEqual(simulate("true", "true", "false", "ios/MimiRemote/test.swift"), ios + ["mac"])
         self.assertEqual(simulate("true", "false", "true", "config/ios-tests/nightly-classes.txt"),
-                         ["darwin", "preflight", "localization", "image", "full"])
+                         ["localization", "preflight", "image", "full", "darwin"])
         for path in ("ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/UI/home.png",
                      "scripts/ios-test-inventory.py", "scripts/test-ios-full-suite.sh"):
             self.assertEqual(simulate("true", "false", "false", path),
-                             ["preflight", "localization", "image", "full"])
+                             ["localization", "preflight", "image", "full"])
         self.assertEqual(simulate("false", "false", "false", "scripts/testdata/linux-tailcat/foo"), ["tailcat"])
         with self.assertRaises(ValueError):
             simulate("false", "false", "false", "config/ios-tests/nightly-classes.txt")
         self.assertIn("test-ios-test-inventory.sh", trial.ios_jobs()[0][2])
-        self.assertNotIn("test-ios-test-inventory.sh", trial.ios_jobs(release=False)[0][2])
+        self.assertEqual([job[0] for job in trial.ios_jobs()], ["preflight", "localization", "core", "image"])
+        self.assertNotIn("test-ios-test-inventory.sh", trial.ios_jobs(release=False)[1][2])
         self.assertIn("verify-pr core", trial.ios_jobs()[2][2])
         self.assertIn("verify-pr ui", trial.ios_jobs()[3][2])
         self.assertEqual(simulate("false", "true", "false", "macos/MimiRemoteMac/file"), ["mac"])
         # 按 lane 跳过托管验证项：仅 ios-full-tests.yml 变更时仍可在 Studio 跑 ios_ui；仅 ios-ci.yml 变更时可跑 full。
         self.assertEqual(simulate("true", "false", "false", ".github/workflows/ios-full-tests.yml", blocked={"full"}),
-                         ["preflight", "localization", "image"])
+                         ["localization", "preflight", "image"])
         self.assertEqual(simulate("true", "false", "false", "config/ios-tests/nightly-classes.txt", blocked={"ios_ui"}),
                          ["full"])
         with self.assertRaises(ValueError):
@@ -125,6 +127,38 @@ class AppleTrialTests(unittest.TestCase):
         self.assertEqual(trial.execute("false | true", 5), 1)
         self.assertEqual(trial.execute("exit 75", 5), 75)
         self.assertEqual(trial.execute("sleep 4", 0.05), 124)
+
+    def test_go_overlaps_preflight_and_failure_skips_core_and_image(self):
+        jobs = [(name, 3, "true") for name in ("localization", "preflight", "core", "image", "darwin", "linux")]
+        barrier = threading.Barrier(3, timeout=4)
+        started = []
+
+        def execute(cmd, timeout, name, *, cancelled):
+            started.append(name)
+            if name == "localization":
+                return 0
+            barrier.wait()
+            return 65 if name == "preflight" else 0
+
+        with patch.object(trial, "verify_checkout"), patch.object(trial, "execute", side_effect=execute):
+            stages = trial.run_stages(jobs, None, ())
+        self.assertEqual(started[0], "localization")
+        self.assertEqual([s["name"] for s in stages], ["localization", "preflight", "darwin", "linux"])
+        self.assertEqual(stages[1]["exit"], 65)
+        with patch.object(trial, "verify_checkout"), patch.object(trial, "execute", return_value=1) as failed:
+            self.assertEqual(len(trial.run_stages(jobs, None, ())), 1)
+            failed.assert_called_once()
+
+    def test_cancel_waits_for_child_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, ready = Path(tmp) / "done", Path(tmp) / "ready"
+            command = f'''(
+                trap 'sleep 0.2; touch "{done}"; exit 0' TERM
+                touch "{ready}"
+                while true; do sleep 1; done
+            ) & wait'''
+            self.assertEqual(trial.execute(command, 5, cancelled=ready.exists), 130)
+            self.assertTrue(done.exists())
 
 
 if __name__ == "__main__":

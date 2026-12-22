@@ -16,7 +16,7 @@ BASE, HEAD, TREE, MERGE = (c * 40 for c in "abcd")
 BRANCH = "codex/gh-123-example"
 ACCOUNT = {"login": "gaixianggeng", "id": 12345}
 REPO = "/repos/gaixianggeng/mimi-remote"
-IOS = ["preflight", "localization", "core", "image"]
+IOS = ["localization", "preflight", "core", "image"]
 
 
 def counts(passed, skipped=0):
@@ -38,7 +38,7 @@ def trial(names):
 
 class ApplePublishTests(unittest.TestCase):
     def setUp(self):
-        self.report = trial(["darwin"] + IOS + ["mac", "full"])
+        self.report = trial(IOS + ["mac", "full", "darwin"])
         self.remote = {"/user": dict(ACCOUNT), REPO: {"owner": dict(ACCOUNT), "full_name": REPO[7:]}}
         for ref, sha in (("main", BASE), (BRANCH, HEAD)):
             self.remote[f"{REPO}/git/ref/heads/{ref}"] = {
@@ -67,13 +67,13 @@ class ApplePublishTests(unittest.TestCase):
         self.gh.assert_not_called()
 
     def test_two_typical_plans(self):
-        for names, lanes in ((["darwin"] + IOS + ["full"], ["darwin_go", "ios", "full"]),
+        for names, lanes in ((IOS + ["full", "darwin"], ["ios", "full", "darwin_go"]),
                              (IOS + ["mac"], ["ios", "macos"]), (["mac"], ["macos"])):
             self.assertEqual(publisher.validate(trial(names), BASE, HEAD, TREE), lanes)
         self.gh.assert_not_called()
 
     def test_full_projection_cannot_publish_ordinary_ios_success(self):
-        ui = ["preflight", "localization", "image"]
+        ui = ["localization", "preflight", "image"]
         for extra in ([], ["full"], ["full", "tailcat"], ["tailcat"]):
             self.assertEqual(publisher.validate(trial(ui + extra), BASE, HEAD, TREE), ["ios_ui"] + extra)
         self.assertEqual(publisher.validate(trial(["tailcat"]), BASE, HEAD, TREE), ["tailcat"])
@@ -131,7 +131,7 @@ class ApplePublishTests(unittest.TestCase):
         self.assertEqual(publisher.check_remote(BASE, HEAD, BRANCH), ACCOUNT["id"])
         self.gh.reset_mock()
         lanes = publisher.publish(self.report, BASE, HEAD, TREE, BRANCH)
-        self.assertEqual(lanes, ["darwin_go", "ios", "macos", "full"])
+        self.assertEqual(lanes, ["ios", "macos", "full", "darwin_go"])
         self.assertEqual([call.args[5] for call in self.gh.call_args_list], ["GET"] * 4 + ["POST"] * 4)
         self.assertEqual(self.writes, [
             {"state": "success", "context": f"Studio Apple / {lane}",

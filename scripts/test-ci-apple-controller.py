@@ -115,22 +115,71 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller.verify_host("-o")
 
+    def test_offline_requires_a_verified_peer_and_healthy_local_network(self):
+        peer = {"DNSName": "machine.example", "HostName": "machine", "OS": "macOS", "UserID": 10, "Online": False}
+        for online, uid, offline in ((True, 10, True), (False, 10, False), (True, 12, False)):
+            data = {"Self": {"UserID": uid, "Online": online}, "BackendState": "Running", "Peer": {"0": peer}}
+            with patch.object(proof, "output", side_effect=[b"hostname machine.example", json.dumps(data)]), \
+                    self.assertRaises(ValueError) as failure:
+                controller.verify_host("demo")
+            self.assertEqual(isinstance(failure.exception, controller.Offline), offline)
+
     def test_only_one_fresh_report(self):
-        data = b'APPLE_REPORT={"passed":true}\n'
-        args = ["example", "a" * 40, "b" * 40, "c" * 40, BRANCH, False]
+        data = 'WORKER_JSON={"passed":true}\n'
+        args = ["example", "result", "a" * 32]
         with patch.object(controller, "verify_host", return_value=("100.64.0.9", "machine.example")), \
                 patch.object(subprocess, "run") as ssh:
             ssh.return_value.stdout = data
-            self.assertTrue(controller.invoke(*args)["passed"])
+            self.assertTrue(controller.rpc(*args)["passed"])
             options = ssh.call_args.args[0]
+            self.assertNotIn(args[-1], " ".join(options))
             self.assertIn("-oForwardAgent=no", options)
             self.assertIn("-oStrictHostKeyChecking=yes", options)
             self.assertIn("-oHostName=100.64.0.9", options)
             self.assertIn("-oHostKeyAlias=machine.example", options)
-            for bad in (b"", data + data):
+            for bad in ("", data + data):
                 ssh.return_value.stdout = bad
                 with self.assertRaises(ValueError):
-                    controller.invoke(*args)
+                    controller.rpc(*args)
+
+    def test_reconnect_only_retries_status_and_rejects_wrong_nonce(self):
+        nonce = "b" * 32
+        replies = [OSError(), {"status": "passed"}, {"nonce": nonce}]
+        with patch.object(controller, "rpc", side_effect=replies) as rpc:
+            report = controller.wait_for_job("demo", nonce, {"status": "running"}, interval=0)
+            self.assertEqual(report["nonce"], nonce)
+            self.assertEqual([c.args[1] for c in rpc.call_args_list], ["status", "status", "result"])
+        with patch.object(controller, "rpc", return_value={"nonce": "a" * 32}), self.assertRaises(ValueError):
+            controller.wait_for_job("demo", nonce, {"status": "passed"})
+
+    def test_partial_publication_requires_same_attempt_and_no_revocation(self):
+        with sandbox() as root:
+            path = root / "attempt.json"
+            nonce = controller.attempt(path, True)["nonce"]
+            report = {"base": "a" * 40, "head": "b" * 40, "tree": "c" * 40}
+            args = (path, nonce, report, BRANCH, 11, ["ios", "linux_go"])
+            with patch.object(controller.submit, "missing_lanes", return_value=["linux_go"]) as missing, \
+                    patch.object(proof, "api", return_value=[]) as statuses, \
+                    patch.object(controller.publisher, "publish") as post:
+                with self.assertRaises(ValueError):
+                    controller.publish(*args)
+                post.assert_not_called()
+                missing.return_value = args[-1]
+                post.side_effect = OSError()
+                with self.assertRaises(OSError):
+                    controller.publish(*args)
+                post.side_effect = None
+                missing.return_value = ["linux_go"]
+                with patch.dict(report, stages=[]), self.assertRaisesRegex(ValueError, "Changed report"):
+                    controller.publish(*args)
+                missing.side_effect = [["linux_go"], []]
+                controller.publish(*args)
+                self.assertEqual(post.call_args.kwargs["skip_lanes"], {"ios"})
+                statuses.return_value = [{"context": "Studio Go / linux", "state": "failure"}]
+                missing.side_effect = [["linux_go"]]
+                with self.assertRaises(ValueError):
+                    controller.publish(*args)
+                self.assertEqual(post.call_count, 2)
 
 
 if __name__ == "__main__":
