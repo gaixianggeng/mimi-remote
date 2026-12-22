@@ -418,7 +418,12 @@ extension TurnProgressTests {
                 renderer.scale = 2
                 let image = try XCTUnwrap(renderer.uiImage)
                 XCTAssertEqual(image.size.width, width, accuracy: 1)
-                XCTAssertGreaterThan(image.size.height, 85)
+                if label == "complete" {
+                    XCTAssertGreaterThan(image.size.height, 50)
+                    XCTAssertLessThan(image.size.height, 96, "A completed turn should collapse into a single-line strip by default")
+                } else {
+                    XCTAssertGreaterThan(image.size.height, 85)
+                }
                 if label == "failure-batch" {
                     XCTAssertLessThan(image.size.height, 650, "A collapsed card must not render the entire failure list")
                 }
@@ -1967,6 +1972,122 @@ extension TurnProgressTests {
             sample.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
             sample.lifetime = .keepAlways
             add(sample)
+        }
+    }
+
+    func testCompletedProgressCollapsesToCompactStripAndHumanizesCodexAgentPaths() throws {
+        let darwin = SessionContextSubagent(
+            id: "ci-1", parentThreadID: scope.sessionID,
+            role: "default", status: "completed",
+            agentPath: "/root/darwin_ci_check",
+            assignment: "Check Darwin CI workflow failures"
+        )
+        let windows = SessionContextSubagent(
+            id: "ci-2", parentThreadID: scope.sessionID,
+            role: "worker", status: "completed",
+            statusMessage: "Lifecycle cleanup race isolated",
+            agentPath: "/root/windows_test_lifecycle"
+        )
+        let doctor = SessionContextSubagent(
+            id: "ci-3", parentThreadID: scope.sessionID,
+            nickname: "/root/doctor_check_failure",
+            status: "completed",
+            agentPath: "/root/doctor_check_failure"
+        )
+        let review = SessionContextSubagent(
+            id: "ci-4", parentThreadID: scope.sessionID,
+            status: "running",
+            agentPath: "crew/review"
+        )
+        let rootOnly = SessionContextSubagent(
+            id: "ci-5", parentThreadID: scope.sessionID,
+            role: "explorer", status: "completed",
+            agentPath: "/root"
+        )
+        let named = SessionContextSubagent(
+            id: "ci-6", parentThreadID: scope.sessionID,
+            nickname: "Noether", status: "completed",
+            agentPath: "/root/ignored_path"
+        )
+
+        XCTAssertEqual(darwin.displayName, "Darwin CI check")
+        XCTAssertEqual(darwin.agentPath, "/root/darwin_ci_check")
+        XCTAssertEqual(windows.displayName, "Windows test lifecycle")
+        XCTAssertEqual(doctor.displayName, "Doctor check failure")
+        XCTAssertEqual(review.displayName, "Review")
+        XCTAssertEqual(rootOnly.displayName, "explorer")
+        XCTAssertEqual(named.displayName, "Noether")
+
+        let store = store()
+        apply(.init(turnID: "done", members: [darwin, windows, doctor]), to: store)
+        let doneSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "done"))
+        XCTAssertTrue(doneSlot.content.isAllCompleted)
+        XCTAssertFalse(doneSlot.content.defaultExpanded)
+        XCTAssertEqual(doneSlot.content.summary, L10n.plural("ui.turn_progress_subtasks_completed", count: 3))
+        XCTAssertFalse(doneSlot.content.summary.contains(L10n.format("ui.turn_progress_loaded_members", 3)))
+        XCTAssertFalse(try XCTUnwrap(doneSlot.content.members.first).needsStatusPill)
+        XCTAssertEqual(doneSlot.content.members[0].primaryDetail(skippingAssignment: false), "Check Darwin CI workflow failures")
+        XCTAssertNil(doneSlot.content.members[0].primaryDetail(skippingAssignment: true))
+        XCTAssertEqual(doneSlot.content.members[1].primaryDetail(skippingAssignment: false), "Lifecycle cleanup race isolated")
+
+        var runningWorker = windows
+        runningWorker.status = "running"
+        runningWorker.statusMessage = "Inspecting Windows lifecycle tests"
+        apply(.init(turnID: "active", members: [runningWorker, darwin, doctor]), to: store)
+        let activeSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "active"))
+        XCTAssertFalse(activeSlot.content.isAllCompleted)
+        XCTAssertTrue(try XCTUnwrap(activeSlot.content.members.first).needsStatusPill)
+        XCTAssertFalse(activeSlot.content.summary.contains(L10n.format("ui.turn_progress_loaded_members", 3)))
+
+        let suite = "progress-scheme-a-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+
+        func render(_ slot: TurnProgressSlot, scheme: ColorScheme) throws -> UIImage {
+            let view = ConversationTurnProgressCard(slot: slot, canNavigate: true)
+                .padding(16)
+                .frame(width: 390)
+                .background(theme.tokens(for: scheme).conversationCanvasBackground)
+                .environmentObject(theme)
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            return try XCTUnwrap(renderer.uiImage)
+        }
+
+        let collapsedLight = try render(doneSlot, scheme: .light)
+        let collapsedDark = try render(doneSlot, scheme: .dark)
+        XCTAssertLessThan(collapsedLight.size.height, 96)
+
+        doneSlot.disclosure.expansionOverride = true
+        let expandedLight = try render(doneSlot, scheme: .light)
+        let expandedDark = try render(doneSlot, scheme: .dark)
+        XCTAssertGreaterThan(expandedLight.size.height, collapsedLight.size.height + 120)
+
+        let activeFoldedLight = try render(activeSlot, scheme: .light)
+        let activeFoldedDark = try render(activeSlot, scheme: .dark)
+        XCTAssertGreaterThan(activeFoldedLight.size.height, 140)
+
+        activeSlot.disclosure.expansionOverride = true
+        activeSlot.disclosure.showsCompletedMembers = true
+        let activeExpandedLight = try render(activeSlot, scheme: .light)
+        XCTAssertGreaterThan(activeExpandedLight.size.height, activeFoldedLight.size.height + 70)
+
+        let attachments: [(String, UIImage)] = [
+            ("scheme-a-completed-collapsed-light", collapsedLight),
+            ("scheme-a-completed-collapsed-dark", collapsedDark),
+            ("scheme-a-completed-expanded-light", expandedLight),
+            ("scheme-a-completed-expanded-dark", expandedDark),
+            ("scheme-a-active-folded-light", activeFoldedLight),
+            ("scheme-a-active-folded-dark", activeFoldedDark),
+            ("scheme-a-active-expanded-light", activeExpandedLight)
+        ]
+        for (name, image) in attachments {
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
         }
     }
 }
