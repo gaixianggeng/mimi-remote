@@ -99,6 +99,7 @@ echo "==> iOS conversation regressions"
 # - ConversationSnapshotTests：用户气泡/助手文档流、复杂 Markdown、图片和活动行的关键视觉回归。
 # - ConversationQuestionReplyTests：Desktop 异步提问答复的结构化投影，以及实时、重进和分页历史的一致顺序。
 # - MarkdownRenderingTests：proposed_plan 流式和完整渲染。
+# - TurnFileChangesSummaryTests：回合末尾改动汇总、去重、旧数据兼容与 unified diff 解析（#1601）。
 # - ConversationImageGalleryTests：多图画廊收集、下拉返回手势判定、预览文件缓存隔离与视图承载。
 # - PairingLinkTests：Endpoint allowlist、ATS 传输策略、Host capability 隔离和 stale lease。
 # - ExternalPairingLinkTests：外部配对回传、取消和同路由重复打开时的反馈所有权。
@@ -409,6 +410,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationQuestionReplyTests \
   -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationSnapshotTests \
   -only-testing:MimiRemoteTests/MarkdownRenderingTests \
+  -only-testing:MimiRemoteTests/TurnFileChangesSummaryTests \
   -only-testing:MimiRemoteTests/ConversationImageGalleryTests \
   -only-testing:MimiRemoteTests/MessageTextSelectionTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLongHistoryFirstPresentationAndCachedReopenForBothProviders \

@@ -45,7 +45,7 @@ const agentFileReferenceMaxPerText = 64
 const (
 	agentFileReferenceEdgeTrim         = "`\"'“”‘’()[]{}<>.,;"
 	agentFileReferenceStartBoundary    = "`\"'“”‘’([{<：:，,;；"
-	agentFileReferenceCandidateStop    = "`\"'“”‘’<>"
+	agentFileReferenceCandidateStop    = "`\"'“”‘’<>[]{}，。！？；：、（）【】《》"
 	agentFileReferenceExtensionEndings = "`\"'“”‘’()[]{}<>,;:.!?。！？、，；："
 )
 
@@ -86,6 +86,10 @@ func agentFileReferenceHasPreviewExtension(path string) bool {
 }
 
 func agentFileReferenceCandidateEnd(runes []rune, start int) (int, bool) {
+	enclosingParenDepth := 0
+	if start > 0 && runes[start-1] == '(' {
+		enclosingParenDepth = 1
+	}
 	for index := start; index < len(runes); index++ {
 		if index != start && agentFileReferencePathStart(runes, index) {
 			return 0, false
@@ -94,6 +98,16 @@ func agentFileReferenceCandidateEnd(runes []rune, start int) (int, bool) {
 		if isAgentFileReferenceNewline(char) || isAgentFileReferenceControl(char) ||
 			strings.ContainsRune(agentFileReferenceCandidateStop, char) {
 			return 0, false
+		}
+		if enclosingParenDepth > 0 {
+			if char == '(' {
+				enclosingParenDepth++
+			} else if char == ')' {
+				enclosingParenDepth--
+				if enclosingParenDepth == 0 {
+					return 0, false
+				}
+			}
 		}
 		if char != '.' {
 			continue
@@ -108,8 +122,30 @@ func agentFileReferenceCandidateEnd(runes []rune, start int) (int, bool) {
 				return extensionEnd, true
 			}
 		}
+		if isAgentFileReferenceNonPreviewExtensionTerminated(runes, extensionStart) {
+			return 0, false
+		}
 	}
 	return 0, false
+}
+
+// 非预览后缀（如 .ts/.swift/.go）后面紧跟空白、逗号或分号时，说明该路径已经结束，
+// 避免继续向后吞并正文连接词和后面的 .md/.txt 文件名。
+func isAgentFileReferenceNonPreviewExtensionTerminated(runes []rune, extensionStart int) bool {
+	end := extensionStart
+	for end < len(runes) && end-extensionStart < 10 {
+		ch := runes[end]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+			end++
+		} else {
+			break
+		}
+	}
+	if end == extensionStart || end >= len(runes) {
+		return false
+	}
+	next := runes[end]
+	return isAgentFileReferenceWhitespace(next) || next == ',' || next == ';'
 }
 
 func agentFileReferencePathStart(runes []rune, index int) bool {

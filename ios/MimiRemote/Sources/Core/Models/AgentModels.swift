@@ -1508,7 +1508,8 @@ enum ConversationFileReferenceDetector {
         .union(CharacterSet(charactersIn: "`\"'“”‘’([{<：:，,;；"))
     private static let candidateStopCharacters = CharacterSet.newlines
         .union(.controlCharacters)
-        .union(CharacterSet(charactersIn: "`\"'“”‘’<>"))
+        .union(CharacterSet(charactersIn: "`\"'“”‘’<>[]{}"))
+        .union(CharacterSet(charactersIn: "\u{FF0C}\u{3002}\u{FF01}\u{FF1F}\u{FF1B}\u{FF1A}\u{3001}\u{FF08}\u{FF09}\u{3010}\u{3011}\u{300A}\u{300B}"))
     private static let extensionTerminatorCharacters = CharacterSet.whitespacesAndNewlines
         .union(.controlCharacters)
         .union(CharacterSet(charactersIn: "`\"'“”‘’()[]{}<>,;:.!?。！？、，；："))
@@ -1524,6 +1525,11 @@ enum ConversationFileReferenceDetector {
     static func isImagePath(_ path: String) -> Bool {
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
         return imageExtensions.contains(ext)
+    }
+
+    static func isPreviewablePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return previewExtensions.contains(ext)
     }
 
     private static func references(
@@ -1580,6 +1586,10 @@ enum ConversationFileReferenceDetector {
         start: String.Index,
         allowedExtensions: [String]
     ) -> (value: String, end: String.Index)? {
+        var enclosingParenDepth = 0
+        if start > text.startIndex, text[text.index(before: start)] == "(" {
+            enclosingParenDepth = 1
+        }
         var index = start
         while index < text.endIndex {
             if index != start, isPathStart(in: text, at: index) {
@@ -1589,6 +1599,17 @@ enum ConversationFileReferenceDetector {
             let character = text[index]
             if characterBelongsToSet(character, candidateStopCharacters) {
                 return nil
+            }
+
+            if enclosingParenDepth > 0 {
+                if character == "(" {
+                    enclosingParenDepth += 1
+                } else if character == ")" {
+                    enclosingParenDepth -= 1
+                    if enclosingParenDepth == 0 {
+                        return nil
+                    }
+                }
             }
 
             if character == "." {
@@ -1601,11 +1622,30 @@ enum ConversationFileReferenceDetector {
                     }
                     return (String(text[start..<extensionEnd]), extensionEnd)
                 }
+                if isNonPreviewExtensionTerminated(in: text, at: extensionStart) {
+                    return nil
+                }
             }
 
             index = text.index(after: index)
         }
         return nil
+    }
+
+    /// 非预览后缀（如 .ts/.swift/.go）后紧跟空白、逗号或分号时中止候选路径，
+    /// 避免跨过正文连接词把后续 .md/.txt 拼接进来。
+    private static func isNonPreviewExtensionTerminated(in text: String, at extensionStart: String.Index) -> Bool {
+        var end = extensionStart
+        var count = 0
+        while end < text.endIndex, count < 10 {
+            let ch = text[end]
+            guard ch.isASCII, ch.isLetter else { break }
+            end = text.index(after: end)
+            count += 1
+        }
+        guard count > 0, end < text.endIndex else { return false }
+        let next = text[end]
+        return next == "," || next == ";" || characterBelongsToSet(next, .whitespacesAndNewlines)
     }
 
     private static func isPathStart(in text: String, at index: String.Index) -> Bool {
@@ -1997,6 +2037,7 @@ struct ConversationActivityPayload: Codable, Hashable {
     let cwd: String?
     let toolName: String?
     let filePaths: [String]
+    let fileChanges: [ConversationFileChangeEntry]
     let exitCode: Int?
     let outputPreview: String?
     let outputDigest: UInt64?
@@ -2017,6 +2058,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         case cwd
         case toolName = "tool_name"
         case filePaths = "file_paths"
+        case fileChanges = "file_changes"
         case exitCode = "exit_code"
         case outputPreview = "output_preview"
         case outputDigest = "output_digest"
@@ -2038,6 +2080,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         cwd: String? = nil,
         toolName: String? = nil,
         filePaths: [String] = [],
+        fileChanges: [ConversationFileChangeEntry] = [],
         exitCode: Int? = nil,
         outputPreview: String? = nil,
         outputDigest: UInt64? = nil,
@@ -2057,6 +2100,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         self.cwd = cwd
         self.toolName = toolName
         self.filePaths = filePaths
+        self.fileChanges = fileChanges
         self.exitCode = exitCode
         self.outputPreview = outputPreview
         self.outputDigest = outputDigest
@@ -2079,6 +2123,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
         filePaths = try container.decodeIfPresent([String].self, forKey: .filePaths) ?? []
+        fileChanges = try container.decodeIfPresent([ConversationFileChangeEntry].self, forKey: .fileChanges) ?? []
         exitCode = try container.decodeIfPresent(Int.self, forKey: .exitCode)
         outputPreview = try container.decodeIfPresent(String.self, forKey: .outputPreview)
         outputDigest = try container.decodeIfPresent(UInt64.self, forKey: .outputDigest)
@@ -2148,6 +2193,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         case "fileChange":
             let changes = item["changes"]?.arrayValue?.compactMap(\.objectValue) ?? []
             let filePaths = Self.filePaths(from: changes)
+            let fileChanges = ConversationFileChangeEntry.entries(from: changes)
             let status = Self.firstString(in: item, keys: ["status"])?.trimmedNonEmpty ?? "modified"
             let summary = filePaths.first.map(Self.shortPath) ?? L10n.text("ui.workspace")
             let title = filePaths.count > 1 ? L10n.plural("ui.files_modified_count", count: filePaths.count) : L10n.format("ui.modify_value", summary)
@@ -2158,6 +2204,7 @@ struct ConversationActivityPayload: Codable, Hashable {
                 subtitle: status,
                 status: status,
                 filePaths: filePaths,
+                fileChanges: fileChanges,
                 outputPreview: (historyOutputPreview ?? output).map { Self.truncatedText($0, limit: Self.outputPreviewLimit) },
                 outputDigest: historyOutputID.map(Self.stableDigest) ?? output.map(Self.stableDigest),
                 outputByteCount: historyOutputByteCount ?? output?.utf8.count,
@@ -2341,6 +2388,7 @@ struct ConversationActivityPayload: Codable, Hashable {
             && lhs.cwd == rhs.cwd
             && lhs.toolName == rhs.toolName
             && lhs.filePaths == rhs.filePaths
+            && lhs.fileChanges == rhs.fileChanges
             && lhs.exitCode == rhs.exitCode
             && lhs.outputDigest == rhs.outputDigest
             && lhs.outputByteCount == rhs.outputByteCount
@@ -2360,6 +2408,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         hasher.combine(cwd)
         hasher.combine(toolName)
         hasher.combine(filePaths)
+        hasher.combine(fileChanges)
         hasher.combine(exitCode)
         hasher.combine(outputDigest)
         hasher.combine(outputByteCount)

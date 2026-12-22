@@ -20,6 +20,7 @@ struct ConversationMessageContent: View {
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
     var supportsAgyHTML = false
+    var suppressesDocumentFileReferences = false
     @State private var agyHTMLPreview: AgyHTMLPreview?
     @State private var previewURL: URL?
     @State private var previewingPath: String?
@@ -208,8 +209,14 @@ struct ConversationMessageContent: View {
                 blocks: plan.blocks,
                 references: supportsAgyHTML ? references : []
             )
-            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
-            if references.isEmpty {
+            let visibleReferences: [ConversationFileReference] = suppressesDocumentFileReferences
+                ? references.filter {
+                    ConversationFileReferenceDetector.isImagePath($0.path)
+                        || artifacts.paths.contains($0.path)
+                }
+                : references
+            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
+            if visibleReferences.isEmpty {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
                     isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
@@ -223,7 +230,7 @@ struct ConversationMessageContent: View {
                         )
                     }
                     FileReferencePreviewStrip(
-                        references: references,
+                        references: visibleReferences,
                         imageGallery: context,
                         style: style,
                         availableWidth: layout.assistantBubbleMaxWidth,
