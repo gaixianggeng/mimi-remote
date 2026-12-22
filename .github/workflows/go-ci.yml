@@ -109,7 +109,7 @@ jobs:
         run: bash ./scripts/ci-apple-go-format.sh
 
       # 跨平台 JSON 契约一致性已由 Linux verify 的 check-mimi-protocol-contract.sh 覆盖，
-      # 其 internal/httpapi 契约单测同样会由下方 Windows 全量 go test ./... -count=1 执行，不再重复跑一遍。
+      # 其 internal/httpapi 契约单测会由下方 Windows 目标选包后的 go test 执行，不再重复跑一遍。
       - name: Tidy Go module
         if: needs.go-route.outputs.route != 'studio'
         shell: pwsh
@@ -125,8 +125,39 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        shell: pwsh
-        run: go test ./... -count=1
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          set -euo pipefail
+          py=""
+          for candidate in python3 python; do
+            if command -v "$candidate" >/dev/null 2>&1 && \
+               "$candidate" -c 'import sys; sys.exit(sys.version_info[0] < 3)'; then
+              py="$candidate"
+              break
+            fi
+          done
+          [[ -n "$py" ]] || { echo "Python 3 is required for Windows Go test scope." >&2; exit 1; }
+          paths="$RUNNER_TEMP/windows-go-paths.bin"
+          case "$EVENT_NAME" in
+            pull_request|push)
+              if [[ "$EVENT_NAME" == "push" && "$FORCED" == "true" ]] || \
+                 ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || \
+                 ! git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1 || \
+                 ! git diff --name-only -z --no-renames "$BASE_SHA" HEAD > "$paths"; then
+                echo "Unable to determine changed paths; running all Windows Go tests."
+                "$py" scripts/test-windows-go.py --all
+              else
+                "$py" scripts/test-windows-go.py < "$paths"
+              fi
+              ;;
+            *)
+              "$py" scripts/test-windows-go.py --all
+              ;;
+          esac
 
       - name: Build Windows agentd
         if: needs.go-route.outputs.route != 'studio'

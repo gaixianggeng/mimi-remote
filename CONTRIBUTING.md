@@ -143,11 +143,11 @@ bash ./scripts/test-conversation-regressions.sh
 
 - 始终执行 Codex 协议快照、公开仓库安全和 PR Gate 配置自检；
 - README、CONTRIBUTING、`docs/**` 和 `web/**` 只执行轻量文档静态门禁，检查安装、App Store 和 Nightly/Release 说明；
-- Go、Windows/Linux 打包或 Release 相关路径调用 Go CI。符合条件时[先在 Studio 验证](docs/operations/apple-ci.md)，Windows 原生测试留在 GitHub。文件行数规则单独变化时只走静态检查。
+- Go、Windows/Linux 打包或 Release 相关路径调用 Go CI。符合条件时[先在 Studio 验证](docs/operations/apple-ci.md)，Windows 原生测试留在 GitHub，并按 Windows 目标依赖图只测受影响包及反向依赖；`go.mod`/`go.sum`、相关工作流或影响不明路径保留全量，Windows 打包策略检查始终执行。文件行数规则单独变化时只走静态检查。
 - Mac App 源码与 Xcode 工程路径调用独立 Mac App CI，使用无签名 build 运行现有 Scheme 单测；
 - iOS 源码、App Store/TestFlight 脚本或配置路径调用现有 iOS CI；
 - 快照、测试归属、隔离清单、全量脚本或共享模拟器准备有变化时，`ios_full=true`。PR Gate 等待完整 XCTest，并从同一结果核对每个核心用例的首轮执行。普通 PR 只跑核心。两组 UI 在同一次启动中逐项核对。
-- Tailcat 模块、Linux 打包配对脚本、夹具或桌面工作流变化时，`tailcat=true`。原生检查覆盖 macOS、Windows 和 Linux 的权限与构建，Linux 还需证明打包配对用例通过一次。
+- Tailcat 模块、Linux 打包配对脚本、夹具或桌面工作流变化时，`tailcat=true`。原生检查覆盖 macOS、Windows 和 Linux 的权限与构建，Linux 还需证明打包配对用例通过一次。纯 iOS 资源或 Swift 改动不涉及 Tailcat 模块或构建输入时 `tailcat_integration=false`，Linux `Tailcat integration` 按范围跳过；模块、构建/缓存脚本、相关 workflow 或发布输入变化时仍运行，并由 `apple-verdict`、PR Gate 与 Main CI 区分预期跳过和漏跑。
 - Cargo 或 `bridges/claude` 路径调用现有 Rust bridge CI；
 - 工作流的任务变化只触发对应平台。仅修改主线触发路径、分流脚本或分类规则时，由仓库安全门执行编排和回退测试。未知工作流和未单独分类的共享 Action 仍触发全部语言。混合提交取各路径的并集。
 
