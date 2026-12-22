@@ -132,6 +132,11 @@ extension ConversationMessage {
             : ConversationMarkdownPresentation.displayContent(from: content)
         guard role == .assistant || ConversationMarkdownPresentation.containsLink(in: visible) else { return visible }
         return MessageRenderPlanCache.shared.plan(for: self, rendering: visible).blocks
-            .map(\.visibleCopyText).filter { !$0.isEmpty }.joined(separator: "\n\n")
+            .map { block in
+                if role == .assistant, let html = block.rawHTML {
+                    return HTMLArtifactPresentation.readableText(html)
+                }
+                return block.visibleCopyText
+            }.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 }

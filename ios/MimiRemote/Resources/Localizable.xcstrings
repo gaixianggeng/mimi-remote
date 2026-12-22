@@ -11188,6 +11188,278 @@
         }
       }
     },
+    "ui.debug_html_break_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take five minutes, then return to your task."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "休息 5 分钟，再回来继续。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_claude": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try both layouts in [Mountain Focus](./timer.html).\n\nChoose B to see how the 15-minute shortcut feels."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两个版本都在 [山间专注](./timer.html) 里。\n\n你可以试试方案 B，看看 15 分钟的快捷按钮是否顺手。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_compare": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch between the two layouts below."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下面可以直接切换方案对比。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_digit_size": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Digit size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字字号"
+          }
+        }
+      }
+    },
+    "ui.debug_html_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep my draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留原草稿"
+          }
+        }
+      }
+    },
+    "ui.debug_html_file": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "### Compare layouts\n\nStandard HTML file · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "### 方案对比\n\n普通 HTML 文件：%@"
+          }
+        }
+      }
+    },
+    "ui.debug_html_focus": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注"
+          }
+        }
+      }
+    },
+    "ui.debug_html_hint_a": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus on one thing at a time."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把注意力留给眼前的一件事。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_hint_b": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a focus period that fits before your next meeting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按下一场会议的时间，选一段适合的专注时长。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn %@ · I adjusted the timer colors, font size, and buttons."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %@ 轮 · 计时器的配色、字号和按钮都已经过调整。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Both layouts keep the mountain view. A puts the countdown first. B lets you change the duration."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两版都保留了山景。A 突出倒计时，B 可以直接切换时长。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Option %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方案 %@"
+          }
+        }
+      }
+    },
+    "ui.debug_html_recommendation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I’d pick B. If your next meeting starts in 15 minutes, one tap sets the timer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我更推荐 B。开会前只剩 15 分钟时，点一下就能切换。"
+          }
+        }
+      }
+    },
+    "ui.debug_html_rest": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Break reminder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "休息提醒"
+          }
+        }
+      }
+    },
+    "ui.debug_html_stretch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stand up and stretch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起身走走"
+          }
+        }
+      }
+    },
+    "ui.debug_html_timer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus timer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注计时器"
+          }
+        }
+      }
+    },
+    "ui.debug_html_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mountain Focus"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "山间专注"
+          }
+        }
+      }
+    },
     "ui.debug_image_generation_skill_description": {
       "comment": "Short description for the seeded Image Generation skill in the offline Debug UI sample.",
       "extractionState": "stale",
@@ -19457,6 +19729,454 @@
           "stringUnit": {
             "state": "translated",
             "value": "如何在 Mac 上开启"
+          }
+        }
+      }
+    },
+    "ui.html_add_to_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to input"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用到输入框"
+          }
+        }
+      }
+    },
+    "ui.html_adjust": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adjust preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "调整预览"
+          }
+        }
+      }
+    },
+    "ui.html_caption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview caption"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览说明"
+          }
+        }
+      }
+    },
+    "ui.html_codex_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 交互预览"
+          }
+        }
+      }
+    },
+    "ui.html_comment": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add feedback for the agent…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补充意见，比如「这里再小一点」"
+          }
+        }
+      }
+    },
+    "ui.html_current_file": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前文件"
+          }
+        }
+      }
+    },
+    "ui.html_dependency": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The page needs external resources or desktop components. Open it on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "页面依赖外部资源或桌面组件，请在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_edit_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit the caption or add feedback. You can review it again in the composer before sending."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以修改说明或补充意见。回到输入框后再确认发送。"
+          }
+        }
+      }
+    },
+    "ui.html_feedback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对引用内容"
+          }
+        }
+      }
+    },
+    "ui.html_frame": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Captured preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览截图"
+          }
+        }
+      }
+    },
+    "ui.html_image_citation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML screenshot · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML 截图 · %@"
+          }
+        }
+      }
+    },
+    "ui.html_interactive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interactive preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交互预览"
+          }
+        }
+      }
+    },
+    "ui.html_last_viewed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last viewed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次查看"
+          }
+        }
+      }
+    },
+    "ui.html_mark": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark up"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标注"
+          }
+        }
+      }
+    },
+    "ui.html_next": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next scene"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一场景"
+          }
+        }
+      }
+    },
+    "ui.html_previous": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous scene"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一场景"
+          }
+        }
+      }
+    },
+    "ui.html_quote_busy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish composing or adding images, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先完成当前输入或图片处理，再重试。"
+          }
+        }
+      }
+    },
+    "ui.html_quote_frame": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote this view"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用当前画面"
+          }
+        }
+      }
+    },
+    "ui.html_quote_text": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote text only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅引用文字"
+          }
+        }
+      }
+    },
+    "ui.html_quote_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The input field is unavailable in this session right now."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话暂时无法写入输入框。"
+          }
+        }
+      }
+    },
+    "ui.html_reloaded": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page reopened with its initial settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "页面已按初始设置重新打开。"
+          }
+        }
+      }
+    },
+    "ui.html_render_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This page couldn’t run in the isolated preview. Try again or open it on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "页面未能在隔离预览中运行。请重试或在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_system_preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统预览"
+          }
+        }
+      }
+    },
+    "ui.html_text_citation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML preview · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML 预览 · %@"
+          }
+        }
+      }
+    },
+    "ui.html_text_only_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This input field accepts text only. The screenshot won’t be attached."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前输入框只支持文字，引用时不会附上截图。"
+          }
+        }
+      }
+    },
+    "ui.html_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This interactive preview exceeds 1 MB. Open it on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交互预览超过 1 MB，请在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览不可用"
+          }
+        }
+      }
+    },
+    "ui.html_version_changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file changed. Showing the current version with its initial settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件已更新，当前版本已恢复初始设置。"
           }
         }
       }
@@ -29040,6 +29760,70 @@
         }
       }
     },
+    "ui.output_keep_selection": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep only the selection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅保留选中内容"
+          }
+        }
+      }
+    },
+    "ui.output_partial": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial output"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分输出"
+          }
+        }
+      }
+    },
+    "ui.output_quote": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote failed command output"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用失败输出"
+          }
+        }
+      }
+    },
+    "ui.output_review_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit or select the lines you need. Check for sensitive details before adding them to the draft."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以编辑或选取需要的行。请检查是否还含有敏感信息，再引用到输入框。"
+          }
+        }
+      }
+    },
     "ui.output_value": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "extractionState": "stale",
@@ -33272,6 +34056,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "额度 %@"
+          }
+        }
+      }
+    },
+    "ui.quote_draft_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The draft would exceed 32 MB. Shorten the text or remove an attachment, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用后草稿将超过 32 MB。请缩短文字或移除部分附件后再试。"
           }
         }
       }
@@ -44276,6 +45076,124 @@
           "stringUnit": {
             "state": "translated",
             "value": "任务步骤"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_subtasks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtasks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子任务"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_subtasks_collapse_completed": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Hide %lld completed"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Hide %lld completed"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "收起已完成（%lld）"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ui.turn_progress_subtasks_completed": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld subtask completed"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld subtasks completed"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 项子任务已完成"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ui.turn_progress_subtasks_completed_fold": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld completed subtask"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld completed subtasks"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "已完成 %lld 项子任务"
+                }
+              }
+            }
           }
         }
       }

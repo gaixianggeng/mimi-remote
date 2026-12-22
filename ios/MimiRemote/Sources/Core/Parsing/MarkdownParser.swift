@@ -132,10 +132,11 @@ enum ConversationMarkdownPresentation {
         ) != nil
     }
 
-    static func displayContent(from content: String) -> String {
+    static func displayContent(from content: String, preservingVisualizations: Bool = false) -> String {
         // Codex 桌面端会在最终回复末尾附加内部 Git 动作标记，并由自己的富文本层消费。
         // iOS 暂不执行这些动作，只在展示层移除受支持标记，避免泄露 cwd 等本机路径。
-        guard content.contains("::git-") else {
+        guard content.contains("::git-") || content.contains("\u{e200}")
+                || (!preservingVisualizations && content.contains("<mimi-visualization ")) else {
             return content
         }
 
@@ -164,8 +165,20 @@ enum ConversationMarkdownPresentation {
                 continue
             }
 
-            let sanitized = removingSupportedGitDirectives(from: String(line))
-            removedDirective = removedDirective || sanitized.removedDirective
+            // A streaming paragraph may have no raw HTML block yet. Replace standalone
+            // markers before Markdown can fold them into adjacent prose.
+            if !preservingVisualizations, line.contains("<mimi-visualization "),
+               HTMLArtifactPresentation.visualizationID(in: String(line)) != nil {
+                visibleLines.append(L10n.text("ui.html_codex_title"))
+                removedDirective = true
+                continue
+            }
+
+            // Live deltas and older stored messages may still contain the original private
+            // path. Only a completed, gateway-projected block can become an interactive card.
+            let masked = maskingVisualizations(in: line)
+            let sanitized = removingSupportedGitDirectives(from: masked)
+            removedDirective = removedDirective || masked != line || sanitized.removedDirective
             if !sanitized.content.trimmingCharacters(in: .whitespaces).isEmpty || !sanitized.removedDirective {
                 visibleLines.append(sanitized.content)
             }
@@ -178,6 +191,22 @@ enum ConversationMarkdownPresentation {
             visibleLines.removeLast()
         }
         return visibleLines.joined(separator: "\n")
+    }
+
+    private static func maskingVisualizations(in line: Substring) -> String {
+        guard line.contains("\u{e200}") else { return String(line) }
+        let prefix = "\u{e200}visualize\u{e202}"
+        var remainder = line[...]
+        var result = ""
+        while let start = remainder.range(of: prefix) {
+            result += remainder[..<start.lowerBound] + "[HTML]"
+            guard let end = remainder[start.upperBound...].firstIndex(of: "\u{e201}") else { return result }
+            remainder = remainder[remainder.index(after: end)...]
+        }
+        if let partial = remainder.lastIndex(of: "\u{e200}"), prefix.hasPrefix(remainder[partial...]) {
+            return result + remainder[..<partial] + "[HTML]"
+        }
+        return result + remainder
     }
 
     private struct MarkdownFence {
@@ -822,10 +851,19 @@ private struct InlineTextBuilder {
     private var attributed = AttributedString("")
     private var plain = ""
     private var hasFormatting = false
+    private var htmlDestinations: [String] = []
+    private var isLinkOrImageLabel = false
 
     mutating func append(_ markup: Markup, intent: InlinePresentationIntent = [], link: URL? = nil) {
         switch markup {
         case let text as Markdown.Text:
+            if !isLinkOrImageLabel, htmlDestinations.count < 5, text.string.contains("/"),
+               text.string.range(of: ".html", options: .caseInsensitive) != nil {
+                let files = ConversationFileReferenceDetector.references(in: text.string)
+                for file in files where htmlDestinations.count < 5 && file.path.lowercased().hasSuffix(".html") {
+                    htmlDestinations.append(URL(fileURLWithPath: file.path).absoluteString)
+                }
+            }
             append(text.string, intent: intent, link: link)
         case let code as InlineCode:
             var nextIntent = intent
@@ -848,6 +886,10 @@ private struct InlineTextBuilder {
             nextIntent.insert(.strikethrough)
             strikethrough.children.forEach { append($0, intent: nextIntent, link: link) }
         case let markdownLink as Link:
+            if let destination = markdownLink.destination, destination.lowercased().hasSuffix(".html"),
+               htmlDestinations.count < 5 {
+                htmlDestinations.append(destination)
+            }
             let safeLink = markdownLink.destination.flatMap(URL.init(string:)).flatMap { url in
                 MarkdownLinkPolicy.isAllowed(url) ? url : nil
             }
@@ -858,11 +900,17 @@ private struct InlineTextBuilder {
                ) {
                 append(compactLabel, intent: intent, link: safeLink)
             } else {
+                let previous = isLinkOrImageLabel
+                isLinkOrImageLabel = true
                 markdownLink.children.forEach { append($0, intent: intent, link: safeLink ?? link) }
+                isLinkOrImageLabel = previous
             }
         case let image as Markdown.Image:
             let beforeCount = plain.count
+            let previous = isLinkOrImageLabel
+            isLinkOrImageLabel = true
             image.children.forEach { append($0, intent: intent, link: link) }
+            isLinkOrImageLabel = previous
             if plain.count == beforeCount, let source = image.source {
                 append(source, intent: intent, link: link)
             }
@@ -878,7 +926,8 @@ private struct InlineTextBuilder {
     }
 
     func build() -> MarkdownInlineText {
-        MarkdownInlineText(attributed: attributed, plain: plain, hasFormatting: hasFormatting)
+        MarkdownInlineText(attributed: attributed, plain: plain, hasFormatting: hasFormatting,
+                           htmlDestinations: htmlDestinations)
     }
 
     private mutating func append(_ text: String, intent: InlinePresentationIntent, link: URL?) {

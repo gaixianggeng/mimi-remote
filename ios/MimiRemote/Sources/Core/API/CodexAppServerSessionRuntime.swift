@@ -205,6 +205,7 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 }
 
 actor CodexAppServerSessionRuntime {
+    let htmlReader: CodexHTMLReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
@@ -358,6 +359,7 @@ actor CodexAppServerSessionRuntime {
         token: String,
         runtimeProvider: String = "codex",
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
+        htmlReader: CodexHTMLReader = CodexHTMLReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -374,6 +376,7 @@ actor CodexAppServerSessionRuntime {
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
         self.transportFactory = transportFactory
+        self.htmlReader = htmlReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds

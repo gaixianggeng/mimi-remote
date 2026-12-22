@@ -54,6 +54,21 @@ capability 只决定功能是否可用，不替代协议兼容判断。旧服务
 
 ## 实现
 
+### 可选的 HTML 预览
+
+`interactive_artifact_v1` 沿用 revision 2 的可选能力协商。已认证原生端为每次 Codex 网关连接
+提供新的 `X-Mimi-Artifact-Binding`。网关为已授权的助手完成项和历史项附加顶层
+`mimiPresentation.blocks`，每项包含 `kind`、`threadId`、`turnId`、`itemId`、`anchor`、
+`blockId` 及短期 `artifactId`。只有稳定的 `blockId` 用于匹配正文占位。未声明支持的旧连接沿用原格式。
+
+`POST /api/artifacts/read` 必须携带认证、协议头与原连接绑定值，请求体接受 `artifactId`
+和可选的 `knownContentVersion`。成功时返回最多 1 MiB 的 `application/octet-stream`、
+`X-Mimi-Content-Version` 和 `Cache-Control: no-store`。已知版本一致时可返回 204。
+引用不可用时返回 404，超限时返回 413。有效引用遇到连接或全局读取并发上限时返回
+429 和 `Retry-After: 1`，客户端只重试同一引用一次，不触发历史重放。能力被关闭时沿用统一的能力拒绝响应。
+授权信息仅在连接内存中使用。绑定值、短期引用和页面内容不得写入日志或聊天历史。
+详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。
+
 ### 更新流程
 
 1. 先编辑 `contracts/mimi-protocol/contract.json` 和对应 fixtures。

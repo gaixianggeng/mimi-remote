@@ -46,6 +46,16 @@ iOS、其他 Host 和远端动态配置都不能打开被服务端关闭的能�
 
 ## 实现
 
+### Codex HTML 可视化 `interactive_artifact_v1`
+
+支持的本机 Codex 后端在启动时检查 Codex 主目录。依赖满足且没有被本机配置禁用时，
+新版客户端可通过已绑定的连接读取当前会话的可视化。客户端未协商、依赖不可用或本机关闭时，
+此读取路径不可用，原有的 Markdown、审批和已授权的项目文件读取保持可用。
+
+要单独关闭，在现有 `capabilities.disabled` 数组追加 `interactive_artifact_v1` 并重启 agentd。
+恢复时只移除这个名称，再重启并检查 `/api/version` 的声明。该开关不影响 agy 的本地嵌入和
+Codex、Claude、agy 的普通项目文件。详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。
+
 ### 禁用 `file_upload_v1`
 
 macOS / Linux 使用 `jq` 只修改 `capabilities.disabled`。临时文件和备份沿用配置文件

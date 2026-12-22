@@ -172,7 +172,7 @@ struct ComposerDraftCache {
         recentlyUsedScopes.append(scope)
     }
 
-    private static func estimatedByteCount(of snapshot: ComposerDraftSnapshot) -> Int {
+    static func estimatedByteCount(of snapshot: ComposerDraftSnapshot) -> Int {
         snapshot.text.utf8.count + snapshot.attachments.reduce(into: 0) { result, item in
             switch item {
             case .text(let text, let elements):

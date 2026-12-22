@@ -247,8 +247,13 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 			monitor.recordDropped("upstream_to_client", len(payload), policyDuration)
 			continue
 		}
+		frame, finishArtifacts := policy.prepareHTMLDelivery(to, 0, decision.forwardPayload, decision.artifactHistory)
 		writeStart := time.Now()
-		if err := writeWebSocketFrame(to, toWriteMu, messageType, decision.forwardPayload); err != nil {
+		err = writeWebSocketFrame(to, toWriteMu, messageType, frame)
+		if finishArtifacts != nil {
+			finishArtifacts(err == nil && ctx.Err() == nil)
+		}
+		if err != nil {
 			if decision.releasePins != nil {
 				decision.releasePins(0)
 			}
@@ -259,7 +264,7 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 		}
 		writeDuration := time.Since(writeStart)
 		monitor.logSessionListStage(payload, "client_written", writeDuration)
-		monitor.recordForward("upstream_to_client", len(payload), len(decision.forwardPayload), policyDuration, writeDuration, decision.forwardPayload)
+		monitor.recordForward("upstream_to_client", len(payload), len(frame), policyDuration, writeDuration, frame)
 	}
 }
 

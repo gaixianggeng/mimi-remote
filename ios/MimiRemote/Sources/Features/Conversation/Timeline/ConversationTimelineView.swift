@@ -23,7 +23,10 @@ struct ConversationTimelineView: View {
     @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
     @Environment(\.openSubagentSession) private var openSubagentSession
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
+    @Environment(\.conversationHTMLContext) private var conversationHTMLContext
     @Environment(\.conversationOpenDevices) private var conversationOpenDevices
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.copyTechnicalDetail) private var copyTechnicalDetail
     @Environment(\.themeInterfaceStyle) private var themeInterfaceStyle
     @Environment(\.themePreset) private var themePreset
@@ -429,7 +432,7 @@ struct ConversationTimelineView: View {
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
                 },
-                supportsAgyHTML: provider == .agy
+                htmlProvider: provider
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
@@ -843,7 +846,10 @@ struct ConversationTimelineView: View {
             phoneConversationKeyboardVisible: phoneKeyboardVisible,
             openSubagentSession: openSubagentSession,
             presentConversationImageGallery: presentConversationImageGallery,
+            conversationHTMLContext: conversationHTMLContext,
             conversationOpenDevices: conversationOpenDevices,
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
             workbenchHeaderEmbedsDraftTargetMenu: headerEmbedsDraftTargetMenu,
             copyTechnicalDetail: copyTechnicalDetail,
             themeInterfaceStyle: themeInterfaceStyle,
@@ -880,6 +886,19 @@ struct ConversationTimelineView: View {
         hasher.combine(isPhoneDetailActive)
         hasher.combine(phoneKeyboardVisible)
         hasher.combine(headerEmbedsDraftTargetMenu)
+        hasher.combine(horizontalSizeClass)
+        hasher.combine(verticalSizeClass)
+        if let htmlContext = conversationHTMLContext {
+            let htmlScope = htmlContext.scope
+            hasher.combine(String(describing: htmlScope.selection))
+            hasher.combine(htmlScope.provider)
+            hasher.combine(htmlScope.workspace)
+            hasher.combine(htmlScope.socketGeneration)
+            hasher.combine(htmlScope.credentialGeneration)
+            hasher.combine(htmlScope.allowsVisualization)
+            hasher.combine(htmlScope.available)
+            hasher.combine(ObjectIdentifier(htmlContext.previews))
+        }
         hasher.combine(themeInterfaceStyle)
         hasher.combine(themePreset)
         hasher.combine(themeSystemColorScheme)

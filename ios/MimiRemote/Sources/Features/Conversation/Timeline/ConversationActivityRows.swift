@@ -96,6 +96,7 @@ struct ConversationActivityRow: View, Equatable {
     @State private var historyOutputPreviewURL: URL?
     @State private var isOpeningHistoryOutput = false
     @State private var historyOutputError: String?
+    @State private var outputQuote: ConversationOutputQuote?
     @State private var isReasoningDetailExpanded = false
     let message: ConversationMessage
     let layout: ConversationLayout
@@ -244,8 +245,12 @@ struct ConversationActivityRow: View, Equatable {
                         font: themeStore.codeFont(scaledMetric: activityDetailSize),
                         foreground: tokens.conversationSecondaryText,
                         selectable: true,
-                        accessibilityIDPrefix: "conversation.activity.detail"
+                        accessibilityIDPrefix: "conversation.activity.detail",
+                        onQuote: quoteAction(for: payload)
                     )
+                    .sheet(item: $outputQuote) {
+                        ConversationOutputQuoteView($0).environmentObject(sessionStore)
+                    }
                 }
                 if let historyOutputID = payload.historyOutputID {
                     Button {
@@ -273,6 +278,17 @@ struct ConversationActivityRow: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    private func quoteAction(for payload: ConversationActivityPayload) -> ((String, Bool) -> Void)? {
+        guard payload.category == .runCommand, !payload.isInProgress,
+              let code = payload.exitCode, code != 0 else { return nil }
+        let selection = sessionStore.currentSelectionLease()
+        guard let destination = sessionStore.quoteDestination(for: selection) else { return nil }
+        return { displayed, folded in
+            outputQuote = ConversationOutputQuote(payload: payload, visible: displayed, folded: folded,
+                                                   selection: selection, destination: destination)
         }
     }
 

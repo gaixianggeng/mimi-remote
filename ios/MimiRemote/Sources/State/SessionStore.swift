@@ -367,6 +367,8 @@ final class SessionStore: ObservableObject {
     var composerPermissionSelectionCache = ComposerPermissionSelectionCache()
     // 外部追加草稿后通知 Composer。用订阅而不是 @Published：被遮住的输入框也能收到，且不刷新整个工作台。
     let composerDraftAppends = PassthroughSubject<ComposerDraftAppendEvent, Never>()
+    let composerQuotePreflights = PassthroughSubject<ComposerQuotePreflight, Never>()
+    var unobservedQuote: HostSessionLease?
     let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
 
@@ -956,7 +958,9 @@ final class SessionStore: ObservableObject {
         guard isSessionSearchActive else {
             return nil
         }
-        return remoteSessionSearchSnippetByID[sessionID]
+        return remoteSessionSearchSnippetByID[sessionID].map {
+            HTMLArtifactPresentation.readableText(ConversationMarkdownPresentation.displayContent(from: $0))
+        }
     }
 
     func loadMoreSessionSearchResults() async {

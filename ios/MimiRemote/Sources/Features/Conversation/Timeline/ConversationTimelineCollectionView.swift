@@ -26,7 +26,10 @@ struct ConversationTimelineEnvironmentBridge {
     let phoneConversationKeyboardVisible: Bool?
     let openSubagentSession: OpenSubagentSessionAction
     let presentConversationImageGallery: ((ConversationImageGalleryPresentation) -> Void)?
+    let conversationHTMLContext: ConversationHTMLContext?
     let conversationOpenDevices: ConversationDeviceSettingsOpener?
+    let horizontalSizeClass: UserInterfaceSizeClass?
+    let verticalSizeClass: UserInterfaceSizeClass?
     let workbenchHeaderEmbedsDraftTargetMenu: Bool
     let copyTechnicalDetail: @MainActor (String) -> Void
     let themeInterfaceStyle: ThemeInterfaceStyle
@@ -55,7 +58,10 @@ struct ConversationTimelineEnvironmentBridge {
             .environment(\.phoneConversationKeyboardVisible, phoneConversationKeyboardVisible)
             .environment(\.openSubagentSession, openSubagentSession)
             .environment(\.presentConversationImageGallery, presentConversationImageGallery)
+            .environment(\.conversationHTMLContext, conversationHTMLContext)
             .environment(\.conversationOpenDevices, conversationOpenDevices)
+            .environment(\.horizontalSizeClass, horizontalSizeClass)
+            .environment(\.verticalSizeClass, verticalSizeClass)
             .environment(\.workbenchHeaderEmbedsDraftTargetMenu, workbenchHeaderEmbedsDraftTargetMenu)
             .environment(\.copyTechnicalDetail, copyTechnicalDetail)
             .environment(\.themeInterfaceStyle, themeInterfaceStyle)

@@ -42,7 +42,8 @@ def validate_counts(name, bundles):
         require(passed > 0 and not failed and total == passed + skipped
                 and result.get("result", "Passed") == "Passed", "Incomplete or failed XCTest results")
         if name == "image":
-            require(total == passed == 8, "Expected all eight passing UI tests")
+            require(total == passed == proof.IOS_UI_TEST_COUNT,
+                    f"Expected all {proof.IOS_UI_TEST_COUNT} passing UI tests")
 
 
 def validate(report, base, head, tree) -> list[str]:

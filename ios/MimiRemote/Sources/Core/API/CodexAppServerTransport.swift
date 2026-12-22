@@ -163,9 +163,16 @@ enum WebSocketMessageLimits {
 
 protocol CodexAppServerTransport: AnyObject {
     func connect(url: URL, token: String) async throws
+    func connect(url: URL, token: String, htmlBinding: String?) async throws
     func send(_ text: String) async throws
     func receive() async throws -> String?
     func close() async
+}
+
+extension CodexAppServerTransport {
+    func connect(url: URL, token: String, htmlBinding: String?) async throws {
+        try await connect(url: url, token: token)
+    }
 }
 
 final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
@@ -192,7 +199,12 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     }
 
     func connect(url: URL, token: String) async throws {
-        let request = Self.makeConnectRequest(url: url, token: token)
+        try await connect(url: url, token: token, htmlBinding: nil)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?) async throws {
+        var request = Self.makeConnectRequest(url: url, token: token)
+        request.setValue(htmlBinding, forHTTPHeaderField: CodexHTMLAccess.header)
         credentialFingerprint = connectionCredentialFingerprint(token)
         let nextTask = session.webSocketTask(with: request)
         WebSocketMessageLimits.apply(to: nextTask, maximumMessageSize: maximumMessageSize)
@@ -392,6 +404,7 @@ private enum CodexAppServerRequestIDAllocator {
 }
 
 actor CodexAppServerConnection {
+    private var htmlCatalog: CodexHTMLCatalog?
     private let transport: CodexAppServerTransport
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -454,6 +467,11 @@ actor CodexAppServerConnection {
         return isConnected && isInitialized && !receiveTask.isCancelled
     }
 
+    func htmlAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.access(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
     func connect(
         url: URL, token: String, initializeTimeout: TimeInterval? = nil,
@@ -464,12 +482,14 @@ actor CodexAppServerConnection {
         isConnected = false
         isInitialized = false
         failAllPending(with: CodexAppServerConnectionError.disconnected)
+        htmlCatalog = CodexHTMLCatalog(gateway: url)
         do {
-            try await transport.connect(url: url, token: token)
+            try await transport.connect(url: url, token: token, htmlBinding: htmlCatalog?.binding)
             // connect() 是 actor 的可重入点：候选切换可能在这里先执行 disconnect()。
             // 必须在恢复后检查原任务取消态，避免已关闭的 candidate 又继续 initialize。
             try Task.checkCancellation()
         } catch {
+            htmlCatalog = nil
             await transport.close()
             throw error
         }
@@ -511,6 +531,7 @@ actor CodexAppServerConnection {
     }
 
     func disconnect() async {
+        htmlCatalog = nil
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
@@ -888,11 +909,15 @@ actor CodexAppServerConnection {
 
     private func handleInboundText(_ text: String) {
         do {
-            let message = try decoder.decode(CodexAppServerMessage.self, from: Data(text.utf8))
-            switch message {
+            let frame = try decoder.decode(CodexInboundFrame.self, from: Data(text.utf8))
+            switch frame.message {
             case .response(let response):
+                if !frame.blocks.isEmpty, let method = pendingResponses[response.id]?.method {
+                    htmlCatalog?.record(frame, method: method)
+                }
                 resolve(response)
             case .notification(let notification):
+                if !frame.blocks.isEmpty { htmlCatalog?.record(frame) }
                 confirmAppliedThreadPermissions(notification)
                 notificationContinuation?.yield(notification)
             case .serverRequest(let request):
@@ -1134,6 +1159,7 @@ actor CodexAppServerConnection {
     }
 
     private func markDisconnected(with error: Error) {
+        htmlCatalog = nil
         isConnected = false
         isInitialized = false
         failAllPending(with: error)

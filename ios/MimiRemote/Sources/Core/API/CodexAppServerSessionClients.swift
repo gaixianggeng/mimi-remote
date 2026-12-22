@@ -10,6 +10,10 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
 
     func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { runtime }
 
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        try await runtime.readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
     func projects() async throws -> [AgentProject] {
         try await runtime.projects()
     }
@@ -322,6 +326,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
     func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? {
         try bundle.runtime(forSessionID: sessionID)
+    }
+
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        try await bundle.runtime(forSessionID: sessionID).readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
     }
 
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }
