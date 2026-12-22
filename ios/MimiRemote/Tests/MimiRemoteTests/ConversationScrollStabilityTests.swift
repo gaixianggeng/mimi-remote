@@ -658,6 +658,69 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.scrollView.contentOffset.y, 450, accuracy: 0.5)
     }
 
+    func testReleasingBeforeFinalGeometryDoesNotResumeFollowingOnHistoryUpdate() {
+        let rig = ScrollRig()
+        rig.controller.phaseChanged(.tracking)
+        // UIKit 已移动，SwiftUI 的几何回调到停稳后才送达。
+        rig.scrollView.contentOffset.y = 800
+        rig.controller.phaseChanged(.idle)
+        rig.report(offset: 800)
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 800)
+        rig.publish(changes: .historyReplacement)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 800, accuracy: 0.5)
+    }
+
+    func testSmallDragStaysAtReadingPositionOnHistoryUpdate() {
+        for distance: CGFloat in [5, 8, 10, 12, 14, 18] {
+            let rig = ScrollRig()
+            rig.controller.phaseChanged(.interacting)
+            let offset = 1_200 - distance
+            rig.report(offset: offset)
+            rig.controller.phaseChanged(.idle)
+            rig.publish(changes: .historyEnrichment)
+            rig.drain()
+            XCTAssertEqual(rig.controller.mode, .readingHistory)
+            XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+            XCTAssertEqual(rig.scrollView.contentOffset.y, offset, accuracy: 0.5)
+        }
+    }
+
+    func testTailToleranceAndPassiveGrowthDoNotDetachOnTouch() {
+        for (offset, height): (CGFloat, CGFloat) in [(1_196, 2_000), (1_203, 2_000), (1_200, 2_065)] {
+            let rig = ScrollRig()
+            rig.controller.phaseChanged(.tracking)
+            rig.report(offset: offset, height: height)
+            rig.controller.phaseChanged(.idle)
+            rig.publish(changes: .historyEnrichment)
+            rig.drain()
+            XCTAssertEqual(rig.controller.mode, .followingTail)
+            XCTAssertEqual(rig.scrollView.contentOffset.y, height - 800, accuracy: 0.5)
+        }
+    }
+
+    func testDecelerationEndsAboveTailBeforeMediaOrHistoryIsPublished() {
+        let rig = ScrollRig()
+        rig.controller.phaseChanged(.tracking)
+        rig.report(offset: 1_198)
+        rig.controller.phaseChanged(.decelerating)
+        rig.scrollView.contentOffset.y = 1_190
+        rig.controller.mediaReadyDuringScroll()
+        rig.controller.phaseChanged(.idle)
+        rig.publish(changes: .historyEnrichment)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_190, accuracy: 0.5)
+        rig.controller.returnToTail()
+        rig.controller.phaseChanged(.animating)
+        rig.controller.phaseChanged(.idle)
+        XCTAssertEqual(rig.controller.mode, .followingTail)
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 0.5)
+    }
+
     func testLeavingBottomShowsReturnButtonFromMeasuredDistance() {
         let rig = ScrollRig()
         XCTAssertFalse(rig.controller.canReturnToTail)

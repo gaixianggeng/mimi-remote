@@ -5,6 +5,167 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testReopenedProseKeepsSentenceWhenHistoryArrivesDuringDrag() async throws {
+        for change in ReopenChange.allCases {
+            try await checkReopenPosition(change)
+        }
+    }
+
+    private enum ReopenChange: CaseIterable {
+        case same, previous, suffix, prefix, metadata, shortDrag, lateGeometry
+    }
+
+    private func checkReopenPosition(_ change: ReopenChange) async throws {
+        let project = makeProject(id: "reopen-scroll-project")
+        var session = makeSession(id: "reopen-scroll", projectID: project.id,
+                                  title: "重开阅读", status: "history", source: "codex", runtimeProvider: "codex")
+        let client = OrderedHistoryPageClient(projects: [project], page: SessionsPage(sessions: [session]))
+        let appStore = makeIsolatedAppStore()
+        let messages = ConversationStore()
+        messages.activate(profileID: appStore.activeHostScope.profileID)
+        let store = SessionStore(appStore: appStore, conversationStore: messages,
+                                 logStore: LogStore(), clientFactory: { client })
+        store.projects = [project]
+        store.sessions = [session]
+        let suite = "ReopenScrollTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = ConversationView()
+            .environmentObject(store).environmentObject(messages)
+            .environmentObject(ThemeStore(defaults: defaults))
+        let host = UIHostingController(rootView: root)
+        weak var observed: ConversationTimelineScrollController?
+        ConversationTimelineView.testingRowObserver = { _, controller in observed = controller }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 820)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        let trace = ConversationScrollDiagnostics.shared
+        defer {
+            trace.stop()
+            ConversationTimelineView.testingRowObserver = nil
+            window.isHidden = true
+            store.returnToSessionList()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func history(updated: Bool = false) -> [CodexHistoryMessage] {
+            (0..<60).map { i in
+                let question = i.isMultiple(of: 2)
+                let prose = (0..<(i == 59 ? 100 : 1 + i % 8)).map {
+                    "正文 \(i) 段落 \($0) 正在阅读这一句。"
+                }.joined(separator: "\n\n")
+                let affectedIndex = (change == .prefix || change == .suffix) ? 59 : 57
+                let modifiesRow = updated && i == affectedIndex && change != .same
+                let changesText = change == .previous || change == .prefix || change == .suffix
+                let extra = modifiesRow && changesText ? String(repeating: "补齐的历史正文。\n\n", count: 5) : ""
+                let body = change == .suffix && !extra.isEmpty ? prose + "\n\n" + extra : extra + prose
+                return CodexHistoryMessage(
+                    id: "message-\(i)", role: question ? "user" : "assistant",
+                    content: question ? "问题 \(i)" : body,
+                    createdAt: Date(timeIntervalSince1970: Double(i)),
+                    turnID: "turn-\(i / 2)", itemID: "item-\(i)", revision: modifiesRow ? 2 : 1,
+                    timelineOrdinal: Int64(i * 100), turnLifecycle: .completed
+                )
+            }
+        }
+        func settle(_ count: Int) async throws {
+            for _ in 0..<count {
+                try await Task.sleep(for: .milliseconds(16))
+                host.view.layoutIfNeeded()
+            }
+        }
+        let initial = Task { await store.selectSession(session) }
+        await client.waitForHistoryRequestCount(1)
+        client.resolveHistoryRequest(at: 0, with: HistoryMessagesPage(messages: history()))
+        _ = await initial.value
+        _ = try await waitForConversationTimelineAtBottom(in: host.view, timeout: 8)
+        store.returnToSessionList()
+        try await settle(4)
+        session.updatedAt = try XCTUnwrap(session.updatedAt).addingTimeInterval(1)
+        store.sessions = [session]
+        store.historyFirstPageCacheByKey.removeAll()
+        _ = await store.selectSession(session)
+        await client.waitForHistoryRequestCount(2)
+        let list = try await waitForConversationTimelineAtBottom(in: host.view, timeout: 8)
+        let controller = try XCTUnwrap(observed)
+        XCTAssertLessThanOrEqual(distanceFromBottom(list), 4)
+        func locate(_ phrase: String) -> CGFloat? {
+            var stack: [UIView] = [list]
+            while let view = stack.popLast() {
+                guard !view.isHidden, view.alpha > 0.01 else { continue }
+                guard let text = view as? MessageTextView else {
+                    stack.append(contentsOf: view.subviews)
+                    continue
+                }
+                let range = (text.text as NSString).range(of: phrase)
+                guard range.location != NSNotFound else { continue }
+                let glyphs = text.layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                let rect = text.layoutManager.boundingRect(forGlyphRange: glyphs, in: text.textContainer)
+                return text.convert(rect, to: window).minY
+            }
+            return nil
+        }
+        // 用真实 List 排版，显式驱动拖动阶段，控制离线客户端返回与松手的先后顺序。
+        trace.start()
+        controller.phaseChanged(.tracking)
+        controller.phaseChanged(.interacting)
+        if change != .lateGeometry {
+            let steps = change == .shortDrag ? 2 : 8
+            for _ in 0..<steps {
+                list.contentOffset.y -= change == .shortDrag ? 5 : 35
+                try await settle(1)
+            }
+        }
+        let updated = history(updated: true)
+        client.resolveHistoryRequest(at: 1, with: HistoryMessagesPage(messages: updated))
+        for _ in 0..<60 where store.historyLoadJobsBySessionID[session.id] != nil {
+            try await settle(1)
+        }
+        try await settle(4)
+        XCTAssertNil(store.historyLoadJobsBySessionID[session.id])
+        let applied = messages.messages(for: session.id)
+        XCTAssertTrue(applied.map(\.content) == updated.map(\.content))
+        XCTAssertEqual(applied.map(\.revision), updated.map(\.revision))
+        // 单独构造最后一次位移早于几何通知的顺序，不把它当作常规手势。
+        if change == .lateGeometry { list.contentOffset.y -= 280 }
+        let phrases = (0..<100).map { "正文 59 段落 \($0) 正在阅读这一句。" }
+        let midY = list.convert(list.bounds, to: window).midY
+        let sentence = try XCTUnwrap(phrases.compactMap { phrase in
+            locate(phrase).map { (phrase, $0) }
+        }.min { abs($0.1 - midY) < abs($1.1 - midY) })
+        XCTAssertLessThan(abs(sentence.1 - midY), 55)
+        let before = sentence.1
+        func snapshot(_ label: String) {
+            let top = list.convert(list.bounds, to: window)
+            let renderer = UIGraphicsImageRenderer(bounds: top)
+            let shot = renderer.image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+            }
+            let attachment = XCTAttachment(image: shot)
+            attachment.name = "Reading-\(change)-\(label)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        if change == .prefix { snapshot("before") }
+        controller.phaseChanged(.idle)
+        var lastVisibleY: CGFloat?
+        var visiblePeak: CGFloat = 0
+        for _ in 0..<45 {
+            try await settle(1)
+            if controller.viewport.isRestoringHistoryViewport { continue }
+            let y = try XCTUnwrap(locate(sentence.0), "\(change) 刷新时原句不应丢失")
+            lastVisibleY = y
+            visiblePeak = max(visiblePeak, abs(y - before))
+        }
+        XCTAssertFalse(controller.viewport.isRestoringHistoryViewport)
+        let after = try XCTUnwrap(lastVisibleY)
+        if change == .prefix { snapshot("after") }
+        print("Reading position \(change) before=\(before) after=\(after) peak=\(visiblePeak) mode=\(controller.mode)")
+        XCTAssertLessThanOrEqual(visiblePeak, 2, "\(change) 可见帧中不能跳走再跳回来")
+        XCTAssertEqual(after, before, accuracy: 2, "\(change) 刷新后应能接着读同一句话\n\(trace.export())")
+    }
+
     func testLongHistoryFirstPresentationAndCachedReopenForBothProviders() async throws {
         for runtime in ["codex", "claude"] {
             try await assertLongHistoryFirstPresentationAndCachedReopen(runtime: runtime)
@@ -564,6 +725,48 @@ extension ConversationDataFlowTests {
                 XCTAssertEqual(size.height, height, accuracy: 1)
             }
         }
+    }
+
+    func testReadingLineSurvivesRebuiltTextAndRejectsAmbiguousMatches() throws {
+        let viewport = ConversationTimelineViewport()
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        let window = try mountHistoryViewport(scroll)
+        defer { window.isHidden = true }
+        scroll.contentSize = CGSize(width: 390, height: 4_000)
+        scroll.contentOffset.y = 900
+        viewport.bind(scroll)
+        let cell = UICollectionViewCell(frame: CGRect(x: 0, y: 300, width: 390, height: 1_600))
+        scroll.addSubview(cell)
+        let marker = UIView(frame: cell.bounds)
+        cell.contentView.addSubview(marker)
+        let id = UUID()
+        viewport.bindAnchorView([id], marker)
+        viewport.updateAnchorFrame([id], marker.convert(marker.bounds, to: nil))
+        let style = MessageTextStyle(markdown: .make(role: .assistant, colorScheme: .light))
+        let phrase = "阅读位置 🧑🏽‍💻 和 e\u{301} 的组合"
+        func mount(_ content: String, y: CGFloat) -> MessageTextView {
+            let view = MessageTextView()
+            view.apply(content: .plain(content), style: style)
+            let size = view.measuredSize(width: 350, fillsWidth: true)
+            view.frame = CGRect(origin: CGPoint(x: 20, y: y), size: size)
+            cell.contentView.addSubview(view)
+            return view
+        }
+        let original = mount(phrase, y: 820)
+        let anchor = try XCTUnwrap(viewport.captureVisibleAnchor(preferText: true))
+        original.removeFromSuperview()
+        let repeated = mount(phrase + "\n" + phrase, y: 640)
+        let replacement = mount(phrase, y: 970)
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 900, "同一条回复内有多处匹配时保留消息位置")
+        let ambiguous = try XCTUnwrap(viewport.captureVisibleAnchor(preferText: true))
+        repeated.isHidden = true
+        XCTAssertEqual(viewport.correctedOffset(for: ambiguous), 900, "旧文不唯一，不能跳到唯一剩下的段落")
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1_050)
+        scroll.contentOffset.y = 1_050
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1_050, "原生列表已保位，不再重复补偿")
+        replacement.removeFromSuperview()
+        _ = mount("段落已删除", y: 690)
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1_050, "原句消失后沿用校正过的消息坐标")
     }
 
     func testMediaAnchorTracksParagraphInsideLongRowAndHonorsNativeCorrection() throws {
