@@ -455,7 +455,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         knownOwnership: [CanonicalSessionKey: SubagentOwnershipEvidence] = [:],
         archivedKeys: Set<CanonicalSessionKey> = [],
         newlyCreatedSessions: [AgentSession] = [],
-        budgetExhausted: Bool = false
+        budgetExhausted: Bool = false,
+        localActivityKeys: Set<CanonicalSessionKey> = []
     ) -> WorkspaceMergedProjection {
         let clampedTarget = max(1, targetVisibleCount)
         let configuredStreams = enabledRuntimes.compactMap { streams[$0] }
@@ -628,17 +629,10 @@ struct WorkspaceMergedSessionEngine: Equatable {
             )
         }
 
-        var maxDisplayMsByProvider: [String: Int64] = [:]
-        for entry in rankedByKey.values {
-            guard let ms = entry.sortEvidence.epochMsValue else { continue }
-            let provider = entry.key.runtimeProvider
-            maxDisplayMsByProvider[provider] = max(maxDisplayMsByProvider[provider] ?? Int64.min, ms)
-        }
-
         // 单助手列表直接投影 Store 已加载会话；「全部」在对应运行时尚未完整耗尽（或失败/未加载）时，
         // 必须合并这些已知会话，避免同一会话只在单助手筛选里出现、却在「全部」缺失（#1602）。
         // 一旦某个流权威耗尽（hasLoadedAnyPage 且 !hasMore），默认以远端完整结果为准；
-        // 但本机最近活动投影把它推得比该流最新权威行还新的会话仍保留，避免刚发送的会话从「全部」消失。
+        // 仅当会话仍有未确认的本机最近活动投影时保留，避免把主机已删除、仅缓存时间戳较新的会话重新显示。
         for cached in cachedFallbackSessions {
             let key = CanonicalSessionKey(session: cached, hostScope: hostScope)
             guard activeRuntimeProviders.contains(key.runtimeProvider),
@@ -653,16 +647,15 @@ struct WorkspaceMergedSessionEngine: Equatable {
             )
             // 只在该运行时已有稳定远端结果时补入缓存：刷新加载中、失败或不可用的流保持既有
             // 预览/保留语义，避免等待首屏期间闪现旧缓存或绕过不可用诊断。
+            // 继续翻页时流短暂进入 loading，但此前加载的页仍然可见，应继续保留已展示的缓存会话。
             guard let stream = streamByProvider[key.runtimeProvider],
                   stream.hasLoadedAnyPage,
-                  stream.status == .ready || stream.status == .exhausted else {
+                  stream.status == .ready || stream.status == .exhausted
+                    || (stream.status == .loading && stream.hasMore) else {
                 continue
             }
             if !stream.hasMore {
-                let streamMax = maxDisplayMsByProvider[key.runtimeProvider]
-                let cachedMs = displayEvidence.epochMsValue
-                let isLocallyNewerThanAuthoritative = streamMax != nil && cachedMs != nil && cachedMs! > streamMax!
-                guard isLocallyNewerThanAuthoritative else { continue }
+                guard localActivityKeys.contains(key) else { continue }
             }
             let ownership = SubagentOwnershipEvidence(session: cached)
                 .merged(with: SubagentOwnershipEvidence(session: session))
