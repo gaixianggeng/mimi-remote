@@ -1969,4 +1969,83 @@ extension TurnProgressTests {
             add(sample)
         }
     }
+
+    func testPrepareRelatedSessionSurvivesParentHistoryRefreshWithoutFlickeringToLocalDetails() async throws {
+        let project = makeProject(id: "project-subagent-refresh")
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "completed", source: "codex")
+        var child = makeSession(
+            id: "worker", projectID: project.id, title: "Release delta review",
+            status: "completed", source: "codex"
+        )
+        child.parentThreadID = parent.id
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [parent],
+            sessionHandler: { id, _ in
+                if id == parent.id { return try makeSessionResponse(session: parent, recentOutput: nil) }
+                return try makeSessionResponse(session: child, recentOutput: nil)
+            },
+            messagesResult: []
+        )
+        let store = SessionStore(
+            appStore: app,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(parent)
+
+        // Simulate a subagent populated by asynchronous history item enrichment or an earlier page.
+        var enrichedMember = SessionContextSubagent(
+            id: child.id, parentThreadID: parent.id,
+            status: "completed", agentPath: "/root/release_delta_review"
+        )
+        enrichedMember.isHistory = true
+        enrichedMember.historyPosition = MemberHistoryPosition(page: 0, turn: 2, offset: 1)
+        var enrichedDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [enrichedMember])
+        enrichedDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-enriched", members: [enrichedMember], isHistory: true)
+        ]
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+
+        var selected = enrichedMember
+        selected.displayedTurn = "turn-enriched"
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Refreshing parent first-page history without this member (still awaiting enrichment / on earlier page)
+        // must not wipe ownership or flip usesLocalMemberDetails to true and abort prepareRelatedSession.
+        let opened = await store.prepareRelatedSession(selected, parentSessionID: parent.id)
+        XCTAssertEqual(opened?.id, child.id)
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+
+        // Re-ingesting the same turn from background enrichment keeps ownership stable.
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Connection retirement invalidates live ownership (for live questions) without falsely marking
+        // the viewed turn as a superseded prior run.
+        store.contextStore.clearLiveApprovals(parent: parent.id)
+        XCTAssertFalse(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Only a newer turn taking ownership marks the older displayedTurn as superseded.
+        var newerMember = enrichedMember
+        newerMember.historyPosition = MemberHistoryPosition(page: 0, turn: 5, offset: 0)
+        var newerDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [newerMember])
+        newerDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-newer", members: [newerMember], isHistory: true)
+        ]
+        store.contextStore.upsert(newerDelta, fallbackSessionID: parent.id)
+        XCTAssertTrue(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertTrue(store.usesLocalMemberDetails(selected, parent: parent.id))
+    }
 }

@@ -65,7 +65,7 @@ private struct RelatedSessionContent: View {
 
     private var priorRun: Bool {
         if initial.harnessMember { return false }
-        if !contextStore.ownsDisplayedTurn(initial, parent: parentSessionID) { return true }
+        if contextStore.isDisplayedTurnSuperseded(initial, parent: parentSessionID) { return true }
         guard let before = initial.executionID, let now = current?.executionID else { return false }
         return before != now
     }

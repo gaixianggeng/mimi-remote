@@ -44,6 +44,11 @@ final class SessionContextStore: ObservableObject {
         return turnProgress.owns(member.id, turn: turn, in: scopedSessionID(for: parent))
     }
 
+    func isDisplayedTurnSuperseded(_ member: SessionContextSubagent, parent: SessionID) -> Bool {
+        guard let turn = member.displayedTurn, !member.harnessMember else { return false }
+        return turnProgress.isSuperseded(member.id, turn: turn, in: scopedSessionID(for: parent))
+    }
+
     func memberNames(parent: SessionID) -> [SessionID: String] {
         guard context(for: parent)?.subagents.isEmpty == false else { return [:] }
         return turnProgress.directory(for: scopedSessionID(for: parent)).labels
