@@ -851,17 +851,17 @@ private struct InlineTextBuilder {
     private var attributed = AttributedString("")
     private var plain = ""
     private var hasFormatting = false
-    private var htmlDestinations: [String] = []
+    private var artifactDestinations: [MarkdownInlineText.ArtifactLink] = []
     private var isLinkOrImageLabel = false
 
     mutating func append(_ markup: Markup, intent: InlinePresentationIntent = [], link: URL? = nil) {
         switch markup {
         case let text as Markdown.Text:
-            if !isLinkOrImageLabel, htmlDestinations.count < 5, text.string.contains("/"),
+            if !isLinkOrImageLabel, artifactDestinations.count < 5, text.string.contains("/"),
                text.string.range(of: ".html", options: .caseInsensitive) != nil {
                 let files = ConversationFileReferenceDetector.references(in: text.string)
-                for file in files where htmlDestinations.count < 5 && file.path.lowercased().hasSuffix(".html") {
-                    htmlDestinations.append(URL(fileURLWithPath: file.path).absoluteString)
+                for file in files where artifactDestinations.count < 5 && file.path.lowercased().hasSuffix(".html") {
+                    artifactDestinations.append(.init(destination: URL(fileURLWithPath: file.path).absoluteString, explicit: false))
                 }
             }
             append(text.string, intent: intent, link: link)
@@ -886,9 +886,9 @@ private struct InlineTextBuilder {
             nextIntent.insert(.strikethrough)
             strikethrough.children.forEach { append($0, intent: nextIntent, link: link) }
         case let markdownLink as Link:
-            if let destination = markdownLink.destination, destination.lowercased().hasSuffix(".html"),
-               htmlDestinations.count < 5 {
-                htmlDestinations.append(destination)
+            if let destination = markdownLink.destination, artifactDestinations.count < 5,
+               destination.lowercased().hasSuffix(".html") || destination.lowercased().hasSuffix(A2UIDocument.suffix) {
+                artifactDestinations.append(.init(destination: destination, explicit: true))
             }
             let safeLink = markdownLink.destination.flatMap(URL.init(string:)).flatMap { url in
                 MarkdownLinkPolicy.isAllowed(url) ? url : nil
@@ -927,7 +927,7 @@ private struct InlineTextBuilder {
 
     func build() -> MarkdownInlineText {
         MarkdownInlineText(attributed: attributed, plain: plain, hasFormatting: hasFormatting,
-                           htmlDestinations: htmlDestinations)
+                           artifactDestinations: artifactDestinations)
     }
 
     private mutating func append(_ text: String, intent: InlinePresentationIntent, link: URL?) {

@@ -194,34 +194,45 @@ struct HTMLSliderPanel: View {
     }
 }
 
-private struct HTMLSlider: View {
+struct HTMLSlider: View {
     let control: HTMLPreviewMetadata.Control
     let session: HTMLWebSession
+    var inline = false
     @State private var position: Double?
 
     var body: some View {
         let name = HTMLArtifact.cleanLabel(control.label)
         let value = position ?? control.value
         let formatted = value.formatted(.number.precision(.fractionLength(0...3))) + HTMLArtifact.cleanLabel(control.unit)
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(verbatim: name)
-                Spacer()
-                Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
+        let slider = Slider(value: Binding(get: { value }, set: { position = $0 }),
+                            in: control.min...control.max, step: control.step)
+            .accessibilityLabel(name)
+            .accessibilityValue(formatted)
+            .task(id: position) {
+                guard let position else { return }
+                do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+                await session.update("slider", index: control.id, value: position)
             }
-            Slider(value: Binding(get: { value }, set: { position = $0 }),
-                   in: control.min...control.max, step: control.step)
-                .accessibilityLabel(name)
-                .accessibilityValue(formatted)
-                .task(id: position) {
-                    guard let position else { return }
-                    do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
-                    await session.update("slider", index: control.id, value: position)
+            .onDisappear {
+                guard let position, position != control.value else { return }
+                Task { await session.update("slider", index: control.id, value: position) }
+            }
+        if inline {
+            HStack(spacing: 10) {
+                Text(verbatim: name).lineLimit(1).truncationMode(.tail)
+                slider.frame(minWidth: 84)
+                Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(verbatim: name)
+                    Spacer()
+                    Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
                 }
-                .onDisappear {
-                    guard let position, position != control.value else { return }
-                    Task { await session.update("slider", index: control.id, value: position) }
-                }
+                slider
+            }
         }
     }
 }

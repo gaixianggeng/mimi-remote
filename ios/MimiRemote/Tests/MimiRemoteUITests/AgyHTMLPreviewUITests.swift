@@ -31,13 +31,11 @@ final class AgyHTMLPreviewUITests: XCTestCase {
                                "--debug-seed-store-ui", "-app.language", "zh-Hans"]
         app.launch()
         defer { app.terminate() }
-        let interactive = app.buttons["交互预览"].firstMatch
-        XCTAssertTrue(interactive.waitForExistence(timeout: 12))
-        interactive.tap()
-        XCTAssertTrue(app.staticTexts["页面依赖外部资源或桌面组件，请在电脑上打开。"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["页面依赖外部资源或桌面组件，请在电脑上打开。"].waitForExistence(timeout: 15))
         XCTAssertFalse(app.webViews.firstMatch.exists)
         XCTAssertFalse(app.buttons["conversation.html.quote"].exists)
-        app.buttons["conversation.agyHTML.close"].tap()
+        XCTAssertTrue(app.buttons["conversation.html.inline.retry"].exists)
+        XCTAssertFalse(app.buttons["conversation.agyHTML.close"].exists)
         let composer = app.descendants(matching: .any)["composer.textInput"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         XCTAssertEqual(composer.value as? String, "保留原草稿")
@@ -50,22 +48,24 @@ final class AgyHTMLPreviewUITests: XCTestCase {
                                "--debug-seed-store-ui", "-app.language", "zh-Hans", "-appearance.theme.mode", "light"]
         app.launch()
         defer { app.terminate() }
-        XCTAssertTrue(app.buttons["预览 timer.html"].firstMatch.waitForExistence(timeout: 12))
-        XCTAssertFalse(app.webViews.firstMatch.exists)
+        let web = app.webViews["conversation.html.inline.web"].firstMatch
+        XCTAssertTrue(web.descendants(matching: .any)["方案 B"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["预览 timer.html"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["conversation.agyHTML.close"].exists)
         retainScreenshot(app, as: "20-claude-file")
-        let interactive = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "交互预览")).firstMatch
-        XCTAssertTrue(interactive.waitForExistence(timeout: 5))
-        interactive.tap()
-        let web = app.webViews["conversation.agyHTML.web"].firstMatch
-        XCTAssertTrue(web.descendants(matching: .any)["方案 B"].firstMatch.waitForExistence(timeout: 10))
         web.descendants(matching: .any)["方案 B"].firstMatch.tap()
         web.descendants(matching: .any)["15 分钟"].firstMatch.tap()
         XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 3))
         retainScreenshot(app, as: "21-claude-preview")
-        app.buttons["conversation.html.quote"].tap()
+        app.buttons["conversation.html.inline.expand"].tap()
+        let large = app.webViews["conversation.agyHTML.web"].firstMatch
+        XCTAssertTrue(large.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["conversation.agyHTML.close"].tap()
+        XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 6))
+        app.buttons["conversation.html.inline.quote"].tap()
         XCTAssertTrue(app.buttons["conversation.html.append"].waitForExistence(timeout: 6))
         app.buttons["conversation.html.append"].tap()
-        XCTAssertTrue(web.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["composer.attachment.remove"].waitForExistence(timeout: 4))
         let composer = app.descendants(matching: .any)["composer.textInput"].firstMatch
         XCTAssertTrue((composer.value as? String)?.contains("timer.html") == true)
@@ -79,13 +79,38 @@ final class AgyHTMLPreviewUITests: XCTestCase {
                                "--debug-seed-store-ui", "-app.language", "zh-Hans", "-appearance.theme.mode", "light"]
         app.launch()
         defer { app.terminate() }
-        let card = app.buttons["预览 Codex 交互预览"].firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 15))
-        XCTAssertFalse(app.webViews.firstMatch.exists)
+        let card = app.buttons["conversation.html.inline.expand"].firstMatch
+        let inline = app.webViews["conversation.html.inline.web"].firstMatch
+        XCTAssertTrue(inline.staticTexts["25:00"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["conversation.agyHTML.close"].exists)
+        let timerHeight = inline.frame.height
         retainScreenshot(app, as: "30-codex-inline")
+        app.buttons["conversation.html.inline.next"].tap()
+        XCTAssertTrue(inline.staticTexts["起身走走"].firstMatch.waitForExistence(timeout: 4))
+        let fitsReminder = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            inline.exists && inline.frame.height > 60 && inline.frame.height < timerHeight - 90
+        }, object: inline)
+        XCTAssertEqual(XCTWaiter.wait(for: [fitsReminder], timeout: 5), .completed)
+        retainScreenshot(app, as: "38-codex-rest")
+        app.buttons["conversation.html.inline.previous"].tap()
+        inline.descendants(matching: .any)["方案 B"].firstMatch.tap()
+        inline.descendants(matching: .any)["15 分钟"].firstMatch.tap()
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 5))
+        let adjustInline = app.buttons["conversation.html.inline.adjust"].firstMatch
+        let beforeAdjust = inline.frame
+        adjustInline.tap()
+        let inlineSlider = app.sliders["数字字号"].firstMatch
+        XCTAssertTrue(inlineSlider.waitForExistence(timeout: 5))
+        XCTAssertEqual(inline.frame.minY, beforeAdjust.minY, accuracy: 4)
+        inlineSlider.adjust(toNormalizedSliderPosition: 0.6)
+        let inlineValue = try XCTUnwrap(inlineSlider.value as? String)
+        XCTAssertNotEqual(inlineValue, "42px")
+        retainScreenshot(app, as: "37-codex-parameters")
+        adjustInline.tap()
         card.tap()
         let web = app.webViews["conversation.agyHTML.web"].firstMatch
-        XCTAssertTrue(web.descendants(matching: .any)["方案 B"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 8))
         let adjust = app.buttons["conversation.html.adjust"].firstMatch
         XCTAssertTrue(adjust.waitForExistence(timeout: 3))
         app.buttons["conversation.html.next"].tap()
@@ -99,6 +124,7 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         adjust.tap()
         let slider = app.sliders["数字字号"].firstMatch
         XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        XCTAssertEqual(slider.value as? String, inlineValue)
         slider.adjust(toNormalizedSliderPosition: 0.25)
         let adjusted = try XCTUnwrap(slider.value as? String)
         XCTAssertNotEqual(adjusted, "42px")
@@ -112,10 +138,15 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         XCTAssertTrue(slider.waitForNonExistence(timeout: 4))
         app.buttons["conversation.agyHTML.close"].tap()
         XCTAssertTrue(web.waitForNonExistence(timeout: 7))
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["conversation.html.inline.more"].tap()
+        app.buttons["conversation.html.inline.collapse"].tap()
         let last = app.buttons["上次查看"].firstMatch
         XCTAssertTrue(last.waitForExistence(timeout: 4))
         retainScreenshot(app, as: "32-codex-last-view")
         last.tap()
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 10))
+        card.tap()
         XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 10))
         retainScreenshot(app, as: "33-codex-restored")
         app.buttons["conversation.html.annotate"].tap()
@@ -156,9 +187,9 @@ final class AgyHTMLPreviewUITests: XCTestCase {
             device.orientation = original.isLandscape ? original : .portrait
             app.terminate()
         }
-        let card = app.buttons["预览 Codex 交互预览"].firstMatch
+        let card = app.buttons["conversation.html.inline.expand"].firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 15))
-        XCTAssertFalse(app.webViews.firstMatch.exists)
+        XCTAssertTrue(app.webViews["conversation.html.inline.web"].firstMatch.exists)
         card.tap()
         let web = app.webViews["conversation.agyHTML.web"].firstMatch
         let b = web.descendants(matching: .any)["方案 B"].firstMatch
@@ -180,12 +211,12 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         }
         close.tap()
         XCTAssertTrue(web.waitForNonExistence(timeout: 8))
-        let thumbnail = app.buttons["上次查看"].firstMatch
+        let thumbnail = app.buttons["conversation.html.inline.expand"].firstMatch
         XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
         let upper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.26))
         let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         func isVisible() -> Bool { thumbnail.exists && thumbnail.isHittable }
-        // One flick can leave the edge of the thumbnail visible on larger screens.
+        // One flick can leave the edge of the preview visible on larger screens.
         for _ in 0..<4 where isVisible() { upper.press(forDuration: 0.05, thenDragTo: lower) }
         retainScreenshot(app, as: "43-earlier-rows")
         XCTAssertFalse(isVisible())
@@ -200,6 +231,8 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         retainScreenshot(app, as: "44-return-to-row")
         XCTAssertTrue(isVisible())
         XCTAssertFalse(web.exists)
+        let inline = app.webViews["conversation.html.inline.web"].firstMatch
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 3))
         thumbnail.tap()
         XCTAssertTrue(selection.waitForExistence(timeout: 10))
         close.tap()
@@ -214,19 +247,20 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
         let composer = app.descendants(matching: .any)["composer.textInput"].firstMatch
-        let card = app.buttons["预览 preview.html"].firstMatch
+        let card = app.buttons["conversation.html.inline.expand"].firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 15))
         XCTAssertTrue((composer.value as? String)?.contains("保留原草稿") == true)
-        XCTAssertFalse(app.webViews.firstMatch.exists)
-        retainScreenshot(app, as: "10-inline-entry")
-        card.tap()
+        let inline = app.webViews["conversation.html.inline.web"].firstMatch
         let preview = app.webViews["conversation.agyHTML.web"].firstMatch
-        XCTAssertTrue(preview.buttons["Switch to B"].waitForExistence(timeout: 12))
-        preview.buttons["Switch to B"].tap()
-        XCTAssertTrue(preview.staticTexts["Plan B visible"].waitForExistence(timeout: 4))
-        let annotate = app.buttons["conversation.html.annotate"].firstMatch
-        XCTAssertTrue(annotate.waitForExistence(timeout: 5))
+        XCTAssertTrue(inline.buttons["Switch to B"].waitForExistence(timeout: 12))
+        retainScreenshot(app, as: "10-inline-entry")
+        inline.buttons["Switch to B"].tap()
+        XCTAssertTrue(inline.staticTexts["Plan B visible"].waitForExistence(timeout: 4))
         retainScreenshot(app, as: "11-preview")
+        XCTAssertFalse(preview.exists)
+        app.buttons["conversation.html.inline.more"].tap()
+        let annotate = app.buttons["conversation.html.inline.annotate"].firstMatch
+        XCTAssertTrue(annotate.waitForExistence(timeout: 5))
         annotate.tap()
         let done = app.buttons["annotation.done"].firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 8))
@@ -238,16 +272,22 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         XCTAssertTrue(append.waitForExistence(timeout: 8))
         retainScreenshot(app, as: "13-review")
         append.tap()
-        XCTAssertTrue(preview.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(append.waitForNonExistence(timeout: 8))
+        XCTAssertFalse(preview.exists)
         let remove = app.buttons["composer.attachment.remove"]
         XCTAssertTrue(remove.waitForExistence(timeout: 6))
         XCTAssertEqual(app.buttons.matching(identifier: "composer.attachment.remove").count, 1)
         let draft = try XCTUnwrap(composer.value as? String)
         XCTAssertTrue(draft.contains("保留原草稿") && draft.contains("preview.html"))
+        XCTAssertTrue(inline.staticTexts["Plan B visible"].firstMatch.waitForExistence(timeout: 6))
+        app.buttons["conversation.html.inline.more"].tap()
+        app.buttons["conversation.html.inline.collapse"].tap()
         let lastView = app.buttons["上次查看"].firstMatch
         XCTAssertTrue(lastView.waitForExistence(timeout: 4))
         XCTAssertLessThanOrEqual(lastView.frame.height, UIDevice.current.userInterfaceIdiom == .phone ? 261 : 165)
         retainScreenshot(app, as: "14-draft")
+        lastView.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
         card.tap()
         let quote = app.buttons["conversation.html.quote"]
         XCTAssertTrue(quote.waitForExistence(timeout: 10))
@@ -267,7 +307,7 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let card = app.buttons["预览 preview.html"].firstMatch
+        let card = app.buttons["conversation.html.inline.expand"].firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         let visibleText = app.textViews.allElementsBoundByIndex.flatMap { [$0.label, $0.value as? String ?? ""] }
         XCTAssertTrue(visibleText.contains { $0.contains("下面可以直接切换方案对比") })
@@ -291,7 +331,7 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         retainScreenshot(app, as: "03-plan-b-after-tap")
 
         app.buttons["conversation.agyHTML.close"].tap()
-        XCTAssertTrue(card.isHittable)
+        XCTAssertTrue(card.waitForExistence(timeout: 6) && card.isHittable)
         app.buttons["预览 ordinary.html"].tap()
         let quickLook = app.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
         XCTAssertTrue(quickLook.waitForExistence(timeout: 6))
@@ -308,11 +348,9 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         ]
         app.launch()
         defer { app.terminate() }
-        let card = app.buttons["预览 preview.html"].firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 10))
-        card.tap()
-        let preview = app.webViews["conversation.agyHTML.web"].firstMatch
-        XCTAssertTrue(preview.staticTexts["Theme: dark"].firstMatch.waitForExistence(timeout: 10))
+        let preview = app.webViews["conversation.html.inline.web"].firstMatch
+        XCTAssertTrue(preview.staticTexts["Theme: dark"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["conversation.agyHTML.close"].exists)
         preview.buttons["Switch to B"].firstMatch.tap()
         XCTAssertTrue(preview.staticTexts["Plan B visible"].firstMatch.waitForExistence(timeout: 4))
         retainScreenshot(app, as: "04-dark-artifact")
@@ -328,13 +366,16 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         app.launch()
         defer { app.terminate() }
 
-        let card = app.buttons["预览 preview.html"].firstMatch
+        let card = app.buttons["conversation.html.inline.expand"].firstMatch
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         card.tap()
         let preview = app.webViews["conversation.agyHTML.web"].firstMatch
         let close = app.buttons["conversation.agyHTML.close"]
         let probe = preview.textFields["Preview zoom"].firstMatch
         let initial = try XCTUnwrap(waitForZoom(probe) { abs($0 - 1) < 0.05 }, "初次打开应显示实际网页缩放")
+        let switchPlan = preview.buttons["Switch to B"].firstMatch
+        let originalWidth = switchPlan.frame.width
+        XCTAssertGreaterThan(originalWidth, 0)
         retainScreenshot(app, as: "01-zoom-default")
         XCTAssertTrue(close.isHittable)
         let initialCloseFrame = close.frame
@@ -357,19 +398,24 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         close.tap()
 
         XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(card.isHittable)
+        XCTAssertTrue(card.waitForExistence(timeout: 6) && card.isHittable)
+        let inlineProbe = app.webViews["conversation.html.inline.web"].textFields["Preview zoom"].firstMatch
+        XCTAssertNotNil(waitForZoom(inlineProbe) { abs($0 - initial) < 0.05 })
         retainScreenshot(app, as: "04-returned-to-same-conversation")
         card.tap()
         XCTAssertNotNil(waitForZoom(probe) { abs($0 - initial) < 0.05 })
         XCTAssertTrue(close.isHittable)
-        let switchPlan = preview.buttons["Switch to B"].firstMatch
         XCTAssertTrue(switchPlan.waitForExistence(timeout: 5))
         switchPlan.tap()
         XCTAssertTrue(preview.staticTexts["Plan B visible"].firstMatch.waitForExistence(timeout: 5))
         retainScreenshot(app, as: "05-reopened-and-switched")
+        XCTAssertEqual(switchPlan.frame.width, originalWidth, accuracy: 2)
+        XCTAssertNotNil(pinch(preview, probe: probe, scale: 2.5, velocity: 1) { $0 > initial + 0.15 })
         close.tap()
         XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(card.isHittable)
+        XCTAssertTrue(card.waitForExistence(timeout: 6) && card.isHittable)
+        XCTAssertNotNil(waitForZoom(inlineProbe) { abs($0 - initial) < 0.05 })
+        XCTAssertTrue(app.webViews["conversation.html.inline.web"].staticTexts["Plan B visible"].exists)
     }
 
     private func pinch(

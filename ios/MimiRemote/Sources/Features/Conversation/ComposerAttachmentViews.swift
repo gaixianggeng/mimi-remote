@@ -478,6 +478,7 @@ struct AddContentPanel: View {
     let showsAttachmentActions: Bool
     let showsSkillActions: Bool
     let showsCameraAction: Bool
+    var showsInteractivePrompt = false
     var usesFloatingGlass: Bool = false
     let selectedSkillPaths: Set<String>
     let onPickFile: () -> Void
@@ -720,6 +721,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -795,6 +797,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -1081,38 +1084,46 @@ struct AddContentPanel: View {
     private func shortcutList(tokens: ThemeTokens) -> some View {
         ScrollView {
             LazyVStack(spacing: 7) {
-                ForEach(Self.shortcuts, id: \.self) { shortcut in
-                    Button {
-                        onShortcut(shortcut)
-                    } label: {
-                        HStack(spacing: 11) {
-                            Image(systemName: "bolt.fill")
-                                .font(themeStore.uiFont(.callout, weight: .semibold))
-                                .foregroundStyle(tokens.accent)
-                                .frame(width: 36, height: 36)
-                                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            Text(shortcut)
-                                .font(themeStore.uiFont(.callout, weight: .medium))
-                                .foregroundStyle(tokens.primaryText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .multilineTextAlignment(.leading)
-                            Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(tokens.accent)
-                        }
-                        .padding(10)
-                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                if showsInteractivePrompt {
+                    shortcutRow(L10n.text("ui.a2ui_shortcut"), icon: "slider.horizontal.3", tokens: tokens) {
+                        onShortcut(A2UIPrompt.text)
                     }
-                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityIdentifier("composer.controls.prompt")
+                }
+                ForEach(Self.shortcuts, id: \.self) { shortcut in
+                    shortcutRow(shortcut, icon: "bolt.fill", tokens: tokens) { onShortcut(shortcut) }
                 }
             }
         }
         .frame(maxHeight: 330)
         .scrollIndicators(.hidden)
+    }
+
+    private func shortcutRow(_ shortcut: String, icon: String, tokens: ThemeTokens, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(themeStore.uiFont(.callout, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 36, height: 36)
+                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Text(shortcut)
+                    .font(themeStore.uiFont(.callout, weight: .medium))
+                    .foregroundStyle(tokens.primaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .multilineTextAlignment(.leading)
+                Image(systemName: "plus.circle.fill")
+                    .foregroundStyle(tokens.accent)
+            }
+            .padding(10)
+            .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
     }
 
     private func searchField(placeholder: String, tokens: ThemeTokens) -> some View {

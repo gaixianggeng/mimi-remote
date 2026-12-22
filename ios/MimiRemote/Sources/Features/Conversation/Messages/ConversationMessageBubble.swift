@@ -208,13 +208,15 @@ struct ConversationMessageContent: View {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
             let files = fileReferences(in: presentationContent, renderedBlocks: plan.blocks)
             let htmlEnabled = allowsHTML && (presentationContent.contains("<mimi-visualization ")
-                || presentationContent.range(of: ".html", options: .caseInsensitive) != nil)
+                || presentationContent.range(of: ".html", options: .caseInsensitive) != nil
+                || presentationContent.range(of: A2UIDocument.suffix, options: .caseInsensitive) != nil)
             let artifacts = HTMLArtifactPresentation(
                 blocks: plan.blocks,
                 references: htmlEnabled ? files : [],
                 codexItem: htmlEnabled ? codexItem : nil,
                 workspace: htmlEnabled ? htmlContext?.workspace : nil,
-                acceptsEmbeds: htmlProvider == .agy
+                acceptsEmbeds: htmlProvider == .agy,
+                allowsVisualization: htmlContext?.scope.allowsVisualization == true
             )
             let references = files.filter { !artifacts.paths.contains($0.path) }
             let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
@@ -222,6 +224,7 @@ struct ConversationMessageContent: View {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
                     artifacts: artifacts.insertions,
+                    preferredHTML: artifacts.preferredHTML,
                     isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                 )
             } else {
@@ -230,6 +233,7 @@ struct ConversationMessageContent: View {
                         markdownContent(
                             blocks: artifacts.blocks, style: style, context: context,
                             artifacts: artifacts.insertions,
+                            preferredHTML: artifacts.preferredHTML,
                             isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                         )
                     }
@@ -340,6 +344,7 @@ struct ConversationMessageContent: View {
     private func markdownContent(
         blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
         artifacts: [Int: [HTMLArtifact]] = [:],
+        preferredHTML: HTMLArtifact? = nil,
         isProvisionalPlainStreaming: Bool = false
     ) -> some View {
         let chunks = Self.markdownContentChunks(for: blocks, artifacts: artifacts)
@@ -354,7 +359,7 @@ struct ConversationMessageContent: View {
                 ForEach(chunks) { chunk in
                     switch chunk {
                     case .artifact(let artifact, let index):
-                        artifactCard(artifact, ordinal: index)
+                        artifactCard(artifact, ordinal: index, preferred: artifact == preferredHTML)
                     case .standard(let startIndex, let runBlocks):
                         MessageMarkdownBody(
                             blocks: runBlocks,
@@ -693,16 +698,18 @@ struct ConversationMessageContent: View {
     private var htmlMessageID: String { message.stableID ?? message.id.uuidString }
 
     @ViewBuilder
-    private func artifactCard(_ artifact: HTMLArtifact, ordinal: Int) -> some View {
+    private func artifactCard(_ artifact: HTMLArtifact, ordinal: Int, preferred: Bool) -> some View {
         let key = HTMLPreviewKey(messageID: htmlMessageID, artifact: artifact, ordinal: ordinal)
-        if case .file(let reference, false) = artifact {
-            HTMLPreviewCard(key: key) { Task { await preview(reference) } }
+        if case .controls = artifact {
+            A2UIInlineCard(key: key)
+        } else if case .file(let reference, false) = artifact {
+            HTMLInlineCard(key: key, preferred: preferred) { Task { await preview(reference) } }
                 .disabled(previewingPath != nil)
             if let previewError {
                 Text(previewError).foregroundStyle(.red).font(.caption)
             }
         } else {
-            HTMLPreviewCard(key: key)
+            HTMLInlineCard(key: key, preferred: preferred)
         }
     }
 

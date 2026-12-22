@@ -282,6 +282,41 @@ final class HTMLArtifactTests: XCTestCase {
         XCTAssertEqual(session.failure, .rendering)
     }
 
+    func testInlineSizeReaderIsIsolatedAndStopsAfterDetachingThePage() async throws {
+        let view = try await loadPreview("<style>body { margin: 0; height: 112px }</style><button>Ready</button>")
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertTrue(session.ready)
+        let stopped = expectation(description: "Pending resize read released")
+        let reader = Task { @MainActor in
+            await session.followInlineSize()
+            stopped.fulfill()
+        }
+        defer { reader.cancel() }
+        func observing() async throws -> Bool {
+            let result = try await view.callAsyncJavaScript(
+                "return !!window.__mimiSize", arguments: [:], in: nil, contentWorld: .defaultClient
+            )
+            return result as? Bool == true
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            if try await observing() { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let started = try await observing()
+        XCTAssertTrue(started)
+        XCTAssertEqual(session.inlineHeight, 112, accuracy: 1)
+        let exposed = try await view.evaluateJavaScript("!!window.__mimiSize") as? Bool
+        XCTAssertEqual(exposed, false)
+        session.webView = nil
+        reader.cancel()
+        await fulfillment(of: [stopped], timeout: 4)
+        let stillReading = try await observing()
+        XCTAssertFalse(stillReading)
+    }
+
     private func makeWebView(previous: HTMLLastView? = nil) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()

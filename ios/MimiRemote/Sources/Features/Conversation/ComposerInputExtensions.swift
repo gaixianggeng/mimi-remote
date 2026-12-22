@@ -616,6 +616,9 @@ extension ComposerView {
                     systemImage: "plus",
                     accessibilityLabel: L10n.text("ui.add_content")
                 )
+                // 让整个按钮标签接收点击。只固定外面的浮窗锚点时，iPad 的触摸可能落到后面的列表。
+                .frame(width: 44, height: 44)
+                .contentShape(.interaction, Rectangle())
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.add_content"))
@@ -645,6 +648,7 @@ extension ComposerView {
                     for: composerRuntimeProvider
                 ),
                 showsCameraAction: showsCameraAttachmentAction,
+                showsInteractivePrompt: RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
                 selectedSkillPaths: selectedSkillPaths,
                 onPickFile: {

@@ -293,6 +293,8 @@ struct ConversationTimelineView: View {
                 // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
                 // systemMinimumRowContentHeight）。
                 .environment(\.defaultMinListRowHeight, 0)
+                .environment(\.automaticPreviewMessageID, explicitSessionID == nil && isDetailActive && isTimelineReadable
+                    ? ConversationPreviewTarget.latestReply(in: timelineItems) : nil)
                 // 支持该语义的系统会在 List 首次提交前计算底部 offset；其余系统由下方
                 // 的稳定遮罩兜住首次布局，不能让尚未贴底的正文成为可读画面。
                 .defaultScrollAnchor(.bottom, for: .initialOffset)

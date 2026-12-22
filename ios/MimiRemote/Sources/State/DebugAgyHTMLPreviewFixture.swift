@@ -1,4 +1,5 @@
 #if DEBUG
+import os
 import SwiftUI
 
 @MainActor
@@ -39,6 +40,8 @@ struct DebugAgyHTMLPreviewFixture: View {
         }
         let text: String
         switch provider {
+        case _ where args.contains("--debug-inline-controls"):
+            text = L10n.text("ui.a2ui_debug_intro") + "\n\n" + L10n.text("ui.a2ui_debug_summary")
         case "codex": text = DebugHTMLHistoryTransport.text
         case "claude": text = L10n.text("ui.debug_html_claude")
         default: text = """
@@ -96,6 +99,8 @@ struct DebugAgyHTMLPreviewFixture: View {
 
     var body: some View {
         ConversationView()
+            // This isolated fixture has no navigation bar above the timeline.
+            .clipped()
             .preferredColorScheme(themeStore.preferredColorScheme)
             .environment(\.conversationDetailedTranscript, .constant(ProcessInfo.processInfo.arguments.contains("--debug-html-failed-command")))
             .environmentObject(store)
@@ -117,6 +122,44 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
     static let path = "/tmp/agy-preview-fixture/preview.html"
     static let ordinaryPath = "/tmp/agy-preview-fixture/ordinary.html"
     static let timerPath = "/tmp/agy-preview-fixture/timer.html"
+    static let controlsPath = "/tmp/agy-preview-fixture/focus.a2ui.jsonl"
+    private static let readCount = OSAllocatedUnfairLock(initialState: 0)
+
+    private static func document(at path: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        let revision = readCount.withLock { count in count += 1; return count }
+        switch path {
+        case Self.path: return Self.html
+        case controlsPath:
+            if args.contains("--debug-controls-invalid") { return "{}" }
+            let updated = revision > 1
+            var nodes: [[String: Any]] = [
+                ["id": "root", "component": "Column", "children": ["plans", "plan", "duration"]],
+                ["id": "plans", "component": "Row", "children": ["aCaption", "bCaption"]],
+                ["id": "aCaption", "component": "Text", "text": L10n.text("ui.a2ui_debug_a")],
+                ["id": "bCaption", "component": "Text", "text": L10n.text(updated ? "ui.a2ui_debug_b_updated" : "ui.a2ui_debug_b")]
+            ]
+            if revision > 2 {
+                nodes.append(["id": "duration", "component": "Slider", "label": L10n.text("ui.a2ui_example_time"),
+                              "min": 5, "max": 60, "steps": 11, "value": 30])
+            }
+            let update: [String: Any] = [
+                "version": "1.0", "updateComponents": ["surfaceId": "focus", "components": nodes] as [String: Any]
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: update, options: [.sortedKeys])
+            return A2UIPrompt.example + "\n" + String(decoding: data, as: UTF8.self)
+        case timerPath:
+            if args.contains("--debug-html-missing-module") { return #"<script src="./missing-module.js"></script>"# }
+            if args.contains("--debug-html-revision"), revision > 1 {
+                return DebugHTMLPreviewSample.timer
+                    .replacingOccurrences(of: "minutes: 25", with: "minutes: 15")
+                    .replacingOccurrences(of: "#214c45", with: "#29304c")
+            }
+            return DebugHTMLPreviewSample.timer
+        default: return "<h1>Ordinary file preview</h1>"
+        }
+    }
+
     private static var html: String {
         let script = ProcessInfo.processInfo.arguments.contains("--debug-agy-html-inline-only") ? "" : """
         <script src="\(AgyHTMLPreviewSource.scriptURL.absoluteString)"></script>
@@ -226,20 +269,14 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
             return
         }
         guard url.path == "/api/files/read", let path = input?["path"],
-              [Self.path, Self.ordinaryPath, Self.timerPath].contains(path) else {
+              [Self.path, Self.ordinaryPath, Self.timerPath, Self.controlsPath].contains(path) else {
             client?.urlProtocol(self, didFailWithError: URLError(.noPermissionsToReadFile))
             return
         }
-        let html = switch path {
-        case Self.path: Self.html
-        case Self.timerPath:
-            ProcessInfo.processInfo.arguments.contains("--debug-html-missing-module")
-                ? #"<script src="./missing-module.js"></script>"# : DebugHTMLPreviewSample.timer
-        default: "<h1>Ordinary file preview</h1>"
-        }
-        let content = Data(html.utf8)
+        let content = Data(Self.document(at: path).utf8)
         let data = try! JSONEncoder().encode(FileReadResponse(
-            path: path, name: URL(fileURLWithPath: path).lastPathComponent, contentType: "text/html",
+            path: path, name: URL(fileURLWithPath: path).lastPathComponent,
+            contentType: path == Self.controlsPath ? "application/jsonl" : "text/html",
             size: Int64(content.count), contentBase64: content.base64EncodedString()
         ))
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,

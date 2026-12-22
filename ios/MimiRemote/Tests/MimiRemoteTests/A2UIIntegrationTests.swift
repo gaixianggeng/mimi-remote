@@ -1,0 +1,247 @@
+import XCTest
+import UIKit
+@testable import MimiRemote
+
+@MainActor
+final class A2UIIntegrationTests: XCTestCase {
+    private let file = ConversationFileReference(path: "/project/plan.a2ui.jsonl", name: "plan.a2ui.jsonl")
+
+    private var key: HTMLPreviewKey {
+        HTMLPreviewKey(messageID: "message", artifact: .controls(file), ordinal: 0)
+    }
+
+    private func response(_ content: String = A2UIPrompt.example) -> FileReadResponse {
+        let data = Data(content.utf8)
+        return .init(path: file.path, name: file.name, contentType: "application/jsonl",
+                     size: Int64(data.count), contentBase64: data.base64EncodedString())
+    }
+
+    private func fixture(
+        _ provider: String = "codex", writable: Bool = true, content: String = A2UIPrompt.example
+    ) -> (SessionStore, MockSessionStoreClient) {
+        let client = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [file.path: .success(response(content))])
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { client })
+        let date = Date(timeIntervalSince1970: 1)
+        let session = AgentSession(id: "thread", projectID: "project", project: "Demo", dir: "/project", title: "Panel",
+                                   status: "history", source: provider, runtimeProvider: provider, resumeID: "thread",
+                                   createdAt: date, updatedAt: date, canAcceptDirectInput: writable)
+        store.sessions = [session]
+        store.selectedProjectID = "project"
+        store.selectedSessionID = session.id
+        return (store, client)
+    }
+
+    private func open(
+        _ key: HTMLPreviewKey, in cache: ConversationA2UIPanels, store: SessionStore
+    ) async throws -> A2UIPanel {
+        let scope = store.htmlPreviewScope
+        cache.open(key, in: scope, store: store)
+        let panel = try XCTUnwrap(cache.panel(for: key, in: scope))
+        let deadline = Date().addingTimeInterval(3)
+        while panel.loading && Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(panel.loading)
+        return panel
+    }
+
+    func testVerifiedProjectFilesCannotBecomeHTMLOrReadAcrossAConnectionChange() async throws {
+        let (store, client) = fixture()
+        let context = store.htmlPreviewScope
+        let request = HTMLPreviewRequest(key: key, scope: context)
+        let previews = ConversationHTMLPreviews()
+        previews.open(key, in: context)
+        XCTAssertNil(previews.presented)
+        do { _ = try await store.readHTML(request); XCTFail() } catch {}
+        XCTAssertTrue(client.requestedFileReadPaths.isEmpty)
+        XCTAssertTrue(context.permits(key.artifact))
+        XCTAssertFalse(context.permits(.controls(.init(path: "/other/plan.a2ui.jsonl", name: file.name))))
+        XCTAssertFalse(fixture("deepseek").0.htmlPreviewScope.permits(key.artifact))
+        XCTAssertThrowsError(try A2UIDocument.read(response(), expectedPath: "/other/plan.a2ui.jsonl"))
+        XCTAssertThrowsError(try A2UIDocument.read(response(String(repeating: "a", count: 131_073)), expectedPath: file.path))
+        let invalid = FileReadResponse(path: file.path, name: file.name, contentType: "", size: 5, contentBase64: "YQ==")
+        XCTAssertThrowsError(try A2UIDocument.read(invalid, expectedPath: file.path))
+        store.webSocketConnectionGeneration += 1
+        do { _ = try await store.readA2UI(request); XCTFail() } catch {}
+        XCTAssertTrue(client.requestedFileReadPaths.isEmpty)
+    }
+
+    func testOnlyLatestCompletedReplyCanStartAPreview() {
+        let reply = ConversationMessage(stableID: "reply", role: .assistant, content: "Ready", sendStatus: .confirmed)
+        let earlier = ConversationMessage(role: .assistant, content: "Earlier", sendStatus: .confirmed)
+        let user = ConversationMessage(role: .user, content: "Please edit")
+        let writing = ConversationMessage(role: .assistant, content: "New", sendStatus: .sending)
+        let rows: [ConversationTimelineItem] = [.message(earlier), .message(reply)]
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: rows), "reply")
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: rows + [.message(user)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: rows + [.message(writing)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: []))
+    }
+
+    func testAutomaticCardsRespectCollapseSingleLivePageAndSessionBoundaries() async throws {
+        let (store, client) = fixture("claude")
+        let scope = store.htmlPreviewScope
+        let previews = ConversationHTMLPreviews()
+        let controls = previews.controls
+        controls.openAutomatically(key, in: scope, store: store)
+        let panel = try XCTUnwrap(controls.panel(for: key, in: scope))
+        panel.isExpanded = false
+        controls.openAutomatically(key, in: scope, store: store)
+        XCTAssertFalse(panel.isExpanded)
+        func page(_ path: String) -> HTMLPreviewKey {
+            let file = ConversationFileReference(path: path, name: "index.html")
+            return HTMLPreviewKey(messageID: "reply", artifact: .file(file, embedded: false), ordinal: 0)
+        }
+        let outside = page("/other/index.html")
+        previews.activate(outside, in: scope, automatic: true)
+        XCTAssertNil(previews.player)
+        do { _ = try await store.readHTML(.init(key: outside, scope: scope), automatic: true); XCTFail() } catch {}
+        XCTAssertFalse(client.requestedFileReadPaths.contains("/other/index.html"))
+        let one = page("/project/one/index.html"), two = page("/project/two/index.html")
+        previews.activate(one, in: scope, automatic: true)
+        let original = try XCTUnwrap(previews.player)
+        XCTAssertNil(previews.presented)
+        previews.activate(two, in: scope, automatic: true)
+        XCTAssertTrue(previews.player === original)
+        previews.open(one, in: scope)
+        XCTAssertEqual(previews.presented?.id, original.request.id)
+        previews.presented = nil
+        XCTAssertTrue(previews.player === original)
+        previews.collapse(original)
+        previews.activate(one, in: scope, automatic: true)
+        XCTAssertNil(previews.player)
+        let earlier = HTMLPreviewKey(messageID: "older", artifact: two.artifact, ordinal: 0)
+        previews.activate(earlier, in: scope, automatic: false)
+        previews.activate(one, in: scope, automatic: true)
+        XCTAssertEqual(previews.player?.request.key, earlier)
+        previews.activate(two, in: scope, automatic: false)
+        XCTAssertEqual(previews.player?.request.key, two)
+        previews.releaseThumbnails()
+        XCTAssertNil(previews.player)
+        XCTAssertNil(controls.panel(for: key, in: scope))
+        store.webSocketConnectionGeneration += 1
+        XCTAssertFalse(store.canDisplayHTML(original.request))
+    }
+
+    func testOnlyReviewedSnapshotCanCommitOnceToAnUnchangedDestination() async throws {
+        for provider in ["codex", "claude", "agy"] {
+            let (store, client) = fixture(provider)
+            let cache = ConversationHTMLPreviews()
+            let panels = cache.controls
+            let scope = ComposerDraftScopeKey.session("thread")
+            let draft = ComposerDraftSnapshot(text: "keep", attachments: [.image(url: "image", detail: .auto)],
+                                              voiceDraftNeedsReview: false)
+            store.saveComposerDraft(draft, for: scope)
+            XCTAssertNil(panels.panel(for: key, in: store.htmlPreviewScope))
+            XCTAssertTrue(client.requestedFileReadPaths.isEmpty)
+            let panel = try await open(key, in: panels, store: store)
+            let initial = try XCTUnwrap(panel.form)
+            let destination = try XCTUnwrap(store.quoteDestination(for: panel.request.selection))
+            let stale = A2UIReview(panel: panel, snapshot: initial, destination: destination)
+            panel.form?.set(.number(15), for: initial.surface.fields[1])
+            XCTAssertThrowsError(try stale.append(asJSON: false, comment: "", panels: panels, to: store))
+            XCTAssertEqual(store.composerDraft(for: scope), draft)
+            let current = try XCTUnwrap(panel.form)
+            let review = A2UIReview(panel: panel, snapshot: current, destination: destination)
+            for _ in 0..<2 { try review.append(asJSON: true, comment: "note", panels: panels, to: store) }
+            let result = store.composerDraft(for: scope)
+            XCTAssertEqual(result.text, "keep\n\n" + (current.summary(asJSON: true) ?? "") + "\nnote")
+            XCTAssertEqual(result.attachments, draft.attachments)
+            XCTAssertEqual(client.requestedFileReadPaths, [file.path])
+            let pending = A2UIReview(panel: panel, snapshot: current, destination: destination)
+            store.webSocketConnectionGeneration += 1
+            XCTAssertThrowsError(try pending.append(asJSON: false, comment: "", panels: panels, to: store))
+            XCTAssertNil(panels.panel(for: key, in: store.htmlPreviewScope))
+            cache.reset()
+            XCTAssertNil(panel.form)
+        }
+    }
+
+    func testInvalidOrDeletedPanelsCannotQuoteAndMemoryPressureRevokesReview() async throws {
+        let broken = fixture(content: "{}").0
+        let bad = try await open(key, in: ConversationA2UIPanels(), store: broken)
+        XCTAssertNotNil(bad.problem)
+        XCTAssertNil(bad.form)
+        let store = fixture().0
+        let cache = ConversationHTMLPreviews()
+        let panel = try await open(key, in: cache.controls, store: store)
+        let initial = try XCTUnwrap(panel.form)
+        let destination = try XCTUnwrap(store.quoteDestination(for: panel.request.selection))
+        let review = A2UIReview(panel: panel, snapshot: initial, destination: destination)
+        panel.apply(nil, comparing: nil)
+        XCTAssertNil(panel.form)
+        XCTAssertNil(panel.previous)
+        XCTAssertThrowsError(try review.append(asJSON: false, comment: "", panels: cache.controls, to: store))
+        panel.apply(initial.surface, comparing: nil)
+        cache.releaseThumbnails()
+        XCTAssertThrowsError(try review.append(asJSON: false, comment: "", panels: cache.controls, to: store))
+        XCTAssertTrue(store.composerDraft(for: .session("thread")).isEmpty)
+        let readOnly = fixture(writable: false).0
+        XCTAssertNil(readOnly.quoteDestination(for: readOnly.currentSelectionLease()))
+    }
+
+    func testRepeatedMessagesHaveIndependentEditsWithBoundedRetention() async throws {
+        let store = fixture().0
+        let scope = store.htmlPreviewScope
+        let panels = ConversationA2UIPanels()
+        let first = try await open(key, in: panels, store: store)
+        let original = try XCTUnwrap(first.form)
+        first.form?.set(.number(15), for: original.surface.fields[1])
+        let update = #"{"version":"1.0","updateDataModel":{"surfaceId":"focus","path":"/hint","value":"ok"}}"#
+        let secondVersion = try XCTUnwrap(A2UIDocument.decode(Data((A2UIPrompt.example + "\n" + update).utf8)))
+        first.apply(secondVersion, comparing: nil)
+        XCTAssertEqual(first.previous?.edits["duration"], .number(15))
+        XCTAssertEqual(first.form?.edits["duration"], .number(15))
+        for index in 1...8 {
+            let next = HTMLPreviewKey(messageID: "new\(index)", artifact: key.artifact, ordinal: 0)
+            let second = try await open(next, in: panels, store: store)
+            XCTAssertTrue(second.form?.edits.isEmpty == true)
+            if index == 1 { XCTAssertEqual(second.previous?.edits["duration"], .number(15)) }
+        }
+        XCTAssertNil(panels.panel(for: key, in: scope))
+        XCTAssertNil(first.form)
+        XCTAssertNil(first.previous)
+    }
+
+    func testHTMLRepeatedReferencesRetainIndependentViewsForTheSameVersion() throws {
+        let store = fixture("agy").0
+        let cache = ConversationHTMLPreviews()
+        let artifact = HTMLArtifact.file(.init(path: "/project/page.html", name: "page.html"), embedded: true)
+        let scope = store.htmlPreviewScope
+        let keys = (0...1).map { HTMLPreviewKey(messageID: "first", artifact: artifact, ordinal: $0) }
+        for key in keys {
+            cache.open(key, in: scope)
+            let request = try XCTUnwrap(cache.presented)
+            let image = UIImage()
+            cache.save(HTMLLastView(version: "shared", title: nil, thumbnail: image, widgetState: nil, scene: key.ordinal),
+                       for: request)
+            XCTAssertNil(cache.previousImage(for: request, excluding: "shared"))
+            cache.presented = nil
+        }
+        for key in keys { XCTAssertEqual(cache.lastView(key, in: scope)?.scene, key.ordinal) }
+    }
+
+    func testHTMLComparisonKeepsOnlyTwoDistinctImagesWithinCurrentScope() throws {
+        let store = fixture().0
+        let cache = ConversationHTMLPreviews()
+        let artifact = HTMLArtifact.file(.init(path: "/project/page.html", name: "page.html"), embedded: false)
+        let html = HTMLPreviewKey(messageID: "first", artifact: artifact, ordinal: 0)
+        let scope = store.htmlPreviewScope
+        cache.open(html, in: scope)
+        let request = try XCTUnwrap(cache.presented)
+        let a = UIImage(), b = UIImage(), c = UIImage()
+        for (version, image) in [("A", a), ("B", b), ("B", b), ("C", c)] {
+            cache.save(HTMLLastView(version: version, title: nil, thumbnail: image, widgetState: nil, scene: 1), for: request)
+        }
+        XCTAssertTrue(cache.previousImage(for: request, excluding: "C") === b)
+        XCTAssertTrue(cache.lastView(html, in: scope)?.thumbnail === c)
+        cache.presented = nil
+        XCTAssertNil(cache.previousImage(for: request, excluding: "C"))
+        let next = HTMLPreviewKey(messageID: "next", artifact: artifact, ordinal: 0)
+        cache.open(next, in: scope)
+        let newRequest = try XCTUnwrap(cache.presented)
+        XCTAssertNil(cache.lastView(next, in: scope))
+        XCTAssertTrue(cache.previousImage(for: newRequest, excluding: "D") === c)
+        cache.releaseThumbnails()
+        XCTAssertNil(cache.previousImage(for: newRequest, excluding: "D"))
+    }
+}

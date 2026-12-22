@@ -38,6 +38,21 @@ enum HTMLPreviewFailure: LocalizedError {
     }
 }
 
+/// Automatic previews are limited to named files in the currently selected POSIX workspace.
+enum ProjectArtifactPath {
+    static func permits(_ path: String, workspace: String?, suffix: String) -> Bool {
+        guard let workspace, workspace.hasPrefix("/"), !workspace.hasPrefix("//"),
+              path.utf8.starts(with: (workspace.hasSuffix("/") ? workspace : workspace + "/").utf8),
+              path.lowercased().hasSuffix(suffix), path.utf8.count <= 4_096,
+              !path.contains("\\"), !path.contains("//"),
+              path.unicodeScalars.allSatisfy({
+                  !$0.properties.isBidiControl && !CharacterSet.controlCharacters.contains($0)
+                      && !CharacterSet.newlines.contains($0)
+              }) else { return false }
+        return !path.split(separator: "/").contains { $0 == ".." || $0 == "." }
+    }
+}
+
 extension SessionStore {
     var htmlPreviewScope: HTMLPreviewScope {
         let session = selectedSession
@@ -60,15 +75,21 @@ extension SessionStore {
     }
 
     /// Interactive documents remain in memory. Quick Look retains its own file-copy lifecycle.
-    func readHTML(_ request: HTMLPreviewRequest) async throws -> HTMLPreviewDocument {
+    func readHTML(_ request: HTMLPreviewRequest, automatic: Bool = false) async throws -> HTMLPreviewDocument {
         guard canDisplayHTML(request), let session = selectedSession else { throw HTMLPreviewFailure.unavailable }
         let document: HTMLPreviewDocument
         switch request.artifact {
+        case .controls:
+            throw HTMLPreviewFailure.invalid
         case .file(let file, _):
             guard file.path.lowercased().hasSuffix(".html") else { throw HTMLPreviewFailure.invalid }
+            if automatic, !ProjectArtifactPath.permits(file.path, workspace: request.scope.workspace, suffix: ".html") {
+                throw HTMLPreviewFailure.unavailable
+            }
             let lease = try captureWorkspaceHostLease()
             let response = try await lease.client.readFile(path: file.path)
             try requireCurrentWorkspaceHost(lease)
+            if automatic, !response.path.utf8.elementsEqual(file.path.utf8) { throw HTMLPreviewFailure.unavailable }
             document = try await Task.detached(priority: .userInitiated) {
                 try HTMLPreviewDocument(file: response)
             }.value
