@@ -12,6 +12,8 @@ final class ConversationTimelineViewport {
     struct Anchor {
         fileprivate(set) var candidates: [(id: UUID, frame: CGRect)]
         fileprivate var paragraph: Paragraph?
+
+        var hasReadingLine: Bool { paragraph?.line != nil }
     }
 
     fileprivate struct Paragraph {
@@ -51,15 +53,11 @@ final class ConversationTimelineViewport {
             let index = text.layoutManager.characterIndex(
                 for: location, in: text.textContainer, fractionOfDistanceBetweenInsertionPoints: nil
             )
-            // 不跨段取样，也不把段尾换行作为区分同句的依据。
+            // 不跨段取样，也不把段尾换行作为区分同句的依据。若命中空白段落行，则就近在同文本框内寻找最近非空段落。
             let hit = min(index, source.length - 1)
-            var paragraphStart = 0
-            var contentsEnd = 0
-            source.getParagraphStart(
-                &paragraphStart, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: hit, length: 1)
-            )
-            guard contentsEnd > paragraphStart else { return nil }
-            let character = min(hit, contentsEnd - 1)
+            guard let (paragraphStart, contentsEnd, character) = Self.nearestNonEmptyParagraph(
+                in: source, near: hit
+            ) else { return nil }
             guard let y = Self.lineY(in: text, character: character) else { return nil }
             let start = max(paragraphStart, character - 48)
             let range = source.rangeOfComposedCharacterSequences(
@@ -80,9 +78,51 @@ final class ConversationTimelineViewport {
             cache(.line(y), in: text)
         }
 
+        private static func nearestNonEmptyParagraph(
+            in source: NSString,
+            near hit: Int
+        ) -> (start: Int, contentsEnd: Int, character: Int)? {
+            let length = source.length
+            guard length > 0 else { return nil }
+            func paragraph(at pos: Int) -> (start: Int, end: Int, contentsEnd: Int) {
+                var start = 0
+                var end = 0
+                var contentsEnd = 0
+                source.getParagraphStart(
+                    &start, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: pos, length: 1)
+                )
+                return (start, end, contentsEnd)
+            }
+            let current = paragraph(at: hit)
+            if current.contentsEnd > current.start {
+                return (current.start, current.contentsEnd, min(hit, current.contentsEnd - 1))
+            }
+            var forwardPos = current.end
+            var backwardPos = current.start - 1
+            for _ in 0..<12 {
+                if forwardPos < length {
+                    let next = paragraph(at: forwardPos)
+                    if next.contentsEnd > next.start {
+                        return (next.start, next.contentsEnd, next.start)
+                    }
+                    forwardPos = next.end > forwardPos ? next.end : length
+                }
+                if backwardPos >= 0 {
+                    let prev = paragraph(at: backwardPos)
+                    if prev.contentsEnd > prev.start {
+                        return (prev.start, prev.contentsEnd, prev.contentsEnd - 1)
+                    }
+                    backwardPos = prev.start - 1
+                }
+                if forwardPos >= length && backwardPos < 0 { break }
+            }
+            return nil
+        }
+
         private static func lineY(in text: MessageTextView, character: Int) -> CGFloat? {
             let layout = text.layoutManager
             guard character < text.textStorage.length else { return nil }
+            layout.ensureLayout(for: text.textContainer)
             let glyph = layout.glyphIndexForCharacter(at: character)
             guard glyph < layout.numberOfGlyphs else { return nil }
             let rect = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
@@ -236,6 +276,10 @@ final class ConversationTimelineViewport {
     func captureVisibleAnchor(preferText: Bool = false) -> Anchor? {
         releaseAnchor()
         guard let scrollView else { return nil }
+        // 避免读取到 contentOffset 已变但 cell frame 尚未同步更新的中间态坐标。
+        if !isUserScrolling, scrollView.window != nil {
+            scrollView.layoutIfNeeded()
+        }
         let visibleFrame = scrollView.convert(scrollView.bounds.inset(by: scrollView.adjustedContentInset), to: nil)
         // 刚停下时 SwiftUI 的可见性回调可能仍对应上一个屏幕。只从当前原生可见行补齐注册。
         var ids = visibleIDs
@@ -396,6 +440,13 @@ final class ConversationTimelineViewport {
         return min(max(minimumOffsetY, maximumOffsetY), max(minimumOffsetY, corrected))
     }
 
+    static func framesApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 0.5) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
+    }
+
     /// 仅在历史插入或补齐时短暂保留原正文的合成画面。List 继续布局、挂载和响应触摸，
     /// 不依赖估算高度，也不让“旧行已回收、代理还未找回”的中间页出现在屏幕上。
     func beginHistoryTransition(for anchor: Anchor, messageRowCount: Int, canvas: UIColor) {
@@ -409,7 +460,9 @@ final class ConversationTimelineViewport {
             transition = historyTransition
         } else {
             guard let content = list.snapshotView(afterScreenUpdates: false) else { return }
-            transition = HistoryViewportTransition(frame: list.convert(list.bounds, to: parent))
+            // 直接使用 list.frame，避免 list.convert(list.bounds, to: parent) 在大 contentOffset 下
+            // 因 Float64 (offset + height) - offset 产生 1 ULP 误差导致过渡被误取消。
+            transition = HistoryViewportTransition(frame: list.frame)
             transition.backgroundColor = canvas
             transition.isUserInteractionEnabled = false
             transition.accessibilityElementsHidden = true
@@ -421,8 +474,10 @@ final class ConversationTimelineViewport {
         transition.waitForLayout { [weak self, weak list, weak transition] in
             guard let self, let list, let transition, let parent = transition.superview,
                   list === self.scrollView, list.superview === parent, list.window != nil,
-                  transition.frame == list.convert(list.bounds, to: parent),
-                  !self.isUserScrolling else { return .cancel }
+                  Self.framesApproximatelyEqual(transition.frame, list.frame),
+                  !self.isUserScrolling else {
+                return .cancel
+            }
             // 首节还包含加载入口和状态行，消息行数只是下界。新消息没挂齐时，
             // 即使旧布局已连续多帧零偏差，也不能走同行数替换的时间兜底。
             guard list.numberOfSections > 0 else { return .waiting }
@@ -432,6 +487,45 @@ final class ConversationTimelineViewport {
                     || CACurrentMediaTime() - started >= 0.06,
                   let target = self.correctedOffset(for: anchor),
                   abs(target - list.contentOffset.y) < 1 else { return .waiting }
+            return .settled
+        }
+    }
+
+    /// 贴底模式下遇到后台历史前插/补齐时，同样短时覆住中间跳动帧，直到新内容稳定贴底。
+    func beginTailTransition(messageRowCount: Int, canvas: UIColor) {
+        guard let list = scrollView as? UICollectionView, list.window != nil, !isUserScrolling,
+              let parent = list.superview, !list.bounds.isEmpty, list.numberOfSections > 0 else { return }
+        let oldCount = list.numberOfItems(inSection: 0)
+        let oldHeight = list.contentSize.height
+        let started = CACurrentMediaTime()
+        let transition: HistoryViewportTransition
+        if let historyTransition {
+            transition = historyTransition
+        } else {
+            guard let content = list.snapshotView(afterScreenUpdates: false) else { return }
+            transition = HistoryViewportTransition(frame: list.frame)
+            transition.backgroundColor = canvas
+            transition.isUserInteractionEnabled = false
+            transition.accessibilityElementsHidden = true
+            content.frame = transition.bounds
+            transition.addSubview(content)
+            parent.insertSubview(transition, aboveSubview: list)
+            historyTransition = transition
+        }
+        transition.waitForLayout { [weak self, weak list, weak transition] in
+            guard let self, let list, let transition, let parent = transition.superview,
+                  list === self.scrollView, list.superview === parent, list.window != nil,
+                  Self.framesApproximatelyEqual(transition.frame, list.frame),
+                  !self.isUserScrolling else {
+                return .cancel
+            }
+            guard list.numberOfSections > 0 else { return .waiting }
+            let count = list.numberOfItems(inSection: 0)
+            guard count >= messageRowCount,
+                  count != oldCount || list.contentSize.height != oldHeight
+                    || CACurrentMediaTime() - started >= 0.06,
+                  let current = self.metrics,
+                  abs(current.maximumOffsetY - current.contentOffsetY) <= 4 else { return .waiting }
             return .settled
         }
     }

@@ -87,6 +87,10 @@ final class ConversationTimelineScrollController {
         isReadable && (mode == .readingHistory || hasUnseenTail || !isNearBottom)
     }
 
+    var hasActiveReadingLineAnchor: Bool {
+        mode == .readingHistory && !isInteracting && anchor?.hasReadingLine == true
+    }
+
     @ObservationIgnored let viewport = ConversationTimelineViewport()
     @ObservationIgnored private let scheduler: ConversationTimelineScrollScheduler
     @ObservationIgnored private(set) var scope: ScopedSessionID?
@@ -205,6 +209,9 @@ final class ConversationTimelineScrollController {
                 pending = .tail(animated: true, reason: .user)
             } else if visibleTailChanged || snapshot.changes.containsHistoryChange || snapshot.changes.contains(.localSubmission) {
                 pending = .tail(animated: snapshot.changes.contains(.localSubmission), reason: .snapshot)
+                if snapshot.changes.containsHistoryChange, structureChanged, !snapshot.changes.contains(.localSubmission) {
+                    viewport.beginTailTransition(messageRowCount: snapshot.rows.count, canvas: canvas())
+                }
             }
         case .readingHistory:
             isHistoryAnchor = isHistoryAnchor || snapshot.changes.containsHistoryChange
@@ -318,9 +325,11 @@ final class ConversationTimelineScrollController {
             schedulePending()
             return
         }
-        if mode == .readingHistory, let anchor, viewport.correctedOffset(for: anchor) != nil {
+        if mode == .readingHistory, let anchor,
+           let targetOffset = viewport.correctedOffset(for: anchor),
+           abs(targetOffset - current.contentOffsetY) >= 0.5 {
             // 按行 ID 找回消息后，重新绑定可能只改变可见 cell、不改变总高度。
-            // 此时就在原生布局内完成精校，不等待下一拍 SwiftUI 几何通知。
+            // 仅在偏差达到半点以上时才在原生布局内精校，避免零偏差时反复重入。
             metrics = current
             pending = .anchor
             applyPending()
@@ -365,7 +374,8 @@ final class ConversationTimelineScrollController {
         let userDriven = Self.isUserDriven(phase) || (phase == .animating && !ownsAnimation)
         if userDriven, !isInteracting || phase == .tracking {
             isInteracting = true
-            interactionStartOffset = metrics?.contentOffsetY ?? viewport.metrics?.contentOffsetY
+            let startPosition = viewport.metrics ?? metrics
+            interactionStartOffset = startPosition?.contentOffsetY
             if phase == .animating { mode = .readingHistory }
             cancelPending()
             releaseAnchor()
