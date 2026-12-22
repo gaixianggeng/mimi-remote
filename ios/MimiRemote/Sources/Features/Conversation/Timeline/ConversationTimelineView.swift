@@ -1109,21 +1109,16 @@ struct ConversationTimelineView: View {
             if let activity = message.activityPayload {
                 // 问答/回合提示/桌面 worktree 卡片读取实时权限与交互状态，随快照更新。
                 hasher.combine(snapshotRevision)
-                hasher.combine(activity.status)
-                hasher.combine(activity.displayTitle)
-                hasher.combine(activity.turnHint != nil)
-                hasher.combine(activity.asyncQuestion != nil)
-                hasher.combine(activity.needsDesktopWorktreeNotice)
+                hasher.combine(activity)
             }
         case .activity(let message):
             let itemID = ConversationTimelineItem.activityID(for: message)
             hasher.combine(message.id)
+            hasher.combine(message.revision)
             hasher.combine(message.renderFingerprint)
             hasher.combine(message.sendStatus)
             hasher.combine(expandedActivityIDs.contains(itemID))
-            hasher.combine(message.activityPayload?.status)
-            hasher.combine(message.activityPayload?.displayTitle)
-            hasher.combine(message.activityPayload?.subtitle)
+            hasher.combine(message.activityPayload)
         case .processGroup(let group):
             hasher.combine(group.id)
             hasher.combine(group.lifecycle)

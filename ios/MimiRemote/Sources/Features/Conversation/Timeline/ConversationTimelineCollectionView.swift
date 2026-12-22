@@ -884,6 +884,8 @@ final class ConversationTimelineCollectionViewController: UIViewController,
                     .padding(.trailing, insets.trailing)
                     .frame(maxWidth: .infinity, alignment: .leading)
             )
+            // 按稳定行 ID 锚定托管子树身份：同行更新保留 @State，复用给不同行时干净重置状态。
+            .id(row.descriptor.id)
         )
         cell.configure(rootView: rootView, parent: self)
         return true
