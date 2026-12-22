@@ -196,6 +196,20 @@ done
         ios_inputs = jobs("ios-ci")
         self.assertEqual(ios_inputs["apple-route"]["uses"], "./.github/workflows/apple-route.yml")
 
+    def test_windows_go_selection_keeps_packaging_policy(self):
+        steps = jobs("go-ci")["verify-windows"]["steps"]
+        test = next(step for step in steps if step["name"] == "Test")
+        self.assertEqual(test["shell"], "bash")
+        self.assertNotIn("if", test)
+        self.assertIn("scripts/test-windows-go.py", test["run"])
+        self.assertIn("--all", test["run"])
+        self.assertIn("git diff --name-only -z --no-renames", test["run"])
+        self.assertIn("pull_request|push", test["run"])
+        policy = next(step for step in steps if step["name"] == "Check Windows packaging policy")
+        self.assertNotIn("if", policy)
+        self.assertNotIn("continue-on-error", policy)
+        self.assertEqual(policy["run"], "./scripts/test-windows-install.ps1")
+
     def test_only_verifier_runs_and_only_from_base(self):
         job = jobs("apple-route")["verify"]
         checkout, verify = job["steps"]
