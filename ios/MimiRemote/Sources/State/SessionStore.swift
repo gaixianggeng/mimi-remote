@@ -263,6 +263,11 @@ final class SessionStore: ObservableObject {
     @Published var desktopRecovery: DesktopRecoveryBatch?
     @Published var desktopHandoffInFlight: HostSessionLease?
     @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
+    /// 仅在用户主动触发 writer 重试（`retrySelectedSessionWriterAccess`）期间非空，
+    /// 避免被动打开或后台状态变化把已可用的电脑队列输入框盖成「正在连接…」。
+    @Published var writerConflictRetryLease: HostSessionLease?
+    /// 记录当前 HostScope 已验证支持桌面队列的宿主能力，减少同一台 Mac 上打开其他锁定会话时的重复探测。
+    var desktopQueueVerifiedHostScopes: Set<HostScope> = []
     /// 仅记录 App Server 明确返回的单 writer 冲突。不能从 thread/list 的 idle/notLoaded
     /// 推断写权限，否则只读打开历史也会被误判为可写或被另一端占用。
     @Published var activeWriterConflictLeases: Set<HostSessionLease> = []
