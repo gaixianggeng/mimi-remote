@@ -180,7 +180,7 @@ assert_scope go_with_size true false false false false scripts/check-source-size
 assert_scope studio_format true false false false false scripts/ci-apple-go-format.sh
 assert_scope studio_linux_control true false false false false scripts/ci-apple-go.sh
 assert_scope apple_control false false false false false scripts/ci-apple-proof.py
-assert_scope apple_submit false false false false false scripts/ci-apple-submit.py scripts/ci-apple-daily-full.py
+assert_scope apple_submit false false false false false scripts/ci-apple-submit.py scripts/ci-apple-daily-full.py scripts/ci-apple-hook.py
 assert_scope apple_tests false false false false false scripts/test-ci-apple-trial.py
 assert_scope workflow false false false false false .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh
 assert_scope main_control false false false false false .github/workflows/main-ci.yml scripts/ci-main.py

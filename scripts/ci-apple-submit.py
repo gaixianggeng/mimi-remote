@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Push a reviewed codex/ branch with race-free Studio pre-validation and hosted queue rescue."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -30,26 +34,43 @@ LAUNCH_SCRIPTS = frozenset({
     b"scripts/ios-device-gui-handoff-macos.sh",
 })
 # 仅当这些本可由 Studio 承接的托管任务已经在排队或运行中时，才取消并重跑 PR Gate 切回 Studio。
-HOSTED_RESCUE_JOBS = frozenset({
-    "iOS / ios-preflight",
-    "iOS / conversation-regressions",
-    "iOS / Image recovery UI regressions",
-    "iOS Full Tests / Full MimiRemoteTests",
-    "Mac App / build-and-test",
-    "Darwin Go / test",
-    "Tailcat desktop / verify (macos-26)",
-    "Go and release / verify",
-})
+HOSTED_RESCUE_JOBS = {
+    "iOS / ios-preflight": {"ios", "ios_ui"},
+    "iOS / conversation-regressions": {"ios"},
+    "iOS / Image recovery UI regressions": {"ios", "ios_ui"},
+    "iOS Full Tests / Full MimiRemoteTests": {"full"},
+    "Mac App / build-and-test": {"macos"},
+    "Darwin Go / test": {"darwin_go"},
+    "Tailcat desktop / native (macos-26)": {"tailcat"},
+}
 
 
-def git(cwd, *args, check=True):
+def git(cwd, *args, check=True, env=None):
     proc = subprocess.run(
         ["git", "--no-replace-objects", *args],
-        cwd=str(cwd), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=str(cwd), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"git {' '.join(args)} failed")
     return proc.stdout.strip()
+
+
+def state_dir(cwd):
+    common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    path = Path(common) / "mimi-studio"
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
+@contextmanager
+def locked(path):
+    with path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("本机已有相同操作，等待结束后重新核对状态。", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def gh_api(path, method="GET"):
@@ -223,11 +244,15 @@ def _blocked_lanes_in(main_dir, base, head, tree):
 
 def open_pr_number(branch):
     pulls = gh_api(f"pulls?head={OWNER}:{branch}&state=open&per_page=10")
-    for pr in pulls if isinstance(pulls, list) else []:
+    if not isinstance(pulls, list):
+        raise RuntimeError("无法核实打开的 PR。")
+    for pr in pulls:
         if (pr.get("state") == "open"
                 and (pr.get("base") or {}).get("ref") == "main"
                 and (pr.get("head") or {}).get("ref") == branch):
-            return pr.get("number")
+            if pr["user"]["login"] != OWNER or pr["head"]["repo"]["full_name"] != proof.REPO:
+                raise RuntimeError("非所有者同仓库 PR，不能执行 Studio 预验证。")
+            return pr["number"]
     return None
 
 
@@ -237,7 +262,7 @@ def owner_id():
         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
     ))
     uid = user.get("id")
-    if type(uid) is not int or uid <= 0:
+    if type(uid) is not int or uid <= 0 or user.get("login") != OWNER:
         raise RuntimeError("无法确认 GitHub 仓库所有者身份。")
     return uid
 
@@ -253,46 +278,85 @@ def missing_lanes(uid, base, head, tree, lanes):
     ]
 
 
-def pre_branch_name(head):
-    return f"codex/studio-pre-{head[:12]}"
+def should_rescue_run(run, jobs, lanes):
+    # The Linux verify job still executes packaging checks even with a valid proof.
+    return (run["status"] in ACTIVE_STATUSES
+            and not any(j.get("conclusion") in ("failure", "timed_out") for j in jobs)
+            and any(j["status"] in ACTIVE_STATUSES and HOSTED_RESCUE_JOBS.get(j["name"], set()).intersection(lanes)
+                    for j in jobs))
 
 
-def should_rescue_run(run, jobs):
-    if run.get("status") not in ACTIVE_STATUSES:
-        return False
-    for job in jobs:
-        if job.get("name") in HOSTED_RESCUE_JOBS and job.get("status") in ACTIVE_STATUSES:
-            return True
-    return False
+def rescue_hosted_runs(root, branch, base, head, tree, lanes, number, dry_run=False, poll_seconds=3, wait_limit=120):
+    if not number or not lanes:
+        return []
 
+    def matches(run):
+        return (run.get("event") == "pull_request" and run.get("path") == ".github/workflows/pr-gate.yml"
+                and run.get("head_sha") == head and run.get("head_branch") == branch
+                and (run.get("head_repository") or {}).get("full_name") == proof.REPO
+                and any(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head
+                        for p in run.get("pull_requests", [])))
 
-def rescue_hosted_runs(head, dry_run=False, poll_seconds=3, wait_limit=30):
-    data = gh_api(f"actions/workflows/pr-gate.yml/runs?event=pull_request&head_sha={head}&per_page=5")
-    runs = data.get("workflow_runs") if isinstance(data, dict) else []
-    rescued = []
-    for run in runs or []:
-        run_id = run.get("id")
-        if type(run_id) is not int or run.get("status") not in ACTIVE_STATUSES:
-            continue
-        jobs_resp = gh_api(f"actions/runs/{run_id}/jobs?filter=latest&per_page=100")
-        jobs = jobs_resp.get("jobs", []) if isinstance(jobs_resp, dict) else []
-        if not should_rescue_run(run, jobs):
-            continue
-        if dry_run:
-            print(f"[dry-run] 将取消并重跑抢跑托管的 PR Gate run {run_id}")
-            rescued.append(run_id)
-            continue
-        print(f"检测到抢跑托管队列的 PR Gate run {run_id}，取消并重跑以切回 Studio 证明...", flush=True)
-        gh_api(f"actions/runs/{run_id}/cancel", method="POST")
+    def recheck():
+        pr = gh_api(f"pulls/{number}")
+        uid = publisher.check_remote(base, head, branch)
+        if (pr["state"] != "open" or pr["user"]["id"] != uid or pr["base"]["ref"] != "main"
+                or pr["base"]["sha"] != base or pr["head"]["ref"] != branch or pr["head"]["sha"] != head
+                or pr["head"]["repo"]["full_name"] != proof.REPO or candidate_tree(root, base, head) != tree
+                or missing_lanes(uid, base, head, tree, lanes)):
+            raise RuntimeError("PR 或 Studio 证明已变化，停止救援。")
+
+    data = gh_api(f"actions/workflows/pr-gate.yml/runs?event=pull_request&head_sha={head}&per_page=20")
+    run = next((r for r in data["workflow_runs"] if matches(r)), None)
+    if not run:
+        return []
+    run_id, attempt = run["id"], run["run_attempt"]
+    url = f"actions/runs/{run_id}"
+    pending = state_dir(root) / f"rescue-{run_id}-{attempt}"
+
+    def reload_run():
+        item = gh_api(url)
+        if not matches(item) or item["id"] != run_id or item["run_attempt"] != attempt:
+            raise RuntimeError("PR Gate 尝试已变化，停止救援。")
+        return item
+
+    with locked(pending):
+        current = reload_run()
+        if not pending.exists():
+            if current["status"] not in ACTIVE_STATUSES:
+                return []
+            jobs = gh_api(f"{url}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+            if not should_rescue_run(current, jobs, lanes):
+                return []
+            recheck()
+            if dry_run:
+                print(f"[dry-run] 将取消并重跑 PR Gate {run_id}，尝试 {attempt}")
+                return [run_id]
+            if reload_run()["status"] not in ACTIVE_STATUSES:
+                return []
+            pending.touch(exist_ok=False)
+            gh_api(f"{url}/cancel", method="POST")
+        elif dry_run:
+            print(f"[dry-run] 等待 PR Gate {run_id} 确认取消后重跑")
+            return [run_id]
         deadline = time.monotonic() + wait_limit
-        while time.monotonic() < deadline:
-            current = gh_api(f"actions/runs/{run_id}")
-            if current.get("status") == "completed":
+        while True:
+            current = reload_run()
+            if current["status"] == "completed":
                 break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"PR Gate {run_id} 尚未结束，未重跑。核实取消状态后用 --rescue-only 继续。")
             time.sleep(poll_seconds)
-        gh_api(f"actions/runs/{run_id}/rerun", method="POST")
-        rescued.append(run_id)
-    return rescued
+        if current["conclusion"] != "cancelled":
+            pending.unlink()
+            return []
+        recheck()
+        current = reload_run()
+        if current["status"] != "completed" or current["conclusion"] != "cancelled":
+            raise RuntimeError("PR Gate 状态已变化，未重跑。")
+        gh_api(f"{url}/rerun", method="POST")
+        pending.unlink()
+        return [run_id]
 
 
 def run_controller(main_dir, host, branch, head, mode_flag):
@@ -301,6 +365,58 @@ def run_controller(main_dir, host, branch, head, mode_flag):
         "--host", host, "--branch", branch, "--head", head, mode_flag,
     ]
     subprocess.run(cmd, cwd=str(main_dir), check=True)
+
+
+def push(cwd, head, branch, *options):
+    spec = f"{head}:refs/heads/{branch}"
+    git(cwd, "push", *options, "origin", spec, env=dict(os.environ, MIMI_STUDIO_SUBMIT_REF=spec))
+
+
+def preflight(topic, branch, head, lanes):
+    if not topic:
+        raise RuntimeError("请先检出已审阅的主题分支，再运行本地预检。")
+    check_checkout(topic, branch, head)
+    checks = ["check-source-size.sh"]
+    if {"ios", "ios_ui", "full"}.intersection(lanes):
+        checks.append("check-ios-localization.sh")
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK")}
+    for script in checks:
+        subprocess.run(["bash", f"scripts/{script}"], cwd=topic, env=env, check=True)
+    check_checkout(topic, branch, head)
+
+
+def owned_branch(marker, head):
+    suffix = marker.read_text()
+    if not re.fullmatch("[a-f0-9]{16}", suffix):
+        raise RuntimeError("预验证分支归属记录无效。")
+    return f"codex/studio-pre-{head[:12]}-{suffix}"
+
+
+def temporary_branch(cwd, marker, head):
+    if not marker.exists():
+        tmp = marker.with_suffix(".tmp")
+        tmp.write_text(secrets.token_hex(8))
+        tmp.replace(marker)
+    branch = owned_branch(marker, head)
+    ref = f"refs/heads/{branch}"
+    remote = git(cwd, "ls-remote", "--heads", "origin", ref)
+    if not remote:
+        push(cwd, head, branch, f"--force-with-lease={ref}:")
+    elif remote != f"{head}\t{ref}":
+        raise RuntimeError(f"临时分支 {branch} 已变化，拒绝覆盖。")
+    return branch
+
+
+def cleanup(cwd, marker, head):
+    if not marker.exists():
+        return
+    ref = "refs/heads/" + owned_branch(marker, head)
+    if git(cwd, "ls-remote", "--heads", "origin", ref):
+        try:
+            git(cwd, "push", f"--force-with-lease={ref}:{head}", "origin", f":{ref}")
+        except RuntimeError:
+            raise RuntimeError(f"未能清理 {ref}，已保留归属记录，请核对后重新提交。") from None
+    marker.unlink()
 
 
 def main(argv=None):
@@ -312,6 +428,7 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="仅展示计划，不同步分支、不推送、不执行 Studio")
     parser.add_argument("--no-rescue", action="store_true", help="发布证明后不自动取消并重跑已在排队的托管 PR Gate")
     parser.add_argument("--rescue-only", action="store_true", help="仅检查并重跑已抢跑托管队列的 PR Gate")
+    parser.add_argument("--fallback-hosted", action="store_true", help="仅在提交前确认 Studio 离线时改走托管")
     args = parser.parse_args(argv)
 
     cwd = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
@@ -323,25 +440,26 @@ def main(argv=None):
     if not publisher.valid_sha(head):
         raise RuntimeError(f"无效的完整提交 SHA：{head}")
 
-    if args.rescue_only:
-        if current_branch == branch and not args.head:
-            check_checkout(cwd, branch, head)
-        rescued = rescue_hosted_runs(head, dry_run=args.dry_run)
-        print("已重路由运行:", rescued if rescued else "(无抢跑托管任务)")
-        return 0
-
     if args.head and git(cwd, "rev-parse", f"refs/heads/{branch}") != head:
         raise RuntimeError("--head 必须与同步前已审阅的主题分支尖端一致。")
     topic_dir = cwd if current_branch == branch else find_worktree(cwd, branch)
     if topic_dir:
         check_checkout(topic_dir, branch, head)
     main_dir = main_worktree(cwd, args.main_dir)
-    base = sync_main(main_dir, args.dry_run)
+    base = sync_main(main_dir, args.dry_run or args.rescue_only)
     if base is None:
+        if args.rescue_only:
+            raise RuntimeError("main 未同步，不能救援旧基线。")
         return 0
 
     tree = candidate_tree(main_dir, base, head)
     eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+    if args.rescue_only:
+        if not eligible or missing_lanes(owner_id(), base, head, tree, eligible):
+            raise RuntimeError("缺少完整有效的 Studio 证明，未取消任何任务。")
+        rescued = rescue_hosted_runs(main_dir, branch, base, head, tree, eligible, open_pr_number(branch), args.dry_run)
+        print("已匹配运行:", rescued or "(无抢跑托管任务)")
+        return 0
     if eligible:
         host = args.host or git(main_dir, "config", "--local", "--get", "mimi.studioHost", check=False)
         if not host and not args.dry_run:
@@ -366,65 +484,54 @@ def main(argv=None):
             print(f"[dry-run] 无需 Studio 证明，直接推送 {head[:12]} -> origin/{branch}")
             return 0
         check_candidate(cwd, main_dir, branch, base, head)
-        git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
+        push(cwd, head, branch)
         print(f"已推送 {branch}（无需 Studio 证明）。")
         return 0
 
     uid = owner_id()
-    missing = missing_lanes(uid, base, head, tree, eligible)
-    pr_num = open_pr_number(branch)
-
-    if not missing:
-        print("该提交所需 Studio 证明已全部有效，跳过重复执行。")
-        if args.dry_run:
-            print(f"[dry-run] 将确认推送 {head[:12]} -> origin/{branch}")
-        else:
-            check_candidate(cwd, main_dir, branch, base, head)
-            git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
-        if not args.no_rescue:
-            rescue_hosted_runs(head, dry_run=args.dry_run)
-        return 0
-
-    if len(missing) < len(eligible):
-        present = [lane for lane in eligible if lane not in missing]
-        raise RuntimeError(
-            f"检测到该提交已有部分 Studio 证明（已有: {', '.join(present)}；缺少: {', '.join(missing)}），"
-            "控制器禁止重复发布同一提交。请先核对已有提交状态，或产生新提交后再重新验证。"
-        )
-
-    pre_branch = pre_branch_name(head) if pr_num else branch
-    print(f"待补齐 Studio 证明: {', '.join(missing)}（预验证分支: {pre_branch}）")
     if args.dry_run:
-        if pr_num:
-            print(f"[dry-run] 检测到已打开 PR #{pr_num}：先推临时分支 {pre_branch}，出证明后再快进 {branch} 并清理临时分支")
-        else:
-            print(f"[dry-run] 尚未开 PR：先推 {branch}，在 Studio 跑 --plan 与 --publish，完成后即可开 PR")
+        missing = missing_lanes(uid, base, head, tree, eligible)
+        pr_num = open_pr_number(branch)
+        target = f"PR #{pr_num} 的临时分支" if pr_num else branch
+        print(f"[dry-run] {target}，待验证：{', '.join(missing) or '无'}，确认后推送 {branch}")
         return 0
 
-    check_candidate(cwd, main_dir, branch, base, head)
-    if pr_num:
-        # 已有打开的 PR：先推临时分支避免提前触发原 PR 的托管排队。
-        git(cwd, "push", "--force", "origin", f"{head}:refs/heads/{pre_branch}")
-    else:
-        git(cwd, "push", "origin", f"{head}:refs/heads/{pre_branch}")
-
-    try:
-        run_controller(main_dir, host, pre_branch, head, "--plan")
-        run_controller(main_dir, host, pre_branch, head, "--publish")
-    finally:
-        if pr_num:
-            # 无论成功失败都尽量清理临时预验证分支，避免远端残留。
-            git(cwd, "push", "origin", f":refs/heads/{pre_branch}", check=False)
-
-    check_candidate(cwd, main_dir, branch, base, head)
-    if pr_num:
-        git(cwd, "push", "origin", f"{head}:refs/heads/{branch}")
-        print(f"Studio 证明已发布并已更新 PR #{pr_num} 分支 {branch}。")
-    else:
-        print(f"Studio 证明已发布到 {branch}，现在可以安全打开 PR。")
-
+    marker = state_dir(cwd) / f"pre-{head}"
+    with locked(marker):
+        # Another worktree may have finished publishing while we waited.
+        missing = missing_lanes(uid, base, head, tree, eligible)
+        pr_num = open_pr_number(branch)
+        if missing:
+            preflight(topic_dir, branch, head, eligible)
+            check_candidate(cwd, main_dir, branch, base, head)
+            if pr_num:
+                pre_branch = temporary_branch(cwd, marker, head)
+            else:
+                push(cwd, head, branch)
+                pre_branch = branch
+            try:
+                run_controller(main_dir, host, pre_branch, head, "--publish")
+            except subprocess.CalledProcessError as error:
+                if error.returncode in (2, 10):
+                    cleanup(cwd, marker, head)
+                    if error.returncode == 10 and args.fallback_hosted:
+                        check_candidate(cwd, main_dir, branch, base, head)
+                        if pr_num:
+                            push(cwd, head, branch)
+                        print("Studio 已确认离线，本次走托管。")
+                        return 0
+                else:
+                    print("远端结果未知，保留预验证分支。恢复连接后重新提交。", file=sys.stderr)
+                raise
+            if missing_lanes(uid, base, head, tree, eligible):
+                raise RuntimeError("Studio 证明不完整，停止更新 PR。")
+        cleanup(cwd, marker, head)
+        check_candidate(cwd, main_dir, branch, base, head)
+        if pr_num or not missing:
+            push(cwd, head, branch)
+    print(f"Studio 证明已确认，已推送 {branch}。")
     if not args.no_rescue:
-        rescue_hosted_runs(head, dry_run=False)
+        rescue_hosted_runs(main_dir, branch, base, head, tree, eligible, pr_num)
     return 0
 
 

@@ -3,6 +3,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import call, patch
@@ -35,6 +38,11 @@ class SubmitSyncTests(unittest.TestCase):
         git(root, "init", "--bare", "-b", "main", str(self.origin))
         git(root, "init", "-b", "main", str(self.main))
         git(self.main, "remote", "add", "origin", str(self.origin))
+        scripts = self.main / "scripts"
+        scripts.mkdir()
+        for script in ("check-source-size.sh", "check-ios-localization.sh"):
+            (scripts / script).write_text('printf "%s\\n" "$0" >> "$HOME/checks"\n')
+        git(self.main, "add", "scripts")
         self.start = self.commit(self.main, "base")
         git(self.main, "push", "-u", "origin", "main")
         git(root, "clone", str(self.origin), str(self.peer))
@@ -78,9 +86,12 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(submit.main(["--host", "demo", *args]), 0)
 
     def check_pre_branch(self, main_dir, host, branch, head, flag):
+        self.assertTrue(branch.startswith(f"codex/studio-pre-{head[:12]}-"))
+        self.assertEqual(flag, "--publish")
         self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
         self.assertEqual(git(self.origin, "rev-parse", branch), head)
         self.assertEqual(git(self.topic, "rev-parse", "HEAD"), head)
+        self.missing.return_value = []
 
     def remote_heads(self):
         return git(self.origin, "show-ref", "--heads")
@@ -96,14 +107,13 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(git(self.topic, "rev-parse", "HEAD^{tree}"), tree)
         self.scope.assert_called_with(self.main, base, head, tree)
         self.missing.assert_called_with(42, base, head, tree, ["ios"])
-        pre = submit.pre_branch_name(head)
-        self.assertEqual(self.controller.call_args_list, [
-            call(self.main, "demo", pre, head, "--plan"),
-            call(self.main, "demo", pre, head, "--publish"),
-        ])
+        self.controller.assert_called_once()
+        pre = self.controller.call_args.args[2]
+        self.assertEqual((Path.home() / "checks").read_text().splitlines(),
+                         ["scripts/check-source-size.sh", "scripts/check-ios-localization.sh"])
         self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
         self.assertNotIn(pre, self.remote_heads())
-        self.rescue.assert_called_once_with(head, dry_run=False)
+        self.rescue.assert_called_once_with(self.main, BRANCH, base, head, tree, ["ios"], 77)
 
     def test_without_pr_controller_uses_pushed_topic(self):
         self.pr.return_value = None
@@ -111,13 +121,13 @@ class SubmitSyncTests(unittest.TestCase):
 
         def check_pushed(main_dir, host, branch, head, flag):
             self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
+            self.missing.return_value = []
 
         self.controller.side_effect = check_pushed
         self.submit()
         head = git(self.topic, "rev-parse", "HEAD")
         self.assertNotEqual(head, self.original)
         self.assertEqual(self.controller.call_args_list, [
-            call(self.main, "demo", BRANCH, head, "--plan"),
             call(self.main, "demo", BRANCH, head, "--publish"),
         ])
 
@@ -236,12 +246,16 @@ class SubmitSyncTests(unittest.TestCase):
         before = self.remote_heads()
         for mode in ("--dry-run", "--rescue-only"):
             with self.subTest(mode=mode):
-                self.submit(mode)
+                if mode == "--rescue-only":
+                    with self.assertRaisesRegex(RuntimeError, "main 未同步"):
+                        self.submit(mode)
+                else:
+                    self.submit(mode)
                 self.assertEqual(git(self.main, "rev-parse", "HEAD"), self.start)
                 self.assertEqual(git(self.topic, "rev-parse", "HEAD"), self.original)
                 self.assertEqual(self.remote_heads(), before)
                 self.controller.assert_not_called()
-        self.rescue.assert_called_with(self.original, dry_run=False)
+        self.rescue.assert_not_called()
 
     def test_main_moves_during_publish_and_pr_stays_on_old_head(self):
         self.advance_main()
@@ -254,10 +268,112 @@ class SubmitSyncTests(unittest.TestCase):
         self.controller.side_effect = publish
         with self.assertRaises(RuntimeError):
             submit.main(["--host", "demo"])
-        self.assertEqual([c.args[-1] for c in self.controller.call_args_list], ["--plan", "--publish"])
+        self.assertEqual([c.args[-1] for c in self.controller.call_args_list], ["--publish"])
         self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
-        self.assertNotIn(submit.pre_branch_name(git(self.topic, "rev-parse", "HEAD")), self.remote_heads())
+        self.assertNotIn("codex/studio-pre-", self.remote_heads())
         self.rescue.assert_not_called()
+
+    def test_preflight_failure_never_pushes(self):
+        (self.topic / "scripts/check-ios-localization.sh").write_text("exit 1\n")
+        git(self.topic, "commit", "-am", "broken localization")
+        before = self.remote_heads()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.submit()
+        self.assertEqual(before, self.remote_heads())
+        self.controller.assert_not_called()
+
+    def test_only_confirmed_offline_allows_hosted(self):
+        head = self.commit(self.topic, "change")
+        self.controller.side_effect = subprocess.CalledProcessError(1, "publish")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.submit("--fallback-hosted")
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
+        self.controller.side_effect = subprocess.CalledProcessError(10, "publish")
+        self.submit("--fallback-hosted")
+        self.assertEqual(self.controller.call_args.args[-1], "--publish")
+        self.assertNotIn("studio-pre-", self.remote_heads())
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
+        self.rescue.assert_not_called()
+
+    def test_changed_pre_branch_survives_cleanup_and_blocks_pr_push(self):
+        self.commit(self.topic, "change")
+
+        def moved(main_dir, host, branch, head, flag):
+            self.check_pre_branch(main_dir, host, branch, head, flag)
+            git(self.origin, "update-ref", f"refs/heads/{branch}", self.start)
+
+        self.controller.side_effect = moved
+        with self.assertRaisesRegex(RuntimeError, "未能清理"):
+            self.submit()
+        owned = self.controller.call_args.args[2]
+        self.assertEqual(git(self.origin, "rev-parse", owned), self.start)
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
+
+    def test_missing_proof_blocks_rescue_and_incomplete_publication_blocks_fast_forward(self):
+        self.commit(self.topic, "change")
+        self.scope.return_value = (["ios", "linux_go"], [])
+        with self.assertRaisesRegex(RuntimeError, "缺少完整"):
+            self.submit("--rescue-only")
+        self.controller.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "证明不完整"):
+            self.submit()
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
+        self.rescue.assert_not_called()
+
+    def test_lost_connection_keeps_owned_ref_and_resume_cleans_only_that_ref(self):
+        head = self.commit(self.topic, "change")
+        foreign = f"codex/studio-pre-{head[:12]}"
+        git(self.topic, "push", "origin", f"{self.start}:refs/heads/{foreign}")
+        self.controller.side_effect = subprocess.CalledProcessError(1, "publish")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.submit()
+        owned = self.controller.call_args.args[2]
+        self.assertEqual(git(self.origin, "rev-parse", owned), head)
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), self.original)
+        self.controller.side_effect = self.check_pre_branch
+        self.submit()
+        self.assertEqual(self.controller.call_args.args[2], owned)
+        self.assertNotIn(owned, self.remote_heads())
+        self.assertEqual(git(self.origin, "rev-parse", foreign), self.start)
+
+    def test_shared_hook_runs_in_old_and_new_worktrees_and_preserves_existing_hook(self):
+        scripts = self.main / "scripts"
+        for name in ("hook", "submit", "proof", "publish"):
+            shutil.copy(Path(submit.__file__).with_name(f"ci-apple-{name}.py"), scripts)
+        (scripts / "ci-pr-scope.sh").write_text('echo ios=true\necho ios_full=false\n')
+        git(self.main, "add", "scripts")
+        self.commit(self.main, "install")
+        gh = Path.home() / "gh"
+        gh.write_text('''#!/bin/sh
+case "$*" in
+  *git/ref/heads/main) printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}' "$(git rev-parse HEAD)";;
+  */user) echo '{"id":42,"login":"gaixianggeng"}';;
+  *statuses*) echo '[]';;
+  *) exit 1;;
+esac
+''')
+        gh.chmod(0o755)
+        os.environ["PATH"] = f"{gh.parent}:{os.environ['PATH']}"
+        hook = self.main / ".git/hooks/pre-push"
+        hook.write_text('#!/bin/sh\ncat >> "$HOME/previous"\n')
+        hook.chmod(0o755)
+        original = hook.read_bytes()
+        cmd = [sys.executable, "-I", "-B", str(scripts / "ci-apple-hook.py")]
+        for _ in range(2):
+            subprocess.run([*cmd, "--install"], cwd=self.main, check=True)
+        new = Path.home() / "new"
+        git(self.main, "worktree", "add", "-b", "codex/new", str(new))
+        for tree in (self.topic, new):
+            sha = self.commit(tree, "update")
+            ref = f"refs/heads/codex/{tree.name}"
+            with self.assertRaisesRegex(RuntimeError, "缺少 Studio 证明"):
+                git(tree, "push", "origin", f"HEAD:{ref}")
+            self.assertIn(f"{sha} {ref}", (Path.home() / "previous").read_text())
+            git(tree, "push", "origin", f"HEAD:{ref}", env=dict(os.environ, MIMI_ALLOW_HOSTED_PUSH="1"))
+            git(tree, "push", "origin", f":{ref}")
+        submit.push(self.topic, sha, "codex/via-submitter")
+        subprocess.run([*cmd, "--uninstall"], cwd=self.main, check=True)
+        self.assertEqual(hook.read_bytes(), original)
 
 
 if __name__ == "__main__":
