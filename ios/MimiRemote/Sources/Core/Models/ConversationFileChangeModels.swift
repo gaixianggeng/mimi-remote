@@ -112,8 +112,17 @@ struct ConversationFileChangeEntry: Codable, Hashable, Identifiable {
     static func countDiffLines(in diff: String) -> (added: Int, removed: Int) {
         var added = 0
         var removed = 0
+        var inHunk = false
         for line in diff.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            if line.hasPrefix("+++") || line.hasPrefix("---") {
+            if line.hasPrefix("@@") {
+                inHunk = true
+                continue
+            }
+            if line.hasPrefix("diff --git ") {
+                inHunk = false
+                continue
+            }
+            if !inHunk && (line.hasPrefix("+++ ") || line.hasPrefix("--- ") || line.hasPrefix("index ")) {
                 continue
             }
             if line.hasPrefix("+") {
@@ -370,6 +379,11 @@ struct TurnFileChangesSummary: Equatable {
     }
 
     private static func fallbackDiffText(for message: ConversationMessage) -> String? {
+        // 脱水历史项的 outputPreview 是 changes 数组的截断 JSON 预览，不是可解析的统一 Diff，
+        // 留空让详情页展示「打开完整输出」按钮按需拉取完整内容。
+        if message.activityPayload?.historyOutputID != nil {
+            return nil
+        }
         let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary = message.activityPayload?.summaryText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !content.isEmpty, content != summary {
@@ -404,6 +418,7 @@ struct ParsedUnifiedDiffHunk: Identifiable, Hashable {
         let rawLines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         var hunks: [Self] = []
         var currentHeader: String?
+        var inHunk = false
         var currentLines: [ParsedUnifiedDiffLine] = []
         var oldLine = 1
         var newLine = 1
@@ -419,13 +434,19 @@ struct ParsedUnifiedDiffHunk: Identifiable, Hashable {
             if rawLine.hasPrefix("@@") {
                 flush()
                 currentHeader = rawLine
+                inHunk = true
                 let starts = parseHunkStarts(from: rawLine)
                 oldLine = starts.old
                 newLine = starts.new
                 continue
             }
-            if rawLine.hasPrefix("diff --git ") || rawLine.hasPrefix("index ")
-                || rawLine.hasPrefix("--- ") || rawLine.hasPrefix("+++ ") {
+            if rawLine.hasPrefix("diff --git ") {
+                flush()
+                currentHeader = nil
+                inHunk = false
+                continue
+            }
+            if !inHunk && (rawLine.hasPrefix("index ") || rawLine.hasPrefix("--- ") || rawLine.hasPrefix("+++ ")) {
                 continue
             }
             if currentHeader == nil {

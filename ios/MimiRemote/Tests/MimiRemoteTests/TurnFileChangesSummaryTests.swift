@@ -183,4 +183,53 @@ final class TurnFileChangesSummaryTests: XCTestCase {
         XCTAssertEqual(hunks[0].lines.map(\.lineNumber), [10, 11, 11, 12])
         XCTAssertEqual(hunks[0].lines.map(\.text), ["keep", "removed", "added1", "added2"])
     }
+
+    func testUnifiedDiffParserAndCounterKeepTripleDashAndPlusLinesInsideHunks() {
+        let raw = """
+        diff --git a/doc.md b/doc.md
+        --- a/doc.md
+        +++ b/doc.md
+        @@ -1,2 +1,2 @@
+        --- old
+        +++ new
+         keep
+        """
+        let counts = ConversationFileChangeEntry.countDiffLines(in: raw)
+        XCTAssertEqual(counts.added, 1)
+        XCTAssertEqual(counts.removed, 1)
+
+        let hunks = ParsedUnifiedDiffHunk.parse(raw)
+        XCTAssertEqual(hunks.count, 1)
+        XCTAssertEqual(hunks[0].lines.map(\.kind), [.deletion, .addition, .context])
+        XCTAssertEqual(hunks[0].lines.map(\.lineNumber), [1, 1, 2])
+        XCTAssertEqual(hunks[0].lines.map(\.text), ["-- old", "++ new", "keep"])
+    }
+
+    func testDehydratedHistoryPreviewIsNotTreatedAsInlineDiff() {
+        let payload = ConversationActivityPayload(
+            category: .editFile,
+            displayTitle: "File change",
+            filePaths: ["ios/App.swift"],
+            fileChanges: [
+                ConversationFileChangeEntry(path: "ios/App.swift", kind: .update, addedLines: 0, removedLines: 0, diff: nil)
+            ],
+            outputPreview: #"[{"path":"ios/App.swift","kind":"update"}]"#,
+            historyOutputID: "hist-out-1"
+        )
+        let msg = ConversationMessage(
+            turnID: "turn-1",
+            role: .system,
+            kind: .fileChangeSummary,
+            content: payload.summaryText,
+            activityPayload: payload
+        )
+        let summary = TurnFileChangesSummary.build(
+            for: ConversationFileChanges(messageIDs: [msg.id]),
+            messagesByID: [msg.id: msg],
+            workspacePath: "/repo"
+        )
+        XCTAssertEqual(summary.modifiedFiles.count, 1)
+        XCTAssertNil(summary.modifiedFiles[0].diff)
+        XCTAssertEqual(summary.modifiedFiles[0].historyOutputID, "hist-out-1")
+    }
 }
