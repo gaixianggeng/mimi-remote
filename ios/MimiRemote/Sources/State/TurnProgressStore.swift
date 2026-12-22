@@ -215,7 +215,20 @@ struct TurnProgressContent: Equatable {
     }
 
     var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
-    var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
+    var hasPendingSteps: Bool {
+        planNeedsSync
+            || plan?.isCompleteList == false
+            || team?.isCompleteList == false
+            || plan?.steps.contains { $0.status != "completed" } == true
+            || team?.steps.contains { $0.status != "completed" } == true
+    }
+    var isAllCompleted: Bool {
+        !isEmpty && !hasPendingSteps && members.allSatisfy { $0.displayStatus == .completed }
+    }
+    var defaultExpanded: Bool {
+        guard !isAllCompleted else { return false }
+        return members.count < SubagentStatusPresentation.collapseThreshold
+    }
     var hiddenFailures: Int { max(0, (counts[.failed] ?? 0) - MemberWindow.failurePreview) }
 }
 
@@ -265,6 +278,7 @@ struct TurnProgressDisclosure: Equatable {
     var memberLimit = MemberWindow.batch
     var showsPlan = false
     var showsTeam = false
+    var showsCompletedMembers = false
 
     mutating func toggleSteps(team: Bool) {
         if team { showsTeam.toggle() }
