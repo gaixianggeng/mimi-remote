@@ -682,6 +682,23 @@ struct SessionIndexRow: View {
         return hasSearchSnippet ? 2 : 1
     }
 
+    /// 同一会话在所有筛选中的来源标识必须一致：
+    /// Antigravity 的 `CLI` / `Other` 来源优先于通用助手标签，避免「全部助手」显示 `Agy`、
+    /// 单助手筛选却显示来源胶囊（#1602）；其余运行时仍只在需要时显示精简助手标签。
+    static func badgeTitle(
+        for session: AgentSession,
+        leadingSlot: SessionIndexRowLeadingSlot,
+        showsRuntimeBadge: Bool
+    ) -> String? {
+        if let originBadgeTitle = session.antigravityOriginBadgeTitle {
+            return originBadgeTitle
+        }
+        guard leadingSlot == .geometricGlyph, showsRuntimeBadge else {
+            return nil
+        }
+        return SessionRuntimePresentation.listPresentation(for: session)?.compactBadgeTitle
+    }
+
     /// 视觉上省略的默认状态仍要交给 VoiceOver；已经显示在行内的状态不重复朗读。
     static func accessibilityValue(
         status: AgentSessionDisplayStatus,
@@ -958,13 +975,12 @@ struct SessionIndexRow: View {
                 cwdMissingBadge(tokens: tokens, allowsWrapping: false)
             }
 
-            if leadingSlot == .geometricGlyph,
-               showsRuntimeBadge,
-               let runtimeBadgeTitle = SessionRuntimePresentation.listPresentation(for: session)?.compactBadgeTitle {
-                SessionOriginBadge(title: runtimeBadgeTitle)
-                    .layoutPriority(2)
-            } else if let originBadgeTitle = session.antigravityOriginBadgeTitle {
-                SessionOriginBadge(title: originBadgeTitle)
+            if let badgeTitle = Self.badgeTitle(
+                for: session,
+                leadingSlot: leadingSlot,
+                showsRuntimeBadge: showsRuntimeBadge
+            ) {
+                SessionOriginBadge(title: badgeTitle)
                     .layoutPriority(2)
             }
 
