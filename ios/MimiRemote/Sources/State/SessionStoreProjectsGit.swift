@@ -1631,13 +1631,16 @@ extension SessionStore {
             )
             guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
             if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
-                // 历史成功后只补状态；失败时用完整回放补齐。
-                connectWebSocket(
-                    sessionsByID[reconnectSessionID] ?? session,
-                    isReconnectAttempt: true,
-                    replayBufferedEvents: !didReconcileHistorySnapshot,
-                    allowNonRunning: true
-                )
+                let latest = sessionsByID[reconnectSessionID] ?? session
+                if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latest, refreshInBackground: true) {
+                    // 历史成功后只补状态；失败时用完整回放补齐。
+                    connectWebSocket(
+                        latest,
+                        isReconnectAttempt: true,
+                        replayBufferedEvents: !didReconcileHistorySnapshot,
+                        allowNonRunning: true
+                    )
+                }
             }
         }
 

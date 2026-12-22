@@ -409,6 +409,9 @@ extension SessionStore {
             activeWriterConflictLeases.insert(lease)
         } else {
             activeWriterConflictLeases.remove(lease)
+            if writerConflictRetryLease == lease {
+                writerConflictRetryLease = nil
+            }
             releaseDesktopQueue(for: lease)
         }
     }
