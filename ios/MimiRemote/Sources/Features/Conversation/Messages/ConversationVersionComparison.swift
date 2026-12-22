@@ -12,7 +12,7 @@ struct ConversationVersionComparison: View {
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.dynamicTypeSize) private var dynamicType
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @ScaledMetric(relativeTo: .body) private var minimum: CGFloat = 232
     @State private var contentHeight: CGFloat?
 
@@ -84,7 +84,7 @@ private struct A2UISelectionSnapshot: View {
     let form: A2UIForm
     let other: A2UIForm
     @EnvironmentObject private var theme: ThemeStore
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @Environment(\.colorScheme) private var scheme
 
     private func rows(_ id: String) -> [String] {
@@ -141,7 +141,7 @@ private struct HTMLComparisonImages: View {
     @State private var display: Display = .both
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var theme: ThemeStore
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
 
     var body: some View {
         VStack(spacing: 16) {

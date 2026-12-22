@@ -27,7 +27,7 @@ struct A2UIReviewView: View {
     let review: A2UIReview
     let panels: ConversationA2UIPanels
     @EnvironmentObject private var theme: ThemeStore
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @EnvironmentObject private var store: SessionStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
