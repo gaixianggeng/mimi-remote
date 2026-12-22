@@ -1308,6 +1308,22 @@
         }
       }
     },
+    "ui.a2ui_again": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新开始"
+          }
+        }
+      }
+    },
     "ui.a2ui_before": {
       "localizations": {
         "en": {
@@ -1352,6 +1368,118 @@
           "stringUnit": {
             "state": "translated",
             "value": "有变化"
+          }
+        }
+      }
+    },
+    "ui.a2ui_checked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks completed (out of 40)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查项目数（共 40 项）"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_finished": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finished"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_reading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$@ remaining"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 剩余 %2$@"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备就绪"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_reset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset timer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计时复位"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计时中"
           }
         }
       }
@@ -1416,6 +1544,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "你选过 %@，新版本修改了默认值。请选择要用的值。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_coverage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviewed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查"
           }
         }
       }
@@ -1644,6 +1788,22 @@
         }
       }
     },
+    "ui.a2ui_graph": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blue and violet hills"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蓝紫色丘陵"
+          }
+        }
+      }
+    },
     "ui.a2ui_incomplete": {
       "localizations": {
         "en": {
@@ -1708,6 +1868,22 @@
         }
       }
     },
+    "ui.a2ui_length": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus length"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注时长"
+          }
+        }
+      }
+    },
     "ui.a2ui_multiple": {
       "localizations": {
         "en": {
@@ -1720,6 +1896,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "可多选"
+          }
+        }
+      }
+    },
+    "ui.a2ui_native_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Native"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生"
           }
         }
       }
@@ -1788,6 +1980,54 @@
         }
       }
     },
+    "ui.a2ui_pause": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        }
+      }
+    },
+    "ui.a2ui_progress_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drag the slider or use a preset to see how review progress changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖动滑块或点快捷值，看看检查进度如何变化。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_progress_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进度"
+          }
+        }
+      }
+    },
     "ui.a2ui_prompt": {
       "localizations": {
         "en": {
@@ -1836,6 +2076,22 @@
         }
       }
     },
+    "ui.a2ui_resume": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        }
+      }
+    },
     "ui.a2ui_review": {
       "localizations": {
         "en": {
@@ -1868,6 +2124,70 @@
         }
       }
     },
+    "ui.a2ui_samples": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local examples"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地样例"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scene_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an interactive graphic for my request. Use this A2UI 1.0 example as a guide. Write a UTF-8 .a2ui.jsonl project file with one JSON message per line. In the reply, include a relative Markdown link like [Explore](./scene.a2ui.jsonl) and a short explanation. Use only Column, Row, Text, Divider, ChoicePicker, Slider and the five Mimi components in the example. Keep @catalogId on those components. Illustration layers use 0–1000 coordinates. ProgressRing reads a Slider or Countdown by ID. Countdown uses whole seconds or minutes. Presets target the same components. Conditional can switch captions and presets from a single choice. Give each input a unique visible label. Do not use scripts, external resources or actions. Keep IDs stable on revisions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按当前需求做一张可直接操作的原生交互图。参考下面的 A2UI 1.0 示例，在项目中新建 UTF-8 编码的 .a2ui.jsonl 文件，每行一条 JSON 消息。回复中简要说明用法，附相对路径链接，例如 [查看交互图](./scene.a2ui.jsonl)。仅使用 Column、Row、Text、Divider、ChoicePicker、Slider 和示例中的五个 Mimi 扩展组件。扩展组件要保留 @catalogId。Illustration 图层坐标范围为 0 到 1000。ProgressRing 通过 ID 读取 Slider 或 Countdown，倒计时使用整数秒或分钟。Presets 为它们提供快捷值。Conditional 可以按单选结果切换提示与快捷值。每个输入项都要有唯一的可见标签。不要使用脚本、外部资源或动作。修改时保留原有 ID。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scene_shortcut": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask for an interactive graphic"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让 Agent 生成原生交互图"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scenery": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sunrise over mountain ridges and pine trees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "山间日出与松林"
+          }
+        }
+      }
+    },
     "ui.a2ui_shortcut": {
       "localizations": {
         "en": {
@@ -1880,6 +2200,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "让 Agent 提供交互方案"
+          }
+        }
+      }
+    },
+    "ui.a2ui_simple_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Form"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表单"
+          }
+        }
+      }
+    },
+    "ui.a2ui_start": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始"
           }
         }
       }
@@ -1944,6 +2296,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "此方案包含暂不支持的功能，请让 Agent 提供简化版。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_visual_after": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause before changing the duration. The quote button copies your current choice into a draft."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停后可以更换时长。点引号可以把当前选择带到草稿。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_visual_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try the timer here. Choose B for quick durations."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以直接在这里计时。选方案 B 能快速切换时长。"
           }
         }
       }

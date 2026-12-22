@@ -156,6 +156,35 @@ final class A2UIIntegrationTests: XCTestCase {
         }
     }
 
+    func testAllProvidersReviewAStableClockReadingAndRejectEditsAfterOpeningReview() async throws {
+        for provider in ["codex", "claude", "agy"] {
+            let (store, client) = fixture(provider, content: A2UIVisualExamples.focus)
+            let panels = ConversationA2UIPanels()
+            let panel = try await open(key, in: panels, store: store)
+            let form = try XCTUnwrap(panel.form)
+            let clock = try XCTUnwrap(form.surface.fields.first { $0.id == "clock" })
+            let plan = try XCTUnwrap(form.surface.fields.first { $0.id == "plan" })
+            let destination = try XCTUnwrap(store.quoteDestination(for: panel.request.selection))
+            let draft = ComposerDraftScopeKey.session("thread")
+            panel.form?.set(.choices(["b"]), for: plan)
+            panel.form?.set(.number(15), for: clock)
+            panel.form?.toggleClock(clock.id)
+            let active = try XCTUnwrap(panel.form)
+            let stale = A2UIReview(panel: panel, snapshot: active, destination: destination)
+            panel.form?.resetClock(clock.id)
+            XCTAssertThrowsError(try stale.append(asJSON: false, comment: "", panels: panels, to: store))
+            XCTAssertTrue(store.composerDraft(for: draft).isEmpty)
+            panel.form?.toggleClock(clock.id)
+            let timer = try XCTUnwrap(panel.form)
+            let review = A2UIReview(panel: panel, snapshot: timer, destination: destination)
+            let original = try XCTUnwrap(review.summary(asJSON: false))
+            XCTAssertNotEqual(timer.summary(asJSON: false, at: .now.advanced(by: .seconds(7))), original)
+            try review.append(asJSON: false, comment: "  keep  ", panels: panels, to: store)
+            XCTAssertEqual(store.composerDraft(for: draft).text, original + "\nkeep")
+            XCTAssertEqual(client.requestedFileReadPaths, [file.path])
+        }
+    }
+
     func testInvalidOrDeletedPanelsCannotQuoteAndMemoryPressureRevokesReview() async throws {
         let broken = fixture(content: "{}").0
         let bad = try await open(key, in: ConversationA2UIPanels(), store: broken)

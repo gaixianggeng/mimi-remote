@@ -99,7 +99,7 @@ echo "==> iOS conversation regressions"
 # - ConversationSnapshotTests：用户气泡/助手文档流、复杂 Markdown、图片和活动行的关键视觉回归。
 # - ConversationQuestionReplyTests：Desktop 异步提问答复的结构化投影，以及实时、重进和分页历史的一致顺序。
 # - MarkdownRenderingTests：proposed_plan 流式和完整渲染。
-# - A2UIDocumentTests / A2UIIntegrationTests：项目内交互方案、组件协议、表单更新和草稿确认。
+# - A2UIDocumentTests / A2UIVisualTests / A2UIIntegrationTests：组件协议、图形与计时、表单更新和草稿确认。
 # - HTMLArtifactTests / CodexHTMLAccessTests：正文预览位置、受限读取、图文引用和草稿隔离。
 # - ConversationImageGalleryTests：多图画廊收集、下拉返回手势判定、预览文件缓存隔离与视图承载。
 # - PairingLinkTests：Endpoint allowlist、ATS 传输策略、Host capability 隔离和 stale lease。
@@ -412,6 +412,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationSnapshotTests \
   -only-testing:MimiRemoteTests/MarkdownRenderingTests \
   -only-testing:MimiRemoteTests/A2UIDocumentTests \
+  -only-testing:MimiRemoteTests/A2UIVisualTests \
   -only-testing:MimiRemoteTests/A2UIIntegrationTests \
   -only-testing:MimiRemoteTests/HTMLArtifactTests \
   -only-testing:MimiRemoteTests/CodexHTMLAccessTests \

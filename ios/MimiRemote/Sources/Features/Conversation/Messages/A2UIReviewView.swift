@@ -7,6 +7,11 @@ struct A2UIReview: Identifiable {
     let snapshot: A2UIForm
     let destination: ConversationQuoteDestination
     let quote: ConversationQuote
+    private let capturedAt = A2UICountdown.Instant.now
+
+    func summary(asJSON: Bool) -> String? {
+        snapshot.summary(asJSON: asJSON, at: capturedAt)
+    }
 
     init(panel: A2UIPanel, snapshot: A2UIForm, destination: ConversationQuoteDestination) {
         self.panel = panel
@@ -17,7 +22,7 @@ struct A2UIReview: Identifiable {
 
     func append(asJSON: Bool, comment: String, panels: ConversationA2UIPanels, to store: SessionStore) throws {
         guard panels.accepts(panel, snapshot: snapshot, store: store),
-              let summary = snapshot.summary(asJSON: asJSON) else { throw ConversationQuoteFailure.unavailable }
+              let summary = summary(asJSON: asJSON) else { throw ConversationQuoteFailure.unavailable }
         let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
         try quote.append(to: store, destination: destination, text: note.isEmpty ? summary : summary + "\n" + note)
     }
@@ -39,7 +44,7 @@ struct A2UIReviewView: View {
 
     private var detents: Set<PresentationDetent> {
         if dynamicType.isAccessibilitySize || review.snapshot.surface.fields.count > 3 { return [.large] }
-        return [.medium, .large]
+        return [.height(max(320, (contentHeight ?? 310) + 76)), .large]
     }
 
     var body: some View {
@@ -54,7 +59,7 @@ struct A2UIReviewView: View {
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("conversation.controls.format")
                     VStack(alignment: .leading, spacing: 16) {
-                        Text(verbatim: review.snapshot.summary(asJSON: asJSON) ?? "")
+                        Text(verbatim: review.summary(asJSON: asJSON) ?? "")
                             .font(asJSON ? .callout.monospaced() : theme.uiFont(size: typography.body))
                             .foregroundStyle(colors.primaryText)
                             .fixedSize(horizontal: false, vertical: true)

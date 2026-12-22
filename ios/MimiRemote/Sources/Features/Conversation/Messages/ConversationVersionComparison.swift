@@ -90,6 +90,7 @@ private struct A2UISelectionSnapshot: View {
     private func rows(_ id: String) -> [String] {
         switch form.surface.nodes[id] {
         case .column(let ids), .row(let ids): ids.flatMap(rows)
+        case .conditional(let branch): form.activeChild(branch).map(rows) ?? []
         case .text, .field: [id]
         default: []
         }
@@ -108,6 +109,10 @@ private struct A2UISelectionSnapshot: View {
     var body: some View {
         let colors = theme.tokens(for: scheme)
         VStack(alignment: .leading, spacing: 12) {
+            if let cover = form.surface.cover {
+                A2UIIllustrationView(image: cover, form: form, live: false)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
             ForEach(rows("root"), id: \.self) { id in
                 if let text = display(id, in: form) {
                     let changed = text != display(id, in: other)

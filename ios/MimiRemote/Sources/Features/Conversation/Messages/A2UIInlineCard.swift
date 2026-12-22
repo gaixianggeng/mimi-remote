@@ -18,8 +18,9 @@ struct A2UIInlineCard: View {
             let panel = panels.panel(for: key, in: context.scope)
             let enabled = context.scope.permits(key.artifact)
             let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+            let visual = panel?.isExpanded == true && panel?.problem == nil && panel?.form?.surface.cover != nil
             VStack(alignment: .leading, spacing: 12) {
-                header(panel, enabled: enabled, busy: panels.busy)
+                if !visual { header(panel, enabled: enabled, busy: panels.busy) }
                 if let panel, panel.isExpanded {
                     if let problem = panel.problem {
                         Text(problem.description)
@@ -28,19 +29,24 @@ struct A2UIInlineCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("conversation.controls.problem")
                     } else if let form = panel.form {
-                        Divider()
+                        if !visual { Divider() }
                         A2UIControlNode(id: "root", panel: panel)
+                            .environment(\.a2uiAccent, accent(for: form))
                             .disabled(panel.loading)
-                        footer(panel, form)
-                            .disabled(panel.loading)
+                        if visual {
+                            visualFooter(panel, form, busy: panels.busy)
+                        } else {
+                            footer(panel, form).disabled(panel.loading)
+                        }
                     }
                 }
             }
             .buttonStyle(.plain)
             .tint(colors.accent)
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            .padding(.horizontal, visual ? 0 : 14).padding(.vertical, visual ? 0 : 10)
             .frame(maxWidth: 580, alignment: .leading)
             .background(colors.elevatedSurface, in: shape)
+            .clipShape(shape)
             .overlay { shape.strokeBorder(colors.border) }
             .accessibilityElement(children: .contain)
             .modifier(AutomaticConversationPreview(key: key))
@@ -57,6 +63,11 @@ struct A2UIInlineCard: View {
                 review = nil
             }
         }
+    }
+
+    private func accent(for form: A2UIForm) -> A2UISceneAccent? {
+        guard let child = form.surface.cover?.child, case .ring(let ring) = form.surface.nodes[child] else { return nil }
+        return A2UISceneAccent(ring.tint, scheme: scheme)
     }
 
     private func header(_ panel: A2UIPanel?, enabled: Bool, busy: Bool) -> some View {
@@ -172,6 +183,67 @@ struct A2UIInlineCard: View {
             .foregroundStyle(colors.primaryActionForeground)
             .disabled(!form.canQuote)
             .accessibilityIdentifier("conversation.controls.review")
+        }
+    }
+
+    private func visualFooter(_ panel: A2UIPanel, _ form: A2UIForm, busy: Bool) -> some View {
+        let destination = store.quoteDestination(for: panel.request.selection)
+        return VStack(alignment: .leading, spacing: 0) {
+            if !form.surface.fields.isEmpty && (!form.canQuote || destination == nil) {
+                Text(L10n.text(destination == nil ? "ui.html_quote_unavailable" : "ui.a2ui_incomplete"))
+                    .font(theme.uiFont(size: typography.footnote))
+                    .foregroundStyle(colors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
+            }
+            Divider()
+            HStack(spacing: 0) {
+                Button { panel.isExpanded = false } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.up")
+                        Text(verbatim: key.artifact.name).lineLimit(1).truncationMode(.middle)
+                    }
+                    .padding(.leading, 8)
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityValue(L10n.text("ui.a2ui_expanded"))
+                .accessibilityIdentifier("conversation.controls.open")
+                if panel.previous != nil {
+                    Button { comparing = true } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(L10n.text("ui.a2ui_compare"))
+                    .accessibilityIdentifier("conversation.controls.compare")
+                }
+                if panel.loading {
+                    ProgressView().controlSize(.small).frame(width: 44, height: 44)
+                } else {
+                    Button(action: open) {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .disabled(busy)
+                    .accessibilityLabel(L10n.text("ui.refresh"))
+                    .accessibilityIdentifier("conversation.controls.refresh")
+                }
+                if !form.surface.fields.isEmpty, let destination {
+                    Button {
+                        review = A2UIReview(panel: panel, snapshot: form, destination: destination)
+                    } label: {
+                        Image(systemName: "quote.opening")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .disabled(!form.canQuote)
+                    .accessibilityLabel(L10n.text("ui.a2ui_review"))
+                    .accessibilityIdentifier("conversation.controls.review")
+                }
+            }
+            .font(theme.uiFont(size: min(typography.footnote, 22), weight: .medium))
+            .foregroundStyle(colors.secondaryText)
+            .padding(.horizontal, 6)
+            .disabled(panel.loading)
         }
     }
 

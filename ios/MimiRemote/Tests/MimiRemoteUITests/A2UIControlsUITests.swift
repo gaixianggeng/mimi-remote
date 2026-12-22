@@ -137,10 +137,15 @@ final class A2UIControlsUITests: XCTestCase {
         let app = launch(["--debug-html-codex", "--debug-inline-controls", "--debug-html-long-history"])
         tap(app, "option.plan.1")
         let slider = app.sliders["conversation.controls.slider.duration"].firstMatch
-        XCTAssertTrue(slider.waitForExistence(timeout: 6))
-        slider.adjust(toNormalizedSliderPosition: 2.0 / 11.0)
+        XCTAssertTrue(slider.wait(for: \.isHittable, toEqual: true, timeout: 6))
         let value = app.staticTexts["conversation.controls.value.duration"].firstMatch
-        XCTAssertEqual(value.label, "15")
+        XCTAssertEqual(value.label, "25")
+        // Drag horizontally inside the long, vertically scrolling timeline.
+        // The sample has 11 divisions from 5 to 60 minutes.
+        let start = slider.coordinate(withNormalizedOffset: CGVector(dx: 4.0 / 11.0, dy: 0.5))
+        let end = slider.coordinate(withNormalizedOffset: CGVector(dx: 2.0 / 11.0, dy: 0.5))
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+        XCTAssertTrue(value.wait(for: \.label, toEqual: "15", timeout: 3))
         let device = XCUIDevice.shared
         let orientation = device.orientation
         defer { device.orientation = orientation.isLandscape ? orientation : .portrait }

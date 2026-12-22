@@ -1089,6 +1089,10 @@ struct AddContentPanel: View {
                         onShortcut(A2UIPrompt.text)
                     }
                     .accessibilityIdentifier("composer.controls.prompt")
+                    shortcutRow(L10n.text("ui.a2ui_scene_shortcut"), icon: "circle.dashed", tokens: tokens) {
+                        onShortcut(A2UIVisualExamples.prompt)
+                    }
+                    .accessibilityIdentifier("composer.controls.visualPrompt")
                 }
                 ForEach(Self.shortcuts, id: \.self) { shortcut in
                     shortcutRow(shortcut, icon: "bolt.fill", tokens: tokens) { onShortcut(shortcut) }

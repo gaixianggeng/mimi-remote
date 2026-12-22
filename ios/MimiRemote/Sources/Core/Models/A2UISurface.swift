@@ -26,6 +26,10 @@ struct A2UISurface: Equatable, Sendable {
         case text(String, style: TextStyle)
         case divider
         case field(Field)
+        case illustration(Illustration)
+        case ring(Ring)
+        case presets(Presets)
+        case conditional(Branch)
     }
 
     struct Option: Equatable, Sendable {
@@ -64,6 +68,7 @@ struct A2UISurface: Equatable, Sendable {
         enum Kind: Equatable, Sendable {
             case picker([Option], multiple: Bool)
             case slider(Scale)
+            case countdown(IntervalUnit)
         }
 
         let id: String
@@ -71,6 +76,7 @@ struct A2UISurface: Equatable, Sendable {
         let path: String?
         let kind: Kind
         let initial: Value
+        var chips = false
 
         func accepts(_ value: Value) -> Bool {
             switch (kind, value) {
@@ -80,6 +86,8 @@ struct A2UISurface: Equatable, Sendable {
                     && unique.isSubset(of: options.map(\.value))
             case (.slider(let scale), .number(let number)):
                 return scale.accepts(number)
+            case (.countdown(let unit), .number(let number)):
+                return unit.accepts(number)
             default:
                 return false
             }
@@ -92,7 +100,9 @@ struct A2UISurface: Equatable, Sendable {
 
         func display(_ value: Value) -> String {
             switch value {
-            case .number(let number): return Self.format(number)
+            case .number(let number):
+                if case .countdown(let unit) = kind { return unit.display(number) }
+                return Self.format(number)
             case .choices: return visibleLabels(value).joined(separator: " · ")
             }
         }
@@ -121,6 +131,7 @@ struct A2UIForm: Equatable, Sendable {
     let surface: A2UISurface
     private(set) var edits: [String: Value] = [:]
     private(set) var conflicts: [String: Conflict] = [:]
+    private(set) var clocks: [String: A2UICountdown] = [:]
 
     init(_ surface: A2UISurface, restoring old: Self? = nil) {
         self.surface = surface
@@ -131,13 +142,16 @@ struct A2UIForm: Equatable, Sendable {
                 conflicts[field.id] = conflict
                 continue
             }
-            guard let edit = old.edits[field.id] else { continue }
+            let ticking = old.clocks[field.id]
+            guard let edit = old.edits[field.id] ?? (ticking != nil ? previous.initial : nil) else { continue }
             let label = previous.display(edit)
             guard previous.path == field.path, previous.label == field.label, field.accepts(edit),
+                  previous.intervalUnit == field.intervalUnit,
                   previous.visibleLabels(edit) == field.visibleLabels(edit) else {
                 conflicts[field.id] = Conflict(previous: label, canKeep: false)
                 continue
             }
+            if let ticking { clocks[field.id] = ticking }
             guard edit != field.initial else { continue }
             edits[field.id] = edit
             if previous.initial != field.initial || old.conflicts[field.id] != nil {
@@ -159,6 +173,7 @@ struct A2UIForm: Equatable, Sendable {
 
     mutating func set(_ value: Value, for field: Field) {
         guard surface.nodes[field.id] == .field(field), field.accepts(value) else { return }
+        if value != self.value(for: field) { clocks[field.id] = nil }
         edits[field.id] = value == field.initial ? nil : value
         conflicts[field.id] = nil
     }
@@ -173,10 +188,15 @@ struct A2UIForm: Equatable, Sendable {
 
     /// Both formats disclose exactly the same visible fields. Catalog identifiers, binding
     /// paths, hidden option values and the rest of the data model never enter the draft.
-    func summary(asJSON: Bool) -> String? {
+    func summary(asJSON: Bool, at now: A2UICountdown.Instant = .now) -> String? {
         guard canQuote else { return nil }
+        func visible(_ field: Field) -> String {
+            let text = field.display(value(for: field))
+            guard let clock = clocks[field.id] else { return text }
+            return text + " · " + clock.reading(at: now).description
+        }
         if !asJSON {
-            return surface.fields.map { "\($0.label) · \($0.display(value(for: $0)))" }.joined(separator: "\n")
+            return surface.fields.map { "\($0.label) · \(visible($0))" }.joined(separator: "\n")
         }
         var rows = [[String: Any]]()
         for field in surface.fields {
@@ -184,6 +204,8 @@ struct A2UIForm: Equatable, Sendable {
             switch value {
             case .choices:
                 rows.append(["label": field.label, "value": field.visibleLabels(value)])
+            case .number where field.intervalUnit != nil:
+                rows.append(["label": field.label, "value": visible(field)])
             case .number(let number):
                 rows.append(["label": field.label, "value": Field.visibleNumber(number)])
             }
@@ -191,5 +213,33 @@ struct A2UIForm: Equatable, Sendable {
         guard let data = try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys, .withoutEscapingSlashes])
         else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+extension A2UIForm {
+    func countdown(_ id: String) -> A2UICountdown? {
+        guard case .field(let field) = surface.nodes[id], case .countdown(let unit) = field.kind,
+              case .number(let amount) = value(for: field), unit.accepts(amount) else { return nil }
+        return clocks[id] ?? A2UICountdown(seconds: Int(amount) * unit.seconds)
+    }
+
+    mutating func toggleClock(
+        _ id: String, expecting phase: A2UICountdown.Phase? = nil, at now: A2UICountdown.Instant = .now
+    ) {
+        guard conflicts[id] == nil, var timer = countdown(id) else { return }
+        // A pause tap arriving just as the clock expires must not restart it.
+        if let phase, timer.reading(at: now).phase != phase { return }
+        timer.toggle(at: now)
+        clocks[id] = timer
+    }
+
+    func comparisonSnapshot(at now: A2UICountdown.Instant = .now) -> Self {
+        var frozen = self
+        frozen.clocks = clocks.mapValues { $0.snapshot(at: now) }
+        return frozen
+    }
+
+    mutating func resetClock(_ id: String) {
+        clocks[id] = nil
     }
 }

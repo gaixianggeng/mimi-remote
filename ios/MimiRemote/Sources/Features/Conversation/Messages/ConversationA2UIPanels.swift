@@ -63,7 +63,7 @@ final class A2UIPanel {
         if candidate?.surface.id != surface.id || candidate?.surface.generation != surface.generation {
             previous = nil
         } else if candidate?.surface.version != surface.version {
-            previous = candidate
+            previous = candidate?.comparisonSnapshot()
         }
         // Another reply can supply comparison context, never the new reply's edits.
         form = A2UIForm(surface, restoring: form)

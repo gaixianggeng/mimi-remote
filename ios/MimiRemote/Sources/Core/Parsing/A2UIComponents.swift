@@ -2,7 +2,7 @@ import CoreFoundation
 import Foundation
 
 extension A2UIDocument {
-    private static func string(_ raw: Any?, limit: Int = 96, multiline: Bool = false) throws -> String {
+    static func string(_ raw: Any?, limit: Int = 96, multiline: Bool = false) throws -> String {
         guard let text = raw as? String, !text.isEmpty, text.utf8.count <= limit * 4, text.count <= limit,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               multiline || text == text.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -13,20 +13,20 @@ extension A2UIDocument {
         return text
     }
 
-    private static func number(_ raw: Any?) throws -> Double {
+    static func number(_ raw: Any?) throws -> Double {
         guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
               n.doubleValue.isFinite, abs(n.doubleValue) <= 1_000_000 else { throw Failure.malformed }
         return n.doubleValue
     }
 
-    private static func path(_ raw: Any?) throws -> String? {
+    static func path(_ raw: Any?) throws -> String? {
         guard let object = raw as? Object else { return nil }
         guard object.count == 1, let pointer = object["@path"] as? String else { throw Failure.unsupported }
         _ = try segments(pointer)
         return pointer
     }
 
-    private static func resolve(_ raw: Any?, model: Object) throws -> Any {
+    static func resolve(_ raw: Any?, model: Object) throws -> Any {
         guard let raw else { throw Failure.malformed }
         guard let pointer = try path(raw) else { return raw }
         var result: Any = model
@@ -39,7 +39,14 @@ extension A2UIDocument {
 
     /// Validate the allowlist even if a later line replaces this component.
     static func validateComponent(_ item: Object) throws {
-        let shared: Set<String> = ["id", "component"]
+        if let declared = item["@catalogId"] {
+            if declared as? String == visualCatalog {
+                _ = try visualNode(item, model: nil)
+                return
+            }
+            guard declared as? String == catalog else { throw Failure.unsupported }
+        }
+        let shared: Set<String> = ["id", "component", "@catalogId"]
         switch item["component"] as? String {
         case "Column", "Row":
             try checkKeys(item, shared.union(["children"]))
@@ -90,6 +97,10 @@ extension A2UIDocument {
     }
 
     static func makeNode(_ id: String, _ item: Object, model: Object) throws -> A2UISurface.Node {
+        if item["@catalogId"] as? String == visualCatalog {
+            guard let node = try visualNode(item, model: model) else { throw Failure.malformed }
+            return node
+        }
         switch item["component"] as? String {
         case "Column", "Row":
             guard let ids = item["children"] as? [String] else { throw Failure.malformed }
@@ -112,7 +123,8 @@ extension A2UIDocument {
             let multiple = item["variant"] as? String == "multipleSelection"
             let label = try string(resolve(item["label"], model: model))
             return .field(try .init(id: id, label: label, path: path(item["value"]),
-                                    kind: .picker(choices, multiple: multiple), initial: .choices(choice)))
+                                    kind: .picker(choices, multiple: multiple), initial: .choices(choice),
+                                    chips: item["displayStyle"] as? String == "chips"))
         case "Slider":
             let label = try string(resolve(item["label"], model: model))
             let value = try number(resolve(item["value"], model: model))

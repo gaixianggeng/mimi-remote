@@ -9,42 +9,57 @@ struct A2UITypography: DynamicProperty {
     @ScaledMetric(relativeTo: .caption) var caption: CGFloat = 12
 }
 
-/// Rows and short choices use equal columns when they fit. Stack them in reading
-/// order when a narrow split view or a large font leaves too little room.
+/// Layout rows stack in reading order when they don't fit. Choices and quick
+/// values can instead wrap to balanced rows, e.g. two rows of two on a phone.
 struct A2UIColumns: Layout {
     let minimum: CGFloat
     var spacing: CGFloat = 10
+    var wraps = false
 
-    private func metrics(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (CGFloat, CGFloat, Bool) {
-        let proposed = proposal.width ?? minimum
-        let width = proposed.isFinite ? max(0, proposed) : minimum
-        let count = CGFloat(max(subviews.count, 1))
-        let cell = (width - spacing * (count - 1)) / count
-        return (width, cell >= minimum ? cell : width, cell >= minimum)
+    func columnCount(width: CGFloat, count: Int) -> Int {
+        guard count > 1 else { return 1 }
+        let capacity = (1...count).last { CGFloat($0) * (minimum + spacing) <= width + spacing } ?? 1
+        if !wraps { return capacity == count ? count : 1 }
+        let rows = (count + capacity - 1) / capacity
+        return (count + rows - 1) / rows
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews, at origin: CGPoint? = nil) -> CGFloat {
+        let columns = columnCount(width: width, count: subviews.count)
+        let cell = (width - spacing * CGFloat(columns - 1)) / CGFloat(columns)
+        let proposal = ProposedViewSize(width: cell, height: nil)
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let column = index % columns
+            if column == 0, index > 0 {
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, subview.sizeThatFits(proposal).height)
+            if let origin {
+                let x = origin.x + CGFloat(column) * (cell + spacing)
+                subview.place(at: CGPoint(x: x, y: origin.y + y), anchor: .topLeading, proposal: proposal)
+            }
+        }
+        return y + rowHeight
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let (width, cell, horizontal) = metrics(proposal, subviews)
-        let heights = subviews.map { $0.sizeThatFits(.init(width: cell, height: nil)).height }
-        let total = heights.reduce(0, +) + spacing * CGFloat(max(0, heights.count - 1))
-        return CGSize(width: width, height: horizontal ? heights.max() ?? 0 : total)
+        let proposed = proposal.width ?? minimum
+        let width = proposed.isFinite ? max(0, proposed) : minimum
+        return CGSize(width: width, height: arrange(width: width, subviews: subviews))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let (_, cell, horizontal) = metrics(.init(width: bounds.width, height: nil), subviews)
-        let size = ProposedViewSize(width: cell, height: nil)
-        var origin = bounds.origin
-        for subview in subviews {
-            subview.place(at: origin, anchor: .topLeading, proposal: size)
-            if horizontal { origin.x += cell + spacing }
-            else { origin.y += subview.sizeThatFits(size).height + spacing }
-        }
+        _ = arrange(width: bounds.width, subviews: subviews, at: bounds.origin)
     }
 }
 
 struct A2UIControlNode: View {
     let id: String
     let panel: A2UIPanel
+    @Environment(\.a2uiAccent) private var accent
     @EnvironmentObject private var theme: ThemeStore
     private var typography = A2UITypography()
     @Environment(\.colorScheme) private var scheme
@@ -57,7 +72,10 @@ struct A2UIControlNode: View {
             switch node {
             case .column(let ids):
                 VStack(alignment: .leading, spacing: id == "root" ? 16 : 5) {
-                    ForEach(ids, id: \.self) { A2UIControlNode(id: $0, panel: panel) }
+                    ForEach(ids, id: \.self) { child in
+                        A2UIControlNode(id: child, panel: panel)
+                            .padding(.horizontal, id == "root" && form.surface.cover != nil && child != ids.first ? 14 : 0)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             case .row(let ids):
@@ -73,6 +91,18 @@ struct A2UIControlNode: View {
                 Divider()
             case .field(let field):
                 fieldView(field, form: form)
+            case .illustration(let image):
+                A2UIIllustrationView(image: image, form: form)
+                    .clipShape(RoundedRectangle(cornerRadius: form.surface.cover == image ? 0 : 16))
+            case .ring(let ring):
+                A2UIRingView(id: id, ring: ring, form: form)
+                    .frame(height: 196)
+            case .conditional(let branch):
+                ForEach([form.activeChild(branch)].compactMap { $0 }, id: \.self) { child in
+                    A2UIControlNode(id: child, panel: panel)
+                }
+            case .presets(let presets):
+                A2UIPresetsView(id: id, presets: presets, panel: panel)
             }
         }
     }
@@ -97,32 +127,11 @@ struct A2UIControlNode: View {
     }
 
     private func fieldView(_ field: A2UISurface.Field, form: A2UIForm) -> some View {
-        let current = form.value(for: field)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(verbatim: field.label)
-                    .font(theme.uiFont(size: typography.subheadline, weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if case .number = current {
-                    Text(verbatim: field.display(current))
-                        .font(theme.uiFont(size: typography.body, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(colors.accent)
-                        .accessibilityIdentifier("conversation.controls.value.\(id)")
-                } else if case .picker(_, true) = field.kind {
-                    Text(L10n.text("ui.a2ui_multiple"))
-                        .font(theme.uiFont(size: typography.caption)).foregroundStyle(colors.secondaryText)
-                }
-            }
-            switch field.kind {
-            case .picker(let options, let multiple):
-                A2UIColumns(minimum: theme.scaledFontSize(cellWidth), spacing: 8) {
-                    ForEach(Array(options.enumerated()), id: \.element.value) { index, option in
-                        choice(option, index: index, field: field, selected: form.value(for: field), multiple: multiple)
-                    }
-                }
-            case .slider(let scale):
-                slider(field, scale)
+        VStack(alignment: .leading, spacing: 8) {
+            if field.intervalUnit != nil {
+                A2UITimingControls(field: field, panel: panel)
+            } else {
+                standardInput(field, form: form)
             }
             if let conflict = form.conflicts[id] {
                 conflictView(conflict, field: field)
@@ -130,6 +139,47 @@ struct A2UIControlNode: View {
         }
         .foregroundStyle(colors.primaryText)
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func standardInput(_ field: A2UISurface.Field, form: A2UIForm) -> some View {
+        let current = form.value(for: field)
+        HStack(alignment: .firstTextBaseline) {
+            Text(verbatim: field.label)
+                .font(theme.uiFont(size: typography.subheadline, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if case .number = current {
+                Text(verbatim: field.display(current))
+                    .font(theme.uiFont(size: typography.body, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(accent?.fill ?? colors.accent)
+                    .accessibilityIdentifier("conversation.controls.value.\(id)")
+            } else if case .picker(_, true) = field.kind {
+                Text(L10n.text("ui.a2ui_multiple"))
+                    .font(theme.uiFont(size: typography.caption)).foregroundStyle(colors.secondaryText)
+            }
+        }
+        switch field.kind {
+        case .picker(let options, let multiple):
+            A2UIColumns(minimum: theme.scaledFontSize(cellWidth), spacing: 8, wraps: field.chips) {
+                ForEach(Array(options.enumerated()), id: \.element.value) { index, option in
+                    if field.chips, case .choices(let selected) = current {
+                        A2UIChip(title: option.label, selected: selected.contains(option.value)) {
+                            panel.form?.choose(option, for: field)
+                        }
+                        .accessibilityIdentifier("conversation.controls.option.\(id).\(index)")
+                    } else {
+                        choice(option, index: index, field: field, selected: current, multiple: multiple)
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(Text(verbatim: field.label))
+        case .slider(let scale):
+            slider(field, scale)
+        case .countdown:
+            EmptyView()
+        }
     }
 
     private func choice(
@@ -180,7 +230,7 @@ struct A2UIControlNode: View {
                 }
             }
             .frame(minHeight: 44)
-            .tint(colors.accent)
+            .tint(accent?.fill ?? colors.accent)
             .accessibilityLabel(Text(verbatim: field.label))
             .accessibilityValue(Text(verbatim: A2UISurface.Field.format(value.wrappedValue)))
             .accessibilityIdentifier("conversation.controls.slider.\(id)")

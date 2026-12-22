@@ -7,13 +7,15 @@ struct DebugAgyHTMLPreviewFixture: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @StateObject private var store: SessionStore
 
-    init(appStore: AppStore) {
+    init(appStore: AppStore, example: DebugA2UIComparison.Example? = nil,
+         source: DebugA2UIComparison.Provider? = nil) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AgyHTMLFixtureProtocol.self]
         let client = AgentAPIClient(endpoint: "https://agy-preview.invalid", token: "fixture",
                                     session: URLSession(configuration: configuration))
         let args = ProcessInfo.processInfo.arguments
-        let provider = args.contains("--debug-html-codex") ? "codex" : (args.contains("--debug-html-claude") ? "claude" : "agy")
+        let provider = source?.rawValue.lowercased() ??
+            (args.contains("--debug-html-codex") ? "codex" : (args.contains("--debug-html-claude") ? "claude" : "agy"))
         let project = AgentProject(id: "demo", name: "Synthetic workspace", path: "/tmp/agy-preview-fixture")
         let codex = DebugHTMLHistoryTransport.makeClient(
             transport: DebugHTMLHistoryTransport(), configuration: configuration, project: project
@@ -40,10 +42,19 @@ struct DebugAgyHTMLPreviewFixture: View {
         }
         let text: String
         switch provider {
-        case _ where args.contains("--debug-inline-controls"):
+        case _ where example == .native || args.contains("--debug-a2ui-focus"):
+            text = L10n.text("ui.a2ui_visual_intro") + "\n\n["
+                + L10n.text("ui.debug_html_title") + "](./scene.a2ui.jsonl)\n\n" + L10n.text("ui.a2ui_visual_after")
+        case _ where example == .progress || args.contains("--debug-a2ui-progress"):
+            text = L10n.text("ui.a2ui_progress_intro") + "\n\n["
+                + L10n.text("ui.a2ui_coverage") + "](./progress.a2ui.jsonl)"
+        case _ where example == .form || args.contains("--debug-inline-controls"):
             text = L10n.text("ui.a2ui_debug_intro") + "\n\n" + L10n.text("ui.a2ui_debug_summary")
         case "codex": text = DebugHTMLHistoryTransport.text
         case "claude": text = L10n.text("ui.debug_html_claude")
+        case "agy" where example == .html:
+            text = L10n.text("ui.debug_html_intro") + "\n\n<agent-embed src=\"file://\(AgyHTMLFixtureProtocol.terrainPath)\"></agent-embed>\n\n"
+                + L10n.text("ui.debug_html_recommendation")
         default: text = """
         \(L10n.text("ui.debug_html_compare"))
 
@@ -123,12 +134,26 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
     static let ordinaryPath = "/tmp/agy-preview-fixture/ordinary.html"
     static let timerPath = "/tmp/agy-preview-fixture/timer.html"
     static let controlsPath = "/tmp/agy-preview-fixture/focus.a2ui.jsonl"
-    private static let readCount = OSAllocatedUnfairLock(initialState: 0)
+    static let terrainPath = "/tmp/agy-preview-fixture/mountain.html"
+    static let scenePath = "/tmp/agy-preview-fixture/scene.a2ui.jsonl"
+    static let progressPath = "/tmp/agy-preview-fixture/progress.a2ui.jsonl"
+    private static let readCount = OSAllocatedUnfairLock(initialState: [String: Int]())
 
     private static func document(at path: String) -> String {
         let args = ProcessInfo.processInfo.arguments
-        let revision = readCount.withLock { count in count += 1; return count }
+        let revision = readCount.withLock { counts in
+            counts[path, default: 0] += 1
+            return counts[path] ?? 1
+        }
         switch path {
+        case terrainPath:
+            return "<script src=\"\(AgyHTMLPreviewSource.scriptURL.absoluteString)\"></script>" + DebugHTMLPreviewSample.timer
+        case scenePath:
+            if revision.isMultiple(of: 2) {
+                return A2UIVisualExamples.focus.replacingOccurrences(of: "#F1D9BC", with: "#B7C7E8")
+            }
+            return A2UIVisualExamples.focus
+        case progressPath: return A2UIVisualExamples.progress
         case Self.path: return Self.html
         case controlsPath:
             if args.contains("--debug-controls-invalid") { return "{}" }
@@ -269,14 +294,15 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
             return
         }
         guard url.path == "/api/files/read", let path = input?["path"],
-              [Self.path, Self.ordinaryPath, Self.timerPath, Self.controlsPath].contains(path) else {
+              [Self.path, Self.ordinaryPath, Self.timerPath, Self.controlsPath,
+               Self.scenePath, Self.progressPath, Self.terrainPath].contains(path) else {
             client?.urlProtocol(self, didFailWithError: URLError(.noPermissionsToReadFile))
             return
         }
         let content = Data(Self.document(at: path).utf8)
         let data = try! JSONEncoder().encode(FileReadResponse(
             path: path, name: URL(fileURLWithPath: path).lastPathComponent,
-            contentType: path == Self.controlsPath ? "application/jsonl" : "text/html",
+            contentType: path.hasSuffix(A2UIDocument.suffix) ? "application/jsonl" : "text/html",
             size: Int64(content.count), contentBase64: content.base64EncodedString()
         ))
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,

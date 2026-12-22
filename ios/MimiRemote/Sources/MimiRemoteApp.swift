@@ -609,7 +609,9 @@ struct MimiRemoteApp: App {
     @ViewBuilder
     private var applicationRoot: some View {
 #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--debug-image-recovery-fixture") {
+        if ProcessInfo.processInfo.arguments.contains("--debug-intelligent-ui-samples") {
+            DebugA2UIComparison(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-image-recovery-fixture") {
             DebugImageRecoveryFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-agy-html-preview-fixture") {
             DebugAgyHTMLPreviewFixture(appStore: appStore)

@@ -120,15 +120,26 @@ enum A2UIDocument {
             var bindings = Set<String>()
             var labels = Set<String>()
             var size = 0
-            func visit(_ key: String, depth: Int) throws {
+            func visit(_ key: String, depth: Int, conditional: Bool = false) throws {
                 guard depth <= 8 else { throw Failure.limit }
                 guard let object = components[key], nodes[key] == nil else { throw Failure.malformed }
                 let node = try makeNode(key, object, model: model)
                 nodes[key] = node // Reject cycles and repeated references before recursing.
                 switch node {
                 case .column(let children), .row(let children):
-                    for child in children { try visit(child, depth: depth + 1) }
+                    for child in children { try visit(child, depth: depth + 1, conditional: conditional) }
+                case .illustration(let image):
+                    size += image.label.utf8.count
+                    if let child = image.child { try visit(child, depth: depth + 1, conditional: conditional) }
+                case .ring(let ring): size += ring.label.utf8.count
+                case .conditional(let branch):
+                    try visit(branch.child, depth: depth + 1, conditional: true)
+                    if let other = branch.otherwise { try visit(other, depth: depth + 1, conditional: true) }
+                case .presets(let presets):
+                    if let label = presets.label { size += label.utf8.count }
                 case .field(let field):
+                    // Every editable value included in a quote must always be visible.
+                    guard !conditional else { throw Failure.unsupported }
                     if let path = field.path, !bindings.insert(path).inserted { throw Failure.malformed }
                     guard labels.insert(field.label).inserted, field.accepts(field.initial) else { throw Failure.malformed }
                     fields.append(field)
@@ -143,6 +154,7 @@ enum A2UIDocument {
             }
             try visit("root", depth: 1)
             guard nodes.count == components.count else { throw Failure.malformed }
+            try validateVisuals(nodes)
             return A2UISurface(id: id, generation: generation, version: version, nodes: nodes, fields: fields)
         }
     }

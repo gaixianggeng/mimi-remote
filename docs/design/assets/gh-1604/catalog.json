@@ -1,0 +1,415 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mimi:visuals:1",
+  "catalogId": "urn:mimi:visuals:1",
+  "protocolVersion": "1.0",
+  "title": "Mimi visuals",
+  "description": "Local components for interactive graphics in Mimi Remote.",
+  "instructions": "Declare Basic on createSurface and set @catalogId on each Mimi visual component. Use unique ASCII component IDs and a tree rooted at root. Only components included in the reply are available. References are local. Do not emit scripts, network resources, functions or actions.",
+  "components": {
+    "Illustration": {
+      "type": "object",
+      "description": "Layered illustration. Coordinates use a 1000 by 1000 box. A circle is [cx, cy, radius]. A polygon is a sequence of x, y pairs. A curve starts at x, y followed by groups of control x, control y, end x, end y. Stroke width and radius scale with the shorter side. The optional child must be a ProgressRing.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ID"
+        },
+        "component": {
+          "const": "Illustration"
+        },
+        "@catalogId": {
+          "const": "urn:mimi:visuals:1"
+        },
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "gradient": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 4,
+          "items": {
+            "$ref": "#/$defs/Color"
+          }
+        },
+        "layers": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/Layer"
+          }
+        },
+        "aspect": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 3,
+          "default": 2.2
+        },
+        "child": {
+          "$ref": "#/$defs/ID"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "@catalogId",
+        "label",
+        "gradient"
+      ],
+      "additionalProperties": false,
+      "allowedChildren": [
+        "ProgressRing"
+      ]
+    },
+    "ProgressRing": {
+      "type": "object",
+      "description": "Use either a fraction or the component ID of a Slider or Countdown. The host computes the percentage or remaining time.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ID"
+        },
+        "component": {
+          "const": "ProgressRing"
+        },
+        "@catalogId": {
+          "const": "urn:mimi:visuals:1"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "tint": {
+          "$ref": "#/$defs/Color"
+        },
+        "source": {
+          "$ref": "#/$defs/ID"
+        },
+        "value": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "@catalogId",
+        "label"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "required": [
+                "value"
+              ]
+            },
+            {
+              "required": [
+                "source"
+              ]
+            }
+          ]
+        }
+      ],
+      "allowedChildren": []
+    },
+    "Countdown": {
+      "type": "object",
+      "description": "Local countdown started only by the user. Integer duration from one unit to 24 hours. Reset keeps the selected duration.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ID"
+        },
+        "component": {
+          "const": "Countdown"
+        },
+        "@catalogId": {
+          "const": "urn:mimi:visuals:1"
+        },
+        "label": {
+          "$ref": "#/$defs/Label"
+        },
+        "unit": {
+          "enum": [
+            "seconds",
+            "minutes"
+          ]
+        },
+        "value": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400
+            },
+            {
+              "$ref": "#/$defs/Path"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "@catalogId",
+        "label",
+        "unit",
+        "value"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "unit": {
+                "const": "minutes"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "maximum": 1440
+              }
+            }
+          }
+        }
+      ],
+      "allowedChildren": []
+    },
+    "Presets": {
+      "type": "object",
+      "description": "Target the ID of a Slider or Countdown. Each number must be valid for the target scale and unit.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ID"
+        },
+        "component": {
+          "const": "Presets"
+        },
+        "@catalogId": {
+          "const": "urn:mimi:visuals:1"
+        },
+        "target": {
+          "$ref": "#/$defs/ID"
+        },
+        "label": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "$ref": "#/$defs/Path"
+            }
+          ]
+        },
+        "values": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "type": "number",
+            "minimum": -1000000,
+            "maximum": 1000000
+          }
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "@catalogId",
+        "target",
+        "values"
+      ],
+      "additionalProperties": false,
+      "allowedChildren": []
+    },
+    "Conditional": {
+      "type": "object",
+      "description": "A single-select ChoicePicker determines which non-input subtree to show. Only the matching branch is presented.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ID"
+        },
+        "component": {
+          "const": "Conditional"
+        },
+        "@catalogId": {
+          "const": "urn:mimi:visuals:1"
+        },
+        "source": {
+          "$ref": "#/$defs/ID"
+        },
+        "equals": {
+          "$ref": "#/$defs/Label"
+        },
+        "child": {
+          "$ref": "#/$defs/ID"
+        },
+        "otherwise": {
+          "$ref": "#/$defs/ID"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "@catalogId",
+        "source",
+        "equals",
+        "child"
+      ],
+      "additionalProperties": false,
+      "allowedChildren": [
+        "Illustration",
+        "ProgressRing",
+        "Presets",
+        "Conditional",
+        "Text",
+        "Divider",
+        "Column",
+        "Row"
+      ]
+    }
+  },
+  "functions": {},
+  "$defs": {
+    "ID": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+    },
+    "Label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96
+    },
+    "Coordinate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "Color": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "Path": {
+      "type": "object",
+      "properties": {
+        "@path": {
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^(?:/[a-zA-Z0-9_-]{1,64}){1,8}$"
+        }
+      },
+      "required": [
+        "@path"
+      ],
+      "additionalProperties": false
+    },
+    "Layer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "circle": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Coordinate"
+                },
+                {
+                  "$ref": "#/$defs/Coordinate"
+                },
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1000
+                }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "fill": {
+              "$ref": "#/$defs/Color"
+            }
+          },
+          "required": [
+            "circle",
+            "fill"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "polygon": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Coordinate"
+              },
+              "minItems": 6,
+              "maxItems": 128
+            },
+            "fill": {
+              "$ref": "#/$defs/Color"
+            }
+          },
+          "required": [
+            "polygon",
+            "fill"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "curve": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Coordinate"
+              },
+              "minItems": 6,
+              "maxItems": 128
+            },
+            "stroke": {
+              "$ref": "#/$defs/Color"
+            },
+            "width": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 32
+            }
+          },
+          "required": [
+            "curve",
+            "stroke",
+            "width"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "anyFunction": false,
+    "anyComponent": {
+      "oneOf": [
+        {
+          "$ref": "#/components/Illustration"
+        },
+        {
+          "$ref": "#/components/ProgressRing"
+        },
+        {
+          "$ref": "#/components/Countdown"
+        },
+        {
+          "$ref": "#/components/Presets"
+        },
+        {
+          "$ref": "#/components/Conditional"
+        }
+      ]
+    }
+  }
+}
