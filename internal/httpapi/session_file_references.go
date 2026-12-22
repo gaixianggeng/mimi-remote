@@ -247,7 +247,7 @@ func collectAgentItemFilePaths(itemType string, item map[string]any, add func(st
 	switch itemType {
 	case "agentMessage":
 		if text, ok := item["text"].(string); ok {
-			for _, path := range agentTextFileReferencePaths(text) {
+			for _, path := range agentTextFileReferencePaths(withoutVisualizationReferences(text)) {
 				add(path)
 			}
 		}

@@ -416,6 +416,7 @@ type appServerGatewayPendingServerRequest struct {
 }
 
 type appServerGatewayPendingHistoryRequest struct {
+	artifactSinkGen   uint64
 	method            string
 	threadID          string
 	cwd               string
@@ -838,6 +839,7 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 	if !gateway.attachClient(client) {
 		return
 	}
+	defer r.bindHTMLClient(client, req)()
 
 	// 具名会话可能已经有存活的 broker。命中时完全跳过拨号：复用同一条上游连接，
 	// 离线期间登记的审批请求 id 才继续有效，重连后可以直接重放。

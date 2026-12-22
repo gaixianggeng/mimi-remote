@@ -48,6 +48,7 @@ type Router struct {
 	monitor        *relayMonitor
 	clients        connectedClientRegistry
 	historyMedia   *appServerHistoryMediaStore
+	artifacts      htmlArtifactRegistry
 	historyOutput  *appServerHistoryMediaStore
 	fileUploads    *fileUploadStore
 	// sessionFileGrants 记录已授权会话里 AI 提到的临时目录文件，供 /api/files/read 精确放行。
@@ -418,6 +419,7 @@ func NewRouterWithInstallationIDAndOptions(
 	mux.Handle("/api/local/lan-policy", coreAuth.Middleware(http.HandlerFunc(r.confirmLANHandler)))
 	mux.Handle("/api/app-server/config", authed(http.HandlerFunc(r.appServerConfigHandler)))
 	mux.Handle("/api/app-server/history-media/", authed(http.HandlerFunc(r.appServerHistoryMediaHandler)))
+	mux.Handle("/api/artifacts/read", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readHTMLArtifact))))
 	mux.Handle("/api/app-server/history-output/", authed(http.HandlerFunc(r.appServerHistoryOutputHandler)))
 	mux.Handle("/api/app-server/ws", authed(http.HandlerFunc(r.appServerGatewayWS)))
 	// 原生 Harness 只读中继：与 app-server 网关并列的第三条通道。认证走同一条

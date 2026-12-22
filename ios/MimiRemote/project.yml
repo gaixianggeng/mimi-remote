@@ -42,6 +42,8 @@ targets:
         buildPhase: resources
       - path: Resources/Localizable.xcstrings
         buildPhase: resources
+      - path: Resources/tailwind-3.4.17.min.js
+        buildPhase: resources
       - path: Resources/en.lproj/InfoPlist.strings
         buildPhase: resources
       - path: Resources/zh-Hans.lproj/InfoPlist.strings

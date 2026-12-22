@@ -1,0 +1,217 @@
+import Foundation
+
+/// Only the stable block ID is present in a projected message. Transient read references
+/// live on the same connection that received the corresponding item. Never persist these.
+struct CodexHTMLAccess: Equatable, Sendable {
+    static let header = "X-Mimi-Artifact-Binding"
+    let binding: String
+    let artifactID: String
+}
+
+struct CodexHTMLBlock: Decodable {
+    let kind: String
+    let threadId: String
+    let turnId: String
+    let itemId: String
+    let anchor: Int
+    let artifactId: String
+    let blockId: String
+
+    func matches(_ item: CodexAppServerJSONValue?) -> Bool {
+        guard item?["type"]?.stringValue == "agentMessage", item?["id"]?.stringValue == itemId,
+              item?["phase"]?.stringValue != "commentary", let text = item?["text"]?.stringValue else {
+            return false
+        }
+        return text.contains("<mimi-visualization id=\"\(blockId)\"></mimi-visualization>")
+    }
+
+    func matches(_ message: CodexAppServerMessage, method: String?) -> Bool {
+        switch message {
+        case .notification(let event):
+            return event.method == "item/completed" && event.params?["threadId"]?.stringValue == threadId
+                && event.params?["turnId"]?.stringValue == turnId && matches(event.params?["item"])
+        case .response(let response):
+            guard response.error == nil, let result = response.result else { return false }
+            let turns: [CodexAppServerJSONValue]?
+            switch method {
+            case "thread/items/list":
+                return result["data"]?.arrayValue?.contains {
+                    $0["turnId"]?.stringValue == turnId && matches($0["item"])
+                } == true
+            case "thread/turns/list":
+                turns = result["data"]?.arrayValue
+            case "thread/read", "thread/resume":
+                guard result["thread"]?["id"]?.stringValue == threadId else { return false }
+                turns = result["thread"]?["turns"]?.arrayValue
+            default: return false
+            }
+            return turns?.contains { turn in
+                turn["id"]?.stringValue == turnId && turn["items"]?.arrayValue?.contains { matches($0) } == true
+            } == true
+        case .serverRequest: return false
+        }
+    }
+}
+
+struct CodexInboundFrame: Decodable {
+    private enum Keys: CodingKey { case mimiPresentation, blocks }
+    let message: CodexAppServerMessage
+    let blocks: [CodexHTMLBlock]
+
+    init(from decoder: Decoder) throws {
+        message = try CodexAppServerMessage(from: decoder)
+        // Unsupported or malformed presentation metadata must not break a healthy RPC.
+        let envelope = try decoder.container(keyedBy: Keys.self)
+        guard envelope.contains(.mimiPresentation),
+              let presentation = try? envelope.nestedContainer(keyedBy: Keys.self, forKey: .mimiPresentation),
+              var values = try? presentation.nestedUnkeyedContainer(forKey: .blocks),
+              let size = values.count, size <= 32 else {
+            blocks = []
+            return
+        }
+        var decoded: [CodexHTMLBlock] = []
+        while !values.isAtEnd, let value = try? values.decode(CodexHTMLBlock.self) {
+            decoded.append(value)
+        }
+        blocks = values.isAtEnd ? decoded : []
+    }
+}
+
+struct CodexHTMLCatalog {
+    private struct Key: Hashable {
+        let sessionID: SessionID
+        let item: HTMLArtifact.Item
+        let blockID: String
+    }
+
+    let binding: String
+    private var entries: [(Key, String)] = []
+
+    init?(gateway: URL) {
+        guard ["wss", "ws"].contains(gateway.scheme), gateway.path == "/api/app-server/ws",
+              let url = URLComponents(url: gateway, resolvingAgainstBaseURL: false),
+              !(url.queryItems ?? []).contains(where: { $0.name == "runtime" && $0.value != "codex" }) else {
+            return nil
+        }
+        var generator = SystemRandomNumberGenerator()
+        binding = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()
+    }
+
+    mutating func record(_ frame: CodexInboundFrame, method: String? = nil) {
+        for block in frame.blocks {
+            guard block.kind == "html", (0..<12).contains(block.anchor),
+                  [block.artifactId, block.blockId].allSatisfy({ id in
+                      id.utf8.count == 32 && id.allSatisfy { $0.isASCII && $0.isHexDigit }
+                  }),
+                  [block.threadId, block.turnId, block.itemId].allSatisfy({ (1...256).contains($0.utf8.count) }),
+                  let item = HTMLArtifact.Item(turnID: block.turnId, itemID: block.itemId),
+                  block.matches(frame.message, method: method) else { continue }
+            let key = Key(sessionID: block.threadId, item: item, blockID: block.blockId)
+            entries.removeAll { $0.0 == key }
+            entries.append((key, block.artifactId))
+            if entries.count > 256 { entries.removeFirst() }
+        }
+    }
+
+    func access(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        let key = Key(sessionID: sessionID, item: item, blockID: blockID)
+        guard let id = entries.last(where: { $0.0 == key })?.1 else { return nil }
+        return CodexHTMLAccess(binding: binding, artifactID: id)
+    }
+}
+
+extension CodexAppServerSessionRuntime {
+    func readHTMLVisualization(
+        sessionID: SessionID, item: HTMLArtifact.Item, blockID: String
+    ) async throws -> HTMLPreviewDocument {
+        try checkConnectionLifetime()
+        guard runtimeProvider == "codex" else { throw HTMLPreviewFailure.unavailable }
+        let active = try await ensureConnection()
+        var access = await active.htmlAccess(sessionID: sessionID, item: item, blockID: blockID)
+        for attempt in 0...1 {
+            try checkConnectionLifetime()
+            guard connection === active else { throw HTMLPreviewFailure.unavailable }
+            if let current = access {
+                let document = try await htmlReader.read(endpoint: endpoint, token: token, access: current)
+                try checkConnectionLifetime()
+                guard connection === active,
+                      await active.htmlAccess(sessionID: sessionID, item: item, blockID: blockID)?.binding == current.binding
+                else { throw HTMLPreviewFailure.unavailable }
+                if let document { return document }
+            }
+            // Only absence / expiry is retryable. Re-read the requested turn on this socket,
+            // never a raw path, another session, or a replacement connection.
+            guard attempt == 0 else { break }
+            let config = try await ensureConfig()
+            guard connection === active, runtimeSupportsMethod("thread/items/list", in: config) else { break }
+            let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
+            let result = try await active.send(builder.threadItemsList(
+                threadID: sessionID, turnID: item.turnID, limit: 250, sortDirection: "desc"
+            ))
+            guard let page = result?.objectValue,
+                  try Self.validatedHistoryItemPage(page, turnID: item.turnID).items.contains(where: {
+                      $0["id"]?.stringValue == item.itemID && $0["type"]?.stringValue == "agentMessage"
+                  }) else { break }
+            let refreshed = await active.htmlAccess(sessionID: sessionID, item: item, blockID: blockID)
+            guard let refreshed, refreshed != access else { break }
+            access = refreshed
+        }
+        throw HTMLPreviewFailure.unavailable
+    }
+}
+
+struct CodexHTMLReader {
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    var configuration: URLSessionConfiguration = .ephemeral
+
+    /// A 404 can indicate an expired reference. Other errors must not trigger automatic replays.
+    func read(endpoint: String, token: String, access: CodexHTMLAccess) async throws -> HTMLPreviewDocument? {
+        let base = try EndpointTransportPolicy.validatedURL(endpoint)
+        guard let url = URL(string: "/api/artifacts/read", relativeTo: base)?.absoluteURL else {
+            throw HTMLPreviewFailure.unavailable
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(access.binding, forHTTPHeaderField: CodexHTMLAccess.header)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        MimiProtocolContract.applyClientHeaders(to: &request)
+        request.httpBody = try JSONEncoder().encode(["artifactId": access.artifactID])
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var (stream, response) = try await session.bytes(for: request, delegate: NoRedirects())
+        // A previous preview may still be releasing its slot. Retry only the same
+        // bound reference once. A busy gateway must not cause a history replay.
+        if let busy = response as? HTTPURLResponse, busy.url == url, busy.statusCode == 429 {
+            stream.task.cancel()
+            try await Task.sleep(for: .seconds(1))
+            (stream, response) = try await session.bytes(for: request, delegate: NoRedirects())
+        }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw HTMLPreviewFailure.unavailable }
+        if http.statusCode == 404 { return nil }
+        if http.statusCode == 413 { throw HTMLPreviewFailure.tooLarge }
+        guard http.statusCode == 200, http.mimeType == "application/octet-stream",
+              let version = http.value(forHTTPHeaderField: "X-Mimi-Content-Version") else {
+            throw HTMLPreviewFailure.unavailable
+        }
+        guard http.expectedContentLength <= HTMLPreviewDocument.maximumSize else { throw HTMLPreviewFailure.tooLarge }
+        var data = Data(capacity: Int(max(0, http.expectedContentLength)))
+        for try await byte in stream {
+            if data.count >= HTMLPreviewDocument.maximumSize { throw HTMLPreviewFailure.tooLarge }
+            data.append(byte)
+        }
+        let document = try HTMLPreviewDocument(bytes: data)
+        guard document.version == version else { throw HTMLPreviewFailure.invalid }
+        return document
+    }
+}

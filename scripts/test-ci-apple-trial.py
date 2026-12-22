@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -81,16 +82,28 @@ class AppleTrialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trial.match_full(["foo"], ["some/*.swift"])
 
+    def test_ui_count_matches_selected_suites(self):
+        root = Path(__file__).resolve().parents[1] / "ios/MimiRemote/Tests/MimiRemoteUITests"
+        suites = ("ConversationImageRecoveryUITests", "DesktopQueueUITests")
+        methods = set()
+        for suite in suites:
+            source = (root / f"{suite}.swift").read_text(encoding="utf-8")
+            methods.update((suite, method) for method in re.findall(r"^\s*func (test\w+)\(\)", source, re.M))
+        self.assertEqual(len(methods), trial.proof_module().IOS_UI_TEST_COUNT)
+
     def test_requires_executed_results(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 trial.counts(Path(directory), "core")
-            good = {"result": "Passed", "passedTests": 8, "totalTestCount": 8,
+            good = {"result": "Passed", "passedTests": 11, "totalTestCount": 11,
                     "skippedTests": 0, "failedTests": 0,
                     "devicesAndConfigurations": [{"device": {"osVersion": "26.2"}}]}
             with patch.object(trial, "read", return_value=json.dumps(good)):
-                self.assertEqual(trial.counts(Path(directory), "image")[0]["passedTests"], 8)
+                self.assertEqual(trial.counts(Path(directory), "image")[0]["passedTests"], 11)
             for overrides in [{"passedTests": 0}, {"failedTests": 1}, {"result": "Failed"},
+                              {"passedTests": 8, "totalTestCount": 8},
+                              {"passedTests": 10, "skippedTests": 1},
+                              {"passedTests": 12, "totalTestCount": 12},
                               {"devicesAndConfigurations": []}]:
                 with patch.object(trial, "read", return_value=json.dumps({**good, **overrides})):
                     with self.assertRaises(ValueError):

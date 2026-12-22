@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor
 struct DebugAgyHTMLPreviewFixture: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @StateObject private var store: SessionStore
 
     init(appStore: AppStore) {
@@ -10,29 +11,44 @@ struct DebugAgyHTMLPreviewFixture: View {
         configuration.protocolClasses = [AgyHTMLFixtureProtocol.self]
         let client = AgentAPIClient(endpoint: "https://agy-preview.invalid", token: "fixture",
                                     session: URLSession(configuration: configuration))
+        let args = ProcessInfo.processInfo.arguments
+        let provider = args.contains("--debug-html-codex") ? "codex" : (args.contains("--debug-html-claude") ? "claude" : "agy")
+        let project = AgentProject(id: "demo", name: "Synthetic workspace", path: "/tmp/agy-preview-fixture")
+        let codex = DebugHTMLHistoryTransport.makeClient(
+            transport: DebugHTMLHistoryTransport(), configuration: configuration, project: project
+        )
         let conversation = ConversationStore()
         let store = SessionStore(appStore: appStore, conversationStore: conversation, logStore: LogStore(),
-                                 clientFactory: { throw URLError(.notConnectedToInternet) },
+                                 clientFactory: {
+                                     guard provider == "codex" else { throw URLError(.notConnectedToInternet) }
+                                     return codex
+                                 },
                                  workspaceHostClientFactory: { client })
-        let project = AgentProject(id: "demo", name: "Synthetic workspace", path: "/tmp/agy-preview-fixture")
         let date = Date(timeIntervalSince1970: 1_785_005_400)
-        let session = AgentSession(id: "agy-preview", projectID: project.id, project: project.name, dir: project.path,
-                                   title: "Synthetic agy preview", status: "history", source: "agy", runtimeProvider: "agy",
-                                   resumeID: "agy-preview", createdAt: date, updatedAt: date)
+        let session = AgentSession(id: provider + "-preview", projectID: project.id, project: project.name, dir: project.path,
+                                   title: L10n.text("ui.debug_html_title"), status: "history",
+                                   source: provider, runtimeProvider: provider,
+                                   resumeID: provider + "-preview", createdAt: date, updatedAt: date)
         store.projects = [project]
         store.sidebarProjects = [project]
         store.sessions = [session]
         store.selectedProjectID = project.id
         store.selectedSessionID = session.id
-        let text = """
-        下面可以直接切换方案对比。
+        if ProcessInfo.processInfo.arguments.contains("--debug-html-existing-draft") {
+            store.appendComposerDraftText(L10n.text("ui.debug_html_draft"), to: .session(session.id))
+        }
+        let text: String
+        switch provider {
+        case "codex": text = DebugHTMLHistoryTransport.text
+        case "claude": text = L10n.text("ui.debug_html_claude")
+        default: text = """
+        \(L10n.text("ui.debug_html_compare"))
 
         <agent-embed src="file://\(AgyHTMLFixtureProtocol.path)"></agent-embed>
 
-        ### 方案对比
-
-        普通 HTML 文件：\(AgyHTMLFixtureProtocol.ordinaryPath)
+        \(L10n.format("ui.debug_html_file", AgyHTMLFixtureProtocol.ordinaryPath))
         """
+        }
         let notification = CodexAppServerNotification(method: "item/completed", params: .object([
             "threadId": .string(session.id),
             "turnId": .string("turn"),
@@ -44,6 +60,34 @@ struct DebugAgyHTMLPreviewFixture: View {
             ])
         ]))
         var projector = CodexAppServerEventProjector()
+        if args.contains("--debug-html-long-history") {
+            for index in 1...48 {
+                let earlier = CodexAppServerNotification(method: "item/completed", params: .object([
+                    "threadId": .string(session.id), "turnId": .string("earlier-\(index)"),
+                    "item": .object([
+                        "type": .string("agentMessage"), "id": .string("answer-\(index)"),
+                        "text": .string(L10n.format("ui.debug_html_history", index)),
+                        "phase": .string("final_answer")
+                    ])
+                ]))
+                if case let .messageCompleted(message, metadata) = projector.project(earlier) {
+                    conversation.completeMessage(message, metadata: metadata, fallbackSessionID: session.id)
+                }
+            }
+        }
+        if args.contains("--debug-html-failed-command") {
+            let failure = CodexAppServerNotification(method: "item/completed", params: .object([
+                "threadId": .string(session.id), "turnId": .string("turn"),
+                "item": .object([
+                    "type": .string("commandExecution"), "id": .string("command"), "status": .string("failed"),
+                    "command": .string("swift test"), "exitCode": .int(7),
+                    "aggregatedOutput": .string("TimerViewTests\nExpected 15 minutes, received 25")
+                ])
+            ]))
+            if case let .processItemCompleted(message, _, metadata) = projector.project(failure) {
+                conversation.completeMessage(message, metadata: metadata, fallbackSessionID: session.id)
+            }
+        }
         if case let .messageCompleted(message, metadata) = projector.project(notification) {
             conversation.completeMessage(message, metadata: metadata, fallbackSessionID: session.id)
         }
@@ -52,14 +96,27 @@ struct DebugAgyHTMLPreviewFixture: View {
 
     var body: some View {
         ConversationView()
+            .preferredColorScheme(themeStore.preferredColorScheme)
+            .environment(\.conversationDetailedTranscript, .constant(ProcessInfo.processInfo.arguments.contains("--debug-html-failed-command")))
             .environmentObject(store)
             .environmentObject(store.conversationStore)
+            .onAppear {
+                guard store.selectedSession?.runtimeProvider == "codex" else { return }
+                let app = store.appStore
+                if app.activeHostState.capabilityNegotiation.decision(for: "interactive_artifact_v1") != .enabled {
+                    app.replaceCapabilityNegotiation(
+                        .init(wasNegotiated: true, declared: ["interactive_artifact_v1"], statuses: []),
+                        preserving: app.activeHostState
+                    )
+                }
+            }
     }
 }
 
-private final class AgyHTMLFixtureProtocol: URLProtocol {
+final class AgyHTMLFixtureProtocol: URLProtocol {
     static let path = "/tmp/agy-preview-fixture/preview.html"
     static let ordinaryPath = "/tmp/agy-preview-fixture/ordinary.html"
+    static let timerPath = "/tmp/agy-preview-fixture/timer.html"
     private static var html: String {
         let script = ProcessInfo.processInfo.arguments.contains("--debug-agy-html-inline-only") ? "" : """
         <script src="\(AgyHTMLPreviewSource.scriptURL.absoluteString)"></script>
@@ -147,7 +204,7 @@ private final class AgyHTMLFixtureProtocol: URLProtocol {
 
     override func startLoading() {
         guard let url = request.url, url.host == "agy-preview.invalid",
-              url.path == "/api/files/read", request.httpMethod == "POST",
+              request.httpMethod == "POST",
               request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture",
               let stream = request.httpBody.map({ InputStream(data: $0) }) ?? request.httpBodyStream else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
@@ -156,12 +213,31 @@ private final class AgyHTMLFixtureProtocol: URLProtocol {
 
         stream.open()
         defer { stream.close() }
-        guard let input = try? JSONSerialization.jsonObject(with: stream) as? [String: String],
-              let path = input["path"], [Self.path, Self.ordinaryPath].contains(path) else {
+        let input = try? JSONSerialization.jsonObject(with: stream) as? [String: String]
+        if url.path == "/api/artifacts/read", input == ["artifactId": DebugHTMLHistoryTransport.artifactID],
+           request.value(forHTTPHeaderField: CodexHTMLAccess.header)?.count == 64 {
+            let document = try! HTMLPreviewDocument(bytes: Data(DebugHTMLPreviewSample.timer.utf8))
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
+                "Content-Type": "application/octet-stream", "X-Mimi-Content-Version": document.version
+            ])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: document.bytes)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        guard url.path == "/api/files/read", let path = input?["path"],
+              [Self.path, Self.ordinaryPath, Self.timerPath].contains(path) else {
             client?.urlProtocol(self, didFailWithError: URLError(.noPermissionsToReadFile))
             return
         }
-        let content = Data((path == Self.path ? Self.html : "<h1>Ordinary file preview</h1>").utf8)
+        let html = switch path {
+        case Self.path: Self.html
+        case Self.timerPath:
+            ProcessInfo.processInfo.arguments.contains("--debug-html-missing-module")
+                ? #"<script src="./missing-module.js"></script>"# : DebugHTMLPreviewSample.timer
+        default: "<h1>Ordinary file preview</h1>"
+        }
+        let content = Data(html.utf8)
         let data = try! JSONEncoder().encode(FileReadResponse(
             path: path, name: URL(fileURLWithPath: path).lastPathComponent, contentType: "text/html",
             size: Int64(content.count), contentBase64: content.base64EncodedString()

@@ -7,7 +7,8 @@
   "minimum_client_protocol_revision": 1,
   "capabilities": [
     "file_upload_v1",
-    "codex_remote_full_access_v1"
+    "codex_remote_full_access_v1",
+    "interactive_artifact_v1"
   ],
   "capability_statuses": [
     {
@@ -17,6 +18,11 @@
     },
     {
       "name": "codex_remote_full_access_v1",
+      "state": "enabled",
+      "reason": "available"
+    },
+    {
+      "name": "interactive_artifact_v1",
       "state": "enabled",
       "reason": "available"
     }
