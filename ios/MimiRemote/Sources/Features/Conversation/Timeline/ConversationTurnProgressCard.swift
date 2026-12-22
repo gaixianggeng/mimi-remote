@@ -27,16 +27,121 @@ struct ConversationTurnProgressCard: View {
 
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
     private var isExpanded: Bool { slot.disclosure.expansionOverride ?? presented.defaultExpanded }
+    private var isMembersOnly: Bool { presented.plan == nil && presented.team == nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        Group {
+            if !isExpanded && presented.isAllCompleted {
+                completedStrip
+            } else {
+                expandedOrActiveCard
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation.progress")
+        .onChange(of: slot.content) { _, _ in synchronize() }
+        .onChange(of: scrolling) { _, _ in synchronize() }
+        .onChange(of: detailActive) { _, _ in synchronize() }
+        .onAppear { synchronize() }
+    }
+
+    private var completedStrip: some View {
+        HStack {
             Button {
                 willChangeLayout()
-                slot.disclosure.expansionOverride = !isExpanded
+                slot.disclosure.expansionOverride = true
             } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "list.bullet.clipboard")
-                        .foregroundStyle(tokens.secondaryText)
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(themeStore.uiFont(.caption, weight: .semibold))
+                        .foregroundStyle(tokens.success)
+                        .accessibilityHidden(true)
+                    Text(presented.collapsedSummary)
+                        .font(themeStore.uiFont(.caption, weight: .medium))
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        .foregroundStyle(tokens.tertiaryText)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .background(tokens.surface, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(tokens.groupRule, lineWidth: 1)
+                }
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(L10n.text("ui.turn_progress_collapsed"))
+            .accessibilityIdentifier("conversation.progress.toggle")
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var expandedOrActiveCard: some View {
+        let autoActivePreview: [TurnProgressContent.Member] =
+            (!isExpanded && slot.disclosure.expansionOverride == nil && presented.attention.isEmpty)
+            ? Array(presented.members.filter(\.isActiveWork).prefix(2))
+            : []
+
+        return VStack(alignment: .leading, spacing: 8) {
+            cardHeader(autoSurfacesActive: !autoActivePreview.isEmpty)
+
+            if isExpanded, let plan = presented.plan {
+                steps(plan)
+            }
+            if isExpanded, let team = presented.team {
+                steps(team, team: true)
+            }
+
+            if isExpanded {
+                expandedMembersSection
+            } else if !presented.attention.isEmpty {
+                collapsedAttentionSection
+            } else if !autoActivePreview.isEmpty {
+                collapsedActiveSection(active: autoActivePreview)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(tokens.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(tokens.groupRule, lineWidth: 1)
+        }
+    }
+
+    private func cardHeader(autoSurfacesActive: Bool) -> some View {
+        let icon = headerIcon
+        return Button {
+            willChangeLayout()
+            let nextExpanded = !isExpanded
+            slot.disclosure.expansionOverride = nextExpanded
+            if nextExpanded && autoSurfacesActive {
+                slot.disclosure.showsCompletedMembers = true
+            } else if !nextExpanded {
+                slot.disclosure.showsCompletedMembers = false
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon.symbol)
+                    .font(themeStore.uiFont(icon.isSmallDot ? .caption2 : .callout, weight: .semibold))
+                    .frame(width: 18)
+                    .foregroundStyle(icon.color)
+                    .accessibilityHidden(true)
+
+                if isMembersOnly {
+                    Text(presented.summary)
+                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(L10n.text("ui.turn_progress_title"))
                             .font(themeStore.uiFont(.subheadline, weight: .semibold))
@@ -46,61 +151,163 @@ struct ConversationTurnProgressCard: View {
                             .foregroundStyle(tokens.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 2)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(tokens.secondaryText)
                 }
-                .frame(minHeight: 44)
+
+                Spacer(minLength: 2)
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(themeStore.uiFont(.caption2, weight: .semibold))
+                    .foregroundStyle(tokens.tertiaryText)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(L10n.text(isExpanded ? "ui.turn_progress_expanded" : "ui.turn_progress_collapsed"))
+        .accessibilityIdentifier("conversation.progress.toggle")
+    }
+
+    private var headerIcon: (symbol: String, color: Color, isSmallDot: Bool) {
+        if presented.isAllCompleted {
+            return ("checkmark.circle.fill", tokens.success, false)
+        }
+        if (presented.counts[.awaitingApproval] ?? 0) > 0 || (presented.counts[.awaitingInput] ?? 0) > 0 {
+            return ("exclamationmark.shield.fill", tokens.tint(for: .warning), false)
+        }
+        if (presented.counts[.failed] ?? 0) > 0 || presented.failedSteps > 0 || presented.failedTeamSteps > 0 {
+            return ("exclamationmark.triangle.fill", .red, false)
+        }
+        if (presented.counts[.running] ?? 0) > 0
+            || (presented.counts[.preparing] ?? 0) > 0
+            || (presented.counts[.dispatched] ?? 0) > 0 {
+            return ("circle.fill", tokens.tint(for: .active), true)
+        }
+        if (presented.counts[.awaitingSync] ?? 0) > 0 || presented.planNeedsSync {
+            return ("arrow.triangle.2.circlepath", tokens.secondaryText, false)
+        }
+        return ("list.bullet.clipboard", tokens.secondaryText, false)
+    }
+
+    @ViewBuilder
+    private var expandedMembersSection: some View {
+        let visible = MemberWindow.visible(
+            presented.members,
+            limit: slot.disclosure.memberLimit,
+            status: \.displayStatus
+        )
+        if !visible.isEmpty {
+            Divider()
+            if !isMembersOnly {
+                heading("ui.turn_progress_subtasks")
+            }
+            let isPaginated = visible.count < presented.members.count
+            let nonCompleted = visible.filter { $0.displayStatus != .completed }
+            let completed = visible.filter { $0.displayStatus == .completed }
+
+            if !isPaginated && !nonCompleted.isEmpty && !completed.isEmpty {
+                ForEach(nonCompleted) { member in
+                    memberButton(member, showsDetailLines: 2)
+                    PreviousExecutions(relation: member.relation)
+                }
+                completedFoldToggle(
+                    count: completed.count,
+                    isShowingCompleted: slot.disclosure.showsCompletedMembers
+                ) {
+                    willChangeLayout()
+                    slot.disclosure.showsCompletedMembers.toggle()
+                }
+                if slot.disclosure.showsCompletedMembers {
+                    ForEach(completed) { member in
+                        memberButton(member, showsDetailLines: 2)
+                        PreviousExecutions(relation: member.relation)
+                    }
+                }
+            } else {
+                ForEach(visible) { member in
+                    memberButton(member, showsDetailLines: 2)
+                    PreviousExecutions(relation: member.relation)
+                }
+                if isPaginated {
+                    MoreMembersButton(
+                        limit: $slot.disclosure.memberLimit,
+                        remaining: presented.members.count - visible.count
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var collapsedAttentionSection: some View {
+        Divider()
+        ForEach(presented.attention) { member in
+            memberButton(member, showsDetailLines: 1)
+        }
+        if presented.hiddenFailures > 0 {
+            Button {
+                willChangeLayout()
+                slot.disclosure.expansionOverride = true
+            } label: {
+                Text(L10n.format("ui.turn_progress_more_failures", presented.hiddenFailures))
+                    .font(themeStore.uiFont(.callout))
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("conversation.progress.failures")
+        }
+    }
+
+    @ViewBuilder
+    private func collapsedActiveSection(active: [TurnProgressContent.Member]) -> some View {
+        Divider()
+        ForEach(active) { member in
+            memberButton(member, showsDetailLines: 1)
+        }
+        let completedCount = presented.counts[.completed] ?? 0
+        if completedCount > 0 {
+            completedFoldToggle(count: completedCount, isShowingCompleted: false) {
+                willChangeLayout()
+                slot.disclosure.expansionOverride = true
+                slot.disclosure.showsCompletedMembers = true
+            }
+        }
+    }
+
+    private func completedFoldToggle(
+        count: Int,
+        isShowingCompleted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+                .opacity(0.6)
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(themeStore.uiFont(.caption, weight: .semibold))
+                        .frame(width: 18)
+                        .foregroundStyle(tokens.success)
+                        .accessibilityHidden(true)
+                    Text(
+                        isShowingCompleted
+                            ? L10n.plural("ui.turn_progress_subtasks_collapse_completed", count: count)
+                            : L10n.plural("ui.turn_progress_subtasks_completed_fold", count: count)
+                    )
+                    .font(themeStore.uiFont(.caption, weight: .medium))
+                    .foregroundStyle(tokens.secondaryText)
+                    Spacer(minLength: 4)
+                    Image(systemName: isShowingCompleted ? "chevron.up" : "chevron.down")
+                        .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        .foregroundStyle(tokens.tertiaryText)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 40)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(L10n.text(isExpanded ? "ui.turn_progress_expanded" : "ui.turn_progress_collapsed"))
-            .accessibilityIdentifier("conversation.progress.toggle")
-
-            if isExpanded, let plan = presented.plan {
-                steps(plan)
-            }
-            if isExpanded, let team = presented.team { steps(team, team: true) }
-            let visible = isExpanded
-                ? MemberWindow.visible(presented.members, limit: slot.disclosure.memberLimit, status: \.displayStatus)
-                : presented.attention
-            if !visible.isEmpty {
-                Divider()
-                if isExpanded { heading("ui.turn_progress_members") }
-                ForEach(visible) { member in
-                    memberButton(member)
-                    if isExpanded { PreviousExecutions(relation: member.relation) }
-                }
-                if isExpanded && visible.count < presented.members.count {
-                    MoreMembersButton(limit: $slot.disclosure.memberLimit, remaining: presented.members.count - visible.count)
-                } else if !isExpanded, presented.hiddenFailures > 0 {
-                    Button {
-                        willChangeLayout()
-                        slot.disclosure.expansionOverride = true
-                    } label: {
-                        Text(L10n.format("ui.turn_progress_more_failures", presented.hiddenFailures))
-                            .font(themeStore.uiFont(.callout))
-                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityIdentifier("conversation.progress.failures")
-                }
-            }
+            .accessibilityIdentifier("conversation.progress.completed.toggle")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(tokens.border.opacity(0.55))
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("conversation.progress")
-        .onChange(of: slot.content) { _, _ in synchronize() }
-        .onChange(of: scrolling) { _, _ in synchronize() }
-        .onChange(of: detailActive) { _, _ in synchronize() }
-        .onAppear { synchronize() }
     }
 
     private func synchronize() {
@@ -178,10 +385,16 @@ struct ConversationTurnProgressCard: View {
         }
     }
 
-    private func memberButton(_ member: TurnProgressContent.Member) -> some View {
+    private func memberButton(_ member: TurnProgressContent.Member, showsDetailLines: Int) -> some View {
         let relation = member.relation
         let name = slot.directory.labels[member.id] ?? presented.name(for: member)
         let status = member.displayStatus
+        let detailText = member.primaryDetail(
+            skippingAssignment: presented.alreadyShows(relation.assignment ?? "", for: member.id)
+        )
+        let statusColor = status == .completed ? tokens.success : status.color(tokens: tokens)
+        let showsSyncTimestamp = isExpanded && status == .awaitingSync
+
         return Button {
             guard canNavigate else { return }
             var selected = relation
@@ -191,37 +404,35 @@ struct ConversationTurnProgressCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: status.symbolName)
                     .font(themeStore.uiFont(status == .running ? .caption2 : .callout))
-                    .frame(width: 20)
-                    .foregroundStyle(status.color(tokens: tokens))
+                    .frame(width: 18)
+                    .foregroundStyle(statusColor)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(name)
-                        .font(themeStore.uiFont(.callout, weight: .medium))
-                        .foregroundStyle(tokens.primaryText)
-                    Text(member.statusLabel)
-                        .font(themeStore.uiFont(.caption, weight: .medium))
-                        .foregroundStyle(tokens.secondaryText)
-                    if isExpanded {
-                        if let role = relation.role, role != name {
-                            detail(role)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(name)
+                            .font(themeStore.uiFont(.callout, weight: .medium))
+                            .foregroundStyle(tokens.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if member.needsStatusPill {
+                            statusPill(label: member.statusLabel, status: status)
                         }
-                        if let assignment = relation.assignment, !presented.alreadyShows(assignment, for: member.id) {
-                            detail(assignment)
-                        }
-                        if let activity = relation.statusMessage, activity != relation.assignment { detail(activity) }
-                        if let result = relation.swarm?.result, result != relation.statusMessage { detail(result) }
-                        if let time = member.updatedAt {
-                            Text(TurnProgressContent.lastUpdate(time))
-                                .font(themeStore.uiFont(.caption2))
-                                .foregroundStyle(tokens.tertiaryText)
-                        }
+                    }
+                    if let detailText {
+                        detail(detailText, lineLimit: showsDetailLines)
+                    }
+                    if showsSyncTimestamp, let time = member.updatedAt {
+                        Text(TurnProgressContent.lastUpdate(time))
+                            .font(themeStore.uiFont(.caption2))
+                            .foregroundStyle(tokens.tertiaryText)
                     }
                 }
                 Spacer(minLength: 4)
                 if canNavigate {
                     Image(systemName: "chevron.right")
-                        .font(themeStore.uiFont(.caption))
+                        .font(themeStore.uiFont(.caption2, weight: .semibold))
                         .foregroundStyle(tokens.tertiaryText)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(minHeight: 44)
@@ -230,14 +441,42 @@ struct ConversationTurnProgressCard: View {
         .buttonStyle(.plain)
         .disabled(!canNavigate)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel([name, member.statusLabel, detailText].compactMap { $0 }.joined(separator: ", "))
         .accessibilityIdentifier("conversation.progress.member")
     }
 
-    private func detail(_ text: String) -> some View {
+    private func statusPill(label: String, status: SubagentProductStatus) -> some View {
+        let style = statusPillStyle(for: status)
+        return Text(label)
+            .font(themeStore.uiFont(.caption2, weight: .semibold))
+            .foregroundStyle(style.foreground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(style.background, in: Capsule())
+            .lineLimit(1)
+    }
+
+    private func statusPillStyle(for status: SubagentProductStatus) -> (foreground: Color, background: Color) {
+        switch status {
+        case .running, .preparing, .dispatched:
+            let tint = tokens.tint(for: .active)
+            return (tint, tint.opacity(0.12))
+        case .awaitingApproval, .awaitingInput:
+            let tint = tokens.tint(for: .warning)
+            return (tint, tint.opacity(0.14))
+        case .failed:
+            return (.red, Color.red.opacity(0.12))
+        default:
+            return (tokens.secondaryText, tokens.groupRule.opacity(0.45))
+        }
+    }
+
+    private func detail(_ text: String, lineLimit: Int) -> some View {
         Text(text)
             .font(themeStore.uiFont(.caption))
             .foregroundStyle(tokens.secondaryText)
-            .lineLimit(3)
+            .lineLimit(lineLimit)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -246,19 +485,26 @@ extension TurnProgressContent {
         L10n.format("ui.turn_progress_last_update", date.formatted(date: .abbreviated, time: .shortened))
     }
 
-    var summary: String {
+    private var summarySegments: [String] {
         var labels: [String] = []
         if !members.isEmpty {
-            var details = [L10n.format("ui.turn_progress_loaded_members", members.count)]
-            let order: [SubagentProductStatus] = [
-                .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
-                .preparing, .awaitingSync, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
-                .unknown, .closed, .completed
-            ]
-            for status in order {
-                if let count = counts[status] { details.append("\(status.localizedText) \(count)") }
+            if members.allSatisfy({ $0.displayStatus == .completed }) {
+                labels.append(L10n.plural("ui.turn_progress_subtasks_completed", count: members.count))
+            } else {
+                var details: [String] = []
+                let order: [SubagentProductStatus] = [
+                    .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
+                    .preparing, .awaitingSync, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
+                    .unknown, .closed, .completed
+                ]
+                for status in order {
+                    if let count = counts[status] { details.append("\(status.localizedText) \(count)") }
+                }
+                if details.isEmpty {
+                    details.append(L10n.format("ui.turn_progress_member_count", members.count))
+                }
+                labels.append(details.joined(separator: " · "))
             }
-            labels.append(details.joined(separator: " · "))
         }
         if let plan {
             var details = [plan.isCompleteList
@@ -275,7 +521,15 @@ extension TurnProgressContent {
             if !team.isCompleteList { details.append(L10n.text("ui.turn_progress_sync")) }
             labels.append(details.joined(separator: " · "))
         }
-        return labels.joined(separator: "\n")
+        return labels
+    }
+
+    var summary: String {
+        summarySegments.joined(separator: "\n")
+    }
+
+    var collapsedSummary: String {
+        summarySegments.joined(separator: " · ")
     }
 
     func name(for member: Member) -> String {
@@ -288,6 +542,40 @@ extension TurnProgressContent {
 }
 
 extension TurnProgressContent.Member {
+    var isActiveWork: Bool {
+        switch displayStatus {
+        case .running, .preparing, .dispatched: return true
+        default: return false
+        }
+    }
+
+    var needsStatusPill: Bool {
+        displayStatus != .completed
+            || inputCount > 0
+            || relation.claude?.background == true
+            || relation.claude?.workerRestart == true
+    }
+
+    func primaryDetail(skippingAssignment: Bool) -> String? {
+        let candidates: [String?] = [
+            relation.swarm?.result,
+            relation.statusMessage,
+            skippingAssignment ? nil : relation.assignment
+        ]
+        for candidate in candidates {
+            if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        if let role = relation.role?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !role.isEmpty,
+           role.lowercased() != "default",
+           role != relation.displayName {
+            return role
+        }
+        return nil
+    }
+
     var statusLabel: String {
         var labels: [String] = []
         if displayStatus == .awaitingSync {
