@@ -1892,6 +1892,9 @@ actor CodexAppServerSessionRuntime {
                 cwd: session.dir,
                 activeTurnID: session.activeTurnID
             )
+            if runtimeProvider == "codex", session.allowsDirectInput, !session.isSubagentThread {
+                desktopQueueAuthorizedThreads.insert(sessionID)
+            }
             // 打开详情时把最新 thread/read 的运行态、外部持有方与路径缺失状态同步回列表与详情投影（C11/C14）。
             emit(.session(session))
         }

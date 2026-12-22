@@ -1256,6 +1256,166 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertFalse([boundary, entry].permitsManualSteer(boundary))
     }
 
+    func testDesktopHeldCodexSkipsWriterAttachOnOpenReenterAndForegroundRefresh() async throws {
+        let project = makeProject(id: "proj-fast-open")
+        var first = makeSession(
+            id: "desktop-held-1",
+            projectID: project.id,
+            title: "Desktop 1",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        first.writerHeldElsewhere = true
+        var second = makeSession(
+            id: "desktop-held-2",
+            projectID: project.id,
+            title: "Desktop 2",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        second.writerHeldElsewhere = true
+
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "fast-open-token"
+        let queue = TestDesktopQueue()
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [first, second],
+            messagesResult: []
+        )
+        client.desktopQueueClient = queue
+        var sockets: [MockWebSocketClient] = []
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.sessions = [first, second]
+        store.selectedProjectID = project.id
+
+        // 1) 首次打开已标注 writerHeldElsewhere 的会话：直接进桌面队列态，不发注定被拒的 thread/resume。
+        let firstOpened = await store.selectSession(first)
+        XCTAssertTrue(firstOpened)
+        let firstLease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: first.id)
+        XCTAssertEqual(store.selectedWriterConflictLease, firstLease)
+        XCTAssertEqual(store.desktopQueueLease, firstLease)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+        XCTAssertTrue(sockets.isEmpty, "已知电脑端占用时不应发起阻塞式 WebSocket/thread/resume")
+
+        await store.prepareDesktopQueue(for: firstLease)
+        XCTAssertEqual(queue.probeCount, 1)
+        XCTAssertEqual(store.desktopQueues[firstLease]?.available, true)
+
+        // 2) 返回列表再重进：沿用已可用队列输入框，零连接等待，不再触发「正在连接…」。
+        store.returnToSessionList()
+        let reopened = await store.selectSession(first)
+        XCTAssertTrue(reopened)
+        XCTAssertTrue(sockets.isEmpty)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+        XCTAssertEqual(store.desktopQueueLease, firstLease)
+        XCTAssertEqual(store.desktopQueues[firstLease]?.available, true)
+
+        // 3) 前台/列表刷新：不重连 WebSocket，同时后台做一次只读 thread/read 对齐设置和释放监听。
+        await store.prepareSelectedSessionAfterRefresh(
+            first,
+            autoAttach: true,
+            selectionLease: store.currentSelectionLease()
+        )
+        XCTAssertTrue(sockets.isEmpty)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+        try await waitUntil { queue.settingsReads.contains(first.id) }
+
+        // 4) 同主机打开另一条锁定会话：复用已验证的宿主队列能力，首帧即带入纯文字草稿且无需重复探测。
+        let secondDraftScope = ComposerDraftScopeKey.session(second.id)
+        store.appendComposerDraftText("继续处理第二条", to: secondDraftScope)
+        let secondOpened = await store.selectSession(second)
+        XCTAssertTrue(secondOpened)
+        let secondLease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: second.id)
+        XCTAssertTrue(sockets.isEmpty)
+        XCTAssertEqual(store.desktopQueueLease, secondLease)
+        XCTAssertEqual(store.desktopQueues[secondLease]?.available, true)
+        XCTAssertEqual(store.desktopQueues[secondLease]?.text, "继续处理第二条")
+        XCTAssertTrue(store.composerDraft(for: secondDraftScope).isEmpty)
+        await store.prepareDesktopQueue(for: secondLease)
+        XCTAssertEqual(queue.probeCount, 1, "同主机已验证队列能力后不应对其他锁定会话重复探测")
+    }
+
+    func testUnsupportedDesktopQueueStillReprobesOnReenterWithoutPassiveConnectingOverlay() async throws {
+        let project = makeProject(id: "proj-unsupported-reenter")
+        let session = makeSession(
+            id: "ssh-held-session",
+            projectID: project.id,
+            title: "SSH Desktop",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "ssh-reenter-token"
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: [])
+        var sockets: [MockWebSocketClient] = []
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
+        store.setActiveWriterConflict(true, sessionID: session.id)
+        store.desktopQueues[lease] = DesktopQueueState(available: false, delivery: .unsupported)
+
+        // SSH / 旧版 Codex 不支持桌面队列：重入时仍应发一次 thread/resume 核对是否已释放，
+        // 但被动连接阶段不把 isRetryingSelectedWriterConflict 置真。
+        let reopened = await store.selectSession(session)
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(sockets.count, 1)
+        XCTAssertEqual(store.webSocketStatus, .connecting)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+
+        sockets[0].emitStatus(.failed("-32600 already has an active writer"))
+        try await waitForWebSocketStatus(.failed("-32600 already has an active writer"), store: store)
+
+        // 用户显式点重试时，才进入 retrying 状态。
+        let retryTask = Task { await store.retrySelectedSessionWriterAccess() }
+        try await waitUntil { sockets.count == 2 }
+        XCTAssertTrue(store.isRetryingSelectedWriterConflict)
+        sockets[1].emitStatus(.failed("-32600 already has an active writer"))
+        await retryTask.value
+        try await waitForWebSocketStatus(.failed("-32600 already has an active writer"), store: store)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+    }
+
+    private func waitUntil(
+        _ condition: () -> Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        for _ in 0..<100 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Condition not met within timeout", file: file, line: line)
+    }
+
     private func select(source: AgentSession, project: AgentProject, in store: SessionStore) {
         store.projects = [project]
         store.sidebarProjects = [project]
@@ -1443,6 +1603,8 @@ private final class TestDesktopQueue: DesktopContinuationClient {
     }
 
     var writes: [String] = []
+    var probeCount = 0
+    var settingsReads: [SessionID] = []
     var probeError: Error?
     var response = DesktopQueueDelivery.unconfirmed
     var checked = DesktopQueueDelivery.queued
@@ -1455,9 +1617,11 @@ private final class TestDesktopQueue: DesktopContinuationClient {
         return await mayRelease() ? step : .busy
     }
     func desktopQueueSettings(sessionID: SessionID) async throws -> DesktopQueueSettings {
-        DesktopQueueSettings(model: "GPT-6", access: .workspaceWrite)
+        settingsReads.append(sessionID)
+        return DesktopQueueSettings(model: "GPT-6", access: .workspaceWrite)
     }
     func probeDesktopQueue(sessionID: SessionID) async throws {
+        probeCount += 1
         if let probeError { throw probeError }
     }
     func enqueueDesktopText(sessionID: SessionID, text: String, id: ClientMessageID) async -> DesktopQueueDelivery {

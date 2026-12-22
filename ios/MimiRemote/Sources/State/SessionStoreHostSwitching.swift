@@ -134,6 +134,8 @@ extension SessionStore {
         networkSuspendedSessionID = nil
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
+        writerConflictRetryLease = nil
+        desktopQueueVerifiedHostScopes.removeAll()
         let queues = desktopQueues
         desktopRecovery = nil
         desktopHandoffInFlight = nil
@@ -852,6 +854,8 @@ extension SessionStore {
         if didChange || appStore.activeHostScope != previousHostScope {
             desktopRecovery = nil
             desktopHandoffInFlight = nil
+            writerConflictRetryLease = nil
+            desktopQueueVerifiedHostScopes.removeAll()
             desktopQueues.removeAll()
             restoreDesktopQueues(previousQueues, from: previousHostScope)
         }

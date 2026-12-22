@@ -30,10 +30,14 @@ extension SessionStore {
                 disconnectWebSocket()
             }
         } else if autoAttach {
-            // 非运行会话回前台仍恢复页面连接。连接只读取持久化历史；发送时再由 gateway
-            // 按当前 owner 建立写入路径，期间完成的输出由静默补拉兜底。
-            connectWebSocket(session, replayBufferedEvents: false, allowNonRunning: true)
-            scheduleQuietHistoryRefresh(for: session)
+            if enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: session, refreshInBackground: true) {
+                scheduleQuietHistoryRefresh(for: session)
+            } else {
+                // 非运行会话回前台仍恢复页面连接。连接只读取持久化历史；发送时再由 gateway
+                // 按当前 owner 建立写入路径，期间完成的输出由静默补拉兜底。
+                connectWebSocket(session, replayBufferedEvents: false, allowNonRunning: true)
+                scheduleQuietHistoryRefresh(for: session)
+            }
         } else if connectedSessionID != nil {
             disconnectWebSocket()
         }

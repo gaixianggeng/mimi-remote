@@ -89,6 +89,23 @@ extension CodexAppServerSessionRuntime: DesktopQueueClient {
               let context = contextsBySessionID[sessionID], thread["cwd"]?.stringValue == context.cwd else {
             throw AgentAPIError.invalidResponse
         }
+        // 同时将只读 thread/read 带回的占用、外部活跃度与释放状态回传给 Store，
+        // 让重入或回前台的电脑端锁定会话无需发阻塞的 thread/resume 即可感知解锁（#1600）。
+        if let session = try? agentSession(
+            from: thread,
+            projects: (try? projectsFromCache()) ?? [],
+            fallbackProject: nil
+        ) {
+            contextsBySessionID[sessionID] = CodexAppServerSessionContext(
+                session: session,
+                cwd: session.dir,
+                activeTurnID: session.activeTurnID
+            )
+            if session.allowsDirectInput && !session.isSubagentThread {
+                desktopQueueAuthorizedThreads.insert(sessionID)
+            }
+            emit(.session(session))
+        }
         let saved = thread["mimiLastDesktopSettings"]
         let model = [thread["model"]?.stringValue, saved?["model"]?.stringValue]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
