@@ -49,7 +49,7 @@ struct A2UISurface: Equatable, Sendable {
             let index = ((value - min) / step).rounded()
             if index <= 0 { return min }
             if index >= Double(divisions) { return max }
-            return min + index * step
+            return min + (max - min) * index / Double(divisions)
         }
 
         func accepts(_ value: Double) -> Bool {
@@ -90,6 +90,17 @@ struct A2UISurface: Equatable, Sendable {
                 return unit.accepts(number)
             default:
                 return false
+            }
+        }
+
+        func equivalent(_ lhs: Value, _ rhs: Value) -> Bool {
+            switch (kind, lhs, rhs) {
+            case (.slider(let scale), .number(let left), .number(let right)):
+                if left == right { return true }
+                if let step = scale.step { return abs(left - right) <= step * 1e-7 }
+                return Self.visibleNumber(left) == Self.visibleNumber(right)
+            default:
+                return lhs == rhs
             }
         }
 
@@ -152,9 +163,9 @@ struct A2UIForm: Equatable, Sendable {
                 continue
             }
             if let ticking { clocks[field.id] = ticking }
-            guard edit != field.initial else { continue }
+            guard !field.equivalent(edit, field.initial) else { continue }
             edits[field.id] = edit
-            if previous.initial != field.initial || old.conflicts[field.id] != nil {
+            if !field.equivalent(previous.initial, field.initial) || old.conflicts[field.id] != nil {
                 conflicts[field.id] = Conflict(previous: label, canKeep: true)
             }
         }
@@ -173,8 +184,8 @@ struct A2UIForm: Equatable, Sendable {
 
     mutating func set(_ value: Value, for field: Field) {
         guard surface.nodes[field.id] == .field(field), field.accepts(value) else { return }
-        if value != self.value(for: field) { clocks[field.id] = nil }
-        edits[field.id] = value == field.initial ? nil : value
+        if !field.equivalent(value, self.value(for: field)) { clocks[field.id] = nil }
+        edits[field.id] = field.equivalent(value, field.initial) ? nil : value
         conflicts[field.id] = nil
     }
 

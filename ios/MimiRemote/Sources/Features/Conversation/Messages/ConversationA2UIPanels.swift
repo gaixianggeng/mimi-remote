@@ -30,7 +30,7 @@ final class A2UIPanel {
         self.request = request
     }
 
-    func load(from store: SessionStore, comparing other: A2UIForm?) {
+    func load(from store: SessionStore, comparing other: A2UIForm?, onFinish: (@MainActor () -> Void)? = nil) {
         guard !loading, store.canDisplayHTML(request) else { return }
         loading = true
         isExpanded = true
@@ -49,6 +49,7 @@ final class A2UIPanel {
             case .failure(A2UIDocument.Failure.malformed): self.problem = .invalid
             case .failure: self.problem = .unreadable
             }
+            onFinish?()
         }
     }
 
@@ -82,6 +83,7 @@ final class A2UIPanel {
 @Observable @MainActor
 final class ConversationA2UIPanels {
     private var panels: [A2UIPanel] = []
+    @ObservationIgnored private var pendingAutomatic: [(key: HTMLPreviewKey, scope: HTMLPreviewScope)] = []
 
     func panel(for key: HTMLPreviewKey, in scope: HTMLPreviewScope) -> A2UIPanel? {
         guard scope.permits(key.artifact) else { return nil }
@@ -91,9 +93,19 @@ final class ConversationA2UIPanels {
     var busy: Bool { panels.filter(\.loading).count >= 2 }
 
     func openAutomatically(_ key: HTMLPreviewKey, in scope: HTMLPreviewScope, store: SessionStore) {
-        guard panel(for: key, in: scope) == nil else { return }
+        guard case .controls = key.artifact, scope == store.htmlPreviewScope,
+              scope.permits(key.artifact), panel(for: key, in: scope) == nil else { return }
         // Leave room for an explicit tap, and never reopen a collapsed card.
-        guard panels.filter({ $0.request.key.messageID == key.messageID }).count < 2 else { return }
+        let openedCount = panels.filter { $0.request.key.messageID == key.messageID && $0.request.scope == scope }.count
+        guard openedCount < 2 else { return }
+        if busy {
+            pendingAutomatic.removeAll { $0.scope != scope || $0.key.messageID != key.messageID }
+            guard !pendingAutomatic.contains(where: { $0.key == key }),
+                  openedCount + pendingAutomatic.count < 2 else { return }
+            pendingAutomatic.append((key: key, scope: scope))
+            return
+        }
+        pendingAutomatic.removeAll { $0.key == key && $0.scope == scope }
         open(key, in: scope, store: store)
     }
 
@@ -104,13 +116,24 @@ final class ConversationA2UIPanels {
         guard !busy else { return }
         let panel = panel(for: key, in: scope) ?? A2UIPanel(request: HTMLPreviewRequest(key: key, scope: scope))
         guard !panel.loading, store.canDisplayHTML(panel.request) else { return }
+        pendingAutomatic.removeAll { $0.key == key && $0.scope == scope }
         panels.removeAll { $0 === panel }
         let previous = panels.last { $0.request.artifact == key.artifact && $0.problem == nil && !$0.loading }?.form
         if panels.count >= 8, let oldest = panels.firstIndex(where: { !$0.loading }) {
             panels.remove(at: oldest).clear()
         }
         panels.append(panel)
-        panel.load(from: store, comparing: previous)
+        panel.load(from: store, comparing: previous) { [weak self, weak store] in
+            guard let self, let store else { return }
+            self.drainPendingAutomatic(store: store)
+        }
+    }
+
+    private func drainPendingAutomatic(store: SessionStore) {
+        while !busy, !pendingAutomatic.isEmpty {
+            let next = pendingAutomatic.removeFirst()
+            openAutomatically(next.key, in: next.scope, store: store)
+        }
     }
 
     func accepts(_ panel: A2UIPanel, snapshot: A2UIForm, store: SessionStore) -> Bool {
@@ -119,6 +142,7 @@ final class ConversationA2UIPanels {
     }
 
     func reset() {
+        pendingAutomatic.removeAll()
         for panel in panels { panel.clear() }
         panels.removeAll()
     }

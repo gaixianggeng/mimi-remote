@@ -9,12 +9,28 @@ struct ConversationTimelineView: View {
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var accessibilityReduceTransparency
+    @Environment(\.accessibilityVoiceOverEnabled) private var accessibilityVoiceOverEnabled
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     @Environment(\.locale) private var locale
     @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
+    @Environment(\.openSubagentSession) private var openSubagentSession
+    @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
+    @Environment(\.conversationHTMLContext) private var conversationHTMLContext
+    @Environment(\.conversationOpenDevices) private var conversationOpenDevices
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.copyTechnicalDetail) private var copyTechnicalDetail
+    @Environment(\.themeInterfaceStyle) private var themeInterfaceStyle
+    @Environment(\.themePreset) private var themePreset
+    @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
@@ -32,15 +48,18 @@ struct ConversationTimelineView: View {
     @State private var pendingFileActivityID: String?
     @State private var timelineItemCache = ConversationTimelineItemCache()
     @State private var presentedSnapshot = ConversationTimelineSnapshot.empty
+    @State private var presentedCanLoadEarlierHistory = false
     @State private var scrollController = ConversationTimelineScrollController()
     @State private var frozenRowContextBox = ConversationTimelineFrozenRowContextBox()
     @State private var timestampFormattingGeneration = 0
+    @State private var topEdgeSample = ConversationTimelineTopEdgeSample()
     @Environment(\.conversationDetailedTranscript) private var detailedTranscript
 
     private var showsDetailedTranscript: Bool { detailedTranscript.wrappedValue }
 
-    private let messageTailFollowThreshold: CGFloat = 120
-    private static let timelineTailSentinelID = "__conversation_timeline_safe_tail__"
+    private static let timelineEmptyStateRowID = "__conversation_timeline_empty_state__"
+    private static let timelineLoadEarlierRowID = "__conversation_timeline_load_earlier__"
+    private static let timelineDraftGuidanceRowID = "__conversation_timeline_draft_guidance__"
     private static let timelineLiveStatusRowID = "__conversation_timeline_live_status__"
     static let stabilizingCoverAccessibilityIdentifier = "conversation.timeline.stabilizing-cover"
 
@@ -94,8 +113,6 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
-        let rowIDs = timelineSnapshot.rowIDs
-        let indexedItems = rowIDs.indices.lazy.map { (index: $0, id: rowIDs[$0]) }
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
@@ -123,6 +140,7 @@ struct ConversationTimelineView: View {
             let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
                 appLocale: locale
             )
+            let canLoadEarlierHistoryNow = sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
             incomingIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
                 isActive: true,
                 input: ConversationTimelinePresentationInput(
@@ -134,6 +152,7 @@ struct ConversationTimelineView: View {
                     expandedProcessMessageIDs: expandedProcessMessageIDs,
                     collapsedProcessMessageIDs: collapsedProcessMessageIDs,
                     activeTurn: activeTurn,
+                    canLoadEarlierHistory: canLoadEarlierHistoryNow,
                     timestampFormattingGeneration: timestampFormattingGeneration,
                     localeIdentifier: effectiveTimestampLocale.identifier,
                     hourCycle: effectiveTimestampLocale.hourCycle,
@@ -165,7 +184,11 @@ struct ConversationTimelineView: View {
                 crossSessionOriginMessageID: crossSessionOriginMessageID,
                 skills: sessionStore.capabilityList?.skills ?? [],
                 isHistoryLoading: isHistoryLoading,
-                canLoadEarlierHistory: sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
+                // 与 presentedSnapshot 在 publishTimelineSource 中同拍提交，避免前插消息发布前
+                // 先一步删除顶部“加载更早消息”行导致原首条消息在建锚前上移。
+                canLoadEarlierHistory: presentedSnapshot.scope == scope
+                    ? presentedCanLoadEarlierHistory
+                    : canLoadEarlierHistoryNow
             )
             frozenRowContextBox.lastActive = rowContext
         } else {
@@ -174,224 +197,121 @@ struct ConversationTimelineView: View {
             tailStatus = nil
             incomingIdentity = .suspended
         }
-        let rowInput = ConversationTimelineRowInput(
-            list: timelineListIdentity,
-            revision: timelineSnapshot.revision,
-            layout: layout,
-            context: rowContext,
-            minHeight: defaultMinListRowHeight,
-            separatorSize: separatorSize,
-            themeVersion: themeStore.themeVersion,
-            colorScheme: colorScheme
+        let automaticPreviewMessageID: String? = (explicitSessionID == nil && isDetailActive && isTimelineReadable)
+            ? ConversationPreviewTarget.latestReply(in: timelineItems)
+            : nil
+        let environmentBridge = makeEnvironmentBridge(automaticPreviewMessageID: automaticPreviewMessageID)
+        let environmentToken = makeEnvironmentToken(
+            rowContext: rowContext,
+            automaticPreviewMessageID: automaticPreviewMessageID
         )
-        return ScrollViewReader { proxy in
-            ZStack(alignment: .bottom) {
-                // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
-                // 有 cell 复用，scrollTo 对尚未实例化的行也可靠。这样既消除首屏/切换会话
-                // “空白要手滑一下”的竞态，右侧滚动条也不再因 LazyVStack 高度估算而长度/位置乱跳。
-                List {
-                    Section {
-                        if timelineItems.isEmpty {
-                            let isLocalDraftEmpty = explicitSessionID == nil
-                                && sessionStore.selectedSession?.isLocalDraft == true
-                            timelineEmptyState(isHistoryLoading: rowContext.isHistoryLoading)
-                                .padding(.top, isLocalDraftEmpty ? 32 : 80)
-                                .frame(maxWidth: .infinity)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(layout.messageRowInsets)
-                                .listRowBackground(Color.clear)
-                        } else {
-                            if rowContext.canLoadEarlierHistory {
-                                loadEarlierRow
-                                    .frame(minHeight: systemMinimumRowContentHeight(insets: layout.messageRowInsets))
-                                    .listRowSeparator(.hidden)
-                                    .listRowInsets(layout.messageRowInsets)
-                                    .listRowBackground(Color.clear)
-                            }
-                            // 用已发布快照的 ID 做列表标识与滚动目标，正文更新由快照版本驱动。
-                            ForEach(indexedItems, id: \.id) { index, id in
-                                let timestamp = timestampSeparators[id]
-                                let insets = layout.timelineRowInsets(
-                                    at: index, in: timelineItems, hasTimestamp: timestamp != nil
-                                )
-                                ConversationTimelineRowContent(item: timelineItems[index], input: rowInput) {
-                                    timelineListRow(
-                                        timelineItems[index],
-                                        insets: insets,
-                                        provider: rowContext.provider,
-                                        activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
-                                        crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
-                                        skills: rowContext.skills,
-                                        timestampSeparator: timestamp,
-                                        repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
-                                            at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
-                                        ),
-                                        tokens: tokens
-                                    )
-                                }
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(insets)
-                                .listRowBackground(Color.clear)
-                            }
-                            // 首发失败会保留气泡。把阻断原因和重连操作放在底部，宽屏同时保留改目标的入口。
-                            if let draft = localDraft,
-                               Self.showsDraftGuidanceAfterMessages(
-                                blocker: sessionStore.sendBlocker(for: draft),
-                                headerEmbedsTargetMenu: headerEmbedsDraftTargetMenu
-                               ) {
-                                draftGuidance(draft, hasMessages: true)
-                                    .listRowSeparator(.hidden)
-                                    .listRowInsets(layout.messageRowInsets)
-                                    .listRowBackground(Color.clear)
-                            }
-                            if let tailStatus {
-                                // 独立于 timelineItems 的尾部行：不参与条目 ID、历史锚点与分组投影，
-                                // 贴底跟随仍以下方哨兵为准，出现/消失只表现为内容高度变化。
-                                // 本轮所有步骤都在它上方，「进行中」只有这一个落点（#537）；
-                                // 历史加载也落在同一行，状态切换只换文字，不增减行（#782）。
-                                ConversationLiveStatusRow(content: tailStatus, layout: layout)
-                                    .frame(minHeight: systemMinimumRowContentHeight(insets: layout.messageRowInsets))
-                                    .id(Self.timelineLiveStatusRowID)
-                                    .listRowSeparator(.hidden)
-                                    .listRowInsets(layout.messageRowInsets)
-                                    .listRowBackground(Color.clear)
-                            }
+        let collectionRows = buildCollectionRows(
+            timelineItems: timelineItems,
+            timestampSeparators: timestampSeparators,
+            rowContext: rowContext,
+            tailStatus: tailStatus,
+            tokens: tokens,
+            snapshotRevision: timelineSnapshot.revision
+        )
+        let tailSentinelHeight = max(1, systemMinimumRowContentHeight(insets: EdgeInsets()))
+        let keyboardDismissMode: UIScrollView.KeyboardDismissMode =
+            (phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil)
+            ? .onDrag : .interactive
+
+        return ZStack(alignment: .bottom) {
+            // 使用确定性 1D 布局的 UICollectionView 承载消息行：持久化每行实测高度、
+            // 静态单行估高不被超长消息污染，前插与上滑自测量在同一布局事务里原子补偿 contentOffset。
+            GeometryReader { proxy in
+                ConversationTimelineCollectionView(
+                    listResetKey: timelineListIdentity.hashValue,
+                    epoch: timelineListIdentity.presentationGeneration,
+                    rows: collectionRows,
+                    tailSentinelHeight: tailSentinelHeight,
+                    contentInsets: UIEdgeInsets(
+                        top: allowsTopUnderlap ? proxy.safeAreaInsets.top : 0,
+                        left: 0,
+                        bottom: proxy.safeAreaInsets.bottom,
+                        right: 0
+                    ),
+                    environment: environmentBridge,
+                    environmentToken: environmentToken,
+                    canvasColor: UIColor(tokens.conversationCanvasBackground),
+                    allowsTopUnderlap: allowsTopUnderlap,
+                    deepensTopScrollEdge: deepensTopScrollEdge,
+                    hidesBottomScrollEdge: hidesBottomScrollEdge,
+                    keyboardDismissMode: keyboardDismissMode,
+                    accessibilityReduceMotion: accessibilityReduceMotion,
+                    isDetailActive: isDetailActive,
+                    scrollController: scrollController,
+                    onTopEdgeSampleChanged: { sample in
+                        if topEdgeSample != sample {
+                            topEdgeSample = sample
                         }
                     }
-
-                    Section {
-                        // 尾部哨兵独占固定 Section，始终是 row 0。消息增删只影响前一个
-                        // Section，scrollTo 不会把新快照行号用于旧 UICollectionView 快照。
-                        Color.clear
-                            .frame(height: 1)
-                            .background {
-                                ConversationTimelineScrollViewLocator { scrollView in
-                                    scrollController.bind(
-                                        scrollView: scrollView,
-                                        epoch: timelineListIdentity.presentationGeneration
-                                    )
-                                }
-                                .frame(width: 0, height: 0)
-                            }
-                            .onScrollVisibilityChange(threshold: 0.5) { isVisible in
-                                scrollController.tailVisibilityChanged(
-                                    isVisible,
-                                    epoch: timelineListIdentity.presentationGeneration
-                                )
-                            }
-                            // 哨兵行一直由系统最小行高撑开，它也是正文与输入区之间的底部留白。
-                            .frame(minHeight: systemMinimumRowContentHeight(insets: EdgeInsets()))
-                            // ID 必须标记可见性包装后的整行，否则 ScrollViewReader 可能只找到
-                            // 尚未进入 List 快照的内部 Color，首屏 scrollTo 会一直无效。
-                            .id(Self.timelineTailSentinelID)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                    }
-                }
-                .listStyle(.plain)
-                // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
-                // systemMinimumRowContentHeight）。
-                .environment(\.defaultMinListRowHeight, 0)
-                .environment(\.automaticPreviewMessageID, explicitSessionID == nil && isDetailActive && isTimelineReadable
-                    ? ConversationPreviewTarget.latestReply(in: timelineItems) : nil)
-                // 支持该语义的系统会在 List 首次提交前计算底部 offset；其余系统由下方
-                // 的稳定遮罩兜住首次布局，不能让尚未贴底的正文成为可读画面。
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                // 每个会话使用独立的 List 身份，避免复用上一个会话的 contentOffset；
-                // 空占位变成正文时也重建一次，让未缓存会话重新应用初始底部锚点。
-                .id(timelineListIdentity)
-                .allowsHitTesting(isTimelineReadable)
-                .accessibilityHidden(!isTimelineReadable)
-                .scrollContentBackground(.hidden)
-                .scrollDismissesKeyboard(
-                    phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil
-                        ? .immediately : .interactively
                 )
-                .background(tokens.conversationCanvasBackground)
-                // 顶部正文进入导航层、底部正文经过 Composer 时都使用系统柔和虚化；
-                // 不再在任一边缘切出一整块与页面不同的实色底板。
-                .workbenchSoftConversationScrollEdges(
-                    allowsTopUnderlap: allowsTopUnderlap,
-                    deepensTopEdge: deepensTopScrollEdge,
-                    hidesBottomEdge: hidesBottomScrollEdge
-                )
-                // 是否贴近底部用滚动几何实时判断，只在贴底时跟随流式输出，
-                // 用户上翻历史时不会被尾部更新甩回底部。
-                .onScrollGeometryChange(for: ConversationTimelineScrollMetrics.self) { geometry in
-                    scrollMetrics(for: geometry)
-                } action: { _, metrics in
-                    scrollController.geometryChanged(
-                        metrics,
-                        epoch: timelineListIdentity.presentationGeneration
-                    ) {
-                        // Rapid replacement can skip the matching onChange callback. Current List
-                        // geometry has the correct epoch and can restore the missing connection.
-                        connectScrollCommands(proxy: proxy, epoch: timelineListIdentity.presentationGeneration)
-                    }
-                }
-                .onScrollPhaseChange { _, phase in
-                    guard isPhoneDetailActive else { return }
-                    scrollController.phaseChanged(phase, epoch: timelineListIdentity.presentationGeneration)
-                }
-
-
-                if shouldShowReturnToTailButton(timelineItems: timelineItems) {
-                    let isCompactPhone = phoneKeyboardVisible != nil
-                    ConversationReturnToTailButton(
-                        tokens: tokens,
-                        accessibilityLabel: returnToTailAccessibilityLabel,
-                        isCompactPhone: isCompactPhone
-                    ) {
-                        scrollController.returnToTail()
-                    }
-                    // 放在输入区正上方的视觉中轴，不与用户气泡或右侧滚动条争抢空间。
-                    .padding(.bottom, isCompactPhone ? 6 : 10)
-                }
-
-                if !isTimelineReadable {
-                    // List 必须先进入视图层级才能获得真实高度并执行 scrollTo。用真实画布
-                    // 只覆盖首次尾部布局窗口，不等待后台网络补齐。
-                    ConversationTimelineStabilizingCover(
-                        backgroundColor: UIColor(tokens.conversationCanvasBackground)
+                .ignoresSafeArea(.container, edges: allowsTopUnderlap ? [.top, .bottom] : [.bottom])
+            }
+            .allowsHitTesting(isTimelineReadable)
+            .accessibilityHidden(!isTimelineReadable)
+            .background(tokens.conversationCanvasBackground)
+            .overlay(alignment: .top) {
+                if #available(iOS 26.0, *), allowsTopUnderlap, deepensTopScrollEdge {
+                    WorkbenchTopScrollEdgeBoost(
+                        intensity: topEdgeSample.intensity,
+                        topInset: topEdgeSample.topInset
                     )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background {
-                ConversationTimelineInteraction(
-                    controller: scrollController,
-                    store: sessionStore,
-                    input: incomingIdentity,
-                    isPhone: phoneKeyboardVisible != nil
+
+            if shouldShowReturnToTailButton(timelineItems: timelineItems) {
+                let isCompactPhone = phoneKeyboardVisible != nil
+                ConversationReturnToTailButton(
+                    tokens: tokens,
+                    accessibilityLabel: returnToTailAccessibilityLabel,
+                    isCompactPhone: isCompactPhone
                 ) {
-                    publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
+                    scrollController.returnToTail()
                 }
+                // 放在输入区正上方的视觉中轴，不与用户气泡或右侧滚动条争抢空间。
+                .padding(.bottom, isCompactPhone ? 6 : 10)
             }
-            .onChange(of: timelineListIdentity, initial: true) { _, identity in
-                connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
+
+            if !isTimelineReadable {
+                // 列表必须先进入视图层级才能获得真实高度并定位到底部。用真实画布
+                // 只覆盖首次尾部布局窗口，不等待后台网络补齐。
+                ConversationTimelineStabilizingCover(
+                    backgroundColor: UIColor(tokens.conversationCanvasBackground)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .onAppear {
-                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
-                    return
-                }
+        }
+        .background {
+            ConversationTimelineInteraction(
+                controller: scrollController,
+                store: sessionStore,
+                input: incomingIdentity,
+                isPhone: phoneKeyboardVisible != nil
+            ) {
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
-                timestampFormattingGeneration &+= 1
+        }
+        .onAppear {
+            guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+                return
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
-                timestampFormattingGeneration &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
-                timestampFormattingGeneration &+= 1
-            }
-            .environment(\.conversationMediaLayoutWillChange, scrollController.mediaLayoutWillChange)
-            .environment(\.conversationDeferredMedia, scrollController.mediaReadyDuringScroll)
-            .environment(\.conversationBindAnchorView, anchorViewBinder())
-            .onDisappear {
-                scrollController.invalidate()
-            }
+            publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            timestampFormattingGeneration &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+            timestampFormattingGeneration &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            timestampFormattingGeneration &+= 1
+        }
+        .onDisappear {
+            scrollController.invalidate()
         }
     }
 
@@ -702,23 +622,6 @@ struct ConversationTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func scrollMetrics(for geometry: ScrollGeometry) -> ConversationTimelineScrollMetrics {
-        // 距底部多远用滚动几何直接算，不依赖某个具体行是否还被实例化。
-        let distanceFromBottom = geometry.contentSize.height - geometry.visibleRect.maxY
-        let minimumOffsetY = -geometry.contentInsets.top
-        let maximumOffsetY = max(
-            minimumOffsetY,
-            geometry.contentSize.height - geometry.containerSize.height + geometry.contentInsets.bottom
-        )
-        return ConversationTimelineScrollMetrics(
-            isNearBottom: distanceFromBottom <= messageTailFollowThreshold,
-            contentOffsetY: geometry.contentOffset.y,
-            contentHeight: geometry.contentSize.height,
-            minimumOffsetY: minimumOffsetY,
-            maximumOffsetY: maximumOffsetY
-        )
-    }
-
     private func shouldShowReturnToTailButton(timelineItems: [ConversationTimelineItem]) -> Bool {
         !timelineItems.isEmpty && scrollController.canReturnToTail
     }
@@ -900,9 +803,15 @@ struct ConversationTimelineView: View {
             "conversation_timeline_projection",
             metadata: "mode=\(measuredProjectionMode) projected=\(measuredMessageCount) rows=\(snapshot.rows.count)"
         )
+        let nextCanLoadEarlier = sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
         guard scrollController.prepare(
             snapshot, canvas: UIColor(themeStore.tokens(for: colorScheme).conversationCanvasBackground)
-        ) else { return }
+        ) else {
+            if !scrollController.isInteracting, presentedCanLoadEarlierHistory != nextCanLoadEarlier {
+                presentedCanLoadEarlierHistory = nextCanLoadEarlier
+            }
+            return
+        }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
             expandedProcessMessageIDs.removeAll()
@@ -912,6 +821,7 @@ struct ConversationTimelineView: View {
         if !snapshot.rows.isEmpty, presentedSnapshot.rows.isEmpty || presentedSnapshot.scope != snapshot.scope {
             HostSwitchSignpost.event("first_text_visible")
         }
+        presentedCanLoadEarlierHistory = nextCanLoadEarlier
         presentedSnapshot = snapshot
         ConversationScrollDiagnostics.shared.record(
             "projection",
@@ -924,37 +834,380 @@ struct ConversationTimelineView: View {
         }
     }
 
-    private func connectScrollCommands(proxy: ScrollViewProxy, epoch: Int) {
-        let reduceMotion = accessibilityReduceMotion
-        let controller = scrollController
-        // 长列表首次定位不能依赖尾行已经实例化；proxy 接线与原生视口发现独立。
-        controller.connect(epoch: epoch) { [weak controller] command in
-            // 所有滚动副作用只从控制器到达此处，不反向观察 contentOffset 产生新命令。
-            if case .tail = command.target,
-               controller?.viewport.scrollToTail(animated: command.animated && !reduceMotion) == true {
-                return
-            }
-            let apply = {
-                switch command.target {
-                case .tail:
-                    proxy.scrollTo(Self.timelineTailSentinelID, anchor: .bottom)
-                case let .offset(offset):
-                    guard let scrollView = controller?.viewport.scrollView else { return }
-                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: offset), animated: false)
-                case let .item(id):
-                    proxy.scrollTo(id, anchor: .bottom)
-                case let .anchorItem(id):
-                    proxy.scrollTo(id, anchor: .top)
+    private func makeEnvironmentBridge(
+        automaticPreviewMessageID: String?
+    ) -> ConversationTimelineEnvironmentBridge {
+        ConversationTimelineEnvironmentBridge(
+            sessionStore: sessionStore,
+            conversationStore: conversationStore,
+            themeStore: themeStore,
+            colorScheme: colorScheme,
+            dynamicTypeSize: dynamicTypeSize,
+            locale: locale,
+            calendar: calendar,
+            layoutDirection: layoutDirection,
+            scenePhase: scenePhase,
+            openURL: openURL,
+            defaultMinListRowHeight: defaultMinListRowHeight,
+            conversationDetailedTranscript: detailedTranscript,
+            phoneConversationDetailIsActive: isPhoneDetailActive,
+            phoneConversationKeyboardVisible: phoneKeyboardVisible,
+            openSubagentSession: openSubagentSession,
+            presentConversationImageGallery: presentConversationImageGallery,
+            conversationHTMLContext: conversationHTMLContext,
+            automaticPreviewMessageID: automaticPreviewMessageID,
+            conversationOpenDevices: conversationOpenDevices,
+            horizontalSizeClass: horizontalSizeClass,
+            verticalSizeClass: verticalSizeClass,
+            workbenchHeaderEmbedsDraftTargetMenu: headerEmbedsDraftTargetMenu,
+            copyTechnicalDetail: copyTechnicalDetail,
+            themeInterfaceStyle: themeInterfaceStyle,
+            themePreset: themePreset,
+            themeSystemColorScheme: themeSystemColorScheme,
+            mediaLayoutWillChange: scrollController.mediaLayoutWillChange,
+            deferredMedia: scrollController.mediaReadyDuringScroll,
+            bindAnchorView: anchorViewBinder()
+        )
+    }
+
+    private func makeEnvironmentToken(
+        rowContext: ConversationTimelineFrozenRowContext,
+        automaticPreviewMessageID: String?
+    ) -> Int {
+        var hasher = Hasher()
+        hasher.combine(layout.horizontalInset)
+        hasher.combine(layout.assistantBubbleMaxWidth)
+        hasher.combine(layout.userBubbleMaxWidth)
+        hasher.combine(layout.messageSideSpacer)
+        hasher.combine(layout.assistantSideSpacer)
+        hasher.combine(layout.emptyStateMaxWidth)
+        hasher.combine(defaultMinListRowHeight)
+        hasher.combine(separatorSize)
+        hasher.combine(themeStore.themeVersion)
+        hasher.combine(colorScheme)
+        hasher.combine(dynamicTypeSize)
+        hasher.combine(locale.identifier)
+        hasher.combine(calendar.identifier)
+        hasher.combine(calendar.timeZone.identifier)
+        hasher.combine(layoutDirection)
+        hasher.combine(scenePhase)
+        hasher.combine(accessibilityReduceMotion)
+        hasher.combine(accessibilityReduceTransparency)
+        hasher.combine(accessibilityVoiceOverEnabled)
+        hasher.combine(showsDetailedTranscript)
+        hasher.combine(isPhoneDetailActive)
+        hasher.combine(phoneKeyboardVisible)
+        hasher.combine(headerEmbedsDraftTargetMenu)
+        hasher.combine(horizontalSizeClass)
+        hasher.combine(verticalSizeClass)
+        if let htmlContext = conversationHTMLContext {
+            let htmlScope = htmlContext.scope
+            hasher.combine(String(describing: htmlScope.selection))
+            hasher.combine(htmlScope.provider)
+            hasher.combine(htmlScope.workspace)
+            hasher.combine(htmlScope.socketGeneration)
+            hasher.combine(htmlScope.credentialGeneration)
+            hasher.combine(htmlScope.allowsVisualization)
+            hasher.combine(htmlScope.available)
+            hasher.combine(ObjectIdentifier(htmlContext.previews))
+        }
+        hasher.combine(automaticPreviewMessageID)
+        hasher.combine(themeInterfaceStyle)
+        hasher.combine(themePreset)
+        hasher.combine(themeSystemColorScheme)
+        hasher.combine(rowContext.provider)
+        hasher.combine(rowContext.skills.count)
+        for skill in rowContext.skills {
+            hasher.combine(skill.name)
+            hasher.combine(skill.path)
+        }
+        return hasher.finalize()
+    }
+
+    private func buildCollectionRows(
+        timelineItems: [ConversationTimelineItem],
+        timestampSeparators: [String: String],
+        rowContext: ConversationTimelineFrozenRowContext,
+        tailStatus: ConversationLiveStatusRow.Content?,
+        tokens: ThemeTokens,
+        snapshotRevision: Int
+    ) -> [ConversationTimelineCollectionRow] {
+        if timelineItems.isEmpty {
+            let isLocalDraftEmpty = explicitSessionID == nil
+                && sessionStore.selectedSession?.isLocalDraft == true
+            var hasher = Hasher()
+            hasher.combine(rowContext.isHistoryLoading)
+            hasher.combine(isLocalDraftEmpty)
+            hasher.combine(historyFailureIsShownInStatusStrip)
+            hasher.combine(sessionStore.visibleConversationError)
+            hasher.combine(emptyStateDirectoryPath)
+            hasher.combine(localDraft?.id)
+            hasher.combine(localDraft.flatMap { sessionStore.sendBlocker(for: $0) }.map { String(describing: $0) })
+            hasher.combine(String(describing: localDraftRuntimeCheckState))
+            let insets = layout.messageRowInsets
+            let descriptor = ConversationTimelineLayoutItem(
+                id: Self.timelineEmptyStateRowID,
+                contentHash: hasher.finalize(),
+                estimatedHeight: 240,
+                minimumHeight: defaultMinListRowHeight,
+                anchorMessageIDs: []
+            )
+            return [
+                ConversationTimelineCollectionRow(descriptor: descriptor, insets: insets) {
+                    AnyView(
+                        timelineEmptyState(isHistoryLoading: rowContext.isHistoryLoading)
+                            .padding(.top, isLocalDraftEmpty ? 32 : 80)
+                            .frame(maxWidth: .infinity)
+                    )
                 }
+            ]
+        }
+
+        var rows: [ConversationTimelineCollectionRow] = []
+        rows.reserveCapacity(timelineItems.count + 3)
+
+        if rowContext.canLoadEarlierHistory {
+            let isLoadingEarlier = sessionStore.isLoadingEarlierHistory(sessionID: displayedSessionID)
+            let insets = layout.messageRowInsets
+            var hasher = Hasher()
+            hasher.combine(isLoadingEarlier)
+            let descriptor = ConversationTimelineLayoutItem(
+                id: Self.timelineLoadEarlierRowID,
+                contentHash: hasher.finalize(),
+                estimatedHeight: max(defaultMinListRowHeight, 44),
+                minimumHeight: defaultMinListRowHeight,
+                anchorMessageIDs: []
+            )
+            rows.append(
+                ConversationTimelineCollectionRow(descriptor: descriptor, insets: insets) {
+                    AnyView(
+                        loadEarlierRow
+                            .frame(minHeight: systemMinimumRowContentHeight(insets: insets))
+                    )
+                }
+            )
+        }
+
+        for index in timelineItems.indices {
+            let item = timelineItems[index]
+            let timestamp = timestampSeparators[item.id]
+            let insets = layout.timelineRowInsets(
+                at: index, in: timelineItems, hasTimestamp: timestamp != nil
+            )
+            let repeatsTimestamp = ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+            )
+            let minRowHeight = item.isActivityStep ? 0 : defaultMinListRowHeight
+            let contentHash = rowContentHash(
+                item: item,
+                timestamp: timestamp,
+                repeatsTimestamp: repeatsTimestamp,
+                insets: insets,
+                rowContext: rowContext,
+                snapshotRevision: snapshotRevision
+            )
+            let estimated = Self.estimatedRowHeight(
+                for: item,
+                hasTimestamp: timestamp != nil,
+                insets: insets,
+                minimumHeight: minRowHeight
+            )
+            let descriptor = ConversationTimelineLayoutItem(
+                id: item.id,
+                contentHash: contentHash,
+                estimatedHeight: estimated,
+                minimumHeight: minRowHeight,
+                anchorMessageIDs: outerAnchorMessageIDs(for: item)
+            )
+            rows.append(
+                ConversationTimelineCollectionRow(descriptor: descriptor, insets: insets) {
+                    AnyView(
+                        timelineListRow(
+                            item,
+                            insets: insets,
+                            provider: rowContext.provider,
+                            activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
+                            crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
+                            skills: rowContext.skills,
+                            timestampSeparator: timestamp,
+                            repeatsTimestamp: repeatsTimestamp,
+                            tokens: tokens
+                        )
+                    )
+                }
+            )
+        }
+
+        if let draft = localDraft,
+           Self.showsDraftGuidanceAfterMessages(
+            blocker: sessionStore.sendBlocker(for: draft),
+            headerEmbedsTargetMenu: headerEmbedsDraftTargetMenu
+           ) {
+            let blocker = sessionStore.sendBlocker(for: draft)
+            var hasher = Hasher()
+            hasher.combine(draft.id)
+            hasher.combine(blocker.map { String(describing: $0) })
+            hasher.combine(String(describing: localDraftRuntimeCheckState))
+            let insets = layout.messageRowInsets
+            let descriptor = ConversationTimelineLayoutItem(
+                id: Self.timelineDraftGuidanceRowID,
+                contentHash: hasher.finalize(),
+                estimatedHeight: 140,
+                minimumHeight: defaultMinListRowHeight,
+                anchorMessageIDs: []
+            )
+            rows.append(
+                ConversationTimelineCollectionRow(descriptor: descriptor, insets: insets) {
+                    AnyView(draftGuidance(draft, hasMessages: true))
+                }
+            )
+        }
+
+        if let tailStatus {
+            let insets = layout.messageRowInsets
+            let descriptor = ConversationTimelineLayoutItem(
+                id: Self.timelineLiveStatusRowID,
+                contentHash: liveStatusContentHash(tailStatus),
+                estimatedHeight: max(defaultMinListRowHeight, 44),
+                minimumHeight: defaultMinListRowHeight,
+                anchorMessageIDs: []
+            )
+            rows.append(
+                ConversationTimelineCollectionRow(descriptor: descriptor, insets: insets) {
+                    AnyView(
+                        ConversationLiveStatusRow(content: tailStatus, layout: layout)
+                            .frame(minHeight: systemMinimumRowContentHeight(insets: insets))
+                    )
+                }
+            )
+        }
+
+        return rows
+    }
+
+    private func rowContentHash(
+        item: ConversationTimelineItem,
+        timestamp: String?,
+        repeatsTimestamp: Bool,
+        insets: EdgeInsets,
+        rowContext: ConversationTimelineFrozenRowContext,
+        snapshotRevision: Int
+    ) -> Int {
+        var hasher = Hasher()
+        hasher.combine(timestamp)
+        hasher.combine(repeatsTimestamp)
+        hasher.combine(insets.top)
+        hasher.combine(insets.leading)
+        hasher.combine(insets.bottom)
+        hasher.combine(insets.trailing)
+        switch item {
+        case .message(let message), .processMessage(let message):
+            hasher.combine(item.isProcessStep)
+            hasher.combine(message.id)
+            hasher.combine(message.role)
+            hasher.combine(message.kind)
+            hasher.combine(message.sendStatus)
+            hasher.combine(message.revision)
+            hasher.combine(message.userDelivery)
+            hasher.combine(message.createdAt)
+            hasher.combine(message.updatedAt)
+            hasher.combine(message.isTimestampFallback)
+            hasher.combine(message.renderFingerprint)
+            hasher.combine(message.id == rowContext.activeUserDeliveryMessageID)
+            hasher.combine(message.id == rowContext.crossSessionOriginMessageID)
+            hasher.combine(message.turnPayload != nil)
+            if let payload = message.turnPayload {
+                hasher.combine(payload.input.count)
             }
-            if command.animated && !reduceMotion {
-                withAnimation(.easeOut(duration: 0.18), apply)
-            } else {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction, apply)
+            if let activity = message.activityPayload {
+                // 问答/回合提示/桌面 worktree 卡片读取实时权限与交互状态，随快照更新。
+                hasher.combine(snapshotRevision)
+                hasher.combine(activity)
+            }
+        case .activity(let message):
+            let itemID = ConversationTimelineItem.activityID(for: message)
+            hasher.combine(message.id)
+            hasher.combine(message.revision)
+            hasher.combine(message.renderFingerprint)
+            hasher.combine(message.sendStatus)
+            hasher.combine(expandedActivityIDs.contains(itemID))
+            hasher.combine(message.activityPayload)
+        case .processGroup(let group):
+            hasher.combine(group.id)
+            hasher.combine(group.lifecycle)
+            hasher.combine(group.isExpanded)
+            hasher.combine(group.failedCount)
+            hasher.combine(group.messages.count)
+            hasher.combine(group.messages.last?.id)
+        case .fileChanges(let changes):
+            hasher.combine(changes.id)
+            hasher.combine(changes.messageIDs)
+        case .progress(let turnID):
+            hasher.combine(turnID)
+            if let scope = presentedSnapshot.scope,
+               let slot = sessionStore.contextStore.turnProgress.slot(for: scope, turn: turnID) {
+                hasher.combine(ObjectIdentifier(slot))
+                let canNavigate = sessionStore.appStore.activeHostScope.profileID == scope.profileID
+                    && (sessionStore.selectedSessionID == scope.sessionID
+                        || (sessionStore.relatedSessionSocketID == scope.sessionID && sessionStore.relatedSessionSocket != nil))
+                hasher.combine(canNavigate)
             }
         }
+        return hasher.finalize()
+    }
+
+    private func liveStatusContentHash(_ content: ConversationLiveStatusRow.Content) -> Int {
+        var hasher = Hasher()
+        switch content {
+        case .historyLoading:
+            hasher.combine(0)
+        case .live(let status):
+            hasher.combine(1)
+            hasher.combine(status.phase.title)
+            hasher.combine(status.startedAt)
+            hasher.combine(status.lastActivityAt)
+            hasher.combine(status.outputTokens)
+            hasher.combine(String(describing: status.readiness))
+        }
+        return hasher.finalize()
+    }
+
+    /// 静态单行估高：只依赖当前行自身元信息，绝不受其他超长行影响。
+    private static func estimatedRowHeight(
+        for item: ConversationTimelineItem,
+        hasTimestamp: Bool,
+        insets: EdgeInsets,
+        minimumHeight: CGFloat
+    ) -> CGFloat {
+        let base: CGFloat
+        switch item {
+        case .activity:
+            base = 30
+        case .processGroup:
+            base = 40
+        case .fileChanges:
+            base = 40
+        case .progress:
+            base = 76
+        case .message(let message), .processMessage(let message):
+            let charCount = message.content.count
+            let approxLines = max(1, min(36, (charCount + 23) / 24))
+            var estimate = CGFloat(approxLines) * 22 + 32
+            if message.content.contains("![") || message.content.contains("agentd-history-media://") {
+                estimate += 220
+            }
+            if let payload = message.turnPayload {
+                let imageCount = payload.input.count {
+                    if case .image = $0 { return true }
+                    if case .localImage = $0 { return true }
+                    return false
+                }
+                estimate += CGFloat(min(imageCount, 4)) * 160
+            }
+            base = estimate
+        }
+        let timestampExtra: CGFloat = hasTimestamp ? 28 : 0
+        return max(minimumHeight, base + timestampExtra + insets.top + insets.bottom)
     }
 
     @MainActor
@@ -984,45 +1237,6 @@ struct ConversationTimelineView: View {
 
 }
 
-private struct ConversationTimelineRowInput: Equatable {
-    let list: ConversationTimelineListIdentity
-    let revision: Int
-    let layout: ConversationLayout
-    let context: ConversationTimelineFrozenRowContext
-    let minHeight: CGFloat
-    let separatorSize: CGFloat
-    let themeVersion: Int
-    let colorScheme: ColorScheme
-}
-
-private struct ConversationTimelineRowContent<Row: View>: View {
-    let item: ConversationTimelineItem
-    let input: ConversationTimelineRowInput
-    let makeRow: () -> Row
-
-    var body: some View {
-        // 只有普通消息的输入完全来自已发布快照和行上下文。进度、问答和操作卡
-        // 还读取实时权限、展开状态等，不能以快照未变化为由跳过更新。
-        if case .message(let message) = item, message.activityPayload == nil {
-            MessageContent(id: message.id, input: input, makeRow: makeRow).equatable()
-        } else {
-            makeRow()
-        }
-    }
-
-    private struct MessageContent: View, Equatable {
-        let id: UUID
-        let input: ConversationTimelineRowInput
-        let makeRow: () -> Row
-
-        static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.id == rhs.id && lhs.input == rhs.input
-        }
-
-        var body: some View { makeRow() }
-    }
-}
-
 private struct ConversationTimelineListIdentity: Hashable {
     let scope: ScopedSessionID
     let hasTimelineContent: Bool
@@ -1038,6 +1252,7 @@ struct ConversationTimelinePresentationInput: Equatable {
     let expandedProcessMessageIDs: Set<UUID>
     let collapsedProcessMessageIDs: Set<UUID>
     let activeTurn: ConversationTimelineActiveTurn?
+    var canLoadEarlierHistory: Bool = false
     let timestampFormattingGeneration: Int
     let localeIdentifier: String
     let hourCycle: Locale.HourCycle
@@ -1191,88 +1406,6 @@ struct ConversationHistoryAnchorGeometryModifier: ViewModifier {
             }
         } else {
             content
-        }
-    }
-}
-
-private struct ConversationTimelineScrollViewLocator: UIViewRepresentable {
-    let onResolve: (UIScrollView) -> Void
-
-    func makeUIView(context: Context) -> LocatorView {
-        let view = LocatorView()
-        view.onResolve = onResolve
-        return view
-    }
-
-    func updateUIView(_ uiView: LocatorView, context: Context) {
-        uiView.onResolve = onResolve
-        uiView.resolveIfNeeded()
-    }
-
-    final class LocatorView: UIView, UIGestureRecognizerDelegate {
-        var onResolve: ((UIScrollView) -> Void)?
-        private weak var resolvedScrollView: UIScrollView?
-        private weak var installedDismissTapGesture: UITapGestureRecognizer?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            resolveIfNeeded()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            resolveIfNeeded()
-        }
-
-        func resolveIfNeeded() {
-            guard window != nil else { return }
-            var ancestor = superview
-            while let view = ancestor {
-                if let scrollView = view as? UIScrollView {
-                    guard scrollView !== resolvedScrollView else {
-                        return
-                    }
-                    resolvedScrollView = scrollView
-                    installDismissTapGestureIfNeeded(on: scrollView)
-                    onResolve?(scrollView)
-                    return
-                }
-                ancestor = view.superview
-            }
-        }
-
-        private func installDismissTapGestureIfNeeded(on scrollView: UIScrollView) {
-            if let existing = installedDismissTapGesture, existing.view === scrollView {
-                return
-            }
-            let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleBackgroundTap))
-            recognizer.cancelsTouchesInView = false
-            recognizer.delaysTouchesBegan = false
-            recognizer.delaysTouchesEnded = false
-            recognizer.delegate = self
-            scrollView.addGestureRecognizer(recognizer)
-            installedDismissTapGesture = recognizer
-        }
-
-        @objc private func handleBackgroundTap() {
-            KeyboardDismissal.dismiss()
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            var current: UIView? = touch.view
-            while let view = current, view !== resolvedScrollView {
-                if let textField = view as? UITextField, textField.isEnabled {
-                    return false
-                }
-                if let textView = view as? UITextView, textView.isEditable {
-                    return false
-                }
-                if let control = view as? UIControl, control.isEnabled {
-                    return false
-                }
-                current = view.superview
-            }
-            return true
         }
     }
 }

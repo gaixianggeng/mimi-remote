@@ -45,7 +45,12 @@ extension SessionStore {
             throw HTMLPreviewFailure.unavailable
         }
         let lease = try captureWorkspaceHostLease()
-        let response = try await lease.client.readFile(path: file.path)
+        let response: FileReadResponse
+        do {
+            response = try await lease.client.readFile(path: file.path, maxBytes: A2UIDocument.byteLimit)
+        } catch AgentAPIError.server(status: 413, _) {
+            throw A2UIDocument.Failure.limit
+        }
         try requireCurrentWorkspaceHost(lease)
         try Task.checkCancellation()
         let parsed = try await Task.detached(priority: .userInitiated) {

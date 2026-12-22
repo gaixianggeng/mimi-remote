@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -134,6 +135,16 @@ func (r *Router) fileReadHandler(w http.ResponseWriter, req *http.Request) {
 	maxBytes := filePreviewMaxBytes
 	if resolved.maxBytes > 0 && resolved.maxBytes < maxBytes {
 		maxBytes = resolved.maxBytes
+	}
+	if rawLimit := strings.TrimSpace(req.URL.Query().Get("max_bytes")); rawLimit != "" {
+		requestedMax, parseErr := strconv.ParseInt(rawLimit, 10, 64)
+		if parseErr != nil || requestedMax <= 0 {
+			writeError(w, http.StatusBadRequest, "max_bytes 必须是正整数")
+			return
+		}
+		if requestedMax < maxBytes {
+			maxBytes = requestedMax
+		}
 	}
 	if stat.Size() > maxBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "文件过大，暂不支持预览")

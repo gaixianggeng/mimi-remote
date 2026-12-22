@@ -87,6 +87,10 @@ final class ConversationTimelineScrollController {
         isReadable && (mode == .readingHistory || hasUnseenTail || !isNearBottom)
     }
 
+    var hasActiveReadingLineAnchor: Bool {
+        mode == .readingHistory && !isInteracting && anchor?.hasReadingLine == true
+    }
+
     @ObservationIgnored let viewport = ConversationTimelineViewport()
     @ObservationIgnored private let scheduler: ConversationTimelineScrollScheduler
     @ObservationIgnored private(set) var scope: ScopedSessionID?
@@ -205,6 +209,9 @@ final class ConversationTimelineScrollController {
                 pending = .tail(animated: true, reason: .user)
             } else if visibleTailChanged || snapshot.changes.containsHistoryChange || snapshot.changes.contains(.localSubmission) {
                 pending = .tail(animated: snapshot.changes.contains(.localSubmission), reason: .snapshot)
+                if snapshot.changes.containsHistoryChange, structureChanged, !snapshot.changes.contains(.localSubmission) {
+                    viewport.beginTailTransition(messageRowCount: snapshot.rows.count, canvas: canvas())
+                }
             }
         case .readingHistory:
             isHistoryAnchor = isHistoryAnchor || snapshot.changes.containsHistoryChange
@@ -258,6 +265,16 @@ final class ConversationTimelineScrollController {
         schedulePending()
     }
 
+    private static let tailTolerance: CGFloat = 4
+
+    private func movedIntoHistory(_ position: ConversationTimelineScrollMetrics) -> Bool {
+        guard position.maximumOffsetY - position.contentOffsetY > Self.tailTolerance else { return false }
+        // 轻触时可能恰好有布局更新。靠近底部时只将向历史方向的实际位移视为上翻。
+        return !position.isNearBottom || interactionStartOffset.map {
+            $0 - position.contentOffsetY > Self.tailTolerance
+        } == true
+    }
+
     func geometryChanged(
         _ reported: ConversationTimelineScrollMetrics,
         epoch expectedEpoch: Int,
@@ -272,7 +289,7 @@ final class ConversationTimelineScrollController {
         isNearBottom = next.isNearBottom
         if isInteracting {
             // 小幅上滑也应显示入口；缺失起点回调时仍以真实离底距离兜住。
-            if !next.isNearBottom || (interactionStartOffset.map { next.contentOffsetY < $0 - 12 } ?? false) {
+            if movedIntoHistory(next) {
                 mode = .readingHistory
             }
             return
@@ -308,9 +325,11 @@ final class ConversationTimelineScrollController {
             schedulePending()
             return
         }
-        if mode == .readingHistory, let anchor, viewport.correctedOffset(for: anchor) != nil {
+        if mode == .readingHistory, let anchor,
+           let targetOffset = viewport.correctedOffset(for: anchor),
+           abs(targetOffset - current.contentOffsetY) >= 0.5 {
             // 按行 ID 找回消息后，重新绑定可能只改变可见 cell、不改变总高度。
-            // 此时就在原生布局内完成精校，不等待下一拍 SwiftUI 几何通知。
+            // 仅在偏差达到半点以上时才在原生布局内精校，避免零偏差时反复重入。
             metrics = current
             pending = .anchor
             applyPending()
@@ -355,14 +374,20 @@ final class ConversationTimelineScrollController {
         let userDriven = Self.isUserDriven(phase) || (phase == .animating && !ownsAnimation)
         if userDriven, !isInteracting || phase == .tracking {
             isInteracting = true
-            interactionStartOffset = metrics?.contentOffsetY ?? viewport.metrics?.contentOffsetY
+            let startPosition = viewport.metrics ?? metrics
+            interactionStartOffset = startPosition?.contentOffsetY
             if phase == .animating { mode = .readingHistory }
             cancelPending()
             releaseAnchor()
             expansion = nil
         } else if phase == .idle {
             let wasInteracting = isInteracting
-            let reachedTail = (viewport.metrics ?? metrics).map { abs($0.maximumOffsetY - $0.contentOffsetY) <= 4 } ?? false
+            let position = viewport.metrics ?? metrics
+            let reachedTail = position.map { abs($0.maximumOffsetY - $0.contentOffsetY) <= Self.tailTolerance } ?? false
+            // 最后一次 SwiftUI 几何通知可能晚于 idle。先确认原生列表的落点，再放行暂缓的更新。
+            if wasInteracting, isReadable, mode == .followingTail, let position, movedIntoHistory(position) {
+                mode = .readingHistory
+            }
             if wasInteracting, hasDeferredMedia, !reachedTail, mode == .readingHistory, pending == nil {
                 // 改写 isInteracting 就会触发 List 重估。有待展开的进度卡时，趁原文还在屏幕上先记录它。
                 beginInput()
@@ -594,7 +619,7 @@ final class ConversationTimelineScrollController {
         awaitingNativeTailHandoff = false
         guard mode != .readingHistory, !isInteracting, !viewport.isUserScrolling else { return }
         metrics = native
-        if isReadable, abs(native.maximumOffsetY - native.contentOffsetY) <= 4 { return }
+        if isReadable, abs(native.maximumOffsetY - native.contentOffsetY) <= Self.tailTolerance { return }
         // The proxy can miss a tail that has not entered the List snapshot yet. A mounted native
         // viewport can finish that scroll even when it reports the exact same layout.
         if pending == nil {
@@ -738,7 +763,7 @@ final class ConversationTimelineScrollController {
         let native = viewport.mountedTailMetrics
         guard isTailVisible || native != nil,
               let current = native ?? metrics, current.contentHeight > 0,
-              abs(current.maximumOffsetY - current.contentOffsetY) <= 4 else { return }
+              abs(current.maximumOffsetY - current.contentOffsetY) <= Self.tailTolerance else { return }
         mode = .followingTail
         isReadable = true
         hasUnseenTail = false

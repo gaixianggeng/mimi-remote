@@ -886,7 +886,7 @@ private struct InlineTextBuilder {
             nextIntent.insert(.strikethrough)
             strikethrough.children.forEach { append($0, intent: nextIntent, link: link) }
         case let markdownLink as Link:
-            if let destination = markdownLink.destination, artifactDestinations.count < 5,
+            if !isLinkOrImageLabel, let destination = markdownLink.destination, artifactDestinations.count < 5,
                destination.lowercased().hasSuffix(".html") || destination.lowercased().hasSuffix(A2UIDocument.suffix) {
                 artifactDestinations.append(.init(destination: destination, explicit: true))
             }
