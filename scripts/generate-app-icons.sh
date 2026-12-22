@@ -2,9 +2,13 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 自定义母图必须成对传入，避免新浅色造型与仓库中的旧深色造型混配。
-if [[ "$#" -ne 0 && "$#" -ne 2 ]]; then
-  echo "用法：bash ./scripts/generate-app-icons.sh [<浅色母图> <深色母图>]" >&2
+# 保留无参和成对 PNG 的入口。仅在明确指定时从曲线重建母图。
+if [[ "$#" -eq 1 && "$1" == "--from-formula" ]]; then
+  from_formula=true
+elif [[ "$#" -eq 0 || "$#" -eq 2 ]]; then
+  from_formula=false
+else
+  echo "用法：bash ./scripts/generate-app-icons.sh [--from-formula | <浅色母图> <深色母图>]" >&2
   exit 2
 fi
 
@@ -37,12 +41,19 @@ validate_master() {
   fi
 }
 
+temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/mimi-app-icons.XXXXXX")"
+trap 'rm -rf -- "$temp_dir"' EXIT
+if [[ "$from_formula" == true ]]; then
+  design="$ROOT_DIR/artifacts/designs/mi-loop"
+  node "$design/draw.cjs" --check
+  swift "$design/render.swift" "$temp_dir"
+  MASTER_PATH="$temp_dir/light.png"
+  DARK_MASTER_PATH="$temp_dir/dark.png"
+fi
+
 # 两版先同时校验，再写入资源，避免无效深色母图留下只更新了一半的图标。
 validate_master "$MASTER_PATH"
 validate_master "$DARK_MASTER_PATH"
-
-temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/mimi-app-icons.XXXXXX")"
-trap 'rm -rf -- "$temp_dir"' EXIT
 cp "$MASTER_PATH" "$temp_dir/master.png"
 cp "$DARK_MASTER_PATH" "$temp_dir/dark-master.png"
 
@@ -55,10 +66,31 @@ generate_icon() {
     --out "$target_path" >/dev/null
 }
 
+# 先完成需要额外编码器的两种格式，失败时不触碰已有应用资源。
+if [[ "$from_formula" == true ]]; then
+  generate_icon "$temp_dir/web.png" 256
+  python3 -B - "$temp_dir" <<'PY'
+from pathlib import Path
+import sys
+
+from PIL import Image
+
+folder = Path(sys.argv[1])
+with Image.open(folder / "web.png") as image:
+    image.save(folder / "app-icon-256.webp", lossless=True)
+with Image.open(folder / "master.png") as image:
+    sizes = [(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+    image.convert("RGBA").save(folder / "mimi-remote.ico", sizes=sizes)
+PY
+fi
+
 # iOS 18+ 由系统从两张 1024 母图生成所需尺寸，并按桌面图标外观选择深浅色。
 ios_icon_dir="$ROOT_DIR/ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset"
 cp "$temp_dir/master.png" "$ios_icon_dir/AppIcon-ios-marketing-1024x1024@1x.png"
 cp "$temp_dir/dark-master.png" "$ios_icon_dir/AppIcon-ios-dark-1024x1024.png"
+activity_dir="$ROOT_DIR/ios/MimiRemote/WidgetExtension/WidgetAssets.xcassets/LiveActivityAppIcon.imageset"
+generate_icon "$activity_dir/LiveActivityAppIcon@2x.png" 80
+generate_icon "$activity_dir/LiveActivityAppIcon@3x.png" 120
 
 mac_targets=(
   "AppIconMac-16x16.png:16"
@@ -85,5 +117,11 @@ done
 
 # Web 安装图标与原生 AppIcon 共用品牌母图，避免不同入口继续展示旧版本。
 cp "$temp_dir/master.png" "$ROOT_DIR/web/assets/app-icon.png"
+generate_icon "$ROOT_DIR/web/assets/apple-touch-icon.png" 180
+generate_icon "$ROOT_DIR/web/assets/favicon.png" 64
+if [[ "$from_formula" == true ]]; then
+  cp "$temp_dir/app-icon-256.webp" "$ROOT_DIR/web/assets/"
+  cp "$temp_dir/mimi-remote.ico" "$ROOT_DIR/packaging/windows/"
+fi
 
-echo "AppIcon 已生成，浅色母图：${MASTER_PATH}；深色母图：${DARK_MASTER_PATH}"
+echo "AppIcon 已生成。"
