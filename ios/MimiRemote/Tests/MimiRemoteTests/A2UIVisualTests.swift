@@ -284,4 +284,23 @@ final class A2UIVisualTests: XCTestCase {
         }
         XCTAssertEqual(presets.label, "快捷时长")
     }
+
+    @MainActor
+    func testVersionComparisonIncludesStandaloneRingsAndInlineIllustrations() throws {
+        func standaloneRing(_ value: Double) -> String {
+            ##"{"version":"1.0","createSurface":{"surfaceId":"progress","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"ProgressRing","@catalogId":"\##(catalog)","label":"进度","value":\##(value),"tint":"#2D6A4F"}],"dataModel":{}}}"##
+        }
+        let before = A2UIForm(try surface(standaloneRing(0.25)))
+        let after = A2UIForm(try surface(standaloneRing(0.75)))
+        XCTAssertEqual(ConversationVersionComparison.snapshotNodeIDs(in: before), ["root"])
+        XCTAssertEqual(ConversationVersionComparison.snapshotNodeIDs(in: after), ["root"])
+
+        let columnWithRing = ##"{"version":"1.0","createSurface":{"surfaceId":"progress","catalogId":"\##(A2UIDocument.catalog)","components":[{"id":"root","component":"Column","children":["title","ring"]},{"id":"title","component":"Text","text":"构建进度"},{"id":"ring","component":"ProgressRing","@catalogId":"\##(catalog)","label":"进度","value":0.75,"tint":"#2D6A4F"}],"dataModel":{}}}"##
+        XCTAssertEqual(ConversationVersionComparison.snapshotNodeIDs(in: A2UIForm(try surface(columnWithRing))), ["title", "ring"])
+
+        let focusForm = A2UIForm(try surface(A2UIVisualExamples.focus))
+        let focusIDs = ConversationVersionComparison.snapshotNodeIDs(in: focusForm)
+        XCTAssertEqual(focusIDs.first, "sky")
+        XCTAssertEqual(focusIDs.filter { $0 == "sky" }.count, 1)
+    }
 }

@@ -52,6 +52,10 @@ struct ConversationVersionComparison: View {
         .presentationDetents(detents)
     }
 
+    static func snapshotNodeIDs(in form: A2UIForm) -> [String] {
+        A2UISelectionSnapshot.rows("root", in: form)
+    }
+
     private func version(_ title: String, form: A2UIForm, other: A2UIForm) -> some View {
         let colors = theme.tokens(for: scheme)
         return VStack(alignment: .leading, spacing: 12) {
@@ -87,11 +91,11 @@ private struct A2UISelectionSnapshot: View {
     var typography = A2UITypography()
     @Environment(\.colorScheme) private var scheme
 
-    private func rows(_ id: String) -> [String] {
-        switch form.surface.nodes[id] {
-        case .column(let ids), .row(let ids): ids.flatMap(rows)
-        case .conditional(let branch): form.activeChild(branch).map(rows) ?? []
-        case .text, .field: [id]
+    static func rows(_ id: String, in document: A2UIForm) -> [String] {
+        switch document.surface.nodes[id] {
+        case .column(let ids), .row(let ids): ids.flatMap { rows($0, in: document) }
+        case .conditional(let branch): document.activeChild(branch).map { rows($0, in: document) } ?? []
+        case .text, .field, .illustration, .ring: [id]
         default: []
         }
     }
@@ -109,22 +113,27 @@ private struct A2UISelectionSnapshot: View {
     var body: some View {
         let colors = theme.tokens(for: scheme)
         VStack(alignment: .leading, spacing: 12) {
-            if let cover = form.surface.cover {
-                A2UIIllustrationView(image: cover, form: form, live: false)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-            ForEach(rows("root"), id: \.self) { id in
-                if let text = display(id, in: form) {
-                    let changed = text != display(id, in: other)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if changed {
-                            Image(systemName: "circle.fill").font(.caption2).foregroundStyle(colors.accent)
-                                .accessibilityLabel(L10n.text("ui.a2ui_changed"))
+            ForEach(Self.rows("root", in: form), id: \.self) { id in
+                switch form.surface.nodes[id] {
+                case .illustration(let image):
+                    A2UIIllustrationView(image: image, form: form, live: false)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                case .ring(let ring):
+                    A2UIRingView(id: id, ring: ring, form: form, live: false)
+                        .frame(height: 152)
+                default:
+                    if let text = display(id, in: form) {
+                        let changed = text != display(id, in: other)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if changed {
+                                Image(systemName: "circle.fill").font(.caption2).foregroundStyle(colors.accent)
+                                    .accessibilityLabel(L10n.text("ui.a2ui_changed"))
+                            }
+                            Text(verbatim: text)
+                                .font(theme.uiFont(size: typography.subheadline, weight: changed ? .semibold : .regular))
+                                .foregroundStyle(changed ? colors.primaryText : colors.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text(verbatim: text)
-                            .font(theme.uiFont(size: typography.subheadline, weight: changed ? .semibold : .regular))
-                            .foregroundStyle(changed ? colors.primaryText : colors.secondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

@@ -217,6 +217,14 @@ struct A2UIInlineCard: View {
                     .accessibilityLabel(L10n.text("ui.a2ui_compare"))
                     .accessibilityIdentifier("conversation.controls.compare")
                 }
+                if !form.edits.isEmpty || !form.conflicts.isEmpty {
+                    Button { panel.form = A2UIForm(form.surface) } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(L10n.text("ui.a2ui_reset"))
+                    .accessibilityIdentifier("conversation.controls.reset")
+                }
                 if panel.loading {
                     ProgressView().controlSize(.small).frame(width: 44, height: 44)
                 } else {

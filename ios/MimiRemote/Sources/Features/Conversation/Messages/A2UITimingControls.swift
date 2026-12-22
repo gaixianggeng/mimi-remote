@@ -19,7 +19,9 @@ struct A2UIClockReader<Content: View>: View {
     var body: some View {
         let active = live && visible && phase == .active
         content(clock.reading(at: live ? max(now, .now) : now))
+            .onAppear { visible = true }
             .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+            .onDisappear { visible = false }
             .task(id: active ? Schedule(clock: clock, phaseOnly: phaseOnly) : nil) {
                 guard active else { return }
                 now = .now
@@ -152,7 +154,7 @@ struct A2UIPresetsView: View {
         return A2UIColumns(minimum: theme.scaledFontSize(short ? compact : minimum), spacing: 8, wraps: true) {
             ForEach(Array(presets.values.enumerated()), id: \.element) { index, number in
                 let value = A2UISurface.Value.number(number)
-                A2UIChip(title: field.display(value), selected: form.value(for: field) == value) {
+                A2UIChip(title: field.display(value), selected: field.equivalent(form.value(for: field), value)) {
                     guard panel.form?.countdown(field.id)?.reading(at: .now).phase != .running else { return }
                     panel.form?.set(value, for: field)
                 }

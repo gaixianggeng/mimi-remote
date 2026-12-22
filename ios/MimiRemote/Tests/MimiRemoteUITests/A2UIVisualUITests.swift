@@ -102,6 +102,8 @@ final class A2UIVisualUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 5), .completed)
         tap(app, "conversation.visual.reset.clock")
         waitForValue(dial, "15:00")
+        tap(app, "conversation.controls.reset")
+        waitForValue(dial, "25:00")
     }
 
     func testProgressUsesTheSameGraphicComponentsWithASliderAndNoTimer() {
