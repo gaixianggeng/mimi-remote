@@ -44,7 +44,7 @@
 - 最新一条已确认回复最多自动打开两个可见的原生方案。只在前台会话的实际可见区域触发，历史消息和其他方案按需点开。读取沿用现有项目文件接口。要求链接位于当前工作目录内，且网关返回的解析后路径与请求一致。父路径、跨项目路径、文件别名、依赖远程目录的组件和附带动作的内容不予展示。Windows 盘符、DeepSeek 和实时流式组件不在这一版的支持范围内。
 - 兼容 [A2UI 1.0](https://a2ui.org/specification/v1.0-a2ui/) 的受限文件格式。固定参考 [消息定义](https://github.com/a2ui-project/a2ui/blob/1ff5fdafe9b0d2d8ea310ef5e7ebc7742e12bd9d/specification/v1_0/json/agent_to_renderer.json)、[公共类型](https://github.com/a2ui-project/a2ui/blob/1ff5fdafe9b0d2d8ea310ef5e7ebc7742e12bd9d/specification/v1_0/json/common_types.json) 和 [Basic Catalog](https://github.com/a2ui-project/a2ui/blob/1ff5fdafe9b0d2d8ea310ef5e7ebc7742e12bd9d/catalogs/basic/v1/catalog.json)。目录地址只作为标识符，不发起联网请求。客户端使用内置 SwiftUI 控件，构建不依赖额外的 Swift 包或 JavaScript 运行时。
 - 单文件 UTF-8 JSONL，最多 128 KiB、32 条消息，每条不超过 64 KiB。一次只支持一个活动面板，文件必须从 `createSurface` 开始，可按行追加 `updateComponents`、`updateDataModel` 和 `deleteSurface`。每次打开或刷新从头重放，校验成功后一次展示最终结果。删除释放状态，即使同一文件内重新创建同名面板也不复用旧选择。
-- `root` 是唯一根节点。组件 ID 用英文字母或下划线开头，可带数字。最多 64 个组件、8 层、12 个输入字段。节点不能循环、重复引用或悬空。绑定支持字面值与局部对象的绝对 `@path`，不支持函数、脚本、任意动作和整份数据模型回传。引用只包含当前显示的控件标签和选择结果，不带内部值、路径、文件内容或额外数据。
+- `root` 是唯一根节点。组件 ID 用英文字母或下划线开头，可带数字和连字符。最多 64 个组件、8 层、12 个输入字段。节点不能循环、重复引用或悬空。绑定支持字面值与局部对象的绝对 `@path`，不支持函数、脚本、任意动作和整份数据模型回传。引用只包含当前显示的控件标签和选择结果，不带内部值、路径、文件内容或额外数据。
 - 只读会话可以试选。不能写入草稿时不提供确认按钮。连接变化、授权失效、草稿过大或核对内容已改变时拒绝写入。
 
 | 组件 | 支持的内容 |
