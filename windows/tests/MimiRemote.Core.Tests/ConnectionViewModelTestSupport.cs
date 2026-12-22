@@ -34,6 +34,9 @@ namespace MimiRemote.App
     {
         private OnboardingGateState gateState;
 
+        private ViewModels.WorkspaceViewModel? workspace;
+        public ViewModels.WorkspaceViewModel Workspace => workspace ??= new(this, CreateSource);
+        public Func<int, IDesktopSessionSource>? CreateSource { get; set; }
         public bool Preview { get; set; }
         public bool HasAgent { get; set; } = true;
         public PollingTestAgent Agent { get; } = new();
@@ -106,8 +109,12 @@ namespace MimiRemote.App
         public Func<string[], CancellationToken, Task<string>>? RunHandler { get; set; }
         public Func<OnboardingPreflightOptions, Action<OnboardingCheck>?, CancellationToken, Task<OnboardingPreflightReport>>? PreflightHandler { get; set; }
 
-        public async Task<T> ReadAsync<T>(string[] arguments, CancellationToken token = default) =>
-            (T)(object)await ReadTailcat(token);
+        public Func<CancellationToken, Task<ClientSnapshot>> ReadClients { get; set; } = _ => Task.FromResult(new ClientSnapshot([]));
+        public async Task<T> ReadAsync<T>(string[] arguments, CancellationToken token = default)
+        {
+            if (arguments is ["diagnostics", "clients", "--json"]) { return (T)(object)await ReadClients(token); }
+            return (T)(object)await ReadTailcat(token);
+        }
 
         public async Task<OnboardingPreflightReport> PreflightAsync(
             OnboardingPreflightOptions options,

@@ -65,7 +65,7 @@ Agent、项目文件和会话记录全部留在你自己的电脑上。Mimi Remo
 
 ## 快速开始
 
-环境要求：**iOS / iPadOS 18+** 的 iPhone 或 iPad，以及连接期间保持唤醒的电脑：**macOS 15+**、**Windows 10/11 x64**，或 **Linux**（x86_64 / ARM64，需 systemd 用户会话）。可直接查看网页版[安装指南](https://remote.code89757.com/start/?lang=zh)，或按以下步骤配置：
+环境要求：**iOS / iPadOS 18+** 的 iPhone 或 iPad，以及连接期间保持唤醒的电脑：**macOS 15+**、**Windows 10 22H2 或 Windows 11（x64）**，或 **Linux**（x86_64 / ARM64，需 systemd 用户会话）。可直接查看网页版[安装指南](https://remote.code89757.com/start/?lang=zh)，或按以下步骤配置：
 
 1. **在电脑上登录助手**：例如 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)（Mac 上也可用 ChatGPT 桌面版）、Claude Code 或 Antigravity CLI（`agy`）。
 2. **安装电脑端宿主**（前往 [Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest)）：
@@ -111,7 +111,7 @@ Mimi Remote 是会话客户端，不是远程 Shell，也不在 iOS 上运行 Ag
 <summary><strong>展开查看：Windows 代理、自建 Tailcat / Mimi 中转与推送通知细节</strong></summary>
 
 - **Windows 本机 loopback 与系统代理：**Windows 上的 Codex App Server 只监听本机 loopback WebSocket（`127.0.0.1`），不向局域网直接开放。电脑通过不需要认证的 Windows 系统代理（如本机代理软件）上网时，Mimi Remote 启动的 Codex 与 Claude 会自动使用它，代理开关后也随之生效；不支持需要 407 认证挑战的上游代理（含 NTLM / Negotiate），此类环境请在 `codex.env` 或 `claude.env` 中配置可直接使用的代理。
-- **自建 Tailcat 与可选 Mimi 中转：**Mac、Windows 与 Linux 宿主均提供可选的自建 Tailcat 连接（默认关闭），无需手机安装 Tailscale 即可直连宿主；Windows 上也无需开启局域网或新增防火墙规则（在托盘控制面板开启 Tailcat 并在配对时选择 Tailcat 即可）。连接先经 DERP 中继完成发现与初始握手，网络允许时将端到端加密流量切换为直连，无法直连时继续经中继转发；即使转为直连，中继仍会处理建连所需的网络元数据。自建 Tailcat 默认使用 Tailscale 运营的中继（也可改为自建中继）；可选的 Mimi 中转使用开发者运营的订阅与中继服务，仅转发端到端加密数据包，无法读取工作内容。
+- **自建 Tailcat 与可选 Mimi 中转：**Mac、Windows 与 Linux 宿主均提供可选的自建 Tailcat 连接（默认关闭），无需手机安装 Tailscale 即可直连宿主；Windows 上也无需开启局域网或新增防火墙规则（在「连接」页启用内置连接后再配对）。连接先经 DERP 中继完成发现与初始握手，网络允许时将端到端加密流量切换为直连，无法直连时继续经中继转发；即使转为直连，中继仍会处理建连所需的网络元数据。自建 Tailcat 默认使用 Tailscale 运营的中继（也可改为自建中继）；可选的 Mimi 中转使用开发者运营的订阅与中继服务，仅转发端到端加密数据包，无法读取工作内容。
 - **本轮结束通知：**首次查看运行中会话时可按需开启通知。推送服务仅接收 APNs 设备 Token、电脑与会话的随机编号和匿名短标签、运行时与事件类型（完成、失败或中断）及过期时间，不接收提示词、代码或会话内容，详见[隐私政策](docs/privacy-policy.md)。
 
 </details>
@@ -138,7 +138,7 @@ App 与电脑端免费开源，局域网、Tailscale 和自建 Tailcat 连接永
 
 ## 参与开发
 
-仓库包含 SwiftUI iPhone / iPad App、Go `agentd` 宿主、Mac 原生应用（主窗口与菜单栏）、Windows 原生应用与托盘、Linux 托盘（中英文），以及 Claude SDK、旧 Claude bridge 与 Antigravity ACP 适配器。检查与约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，移动端构建见 [iOS 构建说明](ios/MimiRemote/README.md)。维护者在正式发布前运行 `bash ./scripts/verify-release.sh`。
+仓库包含 SwiftUI iPhone / iPad App、Go `agentd` 宿主、Mac 原生应用（主窗口与菜单栏）、Windows WinUI 应用与托盘、Linux 托盘（中英文），以及 Claude SDK、旧 Claude bridge 与 Antigravity ACP 适配器。检查与约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，移动端构建见 [iOS 构建说明](ios/MimiRemote/README.md)。维护者在正式发布前运行 `bash ./scripts/verify-release.sh`。
 
 Bug 和建议请提交 [GitHub Issue](https://github.com/gaixianggeng/mimi-remote/issues/new)，安全问题按 [SECURITY.md](SECURITY.md) 私下报告，使用帮助见[支持说明](docs/support.md)。
 

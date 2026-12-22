@@ -1,26 +1,119 @@
 <local:ClientPage x:Class="MimiRemote.App.Pages.OverviewPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:MimiRemote.App" xmlns:toolkit="using:CommunityToolkit.WinUI.Controls">
+    xmlns:local="using:MimiRemote.App" xmlns:vm="using:MimiRemote.App.ViewModels" xmlns:controls="using:MimiRemote.App.Controls">
     <ScrollViewer HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Spacing="14" Padding="0,0,0,20">
-        <StackPanel Spacing="8">
-            <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}"/>
-            <ProgressBar IsIndeterminate="True" Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay}"/>
-            <InfoBar IsOpen="{x:Bind ViewModel.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Failed), Mode=OneWay}"/>
-        </StackPanel>
-        <Border Style="{StaticResource NativeCardStyle}">
-            <StackPanel Spacing="14">
-                <TextBlock Text="{x:Bind ViewModel.Heading, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}"/>
-                <TextBlock Text="在手机上继续电脑里的项目与会话。关闭窗口后，电脑服务仍然运行。" TextWrapping="Wrap"/>
-                <TextBlock Text="{x:Bind ViewModel.Detail, Mode=OneWay}" TextWrapping="Wrap"/>
-                <StackPanel Orientation="Horizontal" Spacing="10">
-                    <Button Content="启动服务" Command="{x:Bind ViewModel.StartCommand}"/>
-                    <Button Content="重新启动" Command="{x:Bind ViewModel.RestartCommand}"/>
-                    <Button Content="停止服务" Command="{x:Bind ViewModel.StopCommand}"/>
+        <StackPanel Spacing="10" Padding="0,0,4,16">
+            <InfoBar IsOpen="{x:Bind ViewModel.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Notice, Mode=OneWay}"
+                Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Failed), Mode=OneWay}"/>
+            <Border Style="{StaticResource NativeCardStyle}" Padding="18,16">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE7F8;" FontSize="30" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                    <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Heading, Mode=OneWay}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap"/>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Detail, Mode=OneWay}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Button Content="配对设备" Style="{StaticResource AccentButtonStyle}" Command="{x:Bind ViewModel.PairCommand}"/>
+                        <Button AutomationProperties.Name="电脑服务选项" ToolTipService.ToolTip="电脑服务选项">
+                            <FontIcon Glyph="&#xE712;" FontSize="16"/>
+                            <Button.Flyout>
+                                <MenuFlyout>
+                                    <MenuFlyoutItem Text="刷新" Icon="Refresh" Command="{x:Bind ViewModel.RefreshCommand}"/>
+                                    <MenuFlyoutSeparator/>
+                                    <MenuFlyoutItem Text="启动服务" Command="{x:Bind ViewModel.StartCommand}"/>
+                                    <MenuFlyoutItem Text="重新启动" Command="{x:Bind ViewModel.RestartCommand}"/>
+                                    <MenuFlyoutItem Text="停止服务" Command="{x:Bind ViewModel.StopCommand}"/>
+                                </MenuFlyout>
+                            </Button.Flyout>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Border>
+            <Button Style="{StaticResource WorkspaceButton}" Tag="connection" Click="OpenPage" AutomationProperties.Name="{x:Bind ViewModel.Workspace.DeviceSummary, Mode=OneWay}">
+                <Grid ColumnSpacing="14">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE8EA;" FontSize="20"/>
+                    <StackPanel Grid.Column="1" Spacing="3">
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.DeviceSummary, Mode=OneWay}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.DeviceDetail, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                    <TextBlock Grid.Column="2" Text="查看连接  ›" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                </Grid>
+            </Button>
+            <Grid Margin="0,6,0,0">
+                <TextBlock Text="{x:Bind ViewModel.Workspace.RecentTitle, Mode=OneWay}" Margin="0,0,112,0" TextTrimming="CharacterEllipsis" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center"/>
+                <HyperlinkButton Content="查看会话  ›" HorizontalAlignment="Right" Tag="sessions" Click="OpenPage"/>
+            </Grid>
+            <Border Style="{StaticResource NativeCardStyle}" Padding="4">
+                <StackPanel>
+                    <TextBlock Text="{x:Bind ViewModel.Workspace.RecentNotice, Mode=OneWay}" TextWrapping="Wrap" Margin="14,8"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="{x:Bind ViewModel.Workspace.ShowRecentNotice, Mode=OneWay}"/>
+                    <ItemsControl ItemsSource="{x:Bind ViewModel.Workspace.Recent, Mode=OneWay}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:SessionRow">
+                                <Button Tag="{x:Bind Session.Key}" Click="OpenSession" Style="{StaticResource SubtleButtonStyle}"
+                                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="12,8"
+                                    AutomationProperties.Name="{x:Bind AccessibleName}">
+                                    <Grid ColumnSpacing="14">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                        <FontIcon Glyph="{x:Bind RuntimeGlyph}" FontSize="19"/>
+                                        <StackPanel Grid.Column="1" Spacing="2">
+                                            <TextBlock Text="{x:Bind Title}" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{x:Bind Subtitle}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                        <controls:SessionStatusBadge Grid.Column="2" Kind="{x:Bind StatusKind}" Label="{x:Bind Status}" Glyph="{x:Bind StatusGlyph}" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                 </StackPanel>
-                <Button Content="连接手机" Command="{x:Bind ViewModel.PairCommand}"/>
-            </StackPanel>
-        </Border>
+            </Border>
+            <Grid Margin="0,6,0,0">
+                <TextBlock Text="AI 助手" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center"/>
+                <HyperlinkButton Content="管理助手  ›" HorizontalAlignment="Right" Tag="assistants" Click="OpenPage"/>
+            </Grid>
+            <Grid ColumnSpacing="8" RowSpacing="8" SizeChanged="TilesResized">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Button Grid.Column="0" Tag="codex" AutomationProperties.Name="Codex" Style="{StaticResource WorkspaceButton}" Padding="12" Click="OpenAssistant">
+                    <StackPanel Spacing="5">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE943;" FontSize="16" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                            <TextBlock Text="Codex" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Codex, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="1" Tag="claude" AutomationProperties.Name="Claude Code" Style="{StaticResource WorkspaceButton}" Padding="12" Click="OpenAssistant">
+                    <StackPanel Spacing="5">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE734;" FontSize="16" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                            <TextBlock Text="Claude Code" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Claude, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="2" Tag="agy" AutomationProperties.Name="Antigravity" Style="{StaticResource WorkspaceButton}" Padding="12" Click="OpenAssistant">
+                    <StackPanel Spacing="5">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE7C1;" FontSize="16" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                            <TextBlock Text="Antigravity" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Agy, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="3" Tag="deepseek" AutomationProperties.Name="DeepSeek" Style="{StaticResource WorkspaceButton}" Padding="12" Click="OpenAssistant">
+                    <StackPanel Spacing="5">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE774;" FontSize="16" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                            <TextBlock Text="DeepSeek" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                        </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.Workspace.Harness, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                </Button>
+            </Grid>
         </StackPanel>
     </ScrollViewer>
 </local:ClientPage>

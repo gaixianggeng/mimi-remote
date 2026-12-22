@@ -1,22 +1,27 @@
 <Window x:Class="MimiRemote.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Grid x:Name="Root">
+    <Grid x:Name="Root" KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <TitleBar x:Name="WindowTitleBar" Title="Mimi Remote" IsBackButtonVisible="True" BackRequested="BackRequested"/>
-        <NavigationView x:Name="Navigation" Grid.Row="1" IsSettingsVisible="False" OpenPaneLength="210"
-            IsBackButtonVisible="Collapsed" SelectionChanged="Navigate"
+        <NavigationView x:Name="Navigation" Grid.Row="1" IsSettingsVisible="False" OpenPaneLength="208" ExpandedModeThresholdWidth="940" CompactModeThresholdWidth="600"
+            IsBackButtonVisible="Collapsed" SelectionChanged="Navigate" ItemInvoked="NavigationInvoked"
             HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
             <NavigationView.MenuItems>
-                <NavigationViewItem Content="会话" Tag="sessions" Icon="Message"/>
-                <NavigationViewItem Content="概览" Tag="overview" Icon="Home"/>
-                <NavigationViewItem Content="首次设置" Tag="setup" Icon="Folder"/>
-                <NavigationViewItem Content="连接手机" Tag="pair" Icon="CellPhone"/>
-                <NavigationViewItem Content="连接" Tag="connection" Icon="World"/>
-                <NavigationViewItem Content="AI 助手" Tag="assistants" Icon="Contact"/>
-                <NavigationViewItem Content="诊断与日志" Tag="diagnostics" Icon="Repair"/>
-                <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
+                <NavigationViewItem x:Name="SetupItem" Content="首次设置" Tag="setup" Icon="Folder"/>
+                <NavigationViewItem Content="概览" ToolTipService.ToolTip="概览 (Ctrl+1)" Tag="overview" Icon="Home"/>
+                <NavigationViewItem Content="会话" ToolTipService.ToolTip="会话 (Ctrl+2)" Tag="sessions" Icon="Message"/>
+                <NavigationViewItem Content="连接" ToolTipService.ToolTip="连接 (Ctrl+3)" Tag="connection" Icon="World"/>
+                <NavigationViewItem Content="AI 助手" ToolTipService.ToolTip="AI 助手 (Ctrl+4)" Tag="assistants" Icon="Contact"/>
+                <NavigationViewItem Content="诊断" ToolTipService.ToolTip="诊断 (Ctrl+5)" Tag="diagnostics" Icon="Repair"/>
             </NavigationView.MenuItems>
+            <NavigationView.FooterMenuItems>
+                <NavigationViewItem x:Name="ServiceItem" SelectsOnInvoked="False">
+                    <NavigationViewItem.Icon><FontIcon x:Name="ServiceIcon" Glyph="&#xEA3A;" FontSize="16"/></NavigationViewItem.Icon>
+                    <TextBlock x:Name="ServiceLabel" Text="电脑服务"/>
+                </NavigationViewItem>
+                <NavigationViewItem Content="设置" Tag="settings" Icon="Setting"/>
+            </NavigationView.FooterMenuItems>
             <Grid x:Name="ContentHost" SizeChanged="ContentHostResized">
                 <Grid x:Name="ContentColumn" MaxWidth="1120" HorizontalAlignment="Center" Padding="28,20,28,24">
                     <Grid.RowDefinitions>
@@ -30,9 +35,27 @@
                             <Button x:Name="GateActionButton" Content="查看诊断与恢复" Click="GateActionClicked"/>
                         </InfoBar.ActionButton>
                     </InfoBar>
+                    <InfoBar x:Name="PairReturn" Grid.Row="1" IsOpen="False" IsClosable="True" Margin="0,0,0,12"
+                        Message="返回配对后将重新检查助手和连接状态。" Closed="ReturnDismissed">
+                        <InfoBar.ActionButton><Button Content="返回配对" Click="ReturnToPair"/></InfoBar.ActionButton>
+                    </InfoBar>
                     <Frame x:Name="ContentFrame" Grid.Row="2" Navigated="FrameNavigated" CacheSize="8"/>
                 </Grid>
             </Grid>
         </NavigationView>
+        <Grid x:Name="PairLayer" Grid.Row="1" Visibility="Collapsed" Background="{ThemeResource SmokeFillColorDefaultBrush}" Padding="24">
+            <Border MaxWidth="602" MaxHeight="624" CornerRadius="12" Background="{ThemeResource LayerFillColorAltBrush}"
+                BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Padding="24,16,20,8">
+                <Grid RowSpacing="16">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                    <TextBlock Text="配对设备" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center"/>
+                    <Button x:Name="ClosePairButton" Style="{StaticResource SubtleButtonStyle}" HorizontalAlignment="Right"
+                        AutomationProperties.Name="关闭配对" ToolTipService.ToolTip="关闭配对 (Esc)" Click="ClosePairClicked">
+                        <FontIcon Glyph="&#xE711;" FontSize="14"/>
+                    </Button>
+                    <ContentControl Grid.Row="1" x:Name="PairHost" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+                </Grid>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

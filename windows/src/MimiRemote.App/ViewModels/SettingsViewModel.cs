@@ -16,6 +16,7 @@ public sealed class SettingsViewModel : ClientPageViewModel
     public string ClientVersion => Context.Build.Display;
     public string ServiceVersion { get => serviceVersion; private set => SetProperty(ref serviceVersion, value); }
     public bool Login { get => login; set => SetProperty(ref login, value); }
+    public bool CanConfigureLogin => IsGateConfirmed && Context.Installation is not null;
     public bool Notifications { get => notifications; set => SetProperty(ref notifications, value); }
     public bool IsGateConfirmed => OnboardingNavigationGate.IsSettingsEditable(Context.GateState);
     public bool IsReadOnlyMode => !IsGateConfirmed;
@@ -54,7 +55,7 @@ public sealed class SettingsViewModel : ClientPageViewModel
 
     public SettingsViewModel(ClientContext context) : base(context)
     {
-        login = !context.Preview && DesktopPreferences.LoginEnabled;
+        login = context.Installation is not null && DesktopInstallation.LoginEnabled;
         notifications = context.Preferences.NotificationsEnabled;
         SaveCommand = new AsyncRelayCommand(() => RunAsync(() =>
         {
@@ -66,7 +67,10 @@ public sealed class SettingsViewModel : ClientPageViewModel
             {
                 throw new InvalidOperationException("请先完成首次设置并确认代码目录。");
             }
-            DesktopPreferences.LoginEnabled = Login;
+            if (Context.Installation is { } installation && Login != DesktopInstallation.LoginEnabled)
+            {
+                installation.SetLoginEnabled(Login);
+            }
             Context.Preferences.NotificationsEnabled = Notifications;
             Context.Preferences.Save();
             Report("设置已保存。");
@@ -184,6 +188,7 @@ public sealed class SettingsViewModel : ClientPageViewModel
     private void OnGateStateChanged(object? sender, OnboardingGateState state)
     {
         OnPropertyChanged(nameof(IsGateConfirmed));
+        OnPropertyChanged(nameof(CanConfigureLogin));
         OnPropertyChanged(nameof(IsReadOnlyMode));
         OnPropertyChanged(nameof(GateNotice));
         OnPropertyChanged(nameof(CanInstall));

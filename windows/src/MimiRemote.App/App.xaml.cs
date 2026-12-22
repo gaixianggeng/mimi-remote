@@ -1,3 +1,4 @@
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using MimiRemote.Core;
@@ -9,6 +10,10 @@ public sealed partial class App : Application, IDisposable
     public static ClientContext Services { get; private set; } = null!;
     private MainWindow? window;
     private AppInstance? instance;
+    private Mutex? trayOwnership;
+    private EventWaitHandle? shutdownEvent;
+    private RegisteredWaitHandle? shutdownRegistration;
+    private FileSystemWatcher? legacyTrayWatcher;
     private bool disposed;
 
     public App()
@@ -23,48 +28,77 @@ public sealed partial class App : Application, IDisposable
 #if DEBUG
         preview = arguments.Contains("--debug-seed-ui", StringComparer.Ordinal);
 #endif
-        var background = arguments.Contains("--background", StringComparer.Ordinal);
-        var pairRequested = arguments.Contains("--pair", StringComparer.Ordinal);
-        var legacyTray = System.Diagnostics.Process.GetProcessesByName("mimi-remote-tray").Length > 0;
-        if (!preview && !ClientStartup.ShouldLaunch(background, legacyTray))
+        var startup = ClientStartup.FromArguments(arguments);
+        var installation = preview ? null : DesktopInstallation.Find();
+        if (!startup.ShouldLaunch(installation is not null, installation?.LegacyTrayExists == true))
         {
             Exit();
             return;
         }
-        instance = AppInstance.FindOrRegisterForKey(preview ? "MimiRemote.Preview" : "MimiRemote.Native");
+        instance = AppInstance.FindOrRegisterForKey(installation is null ? "MimiRemote.Preview" : "MimiRemote.Installed");
         if (!instance.IsCurrent)
         {
-            await instance.RedirectActivationToAsync(AppInstance.GetCurrent().GetActivatedEventArgs());
+            // 登录快捷方式重复启动时不要唤醒已收起的窗口，也不要打断前台操作。
+            if (startup.ShowWindow)
+            {
+                await instance.RedirectActivationToAsync(AppInstance.GetCurrent().GetActivatedEventArgs());
+            }
             Exit();
             return;
         }
+        var dispatcher = DispatcherQueue.GetForCurrentThread();
         instance.Activated += (_, activation) =>
         {
-            if (activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs backgroundLaunch &&
-                backgroundLaunch.Arguments.Contains("--background", StringComparison.Ordinal))
+            var redirected = activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch
+                ? ClientStartup.FromRedirectedArguments(launch.Arguments) : default;
+            if (redirected.ShowWindow)
             {
-                return;
+                dispatcher.TryEnqueue(() => window?.HandleActivation(redirected.PairRequested));
             }
-            var pair = activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch &&
-                launch.Arguments.Contains("--pair", StringComparison.Ordinal);
-            window?.DispatcherQueue.TryEnqueue(() => window.HandleActivation(pair));
         };
-        Services = new ClientContext(preview);
-        window = new MainWindow(Services, pairRequested);
-        window.Closed += (_, _) => Dispose();
-        // During the preview period the installed Go tray remains the only tray icon.
-        if (!preview && !legacyTray)
+        if (installation is not null)
         {
+            // The old Go tray uses the existence of this mutex as its single-instance check.
+            trayOwnership = new Mutex(false, DesktopInstallation.TrayMutexName, out var created);
+            if (!created) { Dispose(); Exit(); return; }
+        }
+        Services = new ClientContext(preview) { Installation = installation };
+        window = new MainWindow(Services, startup.PairRequested);
+        window.Closed += (_, _) => Dispose();
+        if (installation is not null)
+        {
+            shutdownEvent = new EventWaitHandle(false, EventResetMode.AutoReset, DesktopInstallation.ShutdownEventName);
+            shutdownRegistration = ThreadPool.RegisterWaitForSingleObject(shutdownEvent,
+                (_, _) => dispatcher.TryEnqueue(() => window?.Quit()), null, Timeout.Infinite, executeOnlyOnce: true);
+            WatchForLegacyTray(installation, window);
+            if (installation.LegacyTrayExists) { window.Quit(); return; }
             window.InitializeTray();
         }
-        if (background && !pairRequested)
-        {
-            window.HideToTray();
-        }
-        else
+        if (startup.ShowWindow)
         {
             window.Activate();
         }
+        else
+        {
+            window.HideToTray();
+        }
+    }
+
+    private void WatchForLegacyTray(DesktopInstallation installation, MainWindow target)
+    {
+        // Older installers leave app\ alone but restore the legacy executable at the root.
+        void Check() => target.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!disposed && installation.LegacyTrayExists) { target.Quit(); }
+        });
+        legacyTrayWatcher = new FileSystemWatcher(installation.DirectoryPath, DesktopInstallation.LegacyTrayName)
+        {
+            NotifyFilter = NotifyFilters.FileName
+        };
+        legacyTrayWatcher.Created += (_, _) => Check();
+        legacyTrayWatcher.Renamed += (_, _) => Check();
+        legacyTrayWatcher.Error += (_, _) => Check();
+        legacyTrayWatcher.EnableRaisingEvents = true;
     }
 
     public void Dispose()
@@ -74,7 +108,11 @@ public sealed partial class App : Application, IDisposable
             return;
         }
         disposed = true;
+        legacyTrayWatcher?.Dispose();
+        shutdownRegistration?.Unregister(null);
+        shutdownEvent?.Dispose();
         window?.Dispose();
         window = null;
+        trayOwnership?.Dispose();
     }
 }

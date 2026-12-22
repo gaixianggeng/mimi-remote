@@ -65,7 +65,7 @@ Technical details: [Claude adapter](bridges/claude-sdk/README.md) · [legacy Cla
 
 ## Get started
 
-Requirements: an iPhone or iPad on **iOS / iPadOS 18+**, and a computer that stays awake while you connect — **macOS 15+**, **Windows 10/11 x64**, or **Linux** (x86_64 or ARM64 with a systemd user session). See the interactive [Setup guide](https://remote.code89757.com/start/) or follow the steps below:
+Requirements: an iPhone or iPad on **iOS / iPadOS 18+**, and a computer that stays awake while you connect — **macOS 15+**, **Windows 10 22H2 or Windows 11 (x64)**, or **Linux** (x86_64 or ARM64 with a systemd user session). See the interactive [Setup guide](https://remote.code89757.com/start/) or follow the steps below:
 
 1. **Sign in to an agent on your computer** — for example [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) (on Mac, ChatGPT desktop also works), Claude Code, or Antigravity CLI (`agy`).
 2. **Install the desktop host** from [Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest):
@@ -111,7 +111,7 @@ Mimi Remote is a session client, not a remote shell, and does not run agents on 
 <summary><strong>Network, proxy, Tailcat, and push notification details</strong></summary>
 
 - **Windows loopback & system proxy:** On Windows, the Codex App Server listens on a loopback WebSocket (`127.0.0.1`) and is not exposed directly to the LAN. If the PC reaches the Internet through an unauthenticated Windows system proxy (such as a local proxy app), Codex and Claude started by Mimi Remote use it automatically, including when the proxy app is toggled on or off. Upstream proxies that require a 407 authentication challenge (including NTLM or Negotiate) are not supported by this relay; configure a directly usable proxy in `codex.env` or `claude.env` instead.
-- **Self-hosted Tailcat & optional Mimi Relay:** Mac, Windows, and Linux hosts offer an optional self-hosted Tailcat connection (off by default) that reaches the host without installing the Tailscale app — on Windows it also works without LAN access and adds no firewall rule (enable it from the tray control panel and pick Tailcat when pairing). Every Tailcat connection contacts a DERP relay for discovery and initial handshake, then switches end-to-end encrypted traffic to a direct path when possible; otherwise the relay continues forwarding encrypted packets. Relays still process connection metadata even after switching to a direct path. Self-hosted Tailcat defaults to Tailscale-operated relays (or your own self-hosted relay); optional Mimi Relay uses Mimi-operated subscription/authorization and relay servers and cannot read your prompts or code.
+- **Self-hosted Tailcat & optional Mimi Relay:** Mac, Windows, and Linux hosts offer an optional self-hosted Tailcat connection (off by default) that reaches the host without installing the Tailscale app — on Windows it also works without LAN access and adds no firewall rule (enable the built-in connection in the Windows app before pairing). Every Tailcat connection contacts a DERP relay for discovery and initial handshake, then switches end-to-end encrypted traffic to a direct path when possible; otherwise the relay continues forwarding encrypted packets. Relays still process connection metadata even after switching to a direct path. Self-hosted Tailcat defaults to Tailscale-operated relays (or your own self-hosted relay); optional Mimi Relay uses Mimi-operated subscription/authorization and relay servers and cannot read your prompts or code.
 - **End-of-turn notifications:** You can enable notifications when viewing a running session. Notifications go through a small push service that receives only the APNs device token, random identifiers and anonymous short tags for the computer and session, the runtime and event type (`completed`, `failed`, or `stopped`), and an expiry — never prompts, code, or session content. See the [privacy policy](docs/privacy-policy.md).
 
 </details>
@@ -138,7 +138,7 @@ Official tools each serve their own agent. Mimi Remote puts Codex, Claude Code, 
 
 ## Contributing
 
-This repository contains the SwiftUI iPhone/iPad app, Go `agentd` host, native Mac app (main window & menu bar), Windows native app/tray, Linux tray (English & Chinese), and the Claude SDK, legacy Claude, and Antigravity ACP adapters. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for checks and conventions, and the [iOS build guide](ios/MimiRemote/README.md) for building the mobile app. Maintainers run `bash ./scripts/verify-release.sh` before a formal release.
+This repository contains the SwiftUI iPhone/iPad app, Go `agentd` host, native Mac app (main window & menu bar), Windows WinUI app and tray, Linux tray (English & Chinese), and the Claude SDK, legacy Claude, and Antigravity ACP adapters. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for checks and conventions, and the [iOS build guide](ios/MimiRemote/README.md) for building the mobile app. Maintainers run `bash ./scripts/verify-release.sh` before a formal release.
 
 Report bugs and ideas in [GitHub Issues](https://github.com/gaixianggeng/mimi-remote/issues/new). Report vulnerabilities privately through [SECURITY.md](SECURITY.md). For help, see the [support page](docs/support.md).
 

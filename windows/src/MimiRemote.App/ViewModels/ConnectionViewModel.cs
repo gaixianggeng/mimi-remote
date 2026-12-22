@@ -21,6 +21,8 @@ public sealed class ConnectionViewModel : ClientPageViewModel
     public PageState Relay { get; } = new();
     public PageState Network { get; } = new();
     public string ConnectionState => current?.Running == true ? "内置连接运行中" : current?.Enabled == true ? "正在连接…" : "内置连接已关闭";
+    public string LanStatus { get; private set; } = "正在检查";
+    public string TailscaleStatus { get; private set; } = "正在检查";
     public string ToggleTitle => current?.Enabled == true ? "关闭内置连接" : "开启内置连接";
     public bool NetworkAvailable { get => networkAvailable; private set => SetProperty(ref networkAvailable, value); }
     public bool Lan { get => lan; set { if (SetProperty(ref lan, value) && !syncingNetwork) { networkEdited = true; } } }
@@ -56,6 +58,10 @@ public sealed class ConnectionViewModel : ClientPageViewModel
     {
         var host = await Context.ReadStatusAsync(force: force, token: Lifetime.Token);
         NetworkAvailable = host.ModuleStatus is not null;
+        LanStatus = !NetworkAvailable ? "状态未知" : host.ModuleStatus?.LanEnabled == true ? "已允许" : "未允许";
+        TailscaleStatus = !NetworkAvailable ? "状态未知" : host.ModuleStatus?.TailscaleEnabled == true ? "已允许" : "未允许";
+        OnPropertyChanged(nameof(LanStatus));
+        OnPropertyChanged(nameof(TailscaleStatus));
         if (!networkEdited)
         {
             syncingNetwork = true;
