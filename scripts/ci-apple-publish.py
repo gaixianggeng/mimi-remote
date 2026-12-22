@@ -13,11 +13,11 @@ _spec.loader.exec_module(proof)
 
 REPOSITORY = "/repos/" + proof.REPO
 STAGES = {
-    "darwin_go": ("darwin",),
-    "ios": ("preflight", "localization", "core", "image"),
+    "ios": ("localization", "preflight", "core", "image"),
     "macos": ("mac",),
     "full": ("full",),
     "tailcat": ("tailcat",),
+    "darwin_go": ("darwin",),
     "linux_go": ("linux",),
 }
 
@@ -63,7 +63,7 @@ def validate(report, base, head, tree) -> list[str]:
     # result must never satisfy the ordinary ios lane, even on the same tree.
     groups = dict(STAGES)
     if "core" not in required:
-        groups["ios"] = ("preflight", "localization", "image")
+        groups["ios"] = ("localization", "preflight", "image")
     lanes = [lane for lane, names in groups.items() if any(n in required for n in names)]
     expected = [name for lane in lanes for name in groups[lane]]
     if "core" not in required:
@@ -118,10 +118,12 @@ def check_remote(base, head, branch) -> int:
     return owner_id
 
 
-def publish(report, base, head, tree, branch) -> list[str]:
+def publish(report, base, head, tree, branch, *, skip_lanes=frozenset()) -> list[str]:
     lanes = validate(report, base, head, tree)
     owner_id = check_remote(base, head, branch)
     for lane in lanes:
+        if lane in skip_lanes:
+            continue
         fields = {"state": "success", "context": proof.context(lane),
                   "description": proof.description(base, head, tree, lane)}
         status = api(REPOSITORY + "/statuses/" + head, **fields)
