@@ -2048,4 +2048,55 @@ extension TurnProgressTests {
         XCTAssertTrue(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
         XCTAssertTrue(store.usesLocalMemberDetails(selected, parent: parent.id))
     }
+
+    func testQuietHistoryRefreshDoesNotBlacklistRetainedOwnerWhenOlderTurnReplaysFirst() throws {
+        let store = store()
+        func historyMember(status: String, turn: Int) -> SessionContextSubagent {
+            var member = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: status)
+            member.isHistory = true
+            member.historyPosition = MemberHistoryPosition(page: 0, turn: turn, offset: 0)
+            return member
+        }
+
+        // Start with only turn-b known from history enrichment (turn-a has not been seen yet).
+        let memberB = historyMember(status: "running", turn: 5)
+        var initialB = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberB])
+        initialB.progressChanges = [.init(turnID: "turn-b", members: [memberB], isHistory: true)]
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        // Quiet refresh clears turn-b's position and replays older turn-a before turn-b's enrichment arrives.
+        let memberA = historyMember(status: "completed", turn: 1)
+        var replayA = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberA])
+        replayA.progressChanges = [.init(turnID: "turn-a", members: [memberA], isHistory: true)]
+        let preparedA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(preparedA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-a", in: scope))
+
+        // A subsequent live update for turn-b must NOT be blacklisted by provisional replay of turn-a.
+        var liveB = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running", startsExecution: true)
+        liveB.liveInputCount = 1
+        let liveChange = TurnProgressUpdate(turnID: "turn-b", members: [liveB], sequence: 20)
+        XCTAssertTrue(store.turnProgress.mayUpdateDirectory("worker", change: liveChange, in: scope))
+        var liveSnapshot = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [liveB])
+        liveSnapshot.progressChanges = [liveChange]
+        store.upsert(liveSnapshot, fallbackSessionID: nil)
+
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "running")
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.liveInputCount, 1)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "turn-b")?.content.members.first?.status, .awaitingInput)
+
+        // When turn-b already proved turn-a is earlier, a subsequent quiet refresh replaying turn-a first
+        // keeps turn-b as owner without temporarily flipping ownership back to turn-a.
+        store.clearLiveApprovals(parent: scope.sessionID)
+        store.upsert(replayA, fallbackSessionID: nil)
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        let secondReplayA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(secondReplayA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertFalse(store.turnProgress.isSuperseded("worker", turn: "turn-b", in: scope))
+    }
 }

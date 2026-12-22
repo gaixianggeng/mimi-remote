@@ -458,7 +458,9 @@ final class TurnProgressStore {
         func accepts(_ other: Owner) -> Bool {
             if other.history {
                 guard history else { return false }
-                guard let current = position else { return true }
+                guard let current = position else {
+                    return turn == other.turn || !earlierTurns.contains(other.turn)
+                }
                 guard let incoming = other.position else { return false }
                 return incoming > current
             }
@@ -543,6 +545,7 @@ final class TurnProgressStore {
             for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
                 var candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
                 let previous = owners[scope]?[member.id]
+                let provenSupersession = !candidate.history || (previous?.position != nil)
                 if let previous {
                     guard previous.accepts(candidate) else {
                         if previous.turn != turn && (!candidate.history || candidate.position != nil) {
@@ -550,10 +553,14 @@ final class TurnProgressStore {
                         }
                         continue
                     }
-                    candidate.earlierTurns = previous.earlierTurns
+                    if provenSupersession || previous.turn == turn {
+                        candidate.earlierTurns = previous.earlierTurns
+                    }
                 }
                 if let previous, previous.turn != turn {
-                    candidate.earlierTurns.insert(previous.turn)
+                    if provenSupersession {
+                        candidate.earlierTurns.insert(previous.turn)
+                    }
                     slots[scope]?[previous.turn]?.refreshInteraction(for: member.id, current: nil)
                 }
                 owners[scope, default: [:]][member.id] = candidate
