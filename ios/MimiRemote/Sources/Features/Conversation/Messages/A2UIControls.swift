@@ -61,7 +61,7 @@ struct A2UIControlNode: View {
     let panel: A2UIPanel
     @Environment(\.a2uiAccent) private var accent
     @EnvironmentObject private var theme: ThemeStore
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .subheadline) private var cellWidth: CGFloat = 120
 

@@ -5,7 +5,7 @@ struct A2UIInlineCard: View {
     @Environment(\.conversationHTMLContext) private var context
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var theme: ThemeStore
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @EnvironmentObject private var store: SessionStore
     @State private var review: A2UIReview?
     @State private var comparing = false
