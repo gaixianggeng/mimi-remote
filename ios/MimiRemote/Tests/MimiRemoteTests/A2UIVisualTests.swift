@@ -303,4 +303,15 @@ final class A2UIVisualTests: XCTestCase {
         XCTAssertEqual(focusIDs.first, "sky")
         XCTAssertEqual(focusIDs.filter { $0 == "sky" }.count, 1)
     }
+
+    func testVisualComponentsAcceptKebabCaseIDsAcrossReferences() throws {
+        let doc = ##"{"version":"1.0","createSurface":{"surfaceId":"progress-ring","catalogId":"\##(A2UIDocument.catalog)","components":[{"component":"Column","id":"root","children":["title","progress","progress-control","progress-presets"]},{"component":"Text","id":"title","text":"进度"},{"@catalogId":"\##(catalog)","component":"ProgressRing","id":"progress","label":"进度","source":"progress-control"},{"component":"Slider","id":"progress-control","label":"进度（%）","min":0,"max":100,"steps":100,"value":25},{"@catalogId":"\##(catalog)","component":"Presets","id":"progress-presets","label":"快捷进度（%）","target":"progress-control","values":[25,50,75,100]}],"dataModel":{}}}"##
+        let decoded = try surface(doc)
+        let form = A2UIForm(decoded)
+        guard case .ring(let ring) = decoded.nodes["progress"] else { return XCTFail("missing ring") }
+        XCTAssertEqual(form.fraction(for: ring), 0.25)
+        guard case .presets(let presets) = decoded.nodes["progress-presets"] else { return XCTFail("missing presets") }
+        XCTAssertEqual(presets.target, "progress-control")
+        XCTAssertEqual(presets.label, "快捷进度（%）")
+    }
 }
