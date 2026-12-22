@@ -38,7 +38,7 @@ struct A2UITimingControls: View {
     @Environment(\.a2uiAccent) private var accent
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
 
     private var colors: ThemeTokens { theme.tokens(for: scheme) }
 
@@ -122,7 +122,7 @@ struct A2UIPresetsView: View {
     let panel: A2UIPanel
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
     @ScaledMetric(relativeTo: .subheadline) private var minimum: CGFloat = 94
     @ScaledMetric(relativeTo: .subheadline) private var compact: CGFloat = 68
 
@@ -169,7 +169,7 @@ struct A2UIChip: View {
     @Environment(\.a2uiAccent) private var accent
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
-    private var typography = A2UITypography()
+    var typography = A2UITypography()
 
     var body: some View {
         let colors = theme.tokens(for: scheme)
