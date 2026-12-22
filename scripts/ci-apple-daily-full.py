@@ -207,7 +207,14 @@ def main(argv=None):
         fcntl.flock(local, fcntl.LOCK_EX | fcntl.LOCK_NB)
         event("waiting for Studio")
         fcntl.flock(shared, fcntl.LOCK_EX)
-        run(args.check, force=args.force)
+        holder = CI / "lock-holder.json"
+        tmp = holder.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"kind": "daily-full", "started": time.time()}))
+        tmp.replace(holder)
+        try:
+            run(args.check, force=args.force)
+        finally:
+            holder.unlink(missing_ok=True)
     return 0
 
 
