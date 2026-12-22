@@ -51961,6 +51961,229 @@
         }
       }
     },
+    "ui.turn_files_artifacts_count": {
+      "comment": "Plural count for previewable output files in a turn capsule.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld output"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld outputs"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 个产物"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ui.turn_files_artifacts_section": {
+      "comment": "Section heading for non-modified previewable output files in the turn files sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Related outputs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相关产物"
+          }
+        }
+      }
+    },
+    "ui.turn_files_count": {
+      "comment": "Plural count for modified files in a turn capsule.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld file"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld files"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 个文件"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ui.turn_files_locate_in_process": {
+      "comment": "Action that scrolls back to the raw file-change activity in the process log.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locate in process"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在过程日志中定位"
+          }
+        }
+      }
+    },
+    "ui.turn_files_next_file": {
+      "comment": "Accessibility label for moving to the next modified file in the diff sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一个文件"
+          }
+        }
+      }
+    },
+    "ui.turn_files_no_inline_diff": {
+      "comment": "Empty state shown when a historical file change did not retain inline diff hunks.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detailed diff is not cached for this entry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条记录未缓存详细 Diff。"
+          }
+        }
+      }
+    },
+    "ui.turn_files_open_git_panel": {
+      "comment": "Button that opens the workspace Git changes panel from the turn files sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git 变更"
+          }
+        }
+      }
+    },
+    "ui.turn_files_preview_original": {
+      "comment": "Button that opens QuickLook preview for a previewable modified file.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览原文"
+          }
+        }
+      }
+    },
+    "ui.turn_files_previous_file": {
+      "comment": "Accessibility label for moving to the previous modified file in the diff sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一个文件"
+          }
+        }
+      }
+    },
+    "ui.turn_files_repo_root": {
+      "comment": "Secondary path label for a file located at the repository root.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repository root"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仓库根目录"
+          }
+        }
+      }
+    },
+    "ui.turn_files_sheet_title": {
+      "comment": "Navigation title for the turn modified files sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本轮改动"
+          }
+        }
+      }
+    },
     "ui.turn_hint_desktop_only": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {

@@ -54,9 +54,7 @@ struct FileReferencePreviewStrip: View {
                 if group.containsImages {
                     imageGroup(group.references)
                 } else {
-                    ForEach(group.references) { reference in
-                        documentButton(reference)
-                    }
+                    documentCapsuleRow(group.references)
                 }
             }
 
@@ -68,6 +66,22 @@ struct FileReferencePreviewStrip: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func documentCapsuleRow(_ documents: [ConversationFileReference]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(documents) { reference in
+                    FileReferenceCapsuleButton(
+                        reference: reference,
+                        isLoading: previewingPath == reference.path,
+                        isDisabled: previewingPath != nil,
+                        action: { onPreview(reference) }
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: availableWidth, alignment: .leading)
     }
 
     @ViewBuilder
@@ -116,48 +130,6 @@ struct FileReferencePreviewStrip: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: reference.name))
-    }
-
-    private func documentButton(_ reference: ConversationFileReference) -> some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        return Button {
-            onPreview(reference)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: reference.documentSymbol)
-                    .font(themeStore.uiFont(.body, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .frame(width: 30, height: 30)
-                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityHidden(true)
-                Text(verbatim: reference.name)
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if previewingPath == reference.path {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(themeStore.uiFont(.caption2, weight: .semibold))
-                        .foregroundStyle(tokens.secondaryText)
-                        .accessibilityHidden(true)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 44)
-            .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(tokens.border, lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .frame(maxWidth: 420, alignment: .leading)
-        .buttonStyle(.plain)
-        .disabled(previewingPath != nil)
-        .accessibilityLabel(L10n.format("ui.preview_value", reference.name))
     }
 }
 
