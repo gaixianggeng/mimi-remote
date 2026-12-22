@@ -239,7 +239,21 @@ set -euo pipefail
 case "$*" in
   'list -m') echo example.invalid/mimi ;;
   'list -f '*)
-    cat <<'EOF'
+    if [[ "${GOOS:-}" == windows ]]; then
+      cat <<'EOF'
+example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|example.invalid/mimi/internal/config
+example.invalid/mimi/cmd/mimi-remote-tray||
+example.invalid/mimi/internal/appserver||
+example.invalid/mimi/internal/config||
+example.invalid/mimi/internal/doctor||
+example.invalid/mimi/internal/harnessclient||
+example.invalid/mimi/internal/httpapi||
+example.invalid/mimi/internal/tailscaleinfo||
+example.invalid/mimi/internal/windowslan||
+example.invalid/mimi/internal/winjob||
+EOF
+    else
+      cat <<'EOF'
 example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|
 example.invalid/mimi/cmd/mimi-remote-tray||
 example.invalid/mimi/internal/appserver||
@@ -248,6 +262,7 @@ example.invalid/mimi/internal/harnessclient||
 example.invalid/mimi/internal/httpapi||
 example.invalid/mimi/internal/tailscaleinfo||
 EOF
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -306,6 +321,81 @@ for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh \
   scripts/ci-apple-proof.py scripts/test-ci-apple-trial.py; do
   assert_darwin_plan "${all_darwin_packages[*]}" "$gate_path"
 done
+
+assert_windows_plan() {
+  local expected="$1"
+  shift
+  if [[ "$expected" == full ]]; then
+    expected='go test ./... -count=1'
+  elif [[ -n "$expected" ]]; then
+    expected="go test -count=1 $expected"
+  else
+    expected='No affected packages build on Windows.'
+  fi
+  local result
+  result="$(printf '%s\0' "$@" | PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan)"
+  [[ "$result" == "$expected" ]] || fail "Windows Go 选包错误：$*（$result）。"
+}
+
+assert_windows_plan 'example.invalid/mimi/internal/appserver' \
+  internal/appserver/testdata/protocol_samples.jsonl
+assert_windows_plan 'example.invalid/mimi/internal/appserver example.invalid/mimi/internal/doctor' \
+  internal/appserver/testdata/protocol_samples.jsonl internal/doctor/file_access_test.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/httpapi' \
+  cmd/agentd/preflight.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/appserver example.invalid/mimi/internal/httpapi' \
+  internal/appserver/front_door_windows.go
+assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray' \
+  cmd/mimi-remote-tray/tailcat_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/windowslan' \
+  internal/windowslan/peer_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/winjob' \
+  internal/winjob/job_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/runtime_status_preflight_contract_test.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/testdata/faketailcat/main.go
+assert_windows_plan '' internal/httpapi/testdata/codex-protocol/README.md
+for path in \
+  cmd/mimi-remote-tray/terminal_render_linux.go \
+  cmd/mimi-remote-tray/locale_linux_test.go \
+  internal/appserver/front_door_darwin.go \
+  cmd/agentd/codex_front_darwin_test.go \
+  cmd/agentd/serve_signals_unix.go \
+  packaging/windows/mimi-remote.ico \
+  scripts/generate-app-icons.sh \
+  ios/MimiRemote/Sources/App/MimiRemoteApp.swift \
+  docs/support.md \
+  windows/src/MimiRemote.AgentHost/Program.cs; do
+  assert_windows_plan '' "$path"
+done
+for fixture_path in \
+  contracts/file-references/detector-cases.json \
+  contracts/mimi-protocol/fixtures/version-current.json \
+  contracts/mimi-protocol/fixtures/client-matrix.json \
+  contracts/mimi-protocol/fixtures/critical-journey.json \
+  contracts/mimi-protocol/fixtures/file-upload-preview.json \
+  scripts/testdata/all-runtimes-phase0/accepted/codex-recency-at-null.json \
+  scripts/testdata/all-runtimes-phase0/malformed/missing-next-cursor-key.json; do
+  assert_windows_plan 'example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi' \
+  contracts/harness-native/fixtures/stream/mux-carrier.json
+for fixture_path in contracts/host-cli/relay-cases.json \
+  contracts/host-cli/preflight-progress-slow-assistant.ndjson; do
+  assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/tailscaleinfo' scripts/history-sync-regression.sh
+for full_path in go.mod go.sum .github/workflows/go-ci.yml \
+  .github/actions/setup-ios-simulator/action.yml scripts/ci-pr-scope.sh \
+  scripts/check-pr-gate.sh scripts/test-darwin-go.py scripts/test-windows-go.py \
+  scripts/ci-apple-trial.py scripts/unknown-helper.sh assets/example.bin; do
+  assert_windows_plan full "$full_path"
+done
+assert_windows_plan full go.mod internal/httpapi/router_test.go
+all_windows_plan="$(PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan --all)"
+[[ "$all_windows_plan" == 'go test ./... -count=1' ]] \
+  || fail "Windows Go --all 必须回退全量（$all_windows_plan）。"
 
 ruby <<'RUBY'
 require "open3"
@@ -920,16 +1010,30 @@ required_windows_commands = [
   "go mod tidy",
   "git diff --exit-code -- go.mod go.sum",
   "go vet ./...",
-  "go test ./... -count=1",
   /\Ago build [^\n;&|]+ \.\/cmd\/agentd\z/,
   /\Ago build [^\n;&|]+ \.\/cmd\/mimi-remote-tray\z/,
 ]
 required_windows_commands.each do |command|
   step = windows_go_steps.find { |entry| command === entry["run"].to_s.strip }
   check_fail("Windows Go CI 缺少独立步骤 #{command}。") unless step
-  native = ["go vet ./...", "go test ./... -count=1"].include?(command)
+  native = command == "go vet ./..."
   assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}", allow_if: native ? nil : hosted_go)
 end
+windows_test = windows_go_steps.find { |entry| entry["name"] == "Test" }
+unless windows_test && windows_test["shell"] == "bash" &&
+       windows_test["run"].is_a?(String) &&
+       windows_test["run"].include?("scripts/test-windows-go.py") &&
+       windows_test["run"].include?("git diff --name-only -z --no-renames") &&
+       windows_test["run"].include?("--all") &&
+       windows_test["run"].include?("pull_request|push")
+  check_fail("Windows Go CI 的 Test 必须按变更路径选择 Windows 包并保留全量回退。")
+end
+assert_no_if_or_continue_on_error(windows_test, "Windows Go CI Test")
+windows_policy = windows_go_steps.find { |entry| entry["name"] == "Check Windows packaging policy" }
+unless windows_policy && windows_policy["run"].to_s.strip == "./scripts/test-windows-install.ps1"
+  check_fail("Windows Go CI 必须始终运行打包策略检查。")
+end
+assert_no_if_or_continue_on_error(windows_policy, "Windows Go CI Check Windows packaging policy")
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
 full_path = ".github/workflows/ios-full-tests.yml"
