@@ -19,6 +19,124 @@ final class ConversationTimelineViewport {
         weak var view: MessageTextView?
         let revision: UInt
         let minY: CGFloat
+        var line: ReadingLine?
+    }
+
+    /// 多个 Markdown 段落可能共用同一文本框。用可见行附近的一小段原文在换版后找回这一行。
+    @MainActor
+    fileprivate final class ReadingLine {
+        private let context: String
+        private let characterOffset: Int
+        private let screenY: CGFloat
+        private weak var resolvedView: MessageTextView?
+
+        // 同一轮布局会多次问询偏移。每个文本视图只在正文或排版宽度改变后重新匹配。
+        private enum Location {
+            case missing, ambiguous, line(CGFloat)
+        }
+
+        private struct Match {
+            weak var view: MessageTextView?
+            let revision: UInt
+            let width: CGFloat
+            let location: Location
+        }
+        private var matches: [ObjectIdentifier: Match] = [:]
+
+        init?(in text: MessageTextView, near point: CGPoint, siblings: [MessageTextView]) {
+            let source = text.textStorage.mutableString
+            guard source.length > 0, text.textContainer.size.width > 0 else { return nil }
+            let local = text.convert(point, from: nil)
+            let location = CGPoint(x: local.x - text.textContainerInset.left, y: local.y - text.textContainerInset.top)
+            let index = text.layoutManager.characterIndex(
+                for: location, in: text.textContainer, fractionOfDistanceBetweenInsertionPoints: nil
+            )
+            // 不跨段取样，也不把段尾换行作为区分同句的依据。
+            let hit = min(index, source.length - 1)
+            var paragraphStart = 0
+            var contentsEnd = 0
+            source.getParagraphStart(
+                &paragraphStart, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: hit, length: 1)
+            )
+            guard contentsEnd > paragraphStart else { return nil }
+            let character = min(hit, contentsEnd - 1)
+            guard let y = Self.lineY(in: text, character: character) else { return nil }
+            let start = max(paragraphStart, character - 48)
+            let range = source.rangeOfComposedCharacterSequences(
+                for: NSRange(location: start, length: min(contentsEnd, character + 48) - start)
+            )
+            let excerpt = source.substring(with: range)
+            // 旧文也必须唯一。删掉重复段落中的一段后，剩下的那段不能冒充原句。
+            guard !excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  source.range(of: excerpt, options: .literal) == range,
+                  source.range(of: excerpt, options: [.literal, .backwards]) == range,
+                  !siblings.contains(where: {
+                      $0 !== text && $0.textStorage.mutableString.range(of: excerpt, options: .literal).location != NSNotFound
+                  }) else { return nil }
+            context = excerpt
+            characterOffset = character - range.location
+            screenY = text.convert(CGPoint(x: 0, y: y), to: nil).y
+            resolvedView = text
+            cache(.line(y), in: text)
+        }
+
+        private static func lineY(in text: MessageTextView, character: Int) -> CGFloat? {
+            let layout = text.layoutManager
+            guard character < text.textStorage.length else { return nil }
+            let glyph = layout.glyphIndexForCharacter(at: character)
+            guard glyph < layout.numberOfGlyphs else { return nil }
+            let rect = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            return rect.minY + text.textContainerInset.top
+        }
+
+        private func cache(_ location: Location, in text: MessageTextView) {
+            matches[ObjectIdentifier(text)] = Match(
+                view: text, revision: text.contentRevision, width: text.textContainer.size.width, location: location
+            )
+        }
+
+        private func cachedLocation(in text: MessageTextView) -> Location? {
+            guard let match = matches[ObjectIdentifier(text)], match.view === text,
+                  match.revision == text.contentRevision, match.width == text.textContainer.size.width else { return nil }
+            return match.location
+        }
+
+        private func locate(in text: MessageTextView) -> Location {
+            if let existing = cachedLocation(in: text) { return existing }
+            let source = text.textStorage.mutableString
+            let first = source.range(of: context, options: .literal)
+            let result: Location
+            if first.location == NSNotFound {
+                result = .missing
+            } else if first != source.range(of: context, options: [.literal, .backwards]) {
+                result = .ambiguous
+            } else {
+                result = Self.lineY(in: text, character: first.location + characterOffset).map(Location.line) ?? .missing
+            }
+            cache(result, in: text)
+            return result
+        }
+
+        func displacement(in cell: UIView, row: CGRect) -> CGFloat? {
+            if let text = resolvedView, case let .line(y) = cachedLocation(in: text),
+               ConversationTimelineViewport.isVisible(text, in: cell, row: row) {
+                return text.convert(CGPoint(x: 0, y: y), to: nil).y - screenY
+            }
+            // 换版或 cell 重建后只在原消息查找，有歧义就退回已有的消息坐标。
+            var found: (MessageTextView, CGFloat)?
+            for text in ConversationTimelineViewport.textViews(in: cell, row: row) {
+                switch locate(in: text) {
+                case .missing: continue
+                case .ambiguous: return nil
+                case let .line(y):
+                    guard found == nil else { return nil }
+                    found = (text, y)
+                }
+            }
+            guard let (text, y) = found else { return nil }
+            resolvedView = text
+            return text.convert(CGPoint(x: 0, y: y), to: nil).y - screenY
+        }
     }
 
     private weak var historyTransition: HistoryViewportTransition?
@@ -175,27 +293,29 @@ final class ConversationTimelineViewport {
         let readingY = area.minY + area.height / 3
         var closest = CGFloat.infinity
         var best: Paragraph?
+        var siblings: [MessageTextView] = []
         var visited = Set<ObjectIdentifier>()
         for candidate in candidates where candidate.frame.intersects(area) {
             guard let marker = views[candidate.id]?.value,
                   let cell = containingCell(of: marker),
                   visited.insert(ObjectIdentifier(cell)).inserted else { continue }
-            var pending = [cell]
-            while let view = pending.popLast() {
-                guard !view.isHidden, view.alpha > 0.01 else { continue }
-                guard let text = view as? MessageTextView else {
-                    pending.append(contentsOf: view.subviews)
-                    continue
-                }
+            let texts = Self.textViews(in: cell, row: candidate.frame)
+            for text in texts {
                 let frame = text.convert(text.bounds, to: nil)
                 let visible = frame.intersection(area)
-                guard !visible.isEmpty, frame.intersects(candidate.frame) else { continue }
+                guard !visible.isEmpty else { continue }
                 let distance = max(visible.minY - readingY, readingY - visible.maxY, 0)
                 guard distance < closest else { continue }
                 closest = distance
+                siblings = texts
                 best = Paragraph(messageID: candidate.id, view: text, revision: text.contentRevision, minY: frame.minY)
             }
             if closest == 0 { break }
+        }
+        if let text = best?.view {
+            let visible = text.convert(text.bounds, to: nil).intersection(area)
+            let point = CGPoint(x: visible.midX, y: min(max(visible.minY, readingY), visible.maxY))
+            best?.line = ReadingLine(in: text, near: point, siblings: siblings)
         }
         return best
     }
@@ -209,24 +329,46 @@ final class ConversationTimelineViewport {
         return nil
     }
 
+    private static func isVisible(_ text: MessageTextView, in cell: UIView, row: CGRect) -> Bool {
+        var node: UIView? = text
+        while let view = node, view !== cell {
+            guard !view.isHidden, view.alpha > 0.01 else { return false }
+            node = view.superview
+        }
+        return node === cell && !text.bounds.isEmpty && row.intersects(text.convert(text.bounds, to: nil))
+    }
+
+    private static func textViews(in cell: UIView, row: CGRect) -> [MessageTextView] {
+        var result: [MessageTextView] = []
+        var pending = [cell]
+        while let view = pending.popLast() {
+            guard !view.isHidden, view.alpha > 0.01 else { continue }
+            if let text = view as? MessageTextView {
+                if !text.bounds.isEmpty, row.intersects(text.convert(text.bounds, to: nil)) {
+                    result.append(text)
+                }
+            } else {
+                pending.append(contentsOf: view.subviews)
+            }
+        }
+        return result
+    }
+
+    private func displacement(of paragraph: Paragraph, in cell: UIView, row: CGRect) -> CGFloat? {
+        if let line = paragraph.line { return line.displacement(in: cell, row: row) }
+        guard let text = paragraph.view, text.contentRevision == paragraph.revision,
+              Self.isVisible(text, in: cell, row: row) else { return nil }
+        return text.convert(text.bounds, to: nil).minY - paragraph.minY
+    }
+
     func correctedOffset(for anchor: Anchor) -> CGFloat? {
         guard let metrics else { return nil }
-        if let paragraph = anchor.paragraph, let text = paragraph.view,
-           text.contentRevision == paragraph.revision, !text.isHidden, !text.bounds.isEmpty,
+        if let paragraph = anchor.paragraph,
            let marker = views[paragraph.messageID]?.value,
-           let cell = containingCell(of: marker), text.isDescendant(of: cell),
-           let row = currentFrame(for: paragraph.messageID) {
-            let frame = text.convert(text.bounds, to: nil)
-            if row.intersects(frame) {
-                compensatedRow = (paragraph.messageID, row.minY - (frame.minY - paragraph.minY))
-                return Self.preservedOffset(
-                    currentOffsetY: metrics.contentOffsetY,
-                    currentAnchorMinY: frame.minY,
-                    baselineAnchorMinY: paragraph.minY,
-                    minimumOffsetY: metrics.minimumOffsetY,
-                    maximumOffsetY: metrics.maximumOffsetY
-                )
-            }
+           let cell = containingCell(of: marker), let row = currentFrame(for: paragraph.messageID),
+           let delta = displacement(of: paragraph, in: cell, row: row) {
+            compensatedRow = (paragraph.messageID, row.minY - delta)
+            return min(metrics.maximumOffsetY, max(metrics.minimumOffsetY, metrics.contentOffsetY + delta))
         }
         let preferred = compensatedRow.flatMap { row in
             anchor.candidates.first { $0.id == row.id && currentFrame(for: row.id) != nil }
