@@ -117,11 +117,11 @@ p { text-wrap: pretty; }
   background: #101113; overflow: hidden; isolation: isolate; position: relative;
   box-shadow: 0 0 0 1px #ccc9ce, 0 0 0 2px #726e77, 0 2px 5px 2px #18172233, var(--shadow);
 }
-.phone { width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 16.2% / 7.7%; }
-.phone :is(img, video) { display: block; width: 94.8%; height: auto; margin: 2.6%; border-radius: 14% / 6.5%; }
-#preview::after { content: ""; position: absolute; background: #050505; width: 27%; aspect-ratio: 3.5; top: 2.5%; left: 36.5%; border-radius: 100px; }
-#preview { aspect-ratio: 390 / 820; }
-#preview img { width: 94.8%; height: 97.52%; object-fit: cover; }
+.phone { width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 17.48% / 8.46%; }
+.phone :is(img, video) { display: block; width: 91.61%; height: auto; margin: 4.2%; border-radius: 14% / 6.47%; }
+#preview::after { content: ""; position: absolute; background: #050505; width: 29.37%; aspect-ratio: 126 / 37; top: 3.27%; left: 35.31%; border-radius: 100px; }
+#preview { aspect-ratio: 425.7 / 879.7; }
+#preview img { width: 91.61%; height: 95.94%; object-fit: cover; }
 
 /* Four views of one task, with a readable caption on either side of the breakpoint. */
 .band { background: var(--panel); }
@@ -171,8 +171,8 @@ p { text-wrap: pretty; }
   background: radial-gradient(ellipse 67% 55% at 50% 72%, var(--aura), transparent),var(--panel);
 }
 .center .body { margin-inline: auto; text-wrap: balance; }
-.tablet { margin: clamp(34px,4vw,58px) auto 0; width: min(100%, 910px); border-radius: 4.5% / 6%; }
-.tablet img { width: 95.2%; height: auto; margin: 2.4%; border-radius: 2.2% / 2.9%; }
+.tablet { margin: clamp(34px,4vw,58px) auto 0; width: min(100%, 910px); border-radius: 6.49% / 9.57%; }
+.tablet img { width: 92.79%; height: auto; margin: 3.61%; border-radius: 5.26% / 8.06%; }
 .tablet-band figcaption { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; justify-content: center; }
 dialog { position: fixed; overflow: hidden; max-width: 96vw; max-height: 94dvh; border: none; padding: 0; background: var(--bg); color: var(--ink); border-radius: 18px; }
 dialog::backdrop { background: rgb(12 10 15 / 72%); }
