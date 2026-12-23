@@ -7,6 +7,14 @@ struct A2UIRevokedTurnEvent: Equatable {
     let turnID: TurnID
 }
 
+/// 服务端在当前连接上重新签发或首次签发 A2UI 授权的信号（不含任何密级 `artifactId`）。
+/// 即使 `A2UIArtifactDescriptor` 元数据未变，递增 `version` 也能唤醒曾因旧授权过期而停在 `.unauthorized` 的卡片。
+struct A2UIGrantRefreshEvent: Equatable {
+    let version: UInt64
+    let itemKeys: Set<A2UIArtifactItemKey>
+    let blockIDsByItemKey: [A2UIArtifactItemKey: Set<String>]
+}
+
 /// 绑定主机、会话、运行时、连接代次、凭据代次与 `a2ui_artifact_v1` 协商结果的隔离作用域。
 struct A2UIConversationScope: Equatable {
     let selection: SessionSelectionLease
@@ -116,6 +124,15 @@ extension SessionStore {
             if updated != a2uiDescriptorsByItem {
                 a2uiDescriptorsByItem = updated
             }
+            var blockIDsByItemKey: [A2UIArtifactItemKey: Set<String>] = [:]
+            for descriptor in descriptors {
+                blockIDsByItemKey[descriptor.itemKey, default: []].insert(descriptor.blockID)
+            }
+            lastA2UIGrantRefresh = A2UIGrantRefreshEvent(
+                version: (lastA2UIGrantRefresh?.version ?? 0) &+ 1,
+                itemKeys: Set(blockIDsByItemKey.keys),
+                blockIDsByItemKey: blockIDsByItemKey
+            )
 
         case .revokedTurn(let runtimeProvider, let sessionID, let turnID):
             let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
@@ -148,6 +165,9 @@ extension SessionStore {
             // 无论本机是否还缓存该 runtime 的描述符，连接清空都必须递增吊销版本，
             // 通知控制器立即取消在途读取并驱逐失效卡片。
             a2uiRevocationVersion &+= 1
+
+        case .clearedAll:
+            clearAllA2UIArtifacts()
         }
     }
 
@@ -156,6 +176,7 @@ extension SessionStore {
         a2uiDescriptorsByItem = [:]
         a2uiDescriptorOrderByRuntime = [:]
         lastRevokedA2UITurn = nil
+        lastA2UIGrantRefresh = nil
         if hadEntries {
             a2uiRevocationVersion &+= 1
         }

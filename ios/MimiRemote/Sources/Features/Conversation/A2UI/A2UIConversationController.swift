@@ -33,6 +33,7 @@ final class A2UIConversationController: ObservableObject {
     private var lruOrder: [A2UICardScope] = []
     private var manuallyCollapsedScopes: Set<A2UICardScope> = []
     private var autoOpenedScopesByMessageID: [String: Set<A2UICardScope>] = [:]
+    private var lastAutoRecoveredGrantVersionByScope: [A2UICardScope: UInt64] = [:]
     private var descriptorsByScope: [A2UICardScope: A2UIArtifactDescriptor] = [:]
     private var inFlightTasks: [A2UICardScope: (token: UUID, task: Task<Void, Never>)] = [:]
     private var pendingFetches: [QueuedFetch] = []
@@ -130,8 +131,47 @@ final class A2UIConversationController: ObservableObject {
             conversationScope: conversationScope,
             sessionStore: sessionStore,
             knownContentVersion: nil,
-            allowHistoryRefresh: !automatic
+            // 允许在 15m 授权过期/404 grantNotFound 时在当前连接做至多一次受控 `thread/items/list` 刷新；
+            // 401/403/413/429/file_not_found 仍严格 0 次历史重放。
+            allowHistoryRefresh: true
         )
+    }
+
+    /// 当 `thread/turns/list` 等通道在卡片进入 `.fetchFailed(.unauthorized)` 后送达新授权时，
+    /// 即使 `A2UIArtifactDescriptor` 元数据未变，也自动触发一次受控恢复（每代授权至多一次，绝不循环）。
+    func recoverUnauthorizedCards(
+        from refresh: A2UIGrantRefreshEvent,
+        in conversationScope: A2UIConversationScope,
+        sessionStore: SessionStore
+    ) {
+        guard currentScope == conversationScope,
+              conversationScope.isEligible else {
+            return
+        }
+        for (cardScope, state) in statesByScope {
+            guard state == .fetchFailed(.unauthorized),
+                  !manuallyCollapsedScopes.contains(cardScope),
+                  inFlightTasks[cardScope] == nil,
+                  !pendingFetches.contains(where: { $0.cardScope == cardScope }),
+                  lastAutoRecoveredGrantVersionByScope[cardScope] != refresh.version,
+                  let descriptor = descriptorsByScope[cardScope],
+                  let refreshedBlocks = refresh.blockIDsByItemKey[descriptor.itemKey],
+                  refreshedBlocks.contains(descriptor.blockID),
+                  sessionStore.canDisplayA2UI(scope: conversationScope, sessionID: descriptor.sessionID),
+                  sessionStore.isA2UIDescriptorAuthorized(descriptor) else {
+                continue
+            }
+            lastAutoRecoveredGrantVersionByScope[cardScope] = refresh.version
+            enqueueFetch(
+                descriptor: descriptor,
+                cardScope: cardScope,
+                conversationScope: conversationScope,
+                sessionStore: sessionStore,
+                knownContentVersion: nil,
+                // 新授权刚由本连接送达，直接复用新 artifactId 读取，不再触发额外 history RPC 以彻底杜绝循环。
+                allowHistoryRefresh: false
+            )
+        }
     }
 
     /// 手动刷新单张卡片：携带当前 `knownContentVersion` 支持服务端 `204 No Content` 零开销保留本地编辑，
@@ -170,6 +210,7 @@ final class A2UIConversationController: ObservableObject {
         cancelFetch(for: scope)
         manuallyCollapsedScopes.insert(scope)
         refreshErrorByScope.removeValue(forKey: scope)
+        lastAutoRecoveredGrantVersionByScope.removeValue(forKey: scope)
         statesByScope[scope] = .collapsed
         drainFetchQueue()
     }
@@ -211,6 +252,7 @@ final class A2UIConversationController: ObservableObject {
         refreshErrorByScope.removeValue(forKey: scope)
         descriptorsByScope.removeValue(forKey: scope)
         manuallyCollapsedScopes.remove(scope)
+        lastAutoRecoveredGrantVersionByScope.removeValue(forKey: scope)
         if var opened = autoOpenedScopesByMessageID[scope.messageID] {
             opened.remove(scope)
             if opened.isEmpty {
@@ -237,6 +279,7 @@ final class A2UIConversationController: ObservableObject {
         statesByScope.removeAll()
         manuallyCollapsedScopes.removeAll()
         autoOpenedScopesByMessageID.removeAll()
+        lastAutoRecoveredGrantVersionByScope.removeAll()
         descriptorsByScope.removeAll()
         currentScope = nextScope
     }
@@ -409,6 +452,7 @@ final class A2UIConversationController: ObservableObject {
         lruOrder.removeAll { $0 == scope }
         formStore.evict(scope: scope)
         refreshErrorByScope.removeValue(forKey: scope)
+        lastAutoRecoveredGrantVersionByScope.removeValue(forKey: scope)
         statesByScope[scope] = .collapsed
     }
 }

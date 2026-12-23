@@ -37,6 +37,7 @@ enum A2UIArtifactEvent: Equatable, Sendable {
     case granted(runtimeProvider: String, descriptors: [A2UIArtifactDescriptor])
     case revokedTurn(runtimeProvider: String, sessionID: SessionID, turnID: TurnID)
     case cleared(runtimeProvider: String)
+    case clearedAll
 }
 
 /// `POST /api/artifacts/read` 返回给上层控制器的结构化结果。
@@ -349,60 +350,126 @@ extension CodexAppServerSessionRuntime {
             throw A2UIArtifactFetchFailure.unavailable
         }
         let active = try await ensureConnection()
-        var access = await active.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)
+        var record = await active.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)
+        var usedHistoryRefresh = false
+        var triedArtifactIDs: Set<String> = []
 
-        for attempt in 0...1 {
+        for _ in 0..<3 {
             try checkConnectionLifetime()
             guard connection === active else { throw A2UIArtifactFetchFailure.unavailable }
-            if let current = access {
+
+            // 若缓存的授权已超过客户端 14 分钟软有效期且允许同连接刷新，先做一次受控刷新，避免先撞 404。
+            if let current = record,
+               current.isSoftExpired(now: a2uiClock()),
+               allowHistoryRefresh,
+               !usedHistoryRefresh {
+                usedHistoryRefresh = true
+                if let refreshed = try? await refreshA2UIAccessOnConnection(
+                    active,
+                    sessionID: sessionID,
+                    item: item,
+                    blockID: blockID,
+                    previousArtifactID: current.access.artifactID
+                ) {
+                    record = refreshed
+                }
+                try checkConnectionLifetime()
+                guard connection === active else { throw A2UIArtifactFetchFailure.unavailable }
+            }
+
+            if let current = record, !triedArtifactIDs.contains(current.access.artifactID) {
+                triedArtifactIDs.insert(current.access.artifactID)
                 let outcome = try await a2uiReader.read(
                     endpoint: endpoint,
                     token: token,
-                    access: current,
+                    access: current.access,
                     knownContentVersion: knownContentVersion
                 )
                 try checkConnectionLifetime()
-                guard connection === active,
-                      await active.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)?.binding == current.binding
-                else {
+                guard connection === active else {
                     throw A2UIArtifactFetchFailure.unauthorized
                 }
                 switch outcome {
                 case .loaded(let data, let version):
+                    guard await active.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)?.binding == current.access.binding else {
+                        throw A2UIArtifactFetchFailure.unauthorized
+                    }
                     return .loaded(data: data, contentVersion: version)
+
                 case .unchanged(let version):
+                    guard await active.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)?.binding == current.access.binding else {
+                        throw A2UIArtifactFetchFailure.unauthorized
+                    }
                     return .unchanged(contentVersion: version)
+
                 case .grantNotFound:
-                    break
+                    // CAS 驱逐：只删除已确认 404 的旧 artifactId，绝不误删期间并发写入的新 artifactId。
+                    _ = await active.evictA2UIAccess(
+                        sessionID: sessionID,
+                        item: item,
+                        blockID: blockID,
+                        matchingArtifactID: current.access.artifactID
+                    )
+                    if let latest = await active.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID),
+                       !triedArtifactIDs.contains(latest.access.artifactID) {
+                        // 并发 `thread/turns/list` 已在 404 在途期间送达新授权：零额外 RPC 直接重试。
+                        record = latest
+                        continue
+                    }
+                    record = nil
                 }
             }
 
             // 仅授权缺失或过期且调用方显式允许时，在当前同一条连接上做至多一次 `thread/items/list` 刷新。
-            guard allowHistoryRefresh, attempt == 0 else { break }
-            let config = try await ensureConfig()
-            guard connection === active,
-                  runtimeSupportsMethod("thread/items/list", in: config) else {
+            guard allowHistoryRefresh, !usedHistoryRefresh else { break }
+            usedHistoryRefresh = true
+            guard let refreshed = try await refreshA2UIAccessOnConnection(
+                active,
+                sessionID: sessionID,
+                item: item,
+                blockID: blockID,
+                previousArtifactID: nil
+            ), !triedArtifactIDs.contains(refreshed.access.artifactID) else {
                 break
             }
-            let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
-            let result = try await active.send(builder.threadItemsList(
-                threadID: sessionID,
-                turnID: item.turnID,
-                limit: 250,
-                sortDirection: "desc"
-            ))
-            guard connection === active,
-                  let page = result?.objectValue,
-                  try Self.validatedHistoryItemPage(page, turnID: item.turnID).items.contains(where: {
-                      $0["id"]?.stringValue == item.itemID && $0["type"]?.stringValue == "agentMessage"
-                  }) else {
-                break
-            }
-            let refreshed = await active.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)
-            guard let refreshed, refreshed != access else { break }
-            access = refreshed
+            record = refreshed
         }
 
         throw A2UIArtifactFetchFailure.unauthorized
+    }
+
+    private func refreshA2UIAccessOnConnection(
+        _ active: CodexAppServerConnection,
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        previousArtifactID: String?
+    ) async throws -> CodexHTMLCatalog.A2UIAccessRecord? {
+        let config = try await ensureConfig()
+        guard connection === active,
+              runtimeSupportsMethod("thread/items/list", in: config) else {
+            return nil
+        }
+        let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
+        let result = try await active.send(builder.threadItemsList(
+            threadID: sessionID,
+            turnID: item.turnID,
+            limit: 250,
+            sortDirection: "desc"
+        ))
+        guard connection === active,
+              let page = result?.objectValue,
+              try Self.validatedHistoryItemPage(page, turnID: item.turnID).items.contains(where: {
+                  $0["id"]?.stringValue == item.itemID && $0["type"]?.stringValue == "agentMessage"
+              }) else {
+            return nil
+        }
+        guard let refreshed = await active.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID) else {
+            return nil
+        }
+        if let previousArtifactID, refreshed.access.artifactID == previousArtifactID {
+            return nil
+        }
+        return refreshed
     }
 }

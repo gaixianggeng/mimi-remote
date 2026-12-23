@@ -1132,6 +1132,292 @@ final class A2UIIntegrationTests: XCTestCase {
         XCTAssertTrue(appStore.allowsA2UIArtifact)
         XCTAssertFalse(appStore.needsCapabilityRefreshAfterDisconnect)
     }
+
+    func testExpiredGrantAutoRecoversOnConcurrentRegrantAndSoftTTLWithoutLooping() async throws {
+        let oldArtifactID = "11111111111111111111111111111111"
+        let newArtifactID = "22222222222222222222222222222222"
+
+        // 1. CodexHTMLCatalog CAS 驱逐：不会误删期间并发写入的 newArtifactID。
+        let codexURL = URL(string: "wss://host.invalid/api/app-server/ws")!
+        var catalog = try XCTUnwrap(CodexHTMLCatalog(gateway: codexURL, allowsA2UI: true))
+        func makeFrame(artifactID: String) throws -> CodexInboundFrame {
+            let payload: [String: Any] = [
+                "method": "item/completed",
+                "params": [
+                    "threadId": "thread-cas",
+                    "turnId": "turn-1",
+                    "item": ["id": "item-1", "type": "agentMessage", "text": "See plans/options.a2ui.jsonl"]
+                ],
+                "mimiPresentation": ["blocks": [[
+                    "blockId": validBlockID,
+                    "artifactId": artifactID,
+                    "threadId": "thread-cas",
+                    "turnId": "turn-1",
+                    "itemId": "item-1",
+                    "anchor": 0,
+                    "kind": "a2ui",
+                    "relativePath": "plans/options.a2ui.jsonl"
+                ]]]
+            ]
+            return try JSONDecoder().decode(
+                CodexInboundFrame.self,
+                from: JSONSerialization.data(withJSONObject: payload)
+            )
+        }
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        _ = catalog.record(try makeFrame(artifactID: oldArtifactID), now: t0)
+        XCTAssertEqual(catalog.a2uiAccessRecord(sessionID: "thread-cas", item: validItem, blockID: validBlockID)?.access.artifactID, oldArtifactID)
+        XCTAssertTrue(try XCTUnwrap(catalog.a2uiAccessRecord(sessionID: "thread-cas", item: validItem, blockID: validBlockID)).isSoftExpired(now: t0.addingTimeInterval(15 * 60)))
+        XCTAssertFalse(try XCTUnwrap(catalog.a2uiAccessRecord(sessionID: "thread-cas", item: validItem, blockID: validBlockID)).isSoftExpired(now: t0.addingTimeInterval(10 * 60)))
+
+        _ = catalog.record(try makeFrame(artifactID: newArtifactID), now: t0.addingTimeInterval(60))
+        XCTAssertFalse(catalog.evictA2UIAccess(sessionID: "thread-cas", item: validItem, blockID: validBlockID, matchingArtifactID: oldArtifactID))
+        XCTAssertEqual(catalog.a2uiAccess(sessionID: "thread-cas", item: validItem, blockID: validBlockID)?.artifactID, newArtifactID)
+        XCTAssertTrue(catalog.evictA2UIAccess(sessionID: "thread-cas", item: validItem, blockID: validBlockID, matchingArtifactID: newArtifactID))
+        XCTAssertNil(catalog.a2uiAccess(sessionID: "thread-cas", item: validItem, blockID: validBlockID))
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [A2UIReaderTestProtocol.self]
+
+        // 2. 在途 404 期间并发到达 newArtifactID（如 session-entry `thread/turns/list`）：
+        // 即使 allowHistoryRefresh=false，CAS 驱逐不会删除 newArtifactID，并以 0 次额外 RPC 直接重试成功。
+        let concurrentTransport = A2UIScriptedTransport(
+            sessionID: "session-codex",
+            turnID: "turn-1",
+            itemID: "item-1",
+            blockID: validBlockID,
+            artifactID: oldArtifactID,
+            refreshArtifactID: newArtifactID,
+            grantOnConnect: true
+        )
+        let concurrentRuntime = Self.makeRuntime(
+            provider: "codex",
+            endpoint: "https://scripted-by-artifact.a2ui.invalid",
+            allowsA2UI: true,
+            transport: concurrentTransport,
+            configuration: config
+        )
+        let requestedIDsLock = NSLock()
+        var requestedIDs: [String] = []
+        A2UIReaderTestProtocol.setScriptedHandler { artifactID in
+            requestedIDsLock.withLock { requestedIDs.append(artifactID) }
+            if artifactID == oldArtifactID {
+                // 在 404 返回前模拟并发到达的新授权帧。
+                concurrentTransport.injectLiveGrant(artifactID: newArtifactID)
+                Thread.sleep(forTimeInterval: 0.05)
+                return 404
+            }
+            return artifactID == newArtifactID ? 200 : 404
+        }
+        defer { A2UIReaderTestProtocol.setScriptedHandler(nil) }
+
+        let concurrentResult = try await concurrentRuntime.readA2UIArtifact(
+            sessionID: "session-codex",
+            item: validItem,
+            blockID: validBlockID,
+            allowHistoryRefresh: false
+        )
+        if case .loaded(let data, _) = concurrentResult {
+            XCTAssertEqual(data, Data(A2UIP0Prompt.writableExampleJSONL.utf8))
+        } else {
+            XCTFail("Expected zero-RPC recovery using concurrently arrived artifactId_new")
+        }
+        XCTAssertEqual(concurrentTransport.historyRefreshCount, 0)
+        XCTAssertEqual(requestedIDsLock.withLock { requestedIDs }, [oldArtifactID, newArtifactID])
+        await concurrentRuntime.shutdownForHostSwitch()
+
+        // 3. 超过 14m 软有效期的缓存授权：开启 allowHistoryRefresh 时先做 1 次同连接刷新，
+        // 跳过必败的旧 404，首笔 HTTP 请求直接命中新 artifactId 返回 200。
+        let ttlTransport = A2UIScriptedTransport(
+            sessionID: "session-codex",
+            turnID: "turn-1",
+            itemID: "item-1",
+            blockID: validBlockID,
+            artifactID: oldArtifactID,
+            refreshArtifactID: newArtifactID,
+            grantOnConnect: true
+        )
+        let ttlRuntime = Self.makeRuntime(
+            provider: "codex",
+            endpoint: "https://scripted-by-artifact.a2ui.invalid",
+            allowsA2UI: true,
+            transport: ttlTransport,
+            configuration: config
+        )
+        _ = try await ttlRuntime.ensureConnection()
+        await ttlRuntime.setA2UIClockForTest { Date().addingTimeInterval(15 * 60) }
+        requestedIDsLock.withLock { requestedIDs.removeAll() }
+        A2UIReaderTestProtocol.setScriptedHandler { artifactID in
+            requestedIDsLock.withLock { requestedIDs.append(artifactID) }
+            return artifactID == newArtifactID ? 200 : 404
+        }
+
+        let ttlResult = try await ttlRuntime.readA2UIArtifact(
+            sessionID: "session-codex",
+            item: validItem,
+            blockID: validBlockID,
+            allowHistoryRefresh: true
+        )
+        if case .loaded(let data, _) = ttlResult {
+            XCTAssertEqual(data, Data(A2UIP0Prompt.writableExampleJSONL.utf8))
+        } else {
+            XCTFail("Expected proactive soft-TTL refresh to load without 404 flash")
+        }
+        XCTAssertEqual(ttlTransport.historyRefreshCount, 1)
+        XCTAssertEqual(requestedIDsLock.withLock { requestedIDs }, [newArtifactID])
+        await ttlRuntime.shutdownForHostSwitch()
+
+        // 4. 持续 404（真正已吊销/未授权）：至多做 1 次受控刷新后干净返回 .unauthorized，绝不循环。
+        let persistentTransport = A2UIScriptedTransport(
+            sessionID: "session-codex",
+            turnID: "turn-1",
+            itemID: "item-1",
+            blockID: validBlockID,
+            artifactID: oldArtifactID,
+            refreshArtifactID: newArtifactID,
+            grantOnConnect: true
+        )
+        let persistentRuntime = Self.makeRuntime(
+            provider: "codex",
+            endpoint: "https://scripted-by-artifact.a2ui.invalid",
+            allowsA2UI: true,
+            transport: persistentTransport,
+            configuration: config
+        )
+        requestedIDsLock.withLock { requestedIDs.removeAll() }
+        A2UIReaderTestProtocol.setScriptedHandler { artifactID in
+            requestedIDsLock.withLock { requestedIDs.append(artifactID) }
+            return 404
+        }
+
+        do {
+            _ = try await persistentRuntime.readA2UIArtifact(
+                sessionID: "session-codex",
+                item: validItem,
+                blockID: validBlockID,
+                allowHistoryRefresh: true
+            )
+            XCTFail("Expected .unauthorized on persistent 404")
+        } catch let failure as A2UIArtifactFetchFailure {
+            XCTAssertEqual(failure, .unauthorized)
+        }
+        XCTAssertEqual(persistentTransport.historyRefreshCount, 1)
+        XCTAssertEqual(requestedIDsLock.withLock { requestedIDs }, [oldArtifactID, newArtifactID])
+        await persistentRuntime.shutdownForHostSwitch()
+    }
+
+    @MainActor
+    func testFreshGrantEventRecoversUnauthorizedCardOnIdenticalDescriptorAndClearsOnBackground() async throws {
+        let mockClient = A2UIStubSessionAPIClient()
+        let (appStore, sessionStore, session) = Self.makeStores(
+            provider: "codex",
+            negotiated: true,
+            apiClient: mockClient
+        )
+        let payload = Data(A2UIP0Prompt.writableExampleJSONL.utf8)
+        let version = Self.sha256Hex(payload)
+
+        let dUnauthorized = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-1", itemID: "item-1")!,
+            blockID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            anchor: 0,
+            relativePath: "plans/expired.a2ui.jsonl"
+        )
+        let dMissingFile = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-1", itemID: "item-1")!,
+            blockID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            anchor: 1,
+            relativePath: "plans/missing.a2ui.jsonl"
+        )
+        sessionStore.applyA2UIArtifactEvent(
+            .granted(runtimeProvider: "codex", descriptors: [dUnauthorized, dMissingFile])
+        )
+        let firstGrantVersion = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh?.version)
+
+        let controller = A2UIConversationController()
+        let scope = sessionStore.a2uiConversationScope
+        let scopeUnauthorized = controller.cardScope(for: dUnauthorized, messageID: "m1", in: scope)
+        let scopeMissing = controller.cardScope(for: dMissingFile, messageID: "m1", in: scope)
+
+        mockClient.nextReadHandler = { _, _, blockID, _, _ in
+            if blockID == dUnauthorized.blockID {
+                throw A2UIArtifactFetchFailure.unauthorized
+            }
+            throw A2UIArtifactFetchFailure.fileNotFound
+        }
+        controller.open(dUnauthorized, messageID: "m1", in: scope, sessionStore: sessionStore, automatic: true)
+        controller.open(dMissingFile, messageID: "m1", in: scope, sessionStore: sessionStore, automatic: true)
+        try await Self.waitUntil {
+            controller.state(for: scopeUnauthorized, in: scope) == .fetchFailed(.unauthorized)
+                && controller.state(for: scopeMissing, in: scope) == .fetchFailed(.fileNotFound)
+        }
+
+        // 相同 A2UIArtifactDescriptor 元数据再次 .granted（模拟 thread/turns/list 送达 artifactId_new）：
+        // 即使 a2uiDescriptorsByItem 值相等，lastA2UIGrantRefresh 仍必须递增，自动恢复 .unauthorized 卡片
+        // 且绝不触碰 .fileNotFound 卡片，同时 allowHistoryRefresh 保持 false（零额外 RPC）。
+        let descriptorsBefore = sessionStore.a2uiDescriptorsByItem
+        sessionStore.applyA2UIArtifactEvent(
+            .granted(runtimeProvider: "codex", descriptors: [dUnauthorized, dMissingFile])
+        )
+        XCTAssertEqual(sessionStore.a2uiDescriptorsByItem, descriptorsBefore)
+        let secondGrant = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh)
+        XCTAssertEqual(secondGrant.version, firstGrantVersion + 1)
+
+        var recoveredBlocks: [(blockID: String, allowHistoryRefresh: Bool)] = []
+        mockClient.nextReadHandler = { _, _, blockID, _, allowRefresh in
+            recoveredBlocks.append((blockID, allowRefresh))
+            return .loaded(data: payload, contentVersion: version)
+        }
+        controller.recoverUnauthorizedCards(from: secondGrant, in: scope, sessionStore: sessionStore)
+        try await Self.waitUntil { controller.state(for: scopeUnauthorized, in: scope) == .ready }
+        XCTAssertEqual(recoveredBlocks.count, 1)
+        XCTAssertEqual(recoveredBlocks.first?.blockID, dUnauthorized.blockID)
+        XCTAssertEqual(recoveredBlocks.first?.allowHistoryRefresh, false)
+        XCTAssertEqual(controller.state(for: scopeMissing, in: scope), .fetchFailed(.fileNotFound))
+
+        // 持续未授权场景：同一 grant version 重复触发不会循环重试。
+        let dStillDenied = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-2", itemID: "item-2")!,
+            blockID: "cccccccccccccccccccccccccccccccc",
+            anchor: 0,
+            relativePath: "plans/denied.a2ui.jsonl"
+        )
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dStillDenied]))
+        let scopeDenied = controller.cardScope(for: dStillDenied, messageID: "m2", in: scope)
+        mockClient.nextReadHandler = { _, _, _, _, _ in throw A2UIArtifactFetchFailure.unauthorized }
+        controller.open(dStillDenied, messageID: "m2", in: scope, sessionStore: sessionStore, automatic: false)
+        try await Self.waitUntil { controller.state(for: scopeDenied, in: scope) == .fetchFailed(.unauthorized) }
+
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dStillDenied]))
+        let deniedGrant = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh)
+        let readsBeforeDeniedRecovery = mockClient.readA2UICount
+        controller.recoverUnauthorizedCards(from: deniedGrant, in: scope, sessionStore: sessionStore)
+        try await Self.waitUntil {
+            mockClient.readA2UICount == readsBeforeDeniedRecovery + 1
+                && controller.state(for: scopeDenied, in: scope) == .fetchFailed(.unauthorized)
+        }
+        controller.recoverUnauthorizedCards(from: deniedGrant, in: scope, sessionStore: sessionStore)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(mockClient.readA2UICount, readsBeforeDeniedRecovery + 1)
+
+        // Bug B 回归：退后台（suspendForBackground）与 activeRuntimeBundle 退役均立即清空旧描述符，
+        // 避免回前台或切路由后拿死 bundle 的描述符误发请求并首开报 .unauthorized。
+        XCTAssertFalse(sessionStore.a2uiDescriptorsByItem.isEmpty)
+        let revBeforeBackground = sessionStore.a2uiRevocationVersion
+        sessionStore.suspendForBackground()
+        XCTAssertTrue(sessionStore.a2uiDescriptorsByItem.isEmpty)
+        XCTAssertEqual(sessionStore.a2uiRevocationVersion, revBeforeBackground + 1)
+
+        // 验证 activeRuntimeBundle 置空（resetConnectionRoute / suspendCredentialsForBackground）也会立即清空。
+        _ = appStore.runtimeBundle(endpoint: "http://127.0.0.1:8787", token: "tok")
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dUnauthorized]))
+        XCTAssertFalse(sessionStore.a2uiDescriptorsByItem.isEmpty)
+        appStore.resetConnectionRoute()
+        XCTAssertTrue(sessionStore.a2uiDescriptorsByItem.isEmpty)
+    }
 }
 
 // MARK: - Test Support
@@ -1293,6 +1579,10 @@ private extension CodexAppServerSessionRuntime {
     func clearActiveTurnForA2UITest(sessionID: SessionID) {
         contextsBySessionID[sessionID]?.activeTurnID = nil
     }
+
+    func setA2UIClockForTest(_ clock: @escaping @Sendable () -> Date) {
+        a2uiClock = clock
+    }
 }
 
 private actor AsyncGate {
@@ -1367,6 +1657,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
     private let itemID: String
     private let blockID: String
     private let artifactID: String
+    private let refreshArtifactID: String
     private let grantOnConnect: Bool
     private let lock = NSLock()
     private var inbound: [String] = []
@@ -1383,6 +1674,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         itemID: String,
         blockID: String,
         artifactID: String,
+        refreshArtifactID: String? = nil,
         grantOnConnect: Bool
     ) {
         self.sessionID = sessionID
@@ -1390,7 +1682,32 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         self.itemID = itemID
         self.blockID = blockID
         self.artifactID = artifactID
+        self.refreshArtifactID = refreshArtifactID ?? artifactID
         self.grantOnConnect = grantOnConnect
+    }
+
+    func injectLiveGrant(artifactID: String) {
+        let live: [String: Any] = [
+            "method": "item/completed",
+            "params": [
+                "threadId": sessionID,
+                "turnId": turnID,
+                "item": ["id": itemID, "type": "agentMessage", "text": "See options.a2ui.jsonl"]
+            ],
+            "mimiPresentation": ["blocks": [[
+                "blockId": blockID,
+                "artifactId": artifactID,
+                "threadId": sessionID,
+                "turnId": turnID,
+                "itemId": itemID,
+                "anchor": 0,
+                "kind": "a2ui",
+                "relativePath": "plans/options.a2ui.jsonl"
+            ]]]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: live) {
+            enqueue(String(decoding: data, as: UTF8.self))
+        }
     }
 
     func connect(url: URL, token: String) async throws {}
@@ -1401,26 +1718,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         capturedCapabilitiesHeader = artifactCapabilities
         lock.unlock()
         if grantOnConnect {
-            let live: [String: Any] = [
-                "method": "item/completed",
-                "params": [
-                    "threadId": sessionID,
-                    "turnId": turnID,
-                    "item": ["id": itemID, "type": "agentMessage", "text": "See options.a2ui.jsonl"]
-                ],
-                "mimiPresentation": ["blocks": [[
-                    "blockId": blockID,
-                    "artifactId": artifactID,
-                    "threadId": sessionID,
-                    "turnId": turnID,
-                    "itemId": itemID,
-                    "anchor": 0,
-                    "kind": "a2ui",
-                    "relativePath": "plans/options.a2ui.jsonl"
-                ]]]
-            ]
-            let data = try JSONSerialization.data(withJSONObject: live)
-            enqueue(String(decoding: data, as: UTF8.self))
+            injectLiveGrant(artifactID: artifactID)
         }
     }
 
@@ -1448,7 +1746,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
                 ],
                 "mimiPresentation": ["blocks": [[
                     "blockId": blockID,
-                    "artifactId": artifactID,
+                    "artifactId": refreshArtifactID,
                     "threadId": sessionID,
                     "turnId": turnID,
                     "itemId": itemID,
@@ -1504,6 +1802,37 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
 }
 
 private final class A2UIReaderTestProtocol: URLProtocol {
+    private static let handlerLock = NSLock()
+    private static var scriptedHandler: ((String) -> Int)?
+
+    static func setScriptedHandler(_ handler: ((String) -> Int)?) {
+        handlerLock.withLock { scriptedHandler = handler }
+    }
+
+    private static func requestArtifactID(from request: URLRequest) -> String? {
+        let bodyData: Data?
+        if let body = request.httpBody {
+            bodyData = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&chunk, maxLength: chunk.count)
+                if read > 0 { buffer.append(chunk, count: read) } else { break }
+            }
+            bodyData = buffer
+        } else {
+            bodyData = nil
+        }
+        guard let bodyData,
+              let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] else {
+            return nil
+        }
+        return json["artifactId"] as? String
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -1529,6 +1858,14 @@ private final class A2UIReaderTestProtocol: URLProtocol {
         var body = payload
 
         switch url.host {
+        case "scripted-by-artifact.a2ui.invalid":
+            let artifactID = Self.requestArtifactID(from: request) ?? ""
+            let scriptedStatus = Self.handlerLock.withLock { Self.scriptedHandler }?(artifactID) ?? 404
+            status = scriptedStatus
+            if status != 200 {
+                body = Data()
+                headers = [:]
+            }
         case "ok.a2ui.invalid":
             break
         case "unchanged.a2ui.invalid":

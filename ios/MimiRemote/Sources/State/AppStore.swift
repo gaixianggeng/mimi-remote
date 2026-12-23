@@ -74,6 +74,7 @@ final class AppStore: ObservableObject {
                 needsCapabilityRefreshAfterDisconnect = false
                 inFlightCapabilityRefreshTask?.cancel()
                 inFlightCapabilityRefreshTask = nil
+                if oldValue != nil { a2uiArtifactObserver?(.clearedAll) }
             }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
                 installMemberIndexObserver(on: activeRuntimeBundle)

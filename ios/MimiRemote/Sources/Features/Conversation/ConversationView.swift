@@ -226,6 +226,15 @@ struct ConversationView: View {
             .onChange(of: sessionStore.a2uiRevocationVersion) { _, _ in
                 a2uiController.pruneUnauthorized(using: sessionStore)
             }
+            .onChange(of: sessionStore.lastA2UIGrantRefresh) { _, refresh in
+                if let refresh {
+                    a2uiController.recoverUnauthorizedCards(
+                        from: refresh,
+                        in: sessionStore.a2uiConversationScope,
+                        sessionStore: sessionStore
+                    )
+                }
+            }
             .onChange(of: sessionStore.lastRevokedA2UITurn) { _, event in
                 if let event {
                     a2uiController.revokeTurn(sessionID: event.sessionID, turnID: event.turnID)

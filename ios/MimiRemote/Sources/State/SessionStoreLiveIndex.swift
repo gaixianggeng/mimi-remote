@@ -154,10 +154,11 @@ extension AppStore {
         }
     }
 
-    /// 仅转发当前活跃 bundle 的 A2UI 授权与吊销事件，拦截退役或已切换主机的旧连接回调。
+    /// 仅转发当前活跃 bundle 的 A2UI 授权与吊销事件，按 FIFO 串行主队列保序投递，
+    /// 避免旧连接迟到的 `.granted` 越过 `.cleared` 污染新连接状态。
     func installA2UIArtifactObserver(on bundle: AppServerRuntimeBundle) {
         bundle.setA2UIArtifactObserver { [weak self, weak bundle] event in
-            Task { @MainActor in
+            DispatchQueue.main.async { [weak self, weak bundle] in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
                 self.a2uiArtifactObserver?(event)
             }

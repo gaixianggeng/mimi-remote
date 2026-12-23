@@ -277,6 +277,7 @@ actor CodexAppServerSessionRuntime {
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
+    var a2uiClock: @Sendable () -> Date = Date.init
     var pendingA2UICapabilityRecycle = false
     var beforeConnectCapabilitySync: (@Sendable () async -> Void)?
     var unexpectedDisconnectObserver: (@Sendable () -> Void)?

@@ -162,6 +162,18 @@ struct CodexInboundFrame: Decodable {
 }
 
 struct CodexHTMLCatalog {
+    /// 服务端 `htmlGrantTTL` 为 15 分钟；客户端提前 1 分钟视为临期，避免先打一发必然 404 的请求。
+    static let a2uiSoftFreshnessInterval: TimeInterval = 14 * 60
+
+    struct A2UIAccessRecord: Equatable, Sendable {
+        let access: CodexHTMLAccess
+        let grantedAt: Date
+
+        func isSoftExpired(now: Date = Date()) -> Bool {
+            now.timeIntervalSince(grantedAt) >= CodexHTMLCatalog.a2uiSoftFreshnessInterval
+        }
+    }
+
     private struct Key: Hashable {
         let sessionID: SessionID
         let item: HTMLArtifact.Item
@@ -171,6 +183,7 @@ struct CodexHTMLCatalog {
     private struct A2UIEntry {
         let artifactID: String
         let descriptor: A2UIArtifactDescriptor
+        let grantedAt: Date
     }
 
     let binding: String
@@ -215,7 +228,7 @@ struct CodexHTMLCatalog {
     }
 
     @discardableResult
-    mutating func record(_ frame: CodexInboundFrame, method: String? = nil) -> [A2UIArtifactDescriptor] {
+    mutating func record(_ frame: CodexInboundFrame, method: String? = nil, now: Date = Date()) -> [A2UIArtifactDescriptor] {
         var grantedA2UI: [A2UIArtifactDescriptor] = []
         for block in frame.blocks {
             guard (0..<12).contains(block.anchor),
@@ -247,7 +260,7 @@ struct CodexHTMLCatalog {
                     relativePath: relativePath
                 )
                 a2uiEntries.removeAll { $0.0 == key }
-                a2uiEntries.append((key, A2UIEntry(artifactID: block.artifactId, descriptor: descriptor)))
+                a2uiEntries.append((key, A2UIEntry(artifactID: block.artifactId, descriptor: descriptor, grantedAt: now)))
                 if a2uiEntries.count > 256 { a2uiEntries.removeFirst() }
                 grantedA2UI.append(descriptor)
 
@@ -265,10 +278,31 @@ struct CodexHTMLCatalog {
     }
 
     func a2uiAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)?.access
+    }
+
+    func a2uiAccessRecord(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> A2UIAccessRecord? {
         guard allowsA2UI else { return nil }
         let key = Key(sessionID: sessionID, item: item, blockID: blockID)
         guard let entry = a2uiEntries.last(where: { $0.0 == key })?.1 else { return nil }
-        return CodexHTMLAccess(binding: binding, artifactID: entry.artifactID)
+        return A2UIAccessRecord(
+            access: CodexHTMLAccess(binding: binding, artifactID: entry.artifactID),
+            grantedAt: entry.grantedAt
+        )
+    }
+
+    /// CAS 驱逐：仅当目录里仍是已确认失效的旧 `artifactID` 时才删除，绝不误删期间并发到达的新授权。
+    @discardableResult
+    mutating func evictA2UIAccess(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        matchingArtifactID artifactID: String
+    ) -> Bool {
+        let key = Key(sessionID: sessionID, item: item, blockID: blockID)
+        let before = a2uiEntries.count
+        a2uiEntries.removeAll { $0.0 == key && $0.1.artifactID == artifactID }
+        return a2uiEntries.count != before
     }
 
     @discardableResult

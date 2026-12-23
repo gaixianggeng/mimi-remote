@@ -1747,6 +1747,7 @@ extension SessionStore {
         cancelAllTurnCompletionReconciliations()
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
+        clearAllA2UIArtifacts()
         isAppInBackground = true
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()

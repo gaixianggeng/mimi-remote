@@ -488,6 +488,26 @@ actor CodexAppServerConnection {
         return htmlCatalog?.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)
     }
 
+    func a2uiAccessRecord(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLCatalog.A2UIAccessRecord? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    @discardableResult
+    func evictA2UIAccess(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        matchingArtifactID artifactID: String
+    ) -> Bool {
+        htmlCatalog?.evictA2UIAccess(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            matchingArtifactID: artifactID
+        ) ?? false
+    }
+
     func setA2UIEventHandler(_ handler: (@Sendable (A2UIArtifactEvent) -> Void)?) {
         a2uiEventHandler = handler
     }
