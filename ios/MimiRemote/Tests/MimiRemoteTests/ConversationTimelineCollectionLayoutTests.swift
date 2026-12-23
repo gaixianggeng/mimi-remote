@@ -249,4 +249,68 @@ extension ConversationScrollStabilityTests {
         let corrected = try XCTUnwrap(viewport.correctedOffset(for: anchor))
         XCTAssertGreaterThan(corrected, 40, "前插正文后应按原阅读句给出正向位移补偿")
     }
+
+    func testBottomContentInsetDropsKeyboardAreaAlreadyRemovedFromViewFrame() {
+        let window = CGRect(x: 0, y: 0, width: 402, height: 874)
+
+        // 键盘 308pt + 输入区 114pt：键盘避让已把时间线视图压到 y=566，应只保留输入区的 114pt。
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 422,
+                viewFrameInWindow: CGRect(x: 0, y: 0, width: 402, height: 566),
+                windowBounds: window
+            ),
+            114,
+            accuracy: 0.1
+        )
+        // 键盘收起时视图铺到窗口底边，输入区/底边安全区完整保留。
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 148,
+                viewFrameInWindow: window,
+                windowBounds: window
+            ),
+            148,
+            accuracy: 0.1
+        )
+        // 主动 ignoresSafeArea(.keyboard) 的路径中视图延伸进键盘区域，不能再扣除键盘高度。
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 422,
+                viewFrameInWindow: window,
+                windowBounds: window
+            ),
+            422,
+            accuracy: 0.1
+        )
+        // 视图底边高于窗口底边的距离超过请求的 inset 时不会得到负值。
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 114,
+                viewFrameInWindow: CGRect(x: 0, y: 0, width: 402, height: 566),
+                windowBounds: window
+            ),
+            0,
+            accuracy: 0.1
+        )
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 0,
+                viewFrameInWindow: CGRect(x: 0, y: 0, width: 402, height: 400),
+                windowBounds: window
+            ),
+            0,
+            accuracy: 0.1
+        )
+        // 视图超出窗口底边（如 overscroll 外延）时不能放大原有 inset。
+        XCTAssertEqual(
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: 148,
+                viewFrameInWindow: CGRect(x: 0, y: 0, width: 402, height: 900),
+                windowBounds: window
+            ),
+            148,
+            accuracy: 0.1
+        )
+    }
 }
