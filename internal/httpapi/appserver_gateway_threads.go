@@ -443,6 +443,13 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 			if claim.hasPendingHistory {
 				pending := claim.pendingHistory
 				if len(frame.Error) == 0 && len(frame.Result) > 0 {
+					if upstreamHistoryPageHasManifest(pending.method, frame.Result) {
+						p.forgetPending(frame.ID)
+						return upstreamFrameDecision{
+							policyErr:     &appServerGatewayPolicyError{id: frame.ID, message: "上游历史页包含保留字段", target: "client"},
+							targetSinkGen: pending.artifactSinkGen,
+						}
+					}
 					if redacted, changed := p.router.redactInlineHistoryImagesInGatewayResponse(payload); changed {
 						payload = redacted
 					}
@@ -460,6 +467,11 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 					}
 				}
 				blocked := !pending.redactOnly && len(frame.Error) == 0 && len(frame.Result) > 0 && appServerGatewayHistoryResponseCapBytes > 0 && len(payload) > appServerGatewayHistoryResponseCapBytes
+				if blocked && pending.limit == 1 {
+					if decision, handled := p.chunkSingleHistoryPage(payload, frame, claim); handled {
+						return decision
+					}
+				}
 				p.recordHistoryResponseMetrics(pending.method, len(payload), blocked)
 				if !pending.redactOnly {
 					if blocked {

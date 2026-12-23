@@ -551,13 +551,15 @@ extension SessionStore {
         }
         do {
             let client = try clientFactory()
-            let page = try await client.messagesPage(
-                sessionID: session.id,
-                before: cursor,
-                limit: historyLoadedQualityBySessionID[session.id] == .summary ? economyHistoryPageLimit : fullHistoryPageLimit,
-                loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full
+            let mode: HistoryMessagesPage.LoadMode = historyLoadedQualityBySessionID[session.id] == .summary
+                && historyItemFailures[session.id] == nil ? .economy : .full
+            let page = try await readHistoryWindow(
+                client: client, sessionID: session.id, before: cursor,
+                limit: mode == .full ? fullHistoryPageLimit : economyHistoryPageLimit,
+                mode: mode, isCurrent: isCurrentContext
             )
             guard !Task.isCancelled, isCurrentContext() else { return }
+            earlierHistoryFailures.remove(sessionID)
             ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
             conversationStore.setHistory(
                 page.messages,
@@ -601,6 +603,9 @@ extension SessionStore {
                 // 无效分页响应无法安全重试。保留已加载内容，但关闭入口，避免同一 cursor
                 // 被用户或自动流程反复请求。
                 closeHistoryPagination(sessionID: session.id)
+            } else if historyPolicyFailure(from: error) != nil || HistoryReadRetry.delay(error, attempt: 0) != nil {
+                earlierHistoryFailures.insert(sessionID)
+                return
             }
             setErrorMessage(for: error, sessionID: session.id)
         }

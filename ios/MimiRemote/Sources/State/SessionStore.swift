@@ -632,6 +632,10 @@ final class SessionStore: ObservableObject {
     var sessionSearchGeneration = 0
     var sessionSearchLoadingCursor: String?
     var remoteSessionSearchSnippetByID: [SessionID: String] = [:]
+    var historyGapBoundaries: [SessionID: Set<String>] = [:]
+    var historyFirstPageMarkers: [SessionID: Set<String>] = [:]
+    @Published var historyItemFailures: [SessionID: [TurnID: HistoryItemFailure]] = [:]
+    @Published var earlierHistoryFailures: Set<SessionID> = []
     var historyPreviousCursorBySessionID: [SessionID: String] = [:]
     var historyHasMoreBeforeBySessionID: [SessionID: Bool] = [:]
     var historySeenPreviousCursorsBySessionID: [SessionID: Set<String>] = [:]

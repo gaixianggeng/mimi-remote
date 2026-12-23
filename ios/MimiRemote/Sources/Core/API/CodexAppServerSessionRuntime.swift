@@ -1519,7 +1519,7 @@ actor CodexAppServerSessionRuntime {
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
         let result: CodexAppServerJSONValue?
         do {
-            result = try await sendRecoveringFromStaleInitialization(
+            result = try await sendHistoryPage(
                 builder.threadTurnsList(
                     threadID: sessionID,
                     cursor: cursor,
@@ -1700,7 +1700,7 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable("thread/items/list")
         }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
-        let result = try await sendRecoveringFromStaleInitialization(
+        let result = try await sendHistoryPage(
             builder.threadItemsList(
                 threadID: sessionID,
                 turnID: continuation.turnID,

@@ -1,0 +1,366 @@
+import CryptoKit
+import XCTest
+@testable import MimiRemote
+
+@MainActor
+final class ConversationHistoryContinuityTests: XCTestCase {
+    func testHistoryChunkRoundTripAndRejectionOfPartialPages() async throws {
+        let size = 512 * 1024
+        let prefix = #"{"data":" "#
+        let bytes = Data((prefix + String(repeating: "x", count: size - prefix.utf8.count - 1)
+            + "中文" + #"","nextCursor":"older"}"#).utf8)
+        let ids = [String(repeating: "a", count: 22), String(repeating: "b", count: 22)]
+        let expectedHash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let manifest: CodexAppServerJSONValue = .object([
+            "ids": .array(ids.map(CodexAppServerJSONValue.string)),
+            "byteCount": .int(Int64(bytes.count)), "sha256": .string(expectedHash)
+        ])
+        func chunk(_ id: String, invalid: Bool = false) -> FileReadResponse {
+            var data = id == ids[0] ? bytes.prefix(size) : bytes.suffix(bytes.count - size)
+            if invalid { data[data.startIndex] ^= 1 }
+            return FileReadResponse(path: "agentd-history-output://" + id, name: "part",
+                                    contentType: "application/octet-stream", size: Int64(data.count),
+                                    contentBase64: data.base64EncodedString())
+        }
+        let result = try await CodexAppServerSessionRuntime.readHistoryChunks(manifest) { chunk($0) }
+        XCTAssertEqual(result.objectValue?["nextCursor"]?.stringValue, "older")
+        XCTAssertEqual(result.objectValue?["data"]?.stringValue?.hasSuffix("中文"), true)
+        for corrupt in [false, true] {
+            do {
+                _ = try await CodexAppServerSessionRuntime.readHistoryChunks(manifest) { id in
+                    if id == ids[1] && !corrupt { throw URLError(.networkConnectionLost) }
+                    return chunk(id, invalid: id == ids[1])
+                }
+                XCTFail("缺块或内容不匹配不能发布半页")
+            } catch AgentAPIError.invalidResponse {
+                XCTAssertTrue(corrupt)
+            } catch is URLError {
+                XCTAssertFalse(corrupt)
+            }
+        }
+    }
+
+    func testSummaryPagesShrinkAtSameCursorWithoutChangingLoadMode() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        for cursor in [nil, "earlier"] as [String?] {
+            let start = history.client.requestedMessageLimits.count
+            let task = Task { @MainActor in
+                if cursor == nil {
+                    let didLoad = await history.store.loadHistory(for: history.session, force: true)
+                    XCTAssertTrue(didLoad)
+                } else {
+                    await history.store.loadEarlierHistoryForSelectedSession()
+                }
+            }
+            defer { task.cancel() }
+            for (offset, limit) in [20, 5, 2, 1].enumerated() {
+                let index = start + offset
+                try await history.waitUntil("按原游标缩页") { history.client.requestedMessageLimits.count > index }
+                XCTAssertEqual(history.client.requestedMessageLimits[index], limit)
+                XCTAssertEqual(history.client.requestedMessageCursors[index], cursor)
+                XCTAssertEqual(history.client.requestedMessageLoadModes[index], .full)
+                XCTAssertNil(history.store.selectedHistorySavingsNotice)
+                if limit > 1 {
+                    history.client.failHistoryRequest(at: index, with: historyPolicyError(
+                        reason: "history_response_too_large", responseBytes: 6 << 20, maxResponseBytes: 5 << 20,
+                        itemsView: "summary"
+                    ))
+                } else {
+                    history.client.resolveHistoryRequest(at: index, with: HistoryMessagesPage(
+                        messages: history.rows(cursor == nil ? 2 : 1),
+                        previousCursor: cursor == nil ? "earlier" : nil, hasMoreBefore: cursor == nil
+                    ))
+                }
+            }
+            await task.value
+        }
+        history.assertTimeline(1...2)
+        XCTAssertFalse(history.canLoadEarlier)
+    }
+
+    func testRetryRestoresOnlyTheFailedTurnAndKeepsOtherGapsVisible() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        let sessionID = history.session.id
+        let items = (1...2).map { number in
+            HistoryTurnItemsContinuation(
+                turnID: "t\(number)", turn: ["id": .string("t\(number)"), "status": .string("completed")],
+                turnIndex: number - 1, itemOffset: 0, cursor: nil, pageLimit: 50, threadIsActive: false,
+                isLatestTurn: number == 2, hasVisibleUserMessageBefore: false
+            )
+        }
+        let page = HistoryMessagesPage(messages: (1...2).flatMap { history.rows($0) }, itemContinuations: items)
+        history.store.applyHistoryFirstPage(page, sessionID: sessionID)
+        history.store.updateHistoryPageState(
+            sessionID: sessionID, page: page, preserveExistingCursorOnEmptyPage: false
+        )
+        try await history.waitForItem(at: 0, turn: 2, cursor: nil)
+        // 最新轮的第一段只缓存在本机，直到最后一段到齐才能替代摘要。
+        let follow = items[1].continuing(cursor: "tail", loadedItemCount: 2, hasVisibleUserMessage: true)
+        let rows = history.rows(2, includeDetail: true)
+        history.client.resolveHistoryItemRequest(at: 0, with: HistoryTurnItemsPage(
+            messages: Array(rows.prefix(2)), itemIDs: ["q2", "tool2"], continuation: follow
+        ))
+        try await history.waitForItem(at: 1, turn: 1, cursor: nil)
+        history.client.resolveHistoryItemRequest(at: 1, result: .failure(AgentAPIError.invalidResponse))
+        try await history.waitForItem(at: 2, turn: 2, cursor: "tail")
+        history.client.resolveHistoryItemRequest(at: 2, result: .failure(CancellationError()))
+        try await history.waitUntil("缺页分别保留") { history.itemsFinished }
+        history.assertTimeline(1...2)
+        XCTAssertEqual(history.store.historyItemFailures[sessionID]?.count, 2)
+        history.store.retryHistoryItem(sessionID: sessionID, turnID: "t2")
+        try await history.waitForItem(at: 3, turn: 2, cursor: "tail")
+        history.client.resolveHistoryItemRequest(at: 3, with: HistoryTurnItemsPage(
+            messages: Array(rows.suffix(1)), itemIDs: ["a2"], continuation: nil
+        ))
+        try await history.waitUntil("重试后第一段也必须发布") { history.itemsFinished }
+        history.assertTimeline(1...2, detail: 2)
+        XCTAssertEqual(history.store.historyLoadedQualityBySessionID[sessionID], .summary)
+        XCTAssertEqual(history.store.historyItemFailures[sessionID]?.count, 1)
+        history.store.retryHistoryItem(sessionID: sessionID, turnID: "t1")
+        try await history.waitForItem(at: 4, turn: 1, cursor: nil)
+        history.client.resolveHistoryItemRequest(at: 4, with: HistoryTurnItemsPage(
+            messages: history.rows(1), itemIDs: ["q1", "a1"], continuation: nil
+        ))
+        try await history.waitUntil("两轮补齐后才是完整首屏") { history.itemsFinished }
+        history.assertTimeline(1...2, detail: 2)
+        XCTAssertNil(history.store.historyItemFailures[sessionID])
+        XCTAssertEqual(history.store.historyLoadedQualityBySessionID[sessionID], .full)
+        XCTAssertTrue(history.client.requestedMessageCursors.isEmpty)
+    }
+
+    func testOverlappingPagesKeepOlderDetailDuringFirstPageRefresh() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(31...40, next: "31")
+        try await history.read(22...31, before: "31", next: "22")
+        try await history.read(13...22, before: "22", next: "13")
+        try await history.read(4...13, before: "13", next: "4", detail: 8)
+        try await history.waitForItem(at: 0, turn: 8, cursor: nil)
+        try await history.read(1...4, before: "4")
+        history.assertTimeline(1...40)
+        let originalIDs = history.messages.map(\.id)
+
+        // 首屏向前滑动，仍与前一次首屏重叠。第 8 轮的详情请求尚未返回。
+        try await history.read(35...44, next: "35")
+        XCTAssertFalse(history.canLoadEarlier)
+        let detail = HistoryTurnItemsPage(
+            messages: history.rows(8, includeDetail: true),
+            itemIDs: ["q8", "tool8", "a8"],
+            continuation: nil
+        )
+        // 允许继续接收原请求，或换代后重发。旧请求即使迟到也只能合并一次。
+        history.client.resolveHistoryItemRequest(at: 0, with: detail)
+        try await history.waitUntil("等待早期轮次的详情完成或重新发起") {
+            history.client.requestedItemContinuations.count > 1 || history.itemsFinished
+        }
+        if history.client.requestedItemContinuations.count > 1 {
+            try await history.waitForItem(at: 1, turn: 8, cursor: nil)
+            history.client.resolveHistoryItemRequest(at: 1, with: detail)
+        }
+        try await history.waitUntil("刷新后旧页仍应补齐") { history.itemsFinished }
+        history.assertTimeline(1...44, detail: 8)
+        let retained = history.messages.filter { $0.itemID != "tool8" }.prefix(originalIDs.count)
+        XCTAssertEqual(retained.map(\.id), originalIDs)
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "31", "22", "13", "4", nil])
+        XCTAssertNil(history.store.selectedHistorySavingsNotice)
+    }
+
+    func testReconnectAfterMoreThanOneNewPageReopensExhaustedHistory() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(3...12, next: "3")
+        try await history.read(1...3, before: "3")
+        XCTAssertFalse(history.canLoadEarlier)
+        history.assertTimeline(1...12)
+        let originalIDs = history.messages.map(\.id)
+
+        // App Server 不设置原生 Harness 的 resetsPaginationContext。恢复首屏与旧窗口没有交集。
+        try await history.read(28...37, next: "28", recovering: true)
+        XCTAssertEqual(Array(history.messages.prefix(originalIDs.count)).map(\.id), originalIDs)
+        XCTAssertTrue(history.canLoadEarlier)
+        // 这两页位于现有正文中间，无需用户滚回旧会话的最上方再发起分页。
+        for (index, range) in [(3, 19...28), (4, 10...19)] {
+            try await history.waitUntil("自动补回断线期间缺失的中间页") {
+                history.client.requestedMessageCursors.count > index
+            }
+            XCTAssertEqual(history.client.requestedMessageCursors[index], String(range.upperBound))
+            history.client.resolveHistoryRequest(at: index, with: HistoryMessagesPage(
+                messages: range.flatMap { history.rows($0) },
+                previousCursor: String(range.lowerBound), hasMoreBefore: true
+            ))
+        }
+        try await history.waitUntil("交集页已提交") { !history.store.isLoadingEarlierHistory(sessionID: history.session.id) }
+        // 实现可在交集处接回已耗尽的旧窗口，也可继续沿新游标读到底。
+        if history.canLoadEarlier {
+            try await history.read(1...10, before: "10")
+        }
+        history.assertTimeline(1...37)
+        XCTAssertEqual(history.messages.prefix(originalIDs.count).map(\.id), originalIDs)
+        XCTAssertFalse(history.canLoadEarlier)
+        XCTAssertNil(history.store.selectedHistorySavingsNotice)
+    }
+
+    func testEarlierTurnPageRetriesTemporaryDisconnectAtOriginalCursor() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(11...20, next: "older")
+        try await history.read(1...10, before: "older", disconnectOnce: true)
+        history.assertTimeline(1...20)
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "older", "older"])
+        XCTAssertEqual(history.client.requestedMessageLoadModes, [.full, .full, .full])
+        XCTAssertFalse(history.canLoadEarlier)
+        XCTAssertNil(history.store.selectedHistorySavingsNotice)
+        XCTAssertNil(history.store.errorMessage)
+    }
+
+    func testEarlierItemPageRetriesTemporaryDisconnectWithoutReloadingTurns() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(11...20, next: "older")
+        try await history.read(1...10, before: "older", detail: 8)
+        try await history.waitForItem(at: 0, turn: 8, cursor: nil)
+        let first = try XCTUnwrap(history.client.requestedItemContinuations.first)
+        let second = first.continuing(cursor: "rest", loadedItemCount: 1, hasVisibleUserMessage: true)
+        let rows = history.rows(8, includeDetail: true)
+        history.client.resolveHistoryItemRequest(at: 0, with: HistoryTurnItemsPage(
+            messages: Array(rows.prefix(1)), itemIDs: ["q8"], continuation: second
+        ))
+        try await history.waitForItem(at: 1, turn: 8, cursor: "rest")
+        history.client.resolveHistoryItemRequest(at: 1, result: .failure(URLError(.networkConnectionLost)))
+        try await history.waitForItem(at: 2, turn: 8, cursor: "rest")
+        XCTAssertEqual(history.client.requestedItemContinuations.last, second)
+        XCTAssertNil(history.store.selectedHistorySavingsNotice)
+        history.client.resolveHistoryItemRequest(at: 2, with: HistoryTurnItemsPage(
+            messages: Array(rows.dropFirst()), itemIDs: ["tool8", "a8"], continuation: nil
+        ))
+        try await history.waitUntil("旧轮次的详情重试后应完整提交") { history.itemsFinished }
+        history.assertTimeline(1...20, detail: 8)
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "older"])
+        XCTAssertEqual(history.client.requestedItemContinuations.map(\.cursor), [nil, "rest", "rest"])
+        XCTAssertEqual(history.store.historyLoadedQualityBySessionID[history.session.id], .full)
+        XCTAssertNil(history.store.selectedHistorySavingsNotice)
+        XCTAssertNil(history.store.errorMessage)
+    }
+}
+
+@MainActor
+private final class HistoryFixture {
+    let session: AgentSession
+    let client: OrderedHistoryPageClient
+    let store: SessionStore
+
+    init(appStore: AppStore) {
+        let project = makeProject(id: "history-pages")
+        let session = makeSession(
+            id: "long-history", projectID: project.id, title: "历史连续性",
+            status: "history", source: "codex"
+        )
+        let client = OrderedHistoryPageClient(projects: [project], page: SessionsPage(sessions: [session]))
+        self.session = session
+        self.client = client
+        store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+    }
+
+    var messages: [ConversationMessage] { store.conversationStore.messages(for: session.id) }
+    var canLoadEarlier: Bool { store.canLoadEarlierHistory(sessionID: session.id) }
+    var itemsFinished: Bool { store.historyItemEnrichmentBySessionID[session.id] == nil }
+
+    func rows(_ number: Int, includeDetail: Bool = false) -> [CodexHistoryMessage] {
+        func row(_ key: String, _ role: String, _ offset: Int) -> CodexHistoryMessage {
+            let item = "\(key)\(number)"
+            return CodexHistoryMessage(
+                id: "appserver:t\(number):\(item)", role: role,
+                kind: key == "tool" ? .commandSummary : .message, content: item,
+                createdAt: Date(timeIntervalSince1970: Double(number * 10 + offset)),
+                turnID: "t\(number)", itemID: item, timelineOrdinal: includeDetail ? Int64(offset) : nil,
+                turnLifecycle: .completed
+            )
+        }
+        let question = row("q", "user", 0)
+        let answer = row("a", "assistant", 2)
+        return includeDetail ? [question, row("tool", "system", 1), answer] : [question, answer]
+    }
+
+    func read(
+        _ turns: ClosedRange<Int>,
+        before cursor: String? = nil,
+        next: String? = nil,
+        detail: Int? = nil,
+        recovering: Bool = false,
+        disconnectOnce: Bool = false
+    ) async throws {
+        let continuation = detail.map { number in
+            HistoryTurnItemsContinuation(
+                turnID: "t\(number)", turn: ["id": .string("t\(number)"), "status": .string("completed")],
+                turnIndex: number - turns.lowerBound, itemOffset: 0, cursor: nil, pageLimit: 50,
+                threadIsActive: false, isLatestTurn: false, hasVisibleUserMessageBefore: false
+            )
+        }
+        let page = HistoryMessagesPage(
+            messages: turns.flatMap { rows($0) }, previousCursor: next, hasMoreBefore: next != nil,
+            itemContinuations: continuation.map { [$0] } ?? [],
+            turnStates: turns.map { HistoryTurnState(id: "t\($0)", lifecycle: .completed) }
+        )
+        var index = client.requestedMessageCursors.count
+        var finished = false
+        let request = Task { @MainActor [store, session] in
+            defer { finished = true }
+            if cursor != nil {
+                await store.loadEarlierHistoryForSelectedSession()
+            } else if recovering {
+                let generation = store.beginRecoveryHistoryGeneration()
+                let loaded = await store.reconcileHistoryForRecovery(
+                    sessionID: session.id, generation: generation, reconcilesSessionState: false
+                )
+                XCTAssertTrue(loaded)
+            } else {
+                let loaded = await store.loadHistory(for: session, force: true)
+                XCTAssertTrue(loaded)
+            }
+        }
+        defer { request.cancel() }
+        if disconnectOnce {
+            try await waitUntil("等待旧页首次请求") { self.client.requestedMessageCursors.count > index }
+            XCTAssertEqual(client.requestedMessageCursors[index], cursor)
+            client.failHistoryRequest(at: index, with: URLError(.networkConnectionLost))
+            index += 1
+        }
+        try await waitUntil("等待第 \(turns) 轮历史页请求") { self.client.requestedMessageCursors.count > index }
+        XCTAssertEqual(client.requestedMessageCursors[index], cursor)
+        client.resolveHistoryRequest(at: index, with: page)
+        try await waitUntil("等待第 \(turns) 轮历史页提交") { finished }
+    }
+
+    func waitForItem(at index: Int, turn: Int, cursor: String?) async throws {
+        try await waitUntil("等待第 \(turn) 轮详情的第 \(index + 1) 次请求") {
+            self.client.requestedItemContinuations.count > index
+        }
+        let request = client.requestedItemContinuations[index]
+        XCTAssertEqual(request.turnID, "t\(turn)")
+        XCTAssertEqual(request.cursor, cursor)
+    }
+
+    func assertTimeline(_ turns: ClosedRange<Int>, detail: Int? = nil, file: StaticString = #filePath, line: UInt = #line) {
+        let expected = turns.flatMap { number -> [String] in
+            number == detail ? ["q\(number)", "tool\(number)", "a\(number)"] : ["q\(number)", "a\(number)"]
+        }
+        let actual = messages
+        XCTAssertEqual(actual.map(\.content), expected, file: file, line: line)
+        XCTAssertEqual(actual.compactMap(\.itemID), expected, file: file, line: line)
+        let stableIDs = turns.flatMap { rows($0, includeDetail: $0 == detail) }.map(\.id)
+        XCTAssertEqual(actual.compactMap(\.stableID), stableIDs, file: file, line: line)
+        XCTAssertEqual(Set(actual.map(\.id)).count, expected.count, file: file, line: line)
+    }
+
+    // OrderedHistoryPageClient 的 continuation 不响应 Task 取消。缺少重试或分页提前关闭时要限时失败。
+    func waitUntil(_ operation: String, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                throw NSError(domain: "HistoryContinuity", code: 1, userInfo: [NSLocalizedDescriptionKey: operation])
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}

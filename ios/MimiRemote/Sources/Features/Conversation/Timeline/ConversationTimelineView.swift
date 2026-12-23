@@ -242,6 +242,15 @@ struct ConversationTimelineView: View {
                     accessibilityReduceMotion: accessibilityReduceMotion,
                     isDetailActive: isDetailActive,
                     scrollController: scrollController,
+                    onReachedHistoryStart: { [sessionID = displayedSessionID] in
+                        guard let sessionID, rowContext.canLoadEarlierHistory,
+                              !sessionStore.earlierHistoryFailures.contains(sessionID),
+                              !sessionStore.isLoadingEarlierHistory(sessionID: sessionID) else { return }
+                        Task { @MainActor in
+                            guard sessionID == displayedSessionID else { return }
+                            await loadEarlierHistory(sessionID: sessionID)
+                        }
+                    },
                     onTopEdgeSampleChanged: { sample in
                         if topEdgeSample != sample {
                             topEdgeSample = sample
@@ -741,7 +750,11 @@ struct ConversationTimelineView: View {
                         .controlSize(.small)
                         .tint(workbenchSecondaryText)
                 } else {
-                    Label(L10n.text("ui.load_older_messages"), systemImage: "clock.arrow.circlepath")
+                    if let id = displayedSessionID, sessionStore.earlierHistoryFailures.contains(id) {
+                        Label(L10n.text("ui.retry_earlier_history"), systemImage: "arrow.clockwise")
+                    } else {
+                        Label(L10n.text("ui.load_older_messages"), systemImage: "clock.arrow.circlepath")
+                    }
                 }
             }
             .font(themeStore.uiFont(.caption, weight: .medium))
@@ -1061,7 +1074,8 @@ struct ConversationTimelineView: View {
         tokens: ThemeTokens,
         snapshotRevision: Int
     ) -> [ConversationTimelineCollectionRow] {
-        if timelineItems.isEmpty {
+        let failures = displayedSessionID.flatMap { sessionStore.historyItemFailures[$0] } ?? [:]
+        if timelineItems.isEmpty && failures.isEmpty && !rowContext.canLoadEarlierHistory {
             let isLocalDraftEmpty = explicitSessionID == nil
                 && sessionStore.selectedSession?.isLocalDraft == true
             var hasher = Hasher()
@@ -1100,6 +1114,7 @@ struct ConversationTimelineView: View {
             let insets = layout.messageRowInsets
             var hasher = Hasher()
             hasher.combine(isLoadingEarlier)
+            hasher.combine(displayedSessionID.map { sessionStore.earlierHistoryFailures.contains($0) })
             let descriptor = ConversationTimelineLayoutItem(
                 id: Self.timelineLoadEarlierRowID,
                 contentHash: hasher.finalize(),
@@ -1117,8 +1132,30 @@ struct ConversationTimelineView: View {
             )
         }
 
+        // 每个缺页只在所属轮显示一次。只有隐藏过程、没有可见消息的轮也必须能重试。
+        var missing = Set(failures.keys)
+        func appendRetry(_ turn: TurnID) {
+            guard let id = displayedSessionID, let failure = failures[turn], missing.remove(turn) != nil else { return }
+            let key = failure.oversized ? "ui.retry_oversized_turn" : "ui.retry_turn_details"
+            let descriptor = ConversationTimelineLayoutItem(
+                id: "history-retry:" + turn, contentHash: key.hashValue, estimatedHeight: 44,
+                minimumHeight: 44, anchorMessageIDs: []
+            )
+            rows.append(ConversationTimelineCollectionRow(descriptor: descriptor, insets: layout.messageRowInsets) {
+                AnyView(Button {
+                    sessionStore.retryHistoryItem(sessionID: id, turnID: turn)
+                } label: {
+                    Label(L10n.text(key), systemImage: "arrow.clockwise")
+                        .font(themeStore.uiFont(.caption, weight: .medium))
+                        .foregroundStyle(workbenchSecondaryText)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityIdentifier("conversation.history.retryTurn"))
+            })
+        }
         for index in timelineItems.indices {
             let item = timelineItems[index]
+            if !missing.isEmpty, let turn = item.turnID { appendRetry(turn) }
             let timestamp = timestampSeparators[item.id]
             let insets = layout.timelineRowInsets(
                 at: index, in: timelineItems, hasTimestamp: timestamp != nil
@@ -1170,6 +1207,8 @@ struct ConversationTimelineView: View {
                 }
             )
         }
+
+        for turn in missing.sorted() { appendRetry(turn) }
 
         if let draft = localDraft,
            Self.showsDraftGuidanceAfterMessages(

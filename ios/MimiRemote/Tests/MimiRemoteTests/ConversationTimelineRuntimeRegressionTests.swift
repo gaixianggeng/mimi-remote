@@ -191,6 +191,54 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         try await assertRuntimeTimelineUserResults(provider: .deepseek)
     }
 
+    func testMissingDetailsCanBeRetriedInPlace() async throws {
+        let fixture = try makeFixture(provider: .codex)
+        defer {
+            fixture.tearDown()
+            ConversationTimelineViewport.testingViewObserver = nil
+        }
+        let root = try XCTUnwrap(fixture.host.view)
+        let window = try XCTUnwrap(root.window)
+        _ = try await waitForFirstReadableTail(in: root, provider: .codex)
+        let id = fixture.primarySessionID
+        let turn = id + "-turn-71"
+        let work = HistoryTurnItemsContinuation(
+            turnID: turn, turn: ["id": .string(turn), "status": .string("completed")],
+            turnIndex: 0, itemOffset: 1, cursor: "details", pageLimit: 10,
+            threadIsActive: false, isLatestTurn: true, hasVisibleUserMessageBefore: true
+        )
+        fixture.sessionStore.appendHistoryItemEnrichment(
+            page: HistoryMessagesPage(messages: [], itemContinuations: [work]), sessionID: id
+        )
+        await fixture.client.waitForHistoryItemRequestCount(1)
+        fixture.client.resolveHistoryItemRequest(at: 0, result: .failure(AgentAPIError.invalidResponse))
+        let label = L10n.text("ui.retry_turn_details")
+        let button = try await waitForRuntimeErrorCardElement(label, in: window)
+        XCTAssertNil(fixture.sessionStore.selectedHistorySavingsNotice)
+        func capture(_ title: String) {
+            root.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: root.bounds).image { _ in
+                root.drawHierarchy(in: root.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = title
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        capture("Missing details")
+        XCTAssertTrue(button.accessibilityActivate())
+        await fixture.client.waitForHistoryItemRequestCount(2)
+        XCTAssertEqual(fixture.client.requestedItemContinuations, [work, work])
+        fixture.client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
+            messages: [fixture.message(index: 71, lineCount: 3)], itemIDs: [id + "-item-71"], continuation: nil
+        ))
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(fixture.sessionStore.historyItemFailures[id])
+        XCTAssertNil(runtimeErrorCardElement(label, in: root))
+        XCTAssertEqual(fixture.conversationStore.messages(for: id).count, 72)
+        capture("Restored details")
+    }
+
     func testCodexLoadingEarlierHistoryKeepsTopMessageInPlace() async throws {
         try await assertLoadingEarlierHistoryKeepsTopMessageInPlace(provider: .codex)
     }
@@ -361,10 +409,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
 
         var selectedAnchor: (id: UUID, frame: CGRect)?
         ConversationTimelineViewport.testingSelectionObserver = { selectedAnchor = ($0, $1) }
-        let loadTask = Task { @MainActor in
-            await fixture.sessionStore.loadEarlierHistory(sessionID: fixture.primarySessionID)
-        }
-        await fixture.client.waitForHistoryRequestCount(1)
+        XCTAssertEqual(fixture.client.requestedMessageCursors.count, 1, "一次上滑只应自动读取一页")
         XCTAssertTrue(fixture.sessionStore.isLoadingEarlierHistory(sessionID: fixture.primarySessionID))
         XCTAssertTrue(fixture.sessionStore.isShowingHistoryLoading(sessionID: fixture.primarySessionID))
 
@@ -388,7 +433,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                 hasMoreBefore: pageHasMoreBefore
             )
         )
-        await loadTask.value
+        await Task.yield()
 
         let deadline = Date().addingTimeInterval(4)
         var preservedFrame: CGRect?
