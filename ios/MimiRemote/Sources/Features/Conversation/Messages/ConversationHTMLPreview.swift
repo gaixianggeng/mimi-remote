@@ -96,25 +96,122 @@ struct HTMLLastView {
 @Observable @MainActor
 final class ConversationHTMLPreviews {
     var presented: HTMLPreviewRequest?
+    private(set) var player: HTMLPreviewPlayer?
+    private(set) var switching = false
     private var scope: HTMLPreviewScope?
+    @ObservationIgnored private var openedMessages: [String] = []
+    @ObservationIgnored private var parking: Task<Void, Never>?
+    @ObservationIgnored private var timeout: Task<Void, Never>?
     private var entries: [(key: HTMLPreviewKey, view: HTMLLastView)] = []
 
     func lastView(_ key: HTMLPreviewKey, in selection: HTMLPreviewScope) -> HTMLLastView? {
         guard scope == selection, selection.permits(key.artifact) else { return nil }
-        return entries.first(where: { $0.key == key })?.view
+        return entries.last(where: { $0.key == key })?.view
+    }
+
+    func previousImage(for request: HTMLPreviewRequest, excluding version: String) -> UIImage? {
+        guard scope == request.scope, request.scope.permits(request.artifact),
+              presented?.id == request.id, !version.isEmpty else { return nil }
+        return previousThumbnail(for: request, excluding: version)
+    }
+
+    func previousThumbnail(for request: HTMLPreviewRequest, excluding version: String) -> UIImage? {
+        guard scope == request.scope, request.scope.permits(request.artifact),
+              player?.request.id == request.id, !version.isEmpty else { return nil }
+        return entries.last {
+            $0.key.artifact == request.artifact && $0.view.version != version
+        }?.view.thumbnail
+    }
+
+    func activate(_ key: HTMLPreviewKey, in selection: HTMLPreviewScope, automatic: Bool, reload: Bool = false) {
+        guard presented == nil, selection.permits(key.artifact) else { return }
+        switch key.artifact {
+        case .file(let file, _):
+            if automatic, !ProjectArtifactPath.permits(file.path, workspace: selection.workspace, suffix: ".html") { return }
+        case .visualization: break
+        }
+        if let scope, scope != selection { reset() }
+        guard !switching, player?.reviewing != true, !automatic || !openedMessages.contains(key.messageID) else { return }
+        guard reload || player?.request.key != key else { return }
+        scope = selection
+        // Opening another message should not undo an explicit collapse when
+        // the latest reply scrolls back into view. Bound this like the cache.
+        openedMessages.removeAll { $0 == key.messageID }
+        openedMessages.append(key.messageID)
+        if openedMessages.count > 12 { openedMessages.removeFirst() }
+        let request = HTMLPreviewRequest(key: key, scope: selection)
+        replace(with: HTMLPreviewPlayer(request: request, automatic: automatic))
+    }
+
+    func collapse(_ current: HTMLPreviewPlayer) {
+        guard player === current, presented == nil, !switching, !current.reviewing else { return }
+        replace(with: nil)
+    }
+
+    private func replace(with next: HTMLPreviewPlayer?) {
+        guard let old = player, old.session.ready else {
+            player?.stop()
+            player = next
+            return
+        }
+        switching = true
+        parking = Task { [weak self, weak old] in
+            guard let old else { return }
+            let last = await old.lastView()
+            self?.finishReplacing(old, with: next, saving: last)
+        }
+        // Never block the rest of the conversation on a stalled page.
+        timeout = Task { [weak self, weak old] in
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            if let old { self?.finishReplacing(old, with: next, saving: nil) }
+        }
+    }
+
+    private func finishReplacing(_ old: HTMLPreviewPlayer, with next: HTMLPreviewPlayer?, saving view: HTMLLastView?) {
+        guard player === old, switching, old.request.scope == scope else { return }
+        if let view { record(view, for: old.request) }
+        stopPlayer()
+        player = next
+    }
+
+    private func stopPlayer() {
+        parking?.cancel()
+        parking = nil
+        timeout?.cancel()
+        timeout = nil
+        switching = false
+        player?.stop()
+        player = nil
     }
 
     func open(_ key: HTMLPreviewKey, in selection: HTMLPreviewScope) {
-        guard selection.permits(key.artifact), presented == nil else { return }
-        if scope != selection { reset() }
-        scope = selection
-        presented = HTMLPreviewRequest(key: key, scope: selection)
+        guard selection.permits(key.artifact), presented == nil, !switching else { return }
+        if player?.request.key != key || scope != selection { activate(key, in: selection, automatic: false) }
+        guard let current = player, current.request.key == key, current.request.scope == selection else { return }
+        presented = current.request
     }
 
     func save(_ view: HTMLLastView?, for request: HTMLPreviewRequest) {
         guard scope == request.scope, presented?.id == request.id else { return }
-        entries.removeAll { $0.key == request.key }
-        if let view { entries.append((request.key, view)) }
+        guard let view else {
+            entries.removeAll { $0.key == request.key }
+            return
+        }
+        record(view, for: request)
+    }
+
+    private func record(_ view: HTMLLastView, for request: HTMLPreviewRequest) {
+        // Retain only the latest two distinct rendered versions of this document.
+        // Never keep executable HTML. A different message can compare but cannot restore state.
+        let previous = entries.last {
+            $0.key.artifact == request.artifact && $0.view.version != view.version
+        }?.view.version
+        entries.removeAll { stored in
+            guard stored.key.artifact == request.artifact else { return false }
+            if stored.view.version == view.version { return stored.key == request.key }
+            return stored.view.version != previous
+        }
+        entries.append((request.key, view))
         while entries.count > 12 || entries.reduce(0, { $0 + $1.view.cost }) > 8 * 1_024 * 1_024 {
             entries.removeFirst()
         }
@@ -123,10 +220,12 @@ final class ConversationHTMLPreviews {
     func reset() {
         presented = nil
         scope = nil
-        entries.removeAll()
+        openedMessages.removeAll()
+        releaseThumbnails()
     }
 
     func releaseThumbnails() {
+        if presented == nil { stopPlayer() }
         entries.removeAll()
     }
 }
@@ -246,6 +345,6 @@ struct HTMLPreviewCard: View {
 
     private func open() {
         guard let context else { return }
-        context.previews.open(key, in: context.scope)
+        context.previews.activate(key, in: context.scope, automatic: false)
     }
 }

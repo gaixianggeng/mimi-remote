@@ -769,6 +769,18 @@ struct AgentAPIClient {
         return try await request(path: "/api/files/read", method: "POST", body: body)
     }
 
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        guard let maxBytes, maxBytes > 0 else { return try await readFile(path: path) }
+        let body = try JSONEncoder().encode(FileReadRequest(path: path))
+        let maxEnvelopeBytes = (maxBytes + 2) / 3 * 4 + 16_384
+        return try await request(
+            path: "/api/files/read?max_bytes=\(maxBytes)",
+            method: "POST",
+            body: body,
+            maxResponseBytes: maxEnvelopeBytes
+        )
+    }
+
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
         let headers = ifVersion.map { ["X-Mimi-If-Content-Version": $0] } ?? [:]
         return try await request(
@@ -1094,6 +1106,7 @@ struct AgentAPIClient {
         body: Data?,
         timeout: TimeInterval = 20,
         rejectedSuccessStatuses: Set<Int> = [],
+        maxResponseBytes: Int? = nil,
         onRequestStart: (@MainActor () throws -> Void)? = nil
     ) async throws -> T {
         // ATS 为兼容 Tailscale 裸 IP 需要允许 HTTP；每次真正发请求前仍由应用层策略重新校验，避免未来调用点绕过设置页。
@@ -1120,11 +1133,36 @@ struct AgentAPIClient {
         }
 
         if let onRequestStart { try await onRequestStart() }
-        let (data, response) = try await session.data(
-            for: request, delegate: path.hasPrefix("/api/push/") ? PushRedirectPolicy.shared : nil
-        )
-        guard let http = response as? HTTPURLResponse else {
-            throw AgentAPIError.invalidResponse
+        let delegate: URLSessionTaskDelegate? = path.hasPrefix("/api/push/") ? PushRedirectPolicy.shared : nil
+        let data: Data
+        let http: HTTPURLResponse
+        if let maxResponseBytes {
+            let (stream, response) = try await session.bytes(for: request, delegate: delegate)
+            guard let response = response as? HTTPURLResponse else {
+                throw AgentAPIError.invalidResponse
+            }
+            http = response
+            let isSuccess = (200..<300).contains(http.statusCode)
+            let byteLimit = isSuccess ? maxResponseBytes : min(maxResponseBytes, 65_536)
+            if isSuccess, http.expectedContentLength > Int64(byteLimit) {
+                throw AgentAPIError.server(status: 413, message: "")
+            }
+            var streamed = Data()
+            for try await byte in stream {
+                if streamed.count >= byteLimit {
+                    if isSuccess { throw AgentAPIError.server(status: 413, message: "") }
+                    break
+                }
+                streamed.append(byte)
+            }
+            data = streamed
+        } else {
+            let (loaded, response) = try await session.data(for: request, delegate: delegate)
+            guard let response = response as? HTTPURLResponse else {
+                throw AgentAPIError.invalidResponse
+            }
+            data = loaded
+            http = response
         }
         guard (200..<300).contains(http.statusCode) else {
             if PairingErrorMapper.isNegotiatedPath(path),

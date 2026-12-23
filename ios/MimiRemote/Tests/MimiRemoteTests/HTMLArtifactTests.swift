@@ -47,6 +47,7 @@ final class HTMLArtifactTests: XCTestCase {
         for text in ["~~~html\n\(tag)\n~~~", "«\(tag)»", "> \(tag)", "    \(tag)",
                      "«/project/other.md»", "`/project/other.html`", "~~~\n/tmp/page.html\n~~~",
                      "> [Example](./timer.html)", "![alt](/tmp/page.html)", "[/tmp/page.html](https://example.invalid)",
+                     "![preview [page](page.html)](/project/pic.png)",
                      "<div>\n\(tag)\n</div>", "<agent-embed src=\"https://example.invalid/remote.html\"></agent-embed>"] {
             XCTAssertTrue(presentation(text).insertions.isEmpty, "Unexpected interactive example")
         }
@@ -105,10 +106,18 @@ final class HTMLArtifactTests: XCTestCase {
                        "<script type='module'>import {plot} from 'https://example.invalid/module'</script>",
                        "<script type='module'>import * as Plot from 'plot'</script>",
                        "<style>.cover { background: url( './picture.jpg' ) }</style>",
-                       "<viz-calendar></viz-calendar>", "<dash-card></dash-card>", "<script>tweak.addSelect()</script>"] {
+                       "<viz-calendar></viz-calendar>", "<dash-card></dash-card>",
+                       "<script>const page={addSelect(){}}; page.addSelect(); import('https://example.invalid/module.js')</script>"] {
             let page = try AgyHTMLPreviewSource(data: Data(source.utf8))
             XCTAssertThrowsError(try page.requireSupportedDependencies(artifact: artifact))
         }
+        let custom = try AgyHTMLPreviewSource(data: Data("""
+        <script>
+          const page = {addSelect() { return this }, addToggle() { return this }};
+          page.addSelect().addToggle();
+        </script>
+        """.utf8))
+        XCTAssertNoThrow(try custom.requireSupportedDependencies(artifact: artifact))
         let agy = HTMLArtifact.file(.init(path: "/tmp/timer.html", name: "timer.html"), embedded: true)
         let known = try AgyHTMLPreviewSource(data: Data("<script src='\(AgyHTMLPreviewSource.scriptURL)'></script>".utf8))
         XCTAssertThrowsError(try known.requireSupportedDependencies(artifact: artifact))
@@ -149,6 +158,10 @@ final class HTMLArtifactTests: XCTestCase {
           const markup = `<img src="${dataUrl}">`;
         </script>
         <script type="application/json">{"sample":"demo.addSelect()"}</script>
+        <script>
+          const local = {addSelect() { return "select" }, addToggle() { return "toggle" }};
+          window.localResult = local.addSelect() + local.addToggle();
+        </script>
         """
         let page = try AgyHTMLPreviewSource(data: Data(demo.utf8))
         XCTAssertNoThrow(try page.requireSupportedDependencies(artifact: artifact))
@@ -157,7 +170,8 @@ final class HTMLArtifactTests: XCTestCase {
         for failure in [#"<img alt=">" src="a.png">"#, "<iframe></iframe>", "<style>@import 'a.css';</style>",
                         "<div style=\"background: url('local.jpg')\"></div>", "<script>import('lib')</script>",
                         "<script type=module>export { line } from 'utils'</script>",
-                        "<script type=module>import 'library'</script>", "<script>tweak.addColorPicker()</script>"] {
+                        "<script type=module>import 'library'</script>",
+                        "<script type=module>const local={addToggle(){return this}};local.addToggle();export {local} from 'library'</script>"] {
             let source = try AgyHTMLPreviewSource(data: Data((demo + failure).utf8))
             XCTAssertThrowsError(try source.requireSupportedDependencies(artifact: artifact), failure)
         }
@@ -166,6 +180,219 @@ final class HTMLArtifactTests: XCTestCase {
         """.utf8))
         XCTAssertFalse(String(decoding: duplicate.document(themeCSS: "", includeTailwind: false),
                               as: UTF8.self).contains("<script"))
+    }
+
+    func testCodexColorPickerAndSliderUpdateAndRestoreThePage() async throws {
+        let html = """
+        <body><button onclick="this.textContent='B'">A</button><script>
+          const design = {gap:18, accent:'#83bfff'};
+          const tweak = new Tweak({container:document.body, onChange:()=>{
+            document.body.style.setProperty('--accent', design.accent);
+            document.body.style.gap = design.gap + 'px';
+          }});
+          tweak.addSlider(design, 'gap', {min:12, max:26, unit:'px'});
+          tweak.addColorPicker(design, 'accent', {label:'Accent', reference:'--accent'});
+          tweak.addColorPicker({text:'var(--text)'}, 'text').addColorPicker({ink:'#A3b'}, 'ink');
+        </script></body>
+        """
+        let view = try await loadPreview(html)
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertEqual(session.metadata?.controls.map(\.label), ["gap", "Accent", "ink"])
+        XCTAssertEqual(session.metadata?.controls.map(\.value), [18, 0x83BFFF, 0xAA33BB])
+        await session.update("slider", index: 0, value: 21)
+        await session.update("color", index: 1, value: 0x0357A9)
+        await session.update("color", index: 1, value: 0x1000000)
+        await session.update("save")
+        let previous = HTMLLastView(version: "one", title: nil, thumbnail: nil,
+                                    widgetState: try XCTUnwrap(session.metadata?.state), scene: nil)
+        let restored = try await loadPreview(html, previous: previous)
+        for page in [view, restored] {
+            let result = try await page.evaluateJavaScript("""
+            const button = document.querySelector('button'); button.click();
+            [button.textContent, document.body.style.gap, document.body.style.getPropertyValue('--accent')]
+            """)
+            XCTAssertEqual(result as? [String], ["B", "21px", "#0357a9"])
+        }
+    }
+
+    func testCodexPageWithCompletePictureKeepsVerifiedControlsAndNotesLimitedTweakTools() async throws {
+        let html = """
+        <!doctype html><html><head><title>Modes</title></head><body>
+          <div class="viz-carousel">
+            <section data-variant="A"><svg width="24" height="24"><circle cx="12" cy="12" r="10"/></svg><span id="value">A</span></section>
+            <section data-variant="B"><span>B</span></section>
+          </div>
+          <script>
+            const design = {size: 18, accent: '#336699'};
+            function draw() {
+              document.getElementById('value').textContent = design.size + ' ' + design.accent;
+              document.body.style.fontSize = design.size + 'px';
+              document.body.style.setProperty('--accent', design.accent);
+            }
+            const tweak = new Tweak({container: document.body, onChange: draw});
+            tweak.addSlider(design, 'size', {min: 12, max: 24, step: 1, label: 'Size'});
+            tweak.addColorPicker(design, 'accent', {label: 'Accent'});
+          </script>
+          <script>
+            if (globalThis.Tweak) {
+              const optional = new Tweak({container: document.body, onChange: draw});
+              optional.addSelect(design, 'size', {label: 'Choice'})
+                .addDropdown(design, 'accent', {label: 'Dropdown'})
+                .addToggle(design, 'size', {label: 'Toggle'});
+            }
+            draw();
+            document.getElementById('value').textContent += ' ready';
+          </script>
+        </body></html>
+        """
+        let view = try await loadPreview(html)
+        let player = makePlayer()
+        player.session.webView = view
+        let session = player.session
+        await session.update()
+        XCTAssertTrue(session.ready)
+        XCTAssertNil(session.failure)
+        XCTAssertEqual(session.metadata?.limited, true)
+        XCTAssertEqual(session.metadata?.controls.map(\.label), ["Size", "Accent"])
+        XCTAssertEqual(session.metadata?.controls.map(\.value), [18, 0x336699])
+        XCTAssertEqual(session.metadata?.variants, ["A", "B"])
+        XCTAssertEqual(player.notice, L10n.text("ui.html_adjust_unavailable"))
+        let initial = try await view.evaluateJavaScript("document.getElementById('value').textContent") as? String
+        XCTAssertEqual(initial, "18 #336699 ready")
+
+        await session.update("slider", index: 0, value: 21)
+        await session.update("color", index: 1, value: 0x0357A9)
+        await session.update("scene", index: 1)
+        XCTAssertEqual(session.metadata?.controls.map(\.value), [21, 0x0357A9])
+        XCTAssertEqual(session.metadata?.scene, 1)
+        XCTAssertEqual(session.metadata?.sceneLabel, "B")
+        XCTAssertEqual(player.notice, L10n.text("ui.html_adjust_unavailable"))
+        let adjusted = try await view.evaluateJavaScript(
+            "[document.body.style.fontSize, document.body.style.getPropertyValue('--accent')]"
+        ) as? [String]
+        XCTAssertEqual(adjusted, ["21px", "#0357a9"])
+
+        await session.update("save")
+        let saved = try XCTUnwrap(session.metadata?.state)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let values = try XCTUnwrap(object["values"] as? [NSNumber]).map { $0.intValue }
+        XCTAssertEqual(values, [21, 0x0357A9])
+        let previous = HTMLLastView(version: "v1", title: nil, thumbnail: nil, widgetState: saved, scene: 1)
+        let restoredView = try await loadPreview(html, previous: previous)
+        let restored = HTMLWebSession()
+        restored.webView = restoredView
+        await restored.update()
+        XCTAssertTrue(restored.ready)
+        XCTAssertEqual(restored.metadata?.limited, true)
+        XCTAssertEqual(restored.metadata?.scene, 1)
+        XCTAssertEqual(restored.metadata?.sceneLabel, "B")
+        XCTAssertEqual(restored.metadata?.controls.map(\.label), ["Size", "Accent"])
+        XCTAssertEqual(restored.metadata?.controls.map(\.value), [21, 0x0357A9])
+    }
+
+    func testPageOwnedTweakMethodNamesRunWithoutLimitingOrNotice() async throws {
+        let html = """
+        <body><span id="result">pending</span><span id="host">pending</span><script>
+          const custom = {
+            value: 'A',
+            addSelect() { this.value += '-select'; return this; },
+            addDropdown() { this.value += '-dropdown'; return this; },
+            addToggle() { this.value += '-toggle'; return this; }
+          };
+          custom.addSelect().addDropdown().addToggle();
+          document.getElementById('result').textContent = custom.value;
+          const t = new Tweak({container: document.body});
+          document.getElementById('host').textContent = typeof t.addDropdown;
+        </script></body>
+        """
+        let view = try await loadPreview(html)
+        let player = makePlayer()
+        player.session.webView = view
+        let session = player.session
+        await session.update()
+        XCTAssertTrue(session.ready)
+        XCTAssertNil(session.failure)
+        XCTAssertEqual(session.metadata?.limited, false)
+        XCTAssertNil(player.notice)
+        let result = try await view.evaluateJavaScript("document.getElementById('result').textContent") as? String
+        XCTAssertEqual(result, "A-select-dropdown-toggle")
+        let host = try await view.evaluateJavaScript("document.getElementById('host').textContent") as? String
+        XCTAssertEqual(host, "function")
+    }
+
+    func testOrdinaryProjectPageHasNoHostAPIAndKeepsOwnMethods() async throws {
+        let html = """
+        <body><span id="result">pending</span><script>
+          const own = {addSelect() { return 'select'; }, addToggle() { return 'toggle'; }};
+          document.getElementById('result').textContent =
+            [typeof window.openai, typeof window.Tweak, own.addSelect(), own.addToggle()].join(':');
+        </script></body>
+        """
+        let view = try await loadPreview(html, visualization: false)
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertTrue(session.ready)
+        XCTAssertNil(session.failure)
+        XCTAssertEqual(session.metadata?.limited, false)
+        let result = try await view.evaluateJavaScript("document.getElementById('result').textContent") as? String
+        XCTAssertEqual(result, "undefined:undefined:select:toggle")
+    }
+
+    func testBlankPageThatOnlyRequestsUnsupportedTweakControlsStillFails() async throws {
+        let view = try await loadPreview("""
+        <body>
+          <button hidden>Hidden button</button>
+          <input type="hidden" value="fixture">
+          <canvas style="display: none" width="24" height="24"></canvas>
+          <script>
+            new Tweak({container: document.body, onChange: () => {}})
+              .addSelect({}, 'choice', {label: 'Choice'})
+              .addDropdown({}, 'theme', {label: 'Theme'})
+              .addToggle({}, 'enabled', {label: 'Enabled'});
+          </script>
+        </body>
+        """)
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertEqual(session.failure, .rendering)
+        XCTAssertFalse(session.ready)
+        XCTAssertNil(session.metadata)
+    }
+
+    func testHiddenElementsDoNotCountAsVisibleContentForFailedStartup() async throws {
+        let hiddenView = try await loadPreview("""
+        <body>
+          <button hidden>Hidden button</button>
+          <button style="display: none">Also hidden</button>
+          <input type="hidden" value="fixture">
+          <svg hidden width="24" height="24"><circle cx="12" cy="12" r="10"></circle></svg>
+          <svg width="0" height="0"></svg>
+          <canvas style="display: none" width="24" height="24"></canvas>
+          <script>throw new Error('failed setup')</script>
+        </body>
+        """)
+        let hiddenSession = HTMLWebSession()
+        hiddenSession.webView = hiddenView
+        await hiddenSession.update()
+        XCTAssertEqual(hiddenSession.failure, .rendering)
+        XCTAssertFalse(hiddenSession.ready)
+
+        for visible in [
+            "<body><svg width=\"24\" height=\"24\"><circle cx=\"12\" cy=\"12\" r=\"10\"></circle></svg><script>throw new Error('failed setup')</script></body>",
+            "<body><canvas width=\"24\" height=\"24\"></canvas><script>throw new Error('failed setup')</script></body>"
+        ] {
+            let view = try await loadPreview(visible)
+            let session = HTMLWebSession()
+            session.webView = view
+            await session.update()
+            XCTAssertTrue(session.ready, visible)
+            XCTAssertNil(session.failure, visible)
+            XCTAssertEqual(session.metadata?.limited, false, visible)
+        }
     }
 
     func testFullPageCarouselAndCaptureSurviveRuntimeErrors() async throws {
@@ -282,17 +509,61 @@ final class HTMLArtifactTests: XCTestCase {
         XCTAssertEqual(session.failure, .rendering)
     }
 
-    private func makeWebView(previous: HTMLLastView? = nil) -> WKWebView {
+    func testInlineSizeReaderIsIsolatedAndStopsAfterDetachingThePage() async throws {
+        let view = try await loadPreview("<style>body { margin: 0; height: 112px }</style><button>Ready</button>")
+        let session = HTMLWebSession()
+        session.webView = view
+        await session.update()
+        XCTAssertTrue(session.ready)
+        let stopped = expectation(description: "Pending resize read released")
+        let reader = Task { @MainActor in
+            await session.followInlineSize()
+            stopped.fulfill()
+        }
+        defer { reader.cancel() }
+        func observing() async throws -> Bool {
+            let result = try await view.callAsyncJavaScript(
+                "return !!window.__mimiSize", arguments: [:], in: nil, contentWorld: .defaultClient
+            )
+            return result as? Bool == true
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            if try await observing() { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let started = try await observing()
+        XCTAssertTrue(started)
+        XCTAssertEqual(session.inlineHeight, 112, accuracy: 1)
+        let exposed = try await view.evaluateJavaScript("!!window.__mimiSize") as? Bool
+        XCTAssertEqual(exposed, false)
+        session.webView = nil
+        reader.cancel()
+        await fulfillment(of: [stopped], timeout: 4)
+        let stillReading = try await observing()
+        XCTAssertFalse(stillReading)
+    }
+
+    private func makePlayer() -> HTMLPreviewPlayer {
+        let key = HTMLPreviewKey(messageID: "message", artifact: .visualization(item, blockID: block), ordinal: 0)
+        return HTMLPreviewPlayer(request: HTMLPreviewRequest(key: key, scope: makeStore().htmlPreviewScope), automatic: false)
+    }
+
+    private func makeWebView(previous: HTMLLastView? = nil, visualization: Bool = true) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        configuration.userContentController.addUserScript(HTMLPreviewBridge.script(restoring: previous, visualization: true))
+        configuration.userContentController.addUserScript(
+            HTMLPreviewBridge.script(restoring: previous, visualization: visualization)
+        )
         return WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 480), configuration: configuration)
     }
 
-    private func loadPreview(_ html: String, previous: HTMLLastView? = nil) async throws -> WKWebView {
-        let view = makeWebView(previous: previous)
+    private func loadPreview(_ html: String, previous: HTMLLastView? = nil, visualization: Bool = true) async throws -> WKWebView {
+        let view = makeWebView(previous: previous, visualization: visualization)
         let source = try AgyHTMLPreviewSource(data: Data(html.utf8))
-        try source.requireSupportedDependencies(artifact: .visualization(item, blockID: block))
+        let artifact: HTMLArtifact = visualization ? .visualization(item, blockID: block)
+            : .file(.init(path: "/tmp/page.html", name: "page.html"), embedded: true)
+        try source.requireSupportedDependencies(artifact: artifact)
         let finished = expectation(description: "HTML loaded")
         let observer = PreviewLoadObserver(finished)
         view.navigationDelegate = observer
@@ -303,15 +574,26 @@ final class HTMLArtifactTests: XCTestCase {
     }
 
     func testMetadataBoundsAndPrivateStateStayOutOfDraft() throws {
-        let control: [String: Any] = ["id": 0, "min": 1, "max": 5, "step": 1, "value": 2, "label": "Height", "unit": "px"]
+        let slider: [String: Any] = ["min": 1, "max": 5, "step": 1, "unit": "px"]
+        let control: [String: Any] = ["id": 0, "kind": ["slider": slider], "value": 2, "label": "Height"]
+        func color(_ value: Double) -> [String: Any] {
+            ["id": 1, "kind": ["color": [String: Any]()], "value": value, "label": "Accent"]
+        }
         func metadata(_ changes: [String: Any] = [:]) throws -> HTMLPreviewMetadata {
             var json: [String: Any] = ["title": "Timer", "scene": 0, "variants": ["Mode B"], "problem": false,
-                                       "controls": [control], "saved": #"{"private":"private fixture"}"#]
+                                       "limited": false,
+                                       "controls": [control, color(0x0357A9)], "saved": #"{"private":"private fixture"}"#]
             json.merge(changes, uniquingKeysWith: { _, new in new })
             return try HTMLPreviewMetadata.decode(String(decoding: JSONSerialization.data(withJSONObject: json), as: UTF8.self))
         }
+        for invalid in [-1.0, 0.5, 16_777_216] {
+            XCTAssertThrowsError(try metadata(["controls": [color(invalid)]]))
+        }
         XCTAssertThrowsError(try metadata(["controls": [control, control]]))
         XCTAssertThrowsError(try metadata(["problem": true]))
+        XCTAssertThrowsError(try metadata(["limited": "yes"]))
+        XCTAssertFalse(try metadata().limited)
+        XCTAssertTrue(try metadata(["limited": true]).limited)
         XCTAssertThrowsError(try metadata(["scene": 2]))
         XCTAssertThrowsError(try metadata(["variants": Array(repeating: "test", count: 13)]))
         XCTAssertNil(try metadata(["saved": String(repeating: "x", count: 16_385)]).state)
@@ -322,6 +604,7 @@ final class HTMLArtifactTests: XCTestCase {
         let summary = HTMLFeedback(selection: makeStore().currentSelectionLease(), destination: .draft(images: true),
                                    name: "Timer", metadata: info, image: UIImage(), annotate: false).summary
         XCTAssertTrue(summary.contains("Mode B") && summary.contains("Height 2px"))
+        XCTAssertTrue(summary.contains("Accent #0357A9"))
         XCTAssertEqual(summary.components(separatedBy: "15 分钟").count, 2)
         XCTAssertFalse(summary.contains("private fixture") || summary.contains("/hidden"))
     }
@@ -485,12 +768,348 @@ final class HTMLArtifactTests: XCTestCase {
         ))
     }
 
+    func testAutomaticHTMLCardsRespectCollapseSingleLivePageAndSessionBoundaries() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeStore(runtime: "claude", client: client)
+        let scope = store.htmlPreviewScope
+        let previews = ConversationHTMLPreviews()
+        func page(_ path: String) -> HTMLPreviewKey {
+            let file = ConversationFileReference(path: path, name: "index.html")
+            return HTMLPreviewKey(messageID: "reply", artifact: .file(file, embedded: false), ordinal: 0)
+        }
+        let outside = page("/other/index.html")
+        previews.activate(outside, in: scope, automatic: true)
+        XCTAssertNil(previews.player)
+        do { _ = try await store.readHTML(.init(key: outside, scope: scope), automatic: true); XCTFail() } catch {}
+        XCTAssertFalse(client.requestedFileReadPaths.contains("/other/index.html"))
+        let one = page("/project/one/index.html"), two = page("/project/two/index.html")
+        previews.activate(one, in: scope, automatic: true)
+        let original = try XCTUnwrap(previews.player)
+        XCTAssertNil(previews.presented)
+        previews.activate(two, in: scope, automatic: true)
+        XCTAssertTrue(previews.player === original)
+        previews.open(one, in: scope)
+        XCTAssertEqual(previews.presented?.id, original.request.id)
+        previews.presented = nil
+        XCTAssertTrue(previews.player === original)
+        previews.collapse(original)
+        previews.activate(one, in: scope, automatic: true)
+        XCTAssertNil(previews.player)
+        let earlier = HTMLPreviewKey(messageID: "older", artifact: two.artifact, ordinal: 0)
+        previews.activate(earlier, in: scope, automatic: false)
+        previews.activate(one, in: scope, automatic: true)
+        XCTAssertEqual(previews.player?.request.key, earlier)
+        previews.activate(two, in: scope, automatic: false)
+        XCTAssertEqual(previews.player?.request.key, two)
+        previews.releaseThumbnails()
+        XCTAssertNil(previews.player)
+        store.webSocketConnectionGeneration += 1
+        XCTAssertFalse(store.canDisplayHTML(original.request))
+    }
+
+    func testHTMLRepeatedReferencesRetainIndependentViewsForTheSameVersion() throws {
+        let store = makeStore(runtime: "agy")
+        let cache = ConversationHTMLPreviews()
+        let artifact = HTMLArtifact.file(.init(path: "/project/page.html", name: "page.html"), embedded: true)
+        let scope = store.htmlPreviewScope
+        let keys = (0...1).map { HTMLPreviewKey(messageID: "first", artifact: artifact, ordinal: $0) }
+        for key in keys {
+            cache.open(key, in: scope)
+            let request = try XCTUnwrap(cache.presented)
+            let image = UIImage()
+            cache.save(HTMLLastView(version: "shared", title: nil, thumbnail: image, widgetState: nil, scene: key.ordinal),
+                       for: request)
+            XCTAssertNil(cache.previousImage(for: request, excluding: "shared"))
+            cache.presented = nil
+        }
+        for key in keys { XCTAssertEqual(cache.lastView(key, in: scope)?.scene, key.ordinal) }
+    }
+
+    func testHTMLComparisonKeepsOnlyTwoDistinctImagesWithinCurrentScope() throws {
+        let store = makeStore()
+        let cache = ConversationHTMLPreviews()
+        let artifact = HTMLArtifact.file(.init(path: "/project/page.html", name: "page.html"), embedded: false)
+        let html = HTMLPreviewKey(messageID: "first", artifact: artifact, ordinal: 0)
+        let scope = store.htmlPreviewScope
+        cache.open(html, in: scope)
+        let request = try XCTUnwrap(cache.presented)
+        let a = UIImage(), b = UIImage(), c = UIImage()
+        for (version, image) in [("A", a), ("B", b), ("B", b), ("C", c)] {
+            cache.save(HTMLLastView(version: version, title: nil, thumbnail: image, widgetState: nil, scene: 1), for: request)
+        }
+        XCTAssertTrue(cache.previousImage(for: request, excluding: "C") === b)
+        XCTAssertTrue(cache.lastView(html, in: scope)?.thumbnail === c)
+        cache.presented = nil
+        XCTAssertNil(cache.previousImage(for: request, excluding: "C"))
+        let next = HTMLPreviewKey(messageID: "next", artifact: artifact, ordinal: 0)
+        cache.open(next, in: scope)
+        let newRequest = try XCTUnwrap(cache.presented)
+        XCTAssertNil(cache.lastView(next, in: scope))
+        XCTAssertTrue(cache.previousImage(for: newRequest, excluding: "D") === c)
+        cache.releaseThumbnails()
+        XCTAssertNil(cache.previousImage(for: newRequest, excluding: "D"))
+    }
+
+    func testBoundedHTMLPreviewReadsPassByteLimitAndAbortOversizedStreams() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeStore(runtime: "codex", client: client)
+        let htmlFile = ConversationFileReference(path: "/project/huge.html", name: "huge.html")
+        client.fileReadHandler = { _, _ in
+            throw AgentAPIError.server(status: 413, message: "too large")
+        }
+
+        let scope = store.htmlPreviewScope
+        let htmlKey = HTMLPreviewKey(messageID: "reply", artifact: .file(htmlFile, embedded: false), ordinal: 0)
+        do {
+            _ = try await store.readHTML(HTMLPreviewRequest(key: htmlKey, scope: scope))
+            XCTFail("Expected HTML tooLarge error")
+        } catch let error as HTMLPreviewFailure {
+            XCTAssertEqual(error, .tooLarge)
+        }
+        XCTAssertEqual(client.requestedFileReadMaxBytes, [HTMLPreviewDocument.maximumSize])
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BoundedHTMLReadProtocol.self]
+        let apiClient = AgentAPIClient(endpoint: "https://bounded.invalid", token: "tok", session: URLSession(configuration: configuration))
+        do {
+            _ = try await apiClient.readFile(path: "/project/huge.html", maxBytes: 1024)
+            XCTFail("Expected client streaming cap to abort with 413")
+        } catch let AgentAPIError.server(status, _) {
+            XCTAssertEqual(status, 413)
+        }
+        XCTAssertEqual(BoundedHTMLReadProtocol.lastQuery, "max_bytes=1024")
+    }
+
+    func testAutoPreviewLifecycleSkipsStreamingFailedAndInterruptedTurns() {
+        let earlier = ConversationMessage(stableID: "earlier", turnID: "t0", role: .assistant,
+                                          content: "Earlier", sendStatus: .confirmed, turnLifecycle: .completed)
+        let completed = ConversationMessage(stableID: "reply-ok", turnID: "t1", role: .assistant,
+                                            content: "Ready", sendStatus: .confirmed, turnLifecycle: .completed)
+        let legacyCompleted = ConversationMessage(stableID: "reply-legacy", role: .assistant,
+                                                  content: "Ready", sendStatus: .confirmed, turnLifecycle: nil)
+        let unknownHistory = ConversationMessage(stableID: "reply-unknown", turnID: "t1", role: .assistant,
+                                                 content: "Ready", sendStatus: .confirmed, turnLifecycle: .unknown)
+        let streaming = ConversationMessage(stableID: "reply-stream", turnID: "t2", role: .assistant,
+                                            content: "Partial", sendStatus: .sending, turnLifecycle: .inProgress)
+        let confirmedInProgress = ConversationMessage(stableID: "reply-mid", turnID: "t2", role: .assistant,
+                                                      content: "Mid", sendStatus: .confirmed, turnLifecycle: .inProgress)
+        let failed = ConversationMessage(stableID: "reply-failed", turnID: "t2", role: .assistant,
+                                         content: "Partial", sendStatus: .confirmed, turnLifecycle: .failed)
+        let interrupted = ConversationMessage(stableID: "reply-stop", turnID: "t2", role: .assistant,
+                                              content: "Stopped", sendStatus: .confirmed, turnLifecycle: .interrupted)
+        let user = ConversationMessage(turnID: "t3", role: .user, content: "Next")
+        let errorCard = ConversationMessage(stableID: "runtime-error:t2", role: .system, kind: .error,
+                                            content: "Error", sendStatus: .confirmed)
+        let interruptMarker = ConversationMessage(stableID: "reply-legacy-interrupted", itemID: "reply-legacy-interrupted",
+                                                  role: .system, kind: .warning,
+                                                  content: L10n.text("harness.reply_interrupted"), sendStatus: .confirmed)
+        let failedProcess = ConversationProcessGroup(
+            messages: [ConversationMessage(turnID: "t1", role: .system, kind: .commandSummary,
+                                           content: "swift test", sendStatus: .confirmed, turnLifecycle: .failed)],
+            lifecycle: .failed,
+            isExpanded: false
+        )
+        let runningProcess = ConversationProcessGroup(
+            messages: [ConversationMessage(turnID: "t2", role: .system, kind: .commandSummary,
+                                           content: "swift test", sendStatus: .confirmed, turnLifecycle: .inProgress)],
+            lifecycle: .inProgress,
+            isExpanded: false
+        )
+        let turnHint = ConversationMessage(
+            stableID: "hint", turnID: "t1", role: .assistant, content: "Next step",
+            sendStatus: .confirmed,
+            activityPayload: ConversationActivityPayload(
+                category: .toolCall, displayTitle: "Next step", status: "completed",
+                turnHint: ConversationTurnHint(kind: .nextStep, recap: "Next step")
+            ),
+            turnLifecycle: .completed
+        )
+
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [.message(earlier), .message(completed)]), "reply-ok")
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [.message(legacyCompleted)]), "reply-legacy")
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [.message(unknownHistory)]), "reply-unknown")
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [.message(completed), .message(turnHint)]), "reply-ok")
+        XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [.message(failed), .message(user), .message(completed)]), "reply-ok")
+
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: []))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(completed), .message(user)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(earlier), .message(streaming)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(earlier), .message(confirmedInProgress)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(earlier), .message(failed)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(earlier), .message(interrupted)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(legacyCompleted), .message(errorCard)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(legacyCompleted), .message(interruptMarker)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.message(legacyCompleted), .processGroup(runningProcess)]))
+        XCTAssertNil(ConversationPreviewTarget.latestReply(in: [.processGroup(failedProcess), .message(ConversationMessage(
+            stableID: "reply-same-turn", turnID: "t1", role: .assistant, content: "Done", sendStatus: .confirmed
+        ))]))
+    }
+
+    func testLiveReducerAndStoreLifecycleEventsControlAutoPreviewTarget() async {
+        let reducer = EventReducer()
+        let sessionID = "thread"
+
+        func apply(_ event: AgentEvent, to conversation: ConversationStore) async {
+            let output = await reducer.reduce(event, fallbackSessionID: sessionID, outputIdleClearDelay: 0)
+            for mutation in output.messageMutations {
+                switch mutation {
+                case .turnLifecycle(let lifecycle, let metadata, let fallback):
+                    conversation.updateTurnLifecycle(lifecycle, metadata: metadata, fallbackSessionID: fallback)
+                case .assistantDelta(let delta, let metadata, let fallback):
+                    conversation.applyAssistantDelta(delta, metadata: metadata, fallbackSessionID: fallback)
+                case .completed(let message, let metadata, let fallback):
+                    conversation.completeMessage(message, metadata: metadata, fallbackSessionID: fallback)
+                case .system(let text, let id, let kind, let metadata):
+                    conversation.appendSystem(text, sessionID: id, kind: kind, metadata: metadata)
+                case .resolveLatestPendingApproval(let id):
+                    conversation.resolveLatestPendingApproval(sessionID: id)
+                case .resolveLatestPendingUserInput(let id, let skipped):
+                    conversation.resolveLatestPendingUserInput(sessionID: id, skipped: skipped)
+                case .markCurrentAssistantCompleted(let metadata, let fallback, let errorMessage):
+                    conversation.markCurrentAssistantCompleted(metadata: metadata, fallbackSessionID: fallback, errorMessage: errorMessage)
+                }
+            }
+        }
+
+        func latestTarget(in conversation: ConversationStore) -> String? {
+            let rows = ConversationTimelineItemBuilder.items(from: conversation.messages(for: sessionID))
+            return ConversationPreviewTarget.latestReply(in: rows)
+        }
+
+        func metadata(turnID: String?, messageID: String? = nil, lifecycle: ConversationTurnLifecycle? = nil,
+                      error: AgentErrorPayload? = nil) -> AgentEventMetadata {
+            AgentEventMetadata(seq: nil, sessionID: sessionID, turnID: turnID, itemID: messageID,
+                               messageID: messageID, clientMessageID: nil, revision: nil,
+                               createdAt: Date(timeIntervalSince1970: 10),
+                               turnLifecycle: lifecycle, turnError: error)
+        }
+
+        // 1. Live streaming -> intermediate confirmed message -> normal completion.
+        let completedStore = ConversationStore()
+        await apply(.turnStarted(metadata(turnID: "turn-ok")), to: completedStore)
+        await apply(.assistantDelta(AgentDelta(text: "Check [demo](./demo.html)", role: .assistant, kind: .message),
+                                    metadata(turnID: "turn-ok", messageID: "msg-ok")), to: completedStore)
+        XCTAssertNil(latestTarget(in: completedStore))
+        await apply(.messageCompleted(
+            AgentMessage(id: "msg-ok", sessionID: sessionID, turnID: "turn-ok", itemID: "msg-ok",
+                         role: .assistant, content: "Check [demo](./demo.html)", sendStatus: .confirmed),
+            metadata(turnID: "turn-ok", messageID: "msg-ok")
+        ), to: completedStore)
+        XCTAssertNil(latestTarget(in: completedStore), "In-progress turn must wait for turn completion")
+        await apply(.turnCompleted(metadata(turnID: "turn-ok", lifecycle: .completed)), to: completedStore)
+        XCTAssertEqual(latestTarget(in: completedStore), "msg-ok")
+
+        // 2. Live failed turn (with and without error card): sendStatus becomes .confirmed, lifecycle is .failed.
+        for includeError in [false, true] {
+            let failedStore = ConversationStore()
+            await apply(.turnStarted(metadata(turnID: "turn-fail")), to: failedStore)
+            await apply(.assistantDelta(AgentDelta(text: "Check [demo](./demo.html)", role: .assistant, kind: .message),
+                                        metadata(turnID: "turn-fail", messageID: "msg-fail")), to: failedStore)
+            let err = includeError ? AgentErrorPayload(message: "boom", code: nil, retryable: false) : nil
+            await apply(.turnCompleted(metadata(turnID: "turn-fail", lifecycle: .failed, error: err)), to: failedStore)
+            let assistant = failedStore.messages(for: sessionID).first { $0.role == .assistant }
+            XCTAssertEqual(assistant?.sendStatus, .confirmed)
+            XCTAssertEqual(assistant?.turnLifecycle, .failed)
+            XCTAssertNil(latestTarget(in: failedStore))
+        }
+
+        // 3. Live interrupted turn: sendStatus becomes .confirmed, lifecycle is .interrupted.
+        let interruptedStore = ConversationStore()
+        await apply(.turnStarted(metadata(turnID: "turn-stop")), to: interruptedStore)
+        await apply(.assistantDelta(AgentDelta(text: "Check [demo](./demo.html)", role: .assistant, kind: .message),
+                                    metadata(turnID: "turn-stop", messageID: "msg-stop")), to: interruptedStore)
+        await apply(.turnCompleted(metadata(turnID: "turn-stop", lifecycle: .interrupted)), to: interruptedStore)
+        let stoppedAssistant = interruptedStore.messages(for: sessionID).first { $0.role == .assistant }
+        XCTAssertEqual(stoppedAssistant?.sendStatus, .confirmed)
+        XCTAssertEqual(stoppedAssistant?.turnLifecycle, .interrupted)
+        XCTAssertNil(latestTarget(in: interruptedStore))
+
+        // 4. TurnID-less failed/interrupted completion still records lifecycle and blocks auto-preview.
+        for lifecycle in [ConversationTurnLifecycle.failed, .interrupted] {
+            let store = ConversationStore()
+            await apply(.assistantDelta(AgentDelta(text: "Check [demo](./demo.html)", role: .assistant, kind: .message),
+                                        metadata(turnID: nil, messageID: "msg-unscoped")), to: store)
+            await apply(.turnCompleted(metadata(turnID: nil, messageID: "msg-unscoped", lifecycle: lifecycle)), to: store)
+            XCTAssertEqual(store.messages(for: sessionID).first?.turnLifecycle, lifecycle)
+            XCTAssertNil(latestTarget(in: store))
+        }
+
+        // 5. Standalone runtime .error event without turnID blocks preceding assistant reply.
+        let errorEventStore = ConversationStore()
+        await apply(.messageCompleted(
+            AgentMessage(id: "msg-err", sessionID: sessionID, role: .assistant,
+                         content: "Check [demo](./demo.html)", sendStatus: .confirmed),
+            metadata(turnID: nil, messageID: "msg-err")
+        ), to: errorEventStore)
+        await apply(.error(AgentErrorPayload(message: "disconnected", code: nil, retryable: false),
+                           metadata(turnID: nil)), to: errorEventStore)
+        XCTAssertNil(latestTarget(in: errorEventStore))
+    }
+
+    func testHistoryLoadedTurnsControlAutoPreviewTarget() {
+        let sessionID = "thread"
+        let created = Date(timeIntervalSince1970: 100)
+
+        func latestTarget(for history: [CodexHistoryMessage]) -> String? {
+            let store = ConversationStore()
+            store.replaceHistorySnapshot(history, sessionID: sessionID)
+            let rows = ConversationTimelineItemBuilder.items(from: store.messages(for: sessionID))
+            return ConversationPreviewTarget.latestReply(in: rows)
+        }
+
+        // Completed history turn (explicit .completed and legacy nil lifecycle) auto-expands.
+        let completedHistory = [
+            CodexHistoryMessage(id: "u1", role: "user", content: "Build", createdAt: created, turnID: "t1", itemID: "u1", turnLifecycle: .completed),
+            CodexHistoryMessage(id: "a1", role: "assistant", content: "[demo](./demo.html)", createdAt: created.addingTimeInterval(1),
+                                turnID: "t1", itemID: "a1", turnLifecycle: .completed)
+        ]
+        XCTAssertEqual(latestTarget(for: completedHistory), "appserver:t1:a1")
+
+        let legacyHistory = [
+            CodexHistoryMessage(id: "rollout:1", role: "assistant", content: "[demo](./demo.html)", createdAt: created)
+        ]
+        XCTAssertEqual(latestTarget(for: legacyHistory), "rollout:1")
+
+        // Failed, interrupted, and in-progress history turns never auto-expand.
+        for lifecycle in [ConversationTurnLifecycle.failed, .interrupted, .inProgress] {
+            let history = [
+                CodexHistoryMessage(id: "u1", role: "user", content: "Build", createdAt: created, turnID: "t1", itemID: "u1", turnLifecycle: lifecycle),
+                CodexHistoryMessage(id: "a1", role: "assistant", content: "[demo](./demo.html)", createdAt: created.addingTimeInterval(1),
+                                    turnID: "t1", itemID: "a1", turnLifecycle: lifecycle)
+            ]
+            XCTAssertNil(latestTarget(for: history), "History lifecycle \(lifecycle) must not auto-expand")
+        }
+
+        // Harness history failure (assistant has nil lifecycle, trailing system error carries .failed).
+        let harnessFailed = [
+            CodexHistoryMessage(id: "h-msg-1", role: "assistant", content: "[demo](./demo.html)", createdAt: created, turnID: "h-turn-1"),
+            CodexHistoryMessage(id: "runtime-error:h-turn-1", role: "system", kind: .error, content: "Run error",
+                                createdAt: created.addingTimeInterval(1), turnID: "h-turn-1", turnLifecycle: .failed)
+        ]
+        XCTAssertNil(latestTarget(for: harnessFailed))
+
+        // Harness history interruption (assistant has nil lifecycle, followed by interruption marker).
+        let harnessInterrupted = [
+            CodexHistoryMessage(id: "h-msg-2", role: "assistant", content: "[demo](./demo.html)", createdAt: created, turnID: "h-turn-2"),
+            CodexHistoryMessage(id: "h-msg-2-interrupted", role: "system", kind: .warning,
+                                content: L10n.text("harness.reply_interrupted"),
+                                createdAt: created.addingTimeInterval(1), itemID: "h-msg-2-interrupted", sendStatus: .confirmed)
+        ]
+        XCTAssertNil(latestTarget(for: harnessInterrupted))
+    }
+
     private var attachment: PreparedImageAttachment {
         PreparedImageAttachment(dataURL: "data:image/jpeg;base64,AA==", encodedByteCount: 1, pixelWidth: 1, pixelHeight: 1)
     }
 
-    private func makeStore(runtime: String = "codex", writable: Bool = true) -> SessionStore {
-        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+    private func makeStore(runtime: String = "codex", writable: Bool = true,
+                           client: MockSessionStoreClient? = nil) -> SessionStore {
+        let store = if let client {
+            SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                         logStore: LogStore(), clientFactory: { client })
+        } else {
+            SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        }
         let date = Date(timeIntervalSince1970: 1)
         let session = AgentSession(id: "thread", projectID: "project", project: "Demo", dir: "/project", title: "Preview",
                                    status: "history", source: runtime, runtimeProvider: runtime, resumeID: "thread",
@@ -518,6 +1137,29 @@ private final class PreviewLoadObserver: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         finished.fulfill()
+    }
+}
+
+private final class BoundedHTMLReadProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var capturedQuery: String?
+    static var lastQuery: String? { lock.withLock { capturedQuery } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.lock.withLock { Self.capturedQuery = request.url?.query }
+        let oversized = Data(repeating: UInt8(ascii: "A"), count: 24_000)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json", "Content-Length": "\(oversized.count)"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: oversized)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }
 

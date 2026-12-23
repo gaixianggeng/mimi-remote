@@ -17,6 +17,14 @@ extension AppStore {
         let capturedToken = token
         let capturedFingerprint = connectionCredentialFingerprint(capturedToken)
 
+        // 启动探测可能在补查期间先完成。同一主机的新协商结果也不能被旧请求覆盖。
+        func isCurrent() -> Bool {
+            refreshGeneration == capabilityNegotiationGeneration
+                && capturedState == activeHostState
+                && capturedEndpoint == AgentAPIClient.normalizedEndpoint(connectionEndpoint)
+                && capturedFingerprint == connectionCredentialFingerprint(token)
+        }
+
         do {
             let version = try await AgentAPIClient(
                 endpoint: capturedEndpoint,
@@ -30,19 +38,13 @@ extension AppStore {
                     profileName: profile.displayName
                 )
             }
-            guard refreshGeneration == capabilityNegotiationGeneration,
-                  capturedState.scope == activeHostState.scope,
-                  capturedEndpoint == AgentAPIClient.normalizedEndpoint(connectionEndpoint),
-                  capturedFingerprint == connectionCredentialFingerprint(token) else {
+            guard isCurrent() else {
                 CapabilityNegotiationLog.record(capability: capability, decision: .negotiationFailed)
                 return .negotiationFailed
             }
             // Mac 端切换 Agent 会重载 daemon；同 endpoint/token 的 Bundle 仍需重新读取渠道配置。
             _ = try? await activeRuntimeBundle?.refreshConfiguration()
-            guard refreshGeneration == capabilityNegotiationGeneration,
-                  capturedState.scope == activeHostState.scope,
-                  capturedEndpoint == AgentAPIClient.normalizedEndpoint(connectionEndpoint),
-                  capturedFingerprint == connectionCredentialFingerprint(token) else {
+            guard isCurrent() else {
                 CapabilityNegotiationLog.record(capability: capability, decision: .negotiationFailed)
                 return .negotiationFailed
             }
@@ -54,10 +56,7 @@ extension AppStore {
         } catch {
             // 网络、兼容窗口或安装身份校验失败时只撤销 capability 授权，
             // 不清理当前 Host 的凭据、草稿或基础会话连接。
-            if refreshGeneration == capabilityNegotiationGeneration,
-               capturedState.scope == activeHostState.scope,
-               capturedEndpoint == AgentAPIClient.normalizedEndpoint(connectionEndpoint),
-               capturedFingerprint == connectionCredentialFingerprint(token) {
+            if isCurrent() {
                 replaceCapabilityNegotiation(.notNegotiated, preserving: capturedState)
             }
             CapabilityNegotiationLog.record(capability: capability, decision: .negotiationFailed)
