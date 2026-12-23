@@ -508,6 +508,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 	if forwardedHistory != nil && forward && policyErr == nil {
 		forwardPayload, releasePins = p.restoreHistoryScreenshots(forwardPayload, *forwardedHistory)
 		p.router.observeAgentProducedFiles(forwardPayload)
+		p.prepareForkHTMLProof(forwardPayload, forwardedHistory)
 	}
 	return upstreamFrameDecision{
 		forwardPayload:  forwardPayload,

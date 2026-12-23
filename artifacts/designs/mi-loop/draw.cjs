@@ -70,18 +70,37 @@ const linuxTrayFiles = {
   offline: 'mimi-remote-offline-symbolic.svg'
 }
 
-function loopInBox([x, y, width]) {
+function loopInBox([x, y, width], color) {
   const [vx, vy, vw] = m.menubar.viewBox
   const scale = (width / vw).toFixed(9)
   return '<g transform="translate('+x+' '+y+') scale('+scale+') translate('+(-vx)+' '+(-vy)+')">'+
-    glyph(linuxTrayColor)+'</g>'
+    glyph(color)+'</g>'
+}
+
+// Finder 的图标中心分别在 (170,185) 和 (490,185)，箭头保留在两个拖放区域之间。
+function installerSvg() {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="660" height="400" viewBox="0 0 660 400">
+<defs>
+<linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+<stop stop-color="#edddfa"/><stop offset="0.28" stop-color="#fcf7f3"/>
+<stop offset="0.70" stop-color="#fcf7f3"/><stop offset="1" stop-color="#dcedfe"/>
+</linearGradient>
+<linearGradient id="arrow">
+<stop stop-color="#c997ff"/><stop offset="1" stop-color="#70d6ff"/>
+</linearGradient>
+</defs>
+<rect width="660" height="400" fill="url(#paper)"/>
+<path d="M258 193 C259 200 269 209 294 207 C323 205 352 187 390 199 L383 202 Q381 206 385 206 L401 200 L386 189 Q382 188 384 192 L390 196 C353 183 321 199 293 201 C274 203 265 199 262 192 Q259 189 258 193Z" fill="url(#arrow)"/>
+<g opacity="0.09">${loopInBox([540, 322, 90], m.colors.light[1])}</g>
+</svg>
+`
 }
 
 // Linux symbolic 状态图标：正常显示回环，需要处理在右侧加感叹号，已停止在下方加暂停条。
 function linuxTraySvg(state) {
   const layout = linuxTrayLayout[state]
   assert.ok(layout, 'unknown Linux tray state: '+state)
-  let body = loopInBox(layout.loop)
+  let body = loopInBox(layout.loop, linuxTrayColor)
   if (layout.bang) {
     const {x, top, bottom, dotY} = layout.bang
     body += '<path d="M'+x+' '+top+'V'+bottom+'" fill="none" stroke="'+linuxTrayColor+'" stroke-width="2.2" stroke-linecap="round"/>'+
@@ -126,7 +145,7 @@ function check() {
 if (require.main===module) {
   check()
   const trayDir = path.join(__dirname,'..','..','..','cmd','mimi-remote-tray','assets')
-  const targets = [['Mimi-MenuBar.svg', menubarSvg()]]
+  const targets = [['Mimi-MenuBar.svg', menubarSvg()], ['Mimi-Installer.svg', installerSvg()]]
   for (const mode of Object.keys(m.colors)) {
     targets.push(['B-Loop-'+mode+'.svg', svg(mode)])
   }

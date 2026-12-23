@@ -91,9 +91,6 @@ fi
 ios_icon_dir="$ROOT_DIR/ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset"
 cp "$temp_dir/master.png" "$ios_icon_dir/AppIcon-ios-marketing-1024x1024@1x.png"
 cp "$temp_dir/dark-master.png" "$ios_icon_dir/AppIcon-ios-dark-1024x1024.png"
-activity_dir="$ROOT_DIR/ios/MimiRemote/WidgetExtension/WidgetAssets.xcassets/LiveActivityAppIcon.imageset"
-generate_icon "$activity_dir/LiveActivityAppIcon@2x.png" 80
-generate_icon "$activity_dir/LiveActivityAppIcon@3x.png" 120
 
 mac_targets=(
   "AppIconMac-16x16.png:16"
@@ -123,6 +120,10 @@ cp "$temp_dir/master.png" "$ROOT_DIR/web/assets/app-icon.png"
 generate_icon "$ROOT_DIR/web/assets/apple-touch-icon.png" 180
 generate_icon "$ROOT_DIR/web/assets/favicon.png" 64
 if [[ "$from_formula" == true ]]; then
+  # PNG 旧入口带方底，不能覆盖连接页和 Widget 的透明模板。
+  activity_dir="$ROOT_DIR/ios/MimiRemote/WidgetExtension/WidgetAssets.xcassets/LiveActivityAppIcon.imageset"
+  cp "$temp_dir/LiveActivityAppIcon@2x.png" "$temp_dir/LiveActivityAppIcon@3x.png" "$activity_dir/"
+  cp "$temp_dir/dmg-background.png" "$ROOT_DIR/scripts/assets/macos-installer/"
   cp "$temp_dir/app-icon-256.webp" "$ROOT_DIR/web/assets/"
   cp "$temp_dir/mimi-remote.ico" "$ROOT_DIR/packaging/windows/"
   cp "$temp_dir/mimi-remote-tray-white.ico" "$ROOT_DIR/packaging/windows/"
