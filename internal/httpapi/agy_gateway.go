@@ -984,6 +984,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	defer client.Close()
+	defer r.bindHTMLClient(client, req)()
 
 	if !r.cfg.Agy.Enabled {
 		writeGatewayRuntimeError(client, "AGY_DISABLED", "Antigravity runtime 未启用")

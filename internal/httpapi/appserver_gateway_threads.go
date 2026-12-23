@@ -508,6 +508,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 	if forwardedHistory != nil && forward && policyErr == nil {
 		forwardPayload, releasePins = p.restoreHistoryScreenshots(forwardPayload, *forwardedHistory)
 		p.router.observeAgentProducedFiles(forwardPayload)
+		p.recordHistoryTurnOutcomes(forwardPayload, *forwardedHistory)
 	}
 	return upstreamFrameDecision{
 		forwardPayload:  forwardPayload,
@@ -620,6 +621,7 @@ func (p *appServerGatewayPolicy) trackUpstreamTurnLifecycle(frame *appServerGate
 	if p == nil || frame == nil || gatewayErrorWillRetry(frame) {
 		return
 	}
+	p.observeTurnOutcomeNotification(frame)
 	method := strings.TrimSpace(frame.Method)
 	if method != "turn/started" && method != "turn/completed" && method != "thread/closed" && method != "error" {
 		return
