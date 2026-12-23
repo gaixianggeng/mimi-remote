@@ -442,7 +442,8 @@ extension SessionStore {
             return false
         }
         if let policyFailure = historyPolicyFailure(from: error) {
-            recordGlobalHistoryCooldown(error, delay: policyFailure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds)
+            let delay = historyPolicyRetryDelay(for: policyFailure)
+            recordGlobalHistoryCooldown(error, delay: delay)
             switch job.loadMode {
             case .full where policyFailure.isGatewayBusy
                 && job.allowPolicyRetry
@@ -451,10 +452,6 @@ extension SessionStore {
                 // 首页发的都是 summary 的 thread/turns/list，命中同一份预算：降级既绕不开限流，
                 // 还会把“繁忙”误报成“内容较大”、再叠加“15 秒后重试缩略历史”，最后停在
                 // 没有 item 补齐的缩略历史。因此保持 full(summary-first) 原地有限次退避。
-                let delay = policyFailure.retryAfterNanoseconds
-                    ?? (policyFailure.reason == "history_request_in_flight"
-                        ? 1_000_000_000
-                        : historyPolicyRetryFallbackNanoseconds)
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled else { return false }
                 if let selectedSessionID, selectedSessionID != sessionID { return false }
@@ -530,7 +527,6 @@ extension SessionStore {
             case .economy where policyFailure.reason == "history_response_too_large":
                 break
             case .economy where job.allowPolicyRetry:
-                let delay = policyFailure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
                 let seconds = policyFailure.retryAfterSeconds ?? Int((delay + 999_999_999) / 1_000_000_000)
                 let message = L10n.plural("ui.compact_history_retry_seconds_count", count: seconds)
                 if !effectiveQuiet {
@@ -725,6 +721,11 @@ extension SessionStore {
             || message.contains("临时限流")
             || message.contains("响应过大")
             || message.contains("内容过大")
+    }
+
+    func historyPolicyRetryDelay(for failure: HistoryPolicyFailure) -> UInt64 {
+        failure.retryAfterNanoseconds
+            ?? (failure.reason == "history_request_in_flight" ? 1_000_000_000 : historyPolicyRetryFallbackNanoseconds)
     }
 
     func boundedHistoryPolicyRetryNanoseconds(_ nanoseconds: UInt64) -> UInt64 {
