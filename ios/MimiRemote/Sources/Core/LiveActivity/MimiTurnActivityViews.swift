@@ -3,7 +3,7 @@ import SwiftUI
 /// Live Activity 的锁屏与灵动岛视图（#830）。只依赖 SwiftUI，同时编译进 App 与 Widget 扩展：
 /// Widget 扩展把它们装进 ActivityConfiguration，App 侧只用于渲染检查，不直接展示。
 enum MimiTurnActivityStyle {
-    /// 运行中沿用车载状态 Widget 的品牌紫；其余状态用系统语义色，深浅色都清楚。
+    /// 运行中保留紫色，其他状态使用系统语义色，独立于字标的颜色。
     static func tint(_ status: MimiTurnActivityStatus) -> Color {
         switch status {
         case .running: return Color(red: 0.45, green: 0.24, blue: 0.88)
@@ -54,23 +54,17 @@ struct MimiTurnActivityTimer: View {
     }
 }
 
-/// 锁屏卡片与系统通知同一套读法（#857）：左侧 App 图标，标题一行（右侧次要色计时，
+/// 锁屏卡片与系统通知同一套读法（#857）：左侧透明字标，标题一行（右侧次要色计时，
 /// 位置同通知的时间戳），下面一行状态。状态色只留在小圆点上，文字用次要色，
 /// 与通知正文同一档；背景由 Widget 设成半透明，和通知的磨砂底一致。
 struct MimiTurnActivityLockScreenView: View {
     let presentation: MimiTurnActivityPresentation
-    let appIcon: Image
     let isStale: Bool
     let staleText: String
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            appIcon
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 38, height: 38)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .accessibilityHidden(true)
+            MimiLoopMark(width: 38)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(presentation.title)

@@ -2,28 +2,21 @@ import SwiftUI
 
 /// 首次连接一台电脑时的过渡界面。
 ///
-/// 冷启动和切换电脑期间，居中的圆环和标题一起说明正在连接哪台电脑。
-/// 圆环中心对准屏幕纵向正中。调用方应把它铺在整页上（而不是塞进列表行），
-/// 会话页与工作区页的落点才会一致，切换 Tab 时圆环不跳。
+/// 冷启动和切换电脑共用这一页。字标在会话页、工作区页上保持同一个中心。
 struct ConnectionWarmUpView: View {
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
 
-    /// 标题。默认写成"正在连接 <电脑名>"，调用方可替换成本页面更贴切的说法。
-    var headline: String?
     /// 说明文案。默认解释"通道正在建立"，调用方可替换成本页面更贴切的说明。
     var message: String?
 
     var body: some View {
-        LoadingStateView(title: resolvedHeadline, message: resolvedMessage)
+        LoadingStateView(title: resolvedHeadline, message: resolvedMessage, indicator: .connection)
             .accessibilityIdentifier("connection.warmUp")
     }
 
     /// 连接目标写在标题里。用户同时配对多台电脑时，"正在连接" 本身并不足以说明发生了什么。
     private var resolvedHeadline: String {
-        if let headline, !headline.isEmpty {
-            return headline
-        }
         let targetName = appStore.connectionProfiles.first {
             $0.id == sessionStore.connectionSwitchTargetProfileID
         }?.displayName
