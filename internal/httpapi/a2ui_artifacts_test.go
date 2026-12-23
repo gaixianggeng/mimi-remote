@@ -163,6 +163,9 @@ func (f a2uiFixture) request(t *testing.T, body any, edit func(*http.Request)) *
 }
 
 func TestA2UIArtifactExtractionAndCodeFenceExclusions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX workspace path extraction is disabled on Windows")
+	}
 	workspace := "/private/tmp/workspace"
 	configured := "/tmp/workspace"
 	content := strings.Join([]string{
