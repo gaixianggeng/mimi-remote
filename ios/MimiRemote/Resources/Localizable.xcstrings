@@ -60843,13 +60843,29 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When you need structured choices or numeric input from the user, emit a single self-contained A2UI 1.0 createSurface JSONL line using only Column, Row, Text (body/caption), Divider, ChoicePicker, and Slider. Use camelCase component IDs, put initial values in dataModel, bind every input with @path, and do not set sendDataModel or actions."
+            "value": "Create an interactive A2UI 1.0 form for the request below: save a single self-contained createSurface JSONL line as a .a2ui.jsonl file inside the current workspace, and include a workspace-relative Markdown link to that file in your final reply prose (not only inside a code block). Use only Column, Row, Text (body or caption variants only), Divider, ChoicePicker, and Slider; use camelCase for surfaceId and all component IDs; put initial values in dataModel; bind every input with @path; and do not set sendDataModel or any actions/function calls. Reference format:"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "需要向用户收集结构化选项或数值时，请输出单行自包含的 A2UI 1.0 createSurface JSONL，仅使用 Column、Row、Text（仅 body/caption）、Divider、ChoicePicker 与 Slider。组件 ID 使用 camelCase，初始值写在 dataModel 中，所有输入控件通过 @path 绑定，不得启用 sendDataModel 或任何 action/函数调用。"
+            "value": "请根据下方需求生成一张可交互的 A2UI 1.0 表单：把单行自包含的 createSurface JSONL 保存为当前工作区内的 .a2ui.jsonl 文件，并在最终回复正文中给出指向该文件的工作区相对路径 Markdown 链接（不要只放在代码块中）。仅使用 Column、Row、Text（variant 仅用 body 或 caption）、Divider、ChoicePicker 与 Slider；surfaceId 与所有组件 ID 均使用 camelCase；初始值写在 dataModel 中，所有输入控件通过 @path 绑定，不得启用 sendDataModel 或任何 action/函数调用。参考格式如下："
+          }
+        }
+      }
+    },
+    "ui.a2ui_p0_prompt_request_slot": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request: "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我的需求："
           }
         }
       }

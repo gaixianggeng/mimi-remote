@@ -15,13 +15,11 @@ enum A2UIP0Prompt {
         L10n.text("ui.a2ui_p0_prompt_instructions", language: language)
     }
 
-    static func visiblePrompt(for language: AppLanguage = AppLanguage.stored()) -> String {
-        """
-        \(instructions(for: language))
+    static func requestSlot(for language: AppLanguage = AppLanguage.stored()) -> String {
+        L10n.text("ui.a2ui_p0_prompt_request_slot", language: language)
+    }
 
-        ```jsonl
-        \(writableExampleJSONL)
-        ```
-        """
+    static func visiblePrompt(for language: AppLanguage = AppLanguage.stored()) -> String {
+        "\(instructions(for: language))\n\n```jsonl\n\(writableExampleJSONL)\n```\n\n\(requestSlot(for: language))"
     }
 }
