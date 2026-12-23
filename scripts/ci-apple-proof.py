@@ -18,8 +18,10 @@ GO_TARGETS = "go1.25.0|ubuntu24.04-arm64|linux-amd64+arm64|windows-amd64"
 IOS_UI_TEST_COUNT = 5 + 6
 SHA = re.compile(r"[0-9a-f]{40}")
 
-# 仅当改动触及某 lane 实际执行的 workflow / action、共享门禁或未知 .github 路径时，
-# 才禁止该 lane 复用 Studio 证明；其余未受影响的 lane 仍可走 Studio，避免被无关改动拖去托管排队。
+# 已知 workflow 改动按 Studio 实际替代的 job 定义判定：job 步骤、环境或矩阵未变时
+# 可复用 Studio 证明，编排/非 Studio job 改动仍由 GitHub Ubuntu 侧执行校验；一旦改动
+# 涉及 Studio 替代的 job，则对应 lane 回退托管。apple-route.yml 信任入口、
+# 未执行的自定义 Action 与未知 .github/ 路径始终保持托管（fail-closed）。
 SAFE_GITHUB_FILES = frozenset({
     b".github/dependabot.yml",
     b".github/pull_request_template.md",
@@ -31,15 +33,35 @@ SAFE_GITHUB_FILES = frozenset({
     b".github/workflows/claude-bridge-ci.yml",
     b".github/workflows/nightly.yml",
     b".github/workflows/release.yml",
+    b".github/workflows/pr-gate.yml",
+    b".github/workflows/main-ci.yml",
 })
 SAFE_GITHUB_PREFIXES = (b".github/issue_template/",)
-LANE_GITHUB_FILES = {
-    b".github/workflows/ios-ci.yml": frozenset({"ios", "ios_ui"}),
-    b".github/workflows/ios-full-tests.yml": frozenset({"full"}),
-    b".github/workflows/macos-ci.yml": frozenset({"macos"}),
-    b".github/workflows/darwin-go.yml": frozenset({"darwin_go"}),
-    b".github/workflows/tailcat-desktop.yml": frozenset({"tailcat"}),
-    b".github/workflows/go-ci.yml": frozenset({"linux_go"}),
+WORKFLOW_JOBS = {
+    b".github/workflows/ios-ci.yml": (
+        frozenset({"ios", "ios_ui"}),
+        ("apple-route", "ios-preflight", "conversation-regressions", "image-recovery-ui-regressions"),
+    ),
+    b".github/workflows/ios-full-tests.yml": (
+        frozenset({"full"}),
+        ("apple-route", "full-xctest"),
+    ),
+    b".github/workflows/macos-ci.yml": (
+        frozenset({"macos"}),
+        ("apple-route", "build-and-test"),
+    ),
+    b".github/workflows/darwin-go.yml": (
+        frozenset({"darwin_go"}),
+        ("apple-route", "test"),
+    ),
+    b".github/workflows/tailcat-desktop.yml": (
+        frozenset({"tailcat"}),
+        ("apple-route", "native"),
+    ),
+    b".github/workflows/go-ci.yml": (
+        frozenset({"linux_go"}),
+        ("go-route", "verify", "verify-windows"),
+    ),
 }
 LANE_GITHUB_PREFIXES = (
     (b".github/actions/setup-ios-simulator/", frozenset({"ios", "ios_ui", "full"})),
@@ -77,17 +99,49 @@ def api(commit, resource):
     return data
 
 
-def _github_path_lanes(path):
-    if path != b".github" and not path.startswith(b".github/"):
+def _workflow_signature(data, jobs):
+    proc = subprocess.run(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+        input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,
+    )
+    if proc.returncode != 0:
+        raise ValueError("workflow parse failed")
+    workflow = json.loads(proc.stdout)
+    if not isinstance(workflow, dict):
+        raise ValueError("workflow root")
+    entries = workflow.get("jobs") or {}
+    if not isinstance(entries, dict):
+        raise ValueError("workflow jobs")
+    return (workflow.get("env"), workflow.get("defaults"),
+            tuple((name, entries.get(name)) for name in jobs))
+
+
+def _workflow_jobs_changed(base, candidate, path, jobs):
+    if not SHA.fullmatch(str(base)) or not SHA.fullmatch(str(candidate)):
+        return True
+    try:
+        old = git("show", f"{base}:{path.decode('ascii')}")
+        new = git("show", f"{candidate}:{path.decode('ascii')}")
+        return _workflow_signature(old, jobs) != _workflow_signature(new, jobs)
+    except (OSError, ValueError, UnicodeDecodeError, subprocess.SubprocessError):
+        return True
+
+
+def _github_path_lanes(path, base=None, candidate=None):
+    lowered = path.lower()
+    if lowered != b".github" and not lowered.startswith(b".github/"):
         return frozenset()
-    if path in SAFE_GITHUB_FILES or path.startswith(SAFE_GITHUB_PREFIXES):
+    if lowered in SAFE_GITHUB_FILES or lowered.startswith(SAFE_GITHUB_PREFIXES):
         return frozenset()
-    if path in LANE_GITHUB_FILES:
-        return LANE_GITHUB_FILES[path]
+    if lowered in WORKFLOW_JOBS:
+        if path != lowered:
+            return ALL_LANES
+        lanes, jobs = WORKFLOW_JOBS[lowered]
+        return lanes if _workflow_jobs_changed(base, candidate, path, jobs) else frozenset()
     for prefix, lanes in LANE_GITHUB_PREFIXES:
-        if path.startswith(prefix):
+        if lowered.startswith(prefix):
             return lanes
-    # 共享门禁（pr-gate、main-ci、apple-route）和任何未知 .github 路径保持全禁（fail-closed）。
+    # apple-route.yml 信任入口、未执行的自定义 Action 和任何未知 .github 路径保持全禁（fail-closed）。
     return ALL_LANES
 
 
@@ -96,20 +150,20 @@ def blocked_lanes(base, head, commit):
     for revision in (f"{base}...{head}", f"{base}..{commit}"):
         paths = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                     "--ignore-submodules=none", "--name-only", "-z", revision, "--")
-        for path in paths.lower().split(b"\0"):
+        for path in paths.split(b"\0"):
             if not path:
                 continue
-            blocked.update(_github_path_lanes(path))
+            blocked.update(_github_path_lanes(path, base, commit))
             if blocked == ALL_LANES:
                 return ALL_LANES
     return frozenset(blocked)
 
 
 def changes_policy(base, head, commit, lane=None):
-    # GitHub loads this verifier from base main. Studio runs the reviewed merge
-    # tree, but it does not execute workflow job configuration. Keep each lane's
-    # own workflow/action changes and any shared/unknown .github/ changes on
-    # hosted validation, while letting unaffected lanes reuse Studio proofs.
+    # GitHub loads this verifier from base main. Workflow edits reuse a Studio
+    # proof only when the jobs Studio replaces match base; orchestration and
+    # non-Studio job changes still run on GitHub Ubuntu. Route trust, shared
+    # actions not run by Studio and unknown .github/ paths stay hosted.
     blocked = blocked_lanes(base, head, commit)
     if lane is None:
         return blocked == ALL_LANES

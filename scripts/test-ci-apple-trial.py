@@ -73,7 +73,7 @@ class AppleTrialTests(unittest.TestCase):
         self.assertIn("verify-pr core", trial.ios_jobs()[2][2])
         self.assertIn("verify-pr ui", trial.ios_jobs()[3][2])
         self.assertEqual(simulate("false", "true", "false", "macos/MimiRemoteMac/file"), ["mac"])
-        # 按 lane 跳过托管验证项：仅 ios-full-tests.yml 变更时仍可在 Studio 跑 ios_ui；仅 ios-ci.yml 变更时可跑 full。
+        # 按传入的 blocked lane 跳过对应托管验证项：blocked full 时仍可跑 ios_ui，blocked ios_ui 时可跑 full。
         self.assertEqual(simulate("true", "false", "false", ".github/workflows/ios-full-tests.yml", blocked={"full"}),
                          ["localization", "preflight", "image"])
         self.assertEqual(simulate("true", "false", "false", "config/ios-tests/nightly-classes.txt", blocked={"ios_ui"}),
@@ -127,6 +127,29 @@ class AppleTrialTests(unittest.TestCase):
         self.assertEqual(trial.execute("false | true", 5), 1)
         self.assertEqual(trial.execute("exit 75", 5), 75)
         self.assertEqual(trial.execute("sleep 4", 0.05), 124)
+
+    def test_terminate_group_accepts_disappearing_process_group(self):
+        class Proc:
+            pid = 123
+
+            def poll(self):
+                return None
+
+            def wait(self):
+                return -15
+
+        calls = []
+
+        def killpg(pid, sig):
+            calls.append(sig)
+            if pid != 123:
+                raise AssertionError(f"unexpected pgid {pid}")
+            if sig == 0:
+                raise PermissionError(1, "Operation not permitted")
+
+        with patch.object(trial.os, "killpg", side_effect=killpg):
+            trial._terminate_group(Proc())
+        self.assertEqual(calls, [trial.signal.SIGTERM, 0])
 
     def test_go_overlaps_preflight_and_failure_skips_core_and_image(self):
         jobs = [(name, 3, "true") for name in ("localization", "preflight", "core", "image", "darwin", "linux")]
