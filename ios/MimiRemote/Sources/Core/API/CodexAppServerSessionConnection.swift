@@ -41,10 +41,19 @@ extension CodexAppServerSessionRuntime {
 
         let gatewayURL = try gatewayURL(from: config)
         let next = CodexAppServerConnection(transport: transportFactory(), requestTimeout: requestTimeout)
-        let task = Task { [next, gatewayURL, token] in
+        let allowsA2UI = allowsA2UIArtifact
+        let task = Task { [weak self, next, gatewayURL, token, allowsA2UI] in
             let notifications = await next.notifications()
             let serverRequests = await next.serverRequests()
-            try await next.connect(url: gatewayURL, token: token, initializeTimeout: handshakeTimeout)
+            await next.setA2UIEventHandler { [weak self, weak next] event in
+                Task { await self?.forwardA2UIEvent(event, from: next) }
+            }
+            try await next.connect(
+                url: gatewayURL,
+                token: token,
+                initializeTimeout: handshakeTimeout,
+                allowsA2UIArtifact: allowsA2UI
+            )
             return CodexAppServerPreparedConnection(
                 connection: next,
                 notifications: notifications,
@@ -228,6 +237,7 @@ extension CodexAppServerSessionRuntime {
             emitUserInputResolved(sessionID: sessionID, skipped: false)
         }
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
         await endedConnection.disconnect()
     }
 

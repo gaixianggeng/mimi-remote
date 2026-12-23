@@ -371,6 +371,11 @@ final class SessionStore: ObservableObject {
     var unobservedQuote: HostSessionLease?
     let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
+    /// 服务端通过当前授权连接下发的无密级 A2UI 描述符（仅内存，切换主机/断线即清空）。
+    @Published var a2uiDescriptorsByItem: [A2UIArtifactItemKey: [A2UIArtifactDescriptor]] = [:]
+    var a2uiDescriptorOrderByRuntime: [String: [A2UIArtifactItemKey]] = [:]
+    @Published var a2uiRevocationVersion: UInt64 = 0
+    @Published var lastRevokedA2UITurn: A2UIRevokedTurnEvent?
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {
         guard scope != .none else {
@@ -391,6 +396,7 @@ final class SessionStore: ObservableObject {
     func clearFileUploadsForConnectionChange() {
         fileUploadStore.cancelAll()
         latestFileUploadCompletion = nil
+        clearAllA2UIArtifacts()
     }
 
     // Goal / Plan 选择同样需要跨横竖屏 View 重建，但不应持久化到下次启动。

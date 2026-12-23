@@ -126,6 +126,7 @@ final class AppServerRuntimeBundle {
     init(
         endpoint: String,
         token: String,
+        allowsA2UIArtifact: Bool = false,
         harnessFactory: HarnessSessionClientFactory? = nil,
         routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
     ) {
@@ -138,7 +139,8 @@ final class AppServerRuntimeBundle {
             built[provider] = CodexAppServerSessionRuntime(
                 endpoint: endpoint,
                 token: token,
-                runtimeProvider: provider
+                runtimeProvider: provider,
+                allowsA2UIArtifact: allowsA2UIArtifact
             )
         }
         appServerRuntimeOrder = providers
@@ -152,6 +154,7 @@ final class AppServerRuntimeBundle {
         endpoint: String,
         token: String,
         requestTimeout: TimeInterval = 20,
+        allowsA2UIArtifact: Bool = false,
         preparedConfig: CodexAppServerConfigResponse,
         harnessFactory: HarnessSessionClientFactory? = nil,
         configProvider suppliedConfigProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
@@ -168,6 +171,7 @@ final class AppServerRuntimeBundle {
                 endpoint: endpoint,
                 token: token,
                 runtimeProvider: provider,
+                allowsA2UIArtifact: allowsA2UIArtifact,
                 transportFactory: transportFactory,
                 requestTimeout: requestTimeout,
                 initialConfig: preparedConfig,
@@ -235,6 +239,24 @@ final class AppServerRuntimeBundle {
         Task {
             for runtime in runtimes {
                 await runtime.setSessionIndexObserver(observer)
+            }
+        }
+    }
+
+    func setAllowsA2UIArtifact(_ enabled: Bool) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setAllowsA2UIArtifact(enabled)
+            }
+        }
+    }
+
+    func setA2UIArtifactObserver(_ observer: (@Sendable (A2UIArtifactEvent) -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setA2UIArtifactObserver(observer)
             }
         }
     }

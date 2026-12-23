@@ -25,6 +25,7 @@ struct ConversationTimelineView: View {
     @Environment(\.openSubagentSession) private var openSubagentSession
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationHTMLContext) private var conversationHTMLContext
+    @Environment(\.conversationA2UIContext) private var conversationA2UIContext
     @Environment(\.conversationOpenDevices) private var conversationOpenDevices
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -997,6 +998,7 @@ struct ConversationTimelineView: View {
             openSubagentSession: openSubagentSession,
             presentConversationImageGallery: presentConversationImageGallery,
             conversationHTMLContext: conversationHTMLContext,
+            conversationA2UIContext: conversationA2UIContext,
             automaticPreviewMessageID: automaticPreviewMessageID,
             conversationOpenDevices: conversationOpenDevices,
             horizontalSizeClass: horizontalSizeClass,
@@ -1052,6 +1054,26 @@ struct ConversationTimelineView: View {
             hasher.combine(htmlScope.allowsVisualization)
             hasher.combine(htmlScope.available)
             hasher.combine(ObjectIdentifier(htmlContext.previews))
+        }
+        if let a2uiContext = conversationA2UIContext {
+            let a2uiScope = a2uiContext.scope
+            hasher.combine(String(describing: a2uiScope.selection))
+            hasher.combine(a2uiScope.provider)
+            hasher.combine(a2uiScope.socketGeneration)
+            hasher.combine(a2uiScope.credentialGeneration)
+            hasher.combine(a2uiScope.allowsA2UI)
+            hasher.combine(a2uiScope.available)
+            hasher.combine(ObjectIdentifier(a2uiContext.controller))
+            if let sessionID = a2uiContext.scope.selection.sessionID {
+                let matching = a2uiContext.descriptorsByItem
+                    .filter { $0.key.sessionID == sessionID }
+                    .sorted { ($0.key.turnID, $0.key.itemID) < ($1.key.turnID, $1.key.itemID) }
+                hasher.combine(matching.count)
+                for (key, descriptors) in matching {
+                    hasher.combine(key)
+                    hasher.combine(descriptors)
+                }
+            }
         }
         hasher.combine(automaticPreviewMessageID)
         hasher.combine(themeInterfaceStyle)

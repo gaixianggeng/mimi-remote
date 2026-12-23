@@ -206,9 +206,11 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 
 actor CodexAppServerSessionRuntime {
     let htmlReader: CodexHTMLReader
+    let a2uiReader: A2UIArtifactReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
+    var allowsA2UIArtifact: Bool
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -274,6 +276,7 @@ actor CodexAppServerSessionRuntime {
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
+    var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -358,8 +361,10 @@ actor CodexAppServerSessionRuntime {
         endpoint: String,
         token: String,
         runtimeProvider: String = "codex",
+        allowsA2UIArtifact: Bool = false,
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
         htmlReader: CodexHTMLReader = CodexHTMLReader(),
+        a2uiReader: A2UIArtifactReader = A2UIArtifactReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -375,8 +380,10 @@ actor CodexAppServerSessionRuntime {
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
+        self.allowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
         self.htmlReader = htmlReader
+        self.a2uiReader = a2uiReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds

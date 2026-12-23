@@ -78,4 +78,36 @@ extension AppStore {
         }
         return capabilityDecision(for: lease.capability) == .enabled
     }
+
+    static func isRetryableTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else {
+            return false
+        }
+        switch urlError.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+             .networkConnectionLost, .notConnectedToInternet, .internationalRoamingOff,
+             .callIsActive, .dataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isRetryableGatewayInitializationError(_ error: Error) -> Bool {
+        if isCredentialInvalidatingError(error) {
+            return false
+        }
+        if isRetryableTransportError(error) {
+            return true
+        }
+        guard let connectionError = error as? CodexAppServerConnectionError else {
+            return false
+        }
+        switch connectionError {
+        case .disconnected, .notInitialized, .timeout, .transport, .outcomeUnknown, .decoding:
+            return true
+        case .duplicateRequestID, .appServer:
+            return false
+        }
+    }
 }

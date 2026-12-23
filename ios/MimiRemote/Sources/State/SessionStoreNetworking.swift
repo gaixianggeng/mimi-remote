@@ -102,6 +102,13 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
 
 protocol SessionStoreAPIClient: FileImageReading {
     func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult
     func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)?
     func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
@@ -208,6 +215,16 @@ protocol SessionStoreAPIClient: FileImageReading {
 extension SessionStoreAPIClient {
     func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
         throw HTMLPreviewFailure.unavailable
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        throw A2UIArtifactFetchFailure.unavailable
     }
 
     func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? { nil }

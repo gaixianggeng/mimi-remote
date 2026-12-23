@@ -3,7 +3,7 @@ import Foundation
 
 /// P0 阶段最小双语可见能力提示与可直接通过严格校验的自包含可写 `.a2ui.jsonl` 示例。
 ///
-/// 本阶段保持隔离（暂不接入生产 Composer），供 P0.2 单测与后续 Wave 2 多 Agent 提示词验证使用。
+/// 供 Composer 快捷短语插入到可见草稿中（不注入隐藏系统提示词，不自动发送）。
 enum A2UIP0Prompt {
     /// 单行自包含 A2UI 1.0 可写表单示例：合法 camelCase ID、`body`/`caption`、
     /// `dataModel` + `@path` 绑定、仅 6 个 P0 白名单控件且禁用 `sendDataModel`。

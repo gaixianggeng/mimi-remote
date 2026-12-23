@@ -27,6 +27,7 @@ struct ConversationTimelineEnvironmentBridge {
     let openSubagentSession: OpenSubagentSessionAction
     let presentConversationImageGallery: ((ConversationImageGalleryPresentation) -> Void)?
     let conversationHTMLContext: ConversationHTMLContext?
+    let conversationA2UIContext: ConversationA2UIContext?
     let automaticPreviewMessageID: String?
     let conversationOpenDevices: ConversationDeviceSettingsOpener?
     let horizontalSizeClass: UserInterfaceSizeClass?
@@ -60,6 +61,7 @@ struct ConversationTimelineEnvironmentBridge {
             .environment(\.openSubagentSession, openSubagentSession)
             .environment(\.presentConversationImageGallery, presentConversationImageGallery)
             .environment(\.conversationHTMLContext, conversationHTMLContext)
+            .environment(\.conversationA2UIContext, conversationA2UIContext)
             .environment(\.automaticPreviewMessageID, automaticPreviewMessageID)
             .environment(\.conversationOpenDevices, conversationOpenDevices)
             .environment(\.horizontalSizeClass, horizontalSizeClass)

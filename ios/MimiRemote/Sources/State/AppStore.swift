@@ -72,6 +72,7 @@ final class AppStore: ObservableObject {
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
                 installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
+                installA2UIArtifactObserver(on: activeRuntimeBundle)
             }
         }
     }
@@ -89,6 +90,11 @@ final class AppStore: ObservableObject {
             if let activeRuntimeBundle {
                 installSessionIndexObserver(on: activeRuntimeBundle)
             }
+        }
+    }
+    var a2uiArtifactObserver: ((A2UIArtifactEvent) -> Void)? {
+        didSet {
+            if let activeRuntimeBundle { installA2UIArtifactObserver(on: activeRuntimeBundle) }
         }
     }
     private var credentialSuspensionTask: Task<Void, Never>?
@@ -519,7 +525,10 @@ final class AppStore: ObservableObject {
         return MultiRuntimeSessionWebSocketClient(bundle: bundle)
     }
 
-    func replaceCapabilityNegotiation(_ negotiation: HostCapabilityNegotiation, preserving state: ActiveHostState) { activeHostState = state.replacingCapabilityNegotiation(with: negotiation) }
+    func replaceCapabilityNegotiation(_ negotiation: HostCapabilityNegotiation, preserving state: ActiveHostState) {
+        activeHostState = state.replacingCapabilityNegotiation(with: negotiation)
+        activeRuntimeBundle?.setAllowsA2UIArtifact(allowsA2UIArtifact)
+    }
 
     func prepareConnectionSettings(
         endpoint: String,
@@ -1704,6 +1713,7 @@ final class AppStore: ObservableObject {
             let bundle = AppServerRuntimeBundle(
                 endpoint: activeEndpoint,
                 token: token,
+                allowsA2UIArtifact: version.capabilityNegotiation.decision(for: CodexHTMLAccess.a2uiCapability) == .enabled,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
                 transportFactory: gatewayTransportFactory
@@ -1818,38 +1828,6 @@ final class AppStore: ObservableObject {
                 }
                 attempt += 1
             }
-        }
-    }
-
-    private static func isRetryableTransportError(_ error: Error) -> Bool {
-        guard let urlError = error as? URLError else {
-            return false
-        }
-        switch urlError.code {
-        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-             .networkConnectionLost, .notConnectedToInternet, .internationalRoamingOff,
-             .callIsActive, .dataNotAllowed:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isRetryableGatewayInitializationError(_ error: Error) -> Bool {
-        if isCredentialInvalidatingError(error) {
-            return false
-        }
-        if isRetryableTransportError(error) {
-            return true
-        }
-        guard let connectionError = error as? CodexAppServerConnectionError else {
-            return false
-        }
-        switch connectionError {
-        case .disconnected, .notInitialized, .timeout, .transport, .outcomeUnknown, .decoding:
-            return true
-        case .duplicateRequestID, .appServer:
-            return false
         }
     }
 
@@ -1969,22 +1947,13 @@ final class AppStore: ObservableObject {
         let bundle = AppServerRuntimeBundle(
             endpoint: endpoint,
             token: token,
+            allowsA2UIArtifact: allowsA2UIArtifact,
             harnessFactory: nativeHarnessFactory,
             routes: runtimeRoutesForActiveHost()
         )
         activeRuntimeIdentity = identity
         activeRuntimeBundle = bundle
         return bundle
-    }
-
-    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
-    private func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
-        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
-            Task { @MainActor in
-                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                self.sessionIndexObserver?(session)
-            }
-        }
     }
 
     private func resetDirectRuntime() {

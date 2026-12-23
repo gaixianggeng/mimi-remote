@@ -22,6 +22,9 @@ extension SessionStore {
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
+        appStore.a2uiArtifactObserver = { [weak self] event in
+            self?.applyA2UIArtifactEvent(event)
+        }
     }
 
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
@@ -137,6 +140,26 @@ extension AppStore {
             DispatchQueue.main.async { [weak self, weak bundle] in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
                 self.memberIndex.receive(update)
+            }
+        }
+    }
+
+    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
+    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.sessionIndexObserver?(session)
+            }
+        }
+    }
+
+    /// 仅转发当前活跃 bundle 的 A2UI 授权与吊销事件，拦截退役或已切换主机的旧连接回调。
+    func installA2UIArtifactObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setA2UIArtifactObserver { [weak self, weak bundle] event in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.a2uiArtifactObserver?(event)
             }
         }
     }

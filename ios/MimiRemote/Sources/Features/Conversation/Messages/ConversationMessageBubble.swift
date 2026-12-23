@@ -22,6 +22,7 @@ struct ConversationMessageContent: View {
     var htmlProvider: ConversationTimelineProvider?
     var suppressesDocumentFileReferences = false
     @Environment(\.conversationHTMLContext) private var htmlContext
+    @Environment(\.conversationA2UIContext) private var a2uiContext
     @State private var previewURL: URL?
     @State private var previewingPath: String?
     @State private var previewError: String?
@@ -223,7 +224,20 @@ struct ConversationMessageContent: View {
                 ? references.filter { ConversationFileReferenceDetector.isImagePath($0.path) }
                 : references
             let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
-            if visibleReferences.isEmpty {
+            let a2uiDescriptors: [A2UIArtifactDescriptor] = {
+                guard isAssistantDocument,
+                      message.sendStatus == .confirmed,
+                      let a2uiContext,
+                      a2uiContext.scope.isEligible else {
+                    return []
+                }
+                return a2uiContext.descriptors(
+                    for: a2uiContext.scope.selection.sessionID,
+                    turnID: message.turnID,
+                    itemID: message.itemID
+                )
+            }()
+            if visibleReferences.isEmpty && a2uiDescriptors.isEmpty {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
                     artifacts: artifacts.insertions,
@@ -240,22 +254,27 @@ struct ConversationMessageContent: View {
                             isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                         )
                     }
-                    FileReferencePreviewStrip(
-                        references: visibleReferences,
-                        imageGallery: context,
-                        style: style,
-                        availableWidth: layout.assistantBubbleMaxWidth,
-                        previewingPath: previewingPath,
-                        previewError: previewError,
-                        onPreview: { reference in
-                            if let presentConversationImageGallery,
-                               let presentation = context.presentation(forFilePath: reference.path) {
-                                presentConversationImageGallery(presentation)
-                                return
+                    ForEach(a2uiDescriptors) { descriptor in
+                        A2UIConversationCard(descriptor: descriptor, messageID: htmlMessageID)
+                    }
+                    if !visibleReferences.isEmpty {
+                        FileReferencePreviewStrip(
+                            references: visibleReferences,
+                            imageGallery: context,
+                            style: style,
+                            availableWidth: layout.assistantBubbleMaxWidth,
+                            previewingPath: previewingPath,
+                            previewError: previewError,
+                            onPreview: { reference in
+                                if let presentConversationImageGallery,
+                                   let presentation = context.presentation(forFilePath: reference.path) {
+                                    presentConversationImageGallery(presentation)
+                                    return
+                                }
+                                Task { await preview(reference) }
                             }
-                            Task { await preview(reference) }
-                        }
-                    )
+                        )
+                    }
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
