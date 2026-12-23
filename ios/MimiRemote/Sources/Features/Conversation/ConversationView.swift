@@ -223,6 +223,9 @@ struct ConversationView: View {
             }
             .onChange(of: sessionStore.htmlPreviewScope) { _, _ in htmlPreviews.reset() }
             .onChange(of: sessionStore.a2uiConversationScope) { _, next in a2uiController.reset(for: next) }
+            .onChange(of: sessionStore.a2uiRevocationVersion) { _, _ in
+                a2uiController.pruneUnauthorized(using: sessionStore)
+            }
             .onChange(of: sessionStore.lastRevokedA2UITurn) { _, event in
                 if let event {
                     a2uiController.revokeTurn(sessionID: event.sessionID, turnID: event.turnID)

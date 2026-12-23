@@ -714,6 +714,28 @@ final class A2UIIntegrationTests: XCTestCase {
         XCTAssertNil(ConversationPreviewTarget.latestReply(in: [assistantRow(id: "a4", lifecycle: .completed, status: .sending)]))
         XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [assistantRow(id: "a5", lifecycle: .completed)]), "a5")
 
+        // 纵深防御：非完成生命周期的助手消息连折叠态 A2UI 卡片也不得渲染。
+        func assistantMessage(lifecycle: ConversationTurnLifecycle?, status: MessageSendStatus = .confirmed) -> ConversationMessage {
+            ConversationMessage(
+                id: UUID(),
+                stableID: "msg-guard",
+                turnID: "turn-1",
+                itemID: "item-1",
+                role: .assistant,
+                content: "See `plans/options.a2ui.jsonl`.",
+                createdAt: Date(),
+                sendStatus: status,
+                turnLifecycle: lifecycle
+            )
+        }
+        XCTAssertFalse(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .failed)))
+        XCTAssertFalse(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .interrupted)))
+        XCTAssertFalse(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .inProgress)))
+        XCTAssertFalse(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .completed, status: .sending)))
+        XCTAssertTrue(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .completed)))
+        XCTAssertTrue(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: .unknown)))
+        XCTAssertTrue(ConversationMessageContent.permitsA2UICards(for: assistantMessage(lifecycle: nil)))
+
         // Composer 可见快捷提示词包含严格可通过校验的示例，插入时保留既有草稿文本且不自动发送。
         let visiblePrompt = A2UIP0Prompt.visiblePrompt(for: .english)
         XCTAssertTrue(visiblePrompt.contains(A2UIP0Prompt.writableExampleJSONL))
@@ -725,6 +747,131 @@ final class A2UIIntegrationTests: XCTestCase {
         composer.insertShortcut(visiblePrompt)
         XCTAssertTrue(composer.draft.hasPrefix("Existing note\n"))
         XCTAssertTrue(composer.draft.contains(A2UIP0Prompt.writableExampleJSONL))
+    }
+
+    @MainActor
+    func testRevocationVersionPrunesClearedDisconnectAndCoalescedMultiTurnRevocations() async throws {
+        let mockClient = A2UIStubSessionAPIClient()
+        let (_, sessionStore, session) = Self.makeStores(
+            provider: "claude",
+            negotiated: true,
+            apiClient: mockClient
+        )
+        let payload = Data(A2UIP0Prompt.writableExampleJSONL.utf8)
+        let version = Self.sha256Hex(payload)
+
+        let dTurn1 = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-1", itemID: "item-1")!,
+            blockID: "11111111111111111111111111111111",
+            anchor: 0,
+            relativePath: "plans/t1.a2ui.jsonl"
+        )
+        let dTurn2 = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-2", itemID: "item-2")!,
+            blockID: "22222222222222222222222222222222",
+            anchor: 0,
+            relativePath: "plans/t2.a2ui.jsonl"
+        )
+        let dTurn3 = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-3", itemID: "item-3")!,
+            blockID: "33333333333333333333333333333333",
+            anchor: 0,
+            relativePath: "plans/t3.a2ui.jsonl"
+        )
+        sessionStore.applyA2UIArtifactEvent(
+            .granted(runtimeProvider: "claude", descriptors: [dTurn1, dTurn2, dTurn3])
+        )
+
+        let controller = A2UIConversationController()
+        let scope = sessionStore.a2uiConversationScope
+        let scope1 = controller.cardScope(for: dTurn1, messageID: "m1", in: scope)
+        let scope2 = controller.cardScope(for: dTurn2, messageID: "m2", in: scope)
+        let scope3 = controller.cardScope(for: dTurn3, messageID: "m3", in: scope)
+
+        // 先加载 turn-1 与 turn-3 并为两者捕获冻结预览会话，再让 turn-2 处于在途读取态。
+        mockClient.nextReadHandler = { _, _, _, _, _ in
+            .loaded(data: payload, contentVersion: version)
+        }
+        controller.open(dTurn1, messageID: "m1", in: scope, sessionStore: sessionStore, automatic: false)
+        controller.open(dTurn3, messageID: "m3", in: scope, sessionStore: sessionStore, automatic: false)
+        try await Self.waitUntil {
+            controller.state(for: scope1, in: scope) == .ready
+                && controller.state(for: scope3, in: scope) == .ready
+        }
+        let review1 = A2UIFrozenReviewSession(
+            snapshot: try XCTUnwrap(controller.formStore.captureReviewSnapshot(for: scope1, sessionStore: sessionStore))
+        )
+        let review3 = A2UIFrozenReviewSession(
+            snapshot: try XCTUnwrap(controller.formStore.captureReviewSnapshot(for: scope3, sessionStore: sessionStore))
+        )
+        XCTAssertTrue(review1.isCurrent(in: controller.formStore, sessionStore: sessionStore))
+        XCTAssertTrue(review3.isCurrent(in: controller.formStore, sessionStore: sessionStore))
+
+        let gate2 = AsyncGate()
+        mockClient.nextReadHandler = { _, _, _, _, _ in
+            await gate2.wait()
+            return .loaded(data: payload, contentVersion: version)
+        }
+        controller.open(dTurn2, messageID: "m2", in: scope, sessionStore: sessionStore, automatic: false)
+        XCTAssertEqual(controller.state(for: scope2, in: scope), .loading)
+
+        // 1. 同一轮事件循环连续触发两次 .revokedTurn（turn-1 和 turn-2），lastRevokedA2UITurn 仅保留后者；
+        //    通过 a2uiRevocationVersion 触发 pruneUnauthorized 后，两者都必须被取消/驱逐，而 turn-3 保持完好。
+        let versionBeforeMultiRevoke = sessionStore.a2uiRevocationVersion
+        sessionStore.applyA2UIArtifactEvent(.revokedTurn(runtimeProvider: "claude", sessionID: session.id, turnID: "turn-1"))
+        sessionStore.applyA2UIArtifactEvent(.revokedTurn(runtimeProvider: "claude", sessionID: session.id, turnID: "turn-2"))
+        XCTAssertEqual(sessionStore.a2uiRevocationVersion, versionBeforeMultiRevoke + 2)
+        XCTAssertEqual(sessionStore.lastRevokedA2UITurn?.turnID, "turn-2")
+
+        controller.pruneUnauthorized(using: sessionStore)
+        await gate2.open()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertNil(controller.formStore.runtime(for: scope1))
+        XCTAssertNil(controller.formStore.runtime(for: scope2))
+        XCTAssertFalse(review1.isCurrent(in: controller.formStore, sessionStore: sessionStore))
+        XCTAssertThrowsError(try review1.confirmAppend(asJSON: false, note: "", formStore: controller.formStore, sessionStore: sessionStore))
+        XCTAssertNotNil(controller.formStore.runtime(for: scope3))
+        XCTAssertTrue(review3.isCurrent(in: controller.formStore, sessionStore: sessionStore))
+
+        // 2. 瞬态断连触发 .cleared(runtimeProvider:)：a2uiConversationScope 与 lastRevokedA2UITurn 未变，
+        //    但 a2uiRevocationVersion 递增；pruneUnauthorized 必须取消在途读取、驱逐剩余卡片并使 review3 失效。
+        let dTurn4 = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: HTMLArtifact.Item(turnID: "turn-4", itemID: "item-4")!,
+            blockID: "44444444444444444444444444444444",
+            anchor: 0,
+            relativePath: "plans/t4.a2ui.jsonl"
+        )
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "claude", descriptors: [dTurn4]))
+        let gate4 = AsyncGate()
+        mockClient.nextReadHandler = { _, _, _, _, _ in
+            await gate4.wait()
+            return .loaded(data: payload, contentVersion: version)
+        }
+        let scope4 = controller.cardScope(for: dTurn4, messageID: "m4", in: scope)
+        controller.open(dTurn4, messageID: "m4", in: scope, sessionStore: sessionStore, automatic: false)
+        XCTAssertEqual(controller.state(for: scope4, in: scope), .loading)
+
+        let scopeBeforeClear = sessionStore.a2uiConversationScope
+        let versionBeforeClear = sessionStore.a2uiRevocationVersion
+        sessionStore.applyA2UIArtifactEvent(.cleared(runtimeProvider: "claude"))
+        XCTAssertEqual(sessionStore.a2uiConversationScope, scopeBeforeClear)
+        XCTAssertEqual(sessionStore.a2uiRevocationVersion, versionBeforeClear + 1)
+
+        controller.pruneUnauthorized(using: sessionStore)
+        await gate4.open()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertNil(controller.formStore.runtime(for: scope3))
+        XCTAssertNil(controller.formStore.runtime(for: scope4))
+        XCTAssertEqual(controller.cachedCardCount, 0)
+        XCTAssertEqual(controller.inFlightCount, 0)
+        XCTAssertFalse(review3.isCurrent(in: controller.formStore, sessionStore: sessionStore))
+        XCTAssertThrowsError(try review3.confirmAppend(asJSON: false, note: "", formStore: controller.formStore, sessionStore: sessionStore))
     }
 }
 

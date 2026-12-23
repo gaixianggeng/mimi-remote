@@ -225,8 +225,7 @@ struct ConversationMessageContent: View {
                 : references
             let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
             let a2uiDescriptors: [A2UIArtifactDescriptor] = {
-                guard isAssistantDocument,
-                      message.sendStatus == .confirmed,
+                guard Self.permitsA2UICards(for: message),
                       let a2uiContext,
                       a2uiContext.scope.isEligible else {
                     return []
@@ -474,6 +473,21 @@ struct ConversationMessageContent: View {
 
     private var isAssistantDocument: Bool {
         message.role == .assistant && message.kind == .message
+    }
+
+    /// 纵深防御：在异步吊销事件送达之前，拒绝为进行中、失败或已中断的助手消息渲染任何 A2UI 卡片（含折叠态）。
+    static func permitsA2UICards(for message: ConversationMessage) -> Bool {
+        guard message.role == .assistant,
+              message.kind == .message,
+              message.sendStatus == .confirmed else {
+            return false
+        }
+        switch message.turnLifecycle {
+        case .failed, .interrupted, .inProgress:
+            return false
+        case .completed, .unknown, nil:
+            return true
+        }
     }
 
     private var isQuestionReply: Bool {

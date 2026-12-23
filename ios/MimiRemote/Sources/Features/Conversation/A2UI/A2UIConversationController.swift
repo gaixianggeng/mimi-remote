@@ -180,14 +180,45 @@ final class A2UIConversationController: ObservableObject {
             (descriptor.sessionID == sessionID && descriptor.item.turnID == turnID) ? scope : nil
         }
         for scope in affectedScopes {
-            cancelFetch(for: scope)
-            formStore.evict(scope: scope)
-            lruOrder.removeAll { $0 == scope }
-            statesByScope.removeValue(forKey: scope)
-            refreshErrorByScope.removeValue(forKey: scope)
-            descriptorsByScope.removeValue(forKey: scope)
+            revokeCardScope(scope)
         }
         drainFetchQueue()
+    }
+
+    /// 按 `SessionStore` 当前授权表全量裁剪：覆盖连接断开（`.cleared`）及同一轮事件循环内合并的多次 `.revokedTurn`。
+    func pruneUnauthorized(using sessionStore: SessionStore) {
+        let trackedScopes = Set(descriptorsByScope.keys)
+            .union(statesByScope.keys)
+            .union(inFlightTasks.keys)
+            .union(formStore.statesByScope.keys)
+            .union(pendingFetches.map(\.cardScope))
+
+        for scope in trackedScopes {
+            guard let descriptor = descriptorsByScope[scope],
+                  sessionStore.isA2UIDescriptorAuthorized(descriptor) else {
+                revokeCardScope(scope)
+                continue
+            }
+        }
+        drainFetchQueue()
+    }
+
+    private func revokeCardScope(_ scope: A2UICardScope) {
+        cancelFetch(for: scope)
+        formStore.evict(scope: scope)
+        lruOrder.removeAll { $0 == scope }
+        statesByScope.removeValue(forKey: scope)
+        refreshErrorByScope.removeValue(forKey: scope)
+        descriptorsByScope.removeValue(forKey: scope)
+        manuallyCollapsedScopes.remove(scope)
+        if var opened = autoOpenedScopesByMessageID[scope.messageID] {
+            opened.remove(scope)
+            if opened.isEmpty {
+                autoOpenedScopesByMessageID.removeValue(forKey: scope.messageID)
+            } else {
+                autoOpenedScopesByMessageID[scope.messageID] = opened
+            }
+        }
     }
 
     /// 会话、主机、连接或凭据代次变化时全量重置，取消所有在途读取并失效所有已打开预览快照。

@@ -138,14 +138,15 @@ extension SessionStore {
 
         case .cleared(let runtimeProvider):
             let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
-            guard let keys = a2uiDescriptorOrderByRuntime.removeValue(forKey: provider), !keys.isEmpty else {
-                return
+            if let keys = a2uiDescriptorOrderByRuntime.removeValue(forKey: provider), !keys.isEmpty {
+                var updated = a2uiDescriptorsByItem
+                for key in keys {
+                    updated.removeValue(forKey: key)
+                }
+                a2uiDescriptorsByItem = updated
             }
-            var updated = a2uiDescriptorsByItem
-            for key in keys {
-                updated.removeValue(forKey: key)
-            }
-            a2uiDescriptorsByItem = updated
+            // 无论本机是否还缓存该 runtime 的描述符，连接清空都必须递增吊销版本，
+            // 通知控制器立即取消在途读取并驱逐失效卡片。
             a2uiRevocationVersion &+= 1
         }
     }
