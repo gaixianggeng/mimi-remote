@@ -28,6 +28,8 @@ func TestLinuxTrayLanguage(t *testing.T) {
 		{"", "", "", "nl_NL.UTF-8", "en"},
 		{"en", "zh_CN", "zh", "zh", "en"},
 		{"ZH", "C", "", "en", "zh"},
+		{"  en  ", "zh_CN", "", "", "en"},
+		{"", "  ", " zh_CN ", "en", "zh"},
 		{"invalid", "", "", "zh", "zh"},
 	} {
 		t.Setenv("MIMI_TRAY_LANG", tc.override)
@@ -200,5 +202,99 @@ func TestLinuxEnglishDiagnosticCatalog(t *testing.T) {
 	}
 	if got := formatLinuxTrayError(errors.New("custom error")); got != "custom error" {
 		t.Errorf("unexpected change to original error: %q", got)
+	}
+}
+
+func TestLinuxTerminalPairFallbackFitsMinimumSize(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	s, _ := linuxTerminalFixture(t)
+	s.pair = &linuxPairingInfo{
+		PairURL:       "mimiremote://pair?pair_sig=" + strings.Repeat("a", 600),
+		PairExpiresAt: time.Now().Add(time.Minute).Format(time.RFC3339Nano),
+	}
+	for _, tc := range []struct {
+		locale, want string
+	}{
+		{"en", "QR code needs"},
+		{"zh", "二维码需要至少"},
+	} {
+		t.Setenv("MIMI_TRAY_LANG", tc.locale)
+		var b bytes.Buffer
+		s.draw(&b, 45, 15, time.Now())
+		text := terminalEscape.ReplaceAllString(b.String(), "")
+		if tc.locale == "en" {
+			checkEnglish(t, text)
+		}
+		if !strings.Contains(text, tc.want) {
+			t.Fatalf("%s fallback missing %q: %s", tc.locale, tc.want, text)
+		}
+		lines := strings.Split(text, "\n")
+		if len(lines) > 15 {
+			t.Fatalf("%s fallback overflowed 15 rows: %d lines", tc.locale, len(lines))
+		}
+		for _, line := range lines {
+			if terminalClip(line, 44) != line {
+				t.Fatalf("%s fallback wraps at 45 columns: %q", tc.locale, line)
+			}
+		}
+		joined := strings.Builder{}
+		for _, line := range lines {
+			joined.WriteString(strings.TrimSpace(line))
+		}
+		want := map[string]string{
+			"en": "Enlarge the window or reduce the font.",
+			"zh": "二维码会自动显示",
+		}[tc.locale]
+		if !strings.Contains(joined.String(), want) {
+			t.Fatalf("%s fallback instruction was clipped: %s", tc.locale, text)
+		}
+	}
+}
+
+func TestLinuxRedactionIsIndependentOfLanguage(t *testing.T) {
+	raw := strings.Join([]string{
+		"plain user name",
+		"authorization: Bearer fixture-secret",
+		"https://user:pass@example.test/private",
+		"/home/alice/.config/secret.json",
+		"normal line",
+	}, "\n")
+	for _, locale := range []string{"en", "zh"} {
+		t.Setenv("MIMI_TRAY_LANG", locale)
+		redacted := redactTrayText(raw)
+		if !strings.Contains(redacted, "plain user name") || !strings.Contains(redacted, "normal line") {
+			t.Fatalf("%s redaction changed ordinary text: %q", locale, redacted)
+		}
+		for _, secret := range []string{"fixture-secret", "user:pass", "example.test", "/home/alice", "secret.json", "pair_sig"} {
+			if strings.Contains(redacted, secret) {
+				t.Fatalf("%s redaction leaked %q: %q", locale, secret, redacted)
+			}
+		}
+		if strings.Count(redacted, "\n") != strings.Count(raw, "\n") {
+			t.Fatalf("%s redaction changed line count: %q", locale, redacted)
+		}
+		if locale == "en" {
+			checkEnglish(t, redacted)
+		}
+	}
+}
+
+func TestLinuxConfirmationWordsMatchAcrossLanguages(t *testing.T) {
+	wants := map[string]string{
+		"stop":                  "stop",
+		"restart":               "restart",
+		"tailcat-enable":        "enable",
+		"tailcat-disable":       "disable",
+		"tailcat-enter-managed": "managed",
+		"tailcat-exit-managed":  "exit",
+	}
+	for action, want := range wants {
+		t.Setenv("MIMI_TRAY_LANG", "en")
+		en := linuxConfirmationWord(action)
+		t.Setenv("MIMI_TRAY_LANG", "zh")
+		zh := linuxConfirmationWord(action)
+		if en != want || zh != want {
+			t.Errorf("%s confirmation word en=%q zh=%q, want %q", action, en, zh, want)
+		}
 	}
 }

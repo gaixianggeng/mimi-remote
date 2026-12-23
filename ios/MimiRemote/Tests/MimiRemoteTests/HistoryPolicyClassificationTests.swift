@@ -57,6 +57,76 @@ final class HistoryPolicyClassificationTests: XCTestCase {
         XCTAssertEqual(inFlight?.isGatewayBusy, true)
     }
 
+    func testBusyItemPageRetriesTheSameCursorAndCompletesWithoutNotice() async {
+        for error in [
+            historyPolicyError(reason: "history_request_in_flight", retryAfterMs: 1, method: "thread/items/list"),
+            gatewayRejection("thread/items/list 相同历史或列表请求仍在执行，请稍后重试"),
+            historyPolicyError(reason: "history_budget_limited", retryAfterMs: 1, method: "thread/items/list")
+        ] {
+            let (store, requests) = await loadItemPages(failingWith: [error])
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertEqual(requests.first, requests.last)
+            XCTAssertEqual(store.historyLoadedQualityBySessionID["history"], .full)
+            XCTAssertNil(store.selectedHistorySavingsNotice)
+            XCTAssertEqual(store.conversationStore.messages(for: "history").map(\.content), ["补齐的明细"])
+        }
+    }
+
+    func testIncompleteItemPagesOnlyReportLargeContentForExhaustedSizeFailures() async {
+        let busy = historyPolicyError(reason: "history_request_in_flight", retryAfterMs: 1, method: "thread/items/list")
+        let oversized = historyPolicyError(reason: "history_response_too_large", method: "thread/items/list")
+        let cases: [(Error, [Int], String)] = [
+            (busy, [50, 50, 50, 50], L10n.text("ui.currently_showing_abbreviated_history")),
+            (URLError(.networkConnectionLost), [50], L10n.text("ui.currently_showing_abbreviated_history")),
+            (oversized, [50, 20, 10, 1], CodexAppServerSessionRuntime.economyHistoryNotice)
+        ]
+        for (error, limits, message) in cases {
+            let (store, requests) = await loadItemPages(failingWith: Array(repeating: error, count: limits.count))
+            XCTAssertEqual(requests.map(\.pageLimit), limits)
+            XCTAssertEqual(store.historyLoadedQualityBySessionID["history"], .summary)
+            XCTAssertEqual(store.selectedHistorySavingsNotice?.kind, .summaryLoaded)
+            XCTAssertEqual(store.selectedHistorySavingsNotice?.message, message)
+            XCTAssertEqual(store.conversationStore.messages(for: "history").map(\.content), ["首屏摘要"])
+        }
+    }
+
+    private func loadItemPages(failingWith errors: [Error]) async -> (SessionStore, [HistoryTurnItemsContinuation]) {
+        let client = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: []))
+        let store = makeStore(client: client)
+        store.selectedSessionID = "history"
+        let continuation = HistoryTurnItemsContinuation(
+            turnID: "turn", turn: ["id": .string("turn"), "status": .string("completed")],
+            turnIndex: 0, itemOffset: 4, cursor: "next", pageLimit: 50,
+            threadIsActive: false, isLatestTurn: true, hasVisibleUserMessageBefore: true
+        )
+        func message(_ text: String) -> CodexHistoryMessage {
+            CodexHistoryMessage(id: "answer", role: "assistant", content: text, createdAt: Date(timeIntervalSince1970: 100),
+                                turnID: "turn", itemID: "answer", timelineOrdinal: 4)
+        }
+        store.applyHistoryFirstPage(HistoryMessagesPage(
+            messages: [message("首屏摘要")], itemContinuations: [continuation]
+        ), sessionID: "history")
+        let deadline = ContinuousClock.now + .seconds(5)
+        var index = 0
+        while store.historyItemEnrichmentBySessionID["history"] != nil, ContinuousClock.now < deadline {
+            guard index < client.requestedItemContinuations.count else {
+                try? await Task.sleep(for: .milliseconds(5))
+                continue
+            }
+            XCTAssertNil(store.selectedHistorySavingsNotice)
+            if errors.indices.contains(index) {
+                client.resolveHistoryItemRequest(at: index, result: .failure(errors[index]))
+            } else {
+                client.resolveHistoryItemRequest(at: index, with: HistoryTurnItemsPage(
+                    messages: [message("补齐的明细")], itemIDs: ["answer"], continuation: nil
+                ))
+            }
+            index += 1
+        }
+        XCTAssertNil(store.historyItemEnrichmentBySessionID["history"])
+        return (store, client.requestedItemContinuations)
+    }
+
     func testFullHistoryLegacyInFlightRejectionRetriesFullWithoutSummaryNotice() async {
         let project = makeProject(id: "proj_claude_legacy_in_flight")
         let history = makeSession(

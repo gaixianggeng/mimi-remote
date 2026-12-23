@@ -7,7 +7,7 @@
   const remember = (key, value) => {
     try { localStorage.setItem("mimi-" + key, value); } catch { /* Storage is optional. */ }
   };
-  const assetVersion = "20261223c";
+  const assetVersion = "20261223d";
   const canonical = one('link[rel="canonical"]');
   const base = canonical.href;
   const description = one('meta[name="description"]');
