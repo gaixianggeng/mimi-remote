@@ -345,6 +345,59 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
         XCTAssertEqual(unreadHeight, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
     }
 
+    func testOriginBadgeStaysConsistentAcrossRuntimeFilters() {
+        var agyCLI = makeSession(id: "agy-cli", projectID: "p-1", status: "history", runtimeProvider: "agy")
+        agyCLI.sessionOrigin = "cli"
+        var agyOther = makeSession(id: "agy-other", projectID: "p-1", status: "history", runtimeProvider: "agy")
+        agyOther.sessionOrigin = "other"
+        let agyUnknown = makeSession(id: "agy-unknown", projectID: "p-1", status: "history", runtimeProvider: "agy")
+        var codex = makeSession(id: "codex", projectID: "p-1", status: "history", runtimeProvider: "codex")
+        codex.sessionOrigin = "other"
+
+        for showsRuntimeBadge in [true, false] {
+            XCTAssertEqual(
+                SessionIndexRow.badgeTitle(
+                    for: agyCLI,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: showsRuntimeBadge
+                ),
+                "CLI",
+                "Antigravity CLI origin must be identical in all-assistants and single-assistant filters"
+            )
+            XCTAssertEqual(
+                SessionIndexRow.badgeTitle(
+                    for: agyOther,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: showsRuntimeBadge
+                ),
+                "Other"
+            )
+            XCTAssertEqual(
+                SessionIndexRow.badgeTitle(
+                    for: codex,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: showsRuntimeBadge
+                ),
+                showsRuntimeBadge ? "Codex" : nil,
+                "Non-Antigravity sessions must never pick up an origin badge"
+            )
+        }
+        XCTAssertEqual(
+            SessionIndexRow.badgeTitle(for: agyUnknown, leadingSlot: .geometricGlyph, showsRuntimeBadge: true),
+            "Agy"
+        )
+        XCTAssertNil(
+            SessionIndexRow.badgeTitle(for: agyUnknown, leadingSlot: .geometricGlyph, showsRuntimeBadge: false)
+        )
+
+        var alias = makeSession(id: "agy-alias", projectID: "p-1", status: "history", runtimeProvider: "antigravity")
+        alias.sessionOrigin = "other"
+        XCTAssertEqual(SessionRuntimePresentation.listPresentation(for: alias)?.kind, .antigravity)
+        XCTAssertEqual(alias.antigravityOriginBadgeTitle, "Other")
+        XCTAssertEqual(WorkspaceSessionRuntimeChoice.agy.matches(alias), true)
+        XCTAssertEqual(WorkspaceSessionRuntimeChoice.codex.matches(alias), false)
+    }
+
     private func makeSession(
         id: String,
         projectID: String,

@@ -43,6 +43,10 @@ targets:
           - "**/.claude/**"
       - path: Resources/Assets.xcassets
         buildPhase: resources
+      # 主 App 的连接动画和 Widget 共用同一张透明回环模板。
+      - path: WidgetExtension/WidgetAssets.xcassets
+        group: WidgetExtension
+        buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Resources/Localizable.xcstrings
@@ -140,6 +144,8 @@ targets:
           - Info.plist
       - path: Sources/Core/CarStatus/CarStatusSnapshot.swift
         group: Sources/Core/CarStatus
+      - path: Sources/Core/Media/MimiLoopMark.swift
+        group: Sources/Core/Media
       # Live Activity（#830）：活动类型、显示模型与视图与 App 共用；标题从通知标题缓存在本机查。
       - path: Sources/Core/LiveActivity/MimiTurnActivityState.swift
         group: Sources/Core/LiveActivity

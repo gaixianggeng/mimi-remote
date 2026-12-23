@@ -1365,13 +1365,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Establishing a secure channel. Content appears as soon as your computer responds."
+            "value": "Sessions appear automatically once the secure connection is ready."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在建立安全通道，电脑响应后内容会自动出现。"
+            "value": "安全通道建立后，会话将自动显示。"
           }
         }
       }
@@ -19765,6 +19765,55 @@
         }
       }
     },
+    "ui.html_adjust_unavailable": {
+      "comment": "An offline HTML preview is usable but some optional adjustment controls are missing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some adjustment controls aren’t available in this preview."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此预览不支持部分调节选项。"
+          }
+        }
+      }
+    },
+    "ui.html_before": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous view"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次查看"
+          }
+        }
+      }
+    },
+    "ui.html_both": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Both"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "并排"
+          }
+        }
+      }
+    },
     "ui.html_caption": {
       "localizations": {
         "en": {
@@ -19797,6 +19846,22 @@
         }
       }
     },
+    "ui.html_collapse": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起预览"
+          }
+        }
+      }
+    },
     "ui.html_comment": {
       "localizations": {
         "en": {
@@ -19809,6 +19874,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "补充意见，比如「这里再小一点」"
+          }
+        }
+      }
+    },
+    "ui.html_comparison": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare versions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "版本对比"
           }
         }
       }
@@ -19857,6 +19938,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "可以修改说明或补充意见。回到输入框后再确认发送。"
+          }
+        }
+      }
+    },
+    "ui.html_enlarge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enlarge preview"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大预览"
           }
         }
       }
@@ -19969,6 +20066,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "下一场景"
+          }
+        }
+      }
+    },
+    "ui.html_now": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current view"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前画面"
           }
         }
       }

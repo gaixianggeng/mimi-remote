@@ -147,11 +147,11 @@ extension AppStore {
         timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
         scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
-    ) async throws {
+    ) async throws -> HostCapabilityNegotiation? {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
             ? versionProbe : nil
-        try await StartupConnectionRecovery.attempt(retryWhen: { error in
+        return try await StartupConnectionRecovery.attempt(retryWhen: { error in
             guard retryTransient, scope.canVerify(self),
                   connectionStatusRevision == snapshot.revision &+ 1,
                   (error as? URLError)?.code != .notConnectedToInternet else { return false }
@@ -164,9 +164,9 @@ extension AppStore {
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
-            if let version, let profile {
-                try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
-            }
+            guard let version, let profile else { return nil }
+            try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
+            return version.capabilityNegotiation
         }
     }
 

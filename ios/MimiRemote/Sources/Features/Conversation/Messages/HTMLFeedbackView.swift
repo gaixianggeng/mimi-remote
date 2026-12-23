@@ -19,8 +19,7 @@ struct HTMLFeedback: Identifiable {
         for control in (metadata?.controls ?? []).prefix(4) {
             let label = HTMLArtifact.cleanLabel(control.label)
             guard !label.isEmpty else { continue }
-            let value = control.value.formatted(.number.precision(.fractionLength(0...3)))
-            parts.append("\(label) \(value)\(HTMLArtifact.cleanLabel(control.unit))")
+            parts.append("\(label) \(control.formatted(control.value))")
         }
         let details = parts.joined(separator: " · ")
         return image == nil
@@ -172,18 +171,23 @@ struct HTMLFeedbackView: View {
     }
 }
 
-struct HTMLSliderPanel: View {
+struct HTMLAdjustmentPanel: View {
     @Environment(\.verticalSizeClass) private var verticalSize
     let session: HTMLWebSession
     let compact: Bool
 
     var body: some View {
-        let count = min(3, max(1, session.metadata?.controls.count ?? 0))
-        let height = CGFloat(count * 84 + (compact ? 16 : 24))
+        let controls = session.metadata?.controls ?? []
+        let height = controls.prefix(3).reduce(CGFloat(compact ? 16 : 24)) { height, control in
+            switch control.kind {
+            case .slider: height + 84
+            case .color: height + 60
+            }
+        }
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                ForEach(session.metadata?.controls ?? []) { control in
-                    HTMLSlider(control: control, session: session)
+                ForEach(controls) { control in
+                    HTMLAdjustment(control: control, session: session)
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, compact ? 14 : 20)
@@ -194,34 +198,76 @@ struct HTMLSliderPanel: View {
     }
 }
 
-private struct HTMLSlider: View {
+struct HTMLAdjustment: View {
     let control: HTMLPreviewMetadata.Control
     let session: HTMLWebSession
+    var inline = false
     @State private var position: Double?
 
     var body: some View {
         let name = HTMLArtifact.cleanLabel(control.label)
         let value = position ?? control.value
-        let formatted = value.formatted(.number.precision(.fractionLength(0...3))) + HTMLArtifact.cleanLabel(control.unit)
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(verbatim: name)
-                Spacer()
-                Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
-            }
-            Slider(value: Binding(get: { value }, set: { position = $0 }),
-                   in: control.min...control.max, step: control.step)
-                .accessibilityLabel(name)
+        let formatted = control.formatted(value)
+        Group {
+            switch control.kind {
+            case .slider(let min, let max, let step, _):
+                slider(name: name, value: value, formatted: formatted, range: min...max, step: step)
+            case .color:
+                ColorPicker(selection: Binding(get: { Color(rgb: UInt32(value)) }, set: { color in
+                    let rgb = color.resolve(in: EnvironmentValues())
+                    func byte(_ channel: Float) -> Int { Int((min(1, max(0, channel)) * 255).rounded()) }
+                    position = Double(byte(rgb.red) << 16 | byte(rgb.green) << 8 | byte(rgb.blue))
+                }), supportsOpacity: false) {
+                    HStack {
+                        Text(verbatim: name)
+                        Spacer()
+                        Text(verbatim: formatted).monospaced().foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .accessibilityValue(formatted)
-                .task(id: position) {
-                    guard let position else { return }
-                    do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
-                    await session.update("slider", index: control.id, value: position)
+                .frame(minHeight: 44)
+            }
+        }
+        .task(id: position) {
+            guard let position else { return }
+            do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+            await apply(position)
+        }
+        .onDisappear {
+            guard let position, position != control.value else { return }
+            Task { await apply(position) }
+        }
+    }
+
+    private func apply(_ value: Double) async {
+        switch control.kind {
+        case .slider: await session.update("slider", index: control.id, value: value)
+        case .color: await session.update("color", index: control.id, value: value)
+        }
+    }
+
+    @ViewBuilder
+    private func slider(name: String, value: Double, formatted: String, range: ClosedRange<Double>, step: Double) -> some View {
+        let slider = Slider(value: Binding(get: { value }, set: { position = $0 }), in: range, step: step)
+            .accessibilityLabel(name)
+            .accessibilityValue(formatted)
+        if inline {
+            HStack(spacing: 10) {
+                Text(verbatim: name).lineLimit(1).truncationMode(.tail)
+                slider.frame(minWidth: 84)
+                Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(verbatim: name)
+                    Spacer()
+                    Text(verbatim: formatted).monospacedDigit().foregroundStyle(.secondary)
                 }
-                .onDisappear {
-                    guard let position, position != control.value else { return }
-                    Task { await session.update("slider", index: control.id, value: position) }
-                }
+                slider
+            }
         }
     }
 }

@@ -70,8 +70,12 @@ if (-not $AdapterBinary) {
 }
 
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root $OutputDirectory }
-$iconSource = Join-Path $root 'packaging\windows\mimi-remote.ico'
-if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Windows icon not found: $iconSource" }
+$iconSources = @('mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico') | ForEach-Object {
+    Join-Path $root "packaging\windows\$_"
+}
+foreach ($iconSource in $iconSources) {
+    if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Windows icon not found: $iconSource" }
+}
 # 安装包随附的 Go、Tailcat、Claude 适配器许可正文以仓库内受门禁校验的这一份为准，不另维护副本。
 $noticesSource = Join-Path $root 'THIRD_PARTY_NOTICES.md'
 if (-not (Test-Path -LiteralPath $noticesSource -PathType Leaf) -or (Get-Item -LiteralPath $noticesSource).Length -eq 0) {
@@ -82,7 +86,9 @@ $stage = Join-Path $work 'stage'
 New-Item -ItemType Directory -Force -Path $stage, $output | Out-Null
 Push-Location $root
 try {
-    Copy-Item -LiteralPath $iconSource -Destination (Join-Path $stage 'mimi-remote.ico')
+    foreach ($iconSource in $iconSources) {
+        Copy-Item -LiteralPath $iconSource -Destination $stage
+    }
     Copy-Item -LiteralPath $noticesSource -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
     $env:CGO_ENABLED = '0'; $env:GOOS = 'windows'; $env:GOARCH = 'amd64'
     # Compile the separate Inno Modify image first. Hashing the exact signed
@@ -276,10 +282,10 @@ try {
     if (-not (Test-Path -LiteralPath $setup)) { throw "Expected installer was not produced: $setup" }
     $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
     $payloadHashes = [ordered]@{}
-    foreach ($payloadName in @('agentd.exe', $maintenanceName, 'mimi-agent-host.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'mimi-remote.ico', 'THIRD_PARTY_NOTICES.md')) {
+    foreach ($payloadName in @('agentd.exe', $maintenanceName, 'mimi-agent-host.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'THIRD_PARTY_NOTICES.md')) {
         $payloadHashes[$payloadName] = (Get-FileHash -LiteralPath (Join-Path $stage $payloadName) -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $assets = @('mimi-remote.ico', 'THIRD_PARTY_NOTICES.md')
+    $assets = @('mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'THIRD_PARTY_NOTICES.md')
     if ($PfxPath) {
         $assets += 'maintenance-identity.p7m'
         $payloadHashes['maintenance-identity.p7m'] = (Get-FileHash -LiteralPath (Join-Path $stage 'maintenance-identity.p7m') -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -4,7 +4,11 @@ struct MarkdownInlineText: Hashable {
     let attributed: AttributedString
     let plain: String
     let hasFormatting: Bool
-    var htmlDestinations: [String] = []
+    struct ArtifactLink: Hashable {
+        let destination: String
+        let explicit: Bool
+    }
+    var artifactDestinations: [ArtifactLink] = []
 
     static let empty = MarkdownInlineText(attributed: AttributedString(""), plain: "", hasFormatting: false)
 }
