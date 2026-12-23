@@ -53,13 +53,25 @@ class SubmitTests(unittest.TestCase):
             (b".github/workflows/new.yml\0", proof.ALL_LANES),
         ):
             fake = type("Proc", (), {"stdout": output})()
-            with patch.object(submit.subprocess, "run", return_value=fake):
+            with patch.object(submit.proof, "_workflow_jobs_changed", return_value=False), \
+                    patch.object(submit.subprocess, "run", return_value=fake):
+                self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), expected)
+
+    def test_changed_covered_workflow_job_defers_its_lanes(self):
+        for path, expected in (
+            (b".github/workflows/ios-ci.yml\0", frozenset({"ios", "ios_ui"})),
+            (b".github/workflows/macos-ci.yml\0", frozenset({"macos"})),
+        ):
+            fake = type("Proc", (), {"stdout": path})()
+            with patch.object(submit.proof, "_workflow_jobs_changed", return_value=True), \
+                    patch.object(submit.subprocess, "run", return_value=fake):
                 self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), expected)
 
     def test_scoped_lanes_keeps_ios_eligible_for_workflow_changes(self):
         scope_output = "go=false\ndarwin_go=false\nios=true\nios_full=false\ntailcat=false\nmacos=false\n"
         fake = type("Proc", (), {"stdout": b".github/workflows/ios-ci.yml\0.github/workflows/main-ci.yml\0.github/workflows/pr-gate.yml\0"})()
-        with patch.object(submit.subprocess, "check_output", return_value=scope_output), \
+        with patch.object(submit.proof, "_workflow_jobs_changed", return_value=False), \
+                patch.object(submit.subprocess, "check_output", return_value=scope_output), \
                 patch.object(submit.subprocess, "run", return_value=fake):
             eligible, deferred = submit.scoped_lanes(Path("."), BASE, HEAD, TREE)
         self.assertEqual(eligible, ["ios"])
