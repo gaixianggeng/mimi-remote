@@ -1446,3 +1446,46 @@ func TestA2UIArtifactItemsListFailClosedForUnseenAndEvictedTurns(t *testing.T) {
 		t.Fatalf("evicted turn in thread/items/list must fail closed, got %+v", blocks)
 	}
 }
+
+func TestHTMLArtifactVisitHTMLHistorySkipsNonCompletedTurns(t *testing.T) {
+	result := map[string]any{
+		"data": []any{
+			map[string]any{
+				"id":     "turn-failed",
+				"status": "failed",
+				"items":  []any{map[string]any{"id": "item-failed", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-interrupted",
+				"status": "interrupted",
+				"items":  []any{map[string]any{"id": "item-interrupted", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-in-progress",
+				"status": "inProgress",
+				"items":  []any{map[string]any{"id": "item-in-progress", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-completed",
+				"status": "completed",
+				"items":  []any{map[string]any{"id": "item-completed", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":    "turn-no-status",
+				"items": []any{map[string]any{"id": "item-no-status", "type": "agentMessage"}},
+			},
+		},
+	}
+	var seen []string
+	visitHTMLHistory(result, appServerGatewayPendingHistoryRequest{
+		method:   "thread/turns/list",
+		threadID: "thread-fork",
+	}, func(turnID string, item map[string]any) {
+		id, _ := item["id"].(string)
+		seen = append(seen, turnID+":"+id)
+	})
+	want := []string{"turn-completed:item-completed", "turn-no-status:item-no-status"}
+	if len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] {
+		t.Fatalf("visitHTMLHistory must skip non-completed turns: got %v want %v", seen, want)
+	}
+}

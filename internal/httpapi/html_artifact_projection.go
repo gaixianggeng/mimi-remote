@@ -236,7 +236,10 @@ func visitHTMLHistory(
 	request appServerGatewayPendingHistoryRequest,
 	visit func(turnID string, item map[string]any),
 ) {
-	visitArtifactHistory(result, request, func(turnID, _ string, _ bool, _ string, item map[string]any) {
+	visitArtifactHistory(result, request, func(turnID, turnStatus string, _ bool, _ string, item map[string]any) {
+		if turnStatus != "" && turnStatus != "completed" {
+			return
+		}
 		visit(turnID, item)
 	})
 }
