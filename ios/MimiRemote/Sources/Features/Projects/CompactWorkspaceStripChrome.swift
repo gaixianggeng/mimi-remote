@@ -601,8 +601,8 @@ struct CompactEmptyWorkspaceFallbackView: View {
             .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
             .accessibilityIdentifier("workspace.connectingState")
         } else if catalogLoadState == .loading {
-            ConnectionWarmUpView(
-                headline: L10n.text("ui.loading_workspace"),
+            LoadingStateView(
+                title: L10n.text("ui.loading_workspace"),
                 message: L10n.text("ui.reading_the_workspace_list_from_this_mac")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -734,7 +734,7 @@ struct WorkspaceStripPlaceholderChips: View {
     }
 }
 
-/// 等待态的整页骨架：胶囊行照常在顶部，加载/连接圆环铺在整页之上，与会话页居中范围对齐。
+/// 等待态保留顶部胶囊行。连接字标和加载圆环都与会话页居中范围对齐。
 struct WorkspaceWaitingPageView<Header: View, Indicator: View>: View {
     let tokens: ThemeTokens
     @ViewBuilder let header: () -> Header
