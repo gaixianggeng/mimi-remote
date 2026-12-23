@@ -145,23 +145,70 @@ done
         step, = verdict["steps"]
         self.assertEqual(step["env"]["PROJECTED"], "${{ github.event_name == 'pull_request' && inputs.core_in_full }}")
         self.assertEqual(step["env"]["CORE"], "${{ needs.conversation-regressions.result }}")
+        self.assertEqual(step["env"]["TAILCAT_SCOPE"], "${{ inputs.tailcat_integration }}")
         self.assertEqual(step["env"]["RESULTS"], "${{ needs.ios-preflight.result }} ${{ needs.image-recovery-ui-regressions.result }}")
+        tailcat = config["tailcat-integration"]
+        self.assertEqual(tailcat["needs"], "ios-static")
+        self.assertIn("inputs.tailcat_integration != 'false'", tailcat["if"])
+        self.assertIn("github.event_name != 'pull_request' && github.event_name != 'push'", tailcat["if"])
+        self.assertIn("!inputs.publish_internal_testflight", tailcat["if"])
         for route, projected in product(("studio", "hosted"), ("true", "false")):
             test = "skipped" if route == "studio" else "success"
-            expected = dict(ROUTE=route, VERIFIED="success", STATIC="success", RELEASE="false", TAILCAT="success",
+            expected = dict(ROUTE=route, VERIFIED="success", STATIC="success", RELEASE="false",
+                            TAILCAT="success", TAILCAT_SCOPE="true",
                             PROJECTED=projected, RESULTS=f"{test} {test}",
                             CORE="skipped" if projected == "true" else test)
             def passes(**updates):
                 return subprocess.run(["bash", "-c", step["run"]], env={**expected, **updates}).returncode == 0
             self.assertTrue(passes())
-            for key in ("STATIC", "TAILCAT", "VERIFIED", "CORE"):
+            self.assertTrue(passes(TAILCAT="skipped", TAILCAT_SCOPE="false"))
+            self.assertTrue(passes(RELEASE="true", TAILCAT="skipped", TAILCAT_SCOPE="true"))
+            self.assertTrue(passes(RELEASE="true", TAILCAT="skipped", TAILCAT_SCOPE="false"))
+            self.assertTrue(passes(TAILCAT_SCOPE=""))
+            self.assertTrue(passes(TAILCAT_SCOPE="", RELEASE="true", TAILCAT="skipped"))
+            for key in ("STATIC", "VERIFIED", "CORE"):
                 for invalid in ("failure", "cancelled", "", "skipped", "success"):
                     self.assertEqual(passes(**{key: invalid}), expected[key] == invalid, (key, invalid))
+            for result in ("failure", "cancelled", "", "success"):
+                self.assertEqual(passes(TAILCAT=result, TAILCAT_SCOPE="true"), result == "success")
+                self.assertEqual(passes(TAILCAT=result, TAILCAT_SCOPE="false"), result == "skipped")
+            for scope_value in ("false", "true", "", "unknown"):
+                self.assertEqual(passes(TAILCAT_SCOPE=scope_value, TAILCAT="success"),
+                                 scope_value != "false")
+                self.assertEqual(passes(TAILCAT_SCOPE=scope_value, TAILCAT="skipped"),
+                                 scope_value == "false")
             for invalid in ("success", "skipped", "failure", "cancelled", ""):
                 self.assertEqual(passes(RESULTS=f"{invalid} {test}"), invalid == test)
                 self.assertEqual(passes(RESULTS=f"{test} {invalid}"), invalid == test)
             self.assertFalse(passes(ROUTE=""))
             self.assertFalse(passes(PROJECTED=""))
+
+    def test_tailcat_scope_is_forwarded_to_ios_ci(self):
+        for name in ("pr-gate", "main-ci"):
+            config = jobs(name)
+            scope = config["scope"]
+            self.assertEqual(scope["outputs"]["tailcat_integration"],
+                             "${{ steps.scope.outputs.tailcat_integration }}")
+            ios = config["ios"]
+            self.assertEqual(ios["uses"], "./.github/workflows/ios-ci.yml")
+            self.assertEqual(ios["with"]["tailcat_integration"],
+                             "${{ needs.scope.outputs.tailcat_integration }}")
+        ios_inputs = jobs("ios-ci")
+        self.assertEqual(ios_inputs["apple-route"]["uses"], "./.github/workflows/apple-route.yml")
+
+    def test_windows_go_selection_keeps_packaging_policy(self):
+        steps = jobs("go-ci")["verify-windows"]["steps"]
+        test = next(step for step in steps if step["name"] == "Test")
+        self.assertEqual(test["shell"], "bash")
+        self.assertNotIn("if", test)
+        self.assertIn("scripts/test-windows-go.py", test["run"])
+        self.assertIn("--all", test["run"])
+        self.assertIn("git diff --name-only -z --no-renames", test["run"])
+        self.assertIn("pull_request|push", test["run"])
+        policy = next(step for step in steps if step["name"] == "Check Windows packaging policy")
+        self.assertNotIn("if", policy)
+        self.assertNotIn("continue-on-error", policy)
+        self.assertEqual(policy["run"], "./scripts/test-windows-install.ps1")
 
     def test_only_verifier_runs_and_only_from_base(self):
         job = jobs("apple-route")["verify"]

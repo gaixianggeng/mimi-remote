@@ -8,6 +8,8 @@ $register = Join-Path $root 'packaging\windows\register-service.ps1'
 $firewall = Join-Path $root 'packaging\windows\configure-firewall.ps1'
 $signing = Join-Path $root 'packaging\windows\sign-authenticode.ps1'
 $icon = Join-Path $root 'packaging\windows\mimi-remote.ico'
+$trayIconWhite = Join-Path $root 'packaging\windows\mimi-remote-tray-white.ico'
+$trayIconBlack = Join-Path $root 'packaging\windows\mimi-remote-tray-black.ico'
 $build = Join-Path $root 'scripts\build-windows-installer.ps1'
 $check = Join-Path $root 'scripts\check-windows-installer.ps1'
 $releaseWorkflow = Join-Path $root '.github\workflows\release.yml'
@@ -16,11 +18,11 @@ $windowsDocs = @(
     (Join-Path $root 'README.zh-CN.md'),
     (Join-Path $root 'docs\install-upgrade-rollback.md')
 )
-foreach ($path in @($iss, $register, $firewall, $signing, $icon, $build, $check, $releaseWorkflow) + $windowsDocs) { if (-not (Test-Path -LiteralPath $path)) { throw "Missing required packaging file: $path" } }
+foreach ($path in @($iss, $register, $firewall, $signing, $icon, $trayIconWhite, $trayIconBlack, $build, $check, $releaseWorkflow) + $windowsDocs) { if (-not (Test-Path -LiteralPath $path)) { throw "Missing required packaging file: $path" } }
 $common = Get-Content -LiteralPath (Join-Path $root 'packaging\windows\installer-common.iss') -Raw
 $maintenance = Get-Content -LiteralPath (Join-Path $root 'packaging\windows\maintenance.iss') -Raw
 $source = (Get-Content -LiteralPath $iss -Raw).Replace('#include "installer-common.iss"', $common)
-foreach ($expected in @('{localappdata}\Programs\Mimi Remote', 'agentd.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md', 'StopTailcatHelper', 'fmShareExclusive', 'mimi-remote.ico', 'SetupIconFile=mimi-remote.ico', 'UninstallDisplayIcon={app}\mimi-remote.ico', 'IconFilename: "{app}\mimi-remote.ico"', '{userstartup}\Mimi Remote', 'Parameters: "--show"', 'register-service.ps1', 'configure-firewall.ps1', 'PrivilegesRequired=lowest', 'Flags: unchecked', 'GetCustomSetupExitCode', 'PrivateLanFirewallRule', 'UsePreviousTasks=no', 'StopTrayApp', 'Mimi-Remote-Maintenance.exe', 'AddWorkspacePage', 'OutputBaseFilename={#MyOutputBaseFilename}', 'SignTool={#MySignTool}', 'SignedUninstaller=yes', 'SignedUninstaller=no')) {
+foreach ($expected in @('{localappdata}\Programs\Mimi Remote', 'agentd.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md', 'StopTailcatHelper', 'fmShareExclusive', 'mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'SetupIconFile=mimi-remote.ico', 'UninstallDisplayIcon={app}\mimi-remote.ico', 'IconFilename: "{app}\mimi-remote.ico"', '{userstartup}\Mimi Remote', 'Parameters: "--show"', 'register-service.ps1', 'configure-firewall.ps1', 'PrivilegesRequired=lowest', 'Flags: unchecked', 'GetCustomSetupExitCode', 'PrivateLanFirewallRule', 'UsePreviousTasks=no', 'StopTrayApp', 'Mimi-Remote-Maintenance.exe', 'AddWorkspacePage', 'OutputBaseFilename={#MyOutputBaseFilename}', 'SignTool={#MySignTool}', 'SignedUninstaller=yes', 'SignedUninstaller=no')) {
     if (-not $source.Contains($expected)) { throw "Installer source is missing required policy: $expected" }
 }
 if ($source.Contains('no longer supports Windows as the agentd host') -or $source.Contains('function InitializeSetup(): Boolean')) {
@@ -162,12 +164,12 @@ if (-not $buildSource.Contains('[switch]$AllowUnsignedRelease')) { throw 'Unsign
 if (-not $buildSource.Contains("'unsigned-release'")) { throw 'Unsigned release builds must record their signing mode in metadata.' }
 if (-not $buildSource.Contains('Mimi-Remote-Setup-$Version-unsigned')) { throw 'Unsigned release filenames must identify that they are unsigned.' }
 if (-not $buildSource.Contains('-X main.releaseVersion=$Version')) { throw 'Windows tray builds must embed the installer and GitHub Release version.' }
-foreach ($expected in @('experiments\tailcat', "`$env:GOTOOLCHAIN = 'auto'", 'tailcat_version = $tailcatVersion', 'The signed Tailcat helper failed its version probe.', 'THIRD_PARTY_NOTICES.md')) {
+foreach ($expected in @('experiments\tailcat', "`$env:GOTOOLCHAIN = 'auto'", 'tailcat_version = $tailcatVersion', 'The signed Tailcat helper failed its version probe.', 'THIRD_PARTY_NOTICES.md', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
     if (-not $buildSource.Contains($expected)) { throw "Windows installer build is missing the bundled Tailcat helper policy: $expected" }
 }
 $checkSource = Get-Content -LiteralPath $check -Raw
 if (-not $checkSource.Contains("'unsigned-release'")) { throw 'Installer validation must recognize unsigned release metadata.' }
-foreach ($expected in @('mimi-tailcat-experiment.exe', '$metadata.tailcat_version -ne $metadata.version', 'THIRD_PARTY_NOTICES.md', '$ExpectedVersion')) {
+foreach ($expected in @('mimi-tailcat-experiment.exe', '$metadata.tailcat_version -ne $metadata.version', 'THIRD_PARTY_NOTICES.md', '$ExpectedVersion', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
     if (-not $checkSource.Contains($expected)) { throw "Installer validation is missing the bundled Tailcat helper policy: $expected" }
 }
 $releaseSource = Get-Content -LiteralPath $releaseWorkflow -Raw
@@ -259,6 +261,8 @@ if ($env:OS -eq 'Windows_NT') {
             Set-Content -LiteralPath (Join-Path $fixture $name) -Value 'fixture'
         }
         Copy-Item -LiteralPath $icon -Destination (Join-Path $fixture 'mimi-remote.ico')
+        Copy-Item -LiteralPath $trayIconWhite -Destination (Join-Path $fixture 'mimi-remote-tray-white.ico')
+        Copy-Item -LiteralPath $trayIconBlack -Destination (Join-Path $fixture 'mimi-remote-tray-black.ico')
         & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DSourceDir=$fixture" "/DOutputDir=$fixture" '/DMyOutputBaseFilename=fixture' $iss
         if ($LASTEXITCODE -ne 0) { throw 'Main Inno compilation failed.' }
     } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }

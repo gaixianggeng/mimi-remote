@@ -1,8 +1,11 @@
 # 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
-`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更，以及受影响 lane 自身的
-`.github/` 工作流/action、全局门禁或未知 `.github/` 路径变更走 GitHub 托管；未受影响的其余 lane 仍可在 Studio 预验证。
+`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更、`apple-route.yml`
+路由信任入口、共享 Action 或未知 `.github/` 路径变更走 GitHub 托管；已知 workflow
+仅在 Studio 实际替代的 job 定义与基线一致时才可复用 Studio 证明（编排或非 Studio
+job 改动仍由 GitHub Ubuntu 侧执行校验），一旦改动涉及这些 job 的步骤、环境或矩阵，
+对应 lane 仍走托管。
 不在个人电脑上注册可被公开 PR 触发的 runner。
 
 ## 机器准备
@@ -38,7 +41,7 @@ limactl shell --workdir=/tmp mimi-go
 在虚拟机内安装 `build-essential`、Git、Ruby、Python 3 和 Go。将 [Go 官方下载](https://go.dev/dl/)的 `go1.25.0.linux-arm64.tar.gz` 校验 SHA-256 后解包至 `/opt/mimi-go`，确认 `/opt/mimi-go/bin/go version` 与根模块一致。升级时同步核对执行脚本和校验摘要。控制器会启动已停止的同名实例。没有可用实例或版本不匹配时走托管验证。
 
 - 有效的 `Studio Go / linux` 记录覆盖 Linux arm64 测试、Linux amd64 服务端与托盘、Linux arm64 托盘和 Windows amd64 两个二进制的交叉编译。托管回退在 Ubuntu x64 运行。交叉编译不执行目标二进制。
-- PR Gate 在 GitHub 上运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。Tailcat 的完整模块集成测试仍在 Linux 运行。
+- PR Gate 在 GitHub 上运行 Windows 目标依赖图选包后的原生 vet、测试与始终执行的安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。`go.mod`/`go.sum`、相关工作流或影响不明路径保留 Windows 全量测试；纯 iOS、非 Windows 平台 Go 文件和纯图标/资源改动跳过 `go test`，但打包策略检查不能跳过。Tailcat 的完整模块集成测试由 `tailcat_integration` 范围控制仍在 Linux 运行，纯 iOS 改动跳过。
 - `tailcat=true` 时，Studio 在 macOS 验证原生文件权限并构建桌面程序，发布 `Studio Apple / tailcat`。GitHub 继续验证 Linux 和 Windows 的原生权限、构建及 Linux 本地配对。没有可信的 Mac 结果时矩阵补跑 macOS。
 - 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
 
@@ -147,7 +150,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 只有任务未分配 Runner、未执行步骤且失败注解明确说明托管机器分配失败，才判为排队超时。单独的容量提示或 `cancelled` 不足以定性。未启动任务的 `started_at` 也可能有值，等待按任务创建至结束或当前时间计算。并行区间不相加。
 
 1. 先查实际改动范围和分流原因。可信且适用的任务按上文在 Studio 预验证，更新已有 PR 时先用独立分支。若改动相互独立，可拆分验证流程变更与产品改动。不得为复用结果隐藏影响校验的变更。
-2. 外部代码、`.github/` 工作流和 action 变更，或仅托管环境具备的检查仍走托管。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
+2. 外部代码、启动脚本变更、`apple-route.yml` / 共享 Action / 未知 `.github/` 路径变更，或修改了 Studio 替代 job 的 workflow 改动及仅托管环境具备的检查仍走托管；其余已知 workflow 编排改动在 Studio 跑通对应 lane 后复用证明。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
 3. 发布任务先核实上传回执和 Apple 状态，按 [Nightly 恢复步骤](../nightly-release.md#安装和排查)处理。不能因 CI 超时重复上传，也不能让 Studio 与手动接管并行发布。
 
 例如，[一次 PR 检查](https://github.com/gaixianggeng/mimi-remote/actions/runs/50113499406)的两项 iOS 回归同时等了 15 分 02 秒，均未启动。报告时附上运行链接，说明会先核对能否拆分改动并在 Studio 验证，保留托管必需检查。
@@ -157,9 +160,10 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 普通双亲合并后，`Main CI` 先按主线实际差异计算范围，再通过 GitHub 公开只读接口核对同仓库所有者的 `codex/` PR。仅使用最新且七天内成功的 `PR Gate`，读取可复用工作流实际使用的临时合并提交，核对原 PR 编号、两个父提交和完整文件树。不会仅凭 PR 标题、分支名或汇总绿灯跳过测试。
 
 - 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
+- 范围和证据必须匹配：`tailcat_integration=false` 时 `Tailcat integration (Linux)` 按范围跳过可复用，范围为 true 时跳过按漏跑重跑。Studio 证明只覆盖其 Apple/Go Linux 任务，不替代 Linux Tailcat 集成。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
-- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。改动 `.github/` 时按 lane 精确判定：修改某条 lane 自身的 workflow / action（例如 `ios-ci.yml`、`ios-full-tests.yml`、`setup-ios-simulator`）只让受影响的 lane 走托管验证配置，其余未受影响的 lane 仍可复用 Studio 证明；修改全局门禁（`pr-gate.yml`、`main-ci.yml`、`apple-route.yml`）或未知 `.github/` 路径时全盘回退托管。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
+- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。已知 `.github/workflows/` 改动按 Studio 替代的 job 完整定义（步骤、环境、默认配置、矩阵与路由 job）与基线比较：这些 job 未变化时（例如只调整 `tailcat-integration`、`apple-verdict` 或 workflow 输入输出）可复用 Studio 证明；一旦改动触及这些 job，对应 lane 回退托管。`pr-gate.yml`、`main-ci.yml` 等由 GitHub 实际执行的编排改动继续在 Ubuntu 侧校验；`apple-route.yml` 信任入口、`setup-ios-simulator` 共享 Action 与未知 `.github/` 路径保留托管验证。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 

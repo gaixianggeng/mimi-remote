@@ -24,6 +24,7 @@ jobs:
       ios: ${{ steps.scope.outputs.ios }}
       ios_full: ${{ steps.scope.outputs.ios_full }}
       tailcat: ${{ steps.scope.outputs.tailcat }}
+      tailcat_integration: ${{ steps.scope.outputs.tailcat_integration }}
       rust: ${{ steps.scope.outputs.rust }}
       macos: ${{ steps.scope.outputs.macos }}
       windows: ${{ steps.scope.outputs.windows }}
@@ -86,6 +87,7 @@ jobs:
     uses: ./.github/workflows/ios-ci.yml
     with:
       core_in_full: ${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}
+      tailcat_integration: ${{ needs.scope.outputs.tailcat_integration }}
 
   ios-full:
     name: iOS Full Tests
