@@ -498,6 +498,10 @@ actor CodexAppServerConnection {
         a2uiEventHandler?(.cleared(runtimeProvider: provider))
     }
 
+    func negotiatedAllowsA2UI() -> Bool {
+        htmlCatalog?.allowsA2UI == true
+    }
+
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
     func connect(
         url: URL, token: String, initializeTimeout: TimeInterval? = nil,

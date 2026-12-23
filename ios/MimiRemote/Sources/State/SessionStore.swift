@@ -411,6 +411,7 @@ final class SessionStore: ObservableObject {
     // 这样既能跨横竖屏导致的 ComposerView 重建恢复，又不会扩大敏感数据存储范围。
     var pendingUserInputFormStateCache = PendingUserInputFormState()
     let clientFactory: () throws -> any SessionStoreAPIClient
+    let usesInjectedSessionClients: Bool
     var fileImageCopies = FileImageCopyIndex()
     let workspaceHostClientFactory: () throws -> any WorkspaceHostAPIClient
     let webSocketFactory: () -> any SessionWebSocketClient
@@ -875,6 +876,7 @@ final class SessionStore: ObservableObject {
         }
         // 审批和补充信息始终允许提醒；完成/失败属于高频日常事件，首版默认关闭。
         self.runtimeCompletionNotificationsEnabled = runtimeCompletionNotificationsEnabled
+        self.usesInjectedSessionClients = clientFactory != nil || webSocketFactory != nil
         self.clientFactory = clientFactory ?? { try appStore.makeSessionStoreAPIClient() }
         if let workspaceHostClientFactory {
             self.workspaceHostClientFactory = workspaceHostClientFactory

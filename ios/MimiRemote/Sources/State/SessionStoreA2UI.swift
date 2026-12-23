@@ -161,6 +161,14 @@ extension SessionStore {
         }
     }
 
+    /// 重连或回前台前刷新当前主机的 `/api/version` 能力协商（避免停留在 `agentd` 重启前的旧缓存）。
+    func refreshHostCapabilitiesIfApplicable() async {
+        guard !usesInjectedSessionClients || appStore.hasExplicitRouteVersionProbe else {
+            return
+        }
+        await appStore.refreshCapabilitiesForCurrentHostIfReachable()
+    }
+
     /// 严格经由当前已协商连接的 `POST /api/artifacts/read` 读取 A2UI 工件，
     /// 绝不回退 `/api/files/read`，并在读取前后双重校验主机、会话、连接与吊销边界。
     func readA2UIArtifact(

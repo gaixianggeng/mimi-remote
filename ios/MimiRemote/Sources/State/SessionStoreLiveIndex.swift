@@ -163,4 +163,23 @@ extension AppStore {
             }
         }
     }
+
+    /// 网关意外断线（如 `agentd` 重启）后标记能力待补查，并在下一次建连前先刷新 `/api/version`。
+    func installCapabilityLifecycleHooks(on bundle: AppServerRuntimeBundle) {
+        bundle.setUnexpectedDisconnectObserver { [weak self, weak bundle] in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.needsCapabilityRefreshAfterDisconnect = true
+            }
+        }
+        bundle.setBeforeConnectCapabilitySync { [weak self, weak bundle] in
+            guard let self, let bundle else { return }
+            await self.refreshCapabilitiesBeforeConnect(for: bundle)
+        }
+    }
+
+    private func refreshCapabilitiesBeforeConnect(for bundle: AppServerRuntimeBundle) async {
+        guard activeRuntimeBundle === bundle else { return }
+        await refreshCapabilitiesIfNeededBeforeConnect()
+    }
 }

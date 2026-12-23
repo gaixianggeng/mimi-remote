@@ -244,11 +244,15 @@ final class AppServerRuntimeBundle {
     }
 
     func setAllowsA2UIArtifact(_ enabled: Bool) {
-        let runtimes = Array(appServerRuntimes.values)
         Task {
-            for runtime in runtimes {
-                await runtime.setAllowsA2UIArtifact(enabled)
-            }
+            await syncAllowsA2UIArtifact(enabled)
+        }
+    }
+
+    func syncAllowsA2UIArtifact(_ enabled: Bool) async {
+        let runtimes = Array(appServerRuntimes.values)
+        for runtime in runtimes {
+            await runtime.setAllowsA2UIArtifact(enabled)
         }
     }
 
@@ -257,6 +261,24 @@ final class AppServerRuntimeBundle {
         Task {
             for runtime in runtimes {
                 await runtime.setA2UIArtifactObserver(observer)
+            }
+        }
+    }
+
+    func setBeforeConnectCapabilitySync(_ handler: (@Sendable () async -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setBeforeConnectCapabilitySync(handler)
+            }
+        }
+    }
+
+    func setUnexpectedDisconnectObserver(_ observer: (@Sendable () -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setUnexpectedDisconnectObserver(observer)
             }
         }
     }

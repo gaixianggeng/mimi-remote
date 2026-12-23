@@ -280,6 +280,46 @@ extension CodexAppServerSessionRuntime {
         if !enabled, let active = connection {
             await active.clearA2UIGrants()
         }
+        await recycleConnectionIfA2UICapabilityMismatched()
+    }
+
+    func hasActiveTurnOrInteraction() -> Bool {
+        !sessionsStartingTurn.isEmpty
+            || !pendingApprovalRequestsByID.isEmpty
+            || !pendingUserInputRequestsByID.isEmpty
+            || contextsBySessionID.values.contains { $0.activeTurnID != nil }
+    }
+
+    /// 当连接握手时协商的 `a2ui_artifact_v1` 能力与最新主机协商结果不一致时，
+    /// 在无进行中回合/待处理审批的空闲窗口安全回收旧连接，促使下次请求或自动重连携带新的能力头。
+    func recycleConnectionIfA2UICapabilityMismatched() async {
+        guard !isRetired, let active = connection else {
+            pendingA2UICapabilityRecycle = false
+            return
+        }
+        let negotiated = await active.negotiatedAllowsA2UI()
+        guard !isRetired, connection === active else {
+            pendingA2UICapabilityRecycle = false
+            return
+        }
+        guard negotiated != allowsA2UIArtifact else {
+            pendingA2UICapabilityRecycle = false
+            return
+        }
+        guard !hasActiveTurnOrInteraction() else {
+            pendingA2UICapabilityRecycle = true
+            return
+        }
+        pendingA2UICapabilityRecycle = false
+        await retireConnection(active)
+    }
+
+    func setBeforeConnectCapabilitySync(_ handler: (@Sendable () async -> Void)?) {
+        beforeConnectCapabilitySync = handler
+    }
+
+    func setUnexpectedDisconnectObserver(_ observer: (@Sendable () -> Void)?) {
+        unexpectedDisconnectObserver = observer
     }
 
     func setA2UIArtifactObserver(_ observer: (@Sendable (A2UIArtifactEvent) -> Void)?) {

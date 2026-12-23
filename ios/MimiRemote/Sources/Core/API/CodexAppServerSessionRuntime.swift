@@ -277,6 +277,9 @@ actor CodexAppServerSessionRuntime {
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
+    var pendingA2UICapabilityRecycle = false
+    var beforeConnectCapabilitySync: (@Sendable () async -> Void)?
+    var unexpectedDisconnectObserver: (@Sendable () -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -3872,7 +3875,9 @@ actor CodexAppServerSessionRuntime {
         }
         // 主动淘汰不可用连接时也要结束上层订阅；否则被取消的 notification pump 不会再走
         // 异常结束 handler，SessionStore 仍可能把这条已失效连接看成 connected。
+        pendingA2UICapabilityRecycle = false
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
         await stale.disconnect()
     }
 

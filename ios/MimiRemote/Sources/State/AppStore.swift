@@ -55,6 +55,7 @@ final class AppStore: ObservableObject {
     private let gatewayTransportFactory: (() -> CodexAppServerTransport)?
     private let hostSwitchPreparationTimeout: TimeInterval
     private let usesDefaultRouteProbe: Bool
+    let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
     private var runningPreflight: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
@@ -68,11 +69,17 @@ final class AppStore: ObservableObject {
     let memberIndex = MemberAttentionIndex()
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
-            if oldValue !== activeRuntimeBundle { memberIndex.clear() }
+            if oldValue !== activeRuntimeBundle {
+                memberIndex.clear()
+                needsCapabilityRefreshAfterDisconnect = false
+                inFlightCapabilityRefreshTask?.cancel()
+                inFlightCapabilityRefreshTask = nil
+            }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
                 installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
                 installA2UIArtifactObserver(on: activeRuntimeBundle)
+                installCapabilityLifecycleHooks(on: activeRuntimeBundle)
             }
         }
     }
@@ -101,6 +108,11 @@ final class AppStore: ObservableObject {
     private(set) var credentialLifecycleGeneration: UInt64 = 0
     // 仅由 AppStoreCapabilities extension 使用，用 generation 拒绝迟到的协商响应。
     var capabilityNegotiationGeneration: UInt64 = 0
+    var needsCapabilityRefreshAfterDisconnect = false
+    var inFlightCapabilityRefreshTask: Task<Void, Never>?
+    var versionProbeForCapabilities: ConnectionRouteVersionProbe? { routeVersionProbe }
+    var capabilityRefreshURLSession: URLSession { agentAPISession }
+    var shouldProbeCapabilitiesInBackground: Bool { usesDefaultRouteProbe || hasExplicitRouteVersionProbe }
 #if DEBUG
     @Published private var debugWorkbenchBypassEnabled = false
     let debugLaunchConfiguration = DebugLaunchConfiguration.current()
@@ -148,6 +160,7 @@ final class AppStore: ObservableObject {
             )
         }
         usesDefaultRouteProbe = routeProbe == nil
+        hasExplicitRouteVersionProbe = routeVersionProbe != nil
         self.routeVersionProbe = routeProbe == nil
             ? (routeVersionProbe ?? { endpoint, token, timeout in
                 try await Self.defaultConnectionRouteVersionProbe(
@@ -525,9 +538,15 @@ final class AppStore: ObservableObject {
         return MultiRuntimeSessionWebSocketClient(bundle: bundle)
     }
 
-    func replaceCapabilityNegotiation(_ negotiation: HostCapabilityNegotiation, preserving state: ActiveHostState) {
+    func replaceCapabilityNegotiation(
+        _ negotiation: HostCapabilityNegotiation,
+        preserving state: ActiveHostState,
+        syncRuntimes: Bool = true
+    ) {
         activeHostState = state.replacingCapabilityNegotiation(with: negotiation)
-        activeRuntimeBundle?.setAllowsA2UIArtifact(allowsA2UIArtifact)
+        if syncRuntimes {
+            activeRuntimeBundle?.setAllowsA2UIArtifact(allowsA2UIArtifact)
+        }
     }
 
     func prepareConnectionSettings(
@@ -1369,6 +1388,7 @@ final class AppStore: ObservableObject {
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
                 if let negotiation {
                     replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
+                    needsCapabilityRefreshAfterDisconnect = false
                 }
                 rememberVerifiedTailcatRoute()
                 connectionTermination = nil

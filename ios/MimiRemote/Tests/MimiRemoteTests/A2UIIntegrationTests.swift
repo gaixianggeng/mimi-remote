@@ -714,7 +714,65 @@ final class A2UIIntegrationTests: XCTestCase {
         XCTAssertNil(ConversationPreviewTarget.latestReply(in: [assistantRow(id: "a4", lifecycle: .completed, status: .sending)]))
         XCTAssertEqual(ConversationPreviewTarget.latestReply(in: [assistantRow(id: "a5", lifecycle: .completed)]), "a5")
 
-        // 纵深防御：非完成生命周期的助手消息连折叠态 A2UI 卡片也不得渲染。
+        // 纵深防御：非完成生命周期的助手消息连折叠态 A2UI 卡片也不得渲染；
+        // 但已完成回合中若早期 shell 命令返回非零退出码（如 FILE_NOT_FOUND），仍允许展示与自动展开。
+        let failedCommand = ConversationMessage(
+            id: UUID(),
+            stableID: "cmd-failed",
+            turnID: "turn-completed-with-failed-cmd",
+            itemID: "cmd-1",
+            role: .system,
+            kind: .commandSummary,
+            content: "FILE_NOT_FOUND",
+            createdAt: Date(),
+            sendStatus: .confirmed,
+            activityPayload: ConversationActivityPayload(
+                category: .runCommand,
+                displayTitle: "Check file",
+                status: "failed",
+                command: "cat release-check.a2ui.jsonl",
+                exitCode: 1
+            ),
+            turnLifecycle: .completed
+        )
+        let finalReplyAfterFailedCmd = ConversationMessage(
+            id: UUID(),
+            stableID: "msg-after-failed-cmd",
+            turnID: "turn-completed-with-failed-cmd",
+            itemID: "item-final",
+            role: .assistant,
+            content: "Saved [release-check.a2ui.jsonl](./release-check.a2ui.jsonl).",
+            createdAt: Date(),
+            sendStatus: .confirmed,
+            turnLifecycle: .completed
+        )
+        let completedGroup = ConversationProcessGroup(
+            messages: [failedCommand],
+            lifecycle: .completed,
+            isExpanded: false
+        )
+        XCTAssertEqual(completedGroup.failedCount, 1)
+        XCTAssertEqual(
+            ConversationPreviewTarget.latestReply(in: [
+                .processGroup(completedGroup),
+                .message(finalReplyAfterFailedCmd)
+            ]),
+            "msg-after-failed-cmd"
+        )
+        XCTAssertTrue(ConversationMessageContent.permitsA2UICards(for: finalReplyAfterFailedCmd))
+
+        let interruptedGroup = ConversationProcessGroup(
+            messages: [failedCommand],
+            lifecycle: .interrupted,
+            isExpanded: false
+        )
+        XCTAssertNil(
+            ConversationPreviewTarget.latestReply(in: [
+                .processGroup(interruptedGroup),
+                .message(finalReplyAfterFailedCmd)
+            ])
+        )
+
         func assistantMessage(lifecycle: ConversationTurnLifecycle?, status: MessageSendStatus = .confirmed) -> ConversationMessage {
             ConversationMessage(
                 id: UUID(),
@@ -873,6 +931,207 @@ final class A2UIIntegrationTests: XCTestCase {
         XCTAssertFalse(review3.isCurrent(in: controller.formStore, sessionStore: sessionStore))
         XCTAssertThrowsError(try review3.confirmAppend(asJSON: false, note: "", formStore: controller.formStore, sessionStore: sessionStore))
     }
+
+    func testHostUpgradeCapabilityRefreshAndWebSocketRecycleEnablesA2UIWithoutRelaunch() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [A2UIReaderTestProtocol.self]
+
+        // 1. Runtime 层：WS 初次握手在 pre-A2UI 状态下省略能力头；主机升级后调用
+        // setAllowsA2UIArtifact(true) 在空闲时回收旧 WS 并清除旧授权，下次重连即携带 a2ui_artifact_v1。
+        let lock = NSLock()
+        var transports: [A2UIScriptedTransport] = []
+        var clearEvents = 0
+        let transportFactory: () -> CodexAppServerTransport = {
+            let transport = A2UIScriptedTransport(
+                sessionID: "session-codex",
+                turnID: "turn-1",
+                itemID: "item-1",
+                blockID: self.validBlockID,
+                artifactID: self.validArtifactID,
+                grantOnConnect: true
+            )
+            lock.lock()
+            transports.append(transport)
+            lock.unlock()
+            return transport
+        }
+        let runtime = Self.makeRuntime(
+            provider: "codex",
+            endpoint: "https://ok.a2ui.invalid",
+            allowsA2UI: false,
+            transportFactory: transportFactory,
+            configuration: config
+        )
+        await runtime.setA2UIArtifactObserver { event in
+            if case .cleared(let provider) = event, provider == "codex" {
+                lock.lock()
+                clearEvents += 1
+                lock.unlock()
+            }
+        }
+
+        // 建立首条 pre-A2UI 连接。
+        _ = try await runtime.ensureConnection()
+        let firstTransport = lock.withLock { transports.first }
+        XCTAssertEqual(lock.withLock { transports.count }, 1)
+        XCTAssertNil(firstTransport?.capturedCapabilitiesHeader)
+
+        // 进行中回合存在时，能力升级先挂起回收，绝不打断正在流式输出的回合。
+        let activeSession = AgentSession(
+            id: "session-codex",
+            projectID: "proj",
+            project: "Demo",
+            dir: "/tmp/repo",
+            title: "Active",
+            status: "running",
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "session-codex",
+            createdAt: Date(),
+            updatedAt: Date(),
+            activeTurnID: "turn-live"
+        )
+        await runtime.seedActiveTurnForA2UITest(session: activeSession)
+        await runtime.setAllowsA2UIArtifact(true)
+        XCTAssertEqual(firstTransport?.isClosed, false)
+
+        // 回合结束后触发空闲回收，关闭旧连接并触发 `.cleared`。
+        await runtime.clearActiveTurnForA2UITest(sessionID: "session-codex")
+        await runtime.recycleConnectionIfA2UICapabilityMismatched()
+        XCTAssertEqual(firstTransport?.isClosed, true)
+        XCTAssertGreaterThanOrEqual(lock.withLock { clearEvents }, 1)
+
+        // 重连后的新 WS 携带 `interactive_artifact_v1, a2ui_artifact_v1`，成功读取 A2UI 载荷。
+        let result = try await runtime.readA2UIArtifact(
+            sessionID: "session-codex",
+            item: validItem,
+            blockID: validBlockID,
+            allowHistoryRefresh: false
+        )
+        guard case .loaded(let data, _) = result else {
+            return XCTFail("Expected loaded A2UI payload after WS upgrade")
+        }
+        XCTAssertEqual(data, Data(A2UIP0Prompt.writableExampleJSONL.utf8))
+        let secondTransport = lock.withLock { transports.count >= 2 ? transports[1] : nil }
+        XCTAssertEqual(secondTransport?.capturedCapabilitiesHeader, "interactive_artifact_v1, a2ui_artifact_v1")
+
+        // 降级 `true -> false`：若当前仍有未收到 turn/completed 的回填活跃回合，先立即清掉本地授权，
+        // 待回合完成后再空闲回收 WS，后续重连不再声明 `a2ui_artifact_v1`。
+        await runtime.clearActiveTurnForA2UITest(sessionID: "session-codex")
+        await runtime.setAllowsA2UIArtifact(false)
+        XCTAssertEqual(secondTransport?.isClosed, true)
+        _ = try await runtime.ensureConnection()
+        let thirdTransport = lock.withLock { transports.count >= 3 ? transports[2] : nil }
+        XCTAssertNil(thirdTransport?.capturedCapabilitiesHeader)
+        await runtime.shutdownForHostSwitch()
+
+        // 2. AppStore + SessionStore + HostStatusStore + LocalDraftHostConnectionSnapshot 层：
+        // 模拟 agentd 重启前后 `/api/version` 能力从不含 a2ui_artifact_v1 升级到包含 a2ui_artifact_v1。
+        await verifyAppStoreCapabilityUpgradeFlow()
+    }
+
+    @MainActor
+    private func verifyAppStoreCapabilityUpgradeFlow() async {
+        final class VersionState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var upgraded = false
+            func setUpgraded(_ value: Bool) { lock.withLock { upgraded = value } }
+            func response() -> VersionResponse {
+                let isUpgraded = lock.withLock { upgraded }
+                let caps = isUpgraded
+                    ? [CodexHTMLAccess.htmlCapability, CodexHTMLAccess.a2uiCapability]
+                    : [CodexHTMLAccess.htmlCapability]
+                return VersionResponse(
+                    name: "agentd",
+                    version: "0.1.0+mac.1",
+                    installationID: "inst-upgrade-1",
+                    capabilities: caps
+                )
+            }
+        }
+
+        let suiteName = "MimiRemote.A2UICapabilityUpgrade.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "host-upgrade",
+            displayName: "Mac",
+            endpoint: "http://127.0.0.1:8787",
+            lastSuccessfulAt: Date(),
+            installationID: "inst-upgrade-1"
+        )
+        defaults.set(try? JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try? tokenStore.save("tok-upgrade", profileID: profile.id)
+
+        let versionState = VersionState()
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in versionState.response() }
+        )
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { A2UIStubSessionAPIClient() }
+        )
+
+        // 初始（旧 agentd）只含 interactive_artifact_v1。
+        appStore.replaceCapabilityNegotiation(
+            versionState.response().capabilityNegotiation,
+            preserving: appStore.activeHostState
+        )
+        XCTAssertTrue(appStore.activeHostState.capabilityNegotiation.wasNegotiated)
+        XCTAssertTrue(appStore.allowsCodexHTMLPreview)
+        XCTAssertFalse(appStore.allowsA2UIArtifact)
+        let beforeSnapshot = LocalDraftHostConnectionSnapshot(appStore: appStore)
+        XCTAssertFalse(beforeSnapshot.allowsA2UIArtifact)
+
+        // HostStatusStore 探活拿到升级后的 `/api/version` -> activeHostState 与快照同步翻转为 true。
+        versionState.setUpgraded(true)
+        appStore.applyVerifiedHostCapabilities(
+            versionState.response(),
+            profileID: profile.id,
+            expectedInstallationID: "inst-upgrade-1"
+        )
+        XCTAssertTrue(appStore.allowsA2UIArtifact)
+        let afterHostStatusSnapshot = LocalDraftHostConnectionSnapshot(appStore: appStore)
+        XCTAssertTrue(afterHostStatusSnapshot.allowsA2UIArtifact)
+        XCTAssertNotEqual(beforeSnapshot, afterHostStatusSnapshot)
+
+        // 重置为旧能力，再验证重连/回前台路径 `refreshHostCapabilitiesIfApplicable()` 无需强杀即可升级。
+        versionState.setUpgraded(false)
+        appStore.applyVerifiedHostCapabilities(
+            versionState.response(),
+            profileID: profile.id,
+            expectedInstallationID: "inst-upgrade-1"
+        )
+        XCTAssertFalse(appStore.allowsA2UIArtifact)
+        versionState.setUpgraded(true)
+        await sessionStore.refreshHostCapabilitiesIfApplicable()
+        XCTAssertTrue(appStore.allowsA2UIArtifact)
+
+        // 模拟在会话列表页（未打开对话）时发生网关意外断线：标记 needsCapabilityRefreshAfterDisconnect，
+        // 下次建连前 refreshCapabilitiesIfNeededBeforeConnect() 自动补查升级并清掉脏标记。
+        versionState.setUpgraded(false)
+        appStore.applyVerifiedHostCapabilities(
+            versionState.response(),
+            profileID: profile.id,
+            expectedInstallationID: "inst-upgrade-1"
+        )
+        XCTAssertFalse(appStore.allowsA2UIArtifact)
+        appStore.needsCapabilityRefreshAfterDisconnect = true
+        versionState.setUpgraded(true)
+        await appStore.refreshCapabilitiesIfNeededBeforeConnect()
+        XCTAssertTrue(appStore.allowsA2UIArtifact)
+        XCTAssertFalse(appStore.needsCapabilityRefreshAfterDisconnect)
+    }
 }
 
 // MARK: - Test Support
@@ -955,6 +1214,22 @@ private extension A2UIIntegrationTests {
         transport: A2UIScriptedTransport,
         configuration: URLSessionConfiguration
     ) -> CodexAppServerSessionRuntime {
+        makeRuntime(
+            provider: provider,
+            endpoint: endpoint,
+            allowsA2UI: allowsA2UI,
+            transportFactory: { transport },
+            configuration: configuration
+        )
+    }
+
+    static func makeRuntime(
+        provider: String,
+        endpoint: String,
+        allowsA2UI: Bool,
+        transportFactory: @escaping () -> CodexAppServerTransport,
+        configuration: URLSessionConfiguration
+    ) -> CodexAppServerSessionRuntime {
         let wsHost = URL(string: endpoint)?.host ?? "host.invalid"
         let wsURL = provider == "codex"
             ? "wss://\(wsHost)/api/app-server/ws"
@@ -998,11 +1273,25 @@ private extension A2UIIntegrationTests {
             token: "tok",
             runtimeProvider: provider,
             allowsA2UIArtifact: allowsA2UI,
-            transportFactory: { transport },
+            transportFactory: transportFactory,
             a2uiReader: A2UIArtifactReader(configuration: configuration),
             initialConfig: config,
             configProvider: { config }
         )
+    }
+}
+
+private extension CodexAppServerSessionRuntime {
+    func seedActiveTurnForA2UITest(session: AgentSession) {
+        contextsBySessionID[session.id] = CodexAppServerSessionContext(
+            session: session,
+            cwd: session.dir,
+            activeTurnID: session.activeTurnID
+        )
+    }
+
+    func clearActiveTurnForA2UITest(sessionID: SessionID) {
+        contextsBySessionID[sessionID]?.activeTurnID = nil
     }
 }
 
@@ -1086,6 +1375,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
     private(set) var capturedBindingHeader: String?
     private(set) var capturedCapabilitiesHeader: String?
     private(set) var historyRefreshCount = 0
+    var isClosed: Bool { lock.withLock { closed } }
 
     init(
         sessionID: SessionID,
