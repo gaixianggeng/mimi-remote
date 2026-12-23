@@ -1365,13 +1365,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Establishing a secure channel. Content appears as soon as your computer responds."
+            "value": "Sessions appear automatically once the secure connection is ready."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在建立安全通道，电脑响应后内容会自动出现。"
+            "value": "安全通道建立后，会话将自动显示。"
           }
         }
       }

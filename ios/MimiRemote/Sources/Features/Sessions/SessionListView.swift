@@ -115,7 +115,7 @@ enum SessionListPresentationState: Equatable {
     case runtimeUnavailable(String)
     case loadFailed(String)
 
-    /// 连接、加载和搜索期间，等待圆环都在整页居中显示。
+    /// 连接字标、会话加载和搜索的圆环都在整页居中显示。
     var showsCenteredLoading: Bool {
         switch self {
         case .connecting, .loading, .searching:
@@ -1000,8 +1000,7 @@ struct SessionListView: View {
         )
     }
 
-    /// 整页居中的等待态。铺在列表与顶部搜索框之上（而不是列表行里），
-    /// 圆环中心才对准屏幕正中，并与工作区页的连接过渡落在同一点。
+    /// 等待态铺在列表与顶部搜索框之上，连接字标与工作区页对齐。
     @ViewBuilder
     private func sessionListCenteredLoading(state: SessionListPresentationState) -> some View {
         switch state {
