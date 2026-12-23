@@ -22,6 +22,11 @@ on:
         required: false
         default: "Nightly Internal TestFlight"
         type: string
+      tailcat_integration:
+        description: "路径范围是否涉及 Tailcat 模块或构建链路；false 时非发布 PR 跳过 Linux 集成"
+        required: false
+        default: "true"
+        type: string
   workflow_dispatch:
     inputs:
       publish_app_store:
@@ -135,7 +140,8 @@ jobs:
     # PR Gate 的 main，这里不再重跑，避免托管网络抖动让签名发布显示失败。
     if: >-
       !inputs.publish_internal_testflight &&
-      !(github.event_name == 'workflow_dispatch' && inputs.publish_app_store)
+      !(github.event_name == 'workflow_dispatch' && inputs.publish_app_store) &&
+      (github.event_name != 'pull_request' && github.event_name != 'push' || inputs.tailcat_integration != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -670,6 +676,7 @@ jobs:
           VERIFIED: ${{ needs.apple-route.result }}
           STATIC: ${{ needs.ios-static.result }}
           TAILCAT: ${{ needs.tailcat-integration.result }}
+          TAILCAT_SCOPE: ${{ inputs.tailcat_integration }}
           RELEASE: ${{ inputs.publish_internal_testflight || (github.event_name == 'workflow_dispatch' && inputs.publish_app_store) }}
           PROJECTED: ${{ github.event_name == 'pull_request' && inputs.core_in_full }}
           CORE: ${{ needs.conversation-regressions.result }}
@@ -678,10 +685,17 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VERIFIED" == success && "$STATIC" == success ]] || exit 1
-          case "$RELEASE:$TAILCAT" in
-            true:skipped|false:success) ;;
+          expected_tailcat=success
+          case "$RELEASE" in
+            true) expected_tailcat=skipped ;;
+            false)
+              if [[ "$TAILCAT_SCOPE" == "false" ]]; then
+                expected_tailcat=skipped
+              fi
+              ;;
             *) exit 1 ;;
           esac
+          [[ "$TAILCAT" == "$expected_tailcat" ]] || exit 1
           case "$ROUTE:$PROJECTED" in
             hosted:false) [[ "$RESULTS $CORE" == "success success success" ]] ;;
             hosted:true) [[ "$RESULTS $CORE" == "success success skipped" ]] ;;

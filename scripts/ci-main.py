@@ -118,12 +118,17 @@ def evidence(repo, commit, base, head, tree):
     return workflows, jobs, run_id
 
 
-def verified(key, jobs, studio, projected=False):
+def verified(key, jobs, studio, projected=False, tailcat_integration=True):
     _, prefix, required = WORKFLOWS[key]
 
     def result(job):
         return jobs.get(f"{prefix} / {job}", {}).get("conclusion")
 
+    if key == "ios":
+        expected_tailcat = "success" if tailcat_integration else "skipped"
+        if result("Tailcat integration (Linux)") != expected_tailcat:
+            return False
+        required = [job for job in required if job != "Tailcat integration (Linux)"]
     if not all(result(job) == "success" for job in required):
         return False
     if key == "ios" and projected:
@@ -153,7 +158,7 @@ def verified(key, jobs, studio, projected=False):
     return True
 
 
-def reuse(event, commit, base, head, tree, required, projected):
+def reuse(event, commit, base, head, tree, required, projected, tailcat_integration=True):
     repo = event["repository"]
     require(repo["full_name"] == proof.REPO and event["ref"] == "refs/heads/main"
             and event["before"] == base and event["after"] == commit and base != head
@@ -172,7 +177,7 @@ def reuse(event, commit, base, head, tree, required, projected):
 
     if projected and "ios_full" not in workflows:
         workflows.discard("ios")
-    return {k for k in required & workflows if verified(k, jobs, studio, projected)}, run_id
+    return {k for k in required & workflows if verified(k, jobs, studio, projected, tailcat_integration)}, run_id
 
 
 def plan(event, commit):
@@ -182,30 +187,34 @@ def plan(event, commit):
     if (not proof.SHA.fullmatch(base) or event.get("forced") or event.get("created")
             or subprocess.run(["git", "merge-base", "--is-ancestor", base, commit],
                               stderr=subprocess.DEVNULL).returncode):
-        return set(WORKFLOWS), set(), "full fallback"
+        return set(WORKFLOWS), set(), "full fallback", True
     scope = subprocess.check_output(["bash", "scripts/ci-pr-scope.sh", "--base", base, "--head", commit],
                                     text=True).splitlines()
     scopes = dict(line.split("=") for line in scope)
+    # 范围缺失或异常时 fail closed，Main CI 仍按需要运行 Tailcat 集成测试。
+    tailcat_integration = scopes.get("tailcat_integration") != "false"
     required = {k for k in WORKFLOWS if scopes.get(k) != "false"}
     if len(parents) == 2 and parents[0] == base:
         try:
-            reused, run_id = reuse(event, commit, *parents, tree, required, scopes.get("ios_full") == "true")
-            return required, reused, f"PR Gate run {run_id}"
+            reused, run_id = reuse(event, commit, *parents, tree, required,
+                                    scopes.get("ios_full") == "true", tailcat_integration)
+            return required, reused, f"PR Gate run {run_id}", tailcat_integration
         except QueryError as error:
-            return required, set(), str(error)
+            return required, set(), str(error), tailcat_integration
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
             # No API response, malformed data or mismatched evidence: test normally.
-            return required, set(), "PR evidence mismatch"
-    return required, set(), "not a single merge"
+            return required, set(), "PR evidence mismatch", tailcat_integration
+    return required, set(), "not a single merge", tailcat_integration
 
 
 def main():
     require(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/main")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    required, reused, reason = plan(event, os.environ["GITHUB_SHA"])
+    required, reused, reason, tailcat_integration = plan(event, os.environ["GITHUB_SHA"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for key in WORKFLOWS:
             print(f"{key}={str(key in required - reused).lower()}", file=output)
+        print(f"tailcat_integration={str(tailcat_integration).lower()}", file=output)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(f"## Main CI · {reason}", file=summary)
         for key in WORKFLOWS:

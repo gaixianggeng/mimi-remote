@@ -40,6 +40,7 @@ class AppleProofTests(unittest.TestCase):
                        "created_at": self.now.strftime("%Y-%m-%dT%H:%M:%SZ")}
         self.statuses = [self.status]
         self.commands = []
+        self.files = {}
 
     def fake_command(self, args, **kwargs):
         self.commands.append(args)
@@ -50,6 +51,8 @@ class AppleProofTests(unittest.TestCase):
                 return self.tree.encode()
             if "diff" in args and "--no-renames" in args and "-z" in args:
                 return self.deltas.get(args[-2], b"ios/work.swift\0")
+            if "show" in args:
+                return self.files.get(args[-1], b"")
         if args[:6] == ("gh", "api", "--hostname", "github.com", "--method", "GET"):
             if args[6] == f"/repos/{proof.REPO}/pulls/17":
                 return json.dumps(self.live_pr).encode()
@@ -241,56 +244,113 @@ class AppleProofTests(unittest.TestCase):
         self.tree = BASE
         self.expect()
 
-    def test_workflow_changes_stay_hosted_and_ci_scripts_can_reuse_studio(self):
+    def test_known_workflows_and_ci_scripts_can_reuse_studio(self):
+        with patch.object(proof, "_workflow_signature", side_effect=lambda data, jobs: data):
+            for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
+                for path in (b".github/workflows/ios-ci.yml", b".github/workflows/ios-full-tests.yml",
+                             b".github/workflows/macos-ci.yml", b".github/workflows/darwin-go.yml",
+                             b".github/workflows/tailcat-desktop.yml", b".github/workflows/go-ci.yml",
+                             b".github/workflows/pr-gate.yml", b".github/workflows/main-ci.yml",
+                             b".github/workflows/windows-ci.yml", b".github/workflows/nightly.yml",
+                             b".github/workflows/docs-ci.yml", b".github/pull_request_template.md",
+                             b".github/ISSUE_TEMPLATE/bug_report.yml"):
+                    self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
+                    self.expect("studio")
+                for path in (b"scripts/ci-apple-proof.py",
+                             b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
+                             b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py"):
+                    self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
+                    self.expect("studio")
+
+    def test_route_shared_action_and_unknown_github_stay_hosted(self):
         for revision in (f"{BASE}...{HEAD}", f"{BASE}..{MERGE}"):
             for path in (b".github/workflows/ios.yml", b".GITHUB/action", b".github",
-                         b".github/workflows/apple-route.yml", b".github/workflows/pr-gate.yml",
-                         b".github/workflows/main-ci.yml"):
+                         b".github/workflows/apple-route.yml", b".github/workflows/new.yml",
+                         b".github/actions/setup-ios-simulator/action.yml"):
                 self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
                 self.expect()
-            for path in (b"scripts/ci-apple-proof.py",
-                         b"scripts/studio-run", b"scripts/ci-ios-cache-keys.sh", b"scripts/ci-pr-scope.sh", b"scripts/check-pr-gate.sh",
-                         b"scripts/ios-device-gui-handoff-macos.sh", b"scripts/test-ci-apple-trial.py"):
-                self.deltas = {revision: b"other\nfile\0" + path + b"\0"}
-                self.expect("studio")
 
-    def test_per_lane_github_policy_allows_unaffected_lanes(self):
+    def test_github_policy_allows_known_workflows_and_scopes_remaining_blocks(self):
         for lane in proof.LANES:
             self.statuses.append(dict(self.status, context=proof.context(lane),
                                       description=proof.description(BASE, HEAD, TREE, lane)))
-        # 无关 workflow 与模板改动不阻断任何 Studio lane。
-        for safe in (b".github/workflows/windows-ci.yml", b".github/workflows/nightly.yml",
-                     b".github/workflows/docs-ci.yml", b".github/pull_request_template.md",
-                     b".github/ISSUE_TEMPLATE/bug_report.yml"):
-            self.deltas = {f"{BASE}...{HEAD}": safe + b"\0"}
-            self.expect("studio", "ios")
-            self.expect("studio", "full")
+        with patch.object(proof, "_workflow_signature", side_effect=lambda data, jobs: data):
+            for safe in (b".github/workflows/windows-ci.yml", b".github/workflows/nightly.yml",
+                         b".github/workflows/docs-ci.yml", b".github/workflows/ios-ci.yml",
+                         b".github/workflows/ios-full-tests.yml", b".github/workflows/macos-ci.yml",
+                         b".github/workflows/darwin-go.yml", b".github/workflows/tailcat-desktop.yml",
+                         b".github/workflows/go-ci.yml", b".github/workflows/pr-gate.yml",
+                         b".github/workflows/main-ci.yml", b".github/pull_request_template.md",
+                         b".github/ISSUE_TEMPLATE/bug_report.yml"):
+                self.deltas = {f"{BASE}...{HEAD}": safe + b"\0"}
+                for lane in ("ios", "ios_ui", "full", "macos", "linux_go", "darwin_go", "tailcat"):
+                    self.expect("studio", lane)
+            # Studio 不执行 setup-ios-simulator Action，修改它只让 iOS 相关 lane 走托管。
+            self.deltas = {f"{BASE}...{HEAD}": b".github/actions/setup-ios-simulator/action.yml\0"}
+            for lane in ("ios", "ios_ui", "full"):
+                self.expect("hosted", lane)
             self.expect("studio", "macos")
             self.expect("studio", "linux_go")
-        # 修改单条 lane 自己的 workflow 只让该 lane 走托管，其余 lane 仍可复用 Studio。
-        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
-        self.expect("hosted", "full")
-        self.expect("studio", "ios_ui")
-        self.expect("studio", "ios")
-        self.expect("studio", "macos")
-        self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/go-ci.yml\0"}
-        self.expect("hosted", "linux_go")
-        self.expect("studio", "ios")
-        self.expect("studio", "darwin_go")
-        self.deltas = {f"{BASE}...{HEAD}": b".github/actions/setup-ios-simulator/action.yml\0"}
-        self.expect("hosted", "ios")
-        self.expect("hosted", "ios_ui")
-        self.expect("hosted", "full")
-        self.expect("studio", "macos")
-        self.expect("studio", "linux_go")
-        # lane=None 只在全量阻断（共享门禁或未知 .github 路径）时返回 True。
-        with patch.object(proof.subprocess, "check_output", side_effect=self.fake_command):
-            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
-            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
-            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE, "full"))
-            self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "ios_ui"))
-            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/pr-gate.yml\0"}
-            self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE))
+            # apple-route.yml 是信任入口，改动时全盘回退托管。
+            self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/apple-route.yml\0"}
+            for lane in ("ios", "ios_ui", "full", "macos", "linux_go", "darwin_go", "tailcat"):
+                self.expect("hosted", lane)
+            with patch.object(proof.subprocess, "check_output", side_effect=self.fake_command):
+                self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/ios-full-tests.yml\0"}
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "full"))
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "ios_ui"))
+                self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/pr-gate.yml\0"}
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
+                self.deltas = {f"{BASE}...{HEAD}": b".github/actions/setup-ios-simulator/action.yml\0"}
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE))
+                self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE, "ios_ui"))
+                self.assertFalse(proof.changes_policy(BASE, HEAD, MERGE, "macos"))
+                self.deltas = {f"{BASE}...{HEAD}": b".github/workflows/apple-route.yml\0"}
+                self.assertTrue(proof.changes_policy(BASE, HEAD, MERGE))
+
+    def test_covered_workflow_job_changes_defer_only_their_lanes(self):
+        for lane in proof.LANES:
+            self.statuses.append(dict(self.status, context=proof.context(lane),
+                                      description=proof.description(BASE, HEAD, TREE, lane)))
+        for path, blocked, unaffected in (
+            (b".github/workflows/ios-ci.yml", ("ios", "ios_ui"), "macos"),
+            (b".github/workflows/ios-full-tests.yml", ("full",), "ios"),
+            (b".github/workflows/macos-ci.yml", ("macos",), "ios"),
+            (b".github/workflows/darwin-go.yml", ("darwin_go",), "ios"),
+            (b".github/workflows/tailcat-desktop.yml", ("tailcat",), "ios"),
+            (b".github/workflows/go-ci.yml", ("linux_go",), "ios"),
+        ):
+            self.files[f"{BASE}:{path.decode()}"] = b"base"
+            self.files[f"{MERGE}:{path.decode()}"] = b"changed"
+            self.deltas = {f"{BASE}...{HEAD}": path + b"\0"}
+            with patch.object(proof, "_workflow_signature", side_effect=lambda data, jobs: data):
+                for lane in blocked:
+                    self.expect("hosted", lane)
+                self.expect("studio", unaffected)
+
+    def test_workflow_signature_tracks_only_replaced_jobs(self):
+        ios_path = b".github/workflows/ios-ci.yml"
+        _, jobs = proof.WORKFLOW_JOBS[ios_path]
+        base = Path(".github/workflows/ios-ci.yml").read_bytes()
+        self.assertEqual(proof._workflow_signature(base, jobs),
+                         proof._workflow_signature(base + b"\n# formatting\n", jobs))
+        non_covered = base.replace(b"Check localization fixtures and App Store metadata",
+                                   b"Check localization fixtures and App Store metadata changed")
+        self.assertNotEqual(non_covered, base)
+        self.assertEqual(proof._workflow_signature(base, jobs),
+                         proof._workflow_signature(non_covered, jobs))
+        covered = base.replace(b"Run core regressions", b"Run core regressions changed")
+        self.assertNotEqual(covered, base)
+        self.assertNotEqual(proof._workflow_signature(base, jobs),
+                            proof._workflow_signature(covered, jobs))
+        macos_path = b".github/workflows/macos-ci.yml"
+        _, macos_jobs = proof.WORKFLOW_JOBS[macos_path]
+        macos = Path(".github/workflows/macos-ci.yml").read_bytes()
+        changed_env = macos.replace(b"bash ./scripts/test-macos-app.sh",
+                                    b"ENV_CHANGED=1 bash ./scripts/test-macos-app.sh")
+        self.assertNotEqual(proof._workflow_signature(macos, macos_jobs),
+                            proof._workflow_signature(changed_env, macos_jobs))
 
     def test_merged_push_and_unrelated_pr(self):
         self.push()

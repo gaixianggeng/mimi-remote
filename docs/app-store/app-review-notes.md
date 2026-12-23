@@ -39,9 +39,9 @@ Please use manual connection because normal QR tickets expire after 10 minutes a
 5. Open the prepared session, or create a new coding session.
 6. Send a prompt such as `Summarize this sample project without changing files.`
 7. Open the Changes or Inspector area to review the sample Git status and diff.
-8. Optional: new sessions default to Full File Access, which does not ask for approval. To see the approval UI, choose Ask for Approval in the composer's permission menu or in Settings → Default permissions, then request a small README edit and accept or decline it.
-9. Open Settings → Legal & Support to view the Privacy Policy, Terms of Use, and Support pages.
-10. Open Settings → Language to switch between English and Simplified Chinese without restarting the app.
+8. Optional: new sessions default to Full File Access, which does not ask for approval. To see the approval UI, choose Ask for Approval in the composer's permission menu or in Me → Default permissions, then request a small README edit and accept or decline it.
+9. Open Me → About & Legal to view the Privacy Policy and Terms of Use, and Me → Diagnosis and Support for the Support page.
+10. Open Me → Language & Voice to switch between English and Simplified Chinese without restarting the app.
 
 ## Subscription and managed connection review
 
