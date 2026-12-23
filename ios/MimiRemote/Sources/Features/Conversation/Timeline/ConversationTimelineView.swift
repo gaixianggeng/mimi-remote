@@ -1142,15 +1142,12 @@ struct ConversationTimelineView: View {
                 minimumHeight: 44, anchorMessageIDs: []
             )
             rows.append(ConversationTimelineCollectionRow(descriptor: descriptor, insets: layout.messageRowInsets) {
-                AnyView(Button {
+                AnyView(HistoryTurnRetryButton(
+                    title: L10n.text(key), color: UIColor(workbenchSecondaryText),
+                    pointSize: themeStore.scaledFontSize(12)
+                ) {
                     sessionStore.retryHistoryItem(sessionID: id, turnID: turn)
-                } label: {
-                    Label(L10n.text(key), systemImage: "arrow.clockwise")
-                        .font(themeStore.uiFont(.caption, weight: .medium))
-                        .foregroundStyle(workbenchSecondaryText)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityIdentifier("conversation.history.retryTurn"))
+                }.frame(minHeight: 44))
             })
         }
         for index in timelineItems.indices {
@@ -1718,6 +1715,43 @@ private struct ConversationReturnToTailButton: View {
             .font(.system(size: metrics.symbolSize, weight: metrics.symbolWeight))
             .foregroundStyle(tokens.primaryText)
             .frame(width: metrics.visualDiameter, height: metrics.visualDiameter)
+    }
+}
+
+/// 复用时间线单元格时，按钮的标题、辅助功能和操作必须指向同一轮。
+private struct HistoryTurnRetryButton: UIViewRepresentable {
+    let title: String
+    let color: UIColor
+    let pointSize: CGFloat
+    let retry: () -> Void
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.accessibilityIdentifier = "conversation.history.retryTurn"
+        button.contentHorizontalAlignment = .leading
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        let font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .systemFont(ofSize: pointSize, weight: .medium), compatibleWith: button.traitCollection
+        )
+        var style = UIButton.Configuration.plain()
+        style.title = title
+        style.titleLineBreakMode = .byWordWrapping
+        style.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes
+            result.font = font
+            return result
+        }
+        style.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(font: font))
+        style.imagePadding = 8
+        style.contentInsets = .zero
+        style.baseForegroundColor = color
+        button.configuration = style
+        button.accessibilityLabel = title
+        // 同一标识的 action 会被替换，避免 cell 重用后同时重试多个轮次。
+        button.addAction(UIAction(identifier: .init("retryTurn")) { _ in retry() }, for: .primaryActionTriggered)
     }
 }
 

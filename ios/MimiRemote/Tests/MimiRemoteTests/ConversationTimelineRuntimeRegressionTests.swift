@@ -213,8 +213,6 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         await fixture.client.waitForHistoryItemRequestCount(1)
         fixture.client.resolveHistoryItemRequest(at: 0, result: .failure(AgentAPIError.invalidResponse))
         let label = L10n.text("ui.retry_turn_details")
-        let button = try await waitForRuntimeErrorCardElement(label, in: window)
-        XCTAssertNil(fixture.sessionStore.selectedHistorySavingsNotice)
         func capture(_ title: String) {
             root.layoutIfNeeded()
             let image = UIGraphicsImageRenderer(bounds: root.bounds).image { _ in
@@ -225,16 +223,47 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
+        // 缺页返回后再插入的 cell 可能复用既有行。等目标行实际可见后读取它的辅助功能树，
+        // 避免先遍历整窗拿到插入前的快照，并验证按钮确实落在本轮。
+        let list = try XCTUnwrap(conversationTimelineScrollView(in: root) as? UICollectionView)
+        let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        func retryIndex() -> Int? { layout.items.firstIndex { $0.id == "history-retry:" + turn } }
+        let insertionDeadline = ContinuousClock.now + .seconds(3)
+        var visibleCell: UICollectionViewCell?
+        repeat {
+            try await Task.sleep(for: .milliseconds(25))
+            window.layoutIfNeeded()
+            if let index = retryIndex() {
+                visibleCell = list.visibleCells.first { list.indexPath(for: $0)?.item == index }
+            }
+        } while visibleCell == nil && ContinuousClock.now < insertionDeadline
         capture("Missing details")
-        XCTAssertTrue(button.accessibilityActivate())
+        XCTAssertNil(fixture.sessionStore.selectedHistorySavingsNotice)
+        XCTAssertNotNil(fixture.sessionStore.historyItemFailures[id]?[turn])
+        let cell = try XCTUnwrap(visibleCell)
+        let next = try XCTUnwrap(retryIndex()) + 1
+        XCTAssertEqual(layout.items.dropFirst(next).first?.anchorMessageIDs.first,
+                       fixture.conversationStore.messages(for: id).last?.id)
+        let button = try XCTUnwrap(runtimeErrorCardElement(label, in: cell.contentView) as? UIButton)
+        XCTAssertEqual(button.accessibilityIdentifier, "conversation.history.retryTurn")
+        XCTAssertTrue(button.isAccessibilityElement)
+        XCTAssertGreaterThanOrEqual(button.bounds.height, 44)
+        button.sendActions(for: .primaryActionTriggered)
         await fixture.client.waitForHistoryItemRequestCount(2)
         XCTAssertEqual(fixture.client.requestedItemContinuations, [work, work])
         fixture.client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
             messages: [fixture.message(index: 71, lineCount: 3)], itemIDs: [id + "-item-71"], continuation: nil
         ))
-        try await Task.sleep(for: .milliseconds(400))
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            try await Task.sleep(for: .milliseconds(25))
+            root.layoutIfNeeded()
+            if fixture.sessionStore.historyItemEnrichmentBySessionID[id] == nil, retryIndex() == nil { break }
+        } while ContinuousClock.now < deadline
+        XCTAssertNil(retryIndex())
+        XCTAssertNil(fixture.sessionStore.historyItemEnrichmentBySessionID[id])
         XCTAssertNil(fixture.sessionStore.historyItemFailures[id])
-        XCTAssertNil(runtimeErrorCardElement(label, in: root))
+        XCTAssertNil(runtimeErrorCardElement(label, in: window))
         XCTAssertEqual(fixture.conversationStore.messages(for: id).count, 72)
         capture("Restored details")
     }
