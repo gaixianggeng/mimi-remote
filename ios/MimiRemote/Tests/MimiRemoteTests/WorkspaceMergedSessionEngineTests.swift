@@ -1065,6 +1065,350 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         )
     }
 
+    // MARK: - #1602: 「全部助手」包含单助手已有会话、按展示时间排序且身份不串用
+
+    func testAllProjectionIncludesCachedSessionsAndSortsByDisplayedTimestamp() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        // Agy 服务端排序证据仍是旧时间，但本机最近活动投影把它更新到 09:17；
+        // 单助手列表按 Store 的展示时间置顶，合并列表也必须使用同一时间排序。
+        let wireAgy = makeSession(
+            id: "agy-0917",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        var localAgy = wireAgy
+        localAgy.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        localAgy.sessionOrigin = "other"
+        let cachedOnlyAgy = makeSession(
+            id: "agy-cached",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_025_000
+        )
+        let codex0800 = makeSession(
+            id: "codex-0800",
+            runtimeProvider: "codex",
+            updatedAtMs: 1_700_000_020_000
+        )
+        let agy0800 = makeSession(
+            id: "agy-0800",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_015_000
+        )
+        let page1 = SessionsPage(
+            sessions: [wireAgy, agy0800],
+            nextCursor: "agy-next",
+            hasMore: true,
+            listMeta: SessionListMeta(complete: true),
+            rawSortEvidenceBySessionID: [
+                wireAgy.id: .epochMs(1_700_000_010_000),
+                agy0800.id: .epochMs(1_700_000_015_000)
+            ]
+        )
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex0800],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex0800.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        engine.ingestPage(runtime: .agy, page: page1, isRefresh: true)
+
+        let canonical = Dictionary(
+            uniqueKeysWithValues: [localAgy, codex0800, agy0800, cachedOnlyAgy].map {
+                (CanonicalSessionKey(session: $0, hostScope: hostScope), $0)
+            }
+        )
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [localAgy, cachedOnlyAgy, agy0800],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(
+            projection.visibleSessions.map(\.id),
+            ["agy-0917", "agy-cached", "codex-0800", "agy-0800"],
+            "All must include Store-only Agy rows while the stream is incomplete and sort by displayed time"
+        )
+        XCTAssertEqual(Set(projection.visibleSessions.map { "\($0.runtimeProvider ?? ""):\($0.id)" }).count, 4)
+        XCTAssertEqual(projection.visibleSessions[0].recencyAt, localAgy.recencyAt)
+        XCTAssertEqual(projection.visibleSessions[0].antigravityOriginBadgeTitle, "Other")
+        XCTAssertNil(projection.visibleSessions[2].antigravityOriginBadgeTitle)
+    }
+
+    func testAllProjectionDropsCacheOnlyRowsOnceStreamIsAuthoritativelyExhausted() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.agy]
+        )
+        let fresh = makeSession(id: "agy-fresh", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [fresh],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [fresh.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let staleCached = makeSession(id: "agy-stale", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [staleCached, fresh],
+            canonicalByKey: [CanonicalSessionKey(session: staleCached, hostScope: hostScope): staleCached]
+        )
+        XCTAssertEqual(projection.visibleSessions.map(\.id), ["agy-fresh"])
+
+        // 仅时间戳较新但没有本地最近活动证据（例如主机已删除、仅 Store 中残留的旧会话）：
+        // 权威流耗尽时不能复活。
+        var serverNewer = makeSession(id: "agy-server-newer", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        serverNewer.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        let revived = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [serverNewer],
+            canonicalByKey: [CanonicalSessionKey(session: serverNewer, hostScope: hostScope): serverNewer]
+        )
+        XCTAssertEqual(revived.visibleSessions.map(\.id), ["agy-fresh"])
+
+        // 权威耗尽但会话仍有未确认的本机最近活动投影：仍应保留在「全部」里。
+        var locallyNewer = makeSession(id: "agy-locally-newer", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        locallyNewer.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        let locallyNewerKey = CanonicalSessionKey(session: locallyNewer, hostScope: hostScope)
+        let retained = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [locallyNewer],
+            canonicalByKey: [locallyNewerKey: locallyNewer],
+            localActivityKeys: [locallyNewerKey]
+        )
+        XCTAssertEqual(retained.visibleSessions.map(\.id), ["agy-locally-newer", "agy-fresh"])
+    }
+
+    func testAllProjectionKeepsCachedRowsDuringContinuationLoadingButNotFirstPageLoading() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        let codex = makeSession(id: "codex", runtimeProvider: "codex", updatedAtMs: 1_700_000_010_000)
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        let agyRemote = makeSession(id: "agy-remote", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [agyRemote],
+                nextCursor: "agy-next",
+                hasMore: true,
+                listMeta: SessionListMeta(complete: true),
+                rawSortEvidenceBySessionID: [agyRemote.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let cachedOnly = makeSession(id: "agy-cached", runtimeProvider: "agy", updatedAtMs: 1_700_000_015_000)
+        let canonical = Dictionary(
+            uniqueKeysWithValues: [codex, agyRemote, cachedOnly].map {
+                (CanonicalSessionKey(session: $0, hostScope: hostScope), $0)
+            }
+        )
+
+        let ready = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(ready.visibleSessions.map(\.id), ["agy-remote", "agy-cached", "codex"])
+
+        engine.markLoading(.agy)
+        let continuationLoading = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(
+            continuationLoading.visibleSessions.map(\.id),
+            ["agy-remote", "agy-cached", "codex"],
+            "继续翻页加载期间，已展示的缓存会话不应消失"
+        )
+
+        // 首屏加载（尚无已加载页）时仍不补入旧缓存，避免等待期间闪现缓存或绕过不可用诊断。
+        var firstPageEngine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        firstPageEngine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        firstPageEngine.markLoading(.agy)
+        let firstPageLoading = firstPageEngine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(firstPageLoading.visibleSessions.map(\.id), ["codex"])
+    }
+
+    func testAllProjectionKeepsSameIDAcrossRuntimesDistinctAndDeduplicatesCache() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        let codexSameID = makeSession(id: "shared-id", runtimeProvider: "codex", updatedAtMs: 1_700_000_010_000)
+        var agySameID = makeSession(id: "shared-id", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        agySameID.sessionOrigin = "cli"
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codexSameID],
+                nextCursor: "c2",
+                hasMore: true,
+                rawSortEvidenceBySessionID: [codexSameID.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [agySameID],
+                nextCursor: "a2",
+                hasMore: true,
+                listMeta: SessionListMeta(complete: true),
+                rawSortEvidenceBySessionID: [agySameID.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [agySameID, agySameID, codexSameID],
+            canonicalByKey: [
+                CanonicalSessionKey(session: codexSameID, hostScope: hostScope): codexSameID,
+                CanonicalSessionKey(session: agySameID, hostScope: hostScope): agySameID
+            ]
+        )
+        XCTAssertEqual(projection.visibleSessions.count, 2, "Same ID across runtimes stays distinct, cache duplicates dedupe")
+        XCTAssertEqual(projection.visibleSessions.map(\.runtimeProvider), ["agy", "codex"])
+        XCTAssertEqual(projection.visibleSessions.map(\.id), ["shared-id", "shared-id"])
+        XCTAssertEqual(projection.visibleSessions[0].antigravityOriginBadgeTitle, "CLI")
+        XCTAssertNil(projection.visibleSessions[1].antigravityOriginBadgeTitle)
+    }
+
+    @MainActor
+    func testCoordinatorAllAssistantsMatchesSingleAgyListAndOriginBadge() async throws {
+        let project = AgentProject(id: "ws-1602-joined", name: "demo", path: "/Users/dev/demo")
+        let cachedAgy = makeSession(
+            id: "agy-cached",
+            projectID: project.id,
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        var locallyActiveAgy = cachedAgy
+        locallyActiveAgy.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        locallyActiveAgy.sessionOrigin = "other"
+        let serverAgy = makeSession(
+            id: "agy-server",
+            projectID: project.id,
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        let codex = makeSession(
+            id: "codex-0800",
+            projectID: project.id,
+            runtimeProvider: "codex",
+            updatedAtMs: 1_700_000_015_000
+        )
+        let client = MergedCoordinatorTestClient(projects: [project]) { runtime, cursor in
+            if runtime == "codex" {
+                return .success(SessionsPage(
+                    sessions: [codex],
+                    nextCursor: nil,
+                    hasMore: false,
+                    rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_015_000)]
+                ))
+            }
+            if cursor == nil {
+                return .success(SessionsPage(
+                    sessions: [serverAgy],
+                    nextCursor: "agy-next",
+                    hasMore: true,
+                    listMeta: SessionListMeta(complete: true),
+                    rawSortEvidenceBySessionID: [serverAgy.id: .epochMs(1_700_000_010_000)]
+                ))
+            }
+            return .success(SessionsPage(
+                sessions: [],
+                nextCursor: nil,
+                hasMore: false,
+                listMeta: SessionListMeta(complete: true)
+            ))
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "agy"]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        store.sessions = [locallyActiveAgy]
+        store.setSessionRecentActivityProjection(sessionID: locallyActiveAgy.id, clientMessageID: nil)
+        store.recordWorkspaceDirectorySessionPage([locallyActiveAgy], in: workspace, runtimeProvider: "agy", replacing: true)
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: [.codex, .agy]
+        )
+
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        let all = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(
+            all.visibleSessions.map(\.id),
+            ["agy-cached", "codex-0800", "agy-server"],
+            "All assistants must include the locally active Agy session ahead of older rows"
+        )
+        XCTAssertEqual(Set(all.visibleSessions.map(\.id)).count, 3, "Cached and stream rows must not duplicate")
+        let singleAgy = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "agy",
+            pageState: nil,
+            visibleLimit: 20
+        )
+        XCTAssertTrue(singleAgy.visibleSessions.contains { $0.id == "agy-cached" })
+        let allBadge = SessionIndexRow.badgeTitle(
+            for: try XCTUnwrap(all.visibleSessions.first { $0.id == "agy-cached" }),
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: true
+        )
+        let singleBadge = SessionIndexRow.badgeTitle(
+            for: try XCTUnwrap(singleAgy.visibleSessions.first { $0.id == "agy-cached" }),
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: false
+        )
+        XCTAssertEqual(allBadge, "Other")
+        XCTAssertEqual(singleBadge, "Other", "Origin badge must match between all-assistants and single-assistant lists")
+    }
+
     @MainActor
     func testSamePageRetryAndWorstIntegrityPreservedInPresentationFill() async throws {
         let project = AgentProject(id: "ws-fill", name: "demo", path: "/Users/dev/demo")

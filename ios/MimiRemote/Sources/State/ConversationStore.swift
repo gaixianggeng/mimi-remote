@@ -799,8 +799,8 @@ final class ConversationStore: ObservableObject {
             list[index].sendStatus = message.sendStatus == .failed ? .failed : .confirmed
             list[index].revision = message.revision
             list[index].updatedAt = message.updatedAt ?? metadata.createdAt ?? Date()
-            if let turnID = message.turnID {
-                list[index].turnLifecycle = turnLifecycleBySessionID[scopedSessionID]?[turnID] ?? list[index].turnLifecycle
+            if let lifecycle = message.turnID.flatMap({ turnLifecycleBySessionID[scopedSessionID]?[$0] }) ?? metadata.turnLifecycle {
+                list[index].turnLifecycle = lifecycle
             }
             list[index].isTimestampFallback = message.isTimestampFallback
             list[index].userDelivery = nil
@@ -831,7 +831,7 @@ final class ConversationStore: ObservableObject {
                 sendStatus: message.sendStatus,
                 revision: message.revision,
                 activityPayload: message.activityPayload,
-                turnLifecycle: message.turnID.flatMap { turnLifecycleBySessionID[scopedSessionID]?[$0] },
+                turnLifecycle: message.turnID.flatMap { turnLifecycleBySessionID[scopedSessionID]?[$0] } ?? metadata.turnLifecycle,
                 isTimestampFallback: message.isTimestampFallback
             )
             // 回放/迟到的 completed 事件带的是流式 item id；thread/read 把 item id 重排成 item-N 后，
@@ -847,8 +847,8 @@ final class ConversationStore: ObservableObject {
                 twin.sendStatus = message.sendStatus == .failed ? MessageSendStatus.failed : MessageSendStatus.confirmed
                 twin.revision = max(message.revision, twin.revision ?? message.revision)
                 twin.activityPayload = twin.activityPayload ?? message.activityPayload
-                if let turnID = message.turnID {
-                    twin.turnLifecycle = turnLifecycleBySessionID[scopedSessionID]?[turnID] ?? twin.turnLifecycle
+                if let lifecycle = message.turnID.flatMap({ turnLifecycleBySessionID[scopedSessionID]?[$0] }) ?? metadata.turnLifecycle {
+                    twin.turnLifecycle = lifecycle
                 }
                 list[twinIndex] = twin
                 messageUUIDByStableMessageID[key] = twin.id
@@ -982,6 +982,9 @@ final class ConversationStore: ObservableObject {
         guard !indices.isEmpty else { return }
         for index in indices {
             list[index].sendStatus = .confirmed
+            if let lifecycle = metadata.turnLifecycle {
+                list[index].turnLifecycle = lifecycle
+            }
             list[index].updatedAt = metadata.createdAt ?? Date()
             if let revision = metadata.revision {
                 list[index].revision = revision

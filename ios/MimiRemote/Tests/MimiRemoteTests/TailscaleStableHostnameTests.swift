@@ -283,15 +283,20 @@ final class TailscaleStableHostnameTests: XCTestCase {
                     version: "test",
                     installationID: endpoint.contains("studio.tailnet.ts.net")
                         ? "different-installation"
-                        : "installation-a"
+                        : "installation-a",
+                    capabilities: endpoint.contains("studio.tailnet.ts.net")
+                        ? ["file_upload_v1"] : ["interactive_artifact_v1"]
                 )
             }
         )
 
+        XCTAssertFalse(store.allowsCodexHTMLPreview)
         let connected = await store.preflightConnection()
         let probedEndpoints = await recorder.endpoints()
 
         XCTAssertTrue(connected)
+        XCTAssertTrue(store.allowsCodexHTMLPreview)
+        XCTAssertEqual(store.capabilityDecision(for: "file_upload_v1"), .serverUnsupported)
         XCTAssertEqual(
             probedEndpoints,
             [

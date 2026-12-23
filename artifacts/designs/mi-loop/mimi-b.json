@@ -19,5 +19,10 @@
   ],
   "hookOffset": [[32,0,-216,144],[0,-139.5,157.5,-18]],
   "capRadius": 40,
-  "dot": { "center": [288,-178], "radius": 50 }
+  "dot": { "center": [288,-178], "radius": 50 },
+  "menubar": {
+    "width": 25,
+    "height": 15,
+    "viewBox": [116.885, 272.2, 776, 465.6]
+  }
 }

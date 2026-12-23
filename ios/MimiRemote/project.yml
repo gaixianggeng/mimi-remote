@@ -17,6 +17,11 @@ packages:
   SnapshotTesting:
     url: https://github.com/pointfreeco/swift-snapshot-testing
     from: "1.17.0"
+  # 锁定 Google A2UI Swift v0.14.0+swift（bce719f454de76b5d2c9108f2eb76b180088e9ce），
+  # 仅链接核心引擎、SwiftUI 适配层和 BasicCatalog schema，不链接含 AVKit 的 BasicCatalogSwiftUI。
+  a2ui:
+    url: https://github.com/a2ui-project/a2ui
+    revision: "bce719f454de76b5d2c9108f2eb76b180088e9ce"
   swift-markdown:
     url: https://github.com/swiftlang/swift-markdown
     from: "0.8.0"
@@ -37,6 +42,10 @@ targets:
           - "**/.claude"
           - "**/.claude/**"
       - path: Resources/Assets.xcassets
+        buildPhase: resources
+      # 主 App 的连接动画和 Widget 共用同一张透明回环模板。
+      - path: WidgetExtension/WidgetAssets.xcassets
+        group: WidgetExtension
         buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -75,6 +84,12 @@ targets:
           esac
         basedOnDependencyAnalysis: false
     dependencies:
+      - package: a2ui
+        product: A2UISwiftCore
+      - package: a2ui
+        product: A2UISwiftUI
+      - package: a2ui
+        product: BasicCatalog
       - package: swift-markdown
         product: Markdown
       - target: MimiCarStatusWidgetExtension
@@ -129,6 +144,8 @@ targets:
           - Info.plist
       - path: Sources/Core/CarStatus/CarStatusSnapshot.swift
         group: Sources/Core/CarStatus
+      - path: Sources/Core/Media/MimiLoopMark.swift
+        group: Sources/Core/Media
       # Live Activity（#830）：活动类型、显示模型与视图与 App 共用；标题从通知标题缓存在本机查。
       - path: Sources/Core/LiveActivity/MimiTurnActivityState.swift
         group: Sources/Core/LiveActivity

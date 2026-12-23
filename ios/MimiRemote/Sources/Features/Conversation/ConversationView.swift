@@ -220,10 +220,12 @@ struct ConversationView: View {
                 htmlPreviews.releaseThumbnails()
             }
             .fullScreenCover(item: $htmlPreviews.presented) { request in
-                HTMLPreviewView(request: request, previews: htmlPreviews)
-                    // Catalyst can host the cover in a separate presentation environment.
-                    .environmentObject(sessionStore)
-                    .environmentObject(themeStore)
+                if let player = htmlPreviews.player, player.request.id == request.id {
+                    HTMLPreviewView(player: player, request: request, previews: htmlPreviews)
+                        // Catalyst can host the cover in a separate presentation environment.
+                        .environmentObject(sessionStore)
+                        .environmentObject(themeStore)
+                }
             }
             .fullScreenCover(item: $imageGalleryPresentation) { presentation in
                 ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {
