@@ -17,6 +17,11 @@ packages:
   SnapshotTesting:
     url: https://github.com/pointfreeco/swift-snapshot-testing
     from: "1.17.0"
+  # 锁定 Google A2UI Swift v0.14.0+swift（bce719f454de76b5d2c9108f2eb76b180088e9ce），
+  # 仅链接核心引擎、SwiftUI 适配层和 BasicCatalog schema，不链接含 AVKit 的 BasicCatalogSwiftUI。
+  a2ui:
+    url: https://github.com/a2ui-project/a2ui
+    revision: "bce719f454de76b5d2c9108f2eb76b180088e9ce"
   swift-markdown:
     url: https://github.com/swiftlang/swift-markdown
     from: "0.8.0"
@@ -79,6 +84,12 @@ targets:
           esac
         basedOnDependencyAnalysis: false
     dependencies:
+      - package: a2ui
+        product: A2UISwiftCore
+      - package: a2ui
+        product: A2UISwiftUI
+      - package: a2ui
+        product: BasicCatalog
       - package: swift-markdown
         product: Markdown
       - target: MimiCarStatusWidgetExtension
