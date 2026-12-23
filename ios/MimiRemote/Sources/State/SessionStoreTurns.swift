@@ -632,7 +632,9 @@ extension SessionStore {
         if let previousSession {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
-        writerConflictRetryLease = nil
+        if writerConflictRetryLease != nil {
+            writerConflictRetryLease = nil
+        }
         if let previousSession, previousSession.isLocalDraft {
             discardLocalDraft(previousSession)
         }

@@ -3573,10 +3573,18 @@ extension ConversationDataFlowTests {
             .store(in: &cancellables)
 
         // 已经处于列表时仍需发布一次 invalidation 来淘汰迟到任务，但不能重复发布 nil/disconnected。
+        let original = store.currentSelectionLease()
         store.returnToSessionList()
 
         XCTAssertEqual(publishCount, 1)
         XCTAssertEqual(store.lastSelectionCommit?.reason, .invalidation)
+        XCTAssertFalse(store.isSelectionLeaseCurrent(original))
+
+        store.writerConflictRetryLease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "old")
+        let retry = store.currentSelectionLease()
+        store.returnToSessionList()
+        XCTAssertNil(store.writerConflictRetryLease)
+        XCTAssertFalse(store.isSelectionLeaseCurrent(retry))
     }
 
     func testSelectingAlreadySelectedHistoryPublishesOnlyNavigationIntentWhenHistoryLoaded() async {
