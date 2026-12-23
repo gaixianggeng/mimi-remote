@@ -39,9 +39,31 @@ class SubmitTests(unittest.TestCase):
         self.assertEqual(deferred, ["full"])
 
     def test_launch_script_changes_defer_all_lanes_to_hosted(self):
-        fake = type("Proc", (), {"stdout": b"scripts/ci-apple-go.sh\0"})()
-        with patch.object(submit.subprocess, "run", return_value=fake):
-            self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), proof.ALL_LANES)
+        for script in submit.LAUNCH_SCRIPTS:
+            fake = type("Proc", (), {"stdout": script + b"\0"})()
+            with patch.object(submit.subprocess, "run", return_value=fake):
+                self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), proof.ALL_LANES)
+
+    def test_known_workflow_changes_are_eligible_while_route_action_and_unknown_defer(self):
+        for output, expected in (
+            (b".github/workflows/ios-ci.yml\0.github/workflows/pr-gate.yml\0.github/workflows/main-ci.yml\0",
+             frozenset()),
+            (b".github/workflows/apple-route.yml\0", proof.ALL_LANES),
+            (b".github/actions/setup-ios-simulator/action.yml\0", frozenset({"ios", "ios_ui", "full"})),
+            (b".github/workflows/new.yml\0", proof.ALL_LANES),
+        ):
+            fake = type("Proc", (), {"stdout": output})()
+            with patch.object(submit.subprocess, "run", return_value=fake):
+                self.assertEqual(submit._blocked_lanes_in(Path("."), BASE, HEAD, TREE), expected)
+
+    def test_scoped_lanes_keeps_ios_eligible_for_workflow_changes(self):
+        scope_output = "go=false\ndarwin_go=false\nios=true\nios_full=false\ntailcat=false\nmacos=false\n"
+        fake = type("Proc", (), {"stdout": b".github/workflows/ios-ci.yml\0.github/workflows/main-ci.yml\0.github/workflows/pr-gate.yml\0"})()
+        with patch.object(submit.subprocess, "check_output", return_value=scope_output), \
+                patch.object(submit.subprocess, "run", return_value=fake):
+            eligible, deferred = submit.scoped_lanes(Path("."), BASE, HEAD, TREE)
+        self.assertEqual(eligible, ["ios"])
+        self.assertEqual(deferred, [])
 
     def test_missing_lanes_detects_existing_valid_status(self):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
