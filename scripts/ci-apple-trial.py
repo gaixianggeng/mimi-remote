@@ -225,13 +225,21 @@ def _terminate_group(proc):
     deadline = time.monotonic() + 15
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-        while time.monotonic() < deadline:
-            proc.poll()
+    except (ProcessLookupError, PermissionError):
+        proc.wait()
+        return
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
             os.killpg(proc.pid, 0)
-            time.sleep(0.05)
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     proc.wait()
 
 
