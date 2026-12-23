@@ -821,6 +821,10 @@ actor CodexAppServerSessionRuntime {
         try await AgentAPIClient(endpoint: endpoint, token: token).readFile(path: path)
     }
 
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await AgentAPIClient(endpoint: endpoint, token: token).readFile(path: path, maxBytes: maxBytes)
+    }
+
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
         // 历史媒体是 gateway 脱水后生成的短期缓存，只在用户点按历史图片占位时读取。
         try await AgentAPIClient(endpoint: endpoint, token: token).readHistoryMedia(id: id)

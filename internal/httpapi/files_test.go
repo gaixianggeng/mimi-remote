@@ -471,6 +471,42 @@ func TestFileReadRejectsLargeFile(t *testing.T) {
 	}
 }
 
+func TestFileReadHonorsRequestedMaxBytesLimit(t *testing.T) {
+	server := newTestServer(t)
+	projectDir := configuredProjectPath(t, server.handler)
+	filePath := filepath.Join(projectDir, "bounded.html")
+	if err := os.WriteFile(filePath, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	readWithQuery := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.handler.ServeHTTP(rec, authedRequest(t, http.MethodPost, "/api/files/read"+query, map[string]string{
+			"path": filePath,
+		}))
+		return rec
+	}
+
+	if rec := readWithQuery("?max_bytes=9"); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超过客户端 max_bytes 的文件应直接返回 413，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := readWithQuery("?max_bytes=10"); rec.Code != http.StatusOK {
+		t.Fatalf("恰好等于 max_bytes 的文件应允许读取，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, invalid := range []string{"?max_bytes=0", "?max_bytes=-5", "?max_bytes=abc"} {
+		if rec := readWithQuery(invalid); rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法 max_bytes %q 应返回 400，got=%d body=%s", invalid, rec.Code, rec.Body.String())
+		}
+	}
+
+	previousLimit := filePreviewMaxBytes
+	filePreviewMaxBytes = 4
+	t.Cleanup(func() { filePreviewMaxBytes = previousLimit })
+	if rec := readWithQuery("?max_bytes=100"); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("客户端不能通过大 max_bytes 突破服务端上限，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestFileReadReportsMissingFileUnderSymlinkedBrowseRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 创建符号链接需要额外权限")

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private extension Color {
+extension Color {
     init(rgb: UInt32) {
         self.init(
             red: Double((rgb >> 16) & 0xFF) / 255,
@@ -9,6 +9,9 @@ private extension Color {
             blue: Double(rgb & 0xFF) / 255
         )
     }
+}
+
+private extension Color {
 
     /// 默认主题浅色的墨色 #2E2C2A，取自 Notion iOS 浅色截图的正文。
     /// 只用于阅读与中性表面；操作和小面积强调沿用产品原有的紫色。

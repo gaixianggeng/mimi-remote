@@ -1015,8 +1015,19 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         }
     }
 
+    var requestedFileReadMaxBytes: [Int?] = []
+    var fileReadHandler: ((String, Int?) async throws -> FileReadResponse)?
+
     func readFile(path: String) async throws -> FileReadResponse {
+        try await readFile(path: path, maxBytes: nil)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
         requestedFileReadPaths.append(path)
+        requestedFileReadMaxBytes.append(maxBytes)
+        if let fileReadHandler {
+            return try await fileReadHandler(path, maxBytes)
+        }
         switch fileReadResults[path] {
         case .success(let response):
             return response
