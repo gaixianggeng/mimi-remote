@@ -1727,6 +1727,8 @@ private struct HistoryTurnRetryButton: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIButton {
         let button = UIButton(type: .system)
+        button.isAccessibilityElement = true
+        button.accessibilityTraits = .button
         button.accessibilityIdentifier = "conversation.history.retryTurn"
         button.contentHorizontalAlignment = .leading
         return button
