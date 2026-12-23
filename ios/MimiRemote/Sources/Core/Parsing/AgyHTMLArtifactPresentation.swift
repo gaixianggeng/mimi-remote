@@ -4,10 +4,12 @@ struct HTMLArtifactPresentation {
     let blocks: [MarkdownBlock]
     let paths: Set<String>
     private(set) var insertions: [Int: [HTMLArtifact]] = [:]
+    private(set) var preferredHTML: HTMLArtifact?
 
     init(
         blocks: [MarkdownBlock], references: [ConversationFileReference],
-        codexItem: HTMLArtifact.Item? = nil, workspace: String? = nil, acceptsEmbeds: Bool = true
+        codexItem: HTMLArtifact.Item? = nil, workspace: String? = nil,
+        acceptsEmbeds: Bool = true, allowsVisualization: Bool = true
     ) {
         let htmlPaths = Set(references.lazy.map(\.path).filter {
             URL(fileURLWithPath: $0).pathExtension.lowercased() == "html"
@@ -25,10 +27,16 @@ struct HTMLArtifactPresentation {
             guard let html = block.rawHTML else {
                 visibleBlocks.append(block)
                 if count < 12, workspace != nil || !htmlPaths.isEmpty {
-                    for destination in Self.destinations(in: block) where count < 12 {
-                        guard let file = Self.localHTML(destination, workspace: workspace),
-                              paths.insert(file.path).inserted else { continue }
-                        insertions[visibleBlocks.count, default: []].append(.file(file, embedded: false))
+                    for link in Self.destinations(in: block) where count < 12 {
+                        guard let file = Self.localHTML(link.destination, workspace: workspace) else { continue }
+                        let artifact = HTMLArtifact.file(file, embedded: false)
+                        if link.explicit, preferredHTML == nil,
+                           ProjectArtifactPath.permits(file.path, workspace: workspace, suffix: ".html") {
+                            preferredHTML = artifact
+                        }
+                        // A later explicit link can promote a path already mentioned in prose.
+                        guard paths.insert(file.path).inserted else { continue }
+                        insertions[visibleBlocks.count, default: []].append(artifact)
                         count += 1
                     }
                 }
@@ -44,7 +52,9 @@ struct HTMLArtifactPresentation {
             for line in lines {
                 if let codexItem, let blockID = Self.visualizationID(in: String(line)) {
                     if count < 12 {
-                        insertions[visibleBlocks.count, default: []].append(.visualization(codexItem, blockID: blockID))
+                        let artifact = HTMLArtifact.visualization(codexItem, blockID: blockID)
+                        insertions[visibleBlocks.count, default: []].append(artifact)
+                        if allowsVisualization { preferredHTML = Self.preferEmbed(artifact, over: preferredHTML) }
                         count += 1
                     } else {
                         visible.append(Substring(L10n.text("ui.html_codex_title")))
@@ -58,7 +68,11 @@ struct HTMLArtifactPresentation {
                 if count < 12, htmlPaths.contains(path),
                    let file = references.first(where: { $0.path == path }) {
                     paths.insert(path)
-                    insertions[visibleBlocks.count, default: []].append(.file(file, embedded: true))
+                    let artifact = HTMLArtifact.file(file, embedded: true)
+                    insertions[visibleBlocks.count, default: []].append(artifact)
+                    if ProjectArtifactPath.permits(file.path, workspace: workspace, suffix: ".html") {
+                        preferredHTML = Self.preferEmbed(artifact, over: preferredHTML)
+                    }
                     count += 1
                 } else {
                     visible.append(line)
@@ -79,12 +93,17 @@ struct HTMLArtifactPresentation {
         self.paths = paths
     }
 
+    private static func preferEmbed(_ artifact: HTMLArtifact, over earlier: HTMLArtifact?) -> HTMLArtifact {
+        if case .file(_, false) = earlier { return artifact }
+        return earlier ?? artifact
+    }
+
     // Preserve inline code, quoted examples and fenced samples as literals. For an actual
     // Markdown link inside a list the card follows the list, preserving the list numbering.
-    private static func destinations(in block: MarkdownBlock) -> [String] {
+    private static func destinations(in block: MarkdownBlock) -> [MarkdownInlineText.ArtifactLink] {
         switch block.kind {
         case .paragraph(let text), .heading(_, let text):
-            return text.htmlDestinations
+            return text.artifactDestinations
         case .bulletList(let items, _), .orderedList(_, let items, _):
             return items.flatMap { $0.blocks.flatMap(destinations) }
         case .taskList(let items):

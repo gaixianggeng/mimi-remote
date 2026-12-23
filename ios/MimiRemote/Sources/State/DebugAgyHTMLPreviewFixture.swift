@@ -1,4 +1,5 @@
 #if DEBUG
+import os
 import SwiftUI
 
 @MainActor
@@ -96,6 +97,8 @@ struct DebugAgyHTMLPreviewFixture: View {
 
     var body: some View {
         ConversationView()
+            // This isolated fixture has no navigation bar above the timeline.
+            .clipped()
             .preferredColorScheme(themeStore.preferredColorScheme)
             .environment(\.conversationDetailedTranscript, .constant(ProcessInfo.processInfo.arguments.contains("--debug-html-failed-command")))
             .environmentObject(store)
@@ -117,6 +120,25 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
     static let path = "/tmp/agy-preview-fixture/preview.html"
     static let ordinaryPath = "/tmp/agy-preview-fixture/ordinary.html"
     static let timerPath = "/tmp/agy-preview-fixture/timer.html"
+    private static let readCount = OSAllocatedUnfairLock(initialState: 0)
+
+    private static func document(at path: String) -> String {
+        let args = ProcessInfo.processInfo.arguments
+        let revision = readCount.withLock { count in count += 1; return count }
+        switch path {
+        case Self.path: return Self.html
+        case timerPath:
+            if args.contains("--debug-html-missing-module") { return #"<script src="./missing-module.js"></script>"# }
+            if args.contains("--debug-html-revision"), revision > 1 {
+                return DebugHTMLPreviewSample.timer
+                    .replacingOccurrences(of: "minutes: 25", with: "minutes: 15")
+                    .replacingOccurrences(of: "#214c45", with: "#29304c")
+            }
+            return DebugHTMLPreviewSample.timer
+        default: return "<h1>Ordinary file preview</h1>"
+        }
+    }
+
     private static var html: String {
         let script = ProcessInfo.processInfo.arguments.contains("--debug-agy-html-inline-only") ? "" : """
         <script src="\(AgyHTMLPreviewSource.scriptURL.absoluteString)"></script>
@@ -230,14 +252,7 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.noPermissionsToReadFile))
             return
         }
-        let html = switch path {
-        case Self.path: Self.html
-        case Self.timerPath:
-            ProcessInfo.processInfo.arguments.contains("--debug-html-missing-module")
-                ? #"<script src="./missing-module.js"></script>"# : DebugHTMLPreviewSample.timer
-        default: "<h1>Ordinary file preview</h1>"
-        }
-        let content = Data(html.utf8)
+        let content = Data(Self.document(at: path).utf8)
         let data = try! JSONEncoder().encode(FileReadResponse(
             path: path, name: URL(fileURLWithPath: path).lastPathComponent, contentType: "text/html",
             size: Int64(content.count), contentBase64: content.base64EncodedString()

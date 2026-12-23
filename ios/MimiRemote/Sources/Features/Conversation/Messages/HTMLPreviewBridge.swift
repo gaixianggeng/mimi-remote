@@ -21,7 +21,7 @@ enum HTMLPreviewBridge {
         try { saved = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)))); }
         catch (_) {}
     }
-    let scene = 0, variants = [], sliders = [], problem = false, state = saved.widget ?? null;
+    let scene = 0, variants = [], adjustments = [], problem = false, limited = false, state = saved.widget ?? null;
     const bounded = value => typeof value === "string" ? value.slice(0, 80) : "";
     // An exception during startup may leave a blank page. Once a page is visible,
     // an unrelated handler throwing must not disable capture or state saving.
@@ -43,20 +43,50 @@ enum HTMLPreviewBridge {
             }
         };
         window.Tweak = class {
-            constructor(config) { this.config = config || {}; }
+            constructor(config) {
+                this.config = config || {};
+                return new Proxy(this, {
+                    get(object, property, receiver) {
+                        // Ignore only missing registrations. Keep the chain alive without
+                        // inventing a control or including an unverified value in quotes.
+                        if (typeof property === "string" && /^add[A-Z]/.test(property) && !(property in object)) {
+                            return () => { limited = true; return receiver; };
+                        }
+                        return Reflect.get(object, property, receiver);
+                    }
+                });
+            }
+            register(label, kind, read, set) {
+                const id = adjustments.length;
+                if (id >= 12) { problem = true; return this; }
+                adjustments.push({id, label:bounded(label), kind, container:this.config.container, read, set});
+                if (saved.values?.[id] !== undefined) set(saved.values[id]);
+                return this;
+            }
             addSlider(target, key, options = {}) {
-                const {min, max, step = 1} = options, id = sliders.length;
-                if (id >= 12 || ![min, max, step, target[key]].every(Number.isFinite) ||
+                const {min, max, step = 1} = options;
+                if (![min, max, step, target[key]].every(Number.isFinite) ||
                     max <= min || step <= 0 || (max-min)/step > 10000) { problem = true; return; }
-                const set = value => {
+                const slider = {min, max, step, unit:bounded(options.unit)};
+                return this.register(options.label || key, {slider}, () => target[key], value => {
                     if (!Number.isFinite(value)) return;
                     target[key] = Math.min(max, Math.max(min, min + Math.round((value-min)/step)*step));
                     this.config.onChange?.();
+                });
+            }
+            addColorPicker(target, key, options = {}) {
+                const read = () => {
+                    const hex = target?.[key];
+                    if (typeof hex !== 'string' || !/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(hex)) return null;
+                    const digits = hex.slice(1);
+                    return parseInt(digits.length === 3 ? digits.replace(/./g, '$&$&') : digits, 16);
                 };
-                sliders.push({id, target, key, container: this.config.container, set, min, max, step,
-                              label: bounded(options.label || key), unit: bounded(options.unit)});
-                if (saved.values?.[id] !== undefined) set(saved.values[id]);
-                return this;
+                if (read() === null) return this;
+                return this.register(options.label || key, {color:{}}, read, value => {
+                    if (!Number.isInteger(value) || value < 0 || value > 0xffffff) return;
+                    target[key] = '#' + value.toString(16).padStart(6, '0');
+                    this.config.onChange?.();
+                });
             }
         };
     }
@@ -74,7 +104,7 @@ enum HTMLPreviewBridge {
             if (variants.length > 12) { problem = true; return; }
             select(initialScene < variants.length ? initialScene : 0);
         }
-        const icons = new Map([["x","×"],["arrow-up","↑"],["maximize-2","⤢"],["pencil-line","✎"],
+        const icons = new Map([["x","×"],["arrow-up","↑"],["maximize-2","⤢"],["pencil-line","✎"],["pencil","✎"],["git-branch","⑂"],
                                ["quote","❞"],["chevron-down","⌄"],["circle-x","⊗"],["check","✓"]]);
         for (const el of document.querySelectorAll("i[data-lucide]")) {
             if (icons.has(el.dataset.lucide) && !el.textContent) el.textContent = icons.get(el.dataset.lucide);
@@ -104,26 +134,38 @@ enum HTMLPreviewBridge {
         }
         return labels;
     };
+    // A hidden form field or a collapsed canvas is not a usable fallback.
+    const hasVisibleContent = () => {
+        const body = document.body;
+        if (!body || body.hidden || getComputedStyle(body).display === "none") return false;
+        if (body.innerText.trim()) return true;
+        for (const el of body.querySelectorAll("svg,canvas,img,video,audio,input,button,select,textarea")) {
+            if (el.closest("[hidden]") || getComputedStyle(el).visibility !== "visible") continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return true;
+        }
+        return false;
+    };
     const preview = (action, index, value) => {
         if (action === "load") {
             removeEventListener("error", recordError, true);
             removeEventListener("unhandledrejection", recordError);
-            if (startupError && !document.body?.innerText.trim() &&
-                !document.body?.querySelector("svg,canvas,img,video,audio,input,button,select,textarea")) {
+            if ((startupError || limited) && !hasVisibleContent()) {
                 problem = true;
             }
         }
         if (action === "scene") select(index);
-        if (action === "slider" && Number.isInteger(index)) sliders[index]?.set(value);
-        const controls = sliders.filter(s => {
+        const adjustment = Number.isInteger(index) && adjustments[index];
+        if (adjustment && Object.hasOwn(adjustment.kind, action)) adjustment.set(value);
+        const controls = adjustments.filter(s => {
             const variant = s.container?.closest?.("[data-variant]");
             return !variant || !variant.hidden;
-        }).map(s => ({id:s.id, label:s.label, unit:s.unit, min:s.min, max:s.max, step:s.step, value:s.target[s.key]}));
-        const result = {problem, title:bounded(document.title), scene, controls,
+        }).map(s => ({id:s.id, label:s.label, kind:s.kind, value:s.read()}));
+        const result = {problem, title:bounded(document.title), scene, controls, limited,
                         variants:variants.map(el => bounded(el.dataset.variant))};
         if (action === "capture") result.selections = selections();
-        if (action === "save" && visualization && (state !== null || sliders.length)) {
-            const serialized = JSON.stringify({widget:state, values:sliders.map(s => s.target[s.key])});
+        if (action === "save" && visualization && (state !== null || adjustments.length)) {
+            const serialized = JSON.stringify({widget:state, values:adjustments.map(s => s.read())});
             if (serialized.length <= 16384) result.saved = serialized;
         }
         return JSON.stringify(result);
@@ -134,18 +176,34 @@ enum HTMLPreviewBridge {
 
 struct HTMLPreviewMetadata: Decodable {
     struct Control: Decodable, Identifiable {
+        enum Kind: Decodable {
+            case slider(min: Double, max: Double, step: Double, unit: String)
+            case color
+        }
+
         let id: Int
         let label: String
-        let unit: String
-        let min: Double
-        let max: Double
-        let step: Double
+        let kind: Kind
         let value: Double
 
         var valid: Bool {
-            (0..<12).contains(id) && label.count <= 80 && unit.count <= 80
-                && min >= -1e9 && max <= 1e9 && min < max && step > 0 && step <= max - min
-                && (max - min) / step <= 10_000 && (min...max).contains(value)
+            guard (0..<12).contains(id), label.count <= 80 else { return false }
+            switch kind {
+            case .slider(let min, let max, let step, let unit):
+                return unit.count <= 80 && min >= -1e9 && max <= 1e9 && min < max && step > 0
+                    && step <= max - min && (max - min) / step <= 10_000 && (min...max).contains(value)
+            case .color:
+                return (0...0xFFFFFF).contains(value) && value.rounded() == value
+            }
+        }
+
+        func formatted(_ value: Double) -> String {
+            switch kind {
+            case .slider(_, _, _, let unit):
+                value.formatted(.number.precision(.fractionLength(0...3))) + HTMLArtifact.cleanLabel(unit)
+            case .color:
+                String(format: "#%06X", Int(value))
+            }
         }
     }
 
@@ -156,6 +214,7 @@ struct HTMLPreviewMetadata: Decodable {
     let selections: [String]?
     let problem: Bool
     let saved: String?
+    let limited: Bool
 
     static func decode(_ raw: Any?) throws -> Self {
         guard let text = raw as? String, text.utf8.count <= 64 * 1_024,
@@ -185,12 +244,83 @@ struct HTMLPreviewMetadata: Decodable {
 @Observable @MainActor
 final class HTMLWebSession {
     @ObservationIgnored weak var webView: WKWebView?
+    var inlineHeight: CGFloat = 176
     var metadata: HTMLPreviewMetadata?
     var failure: HTMLPreviewFailure?
     private(set) var retriedStartup = false
     private var revision = 0
 
     var ready: Bool { metadata != nil && failure == nil }
+
+    // WKWebView's contentSize cannot shrink below its current viewport. Measure
+    // the body in an isolated world as well, so switching to a short scene or
+    // collapsing a section doesn't leave a screen of empty space in the chat.
+    // A single pending read wakes on resize. No script message handler or polling.
+    func followInlineSize() async {
+        guard ready, let webView else { return }
+        let owner = UUID().uuidString
+        await withTaskCancellationHandler {
+            var prior = -1.0
+            while !Task.isCancelled, ready, self.webView === webView {
+                let result = try? await webView.callAsyncJavaScript(
+                    Self.readInlineHeight, arguments: ["owner": owner, "prior": prior],
+                    in: nil, contentWorld: .defaultClient
+                )
+                guard !Task.isCancelled, self.webView === webView, ready,
+                      let height = result as? Double, height.isFinite, height > 0 else { return }
+                prior = height
+                let scroll = webView.scrollView
+                if !scroll.isZooming, scroll.zoomScale <= 1.01 {
+                    let measured = min(HTMLWebSurface.maximumHeight, max(64, ceil(height)))
+                    if abs(inlineHeight - measured) >= 1 { inlineHeight = measured }
+                }
+                // A page can continuously animate its layout. Bound native updates.
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            }
+        } onCancel: {
+            // The owner may have detached or replaced its view already.
+            // End this read on its original page, never on the next preview.
+            Task { @MainActor [weak webView] in
+                _ = try? await webView?.callAsyncJavaScript(
+                    "const s = window.__mimiSize; if (s?.owner === owner) s.stop();",
+                    arguments: ["owner": owner], in: nil, contentWorld: .defaultClient
+                )
+            }
+        }
+    }
+
+    private static let readInlineHeight = #"""
+    window.__mimiSize?.stop();
+    const root = document.documentElement, body = document.body;
+    if (!root || !body) return null;
+    const measure = () => {
+        const rect = body.getBoundingClientRect();
+        const margin = Math.max(0, parseFloat(getComputedStyle(body).marginBottom) || 0);
+        const bottom = Math.max(rect.bottom + margin, rect.top + body.scrollHeight) + scrollY;
+        const overflow = root.scrollHeight > root.clientHeight + 1;
+        const height = overflow || bottom < 1 ? root.scrollHeight : bottom;
+        return Math.ceil(height * (window.visualViewport?.scale || 1));
+    };
+    const current = measure();
+    if (current !== prior) return current;
+    return new Promise(resolve => {
+        const changed = () => {
+            const height = measure();
+            if (height !== prior) stop(height);
+        };
+        const observer = new ResizeObserver(changed);
+        function stop(height = null) {
+            observer.disconnect();
+            window.visualViewport?.removeEventListener("resize", changed);
+            delete window.__mimiSize;
+            resolve(height);
+        }
+        window.__mimiSize = {owner, stop};
+        observer.observe(body);
+        observer.observe(root);
+        window.visualViewport?.addEventListener("resize", changed);
+    });
+    """#
 
     func contentProcessTerminated(in view: WKWebView) {
         guard webView === view, failure == nil else { return }
@@ -240,7 +370,7 @@ final class HTMLWebSession {
             // Keep the live pixels, but never attribute stale controls or selections
             // to a snapshot when the page failed to report its current state.
             self.metadata = HTMLPreviewMetadata(title: metadata.title, scene: 0, variants: [], controls: [],
-                                                selections: nil, problem: false, saved: nil)
+                                                selections: nil, problem: false, saved: nil, limited: metadata.limited)
         }
     }
 
