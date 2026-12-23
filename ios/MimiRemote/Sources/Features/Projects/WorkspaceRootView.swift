@@ -662,8 +662,8 @@ struct WorkspaceRootView: View {
 
     private func workspaceLoadingState(tokens: ThemeTokens) -> some View {
         WorkspaceWaitingPageView(tokens: tokens, header: { workspaceStrip(tokens: tokens) }) {
-            ConnectionWarmUpView(
-                headline: L10n.text("ui.loading_workspace"),
+            LoadingStateView(
+                title: L10n.text("ui.loading_workspace"),
                 message: L10n.text("ui.reading_the_workspace_list_from_this_mac")
             )
         }

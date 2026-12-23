@@ -348,6 +348,10 @@ while IFS= read -r line; do :; done
 	if err := conn.WriteMessage(websocket.TextMessage, pretty); err != nil {
 		t.Fatal(err)
 	}
+	// Claude 网关在首个连接上才探测 CLI 并启动常驻 bridge；Windows/macOS 上
+	// 本机进程启动与 shell 拉起可能超过响应的 2 秒读取预算。先等脚本记录
+	// 收到转发请求，再把首个响应交给 readGatewayRaw，避免把启动耗时当成转发失败。
+	readTestFileWithin(t, receivedPath, 10*time.Second)
 	want := []byte(`{"jsonrpc":"2.0","id":99,"result":{"data":[{"id":"claude-future-9","model":"claude-future-9","displayName":"Claude Future 9 Preview","supportedReasoningEfforts":[{"reasoningEffort":"adaptive","description":"Bridge-defined adaptive effort","futureEffortField":{"budget":123}}],"defaultReasoningEffort":"adaptive","futureModelField":{"contextWindow":123456}}],"nextCursor":"future-page-2","futureResultField":{"source":"cli-initialize"}},"futureEnvelopeField":"keep-me"}`)
 	if raw := readGatewayRaw(t, conn); !bytes.Equal(raw, want) {
 		t.Fatalf("Claude model/list 必须原样转发 bridge 的动态目录：\ngot =%s\nwant=%s", raw, want)
@@ -3174,7 +3178,12 @@ func waitForGatewayConnectionCount(t *testing.T, connections *atomic.Int64, want
 
 func readTestFileEventually(t *testing.T, path string) []byte {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	return readTestFileWithin(t, path, 2*time.Second)
+}
+
+func readTestFileWithin(t *testing.T, path string, timeout time.Duration) []byte {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		raw, err := os.ReadFile(path)
 		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
@@ -3182,7 +3191,7 @@ func readTestFileEventually(t *testing.T, path string) []byte {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("等待测试文件写入超时：%s", path)
+	t.Fatalf("等待测试文件写入超时（%s）：%s", timeout, path)
 	return nil
 }
 

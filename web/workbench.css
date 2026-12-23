@@ -117,11 +117,14 @@ p { text-wrap: pretty; }
   background: #101113; overflow: hidden; isolation: isolate; position: relative;
   box-shadow: 0 0 0 1px #ccc9ce, 0 0 0 2px #726e77, 0 2px 5px 2px #18172233, var(--shadow);
 }
-.phone { width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 17.48% / 8.46%; }
-.phone :is(img, video) { display: block; width: 91.61%; height: auto; margin: 4.2%; border-radius: 14% / 6.47%; }
-#preview::after { content: ""; position: absolute; background: #050505; width: 29.37%; aspect-ratio: 126 / 37; top: 3.27%; left: 35.31%; border-radius: 100px; }
-#preview { aspect-ratio: 425.7 / 879.7; }
-#preview img { width: 91.61%; height: 95.94%; object-fit: cover; }
+.phone {
+  width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 18.45% / 8.84%;
+  background: #000; box-shadow: inset 0 0 0 4px #2c2c2c, var(--shadow);
+}
+.phone :is(img, video) { display: block; width: 92.82%; height: auto; margin: 3.59%; border-radius: 15.76% / 7.26%; }
+#preview::after { content: ""; position: absolute; background: #000; width: 21.7%; aspect-ratio: 133 / 51.5; top: 3.32%; left: 39.15%; border-radius: 100px; }
+#preview { aspect-ratio: 613 / 1280; }
+#preview img { width: 92.82%; height: 96.56%; object-fit: cover; }
 
 /* Four views of one task, with a readable caption on either side of the breakpoint. */
 .band { background: var(--panel); }

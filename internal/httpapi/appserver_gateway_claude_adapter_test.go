@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,14 +36,12 @@ func configureTestClaudeCLI(t *testing.T, cfg *config.ClaudeConfig) {
 	cfg.Env["CLAUDE_BRIDGE_CLAUDE_BIN"] = path
 }
 
-// On macOS the first launch of a newly copied binary can exceed the whole
-// gateway test deadline. Check only our generated helpers before timing the
-// request. The router still performs discovery and version checks from scratch.
+// The first launch of a freshly copied helper can exceed the whole gateway
+// test deadline while the OS scans it, on macOS and Windows alike. Warm only
+// our generated helpers before timing the request. The router still performs
+// discovery and version checks from scratch.
 func checkFreshTestExecutable(t *testing.T, path string) {
 	t.Helper()
-	if runtime.GOOS != "darwin" {
-		return
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path, "--version").Output()
