@@ -194,12 +194,14 @@ cat > "$export_options" <<PLIST
 PLIST
 
 echo "ios-testflight-ci: archive $IOS_BUNDLE_ID $marketing_version ($build_number)"
+# a2ui 的 A2UISchemaGeneratorPlugin 在无头归档环境需要跳过插件交互确认（依赖已按 commit 锁定）。
 xcodebuild archive \
   -project "$PROJECT" \
   -scheme "$SCHEME" \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -archivePath "$archive" \
+  -skipPackagePluginValidation \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   MARKETING_VERSION="$marketing_version" \
   CURRENT_PROJECT_VERSION="$build_number" \

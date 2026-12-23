@@ -77,9 +77,29 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 		accept := authorized && turnID != "" && itemID != "" && len(turnID) <= 256 && len(itemID) <= 256 &&
 			item["phase"] != "commentary"
 		before := len(grants)
+		var contentHash [32]byte
+		var contentHashed bool
 		updated := rewriteHTMLMarkers(content, func(path string, ordinal int) string {
-			if !accept || !validVisualizationPath(home, threadID, path) || len(grants) >= 32 || ordinal >= 12 {
+			if !accept || len(grants) >= 32 || ordinal >= 12 {
 				return ""
+			}
+			var forkProof *htmlForkGrantProof
+			if !validVisualizationPath(home, threadID, path) {
+				if history == nil || history.forkHTML == nil || item["phase"] != "final_answer" {
+					return ""
+				}
+				proof, ok := history.forkHTML[htmlForkMarkerKey{turnID: turnID, itemID: itemID, path: path, anchor: ordinal}]
+				if !ok || proof.parentThreadID == "" || proof.parentThreadID == threadID {
+					return ""
+				}
+				if !contentHashed {
+					contentHash = sha256.Sum256([]byte(content))
+					contentHashed = true
+				}
+				if proof.contentHash != contentHash || proof.contentLen != len(content) {
+					return ""
+				}
+				forkProof = &proof
 			}
 			anchor, _ := json.Marshal([]any{threadID, turnID, itemID, ordinal, path})
 			digest := sha256.Sum256(anchor)
@@ -92,8 +112,8 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 				ThreadID: threadID, TurnID: turnID, ItemID: itemID, Anchor: ordinal, Kind: "html",
 			}
 			grants = append(grants, &htmlGrant{
-				policy: p, sinkGen: gen, owner: thread, path: path, descriptor: descriptor,
-				delivered: make(chan struct{}), expires: time.Now().Add(htmlGrantTTL),
+				policy: p, sinkGen: gen, owner: thread, path: path, forkProof: forkProof,
+				descriptor: descriptor, delivered: make(chan struct{}), expires: time.Now().Add(htmlGrantTTL),
 			})
 			return descriptor.BlockID
 		})

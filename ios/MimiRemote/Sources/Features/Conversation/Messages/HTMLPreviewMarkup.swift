@@ -14,8 +14,9 @@ struct HTMLPreviewMarkup {
     // imports can be recognized without looking inside a string or template.
     private static let jsLiterals = try! NSRegularExpression(pattern:
         #"(?s)//[^\r\n]*|/\*.*?(?:\*/|\z)|(")(?:[^"\\]++|\\.)*+"|(')(?:[^'\\]++|\\.)*+'|(\x60)(?:[^\x60\\]++|\\.)*+\x60"#)
+    // 页面可以定义自己的同名方法；可选 Tweak 方法是否受支持只在运行时实际调用时判断。
     private static let jsDependency = try! NSRegularExpression(pattern:
-        #"\bimport\s*\(\s*["'\x60]|\.(?:addColorPicker|addToggle|addSelect)\s*\("#)
+        #"\bimport\s*\(\s*["'\x60]"#)
     private static let moduleDependency = try! NSRegularExpression(pattern:
         #"\b(?:import\s*|(?:import|export)\s+[^;'"`]{1,256}\s+from\s*)["']"#)
     private static let cssTokens = try! NSRegularExpression(pattern:

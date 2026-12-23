@@ -202,8 +202,14 @@ struct ConversationTimelineView: View {
             tailStatus = nil
             incomingIdentity = .suspended
         }
-        let environmentBridge = makeEnvironmentBridge()
-        let environmentToken = makeEnvironmentToken(rowContext: rowContext)
+        let automaticPreviewMessageID: String? = (explicitSessionID == nil && isDetailActive && isTimelineReadable)
+            ? ConversationPreviewTarget.latestReply(in: timelineItems)
+            : nil
+        let environmentBridge = makeEnvironmentBridge(automaticPreviewMessageID: automaticPreviewMessageID)
+        let environmentToken = makeEnvironmentToken(
+            rowContext: rowContext,
+            automaticPreviewMessageID: automaticPreviewMessageID
+        )
         let collectionRows = buildCollectionRows(
             timelineItems: timelineItems,
             timestampSeparators: timestampSeparators,
@@ -983,7 +989,9 @@ struct ConversationTimelineView: View {
         }
     }
 
-    private func makeEnvironmentBridge() -> ConversationTimelineEnvironmentBridge {
+    private func makeEnvironmentBridge(
+        automaticPreviewMessageID: String?
+    ) -> ConversationTimelineEnvironmentBridge {
         ConversationTimelineEnvironmentBridge(
             sessionStore: sessionStore,
             conversationStore: conversationStore,
@@ -1002,6 +1010,7 @@ struct ConversationTimelineView: View {
             openSubagentSession: openSubagentSession,
             presentConversationImageGallery: presentConversationImageGallery,
             conversationHTMLContext: conversationHTMLContext,
+            automaticPreviewMessageID: automaticPreviewMessageID,
             conversationOpenDevices: conversationOpenDevices,
             horizontalSizeClass: horizontalSizeClass,
             verticalSizeClass: verticalSizeClass,
@@ -1016,7 +1025,10 @@ struct ConversationTimelineView: View {
         )
     }
 
-    private func makeEnvironmentToken(rowContext: ConversationTimelineFrozenRowContext) -> Int {
+    private func makeEnvironmentToken(
+        rowContext: ConversationTimelineFrozenRowContext,
+        automaticPreviewMessageID: String?
+    ) -> Int {
         var hasher = Hasher()
         hasher.combine(layout.horizontalInset)
         hasher.combine(layout.assistantBubbleMaxWidth)
@@ -1054,6 +1066,7 @@ struct ConversationTimelineView: View {
             hasher.combine(htmlScope.available)
             hasher.combine(ObjectIdentifier(htmlContext.previews))
         }
+        hasher.combine(automaticPreviewMessageID)
         hasher.combine(themeInterfaceStyle)
         hasher.combine(themePreset)
         hasher.combine(themeSystemColorScheme)

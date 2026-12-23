@@ -418,6 +418,7 @@ type appServerGatewayPendingServerRequest struct {
 
 type appServerGatewayPendingHistoryRequest struct {
 	artifactSinkGen   uint64
+	forkHTML          htmlForkPageProof
 	method            string
 	threadID          string
 	cwd               string

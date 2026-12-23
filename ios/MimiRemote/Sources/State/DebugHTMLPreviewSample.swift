@@ -86,6 +86,12 @@ enum DebugHTMLPreviewSample {
       button[aria-pressed=true] { background: #21544c; color: #fff }
       h2 { margin: 0; font-size: 24px }
       p { color: #527069; line-height: 1.6 }
+      @media (max-width: 460px) {
+        .face { min-height: 0 }
+        .dial { margin: 14px auto 40px }
+        div[role=group] { margin: 12px 0 }
+        p { font-size: 14px; margin: 12px 0 0 }
+      }
     </style>
     <main class="viz-carousel">
       <section data-variant="\#(escaped(L10n.text("ui.debug_html_timer")))">

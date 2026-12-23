@@ -1349,7 +1349,7 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                try await verifyPreflightCandidate(
+                let negotiation = try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
                     timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
                     retryTransient: usesTailcatExperiment && !force,
@@ -1358,6 +1358,9 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
+                if let negotiation {
+                    replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
+                }
                 rememberVerifiedTailcatRoute()
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
