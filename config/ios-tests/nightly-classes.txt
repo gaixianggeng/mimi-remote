@@ -38,7 +38,6 @@ CompactWorkspaceCanvasTests
 ComposerClipboardImageTests
 ComposerStatusTrayBehaviorTests
 ConnectionBenchmarkTests
-ConnectionLoopTests
 ConnectionProfileRenameTests
 ConnectionProfileRouteTests
 ConnectionSettingsDraftTests

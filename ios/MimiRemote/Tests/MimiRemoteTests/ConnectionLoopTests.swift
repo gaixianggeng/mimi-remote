@@ -2,8 +2,8 @@ import SwiftUI
 import XCTest
 @testable import MimiRemote
 
-@MainActor
-final class ConnectionLoopTests: XCTestCase {
+/// 与加载圆环、电脑平台图标一起验证切换电脑时的状态展示。
+extension HostStatusStoreTests {
     func testInkReachesStemBeforeDotPeaksAndResetsSeamlessly() {
         func phase(_ seconds: Double) -> ConnectionLoop.Phase {
             ConnectionLoop.Phase(elapsed: seconds)
