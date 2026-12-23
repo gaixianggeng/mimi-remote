@@ -8,7 +8,8 @@
   "capabilities": [
     "file_upload_v1",
     "codex_remote_full_access_v1",
-    "interactive_artifact_v1"
+    "interactive_artifact_v1",
+    "a2ui_artifact_v1"
   ],
   "capability_statuses": [
     {
@@ -23,6 +24,11 @@
     },
     {
       "name": "interactive_artifact_v1",
+      "state": "enabled",
+      "reason": "available"
+    },
+    {
+      "name": "a2ui_artifact_v1",
       "state": "enabled",
       "reason": "available"
     }
