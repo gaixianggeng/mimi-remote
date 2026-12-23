@@ -40,6 +40,7 @@ struct HistoryItemEnrichmentState {
     var bufferedFinishedTurnIDs: Set<TurnID> = []
     var didPublish = false
     var didFail = false
+    var hadOversizedPage = false
     var task: Task<Void, Never>?
 }
 
@@ -193,15 +194,9 @@ extension SessionStore {
             } catch is CancellationError {
                 return
             } catch {
-                guard await retryHistoryItemEnrichmentIfPossible(
-                    work: work,
-                    error: error,
-                    sessionID: sessionID,
-                    token: token
-                ) else {
-                    markHistoryItemEnrichmentFailed(work: work, sessionID: sessionID, token: token)
-                    continue
-                }
+                await handleHistoryItemFailure(
+                    work: work, error: error, sessionID: sessionID, token: token
+                )
             }
         }
     }
@@ -300,55 +295,44 @@ extension SessionStore {
         publishHistoryItemPublication(publication, sessionID: sessionID)
     }
 
-    private func retryHistoryItemEnrichmentIfPossible(
+    private func handleHistoryItemFailure(
         work: HistoryItemEnrichmentWork,
         error: Error,
         sessionID: SessionID,
         token: UUID
-    ) async -> Bool {
-        guard isCurrentHistoryItemEnrichment(sessionID: sessionID, token: token),
-              let failure = historyPolicyFailure(from: error) else { return false }
-        let delay = failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
-        recordGlobalHistoryCooldown(error, delay: delay)
-        guard work.retryCount < 3 else { return false }
-        var continuation = work.continuation
-        if failure.reason == "history_response_too_large", continuation.pageLimit > 1 {
-            continuation = continuation.withPageLimit(Self.nextHistoryItemPageLimit(below: continuation.pageLimit))
-        } else if failure.reason == "history_budget_limited" {
-            try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled else {
-                return false
+    ) async {
+        guard isCurrentHistoryItemEnrichment(sessionID: sessionID, token: token) else { return }
+        let failure = historyPolicyFailure(from: error)
+        let oversized = failure?.reason == "history_response_too_large"
+        var retry: HistoryTurnItemsContinuation?
+        if let failure {
+            let delay = historyPolicyRetryDelay(for: failure)
+            recordGlobalHistoryCooldown(error, delay: delay)
+            if work.retryCount < 3 {
+                let page = work.continuation
+                if oversized, page.pageLimit > 1 {
+                    retry = page.withPageLimit(Self.nextHistoryItemPageLimit(below: page.pageLimit))
+                } else if failure.isGatewayBusy {
+                    // 电脑端同步可能正在读取同一页。保留游标和页长，等网关释放该请求后再补齐。
+                    try? await Task.sleep(nanoseconds: delay)
+                    retry = page
+                }
             }
-        } else {
-            return false
         }
-        guard var state = historyItemEnrichmentBySessionID[sessionID], state.token == token else {
-            return false
-        }
+        guard !Task.isCancelled, var state = historyItemEnrichmentBySessionID[sessionID],
+              state.token == token, state.hostScope == appStore.activeHostScope else { return }
         state.inFlight = nil
-        state.pending.insert(
-            HistoryItemEnrichmentWork(
-                continuation: continuation,
+        if let retry {
+            state.pending.insert(HistoryItemEnrichmentWork(
+                continuation: retry,
                 historyPageOrdinal: work.historyPageOrdinal,
                 retryCount: work.retryCount + 1
-            ),
-            at: 0
-        )
-        historyItemEnrichmentBySessionID[sessionID] = state
-        return true
-    }
-
-    private func markHistoryItemEnrichmentFailed(
-        work: HistoryItemEnrichmentWork,
-        sessionID: SessionID,
-        token: UUID
-    ) {
-        guard var state = historyItemEnrichmentBySessionID[sessionID], state.token == token else {
-            return
+            ), at: 0)
+        } else {
+            state.queuedPageKeys.remove(work.pageKey)
+            state.didFail = true
+            state.hadOversizedPage = state.hadOversizedPage || oversized
         }
-        state.inFlight = nil
-        state.queuedPageKeys.remove(work.pageKey)
-        state.didFail = true
         historyItemEnrichmentBySessionID[sessionID] = state
     }
 
@@ -373,7 +357,7 @@ extension SessionStore {
         setHistoryLoadNotice(
             sessionID: sessionID,
             kind: .summaryLoaded,
-            message: CodexAppServerSessionRuntime.economyHistoryNotice
+            message: state.hadOversizedPage ? CodexAppServerSessionRuntime.economyHistoryNotice : nil
         )
     }
 

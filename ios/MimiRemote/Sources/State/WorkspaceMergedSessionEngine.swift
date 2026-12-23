@@ -455,7 +455,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         knownOwnership: [CanonicalSessionKey: SubagentOwnershipEvidence] = [:],
         archivedKeys: Set<CanonicalSessionKey> = [],
         newlyCreatedSessions: [AgentSession] = [],
-        budgetExhausted: Bool = false
+        budgetExhausted: Bool = false,
+        localActivityKeys: Set<CanonicalSessionKey> = []
     ) -> WorkspaceMergedProjection {
         let clampedTarget = max(1, targetVisibleCount)
         let configuredStreams = enabledRuntimes.compactMap { streams[$0] }
@@ -482,6 +483,9 @@ struct WorkspaceMergedSessionEngine: Equatable {
         let allUnavailableOrFailed = activeStreams.allSatisfy { $0.status.isUnavailableOrFailed }
         let hasRetainedRows = activeStreams.contains { !$0.retainedTimedOutEntries.isEmpty }
         let activeRuntimeProviders = Set(activeStreams.map { $0.runtime.runtimeProvider })
+        let streamByProvider = Dictionary(uniqueKeysWithValues: activeStreams.map {
+            ($0.runtime.runtimeProvider, $0)
+        })
 
         // 尚未收到任何远端页且非全不可用：返回 `.cachedPreview` 瞬时投影本地 Store 缓存。
         if !anyLoaded && !allUnavailableOrFailed && !hasRetainedRows {
@@ -568,6 +572,13 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 guard !mergedOwnership.isSubagent else { continue }
 
                 let liveSession = canonical ?? raw.session
+                // 展示顺序必须与行内时间戳一致：优先使用当前会话的有效时间（包含本地最近活动投影），
+                // 原始服务端排序证据只用于严格前缀与水位线判定，避免本地发送后的会话在「全部」里
+                // 仍按旧的服务端时间落在更下面，而单助手列表已按新时间置顶（#1602）。
+                let displayEvidence = Self.effectiveDisplayEvidence(
+                    for: liveSession,
+                    fallback: raw.sortEvidence
+                )
                 let eligibleStrict: Bool
                 if !isRetained, stream.isHealthyForStrictPrefix, let ms = raw.sortEvidence.epochMsValue {
                     if !hasUnexhaustedHealthyStream {
@@ -584,7 +595,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 let candidate = RankedEntry(
                     key: raw.canonicalKey,
                     session: liveSession,
-                    sortEvidence: raw.sortEvidence,
+                    sortEvidence: displayEvidence,
                     runtimeTieRank: raw.canonicalKey.runtimeTieRank,
                     streamOrdinal: raw.streamOrdinal,
                     isStrict: eligibleStrict,
@@ -614,6 +625,50 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 runtimeTieRank: key.runtimeTieRank,
                 streamOrdinal: -1,
                 isStrict: true,
+                isRetained: false
+            )
+        }
+
+        // 单助手列表直接投影 Store 已加载会话；「全部」在对应运行时尚未完整耗尽（或失败/未加载）时，
+        // 必须合并这些已知会话，避免同一会话只在单助手筛选里出现、却在「全部」缺失（#1602）。
+        // 一旦某个流权威耗尽（hasLoadedAnyPage 且 !hasMore），默认以远端完整结果为准；
+        // 仅当会话仍有未确认的本机最近活动投影时保留，避免把主机已删除、仅缓存时间戳较新的会话重新显示。
+        for cached in cachedFallbackSessions {
+            let key = CanonicalSessionKey(session: cached, hostScope: hostScope)
+            guard activeRuntimeProviders.contains(key.runtimeProvider),
+                  rankedByKey[key] == nil,
+                  !archivedKeys.contains(key) else {
+                continue
+            }
+            let session = canonicalByKey[key] ?? cached
+            let displayEvidence = Self.effectiveDisplayEvidence(
+                for: session,
+                fallback: RawSortEvidence.fromSession(session)
+            )
+            // 只在该运行时已有稳定远端结果时补入缓存：刷新加载中、失败或不可用的流保持既有
+            // 预览/保留语义，避免等待首屏期间闪现旧缓存或绕过不可用诊断。
+            // 继续翻页时流短暂进入 loading，但此前加载的页仍然可见，应继续保留已展示的缓存会话。
+            guard let stream = streamByProvider[key.runtimeProvider],
+                  stream.hasLoadedAnyPage,
+                  stream.status == .ready || stream.status == .exhausted
+                    || (stream.status == .loading && stream.hasMore) else {
+                continue
+            }
+            if !stream.hasMore {
+                guard localActivityKeys.contains(key) else { continue }
+            }
+            let ownership = SubagentOwnershipEvidence(session: cached)
+                .merged(with: SubagentOwnershipEvidence(session: session))
+                .merged(with: knownOwnershipByKey[key])
+                .merged(with: knownOwnership[key])
+            guard !ownership.isSubagent else { continue }
+            rankedByKey[key] = RankedEntry(
+                key: key,
+                session: session,
+                sortEvidence: displayEvidence,
+                runtimeTieRank: key.runtimeTieRank,
+                streamOrdinal: Int.max,
+                isStrict: false,
                 isRetained: false
             )
         }
@@ -746,6 +801,15 @@ struct WorkspaceMergedSessionEngine: Equatable {
             return nextRuntimeToFetch(excluding: blockedRuntimes, onlyHealthyForStrict: true) != nil
         }
         return false
+    }
+
+    /// 仅展示排序使用的有效时间证据：以会话当前展示时间为准，缺失时才沿用原始服务端证据。
+    static func effectiveDisplayEvidence(
+        for session: AgentSession,
+        fallback: RawSortEvidence
+    ) -> RawSortEvidence {
+        let sessionEvidence = RawSortEvidence.fromSession(session)
+        return sessionEvidence.epochMsValue == nil ? fallback : sessionEvidence
     }
 
     /// 跨路严格全序：epochMs DESC → runtimeTieRank ASC → streamOrdinal ASC → sessionID DESC。

@@ -204,6 +204,11 @@ final class WorkspaceMergedSessionCoordinator {
             cachedFallback: cachedFallback,
             sessionStore: sessionStore
         )
+        let localActivityKeys = localActivityCanonicalKeys(
+            for: cachedFallback,
+            sessionStore: sessionStore,
+            hostScope: key.hostScope
+        )
 
         let computed: WorkspaceMergedProjection
         if cacheKey.activeHostScope != key.hostScope {
@@ -217,7 +222,8 @@ final class WorkspaceMergedSessionCoordinator {
                 knownOwnership: knownOwnership,
                 archivedKeys: archivedKeys,
                 newlyCreatedSessions: createdSessions,
-                budgetExhausted: resolvedBudgetExhausted
+                budgetExhausted: resolvedBudgetExhausted,
+                localActivityKeys: localActivityKeys
             )
         } else {
             let transientEngine = WorkspaceMergedSessionEngine(
@@ -230,7 +236,8 @@ final class WorkspaceMergedSessionCoordinator {
                 canonicalByKey: canonicalByKey,
                 knownOwnership: knownOwnership,
                 archivedKeys: archivedKeys,
-                newlyCreatedSessions: createdSessions
+                newlyCreatedSessions: createdSessions,
+                localActivityKeys: localActivityKeys
             )
         }
         if projectionCacheByKey.count >= Self.maxCachedProjections, projectionCacheByKey[key] == nil {
@@ -482,6 +489,11 @@ final class WorkspaceMergedSessionCoordinator {
             cachedFallback: cachedFallback,
             sessionStore: sessionStore
         )
+        let localActivityKeys = localActivityCanonicalKeys(
+            for: cachedFallback,
+            sessionStore: sessionStore,
+            hostScope: key.hostScope
+        )
         let proj = updated.engine.projection(
             targetVisibleCount: updated.visibleLimit,
             cachedFallbackSessions: cachedFallback,
@@ -489,7 +501,8 @@ final class WorkspaceMergedSessionCoordinator {
             knownOwnership: knownOwnership,
             archivedKeys: archivedKeys,
             newlyCreatedSessions: createdSessions,
-            budgetExhausted: updated.budget.isTotalBudgetExhausted
+            budgetExhausted: updated.budget.isTotalBudgetExhausted,
+            localActivityKeys: localActivityKeys
         )
         updated.visibleLimit = WorkspaceSessionPresentation.committedVisibleLimit(
             current: previousLimit,
@@ -687,7 +700,12 @@ final class WorkspaceMergedSessionCoordinator {
                     cachedFallbackSessions: cached,
                     canonicalByKey: canonicalByKey,
                     knownOwnership: preWaveKnownOwnership,
-                    archivedKeys: archivedKeys
+                    archivedKeys: archivedKeys,
+                    localActivityKeys: localActivityCanonicalKeys(
+                        for: cached,
+                        sessionStore: sessionStore,
+                        hostScope: key.hostScope
+                    )
                 )
                 guard slot.engine.needsMorePages(
                     targetVisibleCount: slot.visibleLimit,
@@ -978,6 +996,20 @@ final class WorkspaceMergedSessionCoordinator {
         default:
             return (error as? URLError)?.code == .timedOut
         }
+    }
+
+    private func localActivityCanonicalKeys(
+        for cachedFallback: [AgentSession],
+        sessionStore: SessionStore,
+        hostScope: HostScope
+    ) -> Set<CanonicalSessionKey> {
+        guard !sessionStore.recentActivityProjectionBySessionID.isEmpty else { return [] }
+        var keys: Set<CanonicalSessionKey> = []
+        for session in cachedFallback
+        where sessionStore.recentActivityProjectionBySessionID[session.id] != nil {
+            keys.insert(CanonicalSessionKey(session: session, hostScope: hostScope))
+        }
+        return keys
     }
 
     private func canonicalSessionMap(
