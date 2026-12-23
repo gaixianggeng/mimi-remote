@@ -128,6 +128,29 @@ class AppleTrialTests(unittest.TestCase):
         self.assertEqual(trial.execute("exit 75", 5), 75)
         self.assertEqual(trial.execute("sleep 4", 0.05), 124)
 
+    def test_terminate_group_accepts_disappearing_process_group(self):
+        class Proc:
+            pid = 123
+
+            def poll(self):
+                return None
+
+            def wait(self):
+                return -15
+
+        calls = []
+
+        def killpg(pid, sig):
+            calls.append(sig)
+            if pid != 123:
+                raise AssertionError(f"unexpected pgid {pid}")
+            if sig == 0:
+                raise PermissionError(1, "Operation not permitted")
+
+        with patch.object(trial.os, "killpg", side_effect=killpg):
+            trial._terminate_group(Proc())
+        self.assertEqual(calls, [trial.signal.SIGTERM, 0])
+
     def test_go_overlaps_preflight_and_failure_skips_core_and_image(self):
         jobs = [(name, 3, "true") for name in ("localization", "preflight", "core", "image", "darwin", "linux")]
         barrier = threading.Barrier(3, timeout=4)
