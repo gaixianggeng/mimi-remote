@@ -231,12 +231,12 @@ def _blocked_lanes_in(main_dir, base, head, tree):
              "--ignore-submodules=none", "--name-only", "-z", revision, "--"],
             cwd=str(main_dir), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
         )
-        for path in proc.stdout.lower().split(b"\0"):
+        for path in proc.stdout.split(b"\0"):
             if not path:
                 continue
             if path in LAUNCH_SCRIPTS:
                 return proof.ALL_LANES
-            blocked.update(proof._github_path_lanes(path))
+            blocked.update(proof._github_path_lanes(path, base, tree))
             if blocked == proof.ALL_LANES:
                 return proof.ALL_LANES
     return frozenset(blocked)
