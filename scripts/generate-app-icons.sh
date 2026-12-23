@@ -81,6 +81,9 @@ with Image.open(folder / "web.png") as image:
 with Image.open(folder / "master.png") as image:
     sizes = [(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
     image.convert("RGBA").save(folder / "mimi-remote.ico", sizes=sizes)
+for tray_icon in ("mimi-remote-tray-white", "mimi-remote-tray-black"):
+    with Image.open(folder / f"{tray_icon}-master.png") as image:
+        image.save(folder / f"{tray_icon}.ico", sizes=[(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
 PY
 fi
 
@@ -122,6 +125,14 @@ generate_icon "$ROOT_DIR/web/assets/favicon.png" 64
 if [[ "$from_formula" == true ]]; then
   cp "$temp_dir/app-icon-256.webp" "$ROOT_DIR/web/assets/"
   cp "$temp_dir/mimi-remote.ico" "$ROOT_DIR/packaging/windows/"
+  cp "$temp_dir/mimi-remote-tray-white.ico" "$ROOT_DIR/packaging/windows/"
+  cp "$temp_dir/mimi-remote-tray-black.ico" "$ROOT_DIR/packaging/windows/"
+  # 菜单栏模板与 Linux 回退图共用同一回环轮廓；无参旧入口不覆盖它们。
+  menubar_dir="$ROOT_DIR/macos/MimiRemoteMac/Resources/Assets.xcassets/MimiMenuBarIcon.imageset"
+  for suffix in "" "@2x" "@3x"; do
+    cp "$temp_dir/MimiMenuBarIcon$suffix.png" "$menubar_dir/MimiMenuBarIcon$suffix.png"
+  done
+  cp "$temp_dir/mimi.png" "$ROOT_DIR/cmd/mimi-remote-tray/assets/mimi.png"
 fi
 
 echo "AppIcon 已生成。"
