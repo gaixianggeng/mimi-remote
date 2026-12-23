@@ -7,6 +7,7 @@
   const remember = (key, value) => {
     try { localStorage.setItem("mimi-" + key, value); } catch { /* Storage is optional. */ }
   };
+  const assetVersion = "20261223c";
   const canonical = one('link[rel="canonical"]');
   const base = canonical.href;
   const description = one('meta[name="description"]');
@@ -34,7 +35,7 @@
   };
   function setShot(img, scene) {
     img.dataset.shot = scene;
-    const url = "/assets/demo/" + [scene, root.dataset.lang, root.dataset.theme].join("-") + ".webp";
+    const url = "/assets/demo/" + [scene, root.dataset.lang, root.dataset.theme].join("-") + ".webp?v=" + assetVersion;
     if (img.getAttribute("src") !== url) {
       const changing = img.hasAttribute("src");
       img.src = url;
