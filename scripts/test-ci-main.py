@@ -49,17 +49,21 @@ class MainChecks(unittest.TestCase):
             f"commits/{HEAD}/statuses?per_page=100": self.statuses,
         }
 
-    def plan(self, parents=(BASE, HEAD), api=None, affected=None):
+    def plan_state(self, parents=(BASE, HEAD), api=None, affected=None, tailcat_integration=True):
         checkout = " ".join([MERGE, TREE, *parents]).encode()
         affected = self.all if affected is None else affected
         paths = "".join(f"{key}={str(key in affected).lower()}\n" for key in self.all - {"protocol"})
         paths += "ios_full=" + str("ios_full" in affected).lower() + "\n"
+        paths += "tailcat_integration=" + str(tailcat_integration).lower() + "\n"
         with patch.dict(scope, api=api or self.api_data.__getitem__), \
                 patch.object(proof, "git", return_value=checkout), \
                 patch.object(proof, "changes_policy", return_value=False), \
                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
                 patch.object(subprocess, "check_output", return_value=paths):
-            return ci["plan"](self.event, MERGE)[:2]
+            return ci["plan"](self.event, MERGE)
+
+    def plan(self, parents=(BASE, HEAD), api=None, affected=None, tailcat_integration=True):
+        return self.plan_state(parents, api, affected, tailcat_integration)[:2]
 
     def test_transient_query_and_empty_result(self):
         path = f"commits/{MERGE}/pulls"
@@ -145,6 +149,46 @@ class MainChecks(unittest.TestCase):
                             self.jobs[f"{prefix} / {name}"], conclusion=result):
                         self.assertEqual(self.plan(), (self.all, self.all - {key}))
 
+    def test_tailcat_integration_scope_must_match_expected_skip(self):
+        tailcat = self.jobs["iOS / Tailcat integration (Linux)"]
+        tailcat["conclusion"] = "skipped"
+        self.assertEqual(self.plan(tailcat_integration=True), (self.all, self.all - {"ios"}))
+        self.assertEqual(self.plan(tailcat_integration=False), (self.all, self.all))
+        tailcat["conclusion"] = "success"
+        self.assertEqual(self.plan(tailcat_integration=True), (self.all, self.all))
+        self.assertEqual(self.plan(tailcat_integration=False), (self.all, self.all - {"ios"}))
+        for result in ("failure", "cancelled", "timed_out", None):
+            tailcat["conclusion"] = result
+            self.assertEqual(self.plan(tailcat_integration=True), (self.all, self.all - {"ios"}))
+            self.assertEqual(self.plan(tailcat_integration=False), (self.all, self.all - {"ios"}))
+        tailcat["conclusion"] = "success"
+        self.assertIs(self.plan_state(tailcat_integration=False)[3], False)
+        self.assertIs(self.plan_state(tailcat_integration=True)[3], True)
+
+    def test_projected_reuse_cannot_mask_tailcat_integration(self):
+        full = []
+        for name in ("apple-route / verify", "apple-verdict", "Full MimiRemoteTests"):
+            job = dict(self.jobs["PR Gate"], name=f"iOS Full Tests / {name}")
+            full.append(job)
+            self.api_data["actions/runs/45/jobs?filter=latest&per_page=100"]["jobs"].append(job)
+            self.api_data["actions/runs/45/jobs?filter=latest&per_page=100"]["total_count"] += 1
+        self.run_info["referenced_workflows"].append(dict(
+            ref="refs/pull/4/merge", sha=TESTED,
+            path=f"{proof.REPO}/.github/workflows/ios-full-tests.yml@{TESTED}"))
+        for job in ci["APPLE_TESTS"]["ios"]:
+            self.jobs[f"iOS / {job}"]["conclusion"] = "skipped"
+        full[-1]["conclusion"] = "skipped"
+        for lane in ("ios_ui", "full"):
+            self.statuses.append(dict(context=proof.context(lane), creator=REPO["owner"],
+                                      created_at=self.now, state="success",
+                                      description=proof.description(BASE, HEAD, TREE, lane)))
+        self.jobs["iOS / Tailcat integration (Linux)"]["conclusion"] = "skipped"
+        self.assertNotIn("ios", self.plan(affected={"ios", "ios_full"}, tailcat_integration=True)[1])
+        self.assertIn("ios", self.plan(affected={"ios", "ios_full"}, tailcat_integration=False)[1])
+        self.jobs["iOS / Tailcat integration (Linux)"]["conclusion"] = "success"
+        self.assertIn("ios", self.plan(affected={"ios", "ios_full"}, tailcat_integration=True)[1])
+        self.assertNotIn("ios", self.plan(affected={"ios", "ios_full"}, tailcat_integration=False)[1])
+
     def test_studio_records_must_still_be_valid(self):
         for job in ci["APPLE_TESTS"]["ios"]:
             self.jobs[f"iOS / {job}"]["conclusion"] = "skipped"
@@ -202,7 +246,7 @@ class Scope(unittest.TestCase):
             commit(data.replace(filters, ""))
             self.assertEqual(selected(), {"go", "darwin_go"})
             commit(data.replace(filters, "").replace("macos-26", "macos-latest"))
-            self.assertEqual(selected(), {"ios", "go", "darwin_go"})
+            self.assertEqual(selected(), {"ios", "go", "darwin_go", "tailcat_integration"})
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
 # 在专用 Mac 上预先执行 Apple 和 Go 测试
 
 仓库所有者在可信的开发机上主动发起一次验证。适用范围是已审阅的同仓库
-`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更，以及受影响 lane 自身的
-`.github/` 工作流/action、全局门禁或未知 `.github/` 路径变更走 GitHub 托管；未受影响的其余 lane 仍可在 Studio 预验证。
+`codex/` 分支，目标为 `main`。外部贡献、未知来源、启动脚本变更、`apple-route.yml`
+路由信任入口、共享 Action 或未知 `.github/` 路径变更走 GitHub 托管；已知 workflow
+仅在 Studio 实际替代的 job 定义与基线一致时才可复用 Studio 证明（编排或非 Studio
+job 改动仍由 GitHub Ubuntu 侧执行校验），一旦改动涉及这些 job 的步骤、环境或矩阵，
+对应 lane 仍走托管。
 不在个人电脑上注册可被公开 PR 触发的 runner。
 
 ## 机器准备
@@ -38,9 +41,21 @@ limactl shell --workdir=/tmp mimi-go
 在虚拟机内安装 `build-essential`、Git、Ruby、Python 3 和 Go。将 [Go 官方下载](https://go.dev/dl/)的 `go1.25.0.linux-arm64.tar.gz` 校验 SHA-256 后解包至 `/opt/mimi-go`，确认 `/opt/mimi-go/bin/go version` 与根模块一致。升级时同步核对执行脚本和校验摘要。控制器会启动已停止的同名实例。没有可用实例或版本不匹配时走托管验证。
 
 - 有效的 `Studio Go / linux` 记录覆盖 Linux arm64 测试、Linux amd64 服务端与托盘、Linux arm64 托盘和 Windows amd64 两个二进制的交叉编译。托管回退在 Ubuntu x64 运行。交叉编译不执行目标二进制。
-- PR Gate 在 GitHub 上运行 Windows 原生 vet、测试与安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。Tailcat 的完整模块集成测试仍在 Linux 运行。
+- PR Gate 在 GitHub 上运行 Windows 目标依赖图选包后的原生 vet、测试与始终执行的安装策略检查，以及打包、原生协议和 GoReleaser 配置检查。`go.mod`/`go.sum`、相关工作流或影响不明路径保留 Windows 全量测试；纯 iOS、非 Windows 平台 Go 文件和纯图标/资源改动跳过 `go test`，但打包策略检查不能跳过。Tailcat 的完整模块集成测试由 `tailcat_integration` 范围控制仍在 Linux 运行，纯 iOS 改动跳过。
 - `tailcat=true` 时，Studio 在 macOS 验证原生文件权限并构建桌面程序，发布 `Studio Apple / tailcat`。GitHub 继续验证 Linux 和 Windows 的原生权限、构建及 Linux 本地配对。没有可信的 Mac 结果时矩阵补跑 macOS。
 - 文件行数由所有 PR 和主线推送必经的公开仓库检查覆盖。仅修改行数规则不会启动 Go 和 iOS 全套构建。
+
+## 一次安装，覆盖同一克隆的新旧工作树
+
+在已同步且干净的可信 `main` 运行 `python3 -I -B scripts/ci-apple-hook.py --install`。
+仓库公共 `pre-push` 先把原始参数和输入交给原 hook，再检查 `origin` 上每个 `codex/*` 分支更新。
+缺少适用证明时拒绝推送，按提示从主题工作树调用主线版提交器。它不会自动执行未经审阅的候选代码。
+不需要 Studio 的变更、删除分支和推送标签不受此检查限制。移动主线目录后重新安装。
+`--uninstall` 恢复原 hook。自定义 `core.hooksPath` 或符号链接需要单独核实，安装器不会覆盖。
+
+这是防误操作措施。另一份克隆需另装；网页操作不经过本机。明确需要托管时，
+`MIMI_ALLOW_HOSTED_PUSH=1 git push origin HEAD` 仅跳过 Studio 检查，`--no-verify` 会跳过所有 pre-push 检查。
+GitHub 仍只认完整有效的成功状态，否则运行托管任务。没有新增常驻服务或等待本机上线的必需检查。
 
 ## 开 PR 前
 
@@ -54,13 +69,16 @@ python3 -I -B scripts/ci-apple-submit.py
 
 1. 脚本拉取 `origin/main`，与 GitHub 仓库的主线提交核对，只快进本地 `main`。本地主线领先或分叉时停止。
 2. 脚本先预合并并判断验证范围。需要 Studio 且主题分支尚未包含最新主线时，自动生成普通双亲合并提交，保留已有提交历史。工作树有未提交改动或预合并冲突时停止，先手动处理、复核改动再运行。仅需托管的分支不会因此多出合并提交。
-3. 核对实际合并的父提交和文件树后，以新 SHA 重新计算范围并检查已有证明。已有 PR 先推临时 `codex/studio-pre-<sha>` 分支，验证完成后清理临时分支并快进原分支。新 PR 先推主题分支，证明发布后再开 PR。
-4. 如果验证期间远端主线或本地主题提交变化，脚本会在更新原 PR 前停止。重新核对后再次提交，不能将旧证明用于新基线。
+3. 核对合并双亲与文件树后，以新 SHA 重新计算范围并检查已有证明。需要补证时先在已审阅的主题工作树检查源码行数，涉及 iOS 时同时检查本地化。失败就停止，不推送、不占 Studio。
+4. 已有 PR 先推带随机后缀的临时 `codex/studio-pre-*` 分支。出证后仅清理本地有归属记录、尖端仍为预期 SHA 的临时分支，再快进原分支。新 PR 先推主题分支，证明发布后再开 PR。
+5. 如果验证期间远端主线或本地主题提交变化，脚本会在更新原 PR 前停止。重新核对后再次提交，不能将旧证明用于新基线。
 
 `--dry-run` 不更新本地或远端分支。遇到需要同步的分支时，预览只报告下一步，不预测新提交的证明。
 从其他工作树调用时用 `--branch` 指定主题分支，自动合并需要该分支已检出。`--head` 可锁定同步前已审阅的分支尖端。
 如指定 `--main-dir`，请使用同一仓库的主线工作树根目录，确保控制器能读取尚未推送的新合并提交。
-默认会尝试将已抢跑的托管任务切回 Studio，`--no-rescue` 可关闭该行为。`--rescue-only` 只处理指定提交的在途运行，不同步分支。
+默认会尝试将已抢跑的托管任务切回 Studio，`--no-rescue` 可关闭该行为。
+`--fallback-hosted` 只在首次提交前，本机 Tailscale 正常且确认同一所有者的目标 Mac 离线时允许托管。
+SSH 失败、忙碌、任务结果未知、工具链不匹配或测试失败都不能据此自动回退。
 
 如需手动分步执行，先将最新主线同步到主题分支并审阅结果，按上面的新旧 PR 规则推送待验证分支，再在可信主线目录运行下列命令。
 `BUILD_MAC` 是本地 SSH 别名，`TOPIC` 是已推送的分支，`REVIEWED_HEAD` 是已核实的完整提交 SHA。
@@ -71,13 +89,36 @@ python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPI
 python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --branch "$TOPIC" --head "$REVIEWED_HEAD" --publish
 ```
 
-第一条只在专用副本准备合并并核对范围。第二条实际运行并在全部通过后逐项发布
+第一条在可信主线计算范围并核对远端引用，不占 Studio 的锁。一键提交器直接执行第二条，全部通过后逐项发布
 `Studio Apple / <任务>` 或 `Studio Go / linux` 提交状态。省略两个可选开关时只测试，不写 GitHub。
-执行端只通过匿名 HTTPS 拉取固定仓库，核对两端计算的合并树，串行复用缓存和模拟器。
-控制端只接受当前 SSH 调用的结果，复核阶段、测试计数、工具链、提交、两条远端分支和仓库所有者。
-失败时检查专用副本旁 `results` 下的私有汇总与测试结果包，不上传原始日志。
-若写入中断，先核对目标提交已有状态。已有匹配的有效成功记录时会拒绝重新发布，
-避免复测中断后沿用旧结果。纯计时试跑不会更新或撤销已发状态。
+执行端只通过匿名 HTTPS 拉取固定仓库，核对两端计算的合并树。PR 先检查本地化，再按顺序跑预检、核心与 UI。
+Darwin Go 和 Linux VM 可与这条链并发。任何阶段失败都停止启动后续任务，并等待已启动的进程退出。
+控制端显示阶段、错误类型和退出码；详细结果留在执行端 `results`，不传原始日志。
+
+## 断线后接管原任务
+
+短 SSH 只负责提交、查状态、取结果和请求取消。Studio 独立进程在 `checkout.lock` 前按 PR 入队时间等候，
+持锁后才切换副本，再等 `trial.lock`。显示的名次只统计 PR；定时任务仍按原有共享锁互斥，不占 PR 序号。
+以下命令在可信主线运行。主线已推进时，查询和取消可追加 `--base` 指定原基线的完整 SHA。
+
+```bash
+BUILD_MAC="$(git config --local --get mimi.studioHost)"
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --health
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --head "$REVIEWED_HEAD" --status
+python3 -I -B scripts/ci-apple-controller.py --host "$BUILD_MAC" --head "$REVIEWED_HEAD" --cancel
+```
+
+`--health` 显示持锁方、Xcode、SDK、模拟器和虚拟机检查结果。`--cancel` 仅在确需停止时运行，
+请求发出不代表锁已释放。中断本地等待不会取消远端任务。恢复连接后，在同一克隆的主题工作树重新运行提交器。
+公共 Git 目录的 `mimi-studio` 和 Studio 私有 `jobs` 目录按完整基线、主题提交、合并树及随机值关联同一轮验证。
+七天内可继续等待或认领结果。不要复制私有记录、手删锁或按名称批量删除临时分支。结果未知时保留临时分支供远端拉取。
+
+控制器复核全部适用阶段、测试计数、工具链、提交、远端引用及所有者。发布中断后，仅凭同一份完整报告补发缺失项。
+若报告已变化、证据被撤销或没有对应本地记录，请复核状态并提交新版本。任一阶段失败都不能单独发布其他阶段。
+
+`--rescue-only` 不同步分支。救援先核对本次 PR、基线、提交、完整证明及可替代的托管任务。
+只有同一轮尝试达到 `completed` 且结论为 `cancelled`，才复核后重跑。等满 120 秒仍未结束时保留本地记录，
+核实 GitHub 状态后重新运行 `python3 -I -B scripts/ci-apple-submit.py --rescue-only`。不会仅因 Windows、Linux 集成或 Go 打包仍在运行就取消整轮。
 
 确认状态已发布再开 PR。GitHub 在每个 Apple 任务启动前读取一次记录。
 已打开的 PR 推送新提交会立即触发 GitHub，迟到的记录不会取消在途任务。
@@ -109,7 +150,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 只有任务未分配 Runner、未执行步骤且失败注解明确说明托管机器分配失败，才判为排队超时。单独的容量提示或 `cancelled` 不足以定性。未启动任务的 `started_at` 也可能有值，等待按任务创建至结束或当前时间计算。并行区间不相加。
 
 1. 先查实际改动范围和分流原因。可信且适用的任务按上文在 Studio 预验证，更新已有 PR 时先用独立分支。若改动相互独立，可拆分验证流程变更与产品改动。不得为复用结果隐藏影响校验的变更。
-2. 外部代码、`.github/` 工作流和 action 变更，或仅托管环境具备的检查仍走托管。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
+2. 外部代码、启动脚本变更、`apple-route.yml` / 共享 Action / 未知 `.github/` 路径变更，或修改了 Studio 替代 job 的 workflow 改动及仅托管环境具备的检查仍走托管；其余已知 workflow 编排改动在 Studio 跑通对应 lane 后复用证明。说明具体限制和可并行完成的工作。只有容量恢复、阻塞原因已解决或用户明确要求重试时，才在授权范围内重试受影响任务及必要依赖。保留已通过结果，不循环重跑整轮。
 3. 发布任务先核实上传回执和 Apple 状态，按 [Nightly 恢复步骤](../nightly-release.md#安装和排查)处理。不能因 CI 超时重复上传，也不能让 Studio 与手动接管并行发布。
 
 例如，[一次 PR 检查](https://github.com/gaixianggeng/mimi-remote/actions/runs/50113499406)的两项 iOS 回归同时等了 15 分 02 秒，均未启动。报告时附上运行链接，说明会先核对能否拆分改动并在 Studio 验证，保留托管必需检查。
@@ -119,9 +160,10 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 普通双亲合并后，`Main CI` 先按主线实际差异计算范围，再通过 GitHub 公开只读接口核对同仓库所有者的 `codex/` PR。仅使用最新且七天内成功的 `PR Gate`，读取可复用工作流实际使用的临时合并提交，核对原 PR 编号、两个父提交和完整文件树。不会仅凭 PR 标题、分支名或汇总绿灯跳过测试。
 
 - 分别检查 Go（含 Windows 原生测试）、iOS（含 Linux Tailcat）、Mac App、Rust、Windows App、文档和 Codex 协议的任务。Studio 承接的测试还要核对当前成功状态、时间和工具链摘要。Darwin Go、桌面 Tailcat 和条件全量只在 PR Gate 内按需运行。主线复用通过全量覆盖的核心时，必须同时核对全量工作流、UI、预检及其分流凭证。
+- 范围和证据必须匹配：`tailcat_integration=false` 时 `Tailcat integration (Linux)` 按范围跳过可复用，范围为 true 时跳过按漏跑重跑。Studio 证明只覆盖其 Apple/Go Linux 任务，不替代 Linux Tailcat 集成。
 - 查看 `Verify merged PR checks` 日志或摘要。`reused` 表示命中原 PR 的通过记录，`run` 表示需要执行，`out of scope` 表示本次没有相关改动。
 - 基线、文件树或任务不符，证据失效，接口超时或限流时，按实际影响补跑。squash、rebase 或直接推送也不复用 PR 结果。主线完整历史安全扫描始终保留。
-- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。改动 `.github/` 时按 lane 精确判定：修改某条 lane 自身的 workflow / action（例如 `ios-ci.yml`、`ios-full-tests.yml`、`setup-ios-simulator`）只让受影响的 lane 走托管验证配置，其余未受影响的 lane 仍可复用 Studio 证明；修改全局门禁（`pr-gate.yml`、`main-ci.yml`、`apple-route.yml`）或未知 `.github/` 路径时全盘回退托管。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
+- PR 自身修改 CI 校验逻辑时，GitHub 仍只加载 main 上的校验脚本。Studio 由可信控制器和 worker 执行；候选改动了启动脚本 `scripts/ci-apple-trial.py`、`scripts/ci-apple-go.sh` 或 `scripts/ios-device-gui-handoff-macos.sh` 时，worker 拒绝执行，这些改动仍走托管。已知 `.github/workflows/` 改动按 Studio 替代的 job 完整定义（步骤、环境、默认配置、矩阵与路由 job）与基线比较：这些 job 未变化时（例如只调整 `tailcat-integration`、`apple-verdict` 或 workflow 输入输出）可复用 Studio 证明；一旦改动触及这些 job，对应 lane 回退托管。`pr-gate.yml`、`main-ci.yml` 等由 GitHub 实际执行的编排改动继续在 Ubuntu 侧校验；`apple-route.yml` 信任入口、`setup-ios-simulator` 共享 Action 与未知 `.github/` 路径保留托管验证。其余 CI 校验脚本改动可以复用匹配的 Studio 结果。更新 Xcode、模拟器或 Go 策略时同步升级摘要并重新验证。
 
 ## 合并与回退
 
@@ -138,6 +180,10 @@ Studio 发现差异时不发布成功证据，也不在 Studio 上重录。
 需要重录时，仍用托管完整 XCTest 的 `--record-failed-snapshots` 生成失败快照。
 
 ## Studio 每日全量测试
+
+**升级时要同步两个定时脚本。** 每日全量与 [Nightly](../nightly-release.md#安装和排查) 在取得共享锁后写入持锁类型和开始时间。
+两者都会逐字节核对安装副本与主线。合并后需在下一次调度前，从已审阅的新主线分别更新两个已安装的脚本并运行 `--check`，
+否则旧副本会拒绝执行。已加载的 LaunchAgent 不重复 bootstrap，不用 `--run` 验证安装，也不触发上传。
 
 每日全量 XCTest 也可在 Studio 上用与 Nightly 相同的 LaunchAgent 模式于北京时间 03:40 运行（复用 `Developer/mimi-ci/checkout.lock` 与 `trial.lock`，不注册 GitHub Runner、无写入凭据）。相同 SHA 或自上次通过以来未命中 `ios` / `ios_full` 范围时自动跳过，结果保存在 `~/Developer/mimi-daily-full/runs/<SHA>/`。
 

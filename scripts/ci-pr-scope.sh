@@ -113,6 +113,7 @@ if [[ "$run_all" -eq 1 ]]; then
   ios_scope=true
   ios_full_scope=true
   tailcat_scope=true
+  tailcat_integration_scope=true
   rust_scope=true
   macos_scope=true
   windows_scope=true
@@ -139,6 +140,7 @@ else
   ios_scope=false
   ios_full_scope=false
   tailcat_scope=false
+  tailcat_integration_scope=false
   rust_scope=false
   macos_scope=false
   windows_scope=false
@@ -156,7 +158,11 @@ else
 
     # 全量与普通 iOS 共用前置和 UI 检查。先于通用工作流规则，避免漏检或误触发其他栈。
     case "$changed_path" in
-      .github/workflows/ios-full-tests.yml|.github/actions/setup-ios-simulator/*|scripts/ci-ios-cache-keys.sh|\
+      .github/workflows/ios-full-tests.yml|.github/actions/setup-ios-simulator/*|scripts/ci-ios-cache-keys.sh)
+        ios_scope=true
+        ios_full_scope=true
+        tailcat_integration_scope=true
+        continue ;;
       scripts/test-ios-full-suite.sh|scripts/ios-test-inventory.py|config/ios-tests/*|\
       ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/*)
         ios_scope=true
@@ -164,8 +170,12 @@ else
         continue ;;
       .github/workflows/tailcat-desktop.yml|scripts/test-linux-tailcat-package.sh|scripts/testdata/linux-tailcat/*)
         tailcat_scope=true
+        tailcat_integration_scope=true
         continue ;;
-      .goreleaser.yml) tailcat_scope=true ;;
+      .goreleaser.yml)
+        tailcat_scope=true
+        tailcat_integration_scope=true
+        ;;
       scripts/development-cache-path.sh|scripts/development-cache-lock.sh|scripts/test-development-cache.sh|scripts/test-macos-local-cache.sh)
         macos_scope=true ;;
     esac
@@ -176,20 +186,24 @@ else
       .github/workflows/pr-gate.yml|.github/workflows/main-ci.yml|.github/workflows/pr-metadata.yml|\
       .github/workflows/apple-route.yml|.github/workflows/codex-protocol.yml|.github/workflows/public-repo-safety.yml|\
       scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/check-critical-regressions.sh|\
-      scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|\
+      scripts/ci-main.py|scripts/test-ci-main.py|scripts/test-ci-apple-*.py|scripts/ci-apple-hook.py|\
       scripts/ci-apple-controller.py|scripts/ci-apple-proof.py|scripts/ci-apple-publish.py|scripts/ci-apple-trial.py|scripts/ci-apple-worker.py|scripts/ci-apple-submit.py|scripts/ci-apple-daily-full.py)
         continue ;;
       scripts/ci-apple-go.sh|scripts/ci-apple-go-format.sh) go_scope=true; continue ;;
       .github/workflows/go-ci.yml) only_push_filter_changed "$changed_path" || go_scope=true; continue ;;
       .github/workflows/darwin-go.yml) darwin_go_scope=true; continue ;;
-      .github/workflows/ios-ci.yml) only_push_filter_changed "$changed_path" || ios_scope=true; continue ;;
+      .github/workflows/ios-ci.yml) only_push_filter_changed "$changed_path" || { ios_scope=true; tailcat_integration_scope=true; }; continue ;;
       .github/workflows/macos-ci.yml) only_push_filter_changed "$changed_path" || macos_scope=true; continue ;;
       .github/workflows/windows-ci.yml) only_push_filter_changed "$changed_path" || windows_scope=true; continue ;;
       .github/workflows/claude-bridge-ci.yml) only_push_filter_changed "$changed_path" || rust_scope=true; continue ;;
       .github/workflows/docs-ci.yml) only_push_filter_changed "$changed_path" || docs_scope=true; continue ;;
-      .github/workflows/nightly.yml) ios_scope=true; continue ;;
+      .github/workflows/nightly.yml)
+        ios_scope=true
+        tailcat_integration_scope=true
+        continue ;;
       .github/workflows/release.yml)
         tailcat_scope=true
+        tailcat_integration_scope=true
         go_scope=true
         rust_scope=true
         macos_scope=true
@@ -197,6 +211,7 @@ else
         continue ;;
       .github/workflows/*|.github/actions/*|scripts/ci-apple-*.py)
         tailcat_scope=true
+        tailcat_integration_scope=true
         go_scope=true
         darwin_go_scope=true
         ios_scope=true
@@ -248,7 +263,14 @@ else
       experiments/tailcat/*)
         ios_scope=true
         tailcat_scope=true
+        tailcat_integration_scope=true
         continue ;;
+      scripts/build-tailcat-mobile.sh|scripts/test-tailcat-mobile-build.sh|\
+      scripts/ios-tailcat-cache-key.sh|scripts/ios-build-evidence.sh|scripts/ios-dev.sh|\
+      scripts/ios_testflight_ci.sh|scripts/ios_testflight_nightly.py|\
+      scripts/testdata/tailcat-mobile/*|scripts/testdata/tailcat-mobile/**/*)
+        tailcat_integration_scope=true
+        ;;
     esac
 
     case "$changed_path" in
@@ -264,7 +286,7 @@ else
       ios/MimiRemote/*|ios/MimiRemote/**/*|.xcodebuildmcp/*|.xcodebuildmcp/**/*|contracts/mimi-protocol/*|contracts/mimi-protocol/**/*|internal/protocolcontract/*|internal/protocolcontract/**/*|contracts/harness-native/*|contracts/harness-native/**/*|contracts/file-references/*|contracts/file-references/**/*)
         ios_scope=true
         ;;
-      scripts/ios-dev.sh|scripts/build-tailcat-mobile.sh|scripts/ios-device-lease.sh|scripts/ios-build-evidence.sh|scripts/ios-device-gui-handoff-macos.sh|scripts/test-ios-device-management.sh|scripts/test-ios-build-evidence.sh|scripts/test-tailcat-mobile-build.sh|scripts/test-ios-device-gui-handoff-macos.sh|scripts/testdata/ios-device-management/*|scripts/testdata/ios-device-management/**/*|scripts/testdata/tailcat-mobile/*|scripts/testdata/tailcat-mobile/**/*|scripts/ios_testflight_ci.sh|scripts/ios_testflight_local.sh|scripts/ios_asc_*|scripts/test-ios-asc-cli.sh|scripts/distribute_internal_build.rb|scripts/generate-nightly-what-to-test.rb|scripts/git-testflight-push|scripts/test-conversation-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/test-ios-localization-smoke.sh|scripts/test-check-ios-localization.sh|scripts/check-ios-*|scripts/check-app-store-metadata.sh|scripts/deploy-ipad.sh|config/release/ios-asc-cli.env|config/release/ios-testflight.local.env|scripts/test-ios-test-inventory.sh)
+      scripts/ios-dev.sh|scripts/build-tailcat-mobile.sh|scripts/ios-tailcat-cache-key.sh|scripts/ios-device-lease.sh|scripts/ios-build-evidence.sh|scripts/ios-device-gui-handoff-macos.sh|scripts/test-ios-device-management.sh|scripts/test-ios-build-evidence.sh|scripts/test-tailcat-mobile-build.sh|scripts/test-ios-device-gui-handoff-macos.sh|scripts/testdata/ios-device-management/*|scripts/testdata/ios-device-management/**/*|scripts/testdata/tailcat-mobile/*|scripts/testdata/tailcat-mobile/**/*|scripts/ios_testflight_ci.sh|scripts/ios_testflight_local.sh|scripts/ios_testflight_nightly.py|scripts/ios_asc_*|scripts/test-ios-asc-cli.sh|scripts/distribute_internal_build.rb|scripts/generate-nightly-what-to-test.rb|scripts/git-testflight-push|scripts/test-conversation-regressions.sh|scripts/test-conversation-results.py|scripts/check-nightly-release.sh|scripts/test-ios-localization-smoke.sh|scripts/test-check-ios-localization.sh|scripts/check-ios-*|scripts/check-app-store-metadata.sh|scripts/deploy-ipad.sh|config/release/ios-asc-cli.env|config/release/ios-testflight.local.env|scripts/test-ios-test-inventory.sh)
         ios_scope=true
         ;;
     esac
@@ -307,12 +329,13 @@ else
 fi
 
 output="$(
-  printf 'go=%s\ndarwin_go=%s\nios=%s\nios_full=%s\ntailcat=%s\nrust=%s\nmacos=%s\nwindows=%s\ndocs=%s\n' \
+  printf 'go=%s\ndarwin_go=%s\nios=%s\nios_full=%s\ntailcat=%s\ntailcat_integration=%s\nrust=%s\nmacos=%s\nwindows=%s\ndocs=%s\n' \
     "$go_scope" \
     "$darwin_go_scope" \
     "$ios_scope" \
     "$ios_full_scope" \
     "$tailcat_scope" \
+    "$tailcat_integration_scope" \
     "$rust_scope" \
     "$macos_scope" \
     "$windows_scope" \
@@ -334,6 +357,7 @@ if [[ -n "$summary_file" ]]; then
     echo "- iOS: \`$ios_scope\`"
     echo "- iOS Full: $ios_full_scope"
     echo "- Tailcat desktop: $tailcat_scope"
+    echo "- Tailcat integration: $tailcat_integration_scope"
     echo "- Rust bridge: \`$rust_scope\`"
     echo "- Mac App: \`$macos_scope\`"
     echo "- Windows App: \`$windows_scope\`"

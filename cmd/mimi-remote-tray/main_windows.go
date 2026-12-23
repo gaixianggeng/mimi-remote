@@ -21,14 +21,16 @@ const (
 	trayMutexName   = "Local\\MimiRemoteTray-7D413E71-19C5-4F02-8AFC-437E1B8019FD"
 	trayIconID      = 1
 
-	wmDestroy      = 0x0002
-	wmClose        = 0x0010
-	wmCommand      = 0x0111
-	wmNull         = 0x0000
-	wmContextMenu  = 0x007B
-	wmLButtonDblCl = 0x0203
-	wmRButtonUp    = 0x0205
-	wmApp          = 0x8000
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmSettingChange = 0x001A
+	wmCommand       = 0x0111
+	wmNull          = 0x0000
+	wmContextMenu   = 0x007B
+	wmLButtonDblCl  = 0x0203
+	wmRButtonUp     = 0x0205
+	wmApp           = 0x8000
+	wmThemeChanged  = 0x031A
 
 	wmTrayCallback = wmApp + 1
 	wmTrayRefresh  = wmApp + 2
@@ -192,6 +194,9 @@ type trayApplication struct {
 	window                uintptr
 	icon                  uintptr
 	ownsIcon              bool
+	appIcon               uintptr
+	ownsAppIcon           bool
+	lightTaskbar          bool
 	taskbarCreated        uint32
 	controller            *agentController
 	mu                    sync.RWMutex
@@ -345,12 +350,27 @@ func findTrayWindowCallback(window uintptr, _ uintptr) uintptr {
 	return 0
 }
 
-func loadTrayIcon() (uintptr, bool) {
+func loadApplicationIcon() (uintptr, bool) {
 	if executable, err := os.Executable(); err == nil {
 		iconPath := filepath.Join(filepath.Dir(executable), "mimi-remote.ico")
 		if icon := loadIconFromPath(iconPath); icon != 0 {
 			return icon, true
 		}
+	}
+	icon, _, _ := procLoadIconW.Call(0, idiApplication)
+	return icon, false
+}
+
+func loadTrayIcon(lightTaskbar bool) (uintptr, bool) {
+	if executable, err := os.Executable(); err == nil {
+		directory := filepath.Dir(executable)
+		if icon := loadIconFromPath(filepath.Join(directory, windowsTrayIconFileName(lightTaskbar))); icon != 0 {
+			return icon, true
+		}
+	}
+	// Keep the full-color application icon as a partial-upgrade fallback.
+	if icon, owns := loadApplicationIcon(); icon != 0 {
+		return icon, owns
 	}
 	// Keep a system fallback so a damaged or partially upgraded installation
 	// still exposes service controls instead of failing to start the tray.
@@ -380,21 +400,26 @@ func (a *trayApplication) createWindow() error {
 		return fmt.Errorf("获取 Windows 模块句柄失败：%v", err)
 	}
 	className, _ := syscall.UTF16PtrFromString(trayWindowClass)
-	icon, ownsIcon := loadTrayIcon()
+	lightTaskbar := taskbarUsesLightTheme()
+	icon, ownsIcon := loadTrayIcon(lightTaskbar)
+	appIcon, ownsAppIcon := loadApplicationIcon()
 	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+	// The hidden tray window does not display a class icon; the notification
+	// icon is owned separately so it can be replaced when the taskbar theme changes.
 	class := windowClassEx{
 		Size:      uint32(unsafe.Sizeof(windowClassEx{})),
 		WndProc:   syscall.NewCallback(trayWindowProc),
 		Instance:  instance,
-		Icon:      icon,
 		Cursor:    cursor,
 		ClassName: className,
-		IconSmall: icon,
 	}
 	registered, _, registerErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
 	if registered == 0 {
 		if ownsIcon {
 			procDestroyIcon.Call(icon)
+		}
+		if ownsAppIcon {
+			procDestroyIcon.Call(appIcon)
 		}
 		return fmt.Errorf("注册 Windows 托盘窗口失败：%v", registerErr)
 	}
@@ -411,6 +436,9 @@ func (a *trayApplication) createWindow() error {
 		if ownsIcon {
 			procDestroyIcon.Call(icon)
 		}
+		if ownsAppIcon {
+			procDestroyIcon.Call(appIcon)
+		}
 		return fmt.Errorf("创建 Windows 托盘窗口失败：%v", createErr)
 	}
 	taskbarCreatedName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
@@ -418,6 +446,9 @@ func (a *trayApplication) createWindow() error {
 	a.window = window
 	a.icon = icon
 	a.ownsIcon = ownsIcon
+	a.appIcon = appIcon
+	a.ownsAppIcon = ownsAppIcon
+	a.lightTaskbar = lightTaskbar
 	a.taskbarCreated = uint32(taskbarCreated)
 	return nil
 }
@@ -457,6 +488,9 @@ func trayWindowProc(window uintptr, msg uint32, wParam uintptr, lParam uintptr) 
 	case wmClose:
 		procDestroyWindow.Call(window)
 		return 0
+	case wmSettingChange, wmThemeChanged:
+		app.refreshTrayTheme()
+		return 0
 	case wmDestroy:
 		app.destroyControlPanel()
 		app.removeIcon()
@@ -464,6 +498,11 @@ func trayWindowProc(window uintptr, msg uint32, wParam uintptr, lParam uintptr) 
 			procDestroyIcon.Call(app.icon)
 			app.icon = 0
 			app.ownsIcon = false
+		}
+		if app.ownsAppIcon && app.appIcon != 0 {
+			procDestroyIcon.Call(app.appIcon)
+			app.appIcon = 0
+			app.ownsAppIcon = false
 		}
 		procPostQuitMessage.Call(0)
 		return 0
@@ -510,6 +549,24 @@ func (a *trayApplication) addIcon() error {
 func (a *trayApplication) modifyIcon() {
 	data := a.iconData(nifMessage | nifIcon | nifTip)
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&data)))
+}
+
+func (a *trayApplication) refreshTrayTheme() {
+	lightTaskbar := taskbarUsesLightTheme()
+	if lightTaskbar == a.lightTaskbar {
+		return
+	}
+	icon, ownsIcon := loadTrayIcon(lightTaskbar)
+	if icon == 0 {
+		return
+	}
+	oldIcon, oldOwnsIcon := a.icon, a.ownsIcon
+	a.icon, a.ownsIcon = icon, ownsIcon
+	a.lightTaskbar = lightTaskbar
+	a.modifyIcon()
+	if oldOwnsIcon && oldIcon != 0 {
+		procDestroyIcon.Call(oldIcon)
+	}
 }
 
 func (a *trayApplication) removeIcon() {

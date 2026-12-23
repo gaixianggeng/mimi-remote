@@ -382,11 +382,11 @@ func (p *controlPanel) create() error {
 		Size:       uint32(unsafe.Sizeof(windowClassEx{})),
 		WndProc:    syscall.NewCallback(controlPanelWindowProc),
 		Instance:   instance,
-		Icon:       p.app.icon,
+		Icon:       p.app.appIcon,
 		Cursor:     cursor,
 		Background: colorWindow + 1,
 		ClassName:  className,
-		IconSmall:  p.app.icon,
+		IconSmall:  p.app.appIcon,
 	}
 	registered, _, registerErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
 	if registered == 0 && !errors.Is(registerErr, errorAlreadyExists) {
@@ -1498,8 +1498,8 @@ func (p *controlPanel) paint(window uintptr) {
 	defer procPanelEndPaint.Call(window, uintptr(unsafe.Pointer(&paint)))
 	p.eraseBackground(window, dc)
 
-	if p.app.icon != 0 {
-		procPanelDrawIconEx.Call(dc, uintptr(p.scale(24)), uintptr(p.scale(18)), p.app.icon, uintptr(p.scale(34)), uintptr(p.scale(34)), 0, 0, diNormal)
+	if p.app.appIcon != 0 {
+		procPanelDrawIconEx.Call(dc, uintptr(p.scale(24)), uintptr(p.scale(18)), p.app.appIcon, uintptr(p.scale(34)), uintptr(p.scale(34)), 0, 0, diNormal)
 	}
 	if p.relayEditing {
 		drawPanelRoundedRect(dc, p.scaledRect(16, 76, 568, 359), p.scale32(16), rgbColor(255, 255, 255), rgbColor(229, 229, 234))

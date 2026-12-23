@@ -180,7 +180,7 @@ assert_scope go_with_size true false false false false scripts/check-source-size
 assert_scope studio_format true false false false false scripts/ci-apple-go-format.sh
 assert_scope studio_linux_control true false false false false scripts/ci-apple-go.sh
 assert_scope apple_control false false false false false scripts/ci-apple-proof.py
-assert_scope apple_submit false false false false false scripts/ci-apple-submit.py scripts/ci-apple-daily-full.py
+assert_scope apple_submit false false false false false scripts/ci-apple-submit.py scripts/ci-apple-daily-full.py scripts/ci-apple-hook.py
 assert_scope apple_tests false false false false false scripts/test-ci-apple-trial.py
 assert_scope workflow false false false false false .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh
 assert_scope main_control false false false false false .github/workflows/main-ci.yml scripts/ci-main.py
@@ -194,6 +194,47 @@ assert_scope unknown_workflow true true true true true .github/workflows/new.yml
 assert_scope shared_action true true true true true .github/actions/example/action.yml
 assert_scope mixed_control true true false false false scripts/check-pr-gate.sh internal/httpapi/router.go ios/MimiRemote/project.yml
 assert_scope docs_push false false false false true README.md README.zh-CN.md docs/example.md
+assert_scope release_workflow true false true true false .github/workflows/release.yml
+assert_scope go_workflow_only true false false false false .github/workflows/go-ci.yml
+assert_scope ios_workflow_only false true false false false .github/workflows/ios-ci.yml
+
+assert_tailcat_integration() {
+  local expected="$1"
+  shift
+  local paths="$test_root/tailcat-integration.paths"
+  printf '%s\0' "$@" > "$paths"
+  local result
+  result="$(bash ./scripts/ci-pr-scope.sh --paths-file "$paths")"
+  printf '%s\n' "$result" | grep -Fqx "tailcat_integration=$expected" \
+    || fail "Tailcat integration scope 分类错误：$*（$result）。"
+}
+assert_tailcat_integration false ios/MimiRemote/Sources/App/MimiRemoteApp.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/FooTests.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/A/test.png
+assert_tailcat_integration false README.md docs/support.md
+assert_tailcat_integration false internal/httpapi/router.go
+assert_tailcat_integration false contracts/mimi-protocol/fixtures/version-current.json
+assert_tailcat_integration true experiments/tailcat/mobile/tailcatmobile/tailcatmobile.go
+assert_tailcat_integration true scripts/build-tailcat-mobile.sh
+assert_tailcat_integration true scripts/test-tailcat-mobile-build.sh
+assert_tailcat_integration true scripts/ios-tailcat-cache-key.sh
+assert_tailcat_integration true scripts/ci-ios-cache-keys.sh
+assert_tailcat_integration true scripts/ios-build-evidence.sh
+assert_tailcat_integration true scripts/ios-dev.sh
+assert_tailcat_integration true scripts/ios_testflight_ci.sh
+assert_tailcat_integration true scripts/ios_testflight_nightly.py
+assert_tailcat_integration true scripts/testdata/tailcat-mobile/fake-go.sh
+assert_tailcat_integration true .github/actions/setup-ios-simulator/action.yml
+assert_tailcat_integration true .github/workflows/ios-ci.yml
+assert_tailcat_integration true .github/workflows/ios-full-tests.yml
+assert_tailcat_integration true .github/workflows/tailcat-desktop.yml
+assert_tailcat_integration true .github/workflows/release.yml
+assert_tailcat_integration true .github/workflows/nightly.yml
+assert_tailcat_integration true .github/workflows/new.yml
+assert_tailcat_integration true .goreleaser.yml
+assert_tailcat_integration true scripts/test-linux-tailcat-package.sh
+assert_tailcat_integration true scripts/testdata/linux-tailcat/packaged_test.go.in
+assert_tailcat_integration true ios/MimiRemote/Sources/App/MimiRemoteApp.swift scripts/build-tailcat-mobile.sh
 for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
   file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
   mux_carrier_fixture host_cli_contract host_cli_contract_ndjson phase0_accepted_fixture \
@@ -239,7 +280,21 @@ set -euo pipefail
 case "$*" in
   'list -m') echo example.invalid/mimi ;;
   'list -f '*)
-    cat <<'EOF'
+    if [[ "${GOOS:-}" == windows ]]; then
+      cat <<'EOF'
+example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|example.invalid/mimi/internal/config
+example.invalid/mimi/cmd/mimi-remote-tray||
+example.invalid/mimi/internal/appserver||
+example.invalid/mimi/internal/config||
+example.invalid/mimi/internal/doctor||
+example.invalid/mimi/internal/harnessclient||
+example.invalid/mimi/internal/httpapi||
+example.invalid/mimi/internal/tailscaleinfo||
+example.invalid/mimi/internal/windowslan||
+example.invalid/mimi/internal/winjob||
+EOF
+    else
+      cat <<'EOF'
 example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|
 example.invalid/mimi/cmd/mimi-remote-tray||
 example.invalid/mimi/internal/appserver||
@@ -248,6 +303,7 @@ example.invalid/mimi/internal/harnessclient||
 example.invalid/mimi/internal/httpapi||
 example.invalid/mimi/internal/tailscaleinfo||
 EOF
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -306,6 +362,81 @@ for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh \
   scripts/ci-apple-proof.py scripts/test-ci-apple-trial.py; do
   assert_darwin_plan "${all_darwin_packages[*]}" "$gate_path"
 done
+
+assert_windows_plan() {
+  local expected="$1"
+  shift
+  if [[ "$expected" == full ]]; then
+    expected='go test ./... -count=1'
+  elif [[ -n "$expected" ]]; then
+    expected="go test -count=1 $expected"
+  else
+    expected='No affected packages build on Windows.'
+  fi
+  local result
+  result="$(printf '%s\0' "$@" | PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan)"
+  [[ "$result" == "$expected" ]] || fail "Windows Go 选包错误：$*（$result）。"
+}
+
+assert_windows_plan 'example.invalid/mimi/internal/appserver' \
+  internal/appserver/testdata/protocol_samples.jsonl
+assert_windows_plan 'example.invalid/mimi/internal/appserver example.invalid/mimi/internal/doctor' \
+  internal/appserver/testdata/protocol_samples.jsonl internal/doctor/file_access_test.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/httpapi' \
+  cmd/agentd/preflight.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/appserver example.invalid/mimi/internal/httpapi' \
+  internal/appserver/front_door_windows.go
+assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray' \
+  cmd/mimi-remote-tray/tailcat_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/windowslan' \
+  internal/windowslan/peer_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/winjob' \
+  internal/winjob/job_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/runtime_status_preflight_contract_test.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/testdata/faketailcat/main.go
+assert_windows_plan '' internal/httpapi/testdata/codex-protocol/README.md
+for path in \
+  cmd/mimi-remote-tray/terminal_render_linux.go \
+  cmd/mimi-remote-tray/locale_linux_test.go \
+  internal/appserver/front_door_darwin.go \
+  cmd/agentd/codex_front_darwin_test.go \
+  cmd/agentd/serve_signals_unix.go \
+  packaging/windows/mimi-remote.ico \
+  scripts/generate-app-icons.sh \
+  ios/MimiRemote/Sources/App/MimiRemoteApp.swift \
+  docs/support.md \
+  windows/src/MimiRemote.AgentHost/Program.cs; do
+  assert_windows_plan '' "$path"
+done
+for fixture_path in \
+  contracts/file-references/detector-cases.json \
+  contracts/mimi-protocol/fixtures/version-current.json \
+  contracts/mimi-protocol/fixtures/client-matrix.json \
+  contracts/mimi-protocol/fixtures/critical-journey.json \
+  contracts/mimi-protocol/fixtures/file-upload-preview.json \
+  scripts/testdata/all-runtimes-phase0/accepted/codex-recency-at-null.json \
+  scripts/testdata/all-runtimes-phase0/malformed/missing-next-cursor-key.json; do
+  assert_windows_plan 'example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi' \
+  contracts/harness-native/fixtures/stream/mux-carrier.json
+for fixture_path in contracts/host-cli/relay-cases.json \
+  contracts/host-cli/preflight-progress-slow-assistant.ndjson; do
+  assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/tailscaleinfo' scripts/history-sync-regression.sh
+for full_path in go.mod go.sum .github/workflows/go-ci.yml \
+  .github/actions/setup-ios-simulator/action.yml scripts/ci-pr-scope.sh \
+  scripts/check-pr-gate.sh scripts/test-darwin-go.py scripts/test-windows-go.py \
+  scripts/ci-apple-trial.py scripts/unknown-helper.sh assets/example.bin; do
+  assert_windows_plan full "$full_path"
+done
+assert_windows_plan full go.mod internal/httpapi/router_test.go
+all_windows_plan="$(PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan --all)"
+[[ "$all_windows_plan" == 'go test ./... -count=1' ]] \
+  || fail "Windows Go --all 必须回退全量（$all_windows_plan）。"
 
 ruby <<'RUBY'
 require "open3"
@@ -628,7 +759,8 @@ scope_checkout = Array(scope_job["steps"]).find { |step| step["name"] == "Checko
 unless scope_checkout&.dig("with", "fetch-depth") == 0
   check_fail("Change scope 必须保留 fetch-depth: 0。")
 end
-expected_scope_outputs = %w[go darwin_go ios ios_full tailcat rust macos windows docs]
+expected_scope_outputs = %w[go darwin_go ios ios_full tailcat tailcat_integration rust macos windows docs]
+expected_scope_jobs = expected_scope_outputs - %w[tailcat_integration]
 unless scope_job.fetch("outputs").keys.sort == expected_scope_outputs.sort
   check_fail("Change scope 输出集合不完整。")
 end
@@ -794,7 +926,7 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
     end
   end
 
-  expected_scope_outputs.each do |scope|
+  expected_scope_jobs.each do |scope|
     job_id = scope.tr("_", "-")
     unless jobs.dig(job_id, "if") == "needs.scope.outputs.#{scope} == 'true'" &&
            gate_env["#{scope.upcase}_REQUIRED"] == "${{ needs.scope.outputs.#{scope} }}" &&
@@ -920,18 +1052,37 @@ required_windows_commands = [
   "go mod tidy",
   "git diff --exit-code -- go.mod go.sum",
   "go vet ./...",
-  "go test ./... -count=1",
   /\Ago build [^\n;&|]+ \.\/cmd\/agentd\z/,
   /\Ago build [^\n;&|]+ \.\/cmd\/mimi-remote-tray\z/,
 ]
 required_windows_commands.each do |command|
   step = windows_go_steps.find { |entry| command === entry["run"].to_s.strip }
   check_fail("Windows Go CI 缺少独立步骤 #{command}。") unless step
-  native = ["go vet ./...", "go test ./... -count=1"].include?(command)
+  native = command == "go vet ./..."
   assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}", allow_if: native ? nil : hosted_go)
 end
+windows_test = windows_go_steps.find { |entry| entry["name"] == "Test" }
+unless windows_test && windows_test["shell"] == "bash" &&
+       windows_test["run"].is_a?(String) &&
+       windows_test["run"].include?("scripts/test-windows-go.py") &&
+       windows_test["run"].include?("git diff --name-only -z --no-renames") &&
+       windows_test["run"].include?("--all") &&
+       windows_test["run"].include?("pull_request|push")
+  check_fail("Windows Go CI 的 Test 必须按变更路径选择 Windows 包并保留全量回退。")
+end
+assert_no_if_or_continue_on_error(windows_test, "Windows Go CI Test")
+windows_policy = windows_go_steps.find { |entry| entry["name"] == "Check Windows packaging policy" }
+unless windows_policy && windows_policy["run"].to_s.strip == "./scripts/test-windows-install.ps1"
+  check_fail("Windows Go CI 必须始终运行打包策略检查。")
+end
+assert_no_if_or_continue_on_error(windows_policy, "Windows Go CI Check Windows packaging policy")
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
+ios_triggers = triggers(ios_workflow, ".github/workflows/ios-ci.yml")
+tailcat_input = ios_triggers.dig("workflow_call", "inputs", "tailcat_integration")
+unless tailcat_input.is_a?(Hash) && tailcat_input["type"] == "string" && tailcat_input["default"] == "true"
+  check_fail("iOS CI 必须声明 fail-closed 的 tailcat_integration 输入。")
+end
 full_path = ".github/workflows/ios-full-tests.yml"
 full = load_workflow(full_path)
 full_events = triggers(full, full_path)
@@ -940,6 +1091,7 @@ full_steps = full_job.fetch("steps")
 suite = full_steps.find { |step| step["id"] == "suite" }
 projection = full_steps.find { |step| step["name"] == "Require first-pass PR core results" }
 unless jobs.dig("ios", "with", "core_in_full") == "${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}" &&
+       jobs.dig("ios", "with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}" &&
        full_job["if"] == "needs.apple-route.outputs.route == 'hosted'" && !full_job["continue-on-error"] && suite && !suite["if"] && !suite["continue-on-error"] &&
        suite["run"].include?("--record-failed-snapshots") && projection &&
        full_steps.index(projection) > full_steps.index(suite) && projection["if"] == "github.event_name == 'pull_request'" &&
@@ -990,6 +1142,10 @@ unless main_scope["permissions"] == {"contents" => "read", "actions" => "read", 
        main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
        main_scope.dig("steps", 1) == {"id" => "scope", "env" => {"GH_TOKEN" => "${{ github.token }}"}, "run" => "python3 -I -B scripts/ci-main.py"}
   check_fail("Main CI 必须核对合并双亲、树和 PR 结果。")
+end
+unless main_scope.dig("outputs", "tailcat_integration") == "${{ steps.scope.outputs.tailcat_integration }}" &&
+       main.fetch("jobs").fetch("ios").dig("with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}"
+  check_fail("Main CI 必须把 Tailcat 集成范围传给 iOS 工作流。")
 end
 expected_calls.each do |job_id, workflow_path|
   called = triggers(load_workflow(workflow_path), workflow_path)

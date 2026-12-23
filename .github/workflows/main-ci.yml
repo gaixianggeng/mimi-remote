@@ -21,6 +21,7 @@ jobs:
       protocol: ${{ steps.scope.outputs.protocol }}
       go: ${{ steps.scope.outputs.go }}
       ios: ${{ steps.scope.outputs.ios }}
+      tailcat_integration: ${{ steps.scope.outputs.tailcat_integration }}
       macos: ${{ steps.scope.outputs.macos }}
       rust: ${{ steps.scope.outputs.rust }}
       windows: ${{ steps.scope.outputs.windows }}
@@ -57,6 +58,8 @@ jobs:
       statuses: read
       pull-requests: read
     uses: ./.github/workflows/ios-ci.yml
+    with:
+      tailcat_integration: ${{ needs.scope.outputs.tailcat_integration }}
 
   macos:
     needs: scope

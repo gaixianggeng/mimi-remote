@@ -14,16 +14,25 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 M5 = "iPad Pro 13-inch (M5)"
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
 XCODE = "Xcode 27.3\nBuild version 27C47"
 WORKFLOWS = Path(".github/workflows")
+CONCURRENT_STAGES = frozenset({"darwin", "linux"})
 
 
 def read(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
+
+
+def atomic_write_json(path, payload):
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def verify_checkout(merge, base, head):
@@ -66,20 +75,20 @@ def match_full(paths, patterns):
 def ios_jobs(release=True):
     ios = workflow("ios-ci.yml")
     preflight = extract_step(ios, "ios-preflight", "Run iOS preflight checks in parallel")
+    localization = ("localization", 300, extract_step(ios, "ios-preflight", "Check iOS localization"))
+    core = ("core", 2100, extract_step(ios, "conversation-regressions", "Run core regressions"))
+    image = ("image", 1800, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
+        ios, "image-recovery-ui-regressions", "Run image recovery UI regressions"))
     if release:
-        # Studio Nightly has no Linux static job. Keep these checks before signing.
+        # Studio Nightly has no Linux static job and validates the original release order.
         static = [extract_step(ios, "ios-static", name) for name in (
             "Check localization fixtures and App Store metadata",
             "Check source size and test inventory outside PR Gate",
         )]
         preflight = "\n".join([*static, preflight])
-    return [
-        ("preflight", 900, preflight),
-        ("localization", 300, extract_step(ios, "ios-preflight", "Check iOS localization")),
-        ("core", 2100, extract_step(ios, "conversation-regressions", "Run core regressions")),
-        ("image", 1800, "export SCHEME=MimiRemotePhysicalUITests\n" + extract_step(
-            ios, "image-recovery-ui-regressions", "Run image recovery UI regressions")),
-    ]
+        return [("preflight", 900, preflight), localization, core, image]
+    # PR 预验证将 1 秒级的本地化校验前置到首位，最快拦截缺失文案后再进入编译与测试。
+    return [localization, ("preflight", 900, preflight), core, image]
 
 
 def proof_module():
@@ -96,8 +105,6 @@ def plan(base, head, blocked=frozenset()):
     if scope["ios_full"] == "true" and scope["ios"] != "true":
         raise ValueError("Full tests require iOS checks")
     jobs = []
-    if scope["darwin_go"] == "true" and "darwin_go" not in blocked:
-        jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["ios"] == "true":
         # A separate ios_ui proof cannot replace a normal core run.
         ios_lane = "ios_ui" if scope["ios_full"] == "true" else "ios"
@@ -116,6 +123,9 @@ def plan(base, head, blocked=frozenset()):
                      'cd experiments/tailcat\n'
                      'go test -count=1 ./internal/privatefile\n'
                      'CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/sidecar" ./cmd/mimi-tailcat-experiment'))
+    # darwin 与 linux 不共享 Simulator/DerivedData，排在计划末尾并与主串行链并行执行。
+    if scope["darwin_go"] == "true" and "darwin_go" not in blocked:
+        jobs.append(("darwin", 900, f"git diff --name-only -z --no-renames {base}...{head} | python3 scripts/test-darwin-go.py"))
     if scope["go"] == "true" and "linux_go" not in blocked:
         jobs.append(("linux", 900, "bash scripts/ci-apple-go.sh"))
     if not jobs:
@@ -210,56 +220,112 @@ def command_line(name, command):
             *shell[:-1], 'ulimit -Sn 8192\n' + command]
 
 
-def execute(command, timeout, name=None):
-    # The workflow scripts and xcresult packages own the diagnostics. Do not
-    # persist raw subprocess output (it may include names and device IDs).
-    proc = subprocess.Popen(
-        command_line(name, command), stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT, start_new_session=True,
-    )
+def _terminate_group(proc):
+    # Bash may exit before a build subprocess has finished its TERM cleanup.
+    deadline = time.monotonic() + 15
     try:
-        return proc.wait(timeout)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.wait()
+        return
+    while time.monotonic() < deadline:
+        proc.poll()
         try:
-            proc.wait(15)
-        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.05)
+    else:
+        try:
             os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        return 124
+        except (ProcessLookupError, PermissionError):
+            pass
+    proc.wait()
 
 
-def run_stage(job, out):
+def execute(command, timeout, name=None, *, cancelled=None):
+    # Never persist raw command output. The GUI helper's EXIT trap owns launchd teardown.
+    proc = subprocess.Popen(command_line(name, command), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancelled and cancelled()):
+                _terminate_group(proc)
+                return 124 if remaining <= 0 else 130
+            try:
+                return proc.wait(timeout=min(0.25, remaining) if cancelled else remaining)
+            except subprocess.TimeoutExpired:
+                continue
+    except KeyboardInterrupt:
+        _terminate_group(proc)
+        raise
+
+
+def run_stage(job, out, cancelled):
     name, timeout, command = job
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     print(started, name, "start", flush=True)
     before = time.monotonic()
-    code = execute(command, timeout, name)
+    code = execute(command, timeout, name, cancelled=cancelled)
     stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
-    if not code:
+    if code == 0:
         try:
             stage["xctest"] = counts(out, name)
         except (ValueError, KeyError, subprocess.CalledProcessError):
             stage["evidence_error"] = True
+    elif code == 130 and cancelled():
+        stage["cancelled"] = True
     return stage
 
 
-def run_stages(jobs, out, ids):
-    # Linux reads Git objects into a separate VM. Keep simulator and macOS
-    # builds serial, and preserve the original plan order in the evidence.
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        linux = None
-        if jobs[-1][0] == "linux":
+def run_stages(jobs, out, ids, directory=None):
+    stop = threading.Event()
+    lock = threading.Lock()
+    active = set()
+    results = {}
+
+    def cancelled():
+        return stop.is_set() or (directory is not None and (directory / "cancel").exists())
+
+    def progress():
+        if directory:
+            atomic_write_json(directory / "progress.json", {"active": sorted(active), "done": list(results)})
+
+    def run(job):
+        name = job[0]
+        try:
             verify_checkout(*ids)
-            linux = pool.submit(run_stage, jobs[-1], out)
+            with lock:
+                if cancelled():
+                    return
+                active.add(name)
+                progress()
+            stage = run_stage(job, out, cancelled)
+            if stage["exit"] or stage.get("evidence_error"):
+                stop.set()
+            with lock:
+                active.remove(name)
+                results[name] = stage
+                progress()
+        except BaseException:
+            stop.set()
+            raise
+
+    # Reject missing translations before starting either Go build. Simulator work stays serial.
+    if jobs[0][0] == "localization":
+        run(jobs[0])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, job) for job in jobs if job[0] in CONCURRENT_STAGES and not cancelled()]
         for job in jobs:
-            verify_checkout(*ids)
-            if job[0] == "linux":
-                yield linux.result()
-            else:
-                yield run_stage(job, out)
+            if cancelled():
+                break
+            if job[0] not in CONCURRENT_STAGES and job[0] != "localization":
+                run(job)
+        for future in futures:
+            future.result()
+    return [results[name] for name, _, _ in jobs if name in results]
 
 
 def main():
@@ -270,6 +336,7 @@ def main():
     parser.add_argument("--compatibility", action="store_true",
                         help="Benchmark a different Xcode in an independent cache, never for merge checks")
     parser.add_argument("--state", type=Path, help="Private directory outside this checkout")
+    parser.add_argument("--job", type=Path, help="Private detached attempt directory")
     args = parser.parse_args()
     os.umask(0o077)
     # A trial never needs a GitHub write identity or forwarded SSH agent.
@@ -294,7 +361,16 @@ def main():
     results = state / "results"
     results.mkdir(exist_ok=True)
     with (state / "trial.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.job:
+            atomic_write_json(args.job / "progress.json", {"active": ["trial.lock"]})
+        while True:
+            if args.job and (args.job / "cancel").exists():
+                return 130
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(1)
         verify_checkout(*ids)
         out = Path(tempfile.mkdtemp(prefix=args.merge[:8] + ".", dir=results))
         toolchain = configure(out, cache, jobs, args.compatibility)
@@ -305,18 +381,17 @@ def main():
             "required": [name for name, _, _ in jobs], "stages": [],
             "complete": False, "passed": False,
         }
-        for stage in run_stages(jobs, out, ids):
-            report["stages"].append(stage)
-            (out / "summary.json").write_text(json.dumps(report, indent=2))
-            print(json.dumps(stage), flush=True)
-            if stage["exit"] in (75, 124):
-                return stage["exit"]
+        report["stages"] = run_stages(jobs, out, ids, args.job)
         verify_checkout(*ids)
-        report["complete"] = True
-        report["passed"] = not any(s["exit"] or s.get("evidence_error") for s in report["stages"])
-        (out / "summary.json").write_text(json.dumps(report, indent=2))
+        report["complete"] = len(report["stages"]) == len(jobs)
+        report["passed"] = report["complete"] and not any(
+            s["exit"] or s.get("evidence_error") for s in report["stages"])
+        atomic_write_json(out / "summary.json", report)
+        if args.job:
+            atomic_write_json(args.job / "report.json", dict(report, nonce=args.job.name))
         print("APPLE_REPORT=" + json.dumps(report, separators=(",", ":")), flush=True)
-        return 0 if report["passed"] else 1
+        return next((s["exit"] for s in report["stages"] if s["exit"] and not s.get("cancelled")),
+                    0 if report["passed"] else 1)
 
 
 if __name__ == "__main__":
