@@ -152,12 +152,13 @@ func linuxTrayPixmap(s linuxTraySnapshot) []trayPixmap {
 	const size = 32
 	pixels := make([]byte, size*size*4)
 	brand, err := png.Decode(bytes.NewReader(linuxTrayBrandPNG))
+	// The 5:3 loop sits in a centered 26×16 box inside the 32px fallback canvas.
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
 			offset := (y*size + x) * 4
 			// ARGB32, network byte order, as required by StatusNotifierItem.
-			if err == nil && x >= 3 && x < 29 && y >= 7 && y < 25 {
-				_, _, _, alpha := brand.At((x-3)*brand.Bounds().Dx()/26, (y-7)*brand.Bounds().Dy()/18).RGBA()
+			if err == nil && x >= 3 && x < 29 && y >= 8 && y < 24 {
+				_, _, _, alpha := brand.At((x-3)*brand.Bounds().Dx()/26, (y-8)*brand.Bounds().Dy()/16).RGBA()
 				pixels[offset] = byte(alpha >> 8)
 				for c := 1; c < 4; c++ {
 					pixels[offset+c] = 220
