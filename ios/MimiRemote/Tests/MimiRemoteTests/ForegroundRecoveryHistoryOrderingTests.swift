@@ -275,6 +275,34 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertTrue(hasRecoveredAnswer(store, fixture.session.id))
         XCTAssertEqual(client.historyRequestCount, 2, "只有离开前的首屏和通知直读，旧恢复不能取代通知")
         XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false, "通知应当拿到成功的首屏")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "迟到的恢复列表不能断开通知建立的订阅")
+    }
+
+    func testForegroundListRetryKeepsSubscriptionOpenedDuringBackoff() async {
+        let gate = SessionListSleepGate()
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex",
+                                  sessionListSleep: { _ in await gate.wait() })
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        fixture.client.listBehavior = .failing
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("恢复列表失败后进入退避") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        let completed = fixture.client.completedListCount
+        fixture.client.listBehavior = .immediate
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertGreaterThan(fixture.client.completedListCount, completed, "列表仍应完成重试")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "重试不能接管新的会话选择")
     }
 
     func testRecoveryHistoryLandsWhileCodexListIsStillPending() async {

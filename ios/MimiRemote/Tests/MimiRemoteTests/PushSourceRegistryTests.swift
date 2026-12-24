@@ -71,7 +71,10 @@ final class PushSourceRegistryTests: XCTestCase {
                                 createdAt: Date(timeIntervalSince1970: Double(index)), turnID: turn, itemID: "reply",
                                 sendStatus: .confirmed, turnLifecycle: .completed)
         }
-        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session], messagesResult: history)
+        let other = makeSession(id: "thread-2", projectID: session.projectID, title: "另一会话", status: "history",
+                                source: runtime, runtimeProvider: runtime)
+        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session],
+                                            sessionResponses: [other.id: SessionResponse(session: other)], messagesResult: history)
         let messages = ConversationStore()
         let store = SessionStore(appStore: app, conversationStore: messages, logStore: LogStore(),
                                  sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: flow.defaults),
@@ -110,6 +113,14 @@ final class PushSourceRegistryTests: XCTestCase {
         session.updatedAt = Date(timeIntervalSince1970: 30)
         store.sessions = [session]
         XCTAssertTrue(store.isHistorySessionUnread(session), "预览挡住时间线期间的列表刷新也不能代读")
+
+        let reminder = SessionNotificationRoute.current(profileID: app.notificationRoutingProfileID, projectID: other.projectID,
+                                                        sessionID: other.id, runtimeProvider: runtime)
+        let opened = await store.openSessionFromNotification(reminder)
+        XCTAssertEqual(opened, .opened)
+        XCTAssertEqual(store.selectedSessionID, other.id)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "另一条无预览的通知补入索引时，不能代读上一会话")
+
         await showReply("target", text: text, scrolling: true)
         XCTAssertEqual(store.notificationNavigation.reading?.phase, .positioning)
 
@@ -149,6 +160,17 @@ final class PushSourceRegistryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(store.isHistorySessionUnread(session), "接替预览后停在旧回复处，仍未读到末尾")
 
+        list.delegate?.scrollViewWillBeginDragging?(list)
+        await Task.yield()
+        let bottom = list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom
+        list.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+        list.delegate?.scrollViewDidScroll?(list)
+        list.delegate?.scrollViewDidEndDragging?(list, willDecelerate: false)
+        for _ in 0..<100 where store.isHistorySessionUnread(session) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isHistorySessionUnread(session), "在原页面滚到最新一轮也应确认已读")
+        store.markHistorySessionUnread(session.id)
         host.rootView = root.disabled(true)
         await showReply("newer", text: "简短回复", scrolling: false)
         XCTAssertEqual(store.notificationNavigation.reading?.phase, .positioning)

@@ -2720,8 +2720,15 @@ extension SessionStore {
     /// 后续任何用户选择都会推进代次，使旧请求完成时无法再提交导航。
     @discardableResult
     func reserveSelectionIntent() -> SessionSelectionLease {
+        let previous = currentSelectionLease()
         selectionGeneration &+= 1
-        return currentSelectionLease()
+        let intent = currentSelectionLease()
+        // 预留意图尚未离开当前页面。新目标补入索引或解析失败时，原页面的未读保护仍有效。
+        if deferredNotificationRead == previous { deferredNotificationRead = intent }
+        if let id = previous.sessionID, codexSessionSync.manualUnread[id] == previous {
+            codexSessionSync.manualUnread[id] = intent
+        }
+        return intent
     }
 
     @discardableResult

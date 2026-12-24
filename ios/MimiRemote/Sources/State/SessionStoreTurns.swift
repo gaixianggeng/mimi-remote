@@ -1901,8 +1901,10 @@ extension SessionStore {
             }
         }
         // 回前台同样可能赶上 gateway 还没恢复；做几秒的高频重试，避免单次失败后又卡到下次切换。
-        // 正常情况下首次 refreshAll 就成功（errorMessage 为 nil），立即返回，不会有额外开销。
-        await refreshUntilLoaded(maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime)
+        await refreshUntilLoaded(
+            maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime,
+            recoverySelection: foregroundSelectionLease
+        )
         guard !Task.isCancelled, !isAppInBackground else {
             // 并行的恢复历史不继承本任务的取消。撤掉本代 job，迟到响应才不会在后台落地。
             recoveryHistory?.cancel()

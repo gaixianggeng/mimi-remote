@@ -541,26 +541,16 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             layout.isUserScrolling = true
             scrollController?.phaseChanged(.decelerating, epoch: currentEpoch)
         } else {
-            panTrackingActive = false
-            layout.isUserScrolling = false
-            scrollController?.phaseChanged(.idle, epoch: currentEpoch)
-            if let controller = scrollController {
-                syncLayoutInteractionState(with: controller)
-            }
-            flushDeferredRowUpdateIfNeeded()
-            requestEarlierPageIfNeeded(scrollView)
+            finishUserScroll(scrollView)
         }
-    }
-
-    // 只在一次用户拖动结束时触发一次。首屏挂载、程序定位、前插后的布局回调不能连拉整段历史。
-    private func requestEarlierPageIfNeeded(_ scrollView: UIScrollView) {
-        guard !isApplyingProgrammaticBatch,
-              scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 60 else { return }
-        onReachedHistoryStart?()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         guard isDetailActive else { return }
+        finishUserScroll(scrollView)
+    }
+
+    private func finishUserScroll(_ scrollView: UIScrollView) {
         panTrackingActive = false
         layout.isUserScrolling = false
         scrollController?.phaseChanged(.idle, epoch: currentEpoch)
@@ -568,7 +558,15 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             syncLayoutInteractionState(with: controller)
         }
         flushDeferredRowUpdateIfNeeded()
-        requestEarlierPageIfNeeded(scrollView)
+        if scrollController?.isTailVisible == true {
+            // 快速划到底时，最后一次 didScroll 可能早于最新回复的 cell 挂载。
+            scrollView.layoutIfNeeded()
+            reportGeometryAndTailVisibility()
+        }
+        // 只在一次用户拖动结束时触发一次。首屏挂载、程序定位、前插后的布局回调不能连拉整段历史。
+        guard !isApplyingProgrammaticBatch,
+              scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 60 else { return }
+        onReachedHistoryStart?()
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
