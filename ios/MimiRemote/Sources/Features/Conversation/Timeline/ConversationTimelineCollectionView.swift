@@ -113,6 +113,7 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
     let accessibilityReduceMotion: Bool
     let isDetailActive: Bool
     let scrollController: ConversationTimelineScrollController
+    let onReachedHistoryStart: () -> Void
     let onTopEdgeSampleChanged: (ConversationTimelineTopEdgeSample) -> Void
 
     func makeUIViewController(context: Context) -> ConversationTimelineCollectionViewController {
@@ -136,6 +137,7 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
             accessibilityReduceMotion: accessibilityReduceMotion,
             isDetailActive: isDetailActive,
             scrollController: scrollController,
+            onReachedHistoryStart: onReachedHistoryStart,
             onTopEdgeSampleChanged: onTopEdgeSampleChanged
         )
     }
@@ -189,6 +191,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var reducesMotion = false
     private var deepensTopScrollEdge = false
     private var lastTopEdgeSample = ConversationTimelineTopEdgeSample()
+    private var onReachedHistoryStart: (() -> Void)?
     private var onTopEdgeSampleChanged: ((ConversationTimelineTopEdgeSample) -> Void)?
     private var isApplyingProgrammaticBatch = false
     private var panTrackingActive = false
@@ -273,12 +276,14 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         accessibilityReduceMotion: Bool,
         isDetailActive: Bool,
         scrollController: ConversationTimelineScrollController,
+        onReachedHistoryStart: @escaping () -> Void = {},
         onTopEdgeSampleChanged: @escaping (ConversationTimelineTopEdgeSample) -> Void
     ) {
         self.scrollController = scrollController
         self.isDetailActive = isDetailActive
         self.reducesMotion = accessibilityReduceMotion
         self.deepensTopScrollEdge = deepensTopScrollEdge
+        self.onReachedHistoryStart = onReachedHistoryStart
         self.onTopEdgeSampleChanged = onTopEdgeSampleChanged
         self.environmentBridge = environment
 
@@ -543,7 +548,15 @@ final class ConversationTimelineCollectionViewController: UIViewController,
                 syncLayoutInteractionState(with: controller)
             }
             flushDeferredRowUpdateIfNeeded()
+            requestEarlierPageIfNeeded(scrollView)
         }
+    }
+
+    // 只在一次用户拖动结束时触发一次。首屏挂载、程序定位、前插后的布局回调不能连拉整段历史。
+    private func requestEarlierPageIfNeeded(_ scrollView: UIScrollView) {
+        guard !isApplyingProgrammaticBatch,
+              scrollView.contentOffset.y + scrollView.adjustedContentInset.top <= 60 else { return }
+        onReachedHistoryStart?()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -555,6 +568,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             syncLayoutInteractionState(with: controller)
         }
         flushDeferredRowUpdateIfNeeded()
+        requestEarlierPageIfNeeded(scrollView)
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
