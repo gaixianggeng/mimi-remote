@@ -16,6 +16,7 @@ struct ColdLaunch {
     }
 
     private(set) var deadline: ContinuousClock.Instant?
+    private(set) var allowsFadeOut = true
 
     init(start: ContinuousClock.Instant = .now) {
         #if !targetEnvironment(macCatalyst)
@@ -23,7 +24,8 @@ struct ColdLaunch {
         #endif
     }
 
-    mutating func dismiss() {
+    mutating func dismiss(animated: Bool = false) {
+        allowsFadeOut = animated
         deadline = nil
     }
 
@@ -80,17 +82,17 @@ struct ColdLaunchOverlay: ViewModifier {
                             .task {
                                 do {
                                     try await Task.sleep(until: deadline, clock: .continuous)
-                                    launch.dismiss()
+                                    launch.dismiss(animated: true)
                                 } catch { /* 提前进入工作台时随视图取消。 */ }
                             }
                     }
                 }
                 .allowsHitTesting(visible)
-                .animation(reduceMotion || launch.deadline == nil ? nil : .easeOut(duration: 0.15), value: visible)
+                .animation(reduceMotion || !launch.allowsFadeOut ? nil : .easeOut(duration: 0.15), value: visible)
             }
             .onChange(of: visible, initial: true) { _, showing in
                 // 包括首帧直接显示配对页的情况。之后网络恢复、换机都不重播。
-                if !showing, launch.deadline != nil { launch.dismiss() }
+                if !showing, launch.deadline != nil { launch.dismiss(animated: true) }
             }
     }
 }

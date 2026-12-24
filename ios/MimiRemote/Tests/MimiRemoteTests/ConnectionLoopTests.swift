@@ -63,6 +63,21 @@ extension HostStatusStoreTests {
         XCTAssertEqual(finish(0.925, 0.25).alpha, 0)
     }
 
+    func testLaunchHighlightRemainsVisibleInDarkIncreasedContrast() throws {
+        let (track, ink) = ConnectionLoop.StrokeFrame.colors(scheme: .dark, contrast: .increased, isLaunch: true)
+        let traits = UITraitCollection(traitsFrom: [
+            UITraitCollection(userInterfaceStyle: .dark),
+            UITraitCollection(accessibilityContrast: .high)
+        ])
+        var trackRed: CGFloat = 0, trackGreen: CGFloat = 0, trackBlue: CGFloat = 0, trackAlpha: CGFloat = 0
+        var inkRed: CGFloat = 0, inkGreen: CGFloat = 0, inkBlue: CGFloat = 0, inkAlpha: CGFloat = 0
+        XCTAssertTrue(UIColor(track).resolvedColor(with: traits).getRed(&trackRed, green: &trackGreen, blue: &trackBlue, alpha: &trackAlpha))
+        XCTAssertTrue(UIColor(ink).resolvedColor(with: traits).getRed(&inkRed, green: &inkGreen, blue: &inkBlue, alpha: &inkAlpha))
+        XCTAssertGreaterThan(inkRed - trackRed, 0.1)
+        XCTAssertGreaterThan(inkGreen - trackGreen, 0.3)
+        XCTAssertGreaterThan(inkBlue - trackBlue, 0.3)
+    }
+
     private func sampler(for source: UIImage) throws -> Sampler {
         let image = try XCTUnwrap(source.cgImage)
         let w = image.width, h = image.height

@@ -53,16 +53,23 @@ struct ConnectionLoop: View {
         let elapsed: TimeInterval
         var launchWidth: CGFloat?
 
-        var body: some View {
-            let phase = Phase(elapsed: elapsed)
-            let width = launchWidth ?? ConnectionLoop.width
+        static func colors(scheme: ColorScheme, contrast: ColorSchemeContrast, isLaunch: Bool) -> (track: Color, ink: Color) {
             let brand = contrast == .increased ? Color.primary : MimiLoopMark.ink(for: scheme)
             let muted = scheme == .dark
                 ? Color(red: 124 / 255, green: 99 / 255, blue: 107 / 255)
                 : Color(red: 151 / 255, green: 135 / 255, blue: 141 / 255)
             // 开屏从完整的品牌色起笔，避免动画第一帧出现灰色字标。
-            let track = launchWidth == nil ? muted : brand
-            let ink = launchWidth == nil ? brand : (scheme == .dark ? .white : MimiLoopMark.ink(for: .dark))
+            // 深色增强对比度下品牌玫瑰色对深底已有高对比度，且能与白色扫光区分。
+            let launchTrack = (scheme == .dark && contrast == .increased) ? MimiLoopMark.ink(for: .dark) : brand
+            let track = isLaunch ? launchTrack : muted
+            let ink = isLaunch ? (scheme == .dark ? .white : MimiLoopMark.ink(for: .dark)) : brand
+            return (track, ink)
+        }
+
+        var body: some View {
+            let phase = Phase(elapsed: elapsed)
+            let width = launchWidth ?? ConnectionLoop.width
+            let (track, ink) = Self.colors(scheme: scheme, contrast: contrast, isLaunch: launchWidth != nil)
             Canvas { context, size in
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(track))
                 let scale = width / ConnectionLoop.width

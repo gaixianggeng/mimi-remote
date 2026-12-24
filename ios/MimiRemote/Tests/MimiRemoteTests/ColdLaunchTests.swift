@@ -64,8 +64,11 @@ final class ColdLaunchTests: XCTestCase {
         XCTAssertEqual(stage(after: .milliseconds(1999)), .connecting)
         XCTAssertNil(stage(after: .seconds(2)))
         XCTAssertTrue(sessions.isEstablishingConnection)
-        launch.dismiss()
+        launch.dismiss(animated: true)
+        XCTAssertTrue(launch.allowsFadeOut)
         XCTAssertNil(stage(after: .milliseconds(100)), "提前让出后，即使还在预算内也不能重播")
+        launch.dismiss()
+        XCTAssertFalse(launch.allowsFadeOut, "外部跳转或换机等显式中断立即切换，不做淡出")
     }
 
     func testLaunchSkipsPairingExternalRoutesSwitchesAndDefiniteFailures() {
@@ -125,6 +128,7 @@ final class ColdLaunchTests: XCTestCase {
         window.isHidden = false
         await fulfillment(of: [launched, dismissed], timeout: 4, enforceOrder: true)
         XCTAssertNil(launch.deadline)
+        XCTAssertTrue(launch.allowsFadeOut, "2 秒超时退场保留淡出过渡")
     }
 
     func testLaunchScreenLayouts() throws {
