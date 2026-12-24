@@ -291,9 +291,6 @@ struct SessionListView: View {
         let _ = lifecycleCoordinator.attentionExpiryTick
         let projection = resolvedProjection(now: sessionStore.sessionListNow())
         let visibleSessions = projection.visibleSessions
-        let projectLabels = projection.projectLabels
-        let disambiguationSubtitles = projection.disambiguationSubtitles
-        let familyPartition = projection.familyPartition
         let lifecycleInput = projection.lifecycleInput
         let directoryKey = wideDirectoryKey
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
@@ -343,13 +340,11 @@ struct SessionListView: View {
                         // 方案 A：紧凑单画布第 0 页与项目页统一采用纯 SwiftUI `ScrollView + LazyVStack`，
                         // 彻底摆脱 UIKit `List`（`UICollectionView`）解冻重绘与手势仲裁开销。
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: ConversationMetrics.sectionSpacing) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
                                 sessionListItems(
                                     presentationState: presentationState,
-                                    familyPartition: familyPartition,
+                                    projection: projection,
                                     tokens: tokens,
-                                    projectLabels: projectLabels,
-                                    disambiguationSubtitles: disambiguationSubtitles,
                                     isEmbeddedCompactScroll: true
                                 )
                             }
@@ -364,10 +359,8 @@ struct SessionListView: View {
                         List {
                             sessionListItems(
                                 presentationState: presentationState,
-                                familyPartition: familyPartition,
+                                projection: projection,
                                 tokens: tokens,
-                                projectLabels: projectLabels,
-                                disambiguationSubtitles: disambiguationSubtitles,
                                 isEmbeddedCompactScroll: false
                             )
                             if let directoryKey, !presentationState.showsCenteredLoading {
@@ -407,12 +400,13 @@ struct SessionListView: View {
                 .onKeyPress(keys: [.upArrow, .downArrow, .return]) { keyPress in
                     handleListKeyPress(keyPress)
                 }
-                .onScrollPhaseChange { _, newPhase in
-                    lifecycleCoordinator.setScrollPhase(
-                        newPhase,
-                        latestMembership: lifecycleInput.membership
-                    )
-                }
+                .modifier(SessionListScrollModifier(
+                    store: sessionStore,
+                    isCompact: isCompactSingleCanvasEmbedded,
+                    isVisible: !isRenderCovered
+                ) { phase in
+                    lifecycleCoordinator.setScrollPhase(phase, latestMembership: lifecycleInput.membership)
+                })
                 // 首次 observe 只登记已显示的分组，不让初始布局跟着空分组到真实分组的动画移动。
                 .animation(sessionRegroupAnimation, value: projection.displayedMembership)
                 .sessionActionSheets(
@@ -1188,10 +1182,8 @@ struct SessionListView: View {
     @ViewBuilder
     private func sessionListItems(
         presentationState: SessionListPresentationState,
-        familyPartition: SessionListFamilyPartition,
+        projection: SessionListProjectionSnapshot,
         tokens: ThemeTokens,
-        projectLabels: [String: String],
-        disambiguationSubtitles: [SessionID: String],
         isEmbeddedCompactScroll: Bool
     ) -> some View {
         if hasActiveFilters {
@@ -1201,6 +1193,7 @@ struct SessionListView: View {
                 chip
                     .padding(.horizontal, 20)
                     .padding(.top, 4)
+                    .padding(.bottom, ConversationMetrics.sectionSpacing)
             } else {
                 chip
                     .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
@@ -1210,35 +1203,39 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
-            if !familyPartition.attention.isEmpty {
+            let familyPartition = projection.familyPartition
+            let hasAttention = !familyPartition.attention.isEmpty
+            let hasActive = !familyPartition.active.isEmpty
+            let hasPinned = !familyPartition.pinned.isEmpty
+            if hasAttention {
                 sessionSection(
                     title: L10n.text("ui.needs_you"),
                     families: familyPartition.attention,
+                    followsSection: false,
                     tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
+                    projection: projection,
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
 
-            if !familyPartition.active.isEmpty {
+            if hasActive {
                 sessionSection(
                     title: L10n.text("ui.in_progress"),
                     families: familyPartition.active,
+                    followsSection: hasAttention,
                     tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
+                    projection: projection,
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
 
-            if !familyPartition.pinned.isEmpty {
+            if hasPinned {
                 sessionSection(
                     title: L10n.text("ui.pinned"),
                     families: familyPartition.pinned,
+                    followsSection: hasAttention || hasActive,
                     tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
+                    projection: projection,
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
@@ -1247,9 +1244,9 @@ struct SessionListView: View {
                 sessionSection(
                     title: dateBucketTitle(group.bucket),
                     families: group.families,
+                    followsSection: hasAttention || hasActive || hasPinned || group.id != familyPartition.historyGroups.first?.id,
                     tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
+                    projection: projection,
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
@@ -1274,6 +1271,7 @@ struct SessionListView: View {
             if isEmbeddedCompactScroll {
                 noticeView
                     .padding(.horizontal, 20)
+                    .padding(.top, ConversationMetrics.sectionSpacing)
             } else {
                 noticeView
                     .listRowSeparator(.hidden)
@@ -1307,6 +1305,7 @@ struct SessionListView: View {
             if isEmbeddedCompactScroll {
                 loadMoreButton
                     .padding(.horizontal, 20)
+                    .padding(.top, ConversationMetrics.sectionSpacing)
             } else {
                 loadMoreButton
                     .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
@@ -1320,36 +1319,34 @@ struct SessionListView: View {
     private func sessionSection(
         title: String,
         families: [SessionFamily],
+        followsSection: Bool,
         tokens: ThemeTokens,
-        projectLabels: [String: String],
-        disambiguationSubtitles: [SessionID: String],
+        projection: SessionListProjectionSnapshot,
         isEmbeddedCompactScroll: Bool = false
     ) -> some View {
         if isEmbeddedCompactScroll {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .pageSectionHeaderStyle()
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.leading, rowDensity.titleInset(showsRuntime: true))
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 4)
-                    .sessionListReadingWidth()
+            // 标题和每一行都是外层 LazyVStack 的子项，跨日期时只构建视口附近的行。
+            Text(title)
+                .pageSectionHeaderStyle()
+                .accessibilityAddTraits(.isHeader)
+                .padding(.leading, rowDensity.titleInset(showsRuntime: true))
+                .padding(.horizontal, 20)
+                .padding(.top, followsSection ? ConversationMetrics.sectionSpacing : 0)
+                .padding(.bottom, 4)
+                .sessionListReadingWidth()
 
-                sessionRows(
-                    families,
-                    tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
-                    isEmbeddedCompactScroll: true
-                )
-            }
+            sessionRows(
+                families,
+                tokens: tokens,
+                projection: projection,
+                isEmbeddedCompactScroll: true
+            )
         } else {
             Section {
                 sessionRows(
                     families,
                     tokens: tokens,
-                    projectLabels: projectLabels,
-                    disambiguationSubtitles: disambiguationSubtitles,
+                    projection: projection,
                     isEmbeddedCompactScroll: false
                 )
             } header: {
@@ -1374,11 +1371,13 @@ struct SessionListView: View {
     private func sessionRows(
         _ families: [SessionFamily],
         tokens: ThemeTokens,
-        projectLabels: [String: String],
-        disambiguationSubtitles: [SessionID: String],
+        projection: SessionListProjectionSnapshot,
         isEmbeddedCompactScroll: Bool = false
     ) -> some View {
         let isSearching = sessionStore.isSessionSearchActive
+        let projectLabels = projection.projectLabels
+        let displayTitles = projection.displayTitles
+        let subtitles = projection.disambiguationSubtitles
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, previous in
             let session = row.session
             let isSelected = session.id == highlightedSessionID
@@ -1407,7 +1406,8 @@ struct SessionListView: View {
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
                     projectIdentity: showsProject ? projectLabel : nil,
-                    disambiguationSubtitle: disambiguationSubtitles[session.id],
+                    preparedTitle: displayTitles[session.id],
+                    disambiguationSubtitle: subtitles[session.id],
                     leadingSlot: .geometricGlyph,
                     // iPad 宽列保留普通摘要；窄屏仅在搜索命中或同名消歧时显示第二行。
                     showsSessionPreview: usesWideIPadRow,

@@ -49,32 +49,14 @@ struct ModuleBrowser: View {
                     ClientPanel(store: store)
                         .padding(.bottom, 6)
                 }
-                Text(group.title).font(.title3.weight(.semibold))
+                Text(group.title).font(.workspaceHeading).accessibilityAddTraits(.isHeader)
                 VStack(spacing: 3) {
                     ForEach(group.modules) { module in
                         let selected = selection.selected == module && selection.isPresented
-                        let status = store.moduleStateTitle(module)
                         Button {
                             selection.reveal(module)
                         } label: {
-                            HStack(spacing: 12) {
-                                ModuleRowIcon(module: module)
-                                    .font(.title2).frame(width: 30)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(module.title).fontWeight(.medium)
-                                    if let subtitle = ModuleRowPresentation.subtitle(for: module) {
-                                        Text(subtitle).font(.callout).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                                ModuleStateLabel(title: status, color: color(of: module, status: status),
-                                                 isWorking: status == "正在更新")
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 58)
-                            .contentShape(Rectangle())
+                            moduleRow(module)
                         }
                         .buttonStyle(WorkspaceRowStyle(selected: selected))
                         .focused($focus, equals: module)
@@ -84,6 +66,7 @@ struct ModuleBrowser: View {
                         if module != group.modules.last { Divider().padding(.leading, 54) }
                     }
                 }
+                .workspaceGroup(inset: 5)
                 if store.owner == .homebrew {
                     Text("接管为 App 服务后可以管理这些设置。").foregroundStyle(.secondary)
                 } else if group == .connections && store.availablePairingNetworks.isEmpty {
@@ -92,17 +75,65 @@ struct ModuleBrowser: View {
                     Text("至少启用一个代理，才能配对移动设备。").foregroundStyle(.secondary)
                 }
             }
-            .padding(22)
+            .frame(maxWidth: 800, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .tint(Color.mimiControlAccent)
     }
 
-    private func color(of module: HostModuleID, status: String) -> Color {
-        if store.moduleError(module) != nil { return .red }
-        if !store.moduleEnabled(module) { return .secondary }
-        if status.contains("需要") || status.contains("暂不") { return .orange }
-        if status == "可用" || status.contains("地址可用") { return .mimiSuccess }
-        return .secondary
+    private func moduleRow(_ module: HostModuleID) -> some View {
+        let windows = AgentUsage.windows(for: module, store: store)
+        let info = HStack(spacing: 12) {
+            if let mark = module.brandMark {
+                RuntimeBrandMarkIcon(mark: mark, size: 28, isMuted: !store.moduleEnabled(module))
+                    .frame(width: 32)
+            } else {
+                Image(systemName: module.symbol)
+                    .font(.title2).frame(width: 32).foregroundStyle(Color.mimiControlAccent)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(module.title).font(.workspaceRow)
+                if let subtitle = subtitle(for: module) {
+                    Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+        let status = HStack(spacing: 12) {
+            WorkspaceModuleStatus(store: store, module: module)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) {
+                info.frame(minWidth: 192, alignment: .leading)
+                Spacer(minLength: 0)
+                if !windows.isEmpty {
+                    AgentUsage(module: module, windows: windows)
+                }
+                status.frame(minWidth: module.isAgent ? 88 : 0, alignment: .trailing)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack { info; Spacer(minLength: 0); status }
+                if !windows.isEmpty {
+                    AgentUsage(module: module, windows: windows)
+                        .padding(.leading, 44)
+                }
+            }
+            .padding(.vertical, 10)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: module.isAgent ? 74 : 58)
+        .contentShape(Rectangle())
+    }
+
+    private func subtitle(for module: HostModuleID) -> String? {
+        if module.isAgent && store.moduleEnabled(module) {
+            return MenuRuntimePresentation.versionText(for: store.runtime(for: module))
+        }
+        return ModuleRowPresentation.subtitle(for: module)
     }
 
     private func detail(compact: Bool) -> some View {
@@ -117,7 +148,7 @@ struct ModuleBrowser: View {
                 }
                 HStack(spacing: 10) {
                     ModuleRowIcon(module: selection.selected).font(.title2)
-                    Text(selection.selected.title).font(.title3.weight(.semibold))
+                    Text(selection.selected.title).font(.workspaceHeading)
                     Spacer()
                     if !compact {
                         Button("收起详情", systemImage: "xmark.circle.fill") { selection.isPresented = false }
@@ -142,6 +173,7 @@ struct ModuleBrowser: View {
             }
             .padding(18)
         }
+        .tint(Color.mimiControlAccent)
         .id(selection.selected)
         .accessibilityIdentifier("module.detail")
     }
@@ -190,6 +222,65 @@ private struct ModuleSwitch: View {
         }
         if canUndo, !enabled {
             Button("撤销关闭…") { request = true }.disabled(!store.canChangeModule(module))
+        }
+    }
+}
+
+/// 仅展示详情已有的有效额度快照。未上报额度的代理不填占位读数。
+private struct AgentUsage: View {
+    let module: HostModuleID
+    let windows: [Entry]
+
+    struct Entry {
+        let label: String
+        let value: Double
+        let percentage: String
+    }
+
+    static func windows(for module: HostModuleID, store: HostStore) -> [Entry] {
+        guard module.isAgent, store.lifecycle == .ready, store.status?.runtimeStatus?.isExpired() == false,
+              store.moduleEnabled(module), store.moduleError(module) == nil,
+              let runtime = store.runtime(for: module), runtime.enabled,
+              runtime.state == .available || runtime.state == .connected,
+              let windows = runtime.rateLimits?.windows else { return [] }
+        return windows.compactMap { window in
+            guard let fraction = window.remainingFraction, let remaining = window.remainingPercentText else {
+                return nil
+            }
+            return Entry(label: window.durationLabel, value: fraction, percentage: remaining)
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                Text("剩余").font(.callout).foregroundStyle(.secondary)
+                readings
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("剩余额度").font(.callout).foregroundStyle(.secondary)
+                readings
+            }
+        }
+    }
+
+    @ViewBuilder private var readings: some View {
+        ForEach(Array(windows.enumerated()), id: \.offset) { _, item in
+            VStack(spacing: 4) {
+                HStack {
+                    Text(item.label).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(item.percentage).fontWeight(.medium)
+                }
+                .font(.callout.monospacedDigit())
+                ProgressView(value: item.value)
+                    .tint(module == .claude ? Color.orange : .mimiControlAccent)
+                    .controlSize(.small)
+            }
+            .frame(minWidth: 84)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(module.title)，\(item.label) 剩余 \(item.percentage)")
         }
     }
 }

@@ -251,7 +251,8 @@ final class ConversationStore: ObservableObject {
         _ history: [CodexHistoryMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        timelineMutationKind: ConversationHistoryTimelineMutationKind? = nil
+        timelineMutationKind: ConversationHistoryTimelineMutationKind? = nil,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
@@ -277,7 +278,8 @@ final class ConversationStore: ObservableObject {
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: timelineMutationKind == .enrichment ? .incrementalFragments : .authoritative
+            snapshotOrdering: timelineMutationKind == .enrichment ? .incrementalFragments : .authoritative,
+            pageAnchors: pageAnchors
         )
         recordTurnLifecycles(from: merged, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, merged) {
@@ -299,7 +301,8 @@ final class ConversationStore: ObservableObject {
         _ history: [CodexHistoryMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        resumesStreamingItems: Bool = false
+        resumesStreamingItems: Bool = false,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
@@ -329,7 +332,8 @@ final class ConversationStore: ObservableObject {
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            resumesStreamingItems: resumesStreamingItems
+            resumesStreamingItems: resumesStreamingItems,
+            pageAnchors: pageAnchors
         )
         recordTurnLifecycles(from: snapshot, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, snapshot) {
@@ -1668,7 +1672,8 @@ final class ConversationStore: ObservableObject {
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
         snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative,
-        resumesStreamingItems: Bool = false
+        resumesStreamingItems: Bool = false,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) -> [ConversationMessage] {
 #if DEBUG
         historyMergeInvocationCountForTesting += 1
@@ -1678,7 +1683,8 @@ final class ConversationStore: ObservableObject {
             current: local,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
             snapshotOrdering: snapshotOrdering,
-            resumesStreamingItems: resumesStreamingItems
+            resumesStreamingItems: resumesStreamingItems,
+            pageAnchors: pageAnchors
         )
         for (stableID, uuid) in result.stableIDAliases {
             messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = uuid

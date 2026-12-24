@@ -22,6 +22,9 @@ extension SessionStore {
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
+        appStore.a2uiArtifactObserver = { [weak self] event in
+            self?.applyA2UIArtifactEvent(event)
+        }
     }
 
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
@@ -139,5 +142,45 @@ extension AppStore {
                 self.memberIndex.receive(update)
             }
         }
+    }
+
+    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
+    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.sessionIndexObserver?(session)
+            }
+        }
+    }
+
+    /// 仅转发当前活跃 bundle 的 A2UI 授权与吊销事件，按 FIFO 串行主队列保序投递，
+    /// 避免旧连接迟到的 `.granted` 越过 `.cleared` 污染新连接状态。
+    func installA2UIArtifactObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setA2UIArtifactObserver { [weak self, weak bundle] event in
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.a2uiArtifactObserver?(event)
+            }
+        }
+    }
+
+    /// 网关意外断线（如 `agentd` 重启）后标记能力待补查，并在下一次建连前先刷新 `/api/version`。
+    func installCapabilityLifecycleHooks(on bundle: AppServerRuntimeBundle) {
+        bundle.setUnexpectedDisconnectObserver { [weak self, weak bundle] in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.needsCapabilityRefreshAfterDisconnect = true
+            }
+        }
+        bundle.setBeforeConnectCapabilitySync { [weak self, weak bundle] in
+            guard let self, let bundle else { return }
+            await self.refreshCapabilitiesBeforeConnect(for: bundle)
+        }
+    }
+
+    private func refreshCapabilitiesBeforeConnect(for bundle: AppServerRuntimeBundle) async {
+        guard activeRuntimeBundle === bundle else { return }
+        await refreshCapabilitiesIfNeededBeforeConnect()
     }
 }

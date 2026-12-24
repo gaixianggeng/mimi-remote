@@ -154,7 +154,7 @@ darwin_go_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "darwin_go" { 
 # 此前它没有映射，改一行也会让 quick 在任何检查前 fail closed；这里按文档路径归口到文档静态门禁。
 is_documentation_path() {
   case "$1" in
-    *.md|README|README.*|CONTRIBUTING.*|AGENTS.md|SECURITY.md|LICENSE|LICENSE.*|*/LICENSE|*/LICENSE.*|config.example.json|docs/*|web/*|artifacts/*)
+    *.md|README|README.*|CONTRIBUTING.*|AGENTS.md|SECURITY.md|LICENSE|LICENSE.*|*/LICENSE|*/LICENSE.*|config.example.json|docs/*|web/*|artifacts/*|output/imagegen/*.png)
       return 0
       ;;
   esac

@@ -25,6 +25,7 @@ struct ConversationTimelineView: View {
     @Environment(\.openSubagentSession) private var openSubagentSession
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationHTMLContext) private var conversationHTMLContext
+    @Environment(\.conversationA2UIContext) private var conversationA2UIContext
     @Environment(\.conversationOpenDevices) private var conversationOpenDevices
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -250,6 +251,15 @@ struct ConversationTimelineView: View {
                     accessibilityReduceMotion: accessibilityReduceMotion,
                     isDetailActive: isDetailActive,
                     scrollController: scrollController,
+                    onReachedHistoryStart: { [sessionID = displayedSessionID] in
+                        guard let sessionID, rowContext.canLoadEarlierHistory,
+                              !sessionStore.earlierHistoryFailures.contains(sessionID),
+                              !sessionStore.isLoadingEarlierHistory(sessionID: sessionID) else { return }
+                        Task { @MainActor in
+                            guard sessionID == displayedSessionID else { return }
+                            await loadEarlierHistory(sessionID: sessionID)
+                        }
+                    },
                     onTopEdgeSampleChanged: { sample in
                         if topEdgeSample != sample {
                             topEdgeSample = sample
@@ -766,7 +776,11 @@ struct ConversationTimelineView: View {
                         .controlSize(.small)
                         .tint(workbenchSecondaryText)
                 } else {
-                    Label(L10n.text("ui.load_older_messages"), systemImage: "clock.arrow.circlepath")
+                    if let id = displayedSessionID, sessionStore.earlierHistoryFailures.contains(id) {
+                        Label(L10n.text("ui.retry_earlier_history"), systemImage: "arrow.clockwise")
+                    } else {
+                        Label(L10n.text("ui.load_older_messages"), systemImage: "clock.arrow.circlepath")
+                    }
                 }
             }
             .font(themeStore.uiFont(.caption, weight: .medium))
@@ -1016,6 +1030,7 @@ struct ConversationTimelineView: View {
             openSubagentSession: openSubagentSession,
             presentConversationImageGallery: presentConversationImageGallery,
             conversationHTMLContext: conversationHTMLContext,
+            conversationA2UIContext: conversationA2UIContext,
             automaticPreviewMessageID: automaticPreviewMessageID,
             conversationOpenDevices: conversationOpenDevices,
             horizontalSizeClass: horizontalSizeClass,
@@ -1072,6 +1087,26 @@ struct ConversationTimelineView: View {
             hasher.combine(htmlScope.available)
             hasher.combine(ObjectIdentifier(htmlContext.previews))
         }
+        if let a2uiContext = conversationA2UIContext {
+            let a2uiScope = a2uiContext.scope
+            hasher.combine(String(describing: a2uiScope.selection))
+            hasher.combine(a2uiScope.provider)
+            hasher.combine(a2uiScope.socketGeneration)
+            hasher.combine(a2uiScope.credentialGeneration)
+            hasher.combine(a2uiScope.allowsA2UI)
+            hasher.combine(a2uiScope.available)
+            hasher.combine(ObjectIdentifier(a2uiContext.controller))
+            if let sessionID = a2uiContext.scope.selection.sessionID {
+                let matching = a2uiContext.descriptorsByItem
+                    .filter { $0.key.sessionID == sessionID }
+                    .sorted { ($0.key.turnID, $0.key.itemID) < ($1.key.turnID, $1.key.itemID) }
+                hasher.combine(matching.count)
+                for (key, descriptors) in matching {
+                    hasher.combine(key)
+                    hasher.combine(descriptors)
+                }
+            }
+        }
         hasher.combine(automaticPreviewMessageID)
         hasher.combine(themeInterfaceStyle)
         hasher.combine(themePreset)
@@ -1093,7 +1128,8 @@ struct ConversationTimelineView: View {
         tokens: ThemeTokens,
         snapshotRevision: Int
     ) -> [ConversationTimelineCollectionRow] {
-        if timelineItems.isEmpty {
+        let failures = displayedSessionID.flatMap { sessionStore.historyItemFailures[$0] } ?? [:]
+        if timelineItems.isEmpty && failures.isEmpty && !rowContext.canLoadEarlierHistory {
             let isLocalDraftEmpty = explicitSessionID == nil
                 && sessionStore.selectedSession?.isLocalDraft == true
             var hasher = Hasher()
@@ -1132,6 +1168,7 @@ struct ConversationTimelineView: View {
             let insets = layout.messageRowInsets
             var hasher = Hasher()
             hasher.combine(isLoadingEarlier)
+            hasher.combine(displayedSessionID.map { sessionStore.earlierHistoryFailures.contains($0) })
             let descriptor = ConversationTimelineLayoutItem(
                 id: Self.timelineLoadEarlierRowID,
                 contentHash: hasher.finalize(),
@@ -1149,9 +1186,28 @@ struct ConversationTimelineView: View {
             )
         }
 
+        // 每个缺页只在所属轮显示一次。只有隐藏过程、没有可见消息的轮也必须能重试。
+        var missing = Set(failures.keys)
+        func appendRetry(_ turn: TurnID) {
+            guard let id = displayedSessionID, let failure = failures[turn], missing.remove(turn) != nil else { return }
+            let key = failure.oversized ? "ui.retry_oversized_turn" : "ui.retry_turn_details"
+            let descriptor = ConversationTimelineLayoutItem(
+                id: "history-retry:" + turn, contentHash: key.hashValue, estimatedHeight: 44,
+                minimumHeight: 44, anchorMessageIDs: []
+            )
+            rows.append(ConversationTimelineCollectionRow(descriptor: descriptor, insets: layout.messageRowInsets) {
+                AnyView(HistoryTurnRetryButton(
+                    title: L10n.text(key), color: UIColor(workbenchSecondaryText),
+                    pointSize: themeStore.scaledFontSize(12)
+                ) {
+                    sessionStore.retryHistoryItem(sessionID: id, turnID: turn)
+                }.frame(minHeight: 44))
+            })
+        }
         let lastReplyIndex = ConversationTimestampSeparatorPolicy.lastReplyIndex(in: timelineItems)
         for index in timelineItems.indices {
             let item = timelineItems[index]
+            if !missing.isEmpty, let turn = item.turnID { appendRetry(turn) }
             if case .fileChanges = item,
                ConversationTimelineItem.pairedChanges(after: index - 1, in: timelineItems) != nil {
                 continue
@@ -1208,6 +1264,8 @@ struct ConversationTimelineView: View {
                 }
             )
         }
+
+        for turn in missing.sorted() { appendRetry(turn) }
 
         if let draft = localDraft,
            Self.showsDraftGuidanceAfterMessages(
@@ -1729,6 +1787,45 @@ private struct ConversationReturnToTailButton: View {
             .font(.system(size: metrics.symbolSize, weight: metrics.symbolWeight))
             .foregroundStyle(tokens.primaryText)
             .frame(width: metrics.visualDiameter, height: metrics.visualDiameter)
+    }
+}
+
+/// 复用时间线单元格时，按钮的标题、辅助功能和操作必须指向同一轮。
+private struct HistoryTurnRetryButton: UIViewRepresentable {
+    let title: String
+    let color: UIColor
+    let pointSize: CGFloat
+    let retry: () -> Void
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.isAccessibilityElement = true
+        button.accessibilityTraits = .button
+        button.accessibilityIdentifier = "conversation.history.retryTurn"
+        button.contentHorizontalAlignment = .leading
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        let font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .systemFont(ofSize: pointSize, weight: .medium), compatibleWith: button.traitCollection
+        )
+        var style = UIButton.Configuration.plain()
+        style.title = title
+        style.titleLineBreakMode = .byWordWrapping
+        style.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes
+            result.font = font
+            return result
+        }
+        style.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(font: font))
+        style.imagePadding = 8
+        style.contentInsets = .zero
+        style.baseForegroundColor = color
+        button.configuration = style
+        button.accessibilityLabel = title
+        // 同一标识的 action 会被替换，避免 cell 重用后同时重试多个轮次。
+        button.addAction(UIAction(identifier: .init("retryTurn")) { _ in retry() }, for: .primaryActionTriggered)
     }
 }
 

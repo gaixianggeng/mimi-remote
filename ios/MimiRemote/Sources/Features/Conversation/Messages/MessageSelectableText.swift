@@ -269,6 +269,8 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         measurementCountForTesting += 1
         #endif
         let size = measureDocument(width: width, fillsWidth: fillsWidth)
+        // SwiftUI 可能在屏幕上的行已经布局后再探测一次理想宽度。
+        // 试排不能改变当前绘制和选区使用的换行位置。
         restoreDisplayWidth()
         measurement = Measurement(width: width, fillsWidth: fillsWidth, containerSize: textContainer.size, size: size)
         return size
@@ -319,18 +321,16 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         return nil
     }
 
-    /// SwiftUI 可能在视图已落位后再试排更宽的尺寸，而不重新设置 frame。
-    /// 试排结果只供父布局使用，屏幕上的字形和选区始终按当前可见宽度排列。
     private func restoreDisplayWidth() {
         let width = bounds.width - textContainerInset.left - textContainerInset.right
-        guard width > 0, width.isFinite, textContainer.size.width != width else { return }
+        guard width.isFinite, width > 0, textContainer.size.width != width else { return }
         textContainer.size.width = width
         layoutManager.ensureLayout(for: textContainer)
     }
 
     override func layoutSubviews() {
-        super.layoutSubviews()
         restoreDisplayWidth()
+        super.layoutSubviews()
         layoutCodeControls()
     }
 

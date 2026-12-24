@@ -46,6 +46,38 @@ extension HostStatusStoreTests {
 
     private typealias Sampler = (Double, Double) -> (red: Int, alpha: Int)
 
+    func testLaunchHighlightFollowsEnlargedMarkWithoutFillingGaps() throws {
+        func frame(_ elapsed: Double) throws -> Sampler {
+            let renderer = ImageRenderer(content:
+                ConnectionLoop.StrokeFrame(elapsed: elapsed, launchWidth: 180).environment(\.colorScheme, .light)
+            )
+            renderer.scale = 3
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size, CGSize(width: 180, height: 108))
+            return try sampler(for: image)
+        }
+        let start = try frame(0.22)
+        let finish = try frame(1.575)
+        XCTAssertGreaterThan(start(0.107, 0.57).red, finish(0.107, 0.57).red + 30)
+        XCTAssertGreaterThan(finish(0.925, 0.125).red, start(0.925, 0.125).red + 30)
+        XCTAssertEqual(finish(0.925, 0.25).alpha, 0)
+    }
+
+    func testLaunchHighlightRemainsVisibleInDarkIncreasedContrast() throws {
+        let (track, ink) = ConnectionLoop.StrokeFrame.colors(scheme: .dark, contrast: .increased, isLaunch: true)
+        let traits = UITraitCollection(traitsFrom: [
+            UITraitCollection(userInterfaceStyle: .dark),
+            UITraitCollection(accessibilityContrast: .high)
+        ])
+        var trackRed: CGFloat = 0, trackGreen: CGFloat = 0, trackBlue: CGFloat = 0, trackAlpha: CGFloat = 0
+        var inkRed: CGFloat = 0, inkGreen: CGFloat = 0, inkBlue: CGFloat = 0, inkAlpha: CGFloat = 0
+        XCTAssertTrue(UIColor(track).resolvedColor(with: traits).getRed(&trackRed, green: &trackGreen, blue: &trackBlue, alpha: &trackAlpha))
+        XCTAssertTrue(UIColor(ink).resolvedColor(with: traits).getRed(&inkRed, green: &inkGreen, blue: &inkBlue, alpha: &inkAlpha))
+        XCTAssertGreaterThan(inkRed - trackRed, 0.1)
+        XCTAssertGreaterThan(inkGreen - trackGreen, 0.3)
+        XCTAssertGreaterThan(inkBlue - trackBlue, 0.3)
+    }
+
     private func sampler(for source: UIImage) throws -> Sampler {
         let image = try XCTUnwrap(source.cgImage)
         let w = image.width, h = image.height

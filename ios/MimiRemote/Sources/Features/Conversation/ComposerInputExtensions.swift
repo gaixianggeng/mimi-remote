@@ -608,6 +608,7 @@ extension ComposerView {
                     .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
                     .composerCircle()
                     .frame(width: 44, height: 44)
+                    // 让整个 44pt 标签都响应点按，包含中心的图标区域。
                     .contentShape(Rectangle())
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -638,6 +639,8 @@ extension ComposerView {
                     for: composerRuntimeProvider
                 ),
                 showsCameraAction: showsCameraAttachmentAction,
+                showsInteractivePromptShortcut: sessionStore.appStore.allowsA2UIArtifact
+                    && RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
                 selectedSkillPaths: selectedSkillPaths,
                 onPickFile: {

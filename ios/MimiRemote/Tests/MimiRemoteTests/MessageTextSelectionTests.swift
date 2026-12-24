@@ -46,6 +46,28 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(view.measurementCountForTesting, 6)
     }
 
+    func testMeasuringAnotherWidthDoesNotClipAlreadyDisplayedText() {
+        let text = String(repeating: "窄屏翻页后应当仍能看到每一行，", count: 6) + "末尾"
+        for fillsWidth in [true, false] {
+            let view = MessageTextView()
+            view.apply(content: .plain(text), style: style)
+            let size = view.measuredSize(width: 210, fillsWidth: fillsWidth)
+            view.frame = CGRect(origin: .zero, size: size)
+            view.layoutIfNeeded()
+            let manager = view.layoutManager
+            let index = manager.numberOfGlyphs - 1
+            let expected = manager.lineFragmentUsedRect(forGlyphAt: index, effectiveRange: nil)
+            XCTAssertGreaterThan(expected.minY, 0)
+
+            let wide = view.measuredSize(width: 1200, fillsWidth: fillsWidth)
+            XCTAssertLessThan(wide.height, size.height)
+            let lastLine = manager.lineFragmentUsedRect(forGlyphAt: index, effectiveRange: nil)
+            XCTAssertEqual(lastLine, expected)
+            XCTAssertLessThanOrEqual(lastLine.maxX, view.bounds.width)
+            XCTAssertLessThanOrEqual(lastLine.maxY, view.bounds.height)
+        }
+    }
+
     func testRepeatedContentKeepsSelectionAndStyleChangesStillRebuildText() throws {
         let view = MessageTextView()
         let content = MessageTextContent.markdown(MarkdownParser.shared.parse("正文 **重点** 与[链接](https://example.com)。").blocks)
