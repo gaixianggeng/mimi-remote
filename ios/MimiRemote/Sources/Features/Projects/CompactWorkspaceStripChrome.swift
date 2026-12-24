@@ -603,7 +603,8 @@ struct CompactEmptyWorkspaceFallbackView: View {
         } else if catalogLoadState == .loading {
             LoadingStateView(
                 title: L10n.text("ui.loading_workspace"),
-                message: L10n.text("ui.reading_the_workspace_list_from_this_mac")
+                message: L10n.text("ui.reading_the_workspace_list_from_this_mac"),
+                indicator: .connection
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
