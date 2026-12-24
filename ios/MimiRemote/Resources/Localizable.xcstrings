@@ -62342,6 +62342,54 @@
         }
       }
     },
+    "ui.a2ui_generate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generate interactive content"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成交互内容"
+          }
+        }
+      }
+    },
+    "ui.a2ui_generate_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the format I request. Otherwise choose one primary result that meets all my requirements:\n• For explanations or comparisons without interaction, reply in Markdown.\n• For progress rings, countdowns, undo, custom animation, linked calculations, or anything native P0 controls cannot express, create one self-contained offline .html file with inline CSS and JavaScript. Use no external resources or host APIs.\n• For reviewable choices, checklists, or numeric sliders that native controls can handle, use A2UI 1.0 (.a2ui.jsonl, one self-contained createSurface JSONL line). Use only Column, Row, Text (body or caption variants only), Divider, ChoicePicker, and Slider; use camelCase for surfaceId and all component IDs; put initial values in dataModel; bind every input with @path; give each input a unique label; and do not set sendDataModel or any actions/function calls.\nSave files as UTF-8 inside the current workspace, and include a workspace-relative Markdown link to the actual file in your final reply prose (not only inside a code block), e.g. [Open](./result.html) or [Open](./result.a2ui.jsonl).\nA2UI 1.0 syntax example only, not the task:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按我指定的格式交付。未指定时，只选一种能完整满足需求的主结果：\n• 只需解释或对比、不需要交互时，直接用 Markdown 回复。\n• 涉及进度环、倒计时、撤销、自定义动效、联动计算，或原生 P0 控件无法完整表达的交互时，生成单文件离线网页 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。\n• 可核对的选项、清单或数值调节，用 A2UI 1.0（.a2ui.jsonl，单行自包含 createSurface JSONL，仅使用 Column、Row、Text（variant 仅用 body 或 caption）、Divider、ChoicePicker 与 Slider；surfaceId 与所有组件 ID 均使用 camelCase；初始值写在 dataModel 中，所有输入控件通过 @path 绑定，每个输入项使用唯一标签，不得启用 sendDataModel 或任何 action/函数调用）。\n文件用 UTF-8 保存到当前工作区，并在最终回复正文中给出指向实际文件的工作区相对路径 Markdown 链接（不要只放在代码块中），如 [打开](./result.html) 或 [打开](./result.a2ui.jsonl)。\n以下仅示范 A2UI 1.0 格式，不是本次需求："
+          }
+        }
+      }
+    },
+    "ui.a2ui_generate_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-choose Markdown, native form, or offline webpage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动选择 Markdown、原生表单或离线网页"
+          }
+        }
+      }
+    },
     "ui.a2ui_loading": {
       "localizations": {
         "en": {
@@ -62402,6 +62450,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "我的需求："
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redo as offline webpage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改用离线网页重做"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_append": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入草稿"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This adds only the request to your draft. If you have several cards, specify which one before sending."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只将这段请求加入草稿，不会自动发送。如果有多张卡片，请在发送前补充要重做哪一张。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recreate the interactive card as an offline webpage, keeping all my original requirements. Save a single UTF-8 .html file in this project with inline CSS and JavaScript. Use no external resources or host APIs. Briefly explain how to use it and include a relative Markdown link like [Open](./result.html)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把这张交互卡片改用离线网页重做，保留我原来的全部需求。在当前项目生成一份 UTF-8 单文件 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。请简要说明用法，并附相对路径的 Markdown 链接，例如 [打开网页](./result.html)。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review request"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对重做请求"
           }
         }
       }

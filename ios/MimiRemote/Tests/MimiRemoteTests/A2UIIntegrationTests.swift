@@ -1949,11 +1949,7 @@ final class A2UIIntegrationTests: XCTestCase {
 
 // MARK: - Test Support
 
-private extension A2UIIntegrationTests {
-    static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
+extension A2UIIntegrationTests {
     @MainActor
     static func waitUntil(
         timeoutSeconds: TimeInterval = 3,
@@ -2018,6 +2014,12 @@ private extension A2UIIntegrationTests {
         store.selectedProjectID = project.id
         store.selectedSessionID = session.id
         return (appStore, store, session)
+    }
+}
+
+private extension A2UIIntegrationTests {
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     static func makeRuntime(
@@ -2134,7 +2136,7 @@ private actor AsyncGate {
     }
 }
 
-private final class A2UIStubSessionAPIClient: SessionStoreAPIClient {
+final class A2UIStubSessionAPIClient: SessionStoreAPIClient {
     var reconnectSession: SessionResponse?
     var sessionHandler: ((String, EventSequence?) async throws -> SessionResponse)?
     var messagesHandler: ((SessionID, String?, Int?) async throws -> [CodexHistoryMessage])?

@@ -243,25 +243,44 @@ struct A2UIFormFallbackView: View {
     let failure: A2UIValidationFailure
     let blockOrdinal: Int
     let tokens: ThemeTokens
+    var onRedoAsHTML: (() -> Void)? = nil
     @EnvironmentObject private var themeStore: ThemeStore
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(tokens.warning)
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tokens.warning)
+                    .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.text("ui.a2ui_fallback_title"))
-                    .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                    .foregroundStyle(tokens.primaryText)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.text("ui.a2ui_fallback_title"))
+                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
 
-                Text(verbatim: failure.localizedDescription)
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: failure.localizedDescription)
+                        .font(themeStore.uiFont(.footnote))
+                        .foregroundStyle(tokens.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(onRedoAsHTML == nil ? "a2ui.card.fallback.text.\(blockOrdinal)" : "a2ui.card.fallback.\(blockOrdinal)")
+
+            if let onRedoAsHTML {
+                Divider()
+                Button(action: onRedoAsHTML) {
+                    Label(L10n.text("ui.a2ui_redo_html"), systemImage: "globe")
+                        .font(themeStore.uiFont(.footnote, weight: .medium))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(tokens.accent)
+                .accessibilityIdentifier("conversation.a2ui.redoHTML.\(blockOrdinal)")
             }
         }
         .padding(14)
@@ -271,8 +290,151 @@ struct A2UIFormFallbackView: View {
             shape.strokeBorder(tokens.border, lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("a2ui.card.fallback.\(blockOrdinal)")
+        .accessibilityElement(children: onRedoAsHTML == nil ? .combine : .contain)
+        .accessibilityIdentifier(onRedoAsHTML == nil ? "a2ui.card.fallback.\(blockOrdinal)" : "a2ui.card.fallback.container.\(blockOrdinal)")
+    }
+}
+
+/// 单次离线网页重做核对会话：打开时冻结固定请求文案，绝不携带不可信文件内容、文件名或路径。
+@MainActor
+final class A2UIRedoHTMLReviewSession: Identifiable {
+    let id = UUID()
+    let cardScope: A2UICardScope
+    let conversationScope: A2UIConversationScope
+    let destination: ConversationQuoteDestination
+    let quote: ConversationQuote
+    let prompt: String
+
+    init(
+        cardScope: A2UICardScope,
+        conversationScope: A2UIConversationScope,
+        destination: ConversationQuoteDestination,
+        prompt: String = A2UIP0Prompt.redoHTMLPrompt()
+    ) {
+        self.cardScope = cardScope
+        self.conversationScope = conversationScope
+        self.destination = destination
+        self.quote = ConversationQuote(selection: conversationScope.selection)
+        self.prompt = prompt
+    }
+
+    func isCurrent(in controller: A2UIConversationController, sessionStore: SessionStore) -> Bool {
+        controller.redoDestination(
+            for: cardScope,
+            in: conversationScope,
+            sessionStore: sessionStore
+        ) == destination
+    }
+
+    /// 仅把固定重做请求追加到当前会话草稿一次，永不自动发送或批准。
+    func confirmAppend(in controller: A2UIConversationController, sessionStore: SessionStore) throws {
+        guard !quote.committed else { return }
+        guard isCurrent(in: controller, sessionStore: sessionStore) else {
+            throw ConversationQuoteFailure.unavailable
+        }
+        try quote.append(to: sessionStore, destination: destination, text: prompt)
+    }
+}
+
+/// 离线网页重做请求核对弹窗：不提供格式切换或备注输入，确认前再次核对当前会话与卡片授权。
+struct A2UIRedoHTMLReviewSheetView: View {
+    let session: A2UIRedoHTMLReviewSession
+    @ObservedObject var controller: A2UIConversationController
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicType
+
+    @State private var errorMessage: String?
+    @State private var contentHeight: CGFloat?
+
+    private var isSessionCurrent: Bool {
+        session.isCurrent(in: controller, sessionStore: sessionStore)
+    }
+
+    private var detents: Set<PresentationDetent> {
+        if dynamicType.isAccessibilitySize {
+            return [.large]
+        }
+        return [.height(max(320, (contentHeight ?? 310) + 76)), .large]
+    }
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(verbatim: session.prompt)
+                        .font(themeStore.uiFont(.body))
+                        .foregroundStyle(tokens.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .accessibilityIdentifier("a2ui.review.summary")
+
+                    Text(L10n.text("ui.a2ui_redo_html_hint"))
+                        .font(themeStore.uiFont(.footnote))
+                        .foregroundStyle(tokens.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !isSessionCurrent {
+                        Text(L10n.text("ui.a2ui_stale_snapshot"))
+                            .font(themeStore.uiFont(.footnote, weight: .medium))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("a2ui.review.staleError")
+                    } else if let errorMessage {
+                        Text(verbatim: errorMessage)
+                            .font(themeStore.uiFont(.footnote))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("a2ui.review.error")
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: 620, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(tokens.surface)
+            .navigationTitle(L10n.text("ui.a2ui_redo_html_review"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.text("ui.cancel"), systemImage: "xmark") {
+                        dismiss()
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("a2ui.review.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("ui.a2ui_redo_html_append")) {
+                        do {
+                            try session.confirmAppend(in: controller, sessionStore: sessionStore)
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tokens.primaryAction)
+                    .foregroundStyle(tokens.primaryActionForeground)
+                    .disabled(!isSessionCurrent)
+                    .accessibilityIdentifier("a2ui.review.append")
+                }
+            }
+        }
+        .presentationSizing(DesktopSheetSizing(height: contentHeight.map { max(320, $0 + 76) }))
+        .presentationDetents(detents)
+        .onChange(of: isSessionCurrent, initial: true) { _, current in
+            if !current {
+                errorMessage = L10n.text("ui.a2ui_stale_snapshot")
+            }
+        }
     }
 }
 

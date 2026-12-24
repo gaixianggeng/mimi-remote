@@ -81,6 +81,26 @@ final class A2UIConversationController: ObservableObject {
         refreshErrorByScope[cardScope]
     }
 
+    /// 仅允许在当前连接授权、未在刷新且处于可重做校验失败态的可写会话中发起离线网页重做。
+    func redoDestination(
+        for cardScope: A2UICardScope,
+        in conversationScope: A2UIConversationScope,
+        sessionStore: SessionStore
+    ) -> ConversationQuoteDestination? {
+        guard currentScope == conversationScope,
+              let descriptor = descriptorsByScope[cardScope],
+              !isRefreshing(cardScope),
+              case .validationFailed(let failure) = statesByScope[cardScope],
+              failure.canRedoAsHTML,
+              sessionStore.canDisplayA2UI(scope: conversationScope, sessionID: descriptor.sessionID),
+              sessionStore.isA2UIDescriptorAuthorized(descriptor),
+              conversationScope.selection.hostScope == cardScope.hostScope,
+              conversationScope.selection.sessionID == cardScope.sessionID else {
+            return nil
+        }
+        return sessionStore.quoteDestination(for: conversationScope.selection)
+    }
+
     var cachedCardCount: Int { lruOrder.count }
     var inFlightCount: Int { inFlightTasks.count }
     var queuedFetchCount: Int { pendingFetches.count }
