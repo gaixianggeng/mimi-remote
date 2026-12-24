@@ -444,10 +444,15 @@ final class A2UIIntegrationTests: XCTestCase {
         // 先占住网关唯一的位置，确保两种 runtime 入口都进同一队列。
         let gate = AsyncGate()
         let entered = expectation(description: "first read holds slot")
+        let cancelling = expectation(description: "active read cancelling")
         let first = Task {
             try await active.withArtifactReadSlot {
                 entered.fulfill()
-                await gate.wait()
+                await withTaskCancellationHandler {
+                    await gate.wait()
+                } onCancel: {
+                    cancelling.fulfill()
+                }
             }
         }
         defer { Task { await gate.open() } }
@@ -468,16 +473,36 @@ final class A2UIIntegrationTests: XCTestCase {
         try await waitForArtifactQueue(active, count: 3)
         cancelled.cancel()
         try await waitForArtifactQueue(active, count: 2)
+        // 取消在途任务后，它的清理尚未结束，不能提前让下一次读取占用连接。
+        first.cancel()
+        await fulfillment(of: [cancelling], timeout: 3)
+        let queued = await active.queuedArtifactReadCountForTesting
+        XCTAssertEqual(queued, 2)
         XCTAssertTrue(lock.withLock { requests.isEmpty })
+
+        // 排队时同一张卡收到新授权。真正读取时必须使用新的记录。
+        let fresh = String(repeating: "d", count: 32)
+        transport.injectLiveGrant(artifactID: fresh)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await active.a2uiAccess(sessionID: "session-codex", item: item, blockID: block)?.artifactID != fresh {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Expected a fresh grant while waiting for the read slot")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
         await gate.open()
-        try await first.value
+        do {
+            try await first.value
+            XCTFail("Cancelled active read must not deliver a result")
+        } catch is CancellationError {}
         do {
             _ = try await cancelled.value
             XCTFail("Cancelled read must not run")
         } catch is CancellationError {}
         _ = try await html.value
         _ = try await form.value
-        XCTAssertEqual(lock.withLock { requests }, [htmlArtifact, validArtifactID])
+        XCTAssertEqual(lock.withLock { requests }, [htmlArtifact, fresh])
         XCTAssertEqual(transport.historyRefreshCount, 0)
         await runtime.shutdownForHostSwitch()
     }
@@ -652,6 +677,130 @@ final class A2UIIntegrationTests: XCTestCase {
         })
         XCTAssertTrue(store.a2uiDescriptorsByItem.isEmpty)
         await connection.disconnect()
+    }
+
+    @MainActor
+    func testChunkedTurnHistoryRevokesOnlyNonCompletedTurnsEvenAfterEviction() async throws {
+        try await verifyChunkedTurn(status: " failed ", shouldRevoke: true)
+        try await verifyChunkedTurn(status: "interrupted", during: .eviction, shouldRevoke: true)
+        try await verifyChunkedTurn(status: "inProgress", during: .unrelatedTurn, shouldRevoke: true)
+        try await verifyChunkedTurn(status: "completed", shouldRevoke: false)
+        try await verifyChunkedTurn(status: " ", shouldRevoke: false)
+        try await verifyChunkedTurn(status: nil, shouldRevoke: false)
+        try await verifyChunkedTurn(status: "failed", during: .otherThread, shouldRevoke: false)
+        try await verifyChunkedTurn(status: "failed", during: .corruptChunk, shouldRevoke: false)
+    }
+
+    @MainActor
+    func testChunkedTurnHistoryDoesNotOverwriteNewerGrantOutcomeOrConnection() async throws {
+        try await verifyChunkedTurn(status: "failed", during: .grant, shouldRevoke: false)
+        try await verifyChunkedTurn(status: "inProgress", during: .completion, shouldRevoke: false)
+        try await verifyChunkedTurn(status: "interrupted", during: .reconnect, shouldRevoke: false)
+        try await verifyChunkedTurn(status: "failed", during: .newerChunk, shouldRevoke: true)
+    }
+
+    private enum ChunkScenario {
+        case unchanged, eviction, unrelatedTurn, otherThread, corruptChunk, grant, completion, reconnect, newerChunk
+    }
+
+    @MainActor
+    private func verifyChunkedTurn(
+        status: String?, during scenario: ChunkScenario = .unchanged, shouldRevoke: Bool,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let (_, store, session) = Self.makeStores(
+            provider: "codex", negotiated: true, apiClient: A2UIStubSessionAPIClient()
+        )
+        let thread = session.id
+        let item = validItem
+        let block = validBlockID
+        let original = validArtifactID
+        let replacement = String(repeating: "c", count: 32)
+        var turn: [String: Any] = [
+            "id": item.turnID,
+            "items": [["type": "agentMessage", "id": item.itemID, "text": "[Example](./example.a2ui.jsonl)"]]
+        ]
+        turn["status"] = status
+        if scenario == .otherThread { turn["threadId"] = "another-thread" }
+        let bytes = try JSONSerialization.data(withJSONObject: ["data": [turn], "nextCursor": NSNull()] as [String: Any])
+        let manifest: [String: Any] = [
+            "ids": [String(repeating: "a", count: 22)], "byteCount": bytes.count,
+            "sha256": scenario == .corruptChunk ? String(repeating: "0", count: 64) : Self.sha256Hex(bytes)
+        ]
+        let runtime = Self.makeRuntime(
+            provider: "codex", endpoint: "https://ok.a2ui.invalid", allowsA2UI: true,
+            transportFactory: {
+                A2UIScriptedTransport(
+                    sessionID: thread, turnID: item.turnID, itemID: item.itemID, blockID: block,
+                    artifactID: original, grantOnConnect: false,
+                    historyResults: ["thread/turns/list": ["mimiHistoryPage": manifest]]
+                )
+            }, configuration: .ephemeral
+        )
+        let active = try await runtime.ensureConnection()
+        let (events, continuation) = AsyncStream<A2UIArtifactEvent>.makeStream()
+        await active.setA2UIEventHandler { continuation.yield($0) }
+        func grant(_ id: String) -> String {
+            #"""
+            {"method":"item/completed","params":{"threadId":"\#(thread)","turnId":"turn-1",
+             "item":{"id":"item-1","type":"agentMessage","text":"Options"}},"mimiPresentation":{"blocks":[
+             {"blockId":"\#(block)","artifactId":"\#(id)","threadId":"\#(thread)","turnId":"turn-1",
+              "itemId":"item-1","anchor":0,"kind":"a2ui","relativePath":"options.a2ui.jsonl"}]}}
+            """#
+        }
+        await active.ingestTextForTesting(grant(original))
+        let freshGrant = grant(replacement)
+        let request = CodexAppServerRequestBuilder(allowlistedProjects: []).threadTurnsList(threadID: thread, limit: 1)
+        do {
+            _ = try await runtime.sendHistoryPage(request, timeout: 3) { id in
+                let chunk = FileReadResponse(
+                    path: "agentd-history-output://" + id, name: "part", contentType: "application/octet-stream",
+                    size: Int64(bytes.count), contentBase64: bytes.base64EncodedString()
+                )
+                switch scenario {
+                case .eviction:
+                    _ = await active.evictA2UIAccess(
+                        sessionID: thread, item: item, blockID: block, matchingArtifactID: original
+                    )
+                case .grant:
+                    await active.ingestTextForTesting(freshGrant)
+                case .completion, .unrelatedTurn:
+                    let target = scenario == .completion ? item.turnID : "other-turn"
+                    await active.ingestTextForTesting(
+                        #"{"method":"turn/completed","params":{"threadId":"\#(thread)","turn":{"id":"\#(target)","status":"completed"}}}"#
+                    )
+                case .reconnect:
+                    await runtime.retireConnection(active)
+                    let next = try await runtime.ensureConnection()
+                    await next.setA2UIEventHandler { continuation.yield($0) }
+                    await next.ingestTextForTesting(freshGrant)
+                case .newerChunk:
+                    // 相同清单再次到达且先下载完，旧页不能再发第二次撤销。
+                    _ = try await runtime.sendHistoryPage(request, timeout: 3) { _ in chunk }
+                default:
+                    break
+                }
+                return chunk
+            }
+            XCTAssertNotEqual(scenario, .corruptChunk, file: file, line: line)
+        } catch HistoryChunkFailure.invalidContent where scenario == .corruptChunk {}
+        continuation.finish()
+        var revoked: [A2UIArtifactEvent] = []
+        var grants = 0
+        for await event in events {
+            store.applyA2UIArtifactEvent(event)
+            if case .revokedTurn = event { revoked.append(event) }
+            if case .granted = event { grants += 1 }
+        }
+        let replaced = scenario == .grant || scenario == .reconnect
+        XCTAssertEqual(grants, replaced ? 2 : 1, file: file, line: line)
+        let expected: A2UIArtifactEvent = .revokedTurn(runtimeProvider: "codex", sessionID: thread, turnID: item.turnID)
+        XCTAssertEqual(revoked, shouldRevoke ? [expected] : [], file: file, line: line)
+        XCTAssertEqual(store.a2uiDescriptorsByItem.isEmpty, shouldRevoke, file: file, line: line)
+        let current = try await runtime.ensureConnection()
+        let access = await current.a2uiAccess(sessionID: thread, item: item, blockID: block)
+        XCTAssertEqual(access?.artifactID, shouldRevoke ? nil : (replaced ? replacement : original), file: file, line: line)
+        await runtime.shutdownForHostSwitch()
     }
 
     @MainActor
