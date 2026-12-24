@@ -700,7 +700,7 @@ final class A2UIIntegrationTests: XCTestCase {
             return .loaded(data: payload, contentVersion: version)
         }
 
-        // 打开 9 张卡片验证：并发永不超过 2，且 LRU 缓存上限 = 8 会驱逐第 0 张并使其预览快照失效。
+        // 同一绑定下串行读取 9 张卡片。缓存上限为 8，第 0 张的预览快照应在驱逐后失效。
         let firstScope = controller.cardScope(for: descriptors[0], messageID: "msg-0", in: scope)
         controller.open(descriptors[0], messageID: "msg-0", in: scope, sessionStore: sessionStore, automatic: false)
         try await Self.waitUntil { controller.state(for: firstScope, in: scope) == .ready }
@@ -711,7 +711,7 @@ final class A2UIIntegrationTests: XCTestCase {
             controller.open(descriptors[idx], messageID: "msg-\(idx)", in: scope, sessionStore: sessionStore, automatic: false)
         }
         try await Self.waitUntil { controller.inFlightCount == 0 && controller.queuedFetchCount == 0 }
-        XCTAssertLessThanOrEqual(maxObservedConcurrent, A2UIConversationController.maxConcurrentFetches)
+        XCTAssertEqual(maxObservedConcurrent, 1, "The gateway accepts a single read per binding")
         XCTAssertEqual(controller.cachedCardCount, A2UIConversationController.maxCachedCards)
         XCTAssertNil(controller.formStore.runtime(for: firstScope))
         XCTAssertFalse(controller.formStore.isSnapshotCurrent(firstSnapshot, sessionStore: sessionStore))

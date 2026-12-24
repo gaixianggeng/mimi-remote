@@ -15,12 +15,13 @@ enum A2UICardPresentationState: Equatable {
 ///
 /// 职责边界：
 /// - 统一持有 `A2UIFormSessionStore`（官方 `A2UICore` 隔离运行时），单行不私持网络任务或未校验载荷；
-/// - 维护有界 LRU 卡片缓存（上限 8 张）与并发读取上限（上限 2 路），驱逐时立即取消在途请求并递增 `stateVersion` 使旧预览表失效；
+/// - 维护有界 LRU 卡片缓存（上限 8 张），驱逐时立即取消在途请求并递增 `stateVersion` 使旧预览表失效；
 /// - 作用域切换、回合吊销或内存告警时立即取消全部在途请求并丢弃迟到响应。
 @MainActor
 final class A2UIConversationController: ObservableObject {
     static let maxCachedCards = 8
-    static let maxConcurrentFetches = 2
+    // 同一网关连接绑定只允许一次读取。两张卡可同时展开，读取按队列依次执行。
+    static let maxConcurrentFetches = 1
     static let maxAutoExpandedPerMessage = 2
 
     let formStore = A2UIFormSessionStore()
@@ -334,8 +335,8 @@ final class A2UIConversationController: ObservableObject {
             defer {
                 if self.inFlightTasks[scope]?.token == token {
                     self.inFlightTasks.removeValue(forKey: scope)
+                    self.refreshingScopes.remove(scope)
                 }
-                self.refreshingScopes.remove(scope)
                 self.drainFetchQueue()
             }
 
