@@ -1274,7 +1274,7 @@ extension SessionStore {
                           nextSessions.indices.contains(existingIndex) else {
                         return incoming
                     }
-                    return sessionPreservingSubagentOwnership(nextSessions[existingIndex], withKnown: incoming)
+                    return preservingScannedContent(nextSessions[existingIndex], refreshing: incoming)
                 }
             } else {
                 resolvedPageSessions = pageSessions

@@ -281,7 +281,7 @@ extension SessionStore {
         guard let workspace else {
             return alignSessionToKnownWorkspace(item)
         }
-        return AgentSession(
+        var projected = AgentSession(
             id: item.id,
             projectID: workspace.id,
             project: workspace.name,
@@ -319,6 +319,10 @@ extension SessionStore {
             cwdMissing: item.cwdMissing,
             context: item.context
         )
+        projected.codexReceipt = item.codexReceipt
+        projected.codexStateConnection = item.codexStateConnection
+        projected.desktopTurn = item.desktopTurn
+        return projected
     }
 
     func alignSessionToKnownWorkspace(_ item: AgentSession) -> AgentSession {
@@ -408,7 +412,7 @@ extension SessionStore {
             guard let existing = sessionsByID[incoming.id] else {
                 return incoming
             }
-            return sessionPreservingSubagentOwnership(existing, withKnown: incoming)
+            return preservingScannedContent(existing, refreshing: incoming)
         }
         mergeSessionPage(qualitySafeSessions)
     }
@@ -900,6 +904,7 @@ extension SessionStore {
     }
 
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
+        codexSessionSync.prune(validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity
         // 继续留在字典里没有业务价值，长时间浏览大量历史时还会慢慢堆内存。
         historyPreviousCursorBySessionID = historyPreviousCursorBySessionID.filter { validSessionIDs.contains($0.key) }

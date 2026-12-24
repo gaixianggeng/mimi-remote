@@ -330,6 +330,10 @@ struct RootView: View {
             await refreshLockScreenApprovalLifecycle()
         }
         .task(id: sessionListPollingTaskID) {
+            guard scenePhase == .active, !appStore.hasNoConfiguredHost else { return }
+            await sessionStore.monitorDesktopTurns()
+        }
+        .task(id: sessionListPollingTaskID) {
             guard scenePhase == .active, !appStore.hasNoConfiguredHost else {
                 return
             }
@@ -412,6 +416,7 @@ struct RootView: View {
             hostStatusStore.cancel()
             sessionStore.cancelMimiRelay()
         }
+        .environment(\.desktopStatusRows, sessionStore.desktopStatusRows)
         .environment(\.deviceConnectionPhase, deviceConnectionPhase)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)

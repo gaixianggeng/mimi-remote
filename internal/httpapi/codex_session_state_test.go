@@ -1,0 +1,133 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestCodexPageReadStates(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		p, dir := newCodexInboundPolicyForTest(t)
+		id := json.RawMessage("1")
+		if err := p.rememberPendingThreadRequest(&id, appServerGatewayPendingThreadRequest{
+			method: "thread/list", globalDiscovery: global, cwd: dir, scopeID: "project",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte(fmt.Sprintf(`{"id":1,"result":{"data":[{"id":"a","cwd":%q,"status":{"type":"notLoaded"}}],"nextCursor":null,"readStates":{"a":{"firstUnread":{"type":"turn","turnId":"one"},"revision":"current","extra":"discard"},"filtered":{"revision":"unauthorized"}}}}`, dir))
+		out, forward, err := p.observeUpstreamFrame(websocket.TextMessage, payload)
+		if err != nil || !forward || bytes.Contains(out, []byte("unauthorized")) || bytes.Contains(out, []byte("discard")) || !bytes.Contains(out, []byte("current")) {
+			t.Fatalf("page global=%t forward=%t err=%v result=%s", global, forward, err, out)
+		}
+	}
+	if pageReadStates("codex", nil, nil) != nil || string(pageReadStates("codex", json.RawMessage("null"), nil)) != "null" || string(pageReadStates("codex", json.RawMessage("{}"), nil)) != "{}" {
+		t.Fatal("missing, null, and empty must remain distinct")
+	}
+}
+
+func TestCodexReadStateEdits(t *testing.T) {
+	const edit = `{"id":1,"method":"thread/readState/update","params":{"threadId":"allowed","expectedRevision":"v1","operation":{"type":"read"}}}`
+	for _, tc := range []struct {
+		name    string
+		payload string
+		deny    bool
+	}{
+		{"read", edit, false},
+		{"unread", strings.Replace(edit, `"read"`, `"unread"`, 1), false},
+		{"unsupported", strings.Replace(edit, `"read"`, `"force"`, 1), true},
+		{"missing revision", strings.Replace(edit, "v1", "", 1), true},
+		{"other", strings.Replace(edit, "allowed", "other", 1), true},
+		{"extra", strings.Replace(edit, `"read"`, `"read","force":true`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newCodexInboundPolicyForTest(t)
+			_, err := p.validateClientFrame(websocket.TextMessage, []byte(tc.payload))
+			if (err != nil) != tc.deny {
+				t.Fatalf("unexpected edit decision %v", err)
+			}
+		})
+	}
+	for _, restrict := range []func(*appServerGatewayAllowedThread){
+		func(a *appServerGatewayAllowedThread) { a.readOnlySubagent = true; a.readOnly = true },
+		func(a *appServerGatewayAllowedThread) { a.readOnlyBrowseScope = true; a.readOnly = true },
+		func(a *appServerGatewayAllowedThread) { a.pushSeededOnly = true },
+		func(a *appServerGatewayAllowedThread) { a.cwdMissing = true },
+		func(a *appServerGatewayAllowedThread) { a.scopeID = "revoked" },
+	} {
+		p, _ := newCodexInboundPolicyForTest(t)
+		a := p.allowedThreads["allowed"]
+		restrict(&a)
+		p.allowedThreads["allowed"] = a
+		if _, err := p.validateClientFrame(websocket.TextMessage, []byte(edit)); err == nil {
+			t.Fatal("restricted edit")
+		}
+	}
+	p, _ := newCodexInboundPolicyForTest(t)
+	note := json.RawMessage(`{"threadId":"allowed","readState":{"revision":"next","firstUnread":null}}`)
+	if !p.allowReadStateNotification(note) {
+		t.Fatal("missing authorized change")
+	}
+	delete(p.allowedThreads, "allowed")
+	if p.allowReadStateNotification(note) {
+		t.Fatal("global cache only")
+	}
+	if _, err := p.validateClientFrame(websocket.TextMessage, []byte(edit)); err == nil {
+		t.Fatal("global edit")
+	}
+}
+
+func TestCodexVisibleReceiptBatch(t *testing.T) {
+	const request = `{"id":1,"method":"thread/list","params":{"mimiAppServerOnly":true,"useStateDbOnly":true,"limit":1,"includedThreadIds":["allowed"]}}`
+	for _, invalid := range []string{
+		strings.Replace(request, "allowed", "unlisted", 1),
+		strings.Replace(request, "true", "false", 1),
+		strings.Replace(request, "1,\"included", "2,\"included", 1),
+		strings.Replace(request, "\"limit\"", "\"cursor\":\"other\",\"limit\"", 1),
+	} {
+		p, _ := newCodexInboundPolicyForTest(t)
+		if _, err := p.validateClientFrame(websocket.TextMessage, []byte(invalid)); err == nil {
+			t.Fatal("accepted invalid receipt batch")
+		}
+	}
+	for _, returned := range []string{"allowed", "other"} {
+		p, dir := newCodexInboundPolicyForTest(t)
+		out, err := p.validateClientFrame(websocket.TextMessage, []byte(request))
+		if err != nil || !bytes.Contains(out, []byte("includedThreadIds")) || bytes.Contains(out, []byte("mimiAppServerOnly")) {
+			t.Fatalf("invalid forwarding %v", err)
+		}
+		payload := fmt.Sprintf(`{"id":1,"result":{"data":[{"id":%q,"cwd":%q}],"nextCursor":null,"readStates":{"allowed":{"revision":"v"},"other":{"revision":"private"}}}}`, returned, dir)
+		result, forward, policyErr := p.observeUpstreamFrame(websocket.TextMessage, []byte(payload))
+		if returned == "allowed" {
+			if policyErr != nil || !forward || !bytes.Contains(result, []byte("readStates")) || bytes.Contains(result, []byte("private")) {
+				t.Fatalf("incorrect authorized batch %v", policyErr)
+			}
+		} else if forward || policyErr == nil {
+			t.Fatal("upstream ignored filter")
+		}
+	}
+}
+
+func TestCodexDesktopStatusProbe(t *testing.T) {
+	for _, tc := range []struct {
+		end   string
+		valid bool
+	}{{`,"completedAt":null`, true}, {`,"completedAt":10`, true}, {"", false}, {`,"completedAt":"bad"`, false}} {
+		p, _ := newCodexInboundPolicyForTest(t)
+		p.router.codexWriterLocks = &stubGatewayWriterLocks{held: map[string]struct{}{"allowed": {}}, known: true}
+		request := []byte(`{"id":1,"method":"thread/turns/list","params":{"threadId":"allowed","itemsView":"notLoaded","limit":1,"sortDirection":"desc","mimiStatusProbe":true}}`)
+		out, err := p.validateClientFrame(websocket.TextMessage, request)
+		if err != nil || bytes.Contains(out, []byte("mimiStatusProbe")) {
+			t.Fatalf("probe admission %v", err)
+		}
+		payload := []byte(`{"id":1,"result":{"data":[{"id":"sample","status":"interrupted","startedAt":2` + tc.end + `,"items":[{"text":"unused"}]}]}}`)
+		got, forward, err := p.observeUpstreamFrame(websocket.TextMessage, payload)
+		if err != nil || !forward || bytes.Contains(got, []byte("unused")) || !bytes.Contains(got, []byte(`"writerHeldElsewhere":true`)) || bytes.Contains(got, []byte("sample")) != tc.valid {
+			t.Fatalf("probe response %s %v", got, err)
+		}
+	}
+}

@@ -19,6 +19,9 @@ extension SessionStore {
                 requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
             )
         }
+        appStore.codexReceiptObserver = { [weak self] id, receipt in
+            self?.acceptReceipt(receipt, for: id)
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
@@ -62,6 +65,11 @@ extension SessionStore {
             } else if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
                 item.externalSyncState = nil
             }
+            if item.writerHeldElsewhere != true {
+                item.desktopTurn = nil
+            } else if item.codexStateConnection != nil && item.desktopTurn == nil {
+                item.desktopTurn = .unknown
+            }
             item.cwdMissing = incoming.cwdMissing
             // 待处理的审批 / 补充输入也以快照为准：别的客户端答复后会话转为运行或空闲，
             // 这里不清掉旧请求，列表就会一直把它归在「待你处理」。仍在等待但快照没带载荷
@@ -81,6 +89,19 @@ extension SessionStore {
             || incoming.externalSyncState?.lastSyncReason == .released
             || (incoming.externalSyncState?.transcriptRevision != nil
                 && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
+        if existing.codexStateConnection != nil {
+            prepareCodexSyncScope()
+            if sessionsByID[incoming.id]?.writerHeldElsewhere == true {
+                if hasExternalSyncSignal || existing.writerHeldElsewhere != true {
+                    codexSessionSync.changed.insert(incoming.id)
+                }
+            } else {
+                codexSessionSync.lastSuccess[incoming.id] = nil
+                codexSessionSync.unconfirmed[incoming.id] = nil
+                codexSessionSync.confirmedRunning[incoming.id] = nil
+                codexSessionSync.changed.remove(incoming.id)
+            }
+        }
         guard didChange || hasExternalSyncSignal else {
             return
         }
@@ -134,22 +155,30 @@ extension SessionStore {
 }
 
 extension AppStore {
+    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
+    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
+        let runtime = bundle.codex
+        let receive: @Sendable (SessionID, CodexReadReceipt) -> Void = { [weak self, weak runtime] id, receipt in
+            Task { @MainActor in
+                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime else { return }
+                self.codexReceiptObserver?(id, receipt)
+            }
+        }
+        Task { await runtime.setReceiptObserver(receive) }
+        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.sessionIndexObserver?(session)
+            }
+        }
+    }
+
     func installMemberIndexObserver(on bundle: AppServerRuntimeBundle) {
         bundle.setMemberIndexObserver { [weak self, weak bundle] update in
             // Preserve delivery order from each runtime across reset/reconnect.
             DispatchQueue.main.async { [weak self, weak bundle] in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
                 self.memberIndex.receive(update)
-            }
-        }
-    }
-
-    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
-    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
-        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
-            Task { @MainActor in
-                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                self.sessionIndexObserver?(session)
             }
         }
     }
