@@ -2960,6 +2960,7 @@ extension SessionStore {
         lastSessionLibraryIndexRefreshAt = nil
         deferredSessionLibraryCommits.removeAll()
         scrollingConversationOwners.removeAll()
+        scrollingSessionListOwners.removeAll()
         isWorkspaceHorizontalScrollActive = false
         sessionListReconciliationTasksByProjectID.values.forEach { $0.cancel() }
         sessionListReconciliationTasksByProjectID = [:]
