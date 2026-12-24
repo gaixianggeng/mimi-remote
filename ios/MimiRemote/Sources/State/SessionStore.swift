@@ -264,7 +264,7 @@ final class SessionStore: ObservableObject {
     @Published var desktopHandoffInFlight: HostSessionLease?
     @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
     @Published var desktopOrigins: [HostSessionLease: SessionID] = [:]
-    var desktopProgressCheckID: UUID?
+    var desktopProgressCheckIDs: [HostSessionLease: UUID] = [:]
     /// 仅在用户主动触发 writer 重试（`retrySelectedSessionWriterAccess`）期间非空，
     /// 避免被动打开或后台状态变化把已可用的电脑队列输入框盖成「正在连接…」。
     @Published var writerConflictRetryLease: HostSessionLease?

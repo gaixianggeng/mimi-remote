@@ -139,6 +139,7 @@ extension SessionStore {
         let queues = desktopQueues
         desktopRecovery = nil
         desktopHandoffInFlight = nil
+        desktopProgressCheckIDs.removeAll()
         desktopQueues.removeAll()
         if !clearData {
             restoreDesktopQueues(queues, from: appStore.activeHostScope)
@@ -858,6 +859,7 @@ extension SessionStore {
             desktopHandoffInFlight = nil
             writerConflictRetryLease = nil
             desktopQueueVerifiedHostScopes.removeAll()
+            desktopProgressCheckIDs.removeAll()
             desktopQueues.removeAll()
             restoreDesktopQueues(previousQueues, from: previousHostScope)
         }

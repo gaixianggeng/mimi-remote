@@ -1677,7 +1677,111 @@ final class DesktopQueueStoreTests: XCTestCase {
             goal: nil, firstQueued: .init(id: "head", clientID: "q", preview: "text"), supportsQueueStart: true
         )
         await store.refreshDesktopQueueInterruption(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.interruptedTurnID, nil)
+    }
+
+    func testSupersedingAutomaticInterruptionRefreshTransfersCheckingCleanup() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let id = fixture.source.id
+        var gates: [CheckedContinuation<Void, Never>] = []
+        desktop.onSnapshot = { _ in
+            await withCheckedContinuation { continuation in
+                gates.append(continuation)
+            }
+        }
+        desktop.snapshots[id] = DesktopTurnSnapshot(
+            sessionID: id, cwd: fixture.source.dir, turnID: "turn-1", interruptedAt: Date(),
+            goal: nil, firstQueued: .init(id: "head", clientID: "q", preview: "text"), supportsQueueStart: true
+        )
+
+        // 场景 1：先发手动检查早于后发自动检查返回，isChecking 保持到后发结束才归零。
+        let manual = Task { await store.refreshDesktopQueueInterruption(for: lease, userInitiated: true) }
+        for _ in 0..<20 where gates.count < 1 { await Task.yield() }
+        XCTAssertEqual(gates.count, 1)
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, true)
+
+        let auto = Task { await store.refreshDesktopQueueInterruption(for: lease, userInitiated: false) }
+        for _ in 0..<20 where gates.count < 2 { await Task.yield() }
+        XCTAssertEqual(gates.count, 2)
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, true)
+
+        desktop.snapshots[id] = nil
+        gates[0].resume()
+        await manual.value
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, true)
+
+        gates[1].resume()
+        await auto.value
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, false)
+        XCTAssertNil(store.desktopProgressCheckIDs[lease])
         XCTAssertNil(store.desktopQueues[lease]?.interruptedTurnID)
+
+        // 场景 2：后发自动检查先返回，isChecking 立即归零，早发手动检查晚到不覆盖。
+        gates.removeAll()
+        desktop.snapshots[id] = DesktopTurnSnapshot(
+            sessionID: id, cwd: fixture.source.dir, turnID: "turn-2", interruptedAt: Date(),
+            goal: nil, firstQueued: .init(id: "head", clientID: "q", preview: "text"), supportsQueueStart: true
+        )
+        let manual2 = Task { await store.refreshDesktopQueueInterruption(for: lease, userInitiated: true) }
+        for _ in 0..<20 where gates.count < 1 { await Task.yield() }
+        XCTAssertEqual(gates.count, 1)
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, true)
+
+        let auto2 = Task { await store.refreshDesktopQueueInterruption(for: lease, userInitiated: false) }
+        for _ in 0..<20 where gates.count < 2 { await Task.yield() }
+        XCTAssertEqual(gates.count, 2)
+
+        gates[1].resume()
+        await auto2.value
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, false)
+        XCTAssertEqual(store.desktopQueues[lease]?.interruptedTurnID, "turn-2")
+
+        desktop.snapshots[id] = nil
+        gates[0].resume()
+        await manual2.value
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, false)
+        XCTAssertNil(store.desktopProgressCheckIDs[lease])
+        XCTAssertEqual(store.desktopQueues[lease]?.interruptedTurnID, "turn-2")
+    }
+
+    func testInterruptionRefreshTrackingIsIsolatedPerLease() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease1 = fixture.sourceLease
+        let second = makeSession(
+            id: "desktop-second", projectID: fixture.source.projectID, title: "Second",
+            status: "running", source: "codex", resumeID: "thread-2"
+        )
+        store.sessions.append(second)
+        let lease2 = HostSessionLease(hostScope: lease1.hostScope, sessionID: second.id)
+        store.activeWriterConflictLeases.insert(lease2)
+        store.desktopQueues[lease2] = DesktopQueueState(available: true)
+
+        var firstGate: CheckedContinuation<Void, Never>?
+        desktop.onSnapshot = { sessionID in
+            guard sessionID == fixture.source.id else { return }
+            await withCheckedContinuation { continuation in
+                firstGate = continuation
+            }
+        }
+
+        let check1 = Task { await store.refreshDesktopQueueInterruption(for: lease1, userInitiated: true) }
+        for _ in 0..<20 where firstGate == nil { await Task.yield() }
+        XCTAssertNotNil(firstGate)
+        XCTAssertEqual(store.desktopQueues[lease1]?.isChecking, true)
+
+        store.selectedSessionID = second.id
+        await store.refreshDesktopQueueInterruption(for: lease2, userInitiated: false)
+        XCTAssertNil(store.desktopProgressCheckIDs[lease2])
+        XCTAssertNotNil(store.desktopProgressCheckIDs[lease1])
+        XCTAssertEqual(store.desktopQueues[lease1]?.isChecking, true)
+
+        firstGate?.resume()
+        await check1.value
+        XCTAssertEqual(store.desktopQueues[lease1]?.isChecking, false)
+        XCTAssertNil(store.desktopProgressCheckIDs[lease1])
     }
 
     func testDismissStalledDesktopTextClearsAllQueuedReceiptsInOneAction() async throws {
@@ -1925,6 +2029,7 @@ private final class TestDesktopQueue: DesktopContinuationClient {
     var statuses: [String] = []
     var onStatus: (@MainActor () -> Void)?
     var snapshots: [SessionID: DesktopTurnSnapshot] = [:]
+    var onSnapshot: (@MainActor (SessionID) async -> Void)?
     var handoff: [DesktopHandoffRequest] = []
     var resumed: [SessionID] = []
     var actions: [DesktopResumeAction] = []
@@ -1952,7 +2057,8 @@ private final class TestDesktopQueue: DesktopContinuationClient {
                      confirmationID: !request.confirmed && prepareState == "ready" ? "preview" : nil)
     }
     func desktopSnapshot(sessionID: SessionID, includeInterrupted: Bool) async throws -> DesktopTurnSnapshot? {
-        await MainActor.run { snapshots[sessionID] }
+        if let onSnapshot { await onSnapshot(sessionID) }
+        return await MainActor.run { snapshots[sessionID] }
     }
     func resumeDesktopTurn(
         _ snapshot: DesktopTurnSnapshot, action: DesktopResumeAction,

@@ -249,18 +249,22 @@ extension SessionStore {
               !state.isSending, !isNetworkUnavailable, let source = selectedSession else { return }
         let selection = currentSelectionLease()
         let checkID = UUID()
-        desktopProgressCheckID = checkID
-        let tracksChecking = userInitiated && state.pendingID == nil && !state.isChecking
-        if tracksChecking { desktopQueues[lease]?.isChecking = true }
+        desktopProgressCheckIDs[lease] = checkID
+        // pendingID 为空时 isChecking 只由中断核对持有；后发自动核对接替 ID 时须承接清理责任。
+        let ownsChecking = state.pendingID == nil && (userInitiated || state.isChecking)
+        if ownsChecking && !state.isChecking { desktopQueues[lease]?.isChecking = true }
         defer {
-            if tracksChecking, desktopProgressCheckID == checkID, desktopQueues[lease]?.pendingID == nil {
-                desktopQueues[lease]?.isChecking = false
+            if desktopProgressCheckIDs[lease] == checkID {
+                desktopProgressCheckIDs.removeValue(forKey: lease)
+                if ownsChecking, desktopQueues[lease]?.pendingID == nil {
+                    desktopQueues[lease]?.isChecking = false
+                }
             }
         }
         do {
             let snapshot = try await desktopContinuationClient(for: lease.sessionID)
                 .desktopSnapshot(sessionID: lease.sessionID, includeInterrupted: true)
-            guard !Task.isCancelled, desktopProgressCheckID == checkID, isSelectionLeaseCurrent(selection),
+            guard !Task.isCancelled, desktopProgressCheckIDs[lease] == checkID, isSelectionLeaseCurrent(selection),
                   desktopQueueLease == lease, selectedSession?.dir == source.dir,
                   desktopQueues[lease]?.pendingID == state.pendingID,
                   desktopQueues[lease]?.latestTurnID == state.latestTurnID else { return }
@@ -469,6 +473,7 @@ extension SessionStore {
 
     func releaseDesktopQueue(for lease: HostSessionLease) {
         guard let state = desktopQueues[lease], !state.isSending else { return }
+        desktopProgressCheckIDs.removeValue(forKey: lease)
         desktopQueues.removeValue(forKey: lease)
         // 只带回明确未发出的文字，原草稿的附件和正文仍保留。
         if !state.text.isEmpty && appStore.activeHostScope == lease.hostScope {
