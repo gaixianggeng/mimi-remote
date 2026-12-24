@@ -103,6 +103,10 @@ func (p *appServerGatewayPolicy) chunkSingleHistoryPage(payload []byte, frame ap
 	p.recordHistoryResponseBudget(request, len(payload))
 	p.rememberHistoryContinuation(request, result)
 	p.router.observeAgentProducedFiles(payload)
+	// 分块分支提前返回。与普通页一样，只从通过归属和连接代次校验的正文记录轮次状态。
+	if p.enforcesInboundThreadAuthorization() {
+		p.recordHistoryTurnOutcomes(payload, request)
+	}
 	return upstreamFrameDecision{
 		forwardPayload: manifest, forward: true, targetSinkGen: pending.clientSinkGen, releasePins: release,
 	}, true

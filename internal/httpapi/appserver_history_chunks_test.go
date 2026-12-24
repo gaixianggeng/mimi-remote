@@ -27,7 +27,7 @@ func TestHistoryPageChunksRoundTrip(t *testing.T) {
 				t.Fatalf("分块能力只允许在 gateway 本地使用，err=%v", err)
 			}
 			// 正文内含重复块，且一个中文字符跨越块边界。
-			prefix := `{"data":[{"id":"turn","items":[{"id":"item","type":"agentMessage","text":"`
+			prefix := `{"data":[{"id":"turn","status":"completed","items":[{"id":"item","type":"agentMessage","text":"`
 			suffix := `"}]}],"nextCursor":"next"}`
 			if method == "thread/items/list" {
 				prefix = `{"data":[{"turnId":"turn","item":{"id":"item","type":"agentMessage","text":"`
@@ -38,6 +38,9 @@ func TestHistoryPageChunksRoundTrip(t *testing.T) {
 			rewritten, forward, err := p.observeUpstreamFrame(websocket.TextMessage, payload)
 			if !forward || err != nil || len(rewritten) > 2048 {
 				t.Fatalf("单条超限应返回小型清单，forward=%v bytes=%d err=%v", forward, len(rewritten), err)
+			}
+			if p.isHistoryTurnCompletedForA2UI("allowed", "turn") != (method == "thread/turns/list") {
+				t.Fatal("分块轮次页必须保留终态，单独的明细页不能证明轮次已完成")
 			}
 			var envelope struct {
 				ID     string `json:"id"`
