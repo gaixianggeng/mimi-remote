@@ -1,9 +1,11 @@
 import BasicCatalog
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
 @MainActor
-final class A2UIFormStateAndReviewTests: XCTestCase {
+final class A2UIFormStateAndReviewTests: XCTestCase, HostedAccessibilityQuerying {
     private let basicCatalogURI = V10BasicCatalog.catalogURI
 
     private let hostA = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
@@ -424,6 +426,32 @@ final class A2UIFormStateAndReviewTests: XCTestCase {
         XCTAssertEqual(fresh.textSummary, "Release lane: Canary")
     }
 
+    func testRedoReviewClearsStaleMessageWhenWriteAccessReturns() async throws {
+        let (store, controller, scope, card, _) = try await loadRedoFixture(
+            provider: "codex", writable: true, payload: Data("{}".utf8)
+        )
+        let destination = try XCTUnwrap(controller.redoDestination(for: card, in: scope, sessionStore: store))
+        let review = A2UIRedoHTMLReviewSession(cardScope: card, conversationScope: scope, destination: destination)
+        try await assertPermissionRecovery(
+            in: A2UIRedoHTMLReviewSheetView(session: review, controller: controller), store: store
+        )
+    }
+
+    func testFormReviewClearsStaleMessageWhenWriteAccessReturns() async throws {
+        let store = makeStore(writable: true)
+        let host = store.appStore.activeHostScope
+        let card = A2UICardScope(hostScope: host, sessionID: "thread", messageID: "msg-1", blockOrdinal: 0)
+        let forms = A2UIFormSessionStore()
+        forms.load(jsonl: A2UIP0Prompt.writableExampleJSONL, for: card)
+        let snapshot = try XCTUnwrap(forms.captureReviewSnapshot(for: card, sessionStore: store))
+        let review = A2UIFrozenReviewSession(snapshot: snapshot)
+        try await assertPermissionRecovery(in: A2UIReviewSheetView(session: review, formStore: forms), store: store) {
+            // 只读期间其他卡片刷新，不应让这一张未编辑的快照永久失效。
+            let other = A2UICardScope(hostScope: host, sessionID: "thread", messageID: "msg-2", blockOrdinal: 0)
+            forms.load(jsonl: A2UIP0Prompt.writableExampleJSONL, for: other)
+        }
+    }
+
     func testStaleSnapshotRejectedAfterReloadEvictionSessionSwitchAndDisconnect() throws {
         let sessionStore = makeStore(writable: true)
         let hostScope = sessionStore.appStore.activeHostScope
@@ -591,6 +619,49 @@ final class A2UIFormStateAndReviewTests: XCTestCase {
 }
 
 private extension A2UIFormStateAndReviewTests {
+    func assertPermissionRecovery<Content: View>(
+        in view: Content, store: SessionStore, whileReadOnly: () -> Void = {}
+    ) async throws {
+        let original = try XCTUnwrap(store.sessions.first)
+        let draft = ComposerDraftSnapshot(text: "Keep me", attachments: [], voiceDraftNeedsReview: false)
+        store.saveComposerDraft(draft, for: .session(original.id))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let root = view.environmentObject(store).environmentObject(ThemeStore()).environment(\.accessibilityEnabled, true)
+        window.rootViewController = UIHostingController(rootView: root)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func element(_ name: String) -> NSObject? {
+            findAccessibilityElement(identifier: "a2ui.review.\(name)", in: window)
+        }
+
+        try await A2UIIntegrationTests.waitUntil {
+            element("summary") != nil && element("append")?.accessibilityTraits.contains(.notEnabled) == false
+        }
+        var readOnly = original
+        readOnly.canAcceptDirectInput = false
+        store.sessions = [readOnly]
+        whileReadOnly()
+        try await A2UIIntegrationTests.waitUntil {
+            element("staleError") != nil && element("append")?.accessibilityTraits.contains(.notEnabled) == true
+        }
+        XCTAssertEqual(store.composerDraft(for: .session(original.id)), draft)
+
+        store.sessions = [original]
+        try await A2UIIntegrationTests.waitUntil {
+            element("staleError") == nil && element("append")?.accessibilityTraits.contains(.notEnabled) == false
+        }
+        XCTAssertNotNil(element("summary"))
+        XCTAssertNil(element("error"))
+        XCTAssertEqual(store.composerDraft(for: .session(original.id)), draft)
+    }
+
     func assertSemanticConflict(
         oldJSONL: String,
         editFieldID: String,
