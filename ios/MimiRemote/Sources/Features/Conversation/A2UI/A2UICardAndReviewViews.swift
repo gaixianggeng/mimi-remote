@@ -1,4 +1,5 @@
 import A2UISwiftUI
+import BasicCatalog
 import SwiftUI
 
 /// 承载单张隔离官方 A2UI 表单卡片：包含冲突处理区、官方 `Surface` 渲染、重置与「预览并加入草稿」入口。
@@ -83,8 +84,11 @@ private struct A2UIReadyFormCardBody: View {
 
             Surface(
                 viewModel: runtime.surfaceViewModel,
-                catalog: A2UIMimiCatalog.catalog
+                catalogs: [A2UIMimiCatalog.catalog, A2UIMimiVisualCatalog.catalog],
+                defaultCatalogID: V10BasicCatalog.catalogURI
             )
+            .environment(\.a2uiCardRuntime, runtime)
+            .environment(\.a2uiAccent, runtime.document.visuals.coverTint.map { A2UISceneAccent($0, scheme: colorScheme) })
             .id("\(runtime.contentVersion)-\(runtime.surfaceViewModel.surfaceID)")
             .disabled(runtime.hasUnresolvedConflicts)
             .opacity(runtime.hasUnresolvedConflicts ? 0.6 : 1)
