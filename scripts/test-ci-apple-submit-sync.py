@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("submit", Path(__file__).with_name("ci-apple-submit.py"))
 submit = importlib.util.module_from_spec(spec)
@@ -115,21 +115,32 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertNotIn(pre, self.remote_heads())
         self.rescue.assert_called_once_with(self.main, BRANCH, base, head, tree, ["ios"], 77)
 
-    def test_without_pr_controller_uses_pushed_topic(self):
+    def test_new_pr_only_exposes_topic_after_complete_proof(self):
         self.pr.return_value = None
         self.advance_main()
-
-        def check_pushed(main_dir, host, branch, head, flag):
-            self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
-            self.missing.return_value = []
-
-        self.controller.side_effect = check_pushed
+        self.submit("--dry-run")
+        self.controller.assert_not_called()
         self.submit()
         head = git(self.topic, "rev-parse", "HEAD")
         self.assertNotEqual(head, self.original)
-        self.assertEqual(self.controller.call_args_list, [
-            call(self.main, "demo", BRANCH, head, "--publish"),
-        ])
+        self.controller.assert_called_once()
+        self.assertNotIn("codex/studio-pre-", self.remote_heads())
+        self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
+
+    def test_new_branch_never_published_on_failure_or_missing_proof(self):
+        self.pr.return_value = None
+        git(self.topic, "push", "origin", f":refs/heads/{BRANCH}")
+        before = self.remote_heads()
+        for code in (2, 10):
+            self.controller.side_effect = subprocess.CalledProcessError(code, "publish")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.submit("--fallback-hosted")
+            self.assertEqual(self.remote_heads(), before)
+        self.controller.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "证明不完整"):
+            self.submit()
+        self.assertFalse(git(self.origin, "rev-parse", "--verify", "-q", BRANCH, check=False))
+        self.rescue.assert_not_called()
 
     def test_explicit_branch_from_main_merges_only_into_reviewed_checkout(self):
         base = self.advance_main()
@@ -149,6 +160,58 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(git(self.topic, "rev-parse", "HEAD"), self.original)
         self.assertEqual(self.remote_heads(), before)
         self.missing.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_ready_check_rejects_missing_proof_or_changed_remote_without_writes(self):
+        before = self.remote_heads()
+        with patch.object(submit.publisher, "check_remote") as remote:
+            with self.assertRaisesRegex(RuntimeError, "缺少 Studio 证明"):
+                self.submit("--check-ready")
+            remote.assert_not_called()
+            self.missing.return_value = []
+            self.submit("--check-ready")
+            tree = git(self.origin, "rev-parse", f"{BRANCH}^{{tree}}")
+            self.missing.assert_called_with(42, self.start, self.original, tree, ["ios"])
+            remote.assert_called_once_with(self.start, self.original, BRANCH)
+            remote.side_effect = ValueError("Remote branch moved")
+            with self.assertRaisesRegex(ValueError, "Remote branch moved"):
+                self.submit("--check-ready")
+        self.assertEqual(self.remote_heads(), before)
+        self.controller.assert_not_called()
+        self.rescue.assert_not_called()
+
+    def test_ready_check_never_fast_forwards_main_or_reuses_a_stale_base(self):
+        self.advance_main()
+        with self.assertRaisesRegex(RuntimeError, "已变化"):
+            self.submit("--check-ready")
+        self.assertEqual(git(self.main, "rev-parse", "HEAD"), self.start)
+        self.assertEqual(git(self.topic, "rev-parse", "HEAD"), self.original)
+        self.missing.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_diverged_docs_preview_does_not_store_a_merge_tree(self):
+        base = self.advance_main()
+        git(self.main, "pull", "--ff-only", "origin", "main")
+        self.scope.return_value = ([], [])
+        before = git(self.main, "count-objects", "-v")
+        with patch.object(submit.publisher, "check_remote") as remote:
+            self.submit("--check-ready")
+            remote.assert_called_once_with(base, self.original, BRANCH)
+        self.assertEqual(git(self.main, "count-objects", "-v"), before)
+        self.assertEqual(git(self.main, "rev-parse", "HEAD"), base)
+        self.assertEqual(git(self.topic, "rev-parse", "HEAD"), self.original)
+
+    def test_ready_hosted_exception_is_linux_only(self):
+        with patch.object(submit.publisher, "check_remote") as remote:
+            self.scope.return_value = (["ios", "linux_go"], [])
+            with self.assertRaisesRegex(RuntimeError, "缺少 Studio 证明"):
+                self.submit("--check-ready", "--fallback-hosted")
+            self.scope.return_value = (["linux_go"], [])
+            self.missing.return_value = ["linux_go"]
+            with self.assertRaisesRegex(RuntimeError, "缺少 Studio 证明"):
+                self.submit("--check-ready")
+            self.submit("--check-ready", "--fallback-hosted")
+            remote.assert_called_once_with(self.start, self.original, BRANCH)
         self.controller.assert_not_called()
 
     def test_already_synced_reuses_proof_without_new_commit(self):
@@ -231,9 +294,21 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(git(self.topic, "status", "--porcelain"), "")
         self.assertFalse(git(self.topic, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False))
 
-    def test_hosted_only_pushes_unmerged_topic(self):
+    def test_blocked_mac_stops_before_merge_or_push_even_with_linux_available(self):
         self.advance_main()
-        self.scope.return_value = ([], ["ios"])
+        before = self.remote_heads()
+        for lane in ("ios", "ios_ui", "full", "macos", "darwin_go", "tailcat"):
+            for eligible in ([], ["linux_go"]):
+                self.scope.return_value = (eligible, [lane])
+                with self.assertRaisesRegex(RuntimeError, "已阻止推送"):
+                    self.submit("--fallback-hosted")
+        self.assertEqual(self.remote_heads(), before)
+        self.assertEqual(git(self.topic, "rev-parse", "HEAD"), self.original)
+        self.controller.assert_not_called()
+
+    def test_hosted_linux_only_pushes_unmerged_topic(self):
+        self.advance_main()
+        self.scope.return_value = ([], ["linux_go"])
         head = self.commit(self.topic, "hosted")
         self.submit()
         self.assertEqual(git(self.topic, "rev-parse", "HEAD"), head)
@@ -282,8 +357,10 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(before, self.remote_heads())
         self.controller.assert_not_called()
 
-    def test_only_confirmed_offline_allows_hosted(self):
+    def test_only_confirmed_offline_linux_allows_hosted(self):
         head = self.commit(self.topic, "change")
+        self.scope.return_value = (["linux_go"], [])
+        self.missing.return_value = ["linux_go"]
         self.controller.side_effect = subprocess.CalledProcessError(1, "publish")
         with self.assertRaises(subprocess.CalledProcessError):
             self.submit("--fallback-hosted")
@@ -293,6 +370,16 @@ class SubmitSyncTests(unittest.TestCase):
         self.assertEqual(self.controller.call_args.args[-1], "--publish")
         self.assertNotIn("studio-pre-", self.remote_heads())
         self.assertEqual(git(self.origin, "rev-parse", BRANCH), head)
+        self.rescue.assert_not_called()
+
+    def test_offline_studio_never_advances_existing_mac_pr(self):
+        self.commit(self.topic, "change")
+        self.scope.return_value = (["ios_ui", "full", "linux_go"], [])
+        self.controller.side_effect = subprocess.CalledProcessError(10, "publish")
+        before = self.remote_heads()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.submit("--fallback-hosted")
+        self.assertEqual(self.remote_heads(), before)
         self.rescue.assert_not_called()
 
     def test_changed_pre_branch_survives_cleanup_and_blocks_pr_push(self):
@@ -371,6 +458,9 @@ esac
             self.assertIn(f"{sha} {ref}", (Path.home() / "previous").read_text())
             git(tree, "push", "origin", f"HEAD:{ref}", env=dict(os.environ, MIMI_ALLOW_HOSTED_PUSH="1"))
             git(tree, "push", "origin", f":{ref}")
+        self.commit(new, "scripts/ci-apple-trial.py")
+        with self.assertRaisesRegex(RuntimeError, "已阻止推送"):
+            git(new, "push", "origin", "HEAD:refs/heads/codex/blocked-mac")
         submit.push(self.topic, sha, "codex/via-submitter")
         subprocess.run([*cmd, "--uninstall"], cwd=self.main, check=True)
         self.assertEqual(hook.read_bytes(), original)

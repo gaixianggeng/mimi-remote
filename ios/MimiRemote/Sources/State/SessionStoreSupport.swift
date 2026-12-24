@@ -1883,8 +1883,12 @@ extension SessionStore {
         // SSH 与 Windows 主机的列表不带占用字段（nil 表示不知道），未解除的 writer 拒绝不能被它冲掉。
         // 网关明确回 false 时以网关为准。
         var incoming = sessionPreservingHarnessModel(incoming)
-        if incoming.writerHeldElsewhere == nil, hasActiveWriterConflict(sessionID: incoming.id) {
-            incoming.writerHeldElsewhere = true
+        if incoming.writerHeldElsewhere == nil {
+            if sessionsByID[incoming.id]?.writerHeldElsewhere == false {
+                incoming.writerHeldElsewhere = false
+            } else if hasActiveWriterConflict(sessionID: incoming.id) {
+                incoming.writerHeldElsewhere = true
+            }
         }
         reconcileCodexState(&incoming)
         if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {

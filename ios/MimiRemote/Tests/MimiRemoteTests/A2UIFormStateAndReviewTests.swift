@@ -484,6 +484,110 @@ final class A2UIFormStateAndReviewTests: XCTestCase {
         formStore.load(jsonl: A2UIP0Prompt.writableExampleJSONL, for: readOnlyScope)
         XCTAssertNil(formStore.captureReviewSnapshot(for: readOnlyScope, sessionStore: readOnlyStore))
     }
+
+    func testRedoDestinationRequiresMalformedCardAuthorizedWritableSessionAndIdleState() async throws {
+        let malformed = Data("{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"bad\",\"components\":[]}}".utf8)
+        let unsupported = Data(
+            A2UIP0Prompt.writableExampleJSONL
+                .replacingOccurrences(of: "\"Slider\"", with: "\"Button\"")
+                .utf8
+        )
+        let oversized = Data(repeating: 0x78, count: A2UIFormLimits.maxPayloadBytes + 1)
+        let valid = Data(A2UIP0Prompt.writableExampleJSONL.utf8)
+
+        let cases: [(Data, Bool, Bool)] = [
+            (malformed, true, true),
+            (unsupported, true, true),
+            (malformed, false, false),
+            (oversized, true, false),
+            (valid, true, false),
+        ]
+        for (payload, writable, expected) in cases {
+            let (store, controller, scope, cardScope, _) = try await loadRedoFixture(
+                provider: "codex",
+                writable: writable,
+                payload: payload
+            )
+            XCTAssertEqual(
+                controller.redoDestination(for: cardScope, in: scope, sessionStore: store) != nil,
+                expected
+            )
+        }
+    }
+
+    func testRedoReviewAppendsOnceWithoutUntrustedDataAcrossProviders() async throws {
+        let payload = Data("<script>privateContent()</script>".utf8)
+        let existingDraft = ComposerDraftSnapshot(
+            text: "Keep me",
+            attachments: [.image(url: "data:image/jpeg;base64,AA==", detail: .auto)],
+            voiceDraftNeedsReview: false
+        )
+
+        for provider in ["codex", "claude", "agy"] {
+            let (store, controller, scope, cardScope, descriptor) = try await loadRedoFixture(
+                provider: provider,
+                writable: true,
+                payload: payload
+            )
+            let draftScope = ComposerDraftScopeKey.session(descriptor.sessionID)
+            store.saveComposerDraft(existingDraft, for: draftScope)
+
+            let destination = try XCTUnwrap(
+                controller.redoDestination(for: cardScope, in: scope, sessionStore: store)
+            )
+            let review = A2UIRedoHTMLReviewSession(
+                cardScope: cardScope,
+                conversationScope: scope,
+                destination: destination
+            )
+            XCTAssertEqual(review.prompt, A2UIP0Prompt.redoHTMLPrompt())
+            XCTAssertFalse(review.prompt.contains(descriptor.displayName))
+            XCTAssertFalse(review.prompt.contains("privateContent"))
+            XCTAssertEqual(store.composerDraft(for: draftScope), existingDraft)
+
+            for _ in 0..<2 {
+                try review.confirmAppend(in: controller, sessionStore: store)
+            }
+            let result = store.composerDraft(for: draftScope)
+            XCTAssertEqual(result.text, "Keep me\n\n" + review.prompt)
+            XCTAssertEqual(result.attachments, existingDraft.attachments)
+        }
+    }
+
+    func testRedoReviewExpiresOnSessionSelectionSocketCredentialOrControllerReset() async throws {
+        let invalidate: [(SessionStore, A2UIConversationController) -> Void] = [
+            { store, _ in store.selectedSessionID = "another-session" },
+            { store, _ in _ = store.reserveSelectionIntent() },
+            { store, _ in store.webSocketConnectionGeneration += 1 },
+            { store, _ in
+                let before = store.appStore.credentialLifecycleGeneration
+                store.appStore.endpoint = "https://host.invalid"
+                store.appStore.token = "tok"
+                store.appStore.suspendCredentialsForBackground()
+                XCTAssertNotEqual(store.appStore.credentialLifecycleGeneration, before)
+            },
+            { _, controller in controller.reset(for: nil) },
+        ]
+        for mutate in invalidate {
+            let (store, controller, scope, cardScope, descriptor) = try await loadRedoFixture(
+                provider: "codex",
+                writable: true,
+                payload: Data("{}".utf8)
+            )
+            let destination = try XCTUnwrap(
+                controller.redoDestination(for: cardScope, in: scope, sessionStore: store)
+            )
+            let review = A2UIRedoHTMLReviewSession(
+                cardScope: cardScope,
+                conversationScope: scope,
+                destination: destination
+            )
+            mutate(store, controller)
+            XCTAssertFalse(review.isCurrent(in: controller, sessionStore: store))
+            XCTAssertThrowsError(try review.confirmAppend(in: controller, sessionStore: store))
+            XCTAssertTrue(store.composerDraft(for: .session(descriptor.sessionID)).isEmpty)
+        }
+    }
 }
 
 private extension A2UIFormStateAndReviewTests {
@@ -562,5 +666,54 @@ private extension A2UIFormStateAndReviewTests {
         store.selectedProjectID = "project"
         store.selectedSessionID = "thread"
         return store
+    }
+
+    func loadRedoFixture(
+        provider: String,
+        writable: Bool,
+        payload: Data
+    ) async throws -> (
+        SessionStore,
+        A2UIConversationController,
+        A2UIConversationScope,
+        A2UICardScope,
+        A2UIArtifactDescriptor
+    ) {
+        let mockClient = A2UIStubSessionAPIClient()
+        let (_, store, session) = A2UIIntegrationTests.makeStores(
+            provider: provider,
+            negotiated: true,
+            apiClient: mockClient
+        )
+        if !writable {
+            var readOnlySession = session
+            readOnlySession.canAcceptDirectInput = false
+            store.sessions = [readOnlySession]
+        }
+        let item = try XCTUnwrap(HTMLArtifact.Item(turnID: "turn-1", itemID: "item-1"))
+        let descriptor = A2UIArtifactDescriptor(
+            sessionID: session.id,
+            item: item,
+            blockID: "0123456789abcdef0123456789abcdef",
+            anchor: 0,
+            relativePath: "plans/secret.a2ui.jsonl"
+        )
+        store.applyA2UIArtifactEvent(.granted(runtimeProvider: provider, descriptors: [descriptor]))
+        let controller = A2UIConversationController()
+        let scope = store.a2uiConversationScope
+        let cardScope = controller.cardScope(for: descriptor, messageID: "msg-1", in: scope)
+        mockClient.nextReadHandler = { _, _, _, _, _ in
+            .loaded(data: payload, contentVersion: A2UIFormValidator.sha256Hex(of: payload))
+        }
+        controller.open(descriptor, messageID: "msg-1", in: scope, sessionStore: store, automatic: false)
+        try await A2UIIntegrationTests.waitUntil {
+            switch controller.state(for: cardScope, in: scope) {
+            case .ready, .validationFailed, .fetchFailed:
+                return true
+            case .collapsed, .loading:
+                return false
+            }
+        }
+        return (store, controller, scope, cardScope, descriptor)
     }
 }

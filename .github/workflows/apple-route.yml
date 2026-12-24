@@ -29,6 +29,11 @@ jobs:
         env:
           LANE: ${{ inputs.lane }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          OWNER_PR: >-
+            ${{ github.event_name == 'pull_request' &&
+                github.repository == 'gaixianggeng/mimi-remote' &&
+                github.event.pull_request.user.id == github.event.repository.owner.id &&
+                github.event.pull_request.head.repo.id == github.event.repository.id }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -44,6 +49,13 @@ jobs:
             route=$(python3 -I "$RUNNER_TEMP/verify.py" --lane "$LANE")
             [[ "$route" == route=studio || "$route" == route=hosted ]]
             route=${route#route=}
+          fi
+          # Fail the Ubuntu dependency before any hosted Mac (including Tailcat's matrix) can start.
+          if [[ "$OWNER_PR" == true && "$GITHUB_BASE_REF" == main && "$GITHUB_HEAD_REF" == codex/* &&
+                "$LANE" != linux_go && "$route" != studio ]]; then
+            echo "::error::Missing matching Mac Studio evidence for $LANE. Check the merge parents and tree, then run ci-apple-submit.py from trusted main. See docs/operations/apple-ci.md."
+            echo "Apple CI · $LANE · blocked (Mac Studio proof required)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
           echo "route=$route" >> "$GITHUB_OUTPUT"
           echo "Apple CI · $LANE · $route" >> "$GITHUB_STEP_SUMMARY"

@@ -2876,6 +2876,7 @@ extension SessionStore {
         desktopHandoffInFlight = nil
         writerConflictRetryLease = nil
         desktopQueueVerifiedHostScopes.removeAll()
+        desktopProgressCheckIDs.removeAll()
         desktopQueues.removeAll()
         composerDraftCache.removeAll()
         invalidateNativePromptSuggestion()

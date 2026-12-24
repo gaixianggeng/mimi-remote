@@ -1308,6 +1308,422 @@
         }
       }
     },
+    "ui.a2ui_again": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新开始"
+          }
+        }
+      }
+    },
+    "ui.a2ui_checked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks completed (out of 40)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查项目数（共 40 项）"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_finished": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finished"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_reading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · %2$@ remaining"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 剩余 %2$@"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备就绪"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_reset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset timer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计时复位"
+          }
+        }
+      }
+    },
+    "ui.a2ui_clock_running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "计时中"
+          }
+        }
+      }
+    },
+    "ui.a2ui_coverage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reviewed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检查"
+          }
+        }
+      }
+    },
+    "ui.a2ui_example_a": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plan A"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方案 A"
+          }
+        }
+      }
+    },
+    "ui.a2ui_example_b": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plan B"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方案 B"
+          }
+        }
+      }
+    },
+    "ui.a2ui_example_plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Design"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择方案"
+          }
+        }
+      }
+    },
+    "ui.a2ui_graph": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blue and violet hills"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蓝紫色丘陵"
+          }
+        }
+      }
+    },
+    "ui.a2ui_length": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Focus length"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专注时长"
+          }
+        }
+      }
+    },
+    "ui.a2ui_native_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Native"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生"
+          }
+        }
+      }
+    },
+    "ui.a2ui_pause": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂停"
+          }
+        }
+      }
+    },
+    "ui.a2ui_progress_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drag the slider or use a preset to see how review progress changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖动滑块或点快捷值，看看检查进度如何变化。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_progress_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Progress"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进度"
+          }
+        }
+      }
+    },
+    "ui.a2ui_resume": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        }
+      }
+    },
+    "ui.a2ui_samples": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local examples"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地样例"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scene_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an interactive graphic for my request. Use this A2UI 1.0 example as a guide. Write a UTF-8 .a2ui.jsonl project file with one JSON message per line. In the reply, include a relative Markdown link like [Explore](./scene.a2ui.jsonl) and a short explanation. Use only Column, Row, Text (body/caption), Divider, ChoicePicker, Slider and the five Mimi components in the example. Keep @catalogId on those five components and bind every ChoicePicker, Slider, and Countdown value with {\"@path\": \"/...\"} into dataModel. Illustration layers use 0–1000 coordinates. ProgressRing reads a Slider, Countdown, or ChoicePicker by ID. For a single choice, use strings containing a fraction from 0 to 1 or a percentage from 0 to 100 with a trailing percent sign. With multipleSelection, the ring shows the fraction checked. Countdown uses whole seconds or minutes. Presets target a Slider or Countdown. Conditional can switch captions and presets from a single choice without hiding inputs. Give each input a unique visible label. Do not use scripts, external resources, functions, or actions. Keep IDs stable on revisions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按当前需求做一张可直接操作的原生交互图。参考下面的 A2UI 1.0 示例，在项目中新建 UTF-8 编码的 .a2ui.jsonl 文件，每行一条 JSON 消息。回复中简要说明用法，附相对路径链接，例如 [查看交互图](./scene.a2ui.jsonl)。仅使用 Column、Row、Text（仅 body/caption）、Divider、ChoicePicker、Slider 和示例中的五个 Mimi 扩展组件。扩展组件要保留 @catalogId，且每个 ChoicePicker、Slider、Countdown 的 value 均须通过 {\"@path\": \"/...\"} 绑定到 dataModel。Illustration 图层坐标范围为 0 到 1000。ProgressRing 可通过 ID 读取 Slider、Countdown 或 ChoicePicker。单选时选项 value 用字符串，写成 0 到 1 的小数，或在 0 到 100 的数值后加半角百分号。多选时用 multipleSelection，进度按勾选比例计算。Countdown 使用整数秒或分钟。Presets 为 Slider 或 Countdown 提供快捷值。Conditional 可以按单选结果切换提示与快捷值，但不要把可编辑输入放进分支内部。每个输入项都要有唯一的可见标签。不要使用脚本、外部资源、函数或动作。修改时保留原有 ID。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scene_shortcut": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask for an interactive graphic"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让 Agent 生成原生交互图"
+          }
+        }
+      }
+    },
+    "ui.a2ui_scenery": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sunrise over mountain ridges and pine trees"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "山间日出与松林"
+          }
+        }
+      }
+    },
+    "ui.a2ui_simple_tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Form"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表单"
+          }
+        }
+      }
+    },
+    "ui.a2ui_start": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开始"
+          }
+        }
+      }
+    },
+    "ui.a2ui_visual_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try the timer here. Choose B for quick durations."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以直接在这里计时。选方案 B 能快速切换时长。"
+          }
+        }
+      }
+    },
     "ui.a_preflighted_git_testflight_push_will_be_executed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -10361,6 +10777,70 @@
         }
       }
     },
+    "ui.control_connecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taking over…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接管中…"
+          }
+        }
+      }
+    },
+    "ui.control_guide": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guide reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引导本轮"
+          }
+        }
+      }
+    },
+    "ui.control_here": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device has control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机可控制"
+          }
+        }
+      }
+    },
+    "ui.control_stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止本轮"
+          }
+        }
+      }
+    },
     "ui.convenient_for_quick_access_from_the_session_sidebar": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "extractionState": "stale",
@@ -12557,6 +13037,38 @@
         }
       }
     },
+    "ui.desktop_back_to_fork": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to fork options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回分支设置"
+          }
+        }
+      }
+    },
+    "ui.desktop_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fork"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分支"
+          }
+        }
+      }
+    },
     "ui.desktop_continue_busy": {
       "localizations": {
         "en": {
@@ -12637,6 +13149,38 @@
         }
       }
     },
+    "ui.desktop_controller": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer in control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑控制中"
+          }
+        }
+      }
+    },
+    "ui.desktop_controls_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only your computer can stop this reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止本轮请在电脑上操作"
+          }
+        }
+      }
+    },
     "ui.desktop_example_changes": {
       "localizations": {
         "en": {
@@ -12701,6 +13245,86 @@
         }
       }
     },
+    "ui.desktop_excerpt_agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These messages will be copied into an editable draft in the original workspace. Nothing is sent automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只把以下文字复制到原工作区的新草稿中。可以编辑，不会自动发送。"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent conversation for context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近对话摘录，供参考"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_user": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Me"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我"
+          }
+        }
+      }
+    },
+    "ui.desktop_existing_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish your existing draft before starting a side chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有一份新会话草稿，请先处理它再开侧聊。"
+          }
+        }
+      }
+    },
     "ui.desktop_fork_boundary": {
       "localizations": {
         "en": {
@@ -12722,13 +13346,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create session"
+            "value": "Create branch"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "确认新开会话"
+            "value": "创建分支"
           }
         }
       }
@@ -12770,13 +13394,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The original keeps running. Later replies won’t sync."
+            "value": "The original chat stays as it is. Later replies won’t sync."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原会话继续运行，后续回复不会同步。"
+            "value": "原会话不受影响，后续回复不会同步。"
           }
         }
       }
@@ -12786,13 +13410,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The original keeps running with its queue. Later replies won’t sync."
+            "value": "Queued messages stay in the original chat. Later replies won’t sync."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原会话继续运行，排队消息留在原处。后续回复不同步。"
+            "value": "排队消息留在原处，后续回复不会同步。"
           }
         }
       }
@@ -12834,13 +13458,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Continue in Mimi"
+            "value": "Fork from the last completed reply"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 Mimi 中继续"
+            "value": "从上次完整回复分支"
           }
         }
       }
@@ -12866,13 +13490,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "ChatGPT desktop currently limits Mimi to queuing messages. Start a new session to steer or stop tasks from your phone."
+            "value": "Your computer controls the original chat. Fork to guide or stop replies on this device. Quitting ChatGPT is not required."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "受 ChatGPT 桌面端限制，消息只能排队。\n新开会话后，可在手机上引导或停止任务。"
+            "value": "电脑继续控制原会话。无需退出 ChatGPT，你可以在本机引导或停止分支里的回复。"
           }
         }
       }
@@ -13293,6 +13917,22 @@
         }
       }
     },
+    "ui.desktop_keep_attachments": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafts with attachments stay in the original workspace."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含附件的草稿会保留在原工作区。"
+          }
+        }
+      }
+    },
     "ui.desktop_legacy_continue": {
       "localizations": {
         "en": {
@@ -13321,6 +13961,54 @@
           "stringUnit": {
             "state": "translated",
             "value": " · 副本"
+          }
+        }
+      }
+    },
+    "ui.desktop_move_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move unsent draft to branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将未发送的草稿移到分支"
+          }
+        }
+      }
+    },
+    "ui.desktop_offline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline · Progress unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接中断，进度待核对"
+          }
+        }
+      }
+    },
+    "ui.desktop_options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Control options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回选项"
           }
         }
       }
@@ -13394,13 +14082,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Codex on your computer will use its current settings."
+            "value": "Use computer settings"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在电脑上执行，沿用当前会话设置"
+            "value": "沿用电脑当前设置"
           }
         }
       }
@@ -13469,6 +14157,22 @@
         }
       }
     },
+    "ui.desktop_queue_paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last reply interrupted. The queue may be paused. Check your computer before continuing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上轮已中断，队列可能暂停。请在电脑上恢复后再核对。"
+          }
+        }
+      }
+    },
     "ui.desktop_queue_pending": {
       "localizations": {
         "en": {
@@ -13490,13 +14194,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Send to computer (text only)"
+            "value": "Text only"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发到电脑（仅支持文字）"
+            "value": "只发送文字"
           }
         }
       }
@@ -13538,13 +14242,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Send to this conversation"
+            "value": "Queue next"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发送到原会话"
+            "value": "排到下一轮"
           }
         }
       }
@@ -13570,13 +14274,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Still queued. Codex on your computer may be paused."
+            "value": "Still waiting. Check progress on your computer."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仍在等待电脑执行，电脑端可能已暂停任务"
+            "value": "仍在等待电脑处理，可在电脑上核对进度。"
           }
         }
       }
@@ -13618,13 +14322,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Computer may be paused. Unlock to send another message."
+            "value": "Hide status without cancelling"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "电脑可能已暂停，解除等待继续输入"
+            "value": "隐藏等待提示，不撤回消息"
           }
         }
       }
@@ -13657,6 +14361,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区可写"
+          }
+        }
+      }
+    },
+    "ui.desktop_quit_preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review quitting ChatGPT on Mac…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 Mac 上的 ChatGPT…"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submitted from this device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机提交记录"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ queued"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已排队 %@ 条"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only submissions from this device awaiting confirmation or execution are shown. Closing this view won’t cancel them."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里只显示本机提交、仍待确认或执行的消息。关闭此页不会撤回消息。"
           }
         }
       }
@@ -14157,6 +14925,54 @@
         }
       }
     },
+    "ui.desktop_return": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to original chat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回原会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_send_idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发到电脑"
+          }
+        }
+      }
+    },
+    "ui.desktop_side_chat": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start side chat with excerpt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "带最近对话开侧聊"
+          }
+        }
+      }
+    },
     "ui.desktop_steer": {
       "localizations": {
         "en": {
@@ -14249,6 +15065,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_text_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep typing a draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可继续写草稿"
+          }
+        }
+      }
+    },
+    "ui.desktop_waiting_receipts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待核对 %@ 条"
           }
         }
       }
@@ -61532,6 +62380,54 @@
         }
       }
     },
+    "ui.a2ui_generate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generate interactive content"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成交互内容"
+          }
+        }
+      }
+    },
+    "ui.a2ui_generate_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the format I request. Otherwise choose one primary result that meets all my requirements:\n• For explanations or comparisons without interaction, reply in Markdown.\n• For progress rings, countdowns, undo, custom animation, linked calculations, or anything native P0 controls cannot express, create one self-contained offline .html file with inline CSS and JavaScript. Use no external resources or host APIs.\n• For reviewable choices, checklists, or numeric sliders that native controls can handle, use A2UI 1.0 (.a2ui.jsonl, one self-contained createSurface JSONL line). Use only Column, Row, Text (body or caption variants only), Divider, ChoicePicker, and Slider; use camelCase for surfaceId and all component IDs; put initial values in dataModel; bind every input with @path; give each input a unique label; and do not set sendDataModel or any actions/function calls.\nSave files as UTF-8 inside the current workspace, and include a workspace-relative Markdown link to the actual file in your final reply prose (not only inside a code block), e.g. [Open](./result.html) or [Open](./result.a2ui.jsonl).\nA2UI 1.0 syntax example only, not the task:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按我指定的格式交付。未指定时，只选一种能完整满足需求的主结果：\n• 只需解释或对比、不需要交互时，直接用 Markdown 回复。\n• 涉及进度环、倒计时、撤销、自定义动效、联动计算，或原生 P0 控件无法完整表达的交互时，生成单文件离线网页 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。\n• 可核对的选项、清单或数值调节，用 A2UI 1.0（.a2ui.jsonl，单行自包含 createSurface JSONL，仅使用 Column、Row、Text（variant 仅用 body 或 caption）、Divider、ChoicePicker 与 Slider；surfaceId 与所有组件 ID 均使用 camelCase；初始值写在 dataModel 中，所有输入控件通过 @path 绑定，每个输入项使用唯一标签，不得启用 sendDataModel 或任何 action/函数调用）。\n文件用 UTF-8 保存到当前工作区，并在最终回复正文中给出指向实际文件的工作区相对路径 Markdown 链接（不要只放在代码块中），如 [打开](./result.html) 或 [打开](./result.a2ui.jsonl)。\n以下仅示范 A2UI 1.0 格式，不是本次需求："
+          }
+        }
+      }
+    },
+    "ui.a2ui_generate_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-choose Markdown, native form, or offline webpage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动选择 Markdown、原生表单或离线网页"
+          }
+        }
+      }
+    },
     "ui.a2ui_loading": {
       "localizations": {
         "en": {
@@ -61592,6 +62488,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "我的需求："
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redo as offline webpage"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改用离线网页重做"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_append": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入草稿"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This adds only the request to your draft. If you have several cards, specify which one before sending."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只将这段请求加入草稿，不会自动发送。如果有多张卡片，请在发送前补充要重做哪一张。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recreate the interactive card as an offline webpage, keeping all my original requirements. Save a single UTF-8 .html file in this project with inline CSS and JavaScript. Use no external resources or host APIs. Briefly explain how to use it and include a relative Markdown link like [Open](./result.html)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把这张交互卡片改用离线网页重做，保留我原来的全部需求。在当前项目生成一份 UTF-8 单文件 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。请简要说明用法，并附相对路径的 Markdown 链接，例如 [打开网页](./result.html)。"
+          }
+        }
+      }
+    },
+    "ui.a2ui_redo_html_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review request"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对重做请求"
           }
         }
       }

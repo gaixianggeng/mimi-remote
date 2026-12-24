@@ -204,10 +204,54 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
             .environment(\.conversationTimestampPlacement, .repeated)
             DesktopQueueComposer(
-                state: queued, showsStatusInBubble: showsStatus,
+                state: queued,
                 onEdit: { _ in }, onSend: {}, onCheck: {},
                 present: { _ in }
             )
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testControlledReplyWithDraftOnPhone() async throws {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { throw MockError.unimplemented }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let project = makeProject(id: "workspace")
+        store.appStore.token = "fixture"
+        let session = makeSession(
+            id: "active", projectID: project.id, title: "回复", status: "running", source: "codex",
+            resumeID: "thread", activeTurnID: "current"
+        )
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        store.connectedSessionID = session.id
+        store.connectedHostScope = store.appStore.activeHostScope
+        store.webSocketStatus = .connected
+        XCTAssertTrue(store.canSendInSelectedSession)
+        store.appendComposerDraftText("也检查一下深色模式", to: .session(session.id))
+        let image = try await render(width: 390, scheme: .light) {
+            ComposerView(availableWidth: 358)
+                .environmentObject(store)
+                .transaction { $0.disablesAnimations = true }
+                .environment(\.phoneConversationKeyboardVisible, true)
+                .environment(\.horizontalSizeClass, .compact)
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testPausedAndOfflineDraftsOnPhone() async throws {
+        let state = DesktopQueueState(
+            available: true, text: "补充一个边界用例", pendingText: "跑一遍测试", pendingID: "latest",
+            delivery: .queued, settings: DesktopQueueSettings(model: "GPT-6", access: .workspaceWrite),
+            earlierReceipts: [.init(id: "first", text: "检查一下变更")], interruptedTurnID: "last"
+        )
+        let image = try await render(width: 390, scheme: .light) {
+            DesktopQueueComposer(state: state, onEdit: { _ in }, onSend: {}, onCheck: {}, present: { _ in })
+            DesktopQueueComposer(state: state, offline: true, onEdit: { _ in }, onSend: {}, onCheck: {}, present: { _ in })
         }
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
