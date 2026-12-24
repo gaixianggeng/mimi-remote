@@ -20,8 +20,8 @@ extension SessionStore {
     /// 通知意图是否已被用户可见的导航取代。
     ///
     /// `selectionGeneration` 会被通知流程自身的项目/工作区同步、身份重映射等自动推进，
-    /// 这些都不代表用户去了别处。只有预留意图之后真正提交过的选择——用户打开、启动恢复、
-    /// 返回列表、把当前会话替换成别的会话、另一条通知打开了别的会话——才算取代。
+    /// 这些和自动恢复一样都不代表用户去了别处。用户打开、返回列表、替换成别的会话、
+    /// 另一条通知打开别的会话才算取代。
     /// 返回 false 时调用方应重新预留意图后继续，而不是放弃。
     func notificationIntentSuperseded(
         since intent: SessionSelectionLease,
@@ -34,7 +34,9 @@ extension SessionStore {
             return false
         }
         switch commit.reason {
-        case .userOpen, .restoration, .invalidation:
+        case .restoration:
+            return false
+        case .userOpen, .invalidation:
             return true
         case .notification:
             // 同一目标的重复通知不算取代；换了目标才是用户去了别处。

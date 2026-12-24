@@ -1730,7 +1730,14 @@ struct UnifiedWorkbenchShell: View {
             updateSheetPresentation { $0.dismiss() }
         }
         recordSessionHistory(commit)
-        applyNavigation(.selectionCommitted(commit), layout: layout)
+        if commit.reason == .notification {
+            // 加载页撤下时直接呈现目标，不能再从底下的列表播放一次 push 动画。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { applyNavigation(.selectionCommitted(commit), layout: layout) }
+        } else {
+            applyNavigation(.selectionCommitted(commit), layout: layout)
+        }
     }
 
     private func recordSessionHistory(_ commit: SessionSelectionCommit) {

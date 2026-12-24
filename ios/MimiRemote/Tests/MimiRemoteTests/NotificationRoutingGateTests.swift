@@ -98,6 +98,72 @@ final class NotificationRoutingGateTests: XCTestCase {
         XCTAssertEqual(gate.closedReason?.rawValue, "resume_in_flight")
     }
 
+    func testOnlySessionOpensCanProceedDuringStartupAndForegroundListRefresh() {
+        var tracker = ForegroundResumeTracker()
+        tracker.observeScene(active: true)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .preparingConnection, opensSession: true).closedReason, .bootstrapping)
+        XCTAssertTrue(tracker.routingGate(bootstrap: .refreshingSessions, opensSession: true).isReady)
+        XCTAssertFalse(tracker.routingGate(bootstrap: .refreshingSessions, opensSession: false).isReady)
+
+        let failed = tracker.begin()
+        tracker.finish(generation: failed, outcome: .tailcatUnavailable, profileID: "mac")
+        let current = tracker.begin()
+        tracker.connectionReady(generation: failed)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true).closedReason, .resumeInFlight)
+        tracker.connectionReady(generation: current)
+        XCTAssertNil(tracker.outcome(forActiveProfileID: "mac"))
+        let gate = tracker.routingGate(bootstrap: .refreshingSessions, opensSession: true)
+        XCTAssertTrue(gate.isReady)
+        XCTAssertFalse(tracker.routingGate(bootstrap: .completed, opensSession: false).isReady)
+        tracker.observeScene(active: false)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true).closedReason, .inactive)
+        tracker.observeScene(active: true)
+        tracker.finish(generation: current, outcome: .completed)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true), gate, "列表完成不能取消正在打开的通知")
+        XCTAssertTrue(tracker.routingGate(bootstrap: .completed, opensSession: false).isReady)
+        _ = tracker.begin()
+        XCTAssertFalse(tracker.routingGate(bootstrap: .completed, opensSession: true).isReady)
+    }
+
+    @MainActor
+    func testNotificationOpensWhileForegroundListIsBlockedAndSurvivesLateResponse() async {
+        let project = makeProject(id: "proj_resume_notice")
+        let previous = makeSession(id: "previous", projectID: project.id, title: "旧会话", status: "history", source: "codex")
+        let target = makeSession(id: "notice", projectID: project.id, title: "通知目标", status: "history", source: "codex")
+        let client = BlockingSessionListRefreshClient(projects: [project], page: SessionsPage(sessions: [previous, target]))
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.selectedProjectID = project.id
+        await store.refreshAll()
+        await store.selectSession(previous)
+        store.suspendForBackground()
+        var tracker = ForegroundResumeTracker()
+        tracker.observeScene(active: true)
+        let generation = tracker.begin()
+        let resume = Task {
+            await store.resumeFromForeground {
+                tracker.connectionReady(generation: generation)
+            }
+        }
+        await client.waitForBlockedSessionListRefresh()
+        XCTAssertTrue(tracker.routingGate(bootstrap: .completed, opensSession: true).isReady)
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id, sessionID: target.id
+        )
+        let result = await store.openSessionFromNotification(route)
+        XCTAssertEqual(result, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        client.releaseBlockedSessionListRefresh()
+        await resume.value
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.connectedSessionID, target.id)
+    }
+
     func testClosedReasonFollowsLifecyclePriority() {
         XCTAssertEqual(
             NotificationRoutingGate(bootstrapped: false, sceneActive: false, foregroundResumeInFlight: true).closedReason,

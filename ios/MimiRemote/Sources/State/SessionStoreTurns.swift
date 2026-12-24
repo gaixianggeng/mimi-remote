@@ -1811,7 +1811,8 @@ extension SessionStore {
     func resumeFromForeground(
         failedTailcatPathGeneration: Int? = nil,
         preparesForegroundRuntime: Bool = false,
-        resumesRemoteWork: Bool = true
+        resumesRemoteWork: Bool = true,
+        onConnectionReady: @MainActor () -> Void = {}
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1860,6 +1861,8 @@ extension SessionStore {
               connectionTermination == nil, !appStore.requiresRePairing else {
             return
         }
+        // 凭据、线路和主机能力已经就绪。旧会话历史和列表仍由本代恢复任务负责。
+        onConnectionReady()
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量

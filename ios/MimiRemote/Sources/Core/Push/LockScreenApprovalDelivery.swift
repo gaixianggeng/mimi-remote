@@ -14,6 +14,8 @@ struct LockScreenApprovalDelivery: Equatable, Identifiable {
     /// 静默推送没有这个回调值，Store 会从 deliveredNotifications() 反查。
     let requestIdentifier: String?
 
+    var opensSession: Bool { decision == nil && notification.event != .resolved }
+
 	var id: String {
 		notification.approvalIdentifier + "|" + (decision?.rawValue ?? "open") + "|" + navigationIntent.uuidString
 	}
@@ -63,7 +65,7 @@ final class LockScreenApprovalInbox: ObservableObject {
 		) else {
 			return false
 		}
-        if delivery.decision == nil, delivery.notification.event != .resolved {
+        if delivery.opensSession {
             _ = navigationOwnership.accept(delivery.navigationIntent)
         }
 		pending = delivery
@@ -72,7 +74,7 @@ final class LockScreenApprovalInbox: ObservableObject {
 
     /// 仅用户明确点按重试才重新排入查看操作。不能抢走后续点击或重放审批。
     func retryOpen(_ delivery: LockScreenApprovalDelivery) -> Bool {
-        guard delivery.decision == nil, delivery.notification.event != .resolved,
+        guard delivery.opensSession,
               navigationOwnership.isCurrent(delivery.navigationIntent),
               pending == nil || pending == delivery else { return false }
         _ = navigationOwnership.accept(delivery.navigationIntent)

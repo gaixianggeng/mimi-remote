@@ -583,7 +583,7 @@ extension CodexAppServerSessionRuntime {
            Date().timeIntervalSince(lastRateLimitRefreshAt) < 15 {
             return
         }
-        // 额度读取只是列表展示增强，不能阻塞 thread/list 首屏；后台完成后用 session 事件刷新 UI。
+        // 列表和会话直读都先使用缓存额度，后台完成后用 session 事件刷新 UI。
         rateLimitRefreshTask = Task { [self] in
             let summary = await performRateLimitRefreshIfAvailable()
             finishScheduledRateLimitRefresh()

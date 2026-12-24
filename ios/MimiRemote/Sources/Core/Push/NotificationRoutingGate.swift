@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// 一次前台恢复链路的最终结果。
 ///
@@ -41,11 +42,14 @@ enum ForegroundResumeOutcome: Equatable, Sendable {
 
 /// 通知路由的放行门。纯值语义，方便在测试里穷举生命周期组合。
 ///
-/// 三个条件缺一不可：冷启动 bootstrap 已跑完（否则没有 client 和项目索引）、场景处于前台
-/// （后台选路会被系统挂起，且会和下一次前台恢复互相退役连接）、前台恢复不在进行中
-/// （否则会与恢复链路同时重启 Tailcat）。恢复“失败”刻意不是关门条件：失败也要让路由
-/// 跑起来，由路由自己提示用户并保留通知，而不是把通知永远卡在收件箱里。
+/// 打开会话只等前台和可用连接，审批动作仍等完整恢复。失败也放行，让路由提示并保留通知。
 struct NotificationRoutingGate: Equatable {
+    enum BootstrapPhase {
+        case preparingConnection
+        case refreshingSessions
+        case completed
+    }
+
     enum ClosedReason: String, Equatable {
         case bootstrapping
         case inactive
@@ -86,6 +90,7 @@ struct NotificationRoutingGate: Equatable {
 struct ForegroundResumeTracker: Equatable {
     private(set) var generation: UInt64 = 0
     private(set) var inFlightGeneration: UInt64?
+    private var refreshingSessions = false
     /// 最近一次真正结束（而非被顶替）的恢复结果；冷启动前为 nil。
     private(set) var lastOutcome: ForegroundResumeOutcome?
     /// 产生 lastOutcome 时的活动连接档案。恢复失败只对那一台 Mac 成立：用户随后切到
@@ -108,7 +113,21 @@ struct ForegroundResumeTracker: Equatable {
     mutating func begin() -> UInt64 {
         generation &+= 1
         inFlightGeneration = generation
+        refreshingSessions = false
         return generation
+    }
+
+    mutating func connectionReady(generation: UInt64) {
+        guard inFlightGeneration == generation else { return }
+        refreshingSessions = true
+    }
+
+    func routingGate(bootstrap: NotificationRoutingGate.BootstrapPhase, opensSession: Bool) -> NotificationRoutingGate {
+        NotificationRoutingGate(
+            bootstrapped: bootstrap == .completed || (opensSession && bootstrap == .refreshingSessions),
+            sceneActive: sceneActive,
+            foregroundResumeInFlight: isInFlight && !(opensSession && refreshingSessions)
+        )
     }
 
     /// 只有当前代次的任务能结束进行中状态并记录结果；被顶替的旧任务返回 false，
@@ -121,21 +140,22 @@ struct ForegroundResumeTracker: Equatable {
     ) -> Bool {
         guard inFlightGeneration == generation else { return false }
         inFlightGeneration = nil
+        refreshingSessions = false
         lastOutcome = outcome
         lastOutcomeProfileID = profileID
         return true
     }
 
-    /// 只返回属于当前活动档案的恢复结果；档案已切换则视为没有可用结论。
+    /// 新一轮已恢复连接时，上一轮的失败不能拦下正在打开的会话。
     func outcome(forActiveProfileID profileID: String?) -> ForegroundResumeOutcome? {
-        guard lastOutcomeProfileID == profileID else { return nil }
+        guard !isInFlight, lastOutcomeProfileID == profileID else { return nil }
         return lastOutcome
     }
 }
 
 /// 通知导航权独立于列表刷新产生的 selection lease。只有新点击或用户导航能撤销它，
 /// 自动 bootstrap / host 暖恢复不能重建或撤销用户尚未处理的点击。
-@MainActor
+@MainActor @Observable
 final class NotificationNavigationOwnership {
     private var current: UUID?
     private var committed = false
