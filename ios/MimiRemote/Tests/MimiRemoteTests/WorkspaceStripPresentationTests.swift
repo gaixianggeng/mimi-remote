@@ -4,7 +4,7 @@ import UIKit
 import XCTest
 @testable import MimiRemote
 
-final class WorkspaceStripPresentationTests: XCTestCase {
+final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuerying {
     func testWorkspaceRuntimeSelectionResetsForHostChange() {
         var state = WorkspaceRuntimeSelectionState(manualRuntime: .codex)
 
@@ -2170,20 +2170,6 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func accessibilityIdentifier(of object: NSObject) -> String? {
-        if let identifiable = object as? UIAccessibilityIdentification,
-           let identifier = identifiable.accessibilityIdentifier {
-            return identifier
-        }
-        let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
-        guard object.responds(to: selector),
-              let rawValue = object.perform(selector)?.takeUnretainedValue() as? String else {
-            return nil
-        }
-        return rawValue
-    }
-
-    @MainActor
     private func activateAccessibilityElement(identifier: String, in root: UIView?) -> Bool {
         autoreleasepool {
             guard let element = findAccessibilityElement(identifier: identifier, in: root) else {
@@ -2212,6 +2198,24 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             textField.paste(nil)
             return true
         }
+    }
+}
+
+protocol HostedAccessibilityQuerying {}
+
+extension HostedAccessibilityQuerying {
+    @MainActor
+    private func accessibilityIdentifier(of object: NSObject) -> String? {
+        if let identifiable = object as? UIAccessibilityIdentification,
+           let identifier = identifiable.accessibilityIdentifier {
+            return identifier
+        }
+        let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
+        guard object.responds(to: selector),
+              let rawValue = object.perform(selector)?.takeUnretainedValue() as? String else {
+            return nil
+        }
+        return rawValue
     }
 
     @MainActor
@@ -2278,7 +2282,9 @@ final class WorkspaceStripPresentationTests: XCTestCase {
 
         return search(root)
     }
+}
 
+extension WorkspaceStripPresentationTests {
     @MainActor
     func waitUntil(
         timeout: Duration,

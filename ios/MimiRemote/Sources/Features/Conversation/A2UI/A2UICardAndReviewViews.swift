@@ -346,7 +346,7 @@ struct A2UIRedoHTMLReviewSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicType
 
-    @State private var errorMessage: String?
+    @State private var appendError: String?
     @State private var contentHeight: CGFloat?
 
     private var isSessionCurrent: Bool {
@@ -386,8 +386,8 @@ struct A2UIRedoHTMLReviewSheetView: View {
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("a2ui.review.staleError")
-                    } else if let errorMessage {
-                        Text(verbatim: errorMessage)
+                    } else if let appendError {
+                        Text(verbatim: appendError)
                             .font(themeStore.uiFont(.footnote))
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
@@ -417,7 +417,7 @@ struct A2UIRedoHTMLReviewSheetView: View {
                             try session.confirmAppend(in: controller, sessionStore: sessionStore)
                             dismiss()
                         } catch {
-                            errorMessage = error.localizedDescription
+                            appendError = error.localizedDescription
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -430,10 +430,8 @@ struct A2UIRedoHTMLReviewSheetView: View {
         }
         .presentationSizing(DesktopSheetSizing(height: contentHeight.map { max(320, $0 + 76) }))
         .presentationDetents(detents)
-        .onChange(of: isSessionCurrent, initial: true) { _, current in
-            if !current {
-                errorMessage = L10n.text("ui.a2ui_stale_snapshot")
-            }
+        .onChange(of: isSessionCurrent) {
+            appendError = nil
         }
     }
 }
@@ -451,7 +449,7 @@ struct A2UIReviewSheetView: View {
 
     @State private var asJSON = false
     @State private var note = ""
-    @State private var errorMessage: String?
+    @State private var appendError: String?
     @State private var contentHeight: CGFloat?
 
     private var isSnapshotCurrent: Bool {
@@ -506,8 +504,8 @@ struct A2UIReviewSheetView: View {
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("a2ui.review.staleError")
-                    } else if let errorMessage {
-                        Text(verbatim: errorMessage)
+                    } else if let appendError {
+                        Text(verbatim: appendError)
                             .font(themeStore.uiFont(.footnote))
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
@@ -542,7 +540,7 @@ struct A2UIReviewSheetView: View {
                             )
                             dismiss()
                         } catch {
-                            errorMessage = error.localizedDescription
+                            appendError = error.localizedDescription
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -555,10 +553,8 @@ struct A2UIReviewSheetView: View {
         }
         .presentationSizing(DesktopSheetSizing(height: contentHeight.map { max(320, $0 + 76) }))
         .presentationDetents(detents)
-        .onChange(of: formStore.stateVersion) { _, _ in
-            if !isSnapshotCurrent {
-                errorMessage = L10n.text("ui.a2ui_stale_snapshot")
-            }
+        .onChange(of: isSnapshotCurrent) {
+            appendError = nil
         }
     }
 }
