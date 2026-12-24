@@ -169,6 +169,7 @@ enum A2UIFieldValue: Equatable, Sendable {
             return String(whole)
         }
         let rounded = (number * 1_000_000).rounded() / 1_000_000
+        guard rounded.isFinite, rounded != 0 else { return String(number) }
         if let whole = Int(exactly: rounded) {
             return String(whole)
         }
@@ -774,12 +775,13 @@ private extension A2UIFormValidator {
                 let rawLabel = (dict["label"] as? String)
                     ?? (dict["label"] as? DataBinding<String>)?.value
                     ?? ""
-                let rawValue = (dict["value"] as? String)
+                let value = (dict["value"] as? String)
                     ?? (dict["value"] as? DataBinding<String>)?.value
                     ?? ""
                 let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !label.isEmpty, !value.isEmpty, seenValues.insert(value).inserted else {
+                // value 是绑定标识，须与控件写回的原值一致，只在判空时去掉首尾空白。
+                guard !label.isEmpty, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      seenValues.insert(value).inserted else {
                     throw A2UIValidationFailure.invalidChoicePickerOptions(componentID: node.id)
                 }
                 options.append(A2UIOptionDescriptor(value: value, label: label))
@@ -790,8 +792,9 @@ private extension A2UIFormValidator {
         if let json = node.jsonValue(for: "options"), let array = json.arrayValue {
             for item in array {
                 let label = (item["label"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = (item["value"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !label.isEmpty, !value.isEmpty, seenValues.insert(value).inserted else {
+                let value = item["value"]?.stringValue ?? ""
+                guard !label.isEmpty, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      seenValues.insert(value).inserted else {
                     throw A2UIValidationFailure.invalidChoicePickerOptions(componentID: node.id)
                 }
                 options.append(A2UIOptionDescriptor(value: value, label: label))

@@ -351,6 +351,79 @@ final class A2UIFormStateAndReviewTests: XCTestCase {
         XCTAssertEqual(afterJSONConfirm.attachments, [existingAttachment])
     }
 
+    func testJSONSummaryRoundTripsSliderValuesWithoutDisplayRounding() throws {
+        let store = A2UIFormSessionStore()
+        let scope = A2UICardScope(hostScope: hostA, sessionID: "thread", messageID: "m1", blockOrdinal: 0)
+        let jsonl = makeSliderSurface(min: 0, max: 1e305, steps: 10, unit: "s", defaultValue: 1)
+        store.load(jsonl: jsonl, for: scope)
+        let runtime = try XCTUnwrap(store.runtime(for: scope))
+
+        for value in [123.456789, 0.0000001, 1e304] {
+            runtime.setValue(.number(value), forFieldID: "timeoutSlider")
+            let json = try XCTUnwrap(runtime.buildSummaries()?.json)
+            let decoded = try JSONDecoder().decode([String: Double].self, from: Data(json.utf8))
+            XCTAssertEqual(decoded["timeoutSlider"], value)
+        }
+    }
+
+    func testSmallSliderRetainsItsUpperBoundAndNonzeroText() throws {
+        let store = A2UIFormSessionStore()
+        let scope = A2UICardScope(hostScope: hostA, sessionID: "thread", messageID: "m1", blockOrdinal: 0)
+        let jsonl = makeSliderSurface(min: 0, max: 0.0005, steps: 5000, unit: "s", defaultValue: 0)
+        store.load(jsonl: jsonl, for: scope)
+        let runtime = try XCTUnwrap(store.runtime(for: scope))
+        runtime.setValue(.number(0.0000001), forFieldID: "timeoutSlider")
+        XCTAssertEqual(runtime.buildSummaries()?.text, "Build timeout: 1e-07 s")
+        runtime.surfaceViewModel.dataModel.set("/timeout", value: .number(0.0005))
+        XCTAssertEqual(runtime.valuesByFieldID["timeoutSlider"], .number(0.0005))
+    }
+
+    func testPickerPreservesWhitespaceInOptionValuesFromDataModelThroughExport() throws {
+        let store = A2UIFormSessionStore()
+        let scope = A2UICardScope(hostScope: hostA, sessionID: "thread", messageID: "m1", blockOrdinal: 0)
+        let jsonl = makeLaneSurface(defaultLane: "staging")
+            .replacingOccurrences(of: "\"canary\"", with: "\" canary \"")
+        store.load(jsonl: jsonl, for: scope)
+        let runtime = try XCTUnwrap(store.runtime(for: scope))
+        runtime.surfaceViewModel.dataModel.set("/deploy/lane", value: .array([.string(" canary ")]))
+
+        XCTAssertEqual(runtime.valuesByFieldID["lanePicker"], .single(" canary "))
+        let summaries = try XCTUnwrap(runtime.buildSummaries())
+        XCTAssertEqual(summaries.text, "Release lane: Canary")
+        let decoded = try JSONDecoder().decode([String: String].self, from: Data(summaries.json.utf8))
+        XCTAssertEqual(decoded["lanePicker"], " canary ")
+    }
+
+    func testEvictionAndIdenticalReloadCannotReviveFrozenReview() throws {
+        let sessionStore = makeStore(writable: true)
+        let scope = A2UICardScope(
+            hostScope: sessionStore.appStore.activeHostScope,
+            sessionID: "thread",
+            messageID: "msg-1",
+            blockOrdinal: 0
+        )
+        let store = A2UIFormSessionStore()
+        let jsonl = makeLaneSurface(defaultLane: "staging")
+        store.load(jsonl: jsonl, for: scope)
+        try XCTUnwrap(store.runtime(for: scope)).setValue(.single("prod"), forFieldID: "lanePicker")
+        let snapshot = try XCTUnwrap(store.captureReviewSnapshot(for: scope, sessionStore: sessionStore))
+        let review = A2UIFrozenReviewSession(snapshot: snapshot)
+        let initialDraft = sessionStore.composerDraft(for: .session("thread"))
+
+        store.evict(scope: scope)
+        store.load(jsonl: jsonl, for: scope)
+        let runtime = try XCTUnwrap(store.runtime(for: scope))
+        runtime.setValue(.single("canary"), forFieldID: "lanePicker")
+        XCTAssertEqual(runtime.contentVersion, snapshot.contentVersion)
+        XCTAssertEqual(runtime.editGeneration, snapshot.editGeneration)
+        XCTAssertFalse(review.isCurrent(in: store, sessionStore: sessionStore))
+        XCTAssertThrowsError(try review.confirmAppend(asJSON: true, note: "", formStore: store, sessionStore: sessionStore))
+        XCTAssertEqual(sessionStore.composerDraft(for: .session("thread")), initialDraft)
+        let fresh = try XCTUnwrap(store.captureReviewSnapshot(for: scope, sessionStore: sessionStore))
+        XCTAssertTrue(store.isSnapshotCurrent(fresh, sessionStore: sessionStore))
+        XCTAssertEqual(fresh.textSummary, "Release lane: Canary")
+    }
+
     func testStaleSnapshotRejectedAfterReloadEvictionSessionSwitchAndDisconnect() throws {
         let sessionStore = makeStore(writable: true)
         let hostScope = sessionStore.appStore.activeHostScope
