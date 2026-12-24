@@ -51,6 +51,7 @@ enum A2UIFormMergeEngine {
     static func merge(
         oldDocument: A2UIValidatedDocument,
         currentValuesByFieldID: [String: A2UIFieldValue],
+        activeClockFieldIDs: Set<String> = [],
         existingConflicts: [A2UIFieldConflict] = [],
         conflictOriginFieldsByID: [String: A2UIFieldDescriptor] = [:],
         newDocument: A2UIValidatedDocument,
@@ -162,6 +163,7 @@ enum A2UIFormMergeEngine {
 
             let currentValue = currentValuesByFieldID[oldField.id] ?? oldField.defaultValue
             let hasUserEdit = !A2UIFieldValue.semanticallyEqual(currentValue, oldField.defaultValue)
+                || activeClockFieldIDs.contains(oldField.id)
 
             // 用户从未修改，或修改后已手动改回旧默认值：直接无冲突采用新默认值。
             guard hasUserEdit else {
@@ -274,7 +276,8 @@ enum A2UIFormMergeEngine {
         for oldField in oldDocument.fields
             where newFieldsByID[oldField.id] == nil && !handledFieldIDs.contains(oldField.id) {
             let currentValue = currentValuesByFieldID[oldField.id] ?? oldField.defaultValue
-            guard !A2UIFieldValue.semanticallyEqual(currentValue, oldField.defaultValue) else {
+            guard !A2UIFieldValue.semanticallyEqual(currentValue, oldField.defaultValue)
+                || activeClockFieldIDs.contains(oldField.id) else {
                 continue
             }
             conflicts.append(
@@ -340,6 +343,9 @@ enum A2UIFormMergeEngine {
                 return .scaleOrUnitChanged
             }
             return nil
+
+        case (.countdown(let oldUnit), .countdown(let newUnit)):
+            return oldUnit == newUnit ? nil : .scaleOrUnitChanged
 
         default:
             return .controlKindChanged

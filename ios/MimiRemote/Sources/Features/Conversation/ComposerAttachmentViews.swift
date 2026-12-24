@@ -1118,6 +1118,35 @@ struct AddContentPanel: View {
                     }
                     .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
                     .accessibilityIdentifier("composer.a2ui.prompt")
+
+                    Button {
+                        onShortcut(A2UIVisualExamples.prompt)
+                    } label: {
+                        HStack(spacing: 11) {
+                            Image(systemName: "circle.dashed")
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.accent)
+                                .frame(width: 36, height: 36)
+                                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text(L10n.text("ui.a2ui_scene_shortcut"))
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(tokens.accent)
+                        }
+                        .padding(10)
+                        .frame(minHeight: 54)
+                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityIdentifier("composer.controls.visualPrompt")
                 }
 
                 ForEach(Self.shortcuts, id: \.self) { shortcut in

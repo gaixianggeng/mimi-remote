@@ -38,6 +38,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
     @Published private(set) var processor: MessageProcessor
     @Published private(set) var surfaceViewModel: SurfaceViewModel
     @Published private(set) var valuesByFieldID: [String: A2UIFieldValue]
+    @Published private(set) var clocksByFieldID: [String: A2UICountdown] = [:]
     @Published private(set) var conflicts: [A2UIFieldConflict] = []
     @Published private(set) var editGeneration: UInt64 = 1
 
@@ -48,7 +49,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         document.fields.contains { field in
             let current = valuesByFieldID[field.id] ?? field.defaultValue
             return !A2UIFieldValue.semanticallyEqual(current, field.defaultValue)
-        }
+        } || clocksByFieldID.values.contains { !$0.isReady }
     }
 
     private var dataObservation: AnyCancellable?
@@ -117,6 +118,10 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         guard !hasUnresolvedConflicts,
               let field = document.fieldByID[fieldID],
               isValidValue(value, for: field.kind) else { return }
+        let changedValue = valuesByFieldID[fieldID].map { !A2UIFieldValue.semanticallyEqual($0, value) } ?? true
+        if changedValue, case .countdown = field.kind {
+            clocksByFieldID.removeValue(forKey: fieldID)
+        }
         writeValuesToDataModel([fieldID: value])
         valuesByFieldID[fieldID] = value
         editGeneration &+= 1
@@ -127,6 +132,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         let defaults = document.defaultValuesByID
         writeValuesToDataModel(defaults)
         valuesByFieldID = defaults
+        clocksByFieldID.removeAll()
         conflicts.removeAll()
         conflictOriginFieldsByID.removeAll()
         editGeneration &+= 1
@@ -142,9 +148,13 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         if newDocument.contentVersion == document.contentVersion {
             return
         }
+        let previousDocument = document
+        let previousValues = valuesByFieldID
+        let previousClocks = clocksByFieldID
         let mergeResult = A2UIFormMergeEngine.merge(
             oldDocument: document,
             currentValuesByFieldID: valuesByFieldID,
+            activeClockFieldIDs: Set(clocksByFieldID.filter { !$0.value.isReady }.keys),
             existingConflicts: conflicts,
             conflictOriginFieldsByID: conflictOriginFieldsByID,
             newDocument: newDocument,
@@ -156,6 +166,27 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         valuesByFieldID = mergeResult.valuesByFieldID
         conflicts = mergeResult.conflicts
         conflictOriginFieldsByID = mergeResult.conflictOriginFieldsByID
+
+        var preservedClocks: [String: A2UICountdown] = [:]
+        let conflictedIDs = Set(mergeResult.conflicts.map(\.fieldID))
+        for newField in newDocument.fields {
+            guard case .countdown(let newUnit) = newField.kind,
+                  let oldField = previousDocument.fieldByID[newField.id],
+                  case .countdown(let oldUnit) = oldField.kind,
+                  oldUnit == newUnit,
+                  oldField.path == newField.path,
+                  oldField.label == newField.label,
+                  !conflictedIDs.contains(newField.id),
+                  let clock = previousClocks[newField.id],
+                  let oldValue = previousValues[newField.id],
+                  let newValue = mergeResult.valuesByFieldID[newField.id],
+                  A2UIFieldValue.semanticallyEqual(oldValue, newValue) else {
+                continue
+            }
+            preservedClocks[newField.id] = clock
+        }
+        clocksByFieldID = preservedClocks
+
         writeValuesToDataModel(mergeResult.valuesByFieldID)
         observeDataModel(newSurface)
         editGeneration &+= 1
@@ -173,6 +204,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         if document.fieldByID[fieldID] != nil {
             writeValuesToDataModel([fieldID: chosen])
             valuesByFieldID[fieldID] = chosen
+            clocksByFieldID.removeValue(forKey: fieldID)
         }
         editGeneration &+= 1
         onMutation()
@@ -188,13 +220,17 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         if let field = document.fieldByID[fieldID] {
             writeValuesToDataModel([fieldID: field.defaultValue])
             valuesByFieldID[fieldID] = field.defaultValue
+            clocksByFieldID.removeValue(forKey: fieldID)
         }
         editGeneration &+= 1
         onMutation()
     }
 
     /// 严格按可见组件树遍历顺序生成文本与 JSON 摘要，绝不导出 `DataModel` 中的隐藏键。
-    func buildSummaries(emptySelectionLabel: String = L10n.text("ui.a2ui_empty_selection")) -> (text: String, json: String)? {
+    func buildSummaries(
+        emptySelectionLabel: String = L10n.text("ui.a2ui_empty_selection"),
+        at now: A2UICountdown.Instant = .now
+    ) -> (text: String, json: String)? {
         guard !document.fields.isEmpty, !hasUnresolvedConflicts else { return nil }
 
         var textLines: [String] = []
@@ -204,17 +240,130 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
             let value = valuesByFieldID[field.id] ?? field.defaultValue
             guard isValidValue(value, for: field.kind) else { return nil }
 
-            let formatted = value.formattedText(for: field.kind, emptySelectionLabel: emptySelectionLabel)
+            let baseFormatted = value.formattedText(for: field.kind, emptySelectionLabel: emptySelectionLabel)
+            let formatted: String
+            let encodedValue: String?
+            if case .countdown = field.kind, let clock = clocksByFieldID[field.id] {
+                let withClock = baseFormatted + " · " + clock.reading(at: now).description
+                formatted = withClock
+                encodedValue = Self.encodeJSONString(withClock)
+            } else {
+                formatted = baseFormatted
+                encodedValue = Self.encodeJSONFieldValue(value, kind: field.kind)
+            }
             textLines.append("\(field.label): \(formatted)")
 
             let encodedKey = Self.encodeJSONString(field.id)
-            guard let encodedValue = Self.encodeJSONFieldValue(value, kind: field.kind) else { return nil }
+            guard let encodedValue else { return nil }
             jsonEntries.append("  \(encodedKey): \(encodedValue)")
         }
 
         let textSummary = textLines.joined(separator: "\n")
         let jsonSummary = "{\n" + jsonEntries.joined(separator: ",\n") + "\n}"
         return (textSummary, jsonSummary)
+    }
+
+    // MARK: - Visual Extension Runtime Helpers
+
+    func countdown(for fieldID: String) -> A2UICountdown? {
+        guard let field = document.fieldByID[fieldID],
+              case .countdown(let unit) = field.kind,
+              case .number(let amount) = valuesByFieldID[fieldID] ?? field.defaultValue,
+              unit.accepts(amount) else {
+            return nil
+        }
+        return clocksByFieldID[fieldID] ?? A2UICountdown(seconds: Int(amount) * unit.seconds)
+    }
+
+    func toggleClock(
+        _ fieldID: String,
+        expecting phase: A2UICountdown.Phase? = nil,
+        at now: A2UICountdown.Instant = .now
+    ) {
+        guard !hasUnresolvedConflicts, var timer = countdown(for: fieldID) else { return }
+        // A pause tap arriving just as the clock expires must not restart it.
+        if let phase, timer.reading(at: now).phase != phase { return }
+        timer.toggle(at: now)
+        clocksByFieldID[fieldID] = timer
+        editGeneration &+= 1
+        onMutation()
+    }
+
+    func resetClock(_ fieldID: String) {
+        guard clocksByFieldID.removeValue(forKey: fieldID) != nil else { return }
+        editGeneration &+= 1
+        onMutation()
+    }
+
+    func applyPreset(_ number: Double, for fieldID: String, at now: A2UICountdown.Instant = .now) {
+        guard !hasUnresolvedConflicts,
+              let field = document.fieldByID[fieldID],
+              A2UIVisualSchema.acceptsPresetValue(number, for: field.kind) else {
+            return
+        }
+        if case .countdown = field.kind, countdown(for: fieldID)?.reading(at: now).phase == .running {
+            return
+        }
+        setValue(.number(number), forFieldID: fieldID)
+    }
+
+    func activeChildID(for branch: A2UIConditional) -> String? {
+        guard let field = document.fieldByID[branch.source],
+              case .single(let selected) = valuesByFieldID[branch.source] ?? field.defaultValue else {
+            return nil
+        }
+        return selected == branch.equals ? branch.child : branch.otherwise
+    }
+
+    func hasVisibleRing(for fieldID: String) -> Bool {
+        guard let rootNode = surfaceViewModel.rootNode else { return false }
+        func visit(_ node: Node) -> Bool {
+            switch node.type {
+            case "Column", "Row":
+                return node.children(for: "children").contains(where: visit)
+            case "Conditional":
+                guard let branch = document.visuals.conditionals[node.id],
+                      let targetID = activeChildID(for: branch) else {
+                    return false
+                }
+                if let child = node.child(for: "child"), child.id == targetID {
+                    return visit(child)
+                }
+                if let otherwise = node.child(for: "otherwise"), otherwise.id == targetID {
+                    return visit(otherwise)
+                }
+                return false
+            case "Illustration":
+                guard let child = node.child(for: "child") else { return false }
+                return visit(child)
+            case "ProgressRing":
+                return document.visuals.rings[node.id]?.input == .field(fieldID)
+            default:
+                return false
+            }
+        }
+        return visit(rootNode)
+    }
+
+    func fraction(for ring: A2UIProgressRing) -> Double? {
+        switch ring.input {
+        case .fraction(let value):
+            return value
+        case .field(let id):
+            guard let field = document.fieldByID[id] else { return nil }
+            let value = valuesByFieldID[id] ?? field.defaultValue
+            switch (field.kind, value) {
+            case (.slider(let minVal, let maxVal, _, _), .number(let number)):
+                return min(1, max(0, (number - minVal) / (maxVal - minVal)))
+            case (.singlePicker, .single(let chosen)):
+                return A2UIProgressRing.choiceFraction(chosen)
+            case (.multiPicker(let options), .multi(let selection)):
+                guard !options.isEmpty else { return nil }
+                return min(1, max(0, Double(selection.count) / Double(options.count)))
+            default:
+                return nil
+            }
+        }
     }
 
     private func writeValuesToDataModel(_ values: [String: A2UIFieldValue]) {
@@ -266,6 +415,18 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
             }
             let clamped = min(max(number, minVal), maxVal)
             return .number(clamped)
+
+        case .countdown(let unit):
+            let number: Double
+            switch raw {
+            case .integer(let intVal):
+                number = Double(intVal)
+            case .number(let doubleVal) where doubleVal.isFinite:
+                number = doubleVal
+            default:
+                return nil
+            }
+            return unit.accepts(number) ? .number(number) : nil
         }
     }
 
@@ -278,6 +439,8 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
             return Set(items).count == items.count && items.allSatisfy(allowed.contains)
         case (.number(let number), .slider(let minVal, let maxVal, _, _)):
             return number.isFinite && number >= minVal && number <= maxVal
+        case (.number(let number), .countdown(let unit)):
+            return unit.accepts(number)
         default:
             return false
         }
