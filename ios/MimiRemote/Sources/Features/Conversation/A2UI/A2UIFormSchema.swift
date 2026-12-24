@@ -79,6 +79,10 @@ enum A2UIValidationFailure: Error, Equatable, LocalizedError {
     case invalidSliderInitialValue(componentID: String)
     case unreferencedComponent(String)
     case cyclicOrUnresolvedNode(String)
+    case visualBudgetExceeded
+    case invalidVisualDefinition(componentID: String)
+    case hiddenEditableInput(componentID: String)
+    case invalidVisualReference(componentID: String)
     case sdkValidationFailed(String)
 
     var errorDescription: String? {
@@ -106,12 +110,13 @@ enum A2UIFieldControlKind: Equatable, Sendable {
     case singlePicker(options: [A2UIOptionDescriptor])
     case multiPicker(options: [A2UIOptionDescriptor])
     case slider(min: Double, max: Double, steps: Int?, unit: String?)
+    case countdown(unit: A2UIIntervalUnit)
 
     var optionLabelByValue: [String: String] {
         switch self {
         case .singlePicker(let options), .multiPicker(let options):
             return Dictionary(uniqueKeysWithValues: options.map { ($0.value, $0.label) })
-        case .slider:
+        case .slider, .countdown:
             return [:]
         }
     }
@@ -120,7 +125,7 @@ enum A2UIFieldControlKind: Equatable, Sendable {
         switch self {
         case .singlePicker(let options), .multiPicker(let options):
             return options
-        case .slider:
+        case .slider, .countdown:
             return []
         }
     }
@@ -166,6 +171,8 @@ enum A2UIFieldValue: Equatable, Sendable {
                 return "\(formatted)%"
             }
             return "\(formatted) \(unit)"
+        case (.number(let number), .countdown(let unit)):
+            return unit.display(number)
         case (.single(let value), _):
             return value
         case (.multi(let values), _):
@@ -221,6 +228,29 @@ struct A2UIValidatedDocument: Sendable {
     let visibleTextByteCount: Int
     let componentCount: Int
     let maxDepth: Int
+    let visuals: A2UIVisualDocumentData
+
+    init(
+        contentVersion: String,
+        surfaceID: String,
+        rawBytes: Data,
+        parsedLines: [JSONValue],
+        fields: [A2UIFieldDescriptor],
+        visibleTextByteCount: Int,
+        componentCount: Int,
+        maxDepth: Int,
+        visuals: A2UIVisualDocumentData = .empty
+    ) {
+        self.contentVersion = contentVersion
+        self.surfaceID = surfaceID
+        self.rawBytes = rawBytes
+        self.parsedLines = parsedLines
+        self.fields = fields
+        self.visibleTextByteCount = visibleTextByteCount
+        self.componentCount = componentCount
+        self.maxDepth = maxDepth
+        self.visuals = visuals
+    }
 
     var fieldByID: [String: A2UIFieldDescriptor] {
         Dictionary(uniqueKeysWithValues: fields.map { ($0.id, $0) })
@@ -302,6 +332,7 @@ enum A2UIFormValidator {
         var expectedSurfaceID: String?
         var sawCreateSurface = false
         var rawBindingsByComponentID: [String: String] = [:]
+        var rawVisualComponentsByID: [String: JSONValue] = [:]
 
         for entry in nonEmptyLines {
             let payload: JSONValue
@@ -356,7 +387,8 @@ enum A2UIFormValidator {
                 if let components = opBody["components"]?.arrayValue {
                     try preValidateRawComponents(
                         components,
-                        bindingsByComponentID: &rawBindingsByComponentID
+                        bindingsByComponentID: &rawBindingsByComponentID,
+                        visualComponentsByID: &rawVisualComponentsByID
                     )
                 }
             } else if opKey == "updateComponents" {
@@ -366,7 +398,8 @@ enum A2UIFormValidator {
                 if let components = opBody["components"]?.arrayValue {
                     try preValidateRawComponents(
                         components,
-                        bindingsByComponentID: &rawBindingsByComponentID
+                        bindingsByComponentID: &rawBindingsByComponentID,
+                        visualComponentsByID: &rawVisualComponentsByID
                     )
                 }
             } else if opKey == "updateDataModel" {
@@ -385,7 +418,7 @@ enum A2UIFormValidator {
         // 在完全隔离的临时 MessageProcessor（strict 模式）中回放每一行，
         // 利用官方 A2UICore 做 JSON Schema 2020-12 与组件图拓扑校验。
         let isolatedProcessor = MessageProcessor(
-            catalog: whitelistCatalog,
+            catalogs: [whitelistCatalog, A2UIVisualSchema.whitelistCatalog],
             validationConfig: .strict
         )
         for linePayload in parsedLines {
@@ -407,7 +440,8 @@ enum A2UIFormValidator {
         let inspection = try inspectResolvedTree(
             rootNode: rootNode,
             surface: surface,
-            rawBindingsByComponentID: rawBindingsByComponentID
+            rawBindingsByComponentID: rawBindingsByComponentID,
+            rawVisualComponentsByID: rawVisualComponentsByID
         )
 
         return A2UIValidatedDocument(
@@ -418,7 +452,8 @@ enum A2UIFormValidator {
             fields: inspection.fields,
             visibleTextByteCount: inspection.visibleTextBytes,
             componentCount: inspection.componentCount,
-            maxDepth: inspection.maxDepth
+            maxDepth: inspection.maxDepth,
+            visuals: inspection.visuals
         )
     }
 
@@ -428,7 +463,7 @@ enum A2UIFormValidator {
         from document: A2UIValidatedDocument
     ) throws -> (processor: MessageProcessor, surface: SurfaceViewModel) {
         let processor = MessageProcessor(
-            catalog: whitelistCatalog,
+            catalogs: [whitelistCatalog, A2UIVisualSchema.whitelistCatalog],
             validationConfig: .strict
         )
         for linePayload in document.parsedLines {
@@ -447,11 +482,13 @@ private extension A2UIFormValidator {
         let visibleTextBytes: Int
         let componentCount: Int
         let maxDepth: Int
+        let visuals: A2UIVisualDocumentData
     }
 
     static func preValidateRawComponents(
         _ components: [JSONValue],
-        bindingsByComponentID: inout [String: String]
+        bindingsByComponentID: inout [String: String],
+        visualComponentsByID: inout [String: JSONValue]
     ) throws {
         for rawComponent in components {
             guard let comp = rawComponent.objectValue,
@@ -460,13 +497,23 @@ private extension A2UIFormValidator {
                 continue
             }
 
-            guard A2UIFormLimits.allowedComponents.contains(kind) else {
+            let isBasic = A2UIFormLimits.allowedComponents.contains(kind)
+            let isVisual = A2UIVisualSchema.allowedComponents.contains(kind)
+            guard isBasic || isVisual else {
                 throw A2UIValidationFailure.disallowedComponent(kind)
             }
 
-            if let overrideCatalog = comp["@catalogId"]?.stringValue,
-               overrideCatalog != V10BasicCatalog.catalogURI {
-                throw A2UIValidationFailure.unsupportedCatalogID(overrideCatalog)
+            if isVisual {
+                guard comp["@catalogId"]?.stringValue == A2UIVisualSchema.catalogID else {
+                    throw A2UIValidationFailure.unsupportedCatalogID(comp["@catalogId"]?.stringValue ?? "")
+                }
+                visualComponentsByID[id] = rawComponent
+            } else {
+                if let overrideCatalog = comp["@catalogId"]?.stringValue,
+                   overrideCatalog != V10BasicCatalog.catalogURI {
+                    throw A2UIValidationFailure.unsupportedCatalogID(overrideCatalog)
+                }
+                visualComponentsByID.removeValue(forKey: id)
             }
 
             try rejectDisallowedExpressions(in: rawComponent)
@@ -484,7 +531,7 @@ private extension A2UIFormValidator {
                     throw A2UIValidationFailure.dynamicChildTemplateNotAllowed
                 }
 
-            case "ChoicePicker", "Slider":
+            case "ChoicePicker", "Slider", "Countdown":
                 guard let valueObj = comp["value"]?.objectValue,
                       valueObj.count == 1,
                       let path = valueObj["@path"]?.stringValue else {
@@ -507,6 +554,16 @@ private extension A2UIFormValidator {
                               steps <= A2UIFormLimits.maxSliderSteps else {
                             throw A2UIValidationFailure.invalidSliderRangeOrSteps(componentID: id)
                         }
+                    }
+                }
+
+            case "Presets":
+                if let rawLabel = comp["label"], let obj = rawLabel.objectValue {
+                    guard obj.count == 1, let path = obj["@path"]?.stringValue else {
+                        throw A2UIValidationFailure.invalidVisualDefinition(componentID: id)
+                    }
+                    guard isValidAbsolutePointer(path) else {
+                        throw A2UIValidationFailure.invalidBindingPath(componentID: id, path: path)
                     }
                 }
 
@@ -564,7 +621,8 @@ private extension A2UIFormValidator {
     static func inspectResolvedTree(
         rootNode: Node,
         surface: SurfaceViewModel,
-        rawBindingsByComponentID: [String: String]
+        rawBindingsByComponentID: [String: String],
+        rawVisualComponentsByID: [String: JSONValue]
     ) throws -> TreeInspection {
         var visitedIDs: Set<String> = []
         var activeStack: Set<String> = []
@@ -573,6 +631,12 @@ private extension A2UIFormValidator {
         var usedLabels: Set<String> = []
         var visibleTextBytes = 0
         var maxDepth = 0
+        var illustrations: [String: A2UIIllustration] = [:]
+        var rings: [String: A2UIProgressRing] = [:]
+        var presetsByID: [String: A2UIPresets] = [:]
+        var conditionals: [String: A2UIConditional] = [:]
+        var drawingPoints = 0
+        var countdownCount = 0
 
         func addVisibleText(_ text: String) throws {
             visibleTextBytes += text.utf8.count
@@ -584,7 +648,7 @@ private extension A2UIFormValidator {
             }
         }
 
-        func walk(_ node: Node, depth: Int) throws {
+        func walk(_ node: Node, depth: Int, insideConditional: Bool) throws {
             guard node.state == .resolved else {
                 throw A2UIValidationFailure.cyclicOrUnresolvedNode(node.id)
             }
@@ -610,7 +674,9 @@ private extension A2UIFormValidator {
                 )
             }
 
-            guard A2UIFormLimits.allowedComponents.contains(node.type) else {
+            let isBasic = A2UIFormLimits.allowedComponents.contains(node.type)
+            let isVisual = A2UIVisualSchema.allowedComponents.contains(node.type)
+            guard isBasic || isVisual else {
                 throw A2UIValidationFailure.disallowedComponent(node.type)
             }
 
@@ -625,13 +691,16 @@ private extension A2UIFormValidator {
 
             case "Column", "Row":
                 for child in node.children(for: "children") {
-                    try walk(child, depth: depth + 1)
+                    try walk(child, depth: depth + 1, insideConditional: insideConditional)
                 }
 
             case "Divider":
                 break
 
             case "ChoicePicker":
+                guard !insideConditional else {
+                    throw A2UIValidationFailure.hiddenEditableInput(componentID: node.id)
+                }
                 let field = try extractChoicePickerField(
                     node: node,
                     surface: surface,
@@ -649,6 +718,9 @@ private extension A2UIFormValidator {
                 }
 
             case "Slider":
+                guard !insideConditional else {
+                    throw A2UIValidationFailure.hiddenEditableInput(componentID: node.id)
+                }
                 let field = try extractSliderField(
                     node: node,
                     surface: surface,
@@ -665,6 +737,92 @@ private extension A2UIFormValidator {
                     )
                 }
 
+            case "Countdown":
+                guard !insideConditional else {
+                    throw A2UIValidationFailure.hiddenEditableInput(componentID: node.id)
+                }
+                countdownCount += 1
+                guard countdownCount <= A2UIVisualSchema.Limits.maxCountdowns else {
+                    throw A2UIValidationFailure.visualBudgetExceeded
+                }
+                guard let raw = rawVisualComponentsByID[node.id] else {
+                    throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+                }
+                let field = try extractCountdownField(
+                    node: node,
+                    raw: raw,
+                    surface: surface,
+                    rawBindingsByComponentID: rawBindingsByComponentID,
+                    usedPaths: &usedPaths,
+                    usedLabels: &usedLabels,
+                    addVisibleText: addVisibleText
+                )
+                fields.append(field)
+                guard fields.count <= A2UIFormLimits.maxEditableInputs else {
+                    throw A2UIValidationFailure.editableInputLimitExceeded(
+                        actual: fields.count,
+                        limit: A2UIFormLimits.maxEditableInputs
+                    )
+                }
+
+            case "Illustration":
+                guard let raw = rawVisualComponentsByID[node.id] else {
+                    throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+                }
+                let image = try A2UIVisualSchema.parseIllustration(from: raw, componentID: node.id)
+                try addVisibleText(image.label)
+                illustrations[node.id] = image
+                drawingPoints += image.layers.reduce(0) { $0 + $1.pointCount }
+                guard illustrations.count <= A2UIVisualSchema.Limits.maxIllustrations,
+                      drawingPoints <= A2UIVisualSchema.Limits.maxPointsPerTree else {
+                    throw A2UIValidationFailure.visualBudgetExceeded
+                }
+                if let childNode = node.child(for: "child") {
+                    guard childNode.type == "ProgressRing" else {
+                        throw A2UIValidationFailure.invalidVisualReference(componentID: node.id)
+                    }
+                    try walk(childNode, depth: depth + 1, insideConditional: insideConditional)
+                } else if image.child != nil {
+                    throw A2UIValidationFailure.cyclicOrUnresolvedNode(node.id)
+                }
+
+            case "ProgressRing":
+                guard let raw = rawVisualComponentsByID[node.id] else {
+                    throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+                }
+                let ring = try A2UIVisualSchema.parseRing(from: raw, componentID: node.id)
+                try addVisibleText(ring.label)
+                rings[node.id] = ring
+                guard rings.count <= A2UIVisualSchema.Limits.maxRings else {
+                    throw A2UIValidationFailure.visualBudgetExceeded
+                }
+
+            case "Presets":
+                guard let raw = rawVisualComponentsByID[node.id] else {
+                    throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+                }
+                let presets = try A2UIVisualSchema.parsePresets(from: raw, componentID: node.id, surface: surface)
+                if let label = presets.label {
+                    try addVisibleText(label)
+                }
+                presetsByID[node.id] = presets
+
+            case "Conditional":
+                guard let raw = rawVisualComponentsByID[node.id] else {
+                    throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+                }
+                let branch = try A2UIVisualSchema.parseConditional(from: raw, componentID: node.id)
+                conditionals[node.id] = branch
+                guard let childNode = node.child(for: "child") else {
+                    throw A2UIValidationFailure.cyclicOrUnresolvedNode(node.id)
+                }
+                try walk(childNode, depth: depth + 1, insideConditional: true)
+                if let otherwiseNode = node.child(for: "otherwise") {
+                    try walk(otherwiseNode, depth: depth + 1, insideConditional: true)
+                } else if branch.otherwise != nil {
+                    throw A2UIValidationFailure.cyclicOrUnresolvedNode(node.id)
+                }
+
             default:
                 throw A2UIValidationFailure.disallowedComponent(node.type)
             }
@@ -677,7 +835,7 @@ private extension A2UIFormValidator {
             )
         }
 
-        try walk(rootNode, depth: 1)
+        try walk(rootNode, depth: 1, insideConditional: false)
 
         // 确认模型中的所有组件都被根树引用，拒绝孤立组件。
         for componentID in surface.componentsModel.components.keys.sorted() {
@@ -686,11 +844,91 @@ private extension A2UIFormValidator {
             }
         }
 
+        let fieldByID = Dictionary(uniqueKeysWithValues: fields.map { ($0.id, $0) })
+        for (id, ring) in rings {
+            if case .field(let targetID) = ring.input {
+                guard let target = fieldByID[targetID], A2UIProgressRing.accepts(target.kind) else {
+                    throw A2UIValidationFailure.invalidVisualReference(componentID: id)
+                }
+            }
+        }
+        for (id, presets) in presetsByID {
+            guard let target = fieldByID[presets.target],
+                  presets.values.allSatisfy({ A2UIVisualSchema.acceptsPresetValue($0, for: target.kind) }) else {
+                throw A2UIValidationFailure.invalidVisualReference(componentID: id)
+            }
+        }
+        for (id, branch) in conditionals {
+            guard let target = fieldByID[branch.source],
+                  case .singlePicker(let options) = target.kind,
+                  options.contains(where: { $0.value == branch.equals }) else {
+                throw A2UIValidationFailure.invalidVisualReference(componentID: id)
+            }
+        }
+
+        let coverTint: UInt32? = {
+            guard let first = rootNode.children(for: "children").first,
+                  let image = illustrations[first.id],
+                  let ringID = image.child else {
+                return nil
+            }
+            return rings[ringID]?.tint
+        }()
+
+        let visuals = A2UIVisualDocumentData(
+            illustrations: illustrations,
+            rings: rings,
+            presets: presetsByID,
+            conditionals: conditionals,
+            coverTint: coverTint
+        )
+
         return TreeInspection(
             fields: fields,
             visibleTextBytes: visibleTextBytes,
             componentCount: visitedIDs.count,
-            maxDepth: maxDepth
+            maxDepth: maxDepth,
+            visuals: visuals
+        )
+    }
+
+    @MainActor
+    static func extractCountdownField(
+        node: Node,
+        raw: JSONValue,
+        surface: SurfaceViewModel,
+        rawBindingsByComponentID: [String: String],
+        usedPaths: inout Set<String>,
+        usedLabels: inout Set<String>,
+        addVisibleText: (String) throws -> Void
+    ) throws -> A2UIFieldDescriptor {
+        guard let path = rawBindingsByComponentID[node.id],
+              let object = raw.objectValue,
+              let unitName = object["unit"]?.stringValue,
+              let unit = A2UIIntervalUnit(rawValue: unitName) else {
+            throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+        }
+        guard usedPaths.insert(path).inserted else {
+            throw A2UIValidationFailure.duplicateBindingPath(path)
+        }
+        let label = (object["label"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedLabel = label.lowercased()
+        guard !label.isEmpty, usedLabels.insert(normalizedLabel).inserted else {
+            throw A2UIValidationFailure.emptyOrDuplicateFieldLabel(componentID: node.id)
+        }
+        try addVisibleText(label)
+
+        guard let rawModelValue = surface.dataModel.get(path),
+              let initialNumber = extractFiniteNumber(rawModelValue),
+              unit.accepts(initialNumber) else {
+            throw A2UIValidationFailure.invalidVisualDefinition(componentID: node.id)
+        }
+        return A2UIFieldDescriptor(
+            id: node.id,
+            path: path,
+            label: label,
+            kind: .countdown(unit: unit),
+            defaultValue: .number(initialNumber)
         )
     }
 

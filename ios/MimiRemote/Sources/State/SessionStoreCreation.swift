@@ -248,6 +248,10 @@ extension SessionStore {
                     // 先让真实 ID 入库，再删临时 ID。否则 sessions 的 didSet 裁剪会把刚迁移到
                     // 真实 ID 的预览/最近活动投影当成孤儿清掉，造成新会话瞬间回跳或消失。
                     upsert(responseSession)
+                    let draftLease = HostSessionLease(hostScope: hostScope, sessionID: optimisticSessionID)
+                    if let origin = desktopOrigins.removeValue(forKey: draftLease) {
+                        desktopOrigins[HostSessionLease(hostScope: hostScope, sessionID: responseSession.id)] = origin
+                    }
                     removeSession(optimisticSessionID)
                     conversationStore.reset(sessionID: optimisticSessionID)
                     logStore.reset(sessionID: optimisticSessionID)
@@ -816,6 +820,9 @@ extension SessionStore {
             return
         }
         var next = sessions
+        if !desktopOrigins.isEmpty {
+            desktopOrigins = desktopOrigins.filter { $0.key.sessionID != id && $0.value != id }
+        }
         next.remove(at: index)
         sessions = next
         listProjectionBySessionID.removeValue(forKey: id)

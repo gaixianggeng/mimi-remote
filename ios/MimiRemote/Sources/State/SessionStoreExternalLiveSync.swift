@@ -1079,8 +1079,15 @@ extension SessionStore {
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
         )
         let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
-        if let latestTurnID, desktopQueues[lease]?.latestTurnID != latestTurnID {
-            desktopQueues[lease]?.latestTurnID = latestTurnID
+        if let latestTurnID, var queue = desktopQueues[lease] {
+            let latest = latestPage.turnStates.last
+            let interrupted = latest?.id == latestTurnID && latest?.lifecycle == .interrupted
+            if queue.latestTurnID != latestTurnID || queue.checkInterruption != interrupted {
+                queue.latestTurnID = latestTurnID
+                queue.checkInterruption = interrupted
+                if queue.interruptedTurnID != latestTurnID { queue.interruptedTurnID = nil }
+                desktopQueues[lease] = queue
+            }
         }
         reconcileDesktopQueueHistory(for: lease)
         return ExternalTurnFetchOutcome(

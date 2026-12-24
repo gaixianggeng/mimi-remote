@@ -35,9 +35,56 @@ extension SessionStore {
         return client
     }
 
+    var selectedDesktopOrigin: AgentSession? {
+        guard let id = selectedSessionID,
+              let origin = desktopOrigins[HostSessionLease(hostScope: appStore.activeHostScope, sessionID: id)],
+              !archivedSessionIDs.contains(origin) else { return nil }
+        return sessionsByID[origin]
+    }
+
+    func desktopSideChatExcerpt(for lease: HostSessionLease) -> String? {
+        guard selectedWriterConflictLease == lease else { return nil }
+        let messages = conversationStore.messages(for: lease.sessionID).reversed().lazy.filter {
+            $0.kind == .message && $0.role != .system && $0.sendStatus == .confirmed
+                && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.prefix(6).reversed()
+        let excerpt = messages.map { message in
+            let author = message.role == .user ? L10n.text("ui.desktop_excerpt_user") : L10n.text("ui.desktop_excerpt_agent")
+            let body = message.content.count > 360 ? String(message.content.prefix(360)) + "…" : message.content
+            return "\(author)\n\(body)"
+        }.joined(separator: "\n\n")
+        return excerpt.isEmpty ? nil : L10n.text("ui.desktop_excerpt_intro") + "\n\n" + excerpt
+    }
+
+    func canOpenDesktopSideChat(for lease: HostSessionLease) -> Bool {
+        guard desktopQueueLease == lease, let source = selectedSession, source.allowsDirectInput,
+              source.cwdMissing != true, !archivedSessionIDs.contains(source.id),
+              desktopHandoffInFlight == nil, desktopQueues[lease]?.isSending != true,
+              let project = sidebarProjectsByID[source.projectID] ?? projectsByID[source.projectID],
+              !project.path.isEmpty,
+              WorkspacePathIdentity.normalizedPath(project.path) == WorkspacePathIdentity.normalizedPath(source.dir),
+              !sessions.contains(where: \.isLocalDraft) else { return false }
+        return true
+    }
+
+    // 创建本地草稿，不发起服务器 fork，也不自动发送所选片段。
+    func openDesktopSideChat(_ lease: HostSessionLease, excerpt: String) throws {
+        guard canOpenDesktopSideChat(for: lease), let source = selectedSession,
+              !excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              createLocalDraftSession(
+                  optionalProjectID: source.projectID, runtimeProvider: source.runtimeProvider ?? source.source,
+                  ifCurrent: currentSelectionLease()
+              ),
+              let draft = selectedSession, draft.isLocalDraft else { throw DesktopContinuationError.stale }
+        appendComposerDraftText(excerpt, to: .session(draft.id))
+        desktopOrigins[HostSessionLease(hostScope: lease.hostScope, sessionID: draft.id)] = source.id
+    }
+
     /// Desktop continuation has a stricter boundary than an ordinary duplicate.
     /// Do not loosen duplicateSessionInCurrentWorkspace's running-turn guard.
-    func forkDesktopSession(_ lease: HostSessionLease, title: String, separateWorktree: Bool) async throws {
+    func forkDesktopSession(
+        _ lease: HostSessionLease, title: String, separateWorktree: Bool, includeDraft: Bool = true
+    ) async throws {
         let cleanTitle = DesktopForkTitle.limited(title)
         guard desktopQueueLease == lease, let source = selectedSession, !cleanTitle.isEmpty,
               desktopHandoffInFlight == nil, !separateWorktree || !isCreatingWorktree,
@@ -127,6 +174,7 @@ extension SessionStore {
         _ = rememberWorkspace(workspace)
         clearWorkspaceUnavailable(workspace.id)
         upsert(created)
+        desktopOrigins[HostSessionLease(hostScope: lease.hostScope, sessionID: created.id)] = id
         insertExpandedProjectID(created.projectID)
         guard isSelectionLeaseCurrent(intent), selectedSessionID == id, !Task.isCancelled else { return }
 
@@ -134,15 +182,15 @@ extension SessionStore {
         let originalDraft = composerDraft(for: .session(id))
         // Attachments and file mentions may refer to the original workspace.
         // Preserve that entire draft there when creating a separate worktree.
-        let keepOriginalDraft = separateWorktree && !originalDraft.attachments.isEmpty
+        let keepOriginalDraft = !includeDraft || (separateWorktree && !originalDraft.attachments.isEmpty)
         var draft = keepOriginalDraft ? ComposerDraftSnapshot.empty : originalDraft
-        if let state = desktopQueues[lease], state.pendingID == nil, !state.text.isEmpty {
+        if includeDraft, let state = desktopQueues[lease], !state.text.isEmpty {
             draft.text = ComposerDraftTextAppend.appending(state.text, to: draft.text)
         }
         if !draft.isEmpty {
             saveComposerDraft(draft, for: .session(created.id))
             if !keepOriginalDraft && !originalDraft.isEmpty { removeComposerDraft(for: .session(id)) }
-            if desktopQueues[lease]?.pendingID == nil { desktopQueues[lease]?.text = "" }
+            desktopQueues[lease]?.text = ""
         }
         guard let selection = commitSelection(
             projectID: created.projectID, sessionID: created.id, reason: .userOpen, ifCurrent: intent

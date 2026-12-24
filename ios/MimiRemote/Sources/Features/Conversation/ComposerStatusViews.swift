@@ -448,6 +448,8 @@ struct ComposerStatusTray: View {
     let goalErrorMessage: String?
     let isRefreshDisabled: Bool
     let allowsTakeOver: Bool
+    var takingOver = false
+    var takeOverDisabled = false
     let onTakeOver: () -> Void
     /// 接管 Claude 会话会结束 Mac 上的进程，调用方负责二次确认。
     var onTakeOverHeldSession: () -> Void = {}
@@ -554,16 +556,22 @@ struct ComposerStatusTray: View {
             }
         } else {
             if hasExpandableDetail {
-                Button(action: onToggleGoalExpanded) {
-                    phoneSummaryLabel(title, tokens: tokens)
-                        .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
-                        .contentShape(Rectangle())
+                HStack(spacing: 6) {
+                    Button(action: onToggleGoalExpanded) {
+                        phoneSummaryLabel(title, tokens: tokens)
+                            .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityLabel(title)
+                    .accessibilityValue(usage?.primaryText ?? "")
+                    .accessibilityHint(L10n.text("ui.expanded_state"))
+                    .accessibilityIdentifier("composer.statusSummary")
+                    if allowsTakeOver, ownershipNotice == nil, missingDirectoryNotice == nil,
+                       let sessionControlNotice {
+                        takeOverButton(sessionControlNotice, tokens: tokens)
+                    }
                 }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(title)
-                .accessibilityValue(usage?.primaryText ?? "")
-                .accessibilityHint(L10n.text("ui.expanded_state"))
-                .accessibilityIdentifier("composer.statusSummary")
             } else if !title.isEmpty {
                 phoneSummaryLabel(title, tokens: tokens)
                     .accessibilityElement(children: .combine)
@@ -683,11 +691,25 @@ struct ComposerStatusTray: View {
             } else {
                 ViewThatFits(in: .horizontal) {
                     collapsedChipRow(tokens: tokens).fixedSize(horizontal: true, vertical: false)
+                    if sessionControlNotice != nil && allowsTakeOver {
+                        collapsedChipRow(tokens: tokens, compact: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(phoneSummaryTitle)
+                            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                            .foregroundStyle(tokens.conversationSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         collapsedChipRow(tokens: tokens)
                     }
                 }
                 .layoutPriority(1)
+                if allowsTakeOver, ownershipNotice == nil, missingDirectoryNotice == nil,
+                   let sessionControlNotice {
+                    takeOverButton(sessionControlNotice, tokens: tokens)
+                        .fixedSize()
+                        .layoutPriority(2)
+                }
             }
         }
         // 内嵌时与编辑器文字共享左边缘；独立托盘继续保留原有卡片内距。
@@ -709,7 +731,7 @@ struct ComposerStatusTray: View {
             } else if let ownershipNotice {
                 collapsedChip(title: ownershipNotice.title, systemImage: "desktopcomputer", tint: tokens.secondaryText, tokens: tokens)
             } else if sessionControlNotice != nil {
-                let title = allowsTakeOver ? L10n.text("ui.observe") : L10n.text("ui.read_only")
+                let title = allowsTakeOver ? L10n.text("ui.just_observe") : L10n.text("ui.read_only")
                 collapsedChip(title: title, systemImage: "eye", tint: tokens.conversationSecondaryText, tokens: tokens)
             }
             if quotaNotice != nil {
@@ -919,6 +941,21 @@ struct ComposerStatusTray: View {
         .accessibilityIdentifier("composer.missingDirectoryNotice")
     }
 
+    private func takeOverButton(_ notice: String, tokens: ThemeTokens) -> some View {
+        Button(action: onTakeOver) {
+            Text(takingOver ? L10n.text("ui.control_connecting") : L10n.text("ui.take_over"))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(takingOver || takeOverDisabled)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+        .foregroundStyle(tokens.accent)
+        .accessibilityHint(notice)
+        .accessibilityIdentifier("composer.takeOver")
+    }
+
     private func observingSegment(_ notice: String, tokens: ThemeTokens) -> some View {
         traySegment(tokens: tokens) {
             HStack(spacing: 7) {
@@ -929,16 +966,7 @@ struct ComposerStatusTray: View {
                     .lineLimit(1)
                     .accessibilityHint(notice)
                 if allowsTakeOver {
-                    Button(action: onTakeOver) {
-                        Text(L10n.text("ui.take_over"))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .accessibilityHint(notice)
+                    takeOverButton(notice, tokens: tokens)
                 }
             }
         }
@@ -1545,7 +1573,64 @@ extension ComposerView {
     }
 
     @ViewBuilder
+    private var runningControlActions: some View {
+        HStack(spacing: 8) {
+            if foldsRunningFollowUpDeliveryIntoOptions {
+                Menu {
+                    followUpDeliveryMenuItems
+                } label: {
+                    Label(
+                        guidedFollowUpEnabled && canUseGuidedFollowUp
+                            ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send"),
+                        systemImage: "chevron.down"
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("composer.deliveryChoice")
+            }
+            Button { sessionStore.interruptSelectedTurn() } label: {
+                Label(L10n.text("ui.control_stop"), systemImage: "stop.fill")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!canInterruptSelectedSession)
+            .accessibilityIdentifier("composer.stopCurrentReply")
+        }
+    }
+
+    @ViewBuilder
     var composerStatusTray: some View {
+        if showsTurnStopButton,
+           let session = sessionStore.selectedSession, sessionStore.supportsCodexThreadManagement(session) {
+            let statusLabel = Label(
+                canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
+                systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
+            )
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityIdentifier("composer.controllable")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    statusLabel.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    if primaryComposerAction != .stopCurrentReply {
+                        runningControlActions.fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    statusLabel
+                    if primaryComposerAction != .stopCurrentReply {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            runningControlActions
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .font(.footnote.weight(.semibold))
+        }
         let sessionID = sessionStore.selectedSessionID
         let hostScope = sessionStore.appStore.activeHostScope
         let visibleGoal = selectedVisibleThreadGoal
@@ -1581,6 +1666,8 @@ extension ComposerView {
                 goalErrorMessage: sessionStore.threadGoalErrorMessage,
                 isRefreshDisabled: sessionStore.isRefreshingSelectedSession || sessionStore.isLoading,
                 allowsTakeOver: sessionStore.selectedSessionAllowsTakeOver,
+                takingOver: sessionStore.selectedSession.map(sessionStore.isConnectingForCodexTakeover) == true,
+                takeOverDisabled: sessionStore.isHostDisconnectedForSending,
                 onTakeOver: {
                     sessionStore.takeOverSelectedSession()
                 },

@@ -25,18 +25,17 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.isEnabled && send.isHittable)
         let status = app.staticTexts["desktopQueue.status"]
         let destination = app.descendants(matching: .any)["desktopQueue.computer"].firstMatch
+        XCTAssertTrue(destination.waitForExistence(timeout: 4))
         XCTAssertTrue(destination.label.contains("发到"))
         XCTAssertTrue(destination.label.contains("仅文字"))
-        let more = app.buttons["desktopQueue.more"]
         let model = app.buttons["desktopQueue.model"]
         let permission = app.buttons["desktopQueue.access"]
         XCTAssertTrue(model.waitForExistence(timeout: 4))
         XCTAssertTrue(model.label.contains("GPT-6 · Medium"))
         XCTAssertEqual(permission.label, "完全文件访问")
-        XCTAssertLessThanOrEqual(more.frame.maxX, model.frame.minX)
         XCTAssertLessThan(model.frame.maxX, permission.frame.minX)
         XCTAssertLessThanOrEqual(permission.frame.maxX, send.frame.minX)
-        for control in [more, model, permission, send] {
+        for control in [model, permission, send] {
             XCTAssertGreaterThanOrEqual(control.frame.height, 44)
             XCTAssertEqual(control.frame.midY, send.frame.midY, accuracy: 4)
         }
@@ -56,13 +55,14 @@ final class DesktopQueueUITests: XCTestCase {
 
     private func assertReadOnlyDesktopSettingsPreserveDraft(model: XCUIElement, permission: XCUIElement) {
         for control in [model, permission] {
+            waitUntilHittable(control)
             control.tap()
             let alert = app.alerts.firstMatch
             XCTAssertTrue(alert.waitForExistence(timeout: 4))
             let details = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined()
             XCTAssertTrue(details.contains("GPT-6 · Medium"))
             XCTAssertTrue(details.contains("完全文件访问"))
-            XCTAssertTrue(details.contains("沿用当前会话设置"))
+            XCTAssertTrue(details.contains("沿用电脑当前设置"))
             XCTAssertEqual(alert.buttons.count, 1)
             alert.buttons["完成"].tap()
             XCTAssertTrue(alert.waitForNonExistence(timeout: 4))
@@ -71,55 +71,58 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertEqual(input.value as? String, "Review the changes")
     }
 
-    private func openForkFromMore(_ more: XCUIElement) {
-        let fork = app.buttons["desktopQueue.fork"]
-        XCTAssertFalse(fork.exists)
-        more.tap()
-        XCTAssertTrue(fork.waitForExistence(timeout: 5))
-        // iPad 菜单在展开过程中就会出现在元素树中。等入口可以点按且位置稳定再触发。
+    private func waitUntilHittable(_ element: XCUIElement, stabilizeFrame: Bool = false) {
         var previous: CGRect?
         let ready = NSPredicate { _, _ in
-            guard fork.exists, fork.isHittable else { return false }
-            let frame = fork.frame
+            guard element.exists, element.isHittable else { return false }
+            guard stabilizeFrame else { return true }
+            let frame = element.frame
             defer { previous = frame }
             return !frame.isEmpty && frame == previous
         }
         expectation(for: ready, evaluatedWith: nil)
         waitForExpectations(timeout: 5)
-        fork.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        XCTAssertTrue(fork.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
     }
 
     func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
         app.launch()
-        let more = app.buttons["desktopQueue.more"]
-        XCTAssertTrue(more.waitForExistence(timeout: 15))
-        openForkFromMore(more)
+        let fork = app.buttons["desktopQueue.fork"]
+        XCTAssertTrue(fork.waitForExistence(timeout: 15))
+        XCTAssertTrue(fork.isHittable)
+        fork.tap()
+        XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
         let title = app.textFields["desktopFork.title"]
         XCTAssertEqual(title.value as? String, "mimi · Desktop Queue")
+        let move = app.switches["desktopFork.includeDraft"].firstMatch
+        XCTAssertTrue(move.waitForExistence(timeout: 5))
+        move.tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ChatGPT")).firstMatch.exists)
         let sheet = XCTAttachment(screenshot: app.screenshot())
         sheet.name = "DesktopFork"
         sheet.lifetime = .keepAlways
         add(sheet)
         app.buttons["desktopHandoff.cancel"].tap()
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue(fork.waitForExistence(timeout: 5))
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         XCTAssertEqual(input.value as? String, "Review the changes")
         XCTAssertFalse(app.buttons["desktopFork.confirm"].exists)
     }
 
-    func testQueuedRowOpensForkFromMoreAndCancelKeepsOriginalSubmission() throws {
+    func testQueuedRowHasTrailingForkAndCancelKeepsOriginalSubmission() throws {
         app.launchArguments.append("--debug-desktop-pending")
         app.launch()
         let pending = app.descendants(matching: .any)["desktopQueue.pending"].firstMatch
         XCTAssertTrue(pending.waitForExistence(timeout: 15))
         let more = app.buttons["desktopQueue.more"]
+        let fork = app.buttons["desktopQueue.fork"]
         XCTAssertTrue(pending.label.contains("什么进度"))
-        XCTAssertLessThanOrEqual(pending.frame.maxX, more.frame.minX)
+        XCTAssertTrue(app.staticTexts["desktopQueue.owner"].exists ||
+                      app.descendants(matching: .any)["desktopQueue.owner"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["desktopQueue.check"].exists)
+        XCTAssertLessThanOrEqual(more.frame.maxY, pending.frame.minY + 2)
+        XCTAssertLessThanOrEqual(more.frame.maxX, fork.frame.minX)
         XCTAssertFalse(app.buttons["queuedTurn.steer"].exists)
-        openForkFromMore(more)
+        fork.tap()
         let title = app.textFields["desktopFork.title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "排队消息留在原处")).firstMatch.exists)
@@ -136,12 +139,41 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertLessThan(hint.frame.maxY, app.buttons["desktopFork.confirm"].frame.minY)
         XCTAssertTrue((title.value as? String)?.contains("!") == true)
         app.buttons["desktopHandoff.cancel"].tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
         XCTAssertTrue(pending.waitForExistence(timeout: 5))
         XCTAssertTrue(pending.label.contains("什么进度"))
+        let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
+        // 和横屏用例一样，点在占位文字上，等表单退出、编辑器获得焦点后再键入。
+        input.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        input.typeText("next")
+        XCTAssertTrue(app.buttons["desktopQueue.send"].isEnabled)
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        pending.tap()
+        XCTAssertTrue(app.staticTexts["本机提交记录"].waitForExistence(timeout: 5))
+        app.buttons["完成"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["本机提交记录"].waitForNonExistence(timeout: 5))
+        waitUntilHittable(more, stabilizeFrame: true)
+        XCTAssertTrue((input.value as? String)?.contains("next") == true)
         more.tap()
-        XCTAssertTrue(app.buttons["desktopQueue.handoff"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["desktopQueue.check"].exists)
+        // 系统菜单在部分 iOS 版本只导出 SF Symbol 名称，按用户实际看到的文字验收。
+        let preview = app.buttons["退出 Mac 上的 ChatGPT…"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        // iPad 菜单在展开过程中就会出现在元素树中。等入口可以点按且位置稳定再触发。
+        waitUntilHittable(preview, stabilizeFrame: true)
+        XCTAssertFalse(app.buttons["等待电脑释放"].exists)
         XCTAssertFalse(app.buttons["desktopHandoff.quit"].exists)
+        let menu = XCTAttachment(screenshot: app.screenshot())
+        menu.name = "DesktopControlOptions"
+        menu.lifetime = .keepAlways
+        add(menu)
+        preview.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let cancel = app.buttons["desktopHandoff.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        XCTAssertEqual(input.value as? String, "next")
     }
 
     func testRecoveryStartsSelectedAllowsQueueChoiceAndCanBePostponed() throws {
