@@ -109,22 +109,31 @@ extension ComposerView {
     }
 
     @inline(never)
-    func compactToolControlsBox(includesMicrophone: Bool = true) -> AnyView {
-        return AnyView(
+    func phoneEditorAccessoriesBox() -> AnyView {
+        AnyView(
+            HStack(spacing: 0) {
+                contextWindowControlBox()
+                optionsControlBox()
+            }
+            .fixedSize()
+        )
+    }
+
+    @inline(never)
+    func compactToolControlsBox() -> AnyView {
+        AnyView(
             HStack(spacing: 2) {
                 contextWindowControlBox()
-                narrowPermissionControlBox()
-                CompactComposerToolControlsShell(
-                    optionsControl: optionsControlBox(),
-                    microphoneControl: includesMicrophone ? microphoneControlBox() : nil
-                )
+                optionsControlBox()
+                microphoneControlBox()
             }
         )
     }
 
     @inline(never)
-    func narrowPermissionControlBox() -> AnyView {
-        AnyView(narrowPermissionToolbarControl)
+    func narrowPermissionControlBox(iconOnly: Bool = false) -> AnyView {
+        guard showsInlineNarrowPermissionControl else { return AnyView(EmptyView()) }
+        return AnyView(makePermissionMenu(presentsAsSubmenu: false, iconOnly: iconOnly))
     }
 
     @inline(never)
@@ -152,7 +161,8 @@ extension ComposerView {
 
     @inline(never)
     func optionsControlBox() -> AnyView {
-        AnyView(composerOptionsMenu)
+        guard showsComposerOptions else { return AnyView(EmptyView()) }
+        return AnyView(composerOptionsMenu)
     }
 
     @inline(never)

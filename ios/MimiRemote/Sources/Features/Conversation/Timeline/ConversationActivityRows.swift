@@ -4,13 +4,17 @@ import SwiftUI
 /// 结果层只保留一个轻量入口；状态刷新不比较隐藏的完整工具输出。
 /// 实时计时与阶段只在时间线尾部的状态行出现，分组头保持静态（#537）。
 struct ConversationProcessGroupRow: View, Equatable {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
     let group: ConversationProcessGroup
     let layout: ConversationLayout
     let showsDetailedTranscript: Bool
     let toggle: () -> Void
+    var inline = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.group.id == rhs.group.id
+        lhs.inline == rhs.inline
+            && lhs.group.id == rhs.group.id
             && lhs.group.isExpanded == rhs.group.isExpanded
             && lhs.group.lifecycle == rhs.group.lifecycle
             && lhs.group.failedCount == rhs.group.failedCount
@@ -19,68 +23,82 @@ struct ConversationProcessGroupRow: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            let warning = group.lifecycle == .failed || group.failedCount > 0
-            Group {
-                if showsDetailedTranscript {
-                    let title = warning || group.lifecycle == .interrupted ? group.title : L10n.text("ui.detailed_transcript")
-                    ConversationTranscriptLabel(
-                        title: title, showsChevron: false, warning: warning, failedCount: group.failedCount
-                    )
-                    .accessibilityAddTraits(.isHeader)
-                } else {
-                    Button(action: toggle) {
-                        ConversationTranscriptLabel(
-                            title: group.title, isExpanded: group.isExpanded, warning: warning, failedCount: group.failedCount
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
-                    .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
-                }
-            }
-            .accessibilityIdentifier("conversation.process.\(group.id)")
-            .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
-            Spacer(minLength: layout.messageSideSpacer)
+        if inline {
+            disclosure
+        } else {
+            disclosure
+                .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var disclosure: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let warning = group.lifecycle == .failed || group.failedCount > 0
+        Group {
+            if showsDetailedTranscript {
+                HStack(spacing: 8) {
+                    Text(warning || group.lifecycle == .interrupted ? group.title : L10n.text("ui.detailed_transcript"))
+                    if group.failedCount > 0 {
+                        Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
+                    }
+                }
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
+                .frame(minHeight: 28)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+            } else {
+                Button(action: toggle) {
+                    ConversationTranscriptLabel(group: group, warning: warning)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
+                .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
+            }
+        }
+        .accessibilityIdentifier("conversation.process.\(group.id)")
     }
 }
 
-/// 过程和文件入口对齐正文起点，详细模式下的静态标题不显示展开图标。
-struct ConversationTranscriptLabel: View {
-    @ScaledMetric(relativeTo: .subheadline) private var titleSize: CGFloat = ConversationMetrics.metadataSize
+private struct ConversationTranscriptLabel: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
-    let title: String
-    var showsChevron = true
-    var isExpanded = false
-    var warning = false
-    var failedCount = 0
+    let group: ConversationProcessGroup
+    let warning: Bool
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        HStack(spacing: 8) {
-            Text(title)
-                .font(themeStore.uiFont(size: titleSize, weight: .medium))
-                .fixedSize(horizontal: false, vertical: true)
-            if failedCount > 0 {
-                Text(L10n.plural("ui.items_unsuccessful_count", count: failedCount))
-                    .font(themeStore.uiFont(size: titleSize * 0.88))
-                    .fixedSize(horizontal: false, vertical: true)
+        let interrupted = group.lifecycle == .interrupted
+        let failed = group.lifecycle == .failed
+        HStack(spacing: 6) {
+            Image(systemName: interrupted ? "stop.circle" : warning ? "exclamationmark.circle" : "list.bullet")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(warning ? tokens.warning : tokens.accent)
+                .accessibilityHidden(true)
+            if interrupted || failed {
+                Text(interrupted ? L10n.text("ui.interrupted_status") : L10n.text("ui.failed_status"))
+                    .foregroundStyle(warning ? tokens.warning : tokens.primaryText)
+                Rectangle()
+                    .fill(tokens.settingsRowSeparator)
+                    .frame(width: 1, height: 13)
             }
-            if showsChevron {
-                Image(systemName: "chevron.right")
-                    .font(themeStore.uiFont(size: titleSize * 0.8, weight: .semibold))
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .accessibilityHidden(true)
+            Text(L10n.text("ui.view_process"))
+            if group.failedCount > 0 {
+                Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
+                    .foregroundStyle(tokens.warning)
             }
-            Spacer(minLength: 0)
+            Image(systemName: group.isExpanded ? "chevron.up" : "chevron.down")
+                .font(themeStore.uiFont(.caption2, weight: .semibold))
+                .foregroundStyle(tokens.tertiaryText)
+                .accessibilityHidden(true)
         }
+        .font(themeStore.uiFont(.caption, weight: .medium))
         .multilineTextAlignment(.leading)
-        .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
-        .frame(minHeight: showsChevron ? ConversationMetrics.hitTarget : 28)
-        .contentShape(Rectangle())
+        .foregroundStyle(tokens.conversationSecondaryText)
+        .fixedSize(horizontal: false, vertical: true)
+        .conversationActionCapsule()
         .accessibilityElement(children: .combine)
     }
 }
@@ -575,8 +593,7 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private var isSkippedInteraction: Bool {
-        message.kind == .userInput &&
-            (message.content.hasPrefix(L10n.text("ui.additional_information_skipped")) || message.content.hasPrefix(L10n.text("ui.boot_input_skipped")))
+        message.timelineUserInputOutcome == .skipped
     }
 
     private var tokens: ThemeTokens {

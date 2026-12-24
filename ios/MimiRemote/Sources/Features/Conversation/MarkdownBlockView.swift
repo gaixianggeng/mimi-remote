@@ -890,7 +890,7 @@ private struct ConversationImagePreviewContent: View {
     }
 
     private func imageView(_ image: UIImage) -> some View {
-        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let card = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let surface = statusStyle ?? style
         return Image(uiImage: image)
             .resizable()
@@ -904,20 +904,16 @@ private struct ConversationImagePreviewContent: View {
 
     private var loadingPlaceholder: some View {
         let resolvedStatusStyle = statusStyle ?? style
-        return HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-            Text(L10n.text("ui.picture_loading"))
-                .font(style.captionFont)
-        }
-        .foregroundStyle(resolvedStatusStyle.secondaryColor)
-        .padding(10)
-        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8))
+        return ConversationImagePlaceholder(
+            font: style.captionFont,
+            foreground: resolvedStatusStyle.secondaryColor,
+            background: resolvedStatusStyle.tableBackground
+        )
     }
 
     private func fallback(_ title: String, detail: String, actionTitle: String? = nil) -> some View {
         let resolvedStatusStyle = statusStyle ?? style
-        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let card = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: "photo")
                 .font(style.captionFont.weight(.semibold))

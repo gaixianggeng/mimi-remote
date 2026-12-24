@@ -319,6 +319,58 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertTrue(repeats(3, hasSeparator: true))
     }
 
+    func testLatestReplyKeepsTimeWhenOtherCaptionsRepeat() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(role: .user, content: "提问", createdAt: date)
+        var reply = ConversationMessage(role: .assistant, content: "回复", createdAt: date, sendStatus: .sending)
+        let next = ConversationMessage(role: .assistant, content: "补充", createdAt: date)
+        let rows: [ConversationTimelineItem] = [.message(user), .message(reply)]
+        XCTAssertEqual(placements(rows), [.inline, .inline])
+        reply.sendStatus = .confirmed
+        XCTAssertEqual(placements([.message(user), .message(reply)], separator: 1), [.inline, .inline])
+        XCTAssertEqual(placements([.message(user), .message(reply), .message(next)]), [.inline, .repeated, .inline])
+        XCTAssertTrue(ConversationTimestampPlacement.repeated.showsInline(voiceOver: true))
+    }
+
+    func testLastReplyTimeMovesToAdjacentFilesButNeverUsesToolTime() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(turnID: "t", role: .user, content: "提问", createdAt: date)
+        let edit = ConversationMessage(
+            turnID: "t", role: .system, kind: .fileChangeSummary, content: "修改", createdAt: date
+        )
+        var reply = ConversationMessage(
+            turnID: "t", role: .assistant, content: "完成", createdAt: date, updatedAt: date.addingTimeInterval(3)
+        )
+        func checkReply(_ answer: ConversationMessage) {
+            let rows = ConversationTimelineItemBuilder.items(from: [user, edit, answer]) + [.progress("t")]
+            XCTAssertEqual(placements(rows), [
+                .inline, .inline, .movedToFiles,
+                .fileCaption(text: answer.displayTimestampText, isFallback: answer.isTimestampFallback,
+                             details: answer.timestampCaptionText),
+                .inline
+            ])
+        }
+        checkReply(reply)
+        reply.updatedAt = date.addingTimeInterval(122)
+        reply.isTimestampFallback = true
+        checkReply(reply)
+        XCTAssertFalse(ConversationTimestampPlacement.movedToFiles.showsInline(voiceOver: true))
+        let interrupted = ConversationTimelineItemBuilder.items(from: [user, edit])
+        XCTAssertEqual(placements(interrupted), [.inline, .inline, .inline])
+        XCTAssertEqual(placements([.message(reply)] + interrupted).last, .inline)
+    }
+
+    private func placements(
+        _ rows: [ConversationTimelineItem], separator: Int? = nil
+    ) -> [ConversationTimestampPlacement] {
+        let latest = ConversationTimestampSeparatorPolicy.lastReplyIndex(in: rows)
+        return rows.indices.map { index in
+            ConversationTimestampSeparatorPolicy.placement(
+                at: index, in: rows, lastReplyIndex: latest, hasSeparator: index == separator, calendar: .current
+            )
+        }
+    }
+
     func testShortStreamingReplyKeepsTheSameTimestampLayoutAtCompletion() {
         let time = Date(timeIntervalSince1970: 1_800_000_000)
         let user = ConversationMessage(role: .user, content: "问题", createdAt: time)

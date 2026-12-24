@@ -1714,8 +1714,8 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let beforeImage = renderWindowImage(window, scale: 1)
         let triggerFrame = triggerBridge.triggerFrameInGlobal
         exportDebugImageIfRequested(beforeImage, name: "\(label)-before")
-        // 工具栏右邻可能是技能或锁图标。在入口正下方的 6–8pt 内边距中取样。
-        let composerCardSamplePoint = CGPoint(x: triggerFrame.midX, y: triggerFrame.maxY + 2)
+        // 36pt 胶囊在 44pt 触区内居中。取下方透明触区的中点，避开卡片的高对比度边框。
+        let composerCardSamplePoint = CGPoint(x: triggerFrame.midX, y: triggerFrame.maxY - 2)
         XCTAssertTrue(window.bounds.contains(composerCardSamplePoint), label)
         let actualComposerCardRGB = try XCTUnwrap(sampleRGB(in: beforeImage, at: composerCardSamplePoint))
 

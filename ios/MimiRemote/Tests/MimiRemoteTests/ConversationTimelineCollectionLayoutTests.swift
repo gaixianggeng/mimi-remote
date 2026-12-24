@@ -133,13 +133,18 @@ extension ConversationScrollStabilityTests {
         XCTAssertEqual(compensated?.contentOffsetAdjustment.y ?? 0, 250, accuracy: 0.1)
     }
 
-    func testTailPinnedSelfSizingKeepsViewportAnchoredAtBottom() {
+    func testTailPinnedSelfSizingKeepsViewportAnchoredAtBottom() throws {
         let (layout, collectionView) = makeLayoutAndCollectionView(
             height: 800,
             contentInset: UIEdgeInsets(top: 100, left: 0, bottom: 120, right: 0)
         )
         let items = (0..<20).map { makeItem(id: "row-\($0)", estimatedHeight: 100) }
-        layout.update(items: items, tailSentinelHeight: 44, layoutToken: 1)
+        layout.update(items: items, tailSentinelHeight: ConversationMetrics.timelineTailSentinelHeight, layoutToken: 1)
+        let last = try XCTUnwrap(layout.frame(forItemID: "row-19"))
+        let tail = try XCTUnwrap(layout.layoutAttributesForItem(at: IndexPath(item: 0, section: 1)))
+        XCTAssertEqual(tail.frame.minY, last.maxY, accuracy: 0.1)
+        XCTAssertEqual(tail.frame.height, 8, accuracy: 0.1)
+        XCTAssertEqual(layout.collectionViewContentSize.height, tail.frame.maxY, accuracy: 0.1)
         layout.isTailPinned = true
         layout.isUserScrolling = false
         let initialMax = layout.collectionViewContentSize.height - 800 + 120
