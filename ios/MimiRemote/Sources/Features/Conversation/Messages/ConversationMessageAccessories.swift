@@ -435,13 +435,11 @@ struct RuntimeSummaryCard: View {
                 return L10n.text("ui.waiting_for_approval")
             }
         case .userInput:
-            if message.content.hasPrefix(L10n.text("ui.additional_information_skipped")) || message.content.hasPrefix(L10n.text("ui.boot_input_skipped")) {
-                return L10n.text("ui.supplementary_information_skipped")
+            switch message.timelineUserInputOutcome {
+            case .skipped: return L10n.text("ui.supplementary_information_skipped")
+            case .submitted: return L10n.text("ui.additional_information_has_been_submitted")
+            case nil: return L10n.text("ui.waiting_for_additional_information")
             }
-            if message.content.hasPrefix(L10n.text("ui.additional_information_has_been_submitted")) || message.content.hasPrefix(L10n.text("ui.boot_input_submitted")) {
-                return L10n.text("ui.additional_information_has_been_submitted")
-            }
-            return L10n.text("ui.waiting_for_additional_information")
         case .questionReply:
             return L10n.text("ui.question_reply_label")
         case .error:
@@ -748,14 +746,14 @@ extension View {
     }
 }
 
-private struct ConversationRepeatedTimestampKey: EnvironmentKey {
-    static let defaultValue = false
+private struct ConversationTimestampPlacementKey: EnvironmentKey {
+    static let defaultValue = ConversationTimestampPlacement.inline
 }
 
 extension EnvironmentValues {
-    var conversationRepeatedTimestamp: Bool {
-        get { self[ConversationRepeatedTimestampKey.self] }
-        set { self[ConversationRepeatedTimestampKey.self] = newValue }
+    var conversationTimestampPlacement: ConversationTimestampPlacement {
+        get { self[ConversationTimestampPlacementKey.self] }
+        set { self[ConversationTimestampPlacementKey.self] = newValue }
     }
 }
 

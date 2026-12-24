@@ -826,6 +826,44 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(view.textStorage.string, explicit)
     }
 
+    func testParagraphsAfterTableKeepWrappingAfterWideMeasurement() throws {
+        let blocks = MarkdownParser.shared.parse("""
+        | 变更 | 状态 |
+        | --- | --- |
+        | 更新界面 | 已验证 |
+
+        **变更已完成。** 请查看[说明](https://example.com)中列出的步骤，并检查手机竖屏下的表格和文字能否完整显示。
+
+        表格可以横向滚动，但后面的段落要按当前屏幕宽度自然换行。即使测量时使用了比手机更宽的尺寸，这一段的所有文字也应该在屏幕内显示。
+
+        验证结束。
+        """).blocks
+        let suite = "AfterTableTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = MessageMarkdownBody(blocks: blocks, style: style.markdown)
+            .environmentObject(ThemeStore(defaults: defaults))
+            .frame(width: 362)
+        let controller = UIHostingController(rootView: root)
+        controller.safeAreaRegions = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 600))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        let body = try XCTUnwrap(messageTextView(in: controller.view, containing: "验证结束。"))
+        XCTAssertEqual(body.bounds.width, 362, accuracy: 0.5)
+        // 最后一次提案比显示区域宽，父视图仍沿用之前的手机布局，不再触发 frame 变化。
+        let wide = body.measuredSize(width: 1_600, fillsWidth: true)
+        XCTAssertLessThan(wide.height, body.bounds.height)
+        let used = body.layoutManager.usedRect(for: body.textContainer)
+        XCTAssertEqual(body.textContainer.size.width, body.bounds.width, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(used.maxX, body.bounds.width + 0.5)
+        XCTAssertEqual(ceil(used.maxY), body.bounds.height, accuracy: 1)
+        attachImage(of: controller.view, name: "table-and-wrapped-paragraphs")
+    }
+
     func testSelectableTableHonorsMarkdownColumnAlignment() throws {
         let blocks = MarkdownParser.shared.parse("""
         | 名称 | 数值 | 状态 |
@@ -1034,9 +1072,11 @@ final class MessageTextSelectionTests: XCTestCase {
         return textView.convert(textView.bounds, to: window)
     }
 
-    private func messageTextView(in view: UIView) -> MessageTextView? {
-        if let text = view as? MessageTextView { return text }
-        return view.subviews.lazy.compactMap { self.messageTextView(in: $0) }.first
+    private func messageTextView(in view: UIView, containing fragment: String? = nil) -> MessageTextView? {
+        if let text = view as? MessageTextView, fragment.map({ text.textStorage.string.contains($0) }) ?? true {
+            return text
+        }
+        return view.subviews.lazy.compactMap { self.messageTextView(in: $0, containing: fragment) }.first
     }
 
     private func markdown(_ source: String) -> MessageTextDocument {

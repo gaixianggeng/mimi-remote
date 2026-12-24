@@ -153,7 +153,8 @@ bash ./scripts/test-conversation-regressions.sh
 
 仓库所有者可以在开 PR 前[在专用 Mac 上验证 Apple 测试](docs/operations/apple-ci.md)。
 只有合并基线、分支提交、合并树和测试任务都匹配时，才复用该任务的成功记录。
-GitHub 继续运行其余门禁，缺少可信记录时自动执行原有托管测试。
+仓库所有者从同仓库 `codex/*` 向 `main` 提 PR 时，Mac 任务必须有有效的 Studio 结果。
+缺失时 Ubuntu 分流检查失败，GitHub 不分配托管 Mac。外部 PR 和其他平台仍按原规则验证。
 合并后由 Main CI 统一检查原 PR 的实际受检树和任务结果，单独补跑缺少证据的适用工作流。
 公开仓库的完整历史扫描独立执行。
 

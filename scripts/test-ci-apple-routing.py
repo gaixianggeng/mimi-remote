@@ -220,6 +220,56 @@ done
         self.assertIn('$GITHUB_BASE_REF" == main', verify["run"])
         subprocess.run(["bash", "-n", "-c", verify["run"]], check=True)
 
+    def test_mac_proof_is_required_before_emitting_a_route_for_owner_pr(self):
+        job = jobs("apple-route")["verify"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        step = job["steps"][-1]
+        self.assertNotIn("continue-on-error", step)
+        self.assertEqual(" ".join(step["env"]["OWNER_PR"].split()), (
+            "${{ github.event_name == 'pull_request' && "
+            "github.repository == 'gaixianggeng/mimi-remote' && "
+            "github.event.pull_request.user.id == github.event.repository.owner.id && "
+            "github.event.pull_request.head.repo.id == github.event.repository.id }}"
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, summary = root / "output", root / "summary"
+            # Emulate the two git reads of the trusted verifier, with no network or credentials.
+            git = root / "git"
+            git.write_text("""#!/bin/sh
+case "$1" in
+  cat-file) test "$PROOF" != missing ;;
+  show) echo 'import os; print("route=" + os.environ["PROOF"])' ;;
+  *) exit 2 ;;
+esac
+""")
+            git.chmod(0o700)
+
+            def route(lane, proof, **overrides):
+                env = dict(PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=directory,
+                           GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="main",
+                           GITHUB_HEAD_REF="codex/demo", GITHUB_REPOSITORY="gaixianggeng/mimi-remote",
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
+                           OWNER_PR="true", LANE=lane, BASE="a" * 40, PROOF=proof)
+                output.write_text("")
+                summary.write_text("")
+                proc = subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True,
+                                      cwd=root, env={**env, **overrides})
+                return proc.returncode, output.read_text().strip()
+
+            for lane in ("ios", "ios_ui", "full", "macos", "darwin_go", "tailcat"):
+                self.assertEqual(route(lane, "studio"), (0, "route=studio"))
+                for reason in ("hosted", "missing"):
+                    self.assertEqual(route(lane, reason), (1, ""))
+                    self.assertIn("blocked", summary.read_text())
+                self.assertEqual(route(lane, "hosted", OWNER_PR="false"), (0, "route=hosted"))
+            self.assertEqual(route("ios", "hosted", GITHUB_HEAD_REF="other/demo"), (0, "route=hosted"))
+            self.assertEqual(route("ios", "hosted", GITHUB_BASE_REF="other"), (0, "route=hosted"))
+            self.assertEqual(route("linux_go", "hosted"), (0, "route=hosted"))
+            for event in ("push", "workflow_dispatch"):
+                self.assertEqual(route("ios", "hosted", GITHUB_EVENT_NAME=event, OWNER_PR="false",
+                                       GITHUB_REF="refs/heads/main"), (0, "route=hosted"))
+
 
 if __name__ == "__main__":
     unittest.main()

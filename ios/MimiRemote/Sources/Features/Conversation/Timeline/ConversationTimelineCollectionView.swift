@@ -182,7 +182,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var boundEpoch: Int = -1
     private weak var boundController: ConversationTimelineScrollController?
     private var currentEnvironmentToken: Int = 0
-    private var currentTailSentinelHeight: CGFloat = 44
+    private var currentTailSentinelHeight = ConversationMetrics.timelineTailSentinelHeight
     private var hasLoadedInitialData = false
     private var lastObservedOffsetY: CGFloat = 0
     private var lastObservedBoundsSize: CGSize = .zero

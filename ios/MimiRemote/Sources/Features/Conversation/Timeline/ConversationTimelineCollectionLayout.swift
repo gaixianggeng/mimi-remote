@@ -26,7 +26,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
     }
 
     private(set) var items: [ConversationTimelineLayoutItem] = []
-    private(set) var tailSentinelHeight: CGFloat = 44
+    private(set) var tailSentinelHeight = ConversationMetrics.timelineTailSentinelHeight
 
     /// 供外层在 `performBatchUpdates` / 布局刷新时传入的精确目标 offset；消费后清空。
     var pendingTargetOffsetY: CGFloat?

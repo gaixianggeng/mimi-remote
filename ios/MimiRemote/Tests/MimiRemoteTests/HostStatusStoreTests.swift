@@ -37,6 +37,40 @@ final class HostStatusStoreTests: XCTestCase {
         XCTAssertTrue(HostSwitcherMenu.needsPlatformRefresh([unknownProfile]))
     }
 
+    func testHostSwitcherOnlyDisablesCurrentAndPendingTargets() {
+        let current = HostSwitchMenuOption(
+            isCurrent: true, isSwitching: false, networkUnavailable: false, probe: .unknown
+        )
+        let pending = HostSwitchMenuOption(
+            isCurrent: false, isSwitching: true, networkUnavailable: false, probe: .available
+        )
+        let other = HostSwitchMenuOption(
+            isCurrent: false, isSwitching: false, networkUnavailable: false, probe: .unavailable
+        )
+        XCTAssertTrue(current.isDisabled)
+        XCTAssertEqual(current.systemImage, "checkmark.circle.fill")
+        XCTAssertTrue(pending.isDisabled)
+        XCTAssertEqual(pending.systemImage, "clock")
+        XCTAssertFalse(other.isDisabled, "上次不可达的电脑也允许用户主动重试")
+        XCTAssertEqual(other.systemImage, "wifi.slash")
+        XCTAssertTrue(other.subtitle(method: "LAN").contains(L10n.text("ui.connection_check_detail_unreachable")))
+    }
+
+    func testHostSwitcherPreservesMethodWithoutInventingReachability() {
+        func option(_ probe: HostProbeState, offline: Bool = false) -> HostSwitchMenuOption {
+            HostSwitchMenuOption(
+                isCurrent: false, isSwitching: false, networkUnavailable: offline, probe: probe
+            )
+        }
+        XCTAssertEqual(option(.unknown).subtitle(method: "LAN"), "LAN")
+        XCTAssertEqual(option(.available).subtitle(method: "LAN"), L10n.text("ui.available") + " · LAN")
+        XCTAssertEqual(
+            option(.available, offline: true).subtitle(method: "LAN"),
+            L10n.text("ui.offline") + " · LAN",
+            "断网后不能继续显示缓存的可达状态"
+        )
+    }
+
     func testLoadingOrbitArcRevolvesAndBreathesWithinBounds() {
         let origin = LoadingOrbit.arc(time: 0, animates: true)
         XCTAssertEqual(origin.start, 0, accuracy: 0.0001, "零时刻从正上方起步")
