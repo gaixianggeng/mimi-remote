@@ -231,6 +231,9 @@ final class DiagnosticsStore {
                     self.report = overlaid
                     self.checks = overlaid.checks
                     self.resolvedDiagnostics = resolvedMap
+                    self.skippedCheckIDs.formIntersection(resolvedMap.filter {
+                        $0.value.primaryAction == .skip || $0.value.secondaryAction == .skip
+                    }.keys)
                     self.preflightError = nil
                     self.updateRecoveryDiagnostic(from: overlaid, resolvedMap: resolvedMap)
                 case .failure:
@@ -330,16 +333,21 @@ final class DiagnosticsStore {
         await dispatchTrustedFix(secondary.fix, checkID: check.id, code: resolved.code, diagnostic: resolved)
     }
 
-    func performDiagnosticAction(_ diagnostic: OnboardingResolvedDiagnostic) async {
-        guard !isChecking, diagnostic == preflightError, diagnostic.isTrusted, let fix = diagnostic.primaryAction else { return }
-        if case .runFix(.doctorFix) = fix {
-            guard isBE3DoctorFixSupported,
-                  report?.configured == true,
-                  diagnostic.code == "config_permissions_unsafe"
-            else {
-                return
+    var availablePreflightAction: OnboardingFix? {
+        guard !isChecking, !isApplyingFix, let diagnostic = preflightError,
+              diagnostic.isTrusted, let fix = diagnostic.primaryAction else { return nil }
+        if case .runFix(let action) = fix {
+            if action.requiresConfig && report?.configured != true { return nil }
+            if action == .doctorFix {
+                guard isBE3DoctorFixSupported, diagnostic.code == "config_permissions_unsafe",
+                      diagnostic.step == nil || diagnostic.step == .configStore else { return nil }
             }
         }
+        return fix
+    }
+
+    func performDiagnosticAction(_ diagnostic: OnboardingResolvedDiagnostic) async {
+        guard diagnostic == preflightError, let fix = availablePreflightAction else { return }
         await dispatchTrustedFix(
             fix,
             checkID: diagnostic.step ?? .configStore,

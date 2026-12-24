@@ -85,6 +85,19 @@ struct ClientSnapshot: Decodable, Equatable, Sendable {
 final class ClientPresence {
     enum State: Equatable {
         case loading, offline, unavailable, online(ClientSnapshot)
+
+        var overviewTitle: String {
+            guard case .online(let snapshot) = self else { return title }
+            guard !snapshot.clients.isEmpty else {
+                return snapshot.unidentifiedConnections > 0 ? snapshot.summary : "暂无客户端连接"
+            }
+            let names = snapshot.clients.prefix(3).map(\.compactTitle).joined(separator: "、")
+            let suffix = snapshot.clients.count > 3 ? "…" : ""
+            let identified = "\(snapshot.clients.count) 个客户端已连接（\(names)\(suffix)）"
+            guard snapshot.unidentifiedConnections > 0 else { return identified }
+            return "\(identified) · \(snapshot.unidentifiedConnections) 条未识别连接"
+        }
+
         var title: String {
             switch self {
             case .loading: "正在检查连接…"
@@ -151,89 +164,110 @@ final class ClientPresence {
 
 struct ClientPanel: View {
     let store: HostStore
-    var compact = false
+
+    @ScaledMetric private var textWidth: CGFloat = 355
 
     var body: some View {
         let state = store.workspace.presence.state
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("已连接的客户端", systemImage: "ipad.and.iphone")
-                    .font(.headline)
-                Spacer()
-                if compact {
-                    Button("查看连接") {
-                        store.workspace.networks.isPresented = false
-                        store.workspace.navigate(.connections)
-                    }
-                    .buttonStyle(.link)
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) {
+                    illustration(state)
+                    clients(state).frame(minWidth: textWidth)
                 }
+                clients(state)
             }
+            if case .online(let snapshot) = state {
+                Text(snapshot.unidentifiedConnections > 0
+                     ? "同一个 App 可能建立多条连接。无法确认来源的连接会单独计数。"
+                     : "仅显示当前与这台 Mac 保持连接的 App。突然断网时，状态可能延迟 2～3 分钟更新。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("workspace.connectedClients")
+    }
+
+    private func illustration(_ state: ClientPresence.State) -> some View {
+        let devices: [String]
+        if case .online(let snapshot) = state {
+            devices = snapshot.clients.prefix(2).map(\.platform)
+        } else {
+            devices = []
+        }
+        return VStack(spacing: 4) {
+            ConnectionOrbit(platforms: devices, localImage: store.workspace.localCover)
+                .aspectRatio(460/320, contentMode: .fit)
+            Text("这台 Mac").font(.headline)
+            Text(store.lifecycle == .ready ? store.workspaceNetworkSummary : store.lifecycle.title)
+                .font(.callout).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(minWidth: 220, idealWidth: 306, maxWidth: 340)
+    }
+
+    private func clients(_ state: ClientPresence.State) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("客户端").font(.workspaceHeading).accessibilityAddTraits(.isHeader)
             switch state {
             case .online(let snapshot):
-                if compact {
-                    HStack(spacing: 8) {
-                        ForEach(snapshot.clients.prefix(3)) { client in
-                            Image(systemName: client.symbol)
-                                .foregroundStyle(Color.mimiPrimary)
-                                .accessibilityLabel(client.title)
-                        }
-                        Text(snapshot.summary)
-                        if !snapshot.clients.isEmpty {
-                            Text(snapshot.clients.prefix(3).map(\.compactTitle)
-                                .joined(separator: "、") + (snapshot.clients.count > 3 ? "…" : ""))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
-                    Text(snapshot.summary).foregroundStyle(.secondary)
-                    ForEach(snapshot.clients) { client in
-                        Divider()
-                        HStack(spacing: 12) {
-                            Image(systemName: client.symbol)
-                                .font(.title2)
-                                .frame(width: 28)
-                                .foregroundStyle(Color.mimiPrimary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(client.title).fontWeight(.medium)
-                                if !client.runtimeTitles.isEmpty {
-                                    Text("已连接 · \(client.runtimeTitles)").foregroundStyle(.secondary)
-                                }
-                                if let enabled = client.enabledTitles {
-                                    Text("App 勾选 · \(enabled)").font(.callout).foregroundStyle(.secondary)
-                                }
-                                if let selection = client.selectedTitle {
-                                    Text("会话筛选 · \(selection)").font(.callout).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Label("在线", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.mimiSuccess)
-                                if let date = client.start {
-                                    Text("已连接 \(date, style: .relative)")
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .font(.callout)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                    Text(snapshot.unidentifiedConnections > 0
-                         ? "同一个 App 可能建立多条连接。无法确认来源的连接会单独计数。"
-                         : "仅显示当前与这台 Mac 保持连接的 App。突然断网时，状态可能延迟 2～3 分钟更新。")
-                        .font(.callout).foregroundStyle(.secondary)
+                Text(snapshot.summary).foregroundStyle(.secondary)
+                ForEach(snapshot.clients) { client in
+                    Divider()
+                    ConnectedClientRow(client: client)
                 }
             case .loading, .offline, .unavailable:
                 Text(state.title).foregroundStyle(.secondary)
-                if state == .unavailable, !compact {
+                if state == .unavailable {
                     Text("请检查后台服务是否支持客户端列表。稍后会自动重试。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
-        .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-        .accessibilityIdentifier("workspace.connectedClients")
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ConnectedClientRow: View {
+    let client: ClientSnapshot.Client
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: client.symbol)
+                    .font(.title2)
+                    .frame(width: 26)
+                    .foregroundStyle(Color.mimiControlAccent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(client.compactTitle).font(.workspaceRow)
+                    if !client.runtimeTitles.isEmpty {
+                        Text(client.runtimeTitles).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Label("在线", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(Color.mimiSuccess)
+                    if let date = client.start {
+                        Text("已连接 \(date, style: .relative)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            if client.enabledTitles != nil || client.selectedTitle != nil {
+                DisclosureGroup("App 的代理选择") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let enabled = client.enabledTitles { Text("已选代理 · \(enabled)") }
+                        if let selection = client.selectedTitle { Text("会话筛选 · \(selection)") }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.leading, 36)
+            }
+        }
+        .font(.callout)
     }
 }

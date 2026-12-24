@@ -164,6 +164,21 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 公共领域状态仅覆盖本节列出的名画图像，不覆盖 App 内的其他角色资源；The Met 的名称和链接仅用于来源记录，不表示其为本产品背书。
 
+## macOS 工作区航天照片
+
+照片来自 [NASA Image and Video Library](https://images.nasa.gov/)。App 仅在本地取景显示，未改绘原片。照片中的机构标志归相应权利人所有。NASA 及摄影者未为本产品背书。另见 [NASA 影像使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。
+
+| 资源 | 任务及署名 | 影像记录 |
+| --- | --- | --- |
+| OrbitRollout | STS-117 · NASA / Kim Shiflett | [KSC-07pd0395](https://images.nasa.gov/details/KSC-07pd0395) |
+| OrbitMoonlit | STS-86 · NASA / Kennedy Space Center | [KSC-97PC1249](https://images.nasa.gov/details/KSC-97PC1249) |
+| OrbitHorizon | STS-130 · NASA / Johnson Space Center | [ISS022-E-062674](https://images.nasa.gov/details/iss022e062674) |
+| OrbitAtlantis | STS-129 · NASA / Nicole Stott | [ISS021-E-030517](https://images.nasa.gov/details/iss021e030517) |
+| OrbitBahamas | STS-135 · NASA / Ron Garan | [ISS028-E-015815](https://images.nasa.gov/details/iss028e015815) |
+| OrbitDiscovery | STS-131 · NASA / Johnson Space Center | [ISS023-E-022356](https://images.nasa.gov/details/iss023e022356) |
+| OrbitHarmony | STS-120 · NASA / Johnson Space Center | [ISS016-E-006327](https://images.nasa.gov/details/iss016e006327) |
+| OrbitNightFlight | STS-135 · NASA / Johnson Space Center | [ISS028-E-015561](https://images.nasa.gov/details/iss028e015561) |
+
 ## 许可证正文
 
 ### Tailwind CSS Play CDN 3.4.17

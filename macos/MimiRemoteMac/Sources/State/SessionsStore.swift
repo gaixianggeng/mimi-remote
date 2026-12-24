@@ -95,10 +95,24 @@ final class SessionsStore {
     }
 
     /// 概览与会话页使用同一助手范围，忽略会话页的搜索词。
-    func recent(for scope: SessionScope) -> [DesktopSession] {
-        let runtime = followsApp ? scope.preferred : filter.singleRuntime
-        let matching = sessions.filter { scope.available.contains($0.runtime) && (runtime == nil || $0.runtime == runtime) }
-        return Array(matching.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }.prefix(3))
+    private func overviewRuntimes(for scope: SessionScope) -> [SessionRuntime] {
+        let choice = followsApp ? RuntimeFilter(scope.preferred) : filter
+        return scope.available.filter(choice.includes)
+    }
+
+    func hasOverviewNotice(for scope: SessionScope) -> Bool {
+        overviewRuntimes(for: scope).contains { runtimeFailures[$0] != nil || warnings[$0] != nil }
+    }
+
+    func hasRecent(for scope: SessionScope) -> Bool {
+        let runtimes = overviewRuntimes(for: scope)
+        return phase == .loaded && sessions.contains { runtimes.contains($0.runtime) }
+    }
+
+    func recent(for scope: SessionScope, limit: Int = 3) -> [DesktopSession] {
+        let runtimes = overviewRuntimes(for: scope)
+        let matching = sessions.filter { runtimes.contains($0.runtime) }
+        return Array(matching.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }.prefix(max(0, limit)))
     }
 
     func choose(_ choice: RuntimeFilter) {

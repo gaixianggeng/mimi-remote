@@ -17,11 +17,13 @@ struct MacSettingsView: View {
         TabView(selection: $workspace.settings) {
             Tab("通用", systemImage: "gearshape", value: SettingsTab.general) {
                 Form {
-                    Section("窗口与菜单栏") {
+                    Section {
+                        LabeledContent("概览封面") { CoverPickerButton(workspace: workspace, inSettings: true) }
                         Toggle("在菜单栏显示 Mimi", isOn: $showsMenu)
-                        Text("关闭主窗口后服务继续运行。点按 Dock 中的 Mimi 图标可重新打开窗口。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                    } header: {
+                        Text("窗口与菜单栏")
+                    } footer: {
+                        Text("关闭窗口后，服务会继续运行。点按程序坞中的 Mimi 图标可重新打开窗口。")
                     }
                     startupSection
                     privacySection
@@ -45,6 +47,7 @@ struct MacSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .tint(Color.mimiControlAccent)
         .frame(width: 568, height: 462)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard !workspace.isDemo else { return }
@@ -81,7 +84,7 @@ struct MacSettingsView: View {
                     Task { await store.setLaunchAtLogin(enabled) }
                 }
             ))
-            Button("打开系统登录项设置…") {
+            Button("打开登录项设置…", systemImage: "arrow.up.forward.square") {
                 store.openLoginItemsSettings()
             }
         }
@@ -89,8 +92,8 @@ struct MacSettingsView: View {
 
     private var privacySection: some View {
         Section("隐私") {
-            Text("Mimi Remote Mac 不上传日志、代码、Token 或使用数据。长期 Token 只保存在 agentd 的私有配置中，App 只处理短期配对票据。")
-                .font(.caption)
+            Label("Mimi Remote Mac 不上传日志、代码、Token 或使用数据。长期 Token 只保存在 agentd 的私有配置中，App 只处理短期配对票据。", systemImage: "lock.shield")
+                .font(.callout)
                 .foregroundStyle(.secondary)
         }
     }

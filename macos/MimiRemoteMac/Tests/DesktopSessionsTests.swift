@@ -406,9 +406,13 @@ final class SessionsStoreTests: XCTestCase {
         ]))
         await failedClaudeStore.reload(endpoint: "http://127.0.0.1:8787", runtimes: [.codex, .claude])
         XCTAssertEqual(failedClaudeStore.visibleNotices, ["暂时读不到 Claude 会话：Claude Code runtime 未启用"])
-        failedClaudeStore.filter = .codex
+        let scope = SessionScope(host: [.codex, .claude], clients: [])
+        XCTAssertTrue(failedClaudeStore.hasOverviewNotice(for: scope))
+        failedClaudeStore.choose(.codex)
+        XCTAssertFalse(failedClaudeStore.hasOverviewNotice(for: scope))
         XCTAssertEqual(failedClaudeStore.visibleNotices, [])
-        failedClaudeStore.filter = .claude
+        failedClaudeStore.choose(.claude)
+        XCTAssertTrue(failedClaudeStore.hasOverviewNotice(for: scope))
         XCTAssertEqual(failedClaudeStore.emptyState, .runtimeFailed(.claude, "Claude Code runtime 未启用"))
         XCTAssertEqual(failedClaudeStore.visibleNotices, [])
     }
