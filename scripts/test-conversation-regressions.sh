@@ -74,7 +74,8 @@ fi
 
 echo "==> iOS conversation regressions"
 # 这些测试组覆盖 Mimi Remote 对话请求链路和发布安全边界：
-# - A2UISDKSmokeTests：官方 Google A2UI Swift SDK 严格模式解析、`@path` 双向写入与非法 schema 拦截。
+# - A2UISDKSmokeTests、A2UIFormValidatorTests、A2UIFormStateAndReviewTests：官方 Google A2UI Swift SDK 严格模式解析、
+#   P0.2 6 控件白名单校验、多卡隔离、三路语义合并与冻结快照草稿追加。
 # - AgentAPIClientRequestTests：全部 REST 调用的路径、方法、鉴权、JSON 字段和超时契约。
 # - CameraAttachmentTests：相机可用性、权限恢复和现有图片压缩上限。
 # - CodexAppServerProtocolTests：JSON-RPC payload、collaborationMode、目标/steer 协议。
@@ -184,6 +185,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -testRegion CN \
   ${quarantine_skip_args[@]+"${quarantine_skip_args[@]}"} \
   -only-testing:MimiRemoteTests/A2UISDKSmokeTests \
+  -only-testing:MimiRemoteTests/A2UIFormValidatorTests \
+  -only-testing:MimiRemoteTests/A2UIFormStateAndReviewTests \
   -only-testing:MimiRemoteTests/SessionLibraryScopeTests \
   -only-testing:MimiRemoteTests/AgentAPIClientRequestTests \
   -only-testing:MimiRemoteTests/CameraAttachmentTests \
