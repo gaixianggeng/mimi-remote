@@ -616,6 +616,8 @@ extension ComposerView {
                     systemImage: "plus",
                     accessibilityLabel: L10n.text("ui.add_content")
                 )
+                // 整个 44pt 标签都响应点按，避免圆角标签在 iPadOS 26.2 漏掉正中心的触摸。
+                .contentShape(Rectangle())
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.add_content"))

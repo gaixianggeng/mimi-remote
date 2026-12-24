@@ -106,7 +106,7 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(assistantBubble.waitForExistence(timeout: 10))
         XCTAssertFalse(unnegotiatedApp.descendants(matching: .any)["a2ui.card.0"].waitForExistence(timeout: 2))
         XCTAssertFalse(unnegotiatedApp.buttons["conversation.a2ui.expand.0"].exists)
-        openShortcuts(in: unnegotiatedApp)
+        openShortcuts(in: unnegotiatedApp, tapCenter: true)
         XCTAssertTrue(unnegotiatedApp.staticTexts["Click to insert input box"].waitForExistence(timeout: 6))
         XCTAssertFalse(unnegotiatedApp.buttons["composer.a2ui.prompt"].exists)
         unnegotiatedApp.terminate()
@@ -128,22 +128,16 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(missingApp.buttons["conversation.a2ui.retry.0"].waitForExistence(timeout: 6))
     }
 
-    private func openShortcuts(in app: XCUIApplication) {
+    private func openShortcuts(in app: XCUIApplication, tapCenter: Bool = false) {
         let add = app.descendants(matching: .any)["composer.addContent"].firstMatch
         XCTAssertTrue(add.wait(for: \.isHittable, toEqual: true, timeout: 6))
         XCTAssertGreaterThanOrEqual(add.frame.height, 44)
         XCTAssertGreaterThanOrEqual(add.frame.width, 44)
-        // iPadOS 26.2 模拟器上精确中心点击未弹出菜单，仍在同一 44pt 按钮内单击并验证真实弹层。
-        #if targetEnvironment(simulator)
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        if os.majorVersion == 26 && os.minorVersion == 2 {
-            add.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.57)).tap()
+        if tapCenter {
+            add.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         } else {
             add.tap()
         }
-        #else
-        add.tap()
-        #endif
         let shortcuts = app.descendants(matching: .any)["composer.addContent.shortcuts"].firstMatch
         XCTAssertTrue(shortcuts.wait(for: \.isHittable, toEqual: true, timeout: 6))
         shortcuts.tap()
