@@ -23,15 +23,31 @@ extension CodexAppServerSessionRuntime {
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
     func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
         if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
 
+        if let beforeConnectCapabilitySync {
+            await beforeConnectCapabilitySync()
+            try checkConnectionLifetime()
+            if let connection {
+                let ready = await connection.isReadyForRequests()
+                let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+                if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
+                await retireConnection(connection)
+            }
+            if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        }
+
         let config = try await connectionConfig()
         // 配置读取会让 actor 重入；恢复后必须重新检查，避免并发冷启动创建第二条连接。
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
         if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
@@ -41,10 +57,19 @@ extension CodexAppServerSessionRuntime {
 
         let gatewayURL = try gatewayURL(from: config)
         let next = CodexAppServerConnection(transport: transportFactory(), requestTimeout: requestTimeout)
-        let task = Task { [next, gatewayURL, token] in
+        let allowsA2UI = allowsA2UIArtifact
+        let task = Task { [weak self, next, gatewayURL, token, allowsA2UI] in
             let notifications = await next.notifications()
             let serverRequests = await next.serverRequests()
-            try await next.connect(url: gatewayURL, token: token, initializeTimeout: handshakeTimeout)
+            await next.setA2UIEventHandler { [weak self, weak next] event in
+                Task { await self?.forwardA2UIEvent(event, from: next) }
+            }
+            try await next.connect(
+                url: gatewayURL,
+                token: token,
+                initializeTimeout: handshakeTimeout,
+                allowsA2UIArtifact: allowsA2UI
+            )
             return CodexAppServerPreparedConnection(
                 connection: next,
                 notifications: notifications,
@@ -181,6 +206,7 @@ extension CodexAppServerSessionRuntime {
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
         idleWriterObservedAt.removeAll(keepingCapacity: true)
         desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
+        pendingA2UICapabilityRecycle = false
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
             for await notification in notifications {
@@ -203,6 +229,11 @@ extension CodexAppServerSessionRuntime {
         // Old pumps may still deliver queued resolutions or ownership after a reconnect.
         guard connection === source else { return }
         handle(notification)
+        if pendingA2UICapabilityRecycle,
+           notification.method == "turn/completed" || notification.method == "thread/closed",
+           !hasActiveTurnOrInteraction() {
+            Task { await self.recycleConnectionIfA2UICapabilityMismatched() }
+        }
     }
 
     func handleNotificationStreamEnded(for endedConnection: CodexAppServerConnection) async {
@@ -215,6 +246,7 @@ extension CodexAppServerSessionRuntime {
         serverRequestPumpTask = nil
         cancelThreadResumeTasks(for: endedConnection)
         connection = nil
+        pendingA2UICapabilityRecycle = false
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
         pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
@@ -228,6 +260,8 @@ extension CodexAppServerSessionRuntime {
             emitUserInputResolved(sessionID: sessionID, skipped: false)
         }
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
+        unexpectedDisconnectObserver?()
         await endedConnection.disconnect()
     }
 

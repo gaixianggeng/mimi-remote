@@ -14,6 +14,22 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         try await runtime.readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
     }
 
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        try await runtime.readA2UIArtifact(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            knownContentVersion: knownContentVersion,
+            allowHistoryRefresh: allowHistoryRefresh
+        )
+    }
+
     func projects() async throws -> [AgentProject] {
         try await runtime.projects()
     }
@@ -334,6 +350,22 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
     func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
         try await bundle.runtime(forSessionID: sessionID).readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        try await bundle.runtime(forSessionID: sessionID).readA2UIArtifact(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            knownContentVersion: knownContentVersion,
+            allowHistoryRefresh: allowHistoryRefresh
+        )
     }
 
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }

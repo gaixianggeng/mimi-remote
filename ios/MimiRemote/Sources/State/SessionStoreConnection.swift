@@ -851,10 +851,21 @@ extension SessionStore {
         guard selectedSessionID == sessionID else {
             return
         }
+        await refreshHostCapabilitiesIfApplicable()
+        guard connectionTermination == nil,
+              !appStore.requiresRePairing,
+              !isNetworkUnavailable,
+              !Task.isCancelled,
+              webSocketReconnectGeneration == reconnectGeneration,
+              selectedSessionID == sessionID,
+              webSocketReconnectAttemptBySessionID[sessionID] == attempt,
+              let currentSessionAfterCapabilities = sessionsByID[sessionID] else {
+            return
+        }
         let refreshedSession = await refreshSessionSnapshotBeforeReconnect(
             sessionID: sessionID,
             reconnectGeneration: reconnectGeneration
-        ) ?? latestSession
+        ) ?? currentSessionAfterCapabilities
         guard connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
