@@ -387,6 +387,7 @@ type appServerGatewayPendingThreadRequest struct {
 	agySearch              *agyGlobalListSearch
 	threadID               string
 	itemsTurnID            string
+	historyPageChunks      bool
 	requireReadValidation  bool
 	expectedReadScopeID    string
 	expectedReadCWDMissing bool

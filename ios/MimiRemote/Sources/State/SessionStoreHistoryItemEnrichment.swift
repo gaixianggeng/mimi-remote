@@ -13,7 +13,16 @@ struct HistoryItemEnrichmentWork {
     }
 }
 
+struct HistoryItemFailure {
+    let work: HistoryItemEnrichmentWork
+    let buffered: [HistoryItemEnrichmentBufferedPage]
+    let itemIDs: Set<AgentItemID>
+    let seen: Set<HistoryItemEnrichmentPageKey>
+    let oversized: Bool
+}
+
 struct HistoryItemEnrichmentBufferedPage {
+    let turnID: TurnID
     let historyPageOrdinal: Int
     let turnIndex: Int
     let itemOffset: Int
@@ -39,8 +48,7 @@ struct HistoryItemEnrichmentState {
     var bufferedAuthoritativeItems: [TurnID: Set<AgentItemID>] = [:]
     var bufferedFinishedTurnIDs: Set<TurnID> = []
     var didPublish = false
-    var didFail = false
-    var hadOversizedPage = false
+    var firstPageTurns: Set<TurnID> = []
     var task: Task<Void, Never>?
 }
 
@@ -59,38 +67,84 @@ extension SessionStore {
     }
 
     func replaceHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {
-        cancelHistoryItemEnrichment(sessionID: sessionID)
-        appendHistoryItemEnrichment(page: page, sessionID: sessionID)
+        // 刷新只取代新首屏覆盖的轮次。保留已上翻窗口中的游标、在途工作和未发布的片段。
+        if page.resetsPaginationContext {
+            cancelHistoryItemEnrichment(sessionID: sessionID)
+        } else if page.loadMode == .economy {
+            // 用户临时选择省流时不再发起明细请求，保留之前上翻的未完成任务供恢复。
+            pauseHistoryItemEnrichment(sessionID: sessionID)
+            return
+        } else {
+            let covered = page.coveredTurns
+            pauseHistoryItemEnrichment(sessionID: sessionID)
+            if var old = historyItemEnrichmentBySessionID.removeValue(forKey: sessionID),
+               old.hostScope == appStore.activeHostScope {
+                old.pending.removeAll { covered.contains($0.continuation.turnID) }
+                let kept = Set(old.pending.map { $0.continuation.turnID })
+                old.bufferedPages.removeAll { covered.contains($0.turnID) }
+                old.bufferedAuthoritativeItems = old.bufferedAuthoritativeItems.filter { !covered.contains($0.key) }
+                old.bufferedFinishedTurnIDs.subtract(covered)
+                if !kept.isEmpty {
+                    old.firstPageTurns = []
+                    old.queuedPageKeys = Set(old.pending.map(\.pageKey))
+                    old.seenPageKeys = old.seenPageKeys.filter { kept.contains($0.turnID) }
+                    old.loadedItemIDsByTurnID = old.loadedItemIDsByTurnID.filter { kept.contains($0.key) }
+                }
+                publishHistoryItemPublication(takeHistoryItemPublication(from: &old), sessionID: sessionID)
+                if !kept.isEmpty { historyItemEnrichmentBySessionID[sessionID] = old }
+            }
+            if let failed = historyItemFailures[sessionID] {
+                let remaining = failed.filter { !covered.contains($0.key) }
+                historyItemFailures[sessionID] = remaining.isEmpty ? nil : remaining
+            }
+        }
+        appendHistoryItemEnrichment(page: page, sessionID: sessionID, isFirstPage: true)
+        if let failures = historyItemFailures[sessionID] {
+            for turn in failures.keys {
+                retryHistoryItem(sessionID: sessionID, turnID: turn)
+            }
+        }
+        startHistoryItemEnrichment(sessionID: sessionID)
     }
 
-    func appendHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {
+    func appendHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID, isFirstPage: Bool = false) {
         guard page.loadMode == .full, !page.itemContinuations.isEmpty else {
             return
         }
         if var state = historyItemEnrichmentBySessionID[sessionID],
            state.hostScope == appStore.activeHostScope {
-            let historyPageOrdinal = min(state.oldestHistoryPageOrdinal - 1, contextStore.historyOrdinal(sessionID))
+            let historyPageOrdinal = isFirstPage ? contextStore.historyOrdinal(sessionID)
+                : min(state.oldestHistoryPageOrdinal - 1, contextStore.historyOrdinal(sessionID))
+            if isFirstPage { state.firstPageTurns = page.coveredTurns }
             let work = Self.historyItemEnrichmentWork(
                 page: page,
                 historyPageOrdinal: historyPageOrdinal
             )
             let uniqueWork = work.filter {
-                !state.seenPageKeys.contains($0.pageKey)
+                historyItemFailures[sessionID]?[$0.continuation.turnID] == nil
+                    && !state.seenPageKeys.contains($0.pageKey)
                     && state.queuedPageKeys.insert($0.pageKey).inserted
             }
             guard !uniqueWork.isEmpty else {
                 startHistoryItemEnrichment(sessionID: sessionID)
                 return
             }
-            state.oldestHistoryPageOrdinal = historyPageOrdinal
-            state.pending.append(contentsOf: uniqueWork)
+            state.oldestHistoryPageOrdinal = min(state.oldestHistoryPageOrdinal, historyPageOrdinal)
+            if isFirstPage {
+                state.pending.insert(contentsOf: uniqueWork, at: 0)
+            } else {
+                state.pending.append(contentsOf: uniqueWork)
+            }
             historyItemEnrichmentBySessionID[sessionID] = state
             startHistoryItemEnrichment(sessionID: sessionID)
             return
         }
 
         let ordinal = contextStore.historyOrdinal(sessionID)
-        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: ordinal)
+        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: ordinal).filter {
+            historyItemFailures[sessionID]?[$0.continuation.turnID] == nil
+        }
+        guard !work.isEmpty else { return }
         historyItemEnrichmentBySessionID[sessionID] = HistoryItemEnrichmentState(
             token: UUID(),
             hostScope: appStore.activeHostScope,
@@ -98,6 +152,7 @@ extension SessionStore {
             inFlight: nil,
             queuedPageKeys: Set(work.map(\.pageKey)),
             oldestHistoryPageOrdinal: ordinal,
+            firstPageTurns: isFirstPage || !historySessionsWithAdditionalPages.contains(sessionID) ? page.coveredTurns : [],
             task: nil
         )
         startHistoryItemEnrichment(sessionID: sessionID)
@@ -120,6 +175,8 @@ extension SessionStore {
     }
 
     func resumeHistoryItemEnrichmentIfNeeded(sessionID: SessionID) {
+        guard !economyHistorySessions.contains(sessionID) else { return }
+        resumeHistoryGapIfNeeded(sessionID: sessionID)
         startHistoryItemEnrichment(sessionID: sessionID)
     }
 
@@ -152,6 +209,8 @@ extension SessionStore {
     }
 
     func cancelHistoryItemEnrichment(sessionID: SessionID) {
+        historyItemFailures.removeValue(forKey: sessionID)
+        earlierHistoryFailures.remove(sessionID)
         guard let state = historyItemEnrichmentBySessionID.removeValue(forKey: sessionID) else {
             return
         }
@@ -161,6 +220,11 @@ extension SessionStore {
     func cancelAllHistoryItemEnrichment() {
         historyItemEnrichmentBySessionID.values.forEach { $0.task?.cancel() }
         historyItemEnrichmentBySessionID = [:]
+        historyItemFailures = [:]
+        earlierHistoryFailures = []
+        historyFirstPageMarkers = [:]
+        historyGapBoundaries = [:]
+        economyHistorySessions = []
     }
 
     private func runHistoryItemEnrichment(sessionID: SessionID, token: UUID) async {
@@ -191,9 +255,8 @@ extension SessionStore {
                     sessionID: sessionID,
                     token: token
                 )
-            } catch is CancellationError {
-                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await handleHistoryItemFailure(
                     work: work, error: error, sessionID: sessionID, token: token
                 )
@@ -229,7 +292,7 @@ extension SessionStore {
         state.inFlight = nil
         state.queuedPageKeys.remove(work.pageKey)
         guard state.seenPageKeys.insert(work.pageKey).inserted else {
-            state.didFail = true
+            saveHistoryItemFailure(work, state: &state, sessionID: sessionID, restart: true)
             historyItemEnrichmentBySessionID[sessionID] = state
             return
         }
@@ -261,8 +324,9 @@ extension SessionStore {
             if state.seenPageKeys.contains(nextWork.pageKey) {
                 // A→B→A 等 cursor 环路不是分页完成。保留已经加载的内容，但不能把
                 // 不完整 Item 集合当作权威快照去删除当前时间线中的消息。
-                state.didFail = true
-                state.loadedItemIDsByTurnID.removeValue(forKey: turnID)
+                saveHistoryItemFailure(work, state: &state, sessionID: sessionID, restart: true)
+                historyItemEnrichmentBySessionID[sessionID] = state
+                return
             } else if state.queuedPageKeys.insert(nextWork.pageKey).inserted {
                 state.pending.append(nextWork)
             }
@@ -276,6 +340,7 @@ extension SessionStore {
             state.bufferedFinishedTurnIDs.insert(turnID)
         }
         state.bufferedPages.append(HistoryItemEnrichmentBufferedPage(
+            turnID: turnID,
             historyPageOrdinal: work.historyPageOrdinal,
             turnIndex: work.continuation.turnIndex,
             itemOffset: work.continuation.itemOffset,
@@ -305,19 +370,17 @@ extension SessionStore {
         let failure = historyPolicyFailure(from: error)
         let oversized = failure?.reason == "history_response_too_large"
         var retry: HistoryTurnItemsContinuation?
-        if let failure {
+        if oversized, work.continuation.pageLimit > 1 {
+            // 缩页严格递减，与繁忙或网络退避分别计数，避免一次占用就耗掉最后一级。
+            retry = work.continuation.withPageLimit(Self.nextHistoryItemPageLimit(below: work.continuation.pageLimit))
+        } else if let failure, failure.isGatewayBusy, work.retryCount < 3 {
             let delay = historyPolicyRetryDelay(for: failure)
             recordGlobalHistoryCooldown(error, delay: delay)
-            if work.retryCount < 3 {
-                let page = work.continuation
-                if oversized, page.pageLimit > 1 {
-                    retry = page.withPageLimit(Self.nextHistoryItemPageLimit(below: page.pageLimit))
-                } else if failure.isGatewayBusy {
-                    // 电脑端同步可能正在读取同一页。保留游标和页长，等网关释放该请求后再补齐。
-                    try? await Task.sleep(nanoseconds: delay)
-                    retry = page
-                }
-            }
+            try? await Task.sleep(nanoseconds: delay)
+            retry = work.continuation
+        } else if let delay = HistoryReadRetry.delay(error, attempt: work.retryCount) {
+            try? await Task.sleep(nanoseconds: delay)
+            retry = work.continuation
         }
         guard !Task.isCancelled, var state = historyItemEnrichmentBySessionID[sessionID],
               state.token == token, state.hostScope == appStore.activeHostScope else { return }
@@ -326,12 +389,11 @@ extension SessionStore {
             state.pending.insert(HistoryItemEnrichmentWork(
                 continuation: retry,
                 historyPageOrdinal: work.historyPageOrdinal,
-                retryCount: work.retryCount + 1
+                retryCount: oversized ? work.retryCount : work.retryCount + 1
             ), at: 0)
         } else {
             state.queuedPageKeys.remove(work.pageKey)
-            state.didFail = true
-            state.hadOversizedPage = state.hadOversizedPage || oversized
+            saveHistoryItemFailure(work, state: &state, sessionID: sessionID, oversized: oversized)
         }
         historyItemEnrichmentBySessionID[sessionID] = state
     }
@@ -340,10 +402,20 @@ extension SessionStore {
         guard var state = historyItemEnrichmentBySessionID[sessionID], state.token == token else {
             return
         }
+        if failed {
+            for work in state.pending {
+                saveHistoryItemFailure(work, state: &state, sessionID: sessionID)
+            }
+        }
         let publication = takeHistoryItemPublication(from: &state)
         historyItemEnrichmentBySessionID.removeValue(forKey: sessionID)
         publishHistoryItemPublication(publication, sessionID: sessionID)
-        guard failed || state.didFail else {
+        // 较早记录的一页缺失不改变首屏的回放基线和下一页的加载模式。
+        let incomplete = historyItemFailures[sessionID]?.keys.contains { id in
+            state.firstPageTurns.contains(id) || historyFirstPageMarkers[sessionID]?.turns.contains(id) == true
+        } ?? false
+        guard incomplete else {
+            if state.firstPageTurns.isEmpty && historyLoadedQualityBySessionID[sessionID] != .enriching { return }
             historyLoadedQualityBySessionID[sessionID] = .full
             if selectedSessionID == sessionID {
                 HostSwitchSignpost.event("conversation_history_ready")
@@ -354,11 +426,54 @@ extension SessionStore {
         if selectedSessionID == sessionID {
             HostSwitchSignpost.event("conversation_history_summary_ready")
         }
-        setHistoryLoadNotice(
-            sessionID: sessionID,
-            kind: .summaryLoaded,
-            message: state.hadOversizedPage ? CodexAppServerSessionRuntime.economyHistoryNotice : nil
+    }
+
+    private func saveHistoryItemFailure(
+        _ work: HistoryItemEnrichmentWork, state: inout HistoryItemEnrichmentState, sessionID: SessionID,
+        oversized: Bool = false, restart: Bool = false
+    ) {
+        let page = work.continuation
+        let id = page.turnID
+        let continuation = restart ? HistoryTurnItemsContinuation(
+            turnID: id, turn: page.turn, turnIndex: page.turnIndex, itemOffset: 0, cursor: nil,
+            pageLimit: page.pageLimit, threadIsActive: page.threadIsActive, isLatestTurn: page.isLatestTurn,
+            hasVisibleUserMessageBefore: false, timestampFallback: page.timestampFallback
+        ) : page
+        let pending = state.bufferedPages.filter { $0.turnID == id && $0.completionRequiredTurnID != nil }
+        state.bufferedPages.removeAll { $0.turnID == id && $0.completionRequiredTurnID != nil }
+        historyItemFailures[sessionID, default: [:]][id] = HistoryItemFailure(
+            work: HistoryItemEnrichmentWork(
+                continuation: continuation, historyPageOrdinal: work.historyPageOrdinal, retryCount: 0
+            ),
+            buffered: restart ? [] : pending,
+            itemIDs: restart ? [] : state.loadedItemIDsByTurnID[id] ?? [],
+            seen: restart ? [] : state.seenPageKeys.filter { $0.turnID == id },
+            oversized: oversized
         )
+    }
+
+    func retryHistoryItem(sessionID: SessionID, turnID: TurnID) {
+        guard let failure = historyItemFailures[sessionID]?[turnID],
+              selectedSessionID == sessionID || relatedSessionSocketID == sessionID else { return }
+        var state = historyItemEnrichmentBySessionID[sessionID] ?? HistoryItemEnrichmentState(
+            token: UUID(), hostScope: appStore.activeHostScope, pending: [], inFlight: nil, queuedPageKeys: [],
+            oldestHistoryPageOrdinal: failure.work.historyPageOrdinal
+        )
+        guard state.hostScope == appStore.activeHostScope,
+              state.queuedPageKeys.insert(failure.work.pageKey).inserted else { return }
+        historyItemFailures[sessionID]?.removeValue(forKey: turnID)
+        if historyItemFailures[sessionID]?.isEmpty == true { historyItemFailures.removeValue(forKey: sessionID) }
+        if historyFirstPageMarkers[sessionID]?.turns.contains(turnID) == true
+            || (historyFirstPageMarkers[sessionID] == nil && failure.work.continuation.isLatestTurn) {
+            state.firstPageTurns.insert(turnID)
+            historyLoadedQualityBySessionID[sessionID] = .enriching
+        }
+        state.pending.insert(failure.work, at: 0)
+        state.seenPageKeys = state.seenPageKeys.filter { $0.turnID != turnID }.union(failure.seen)
+        state.bufferedPages.append(contentsOf: failure.buffered)
+        state.loadedItemIDsByTurnID[turnID] = failure.itemIDs
+        historyItemEnrichmentBySessionID[sessionID] = state
+        startHistoryItemEnrichment(sessionID: sessionID)
     }
 
     private func isCurrentHistoryItemEnrichment(sessionID: SessionID, token: UUID) -> Bool {
