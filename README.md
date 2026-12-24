@@ -1,4 +1,4 @@
-<p align="center"><img src="ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-ios-marketing-1024x1024@1x.png" alt="Mimi Remote app icon" width="112" /></p>
+<p align="center"><a href="artifacts/designs/mi-loop/README.md"><img src="ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-ios-marketing-1024x1024@1x.png" alt="Mimi Remote’s looping mi logo and design files" width="112" /></a></p>
 
 <h1 align="center">Mimi Remote</h1>
 
