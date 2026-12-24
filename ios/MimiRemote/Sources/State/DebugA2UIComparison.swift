@@ -49,7 +49,7 @@ struct DebugA2UIComparison: View {
                 DebugA2UISceneCardHost(jsonl: A2UIVisualExamples.progress, intro: L10n.text("ui.a2ui_progress_intro"))
                     .id("progress")
             case .form:
-                DebugA2UISceneCardHost(jsonl: A2UIP0Prompt.writableExampleJSONL, intro: L10n.text("ui.a2ui_visual_after"))
+                DebugA2UISceneCardHost(jsonl: A2UIP0Prompt.writableExampleJSONL, intro: L10n.text("ui.debug_a2ui_subtitle"))
                     .id("form")
             }
         }

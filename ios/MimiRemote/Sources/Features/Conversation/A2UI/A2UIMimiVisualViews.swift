@@ -183,10 +183,15 @@ private struct A2UIArtwork: View, Equatable {
 private struct A2UIProgressRingNodeView: View {
     let node: Node
     @Environment(\.a2uiCardRuntime) private var runtime
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         if let runtime, let ring = runtime.document.visuals.rings[node.id] {
+            // 独立放入 Column/Row/Conditional 时显式提供可读高度，避免 GeometryReader 在滚动容器内退化为 10pt。
+            let diameter: CGFloat = typeSize.isAccessibilitySize ? 196 : 168
             A2UIRingView(id: node.id, ring: ring, runtime: runtime)
+                .frame(minWidth: 120, idealWidth: diameter, maxWidth: .infinity)
+                .frame(height: diameter)
                 .accessibilityElement(children: .contain)
         }
     }

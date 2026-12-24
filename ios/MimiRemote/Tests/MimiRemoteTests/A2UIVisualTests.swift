@@ -2,6 +2,8 @@ import A2UICore
 import A2UISwiftUI
 import BasicCatalog
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -293,5 +295,87 @@ final class A2UIVisualTests: XCTestCase {
 
         runtime.resetClock("clock")
         XCTAssertGreaterThan(runtime.editGeneration, generationBefore)
+    }
+
+    func testDefaultConflictKeepMinePreservesCountdownAndUseDefaultResetsClock() throws {
+        let base = makeJSONL([
+            ["id": "root", "component": "Column", "children": ["clock"]],
+            visual("clock", "Countdown", ["label": "Focus", "unit": "minutes", "value": ["@path": "/m"]]),
+        ], data: ["m": 25])
+        let changedDefault = makeJSONL([
+            ["id": "root", "component": "Column", "children": ["clock"]],
+            visual("clock", "Countdown", ["label": "Focus", "unit": "minutes", "value": ["@path": "/m"]]),
+        ], data: ["m": 30])
+
+        let store = A2UIFormSessionStore()
+
+        // 1. 运行中倒计时遇到默认值变更冲突：选择「保留我的修改」继续保持运行态与已流逝进度。
+        let keepRunningScope = makeScope(6)
+        guard case .ready(let keepRunningRuntime) = store.load(jsonl: base, for: keepRunningScope) else {
+            return XCTFail("Expected countdown scene to load")
+        }
+        let t0 = A2UICountdown.Instant.now
+        keepRunningRuntime.toggleClock("clock", at: t0)
+        store.load(jsonl: changedDefault, for: keepRunningScope)
+        XCTAssertEqual(keepRunningRuntime.conflicts.count, 1)
+        if case .defaultChanged = keepRunningRuntime.conflicts.first?.kind {} else {
+            return XCTFail("Expected defaultChanged conflict when default duration changes")
+        }
+        keepRunningRuntime.resolveDefaultConflict(fieldID: "clock", keepUserEdit: true)
+        XCTAssertTrue(keepRunningRuntime.conflicts.isEmpty)
+        XCTAssertEqual(keepRunningRuntime.valuesByFieldID["clock"], .number(25))
+        let runningReading = try XCTUnwrap(keepRunningRuntime.countdown(for: "clock")).reading(at: t0.advanced(by: .seconds(5)))
+        XCTAssertEqual(runningReading.phase, .running)
+        XCTAssertEqual(runningReading.remaining, 25 * 60 - 5)
+
+        // 2. 暂停中倒计时遇到默认值变更冲突：选择「保留我的修改」保留暂停态与精确剩余秒数。
+        let keepPausedScope = makeScope(7)
+        guard case .ready(let keepPausedRuntime) = store.load(jsonl: base, for: keepPausedScope) else {
+            return XCTFail("Expected countdown scene to load")
+        }
+        keepPausedRuntime.toggleClock("clock", at: t0)
+        keepPausedRuntime.toggleClock("clock", at: t0.advanced(by: .seconds(12)))
+        store.load(jsonl: changedDefault, for: keepPausedScope)
+        keepPausedRuntime.resolveDefaultConflict(fieldID: "clock", keepUserEdit: true)
+        let pausedReading = try XCTUnwrap(keepPausedRuntime.countdown(for: "clock")).reading(at: t0.advanced(by: .seconds(120)))
+        XCTAssertEqual(pausedReading.phase, .paused)
+        XCTAssertEqual(pausedReading.remaining, 25 * 60 - 12)
+
+        // 3. 选择「采用新默认」丢弃旧时钟并切换至新默认值（30 分钟就绪态）。
+        let useDefaultScope = makeScope(8)
+        guard case .ready(let useDefaultRuntime) = store.load(jsonl: base, for: useDefaultScope) else {
+            return XCTFail("Expected countdown scene to load")
+        }
+        useDefaultRuntime.toggleClock("clock", at: t0)
+        store.load(jsonl: changedDefault, for: useDefaultScope)
+        useDefaultRuntime.resolveDefaultConflict(fieldID: "clock", keepUserEdit: false)
+        XCTAssertTrue(useDefaultRuntime.conflicts.isEmpty)
+        XCTAssertEqual(useDefaultRuntime.valuesByFieldID["clock"], .number(30))
+        let resetReading = try XCTUnwrap(useDefaultRuntime.countdown(for: "clock")).reading(at: t0.advanced(by: .seconds(5)))
+        XCTAssertEqual(resetReading.phase, .ready)
+        XCTAssertEqual(resetReading.remaining, 30 * 60)
+    }
+
+    func testStandaloneProgressRingHasReadableLayoutHeight() throws {
+        let standalone = makeJSONL([
+            ["id": "root", "component": "Column", "children": ["ring"]],
+            visual("ring", "ProgressRing", ["label": "Done", "value": 0.6]),
+        ])
+        let store = A2UIFormSessionStore()
+        let scope = makeScope(9)
+        guard case .ready(let runtime) = store.load(jsonl: standalone, for: scope) else {
+            return XCTFail("Expected standalone ProgressRing document to validate")
+        }
+        let surfaceHost = UIHostingController(
+            rootView: Surface(
+                viewModel: runtime.surfaceViewModel,
+                catalogs: [A2UIMimiCatalog.catalog, A2UIMimiVisualCatalog.catalog],
+                defaultCatalogID: V10BasicCatalog.catalogURI
+            )
+            .environment(\.a2uiCardRuntime, runtime)
+            .environmentObject(ThemeStore())
+        )
+        let fitted = surfaceHost.sizeThatFits(in: CGSize(width: 390, height: UIView.layoutFittingExpandedSize.height))
+        XCTAssertGreaterThanOrEqual(fitted.height, 120)
     }
 }

@@ -1708,22 +1708,6 @@
         }
       }
     },
-    "ui.a2ui_visual_after": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pause before changing the duration. The quote button copies your current choice into a draft."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂停后可以更换时长。点引号可以把当前选择带到草稿。"
-          }
-        }
-      }
-    },
     "ui.a2ui_visual_intro": {
       "localizations": {
         "en": {

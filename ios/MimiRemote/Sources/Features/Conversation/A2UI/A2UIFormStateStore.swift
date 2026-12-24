@@ -168,7 +168,15 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         conflictOriginFieldsByID = mergeResult.conflictOriginFieldsByID
 
         var preservedClocks: [String: A2UICountdown] = [:]
-        let conflictedIDs = Set(mergeResult.conflicts.map(\.fieldID))
+        // 仅语义变化冲突作废旧计时；兼容的默认值冲突先保留时钟，待用户「保留我的修改」时继续运行或恢复。
+        let semanticConflictIDs = Set(
+            mergeResult.conflicts.compactMap { conflict -> String? in
+                if case .semanticChanged = conflict.kind {
+                    return conflict.fieldID
+                }
+                return nil
+            }
+        )
         for newField in newDocument.fields {
             guard case .countdown(let newUnit) = newField.kind,
                   let oldField = previousDocument.fieldByID[newField.id],
@@ -176,7 +184,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
                   oldUnit == newUnit,
                   oldField.path == newField.path,
                   oldField.label == newField.label,
-                  !conflictedIDs.contains(newField.id),
+                  !semanticConflictIDs.contains(newField.id),
                   let clock = previousClocks[newField.id],
                   let oldValue = previousValues[newField.id],
                   let newValue = mergeResult.valuesByFieldID[newField.id],
@@ -201,10 +209,17 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         let chosen = keepUserEdit ? userValue : newDefault
         conflicts.remove(at: index)
         conflictOriginFieldsByID.removeValue(forKey: fieldID)
-        if document.fieldByID[fieldID] != nil {
+        if let field = document.fieldByID[fieldID] {
             writeValuesToDataModel([fieldID: chosen])
             valuesByFieldID[fieldID] = chosen
-            clocksByFieldID.removeValue(forKey: fieldID)
+            if !keepUserEdit {
+                clocksByFieldID.removeValue(forKey: fieldID)
+            } else if case .countdown(let unit) = field.kind,
+                      case .number(let amount) = chosen,
+                      let existingClock = clocksByFieldID[fieldID],
+                      existingClock.seconds != Int(amount) * unit.seconds {
+                clocksByFieldID.removeValue(forKey: fieldID)
+            }
         }
         editGeneration &+= 1
         onMutation()
