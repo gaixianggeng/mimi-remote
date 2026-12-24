@@ -849,7 +849,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     // 只用于输入框，提交时转换成已有的 model/provider 字段，不写入队列格式。
     var harnessComposerModelSource: HarnessComposerModelSource? = nil
     // 目录尚未加载时暂存固定选项的复合 ID；只在本机解析，不作为模型名编码。
-    var pendingCodexModelOptionID: String? = nil
+    var pendingModelOptionID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case runtimeProvider = "runtime_provider"
@@ -1540,6 +1540,16 @@ struct CodexAppServerModelOption: Codable, Hashable, Identifiable {
             return title
         }
         return "\(title) · \(provider)"
+    }
+
+    // Claude CLI 发现失败时也会返回无版本别名。保留有真实标题的自定义 default。
+    var isUnresolvedClaudeAlias: Bool {
+        guard CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "claude" else { return false }
+        let label = title.lowercased()
+        if model == "default", label == "default" { return true }
+        return Self.builtInClaudeFallback.contains {
+            $0.model == model && (label == $0.title.lowercased() || label == $0.model)
+        }
     }
 
     /// 保留 model/list 的推荐顺序。调用方先限定当前助手，隐藏型号不参与自动选择。

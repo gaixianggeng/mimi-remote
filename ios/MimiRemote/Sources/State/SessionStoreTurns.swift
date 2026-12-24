@@ -355,7 +355,7 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
                 resolved.options.model = nil
                 resolved.options.modelProvider = nil
-                resolved.options.pendingCodexModelOptionID = nil
+                resolved.options.pendingModelOptionID = nil
             } else if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
@@ -377,37 +377,33 @@ extension SessionStore {
         let targetRuntimeProvider = lockedRuntimeProvider
             ?? Self.explicitRuntimeProvider(resolved.options.runtimeProvider)
             ?? (isLocalDraft ? "codex" : nil)
-        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
-            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         if appServerModelOptions.isEmpty || targetRuntimeProvider != nil {
             await prepareTurnModelOptions(
                 runtimeProvider: targetRuntimeProvider ?? "codex",
                 hostScope: submissionContext?.hostScope ?? appStore.activeHostScope
             )
         }
-        DefaultModelPreferences.resolvePendingCodexPin(in: &resolved.options, allOptions: appServerModelOptions)
-        resolved.options.pendingCodexModelOptionID = nil
-        let allOptions = appServerModelOptions.isEmpty ? CodexAppServerModelOption.builtInFallback : appServerModelOptions
-        let options = targetRuntimeProvider.map { runtimeProvider in
-            if runtimeProvider == "codex" {
-                return CodexAppServerModelOption.visibleOptions(for: runtimeProvider, in: allOptions)
-            }
-            return allOptions.filter { Self.normalizedRuntimeProvider($0.runtimeProvider) == runtimeProvider }
-        } ?? allOptions
+        DefaultModelPreferences.resolvePendingModelPin(in: &resolved.options, allOptions: appServerModelOptions)
+        let unavailableHarnessPin = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            && resolved.options.pendingModelOptionID != nil
+        resolved.options.pendingModelOptionID = nil
+        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         let candidateOptions: [CodexAppServerModelOption]
-        if options.isEmpty, targetRuntimeProvider == "claude" {
-            candidateOptions = CodexAppServerModelOption.builtInClaudeFallback
-        } else if options.isEmpty, targetRuntimeProvider == "codex" {
-            candidateOptions = CodexAppServerModelOption.builtInFallback
-        } else if let targetRuntimeProvider, targetRuntimeProvider != "codex", targetRuntimeProvider != "claude" {
-            // 第三方目录不可用时不能拿 GPT 作为兜底，也不能继续发送旧的跨通道模型。
-            candidateOptions = options
-            if options.isEmpty {
-                resolved.options.model = nil
-                resolved.options.modelProvider = requestedHarnessProvider
-            }
+        if let targetRuntimeProvider {
+            candidateOptions = DefaultModelPreferences.options(for: targetRuntimeProvider, allOptions: appServerModelOptions)
         } else {
-            candidateOptions = options.isEmpty ? allOptions : options
+            // 没有关联会话且未指定助手的入口，沿用聚合目录给出的默认助手。
+            let visible = appServerModelOptions.filter { !$0.hidden }
+            candidateOptions = visible.isEmpty ? CodexAppServerModelOption.builtInFallback : visible
+        }
+        if candidateOptions.isEmpty || unavailableHarnessPin {
+            // 无目录或固定供应商失效时交给提交校验，不能转到其他助手或同名路由。
+            resolved.options.model = nil
+            resolved.options.modelProvider = requestedHarnessProvider
+            resolved.options.reasoningEffort = nil
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
         }
 
         if let requestedModel = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -427,10 +423,8 @@ extension SessionStore {
             return resolved
         }
 
-        let defaultOption = targetRuntimeProvider == "codex"
-            ? CodexAppServerModelOption.catalogDefault(in: candidateOptions)
-            : candidateOptions.first(where: \.isDefault) ?? candidateOptions.first
-        guard requestedHarnessProvider == nil, let selected = defaultOption else {
+        guard requestedHarnessProvider == nil,
+              let selected = CodexAppServerModelOption.catalogDefault(in: candidateOptions) else {
             // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
             if requestedHarnessProvider != nil { resolved.options.model = nil }
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
@@ -453,23 +447,14 @@ extension SessionStore {
         _ options: inout CodexAppServerTurnOptions,
         model: CodexAppServerModelOption
     ) {
-        if Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider) == "codex" {
-            // 补拉目录可能改变实际型号。仅修正该型号不支持的档位，保留合法的高级选择。
-            if let effort = options.reasoningEffort,
-               !ModelReasoningGridCatalog.supports(effort, option: model, kind: .codex) {
-                let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: [model])
-                options.reasoningEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
-                    option: model, current: effort, layout: layout
-                )
-            }
-            return
-        }
-        guard RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider) else { return }
-        // 跨模型切换不继承目录未声明的档位，避免把 Codex 的默认档位送到 Harness。
-        if let effort = options.reasoningEffort,
-           model.supportedReasoningEfforts.contains(effort.rawValue) { return }
-        options.reasoningEffort = model.defaultReasoningEffort
-            .flatMap(CodexAppServerReasoningEffort.init(rawValue:))
+        // 只在最终型号不支持当前档位时回落，保留合法的高级选择。
+        if let effort = options.reasoningEffort, ModelReasoningGridCatalog.supports(effort, option: model) { return }
+        let runtime = Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider)
+        if runtime == "codex", options.reasoningEffort == nil { return }
+        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: runtime, options: [model])
+        options.reasoningEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
+            runtimeProvider: runtime, option: model, layout: layout
+        )
     }
 
     func updateSelectedThreadPermissionsForNextTurn(_ options: CodexAppServerTurnOptions) {

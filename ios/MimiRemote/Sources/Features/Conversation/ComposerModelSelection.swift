@@ -239,7 +239,7 @@ extension ComposerView {
         if composerState.turnOptions.harnessComposerModelSource == .session {
             return composerState.turnOptions.model
         }
-        if isUnconfirmedCodexDefault { return nil }
+        if isUnconfirmedDefault { return nil }
         return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
@@ -275,7 +275,7 @@ extension ComposerView {
 
     var selectedModelGridSelection: ModelReasoningGridSelection {
         let layout = modelReasoningGridLayout
-        if composerState.turnOptions.harnessComposerModelSource == .session || isUnconfirmedCodexDefault {
+        if composerState.turnOptions.harnessComposerModelSource == .session || isUnconfirmedDefault {
             return ModelReasoningGridSelection(
                 modelID: composerState.turnOptions.model ?? "",
                 effort: composerState.turnOptions.reasoningEffort,
@@ -290,7 +290,8 @@ extension ComposerView {
         let effort = ModelReasoningGridCatalog.normalizedVisibleEffort(
             option: option,
             current: composerState.turnOptions.reasoningEffort,
-            layout: layout
+            layout: layout,
+            followsDefault: composerState.turnOptions.model == nil
         )
         return ModelReasoningGridSelection(
             modelID: option?.model ?? "",
@@ -355,7 +356,8 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
-        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) {
+        // 已有 Harness 会话的双空值代表继承该会话。用户点目录默认项时要显式切换。
+        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider), sessionStore.selectedSession?.isLocalDraft == false {
             selectModel(option, effort: effort)
             return
         }
@@ -372,34 +374,19 @@ extension ComposerView {
     }
 
     var modelOptionsForMenu: [CodexAppServerModelOption] {
-        let source = sessionStore.appServerModelOptions.isEmpty
-            ? CodexAppServerModelOption.builtInFallback
-            : sessionStore.appServerModelOptions
-        let options = source.filter { !$0.hidden }
-        guard let runtimeProvider = selectedSessionRuntimeProviderForModelMenu else {
-            return options
+        let catalog = sessionStore.appServerModelOptions
+        if let runtime = selectedSessionRuntimeProviderForModelMenu {
+            return DefaultModelPreferences.options(for: runtime, allOptions: catalog)
         }
-        let scoped = options.filter { option in
-            normalizedRuntimeProvider(option.runtimeProvider) == runtimeProvider
-        }
-        if scoped.isEmpty, runtimeProvider == "claude" {
-            return CodexAppServerModelOption.builtInClaudeFallback
-        }
-        if scoped.isEmpty, runtimeProvider == "codex" {
-            return CodexAppServerModelOption.builtInFallback
-        }
-        return scoped
+        return catalog.isEmpty ? CodexAppServerModelOption.builtInFallback : catalog.filter { !$0.hidden }
     }
 
-    var isUsingBuiltInModelFallback: Bool {
-        if composerRuntimeProvider == "codex" {
-            return CodexAppServerModelOption.visibleOptions(for: "codex", in: sessionStore.appServerModelOptions).isEmpty
-        }
-        return sessionStore.appServerModelOptions.isEmpty
+    var isMissingModelCatalog: Bool {
+        !DefaultModelPreferences.hasResolvedCatalog(for: composerRuntimeProvider, in: sessionStore.appServerModelOptions)
     }
 
-    private var isUnconfirmedCodexDefault: Bool {
-        composerState.turnOptions.model == nil && composerRuntimeProvider == "codex" && isUsingBuiltInModelFallback
+    private var isUnconfirmedDefault: Bool {
+        composerState.turnOptions.model == nil && (isMissingModelCatalog || composerState.turnOptions.pendingModelOptionID != nil)
     }
 
     var selectedModelSummaryTitle: String {
@@ -428,9 +415,9 @@ extension ComposerView {
 
     var defaultModelSummaryTitle: String {
         if composerState.turnOptions.harnessComposerModelSource == .session { return L10n.text("ui.default_model") }
-        if isUnconfirmedCodexDefault {
-            return L10n.text(composerState.turnOptions.pendingCodexModelOptionID == nil
-                ? "ui.default_model_follow_codex" : "ui.default_model_unconfirmed")
+        if isUnconfirmedDefault {
+            return L10n.text(composerState.turnOptions.pendingModelOptionID == nil
+                ? "ui.default_model_follow_default" : "ui.default_model_unconfirmed")
         }
         guard let option = CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu) else {
             return L10n.text("ui.default_model")
@@ -453,30 +440,28 @@ extension ComposerView {
     func clampModelSelectionToSelectedSessionRuntime() {
         composerState.updateTurnOptions {
             ComposerModelSelectionCompatibility.apply(to: &$0)
-            DefaultModelPreferences.resolvePendingCodexPin(in: &$0, allOptions: sessionStore.appServerModelOptions)
+            DefaultModelPreferences.resolvePendingModelPin(in: &$0, allOptions: sessionStore.appServerModelOptions)
         }
         guard let runtimeProvider = selectedSessionRuntimeProviderForModelMenu else {
             return
         }
         let runtimeChanged =
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
-        // 冷启动和重连时，不用临时目录覆盖会话选择或裁掉尚未确认的推理档位。
-        if !runtimeChanged, runtimeProvider == "codex", isUsingBuiltInModelFallback { return }
         if !runtimeChanged, composerState.turnOptions.harnessComposerModelSource == .session {
             composerState.updateTurnOptions { $0.useHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection) }
             return
         }
+        // 会话投影不依赖目录。其他选择等到实际目录到达后再校验。
+        if !runtimeChanged, isMissingModelCatalog { return }
         let explicitModelID = composerState.turnOptions.model?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .appServerNilIfEmpty
         // 目录刷新淘汰并不等于用户撤回了路由选择，发送时由模型校验给出提示。
         if !runtimeChanged, RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
-           composerState.turnOptions.harnessComposerModelSource == nil,
            composerState.turnOptions.harnessModelSelection != nil, modelOption(matching: explicitModelID) == nil {
             return
         }
         let unsupportedModel = !developerModeEnabled
-            && !isUsingBuiltInModelFallback
             && explicitModelID != nil
             && modelOption(matching: explicitModelID) == nil
         let normalizedEffort: CodexAppServerReasoningEffort?
@@ -489,7 +474,8 @@ extension ComposerView {
             normalizedEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
                 option: option,
                 current: composerState.turnOptions.reasoningEffort,
-                layout: modelReasoningGridLayout
+                layout: modelReasoningGridLayout,
+                followsDefault: composerState.turnOptions.model == nil
             )
         }
         let unsupportedEffort = composerState.turnOptions.reasoningEffort != normalizedEffort
@@ -566,7 +552,7 @@ extension ComposerView {
         _ options: inout CodexAppServerTurnOptions
     ) {
         guard options.harnessComposerModelSource != .session else { return }
-        if composerRuntimeProvider == "codex", isUsingBuiltInModelFallback { return }
+        guard !isMissingModelCatalog else { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,
@@ -576,7 +562,8 @@ extension ComposerView {
         options.reasoningEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
             option: option,
             current: options.reasoningEffort,
-            layout: modelReasoningGridLayout
+            layout: modelReasoningGridLayout,
+            followsDefault: options.model == nil
         )
         options.serviceTier = ModelReasoningGridCatalog.normalizedServiceTier(
             options.serviceTier,
@@ -617,9 +604,15 @@ extension ComposerView {
 
     func modelOption(matching modelID: String?) -> CodexAppServerModelOption? {
         guard let modelID else { return nil }
-        if modelReasoningGridLayout.kind == .deepSeek, let provider = composerState.turnOptions.modelProvider {
-            return modelOptionsForMenu.first { option in
-                option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+        if RuntimeFeatureSupport.isDeepSeek(composerRuntimeProvider) {
+            if composerState.turnOptions.model == nil {
+                // 目录中同名模型可来自不同供应商，跟随时必须使用完整的默认项。
+                return CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu)
+            }
+            if let provider = composerState.turnOptions.modelProvider {
+                return modelOptionsForMenu.first { option in
+                    option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+                }
             }
         }
         return modelOptionsForMenu.first {

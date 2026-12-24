@@ -2,15 +2,8 @@ import Foundation
 import SwiftUI
 
 enum DefaultModelDisplay {
-    static func inheritedTitle(
-        for runtime: DefaultModelRuntime,
-        allOptions: [CodexAppServerModelOption],
-        isRefreshing: Bool
-    ) -> String {
-        // 默认项继续跟随解析策略，固定模型项则保存 ID；同名时也必须能区分。
-        L10n.format("ui.default_model_inherited_name", title(
-            for: runtime, allOptions: allOptions, isRefreshing: isRefreshing
-        ))
+    static func followTitle(for runtime: DefaultModelRuntime) -> String {
+        L10n.format("ui.default_model_follow_runtime", runtime.settingsTitle)
     }
 
     static func title(
@@ -44,12 +37,14 @@ enum DefaultModelDisplay {
         if let pinnedOption {
             modelTitle = shortModelTitle(for: pinnedOption)
             effortOption = pinnedOption
+        } else if runtime == .deepseek, !modelOptionID.isEmpty {
+            return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
         } else if let defaultOption = resolvedDefaultOption(for: runtime, allOptions: allOptions) {
             modelTitle = shortModelTitle(for: defaultOption)
             effortOption = defaultOption
         } else if isRefreshing {
             return L10n.text("ui.default_model_loading")
-        } else if runtime == .codex, !modelOptionID.isEmpty {
+        } else if !modelOptionID.isEmpty {
             return L10n.text("ui.default_model_unconfirmed")
         } else {
             modelTitle = L10n.text("ui.default_model_follow_default")
@@ -71,24 +66,12 @@ enum DefaultModelDisplay {
         return "\(modelTitle) · \(effortTitle)"
     }
 
-    /// 单个助手详情页里的「跟随默认」选项标题：已确认型号时区分于下方固定项，未确认时保持简洁。
-    static func detailDefaultRowTitle(
+    static func defaultSubtitle(
         for runtime: DefaultModelRuntime,
         allOptions: [CodexAppServerModelOption],
         isRefreshing: Bool
     ) -> String {
-        if runtime == .codex { return L10n.text("ui.default_model_follow_codex") }
-        if resolvedDefaultOption(for: runtime, allOptions: allOptions) != nil {
-            return inheritedTitle(for: runtime, allOptions: allOptions, isRefreshing: isRefreshing)
-        }
-        return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_follow_default")
-    }
-
-    static func codexDefaultSubtitle(
-        allOptions: [CodexAppServerModelOption],
-        isRefreshing: Bool
-    ) -> String {
-        guard let option = resolvedDefaultOption(for: .codex, allOptions: allOptions) else {
+        guard let option = resolvedDefaultOption(for: runtime, allOptions: allOptions) else {
             return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
         }
         return L10n.format("ui.default_model_current_name", option.menuTitle)
@@ -99,17 +82,9 @@ enum DefaultModelDisplay {
         allOptions: [CodexAppServerModelOption]
     ) -> CodexAppServerModelOption? {
         // 内置目录只供离线选择和发送兜底，不能证明电脑当前的默认型号。
-        if runtime == .codex {
-            let catalog = CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions)
-            return CodexAppServerModelOption.catalogDefault(in: catalog)
-        }
-        let candidates = DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
-        guard let option = ModelReasoningGridCatalog.preferredDefaultOption(
-            runtimeProvider: runtime.rawValue,
-            options: candidates
-        ), !isUnresolvedClaudeAlias(option, runtime: runtime) else {
-            return nil
-        }
+        let catalog = CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions)
+        guard let option = CodexAppServerModelOption.catalogDefault(in: catalog),
+              !option.isUnresolvedClaudeAlias else { return nil }
         return option
     }
 
@@ -152,17 +127,6 @@ enum DefaultModelDisplay {
         return trimmed.isEmpty ? option.model : trimmed
     }
 
-    private static func isUnresolvedClaudeAlias(
-        _ option: CodexAppServerModelOption,
-        runtime: DefaultModelRuntime
-    ) -> Bool {
-        guard runtime == .claude else { return false }
-        let title = option.title.lowercased()
-        if option.model == "default", title == "default" { return true }
-        return CodexAppServerModelOption.builtInClaudeFallback.contains {
-            $0.model == option.model && (title == $0.title.lowercased() || title == $0.model)
-        }
-    }
 }
 
 struct DefaultModelSettingsView: View {
@@ -431,8 +395,7 @@ struct DefaultModelSettingsView: View {
             allOptions: allOptions
         )
         let storedID = DefaultModelPreferences.storedModelOptionID(for: runtime.rawValue)
-        if runtime == .codex,
-           CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions).isEmpty {
+        if !DefaultModelPreferences.hasResolvedCatalog(for: runtime.rawValue, in: allOptions) {
             return
         }
         if let storedID, DefaultModelPreferences.pinnedOption(id: storedID, in: candidates) == nil {
@@ -615,15 +578,12 @@ struct DefaultRuntimeModelDetailView: View {
             Section {
                 modelOptionRow(
                     id: "",
-                    title: DefaultModelDisplay.detailDefaultRowTitle(
+                    title: DefaultModelDisplay.followTitle(for: runtime),
+                    subtitle: DefaultModelDisplay.defaultSubtitle(
                         for: runtime,
                         allOptions: allOptions,
                         isRefreshing: effectiveIsRefreshing
                     ),
-                    subtitle: runtime == .codex ? DefaultModelDisplay.codexDefaultSubtitle(
-                        allOptions: allOptions,
-                        isRefreshing: effectiveIsRefreshing
-                    ) : nil,
                     tokens: tokens
                 )
                 .accessibilityIdentifier("settings.defaultModels.option.\(runtime.rawValue).default")
@@ -819,7 +779,7 @@ struct DefaultRuntimeModelDetailView: View {
                 if let pinned = DefaultModelPreferences.pinnedOption(id: modelOptionID, in: modelOptions) {
                     return pinned.id
                 }
-                if runtime == .codex, DefaultModelDisplay.resolvedDefaultOption(for: .codex, allOptions: allOptions) == nil {
+                if runtime == .deepseek || !DefaultModelPreferences.hasResolvedCatalog(for: runtime.rawValue, in: allOptions) {
                     return modelOptionID
                 }
                 return ""

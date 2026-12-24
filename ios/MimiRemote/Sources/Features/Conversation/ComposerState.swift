@@ -219,7 +219,7 @@ enum ComposerModelSelectionCompatibility {
 
 struct ComposerModelSelectionSnapshot: Equatable {
     var harnessModelSource: CodexAppServerTurnOptions.HarnessComposerModelSource?
-    var pendingCodexModelOptionID: String?
+    var pendingModelOptionID: String?
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
@@ -228,7 +228,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
 
     init(options: CodexAppServerTurnOptions) {
         harnessModelSource = options.harnessComposerModelSource
-        pendingCodexModelOptionID = options.pendingCodexModelOptionID
+        pendingModelOptionID = options.pendingModelOptionID
         runtimeProvider = options.runtimeProvider
         model = ComposerModelSelectionCompatibility.modelID(options.model, runtimeProvider: options.runtimeProvider)
         modelProvider = options.modelProvider
@@ -238,7 +238,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
 
     func apply(to options: inout CodexAppServerTurnOptions) {
         options.harnessComposerModelSource = harnessModelSource
-        options.pendingCodexModelOptionID = pendingCodexModelOptionID
+        options.pendingModelOptionID = pendingModelOptionID
         options.runtimeProvider = runtimeProvider
         // 恢复时也做兼容处理，覆盖目录刷新前已经留在会话缓存里的快照。
         options.model = ComposerModelSelectionCompatibility.modelID(model, runtimeProvider: runtimeProvider)
@@ -311,15 +311,21 @@ enum DefaultModelPreferences {
         guard available.isEmpty else {
             return available
         }
+        let fallback: [CodexAppServerModelOption]
         switch runtime {
-        case "claude":
-            return CodexAppServerModelOption.builtInClaudeFallback
-        case "agy", "deepseek":
-            // Antigravity 与 Harness 模型目录以服务端为准；回退到 GPT 会显示无法兑现的模型。
-            return []
-        default:
-            return CodexAppServerModelOption.builtInFallback
+        case "claude": fallback = CodexAppServerModelOption.builtInClaudeFallback
+        case "codex": fallback = CodexAppServerModelOption.builtInFallback
+        default: return []
         }
+        // 仅有隐藏项时也不能把上游明确隐藏的同名型号作为离线兜底送出。
+        let hidden = Set(allOptions.filter {
+            $0.hidden && CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeProvider) == runtime
+        }.map { $0.model.lowercased() })
+        return fallback.filter { !hidden.contains($0.model.lowercased()) }
+    }
+
+    static func hasResolvedCatalog(for runtime: String?, in allOptions: [CodexAppServerModelOption]) -> Bool {
+        CodexAppServerModelOption.visibleOptions(for: runtime, in: allOptions).contains { !$0.isUnresolvedClaudeAlias }
     }
 
     static func modelOptionIDKey(for runtimeProvider: String) -> String {
@@ -371,26 +377,40 @@ enum DefaultModelPreferences {
     ) -> CodexAppServerModelOption? {
         guard !id.isEmpty else { return nil }
         if let exact = candidates.first(where: { $0.id == id }) { return exact }
-        // 离线内置 Codex 选项只保存裸型号。真实目录可能额外带有 runtime 和 provider。
-        return candidates.first {
-            $0.model == id && CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeProvider) == "codex"
+        // 内置 Codex 只保存裸型号。Claude 稳定别名在线时可能不带 anthropic 后缀。
+        // DeepSeek 同名模型可来自不同供应商，只接受上方完整 ID 匹配。
+        return candidates.first { option in
+            switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(option.runtimeProvider) {
+            case "codex": return option.model == id
+            case "claude":
+                if option.model == "claude-fable-5-1", id == option.model { return true }
+                guard option.provider == nil || option.provider == "anthropic",
+                      CodexAppServerModelOption.builtInClaudeFallback.contains(where: { $0.model == option.model })
+                else { return false }
+                return id == "claude@\(option.model)" || id == "claude@\(option.model)@anthropic"
+            default: return false
+            }
         }
     }
 
-    static func resolvePendingCodexPin(
+    static func resolvePendingModelPin(
         in options: inout CodexAppServerTurnOptions,
         allOptions: [CodexAppServerModelOption]
     ) {
-        guard let id = options.pendingCodexModelOptionID else { return }
-        guard options.model == nil,
-              CodexAppServerSessionRuntime.normalizedRuntimeProvider(options.runtimeProvider) == "codex" else {
-            options.pendingCodexModelOptionID = nil
+        guard let id = options.pendingModelOptionID else { return }
+        guard options.model == nil else {
+            options.pendingModelOptionID = nil
             return
         }
-        let catalog = CodexAppServerModelOption.visibleOptions(for: "codex", in: allOptions)
-        guard !catalog.isEmpty else { return }
-        options.pendingCodexModelOptionID = nil
-        guard let pinned = pinnedOption(id: id, in: catalog) else { return }
+        let catalog = CodexAppServerModelOption.visibleOptions(for: options.runtimeProvider, in: allOptions)
+        guard let pinned = pinnedOption(id: id, in: catalog) else {
+            // 仅收到 Claude 临时别名时继续等目录。DeepSeek 固定路由缺失时禁止静默换供应商。
+            if !RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider), catalog.contains(where: { !$0.isUnresolvedClaudeAlias }) {
+                options.pendingModelOptionID = nil
+            }
+            return
+        }
+        options.pendingModelOptionID = nil
         options.model = pinned.model
         options.modelProvider = pinned.provider
     }
@@ -401,16 +421,13 @@ enum DefaultModelPreferences {
         defaults: UserDefaults = .standard
     ) -> DefaultModelSelection? {
         let candidates = options(for: runtimeProvider, allOptions: allOptions)
-        let pinned: CodexAppServerModelOption? = storedModelOptionID(for: runtimeProvider, in: defaults)
-            .flatMap { storedID in
-                if let pinned = pinnedOption(id: storedID, in: candidates) { return pinned }
-                // 裸 Fable ID 升级后绑定到实际目录的 option ID，设置和提交共用同一项。
-                guard CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "claude",
-                      storedID == "claude-fable-5-1",
-                      let migrated = candidates.first(where: { $0.model == storedID }) else { return nil }
-                defaults.set(migrated.id, forKey: modelOptionIDKey(for: runtimeProvider))
-                return migrated
-            }
+        let savedID = storedModelOptionID(for: runtimeProvider, in: defaults)
+        let pinned = savedID.flatMap { pinnedOption(id: $0, in: candidates) }
+        if savedID == "claude-fable-5-1", let pinned,
+           CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "claude" {
+            // 保留旧版 Fable 裸 ID 到目录完整 ID 的迁移。
+            defaults.set(pinned.id, forKey: modelOptionIDKey(for: runtimeProvider))
+        }
         guard let option = pinned ?? CodexAppServerModelOption.catalogDefault(in: candidates) else {
             return nil
         }
@@ -434,7 +451,7 @@ enum DefaultModelPreferences {
         return DefaultModelSelection(isPinned: pinned != nil, option: option, effort: effort)
     }
 
-    /// Codex 跟随模式只借用目录选项解析能力，发送前再用当前目录补齐请求的 model。
+    /// 跟随模式只借用目录选项解析能力，发送前再用当前助手的目录补齐型号和供应商。
     static func applyDefault(
         for runtimeProvider: String,
         allOptions: [CodexAppServerModelOption],
@@ -442,44 +459,34 @@ enum DefaultModelPreferences {
         session: AgentSession? = nil,
         to options: inout CodexAppServerTurnOptions
     ) {
-        options.pendingCodexModelOptionID = nil
+        options.pendingModelOptionID = nil
         let isDeepSeek = RuntimeFeatureSupport.isDeepSeek(runtimeProvider)
         if isDeepSeek, let session, !session.isLocalDraft {
             options.useHarnessSessionModel(session.harnessModelSelection)
             return
         }
         defer { options.harnessComposerModelSource = isDeepSeek ? .draftDefault : nil }
-        let isCodex = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "codex"
-        if isCodex, CodexAppServerModelOption.visibleOptions(for: "codex", in: allOptions).isEmpty {
-            // 目录缺席时先保留用户意图，避免用内置型号覆盖固定项或裁掉其推理档位。
-            let pin = storedModelOptionID(for: runtimeProvider, in: defaults)
-            // 无会话的新建入口也要限制在 Codex，不能从仅含其他助手的聚合目录中误选。
-            options.runtimeProvider = "codex"
-            options.model = CodexAppServerModelOption.builtInFallback.first { $0.id == pin }?.model
-            options.pendingCodexModelOptionID = options.model == nil ? pin : nil
-            options.modelProvider = nil
-            options.reasoningEffort = storedReasoningEffort(for: runtimeProvider, in: defaults) ?? .medium
+        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        let selection = resolvedSelection(for: runtime, allOptions: allOptions, defaults: defaults)
+        let pin = storedModelOptionID(for: runtime, in: defaults)
+        let unresolvedPin = selection?.isPinned == true ? nil : pin
+        if !hasResolvedCatalog(for: runtime, in: allOptions) || (isDeepSeek && unresolvedPin != nil) {
+            // 草稿先保留意图和档位。离线目录只用于明确选择，不能把兜底型号固化到草稿。
+            let pinned = selection?.isPinned == true ? selection?.option : nil
+            options.runtimeProvider = runtime
+            options.model = pinned?.model
+            options.modelProvider = pinned?.provider
+            options.pendingModelOptionID = unresolvedPin
+            options.reasoningEffort = storedReasoningEffort(for: runtime, in: defaults) ?? selection?.effort
             options.serviceTier = nil
             return
         }
-        guard let selection = resolvedSelection(
-            for: runtimeProvider,
-            allOptions: allOptions,
-            defaults: defaults
-        ) else {
-            options.runtimeProvider = DefaultModelRuntime(rawValue: runtimeProvider)?.payloadRuntimeProvider
-            options.model = nil
-            options.modelProvider = nil
-            options.reasoningEffort = nil
-            options.serviceTier = nil
-            return
-        }
-
+        guard let selection else { return }
         ModelReasoningGridCatalog.applySelection(
             option: selection.option,
             effort: selection.effort,
-            preservesServerDefault: isCodex && !selection.isPinned,
-            fallbackRuntimeProvider: DefaultModelRuntime(rawValue: runtimeProvider)?.payloadRuntimeProvider,
+            preservesServerDefault: !selection.isPinned,
+            fallbackRuntimeProvider: selection.isPinned ? DefaultModelRuntime(rawValue: runtime)?.payloadRuntimeProvider : runtime,
             to: &options
         )
         options.serviceTier = nil

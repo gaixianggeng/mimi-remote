@@ -319,7 +319,7 @@ extension ConversationDataFlowTests {
             XCTAssertEqual(submitted.model, expected.model)
             XCTAssertEqual(submitted.modelProvider, expected.provider)
             XCTAssertEqual(submitted.reasoningEffort, expected == current ? .high : .medium)
-            XCTAssertNil(submitted.pendingCodexModelOptionID)
+            XCTAssertNil(submitted.pendingModelOptionID)
             let request = try CodexAppServerRequestBuilder(allowlistedProjects: [project]).turnStart(
                 threadID: created.id, projectID: project.id, payload: .init(prompt: "检查首条消息的模型", options: submitted)
             )
@@ -344,12 +344,12 @@ extension ConversationDataFlowTests {
         DefaultModelPreferences.applyDefault(for: "codex", allOptions: [], defaults: defaults, to: &draft)
         XCTAssertNil(draft.model)
         let decoded = try JSONDecoder().decode(CodexAppServerTurnOptions.self, from: JSONEncoder().encode(draft))
-        XCTAssertNil(decoded.pendingCodexModelOptionID)
+        XCTAssertNil(decoded.pendingModelOptionID)
 
         let snapshot = ComposerModelSelectionSnapshot(options: draft)
         var restored = CodexAppServerTurnOptions.default
         snapshot.apply(to: &restored)
-        DefaultModelPreferences.resolvePendingCodexPin(in: &restored, allOptions: [current, pinned])
+        DefaultModelPreferences.resolvePendingModelPin(in: &restored, allOptions: [current, pinned])
         XCTAssertEqual(restored.model, pinned.model)
         XCTAssertEqual(restored.modelProvider, pinned.provider)
         XCTAssertEqual(restored.reasoningEffort, .max)
@@ -359,11 +359,90 @@ extension ConversationDataFlowTests {
                 option: current, effort: .high, preservesServerDefault: follow,
                 fallbackRuntimeProvider: nil, to: &restored
             )
-            DefaultModelPreferences.resolvePendingCodexPin(in: &restored, allOptions: [current, pinned])
+            DefaultModelPreferences.resolvePendingModelPin(in: &restored, allOptions: [current, pinned])
             XCTAssertEqual(restored.model, follow ? nil : current.model)
             XCTAssertEqual(restored.reasoningEffort, .high)
-            XCTAssertNil(restored.pendingCodexModelOptionID)
+            XCTAssertNil(restored.pendingModelOptionID)
         }
+    }
+
+    func testEachAssistantFollowsItsOwnRefreshedCatalogOrKeepsItsPin() async throws {
+        let suite = "AssistantDefaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for runtime in DefaultModelRuntime.allCases {
+            let provider = runtime.rawValue
+            let old = CodexAppServerModelOption(
+                id: "previous", provider: "original", runtimeProvider: provider, supportedReasoningEfforts: ["medium"]
+            )
+            let current = CodexAppServerModelOption(
+                id: runtime == .deepseek ? old.model : "current", provider: "preferred",
+                runtimeProvider: provider, isDefault: true, supportedReasoningEfforts: ["high"], defaultReasoningEffort: "high"
+            )
+            let hidden = CodexAppServerModelOption(id: "hidden", runtimeProvider: provider, isDefault: true, hidden: true)
+            let other = CodexAppServerModelOption(
+                id: "other", runtimeProvider: runtime == .codex ? "claude" : "codex", isDefault: true
+            )
+            let catalog = [other, hidden, old, current]
+            for (initial, pin, expected) in [([old], "", current), ([other], "", current),
+                                             ([other], old.id, old), (catalog, old.id, old)] {
+                defaults.set(pin, forKey: DefaultModelPreferences.modelOptionIDKey(for: provider))
+                var draft = CodexAppServerTurnOptions.default
+                DefaultModelPreferences.applyDefault(for: provider, allOptions: initial, defaults: defaults, to: &draft)
+                if pin.isEmpty {
+                    XCTAssertNil(draft.model)
+                    XCTAssertNil(draft.modelProvider)
+                }
+                if runtime == .deepseek { XCTAssertEqual(draft.harnessComposerModelSource, .draftDefault) }
+                let client = MockSessionStoreClient(projects: [], sessions: [], modelOptions: catalog)
+                let store = SessionStore(
+                    appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                    clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+                )
+                var submission = draft.sanitizedForStandardComposer()
+                XCTAssertFalse(submission.prepareHarnessComposerModelForSubmit())
+                let sent = await store.payloadResolvingRequiredModel(.init(prompt: "first", options: submission))
+                XCTAssertEqual(sent.options.runtimeProvider, provider)
+                XCTAssertEqual(sent.options.model, expected.model)
+                XCTAssertEqual(sent.options.modelProvider, expected.provider)
+                XCTAssertEqual(sent.options.reasoningEffort, expected == current ? .high : .medium)
+                XCTAssertNil(sent.options.pendingModelOptionID)
+                XCTAssertNil(RuntimeFeatureSupport.submissionError(for: sent))
+                XCTAssertEqual(DefaultModelDisplay.resolvedDefaultOption(for: runtime, allOptions: catalog), current)
+                store.clearConnectionData()
+            }
+        }
+    }
+
+    func testMissingAssistantCatalogRespectsRuntimeFallbacksAndClaudePins() async throws {
+        let suite = "ModelDefaultsMissing.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockSessionStoreClient(projects: [], sessions: [], modelOptions: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        for runtime in [DefaultModelRuntime.claude, .agy, .deepseek] {
+            var draft = CodexAppServerTurnOptions.default
+            DefaultModelPreferences.applyDefault(for: runtime.rawValue, allOptions: [], defaults: defaults, to: &draft)
+            XCTAssertNil(draft.model)
+            let submitted = await store.payloadResolvingRequiredModel(.init(prompt: "test", options: draft))
+            XCTAssertEqual(submitted.options.runtimeProvider, runtime.rawValue)
+            XCTAssertEqual(submitted.options.model, runtime == .claude ? "opus" : nil)
+            XCTAssertEqual(submitted.options.reasoningEffort, runtime == .claude ? .high : nil)
+        }
+        let sonnet = CodexAppServerModelOption(id: "sonnet", title: "Claude Sonnet 5", runtimeProvider: "claude")
+        XCTAssertEqual(DefaultModelPreferences.pinnedOption(id: "claude@sonnet@anthropic", in: [sonnet]), sonnet)
+        defaults.set("claude-fable-5", forKey: DefaultModelPreferences.claudeModelOptionIDKey)
+        var pending = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "claude", allOptions: [], defaults: defaults, to: &pending)
+        DefaultModelPreferences.resolvePendingModelPin(in: &pending, allOptions: CodexAppServerModelOption.builtInClaudeFallback)
+        XCTAssertEqual(pending.pendingModelOptionID, "claude-fable-5-1")
+        DefaultModelPreferences.resolvePendingModelPin(in: &pending, allOptions: [
+            sonnet, .init(id: "claude-fable-5-1", provider: "anthropic", runtimeProvider: "claude")
+        ])
+        XCTAssertEqual(pending.model, "claude-fable-5-1")
     }
 
     func testLocalCodexDraftDoesNotAdoptClaudeFromPartialModelCatalog() async throws {
