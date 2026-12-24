@@ -71,17 +71,31 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertEqual(input.value as? String, "Review the changes")
     }
 
-    func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
-        app.launch()
-        let more = app.buttons["desktopQueue.more"]
-        XCTAssertTrue(more.waitForExistence(timeout: 15))
+    private func openForkFromMore(_ more: XCUIElement) {
         let fork = app.buttons["desktopQueue.fork"]
         XCTAssertFalse(fork.exists)
         more.tap()
         XCTAssertTrue(fork.waitForExistence(timeout: 5))
-        XCTAssertTrue(fork.isHittable)
-        fork.tap()
+        // iPad 菜单在展开过程中就会出现在元素树中。等入口可以点按且位置稳定再触发。
+        var previous: CGRect?
+        let ready = NSPredicate { _, _ in
+            guard fork.exists, fork.isHittable else { return false }
+            let frame = fork.frame
+            defer { previous = frame }
+            return !frame.isEmpty && frame == previous
+        }
+        expectation(for: ready, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        fork.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(fork.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
+    }
+
+    func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
+        app.launch()
+        let more = app.buttons["desktopQueue.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        openForkFromMore(more)
         let title = app.textFields["desktopFork.title"]
         XCTAssertEqual(title.value as? String, "mimi · Desktop Queue")
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ChatGPT")).firstMatch.exists)
@@ -102,14 +116,10 @@ final class DesktopQueueUITests: XCTestCase {
         let pending = app.descendants(matching: .any)["desktopQueue.pending"].firstMatch
         XCTAssertTrue(pending.waitForExistence(timeout: 15))
         let more = app.buttons["desktopQueue.more"]
-        let fork = app.buttons["desktopQueue.fork"]
         XCTAssertTrue(pending.label.contains("什么进度"))
         XCTAssertLessThanOrEqual(pending.frame.maxX, more.frame.minX)
-        XCTAssertFalse(fork.exists)
         XCTAssertFalse(app.buttons["queuedTurn.steer"].exists)
-        more.tap()
-        XCTAssertTrue(fork.waitForExistence(timeout: 5))
-        fork.tap()
+        openForkFromMore(more)
         let title = app.textFields["desktopFork.title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "排队消息留在原处")).firstMatch.exists)
@@ -227,16 +237,24 @@ final class DesktopQueueUITests: XCTestCase {
 
     func testLandscapeKeyboardReturnsToBottomWithDraft() throws {
         app.launch()
-        XCUIDevice.shared.orientation = .landscapeLeft
-        expectation(for: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, evaluatedWith: nil)
-        waitForExpectations(timeout: 10)
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         let send = app.buttons["desktopQueue.send"]
         let collapse = app.buttons["desktopQueue.collapse"]
         let expand = app.buttons["desktopQueue.expand"]
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(collapse.waitForExistence(timeout: 15))
+        // 等待应用窗口就绪再旋转。系统忽略首次请求时，从另一方向进入横屏。
+        for orientation in [UIDeviceOrientation.landscapeLeft, .landscapeRight] {
+            XCUIDevice.shared.orientation = orientation
+            let rotated = NSPredicate { _, _ in
+                let frame = self.app.frame
+                return frame.width > frame.height && send.isHittable && collapse.isHittable
+            }
+            let ready = XCTNSPredicateExpectation(predicate: rotated, object: app)
+            if XCTWaiter.wait(for: [ready], timeout: 5) == .completed { break }
+        }
         XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(send.isHittable && collapse.isHittable)
         let bottom = send.frame.maxY
         XCTAssertLessThan(app.frame.maxY - bottom, 72)
         input.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
