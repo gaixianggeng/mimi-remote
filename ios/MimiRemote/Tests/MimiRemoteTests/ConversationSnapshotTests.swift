@@ -7,6 +7,12 @@ import SnapshotTesting
 @MainActor
 final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     private let snapshotMessageDate = Date(timeIntervalSince1970: 1_782_879_660)
+    private static let snapshotDefaultModelOptions = [
+        CodexAppServerModelOption(
+            id: "gpt-6-astra", title: "GPT-6 Astra", isDefault: true,
+            supportedReasoningEfforts: ["medium"], defaultReasoningEffort: "medium"
+        )
+    ]
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -726,6 +732,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let session = SessionStore(appStore: appStore, conversationStore: conversation, logStore: LogStore())
         let id = "mobile-review"
         session.selectedSessionID = id
+        // 固定已知模型，避免缺少目录时显示「跟随默认」干扰对输入栏和草稿布局的验证。
+        session.appServerModelOptions = Self.snapshotDefaultModelOptions
         conversation.appendUser("帮我检查这次改动，还有什么需要注意？", sessionID: id, createdAt: snapshotMessageDate)
         conversation.applyAssistantDelta(
             AgentDelta(
@@ -1197,12 +1205,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         store.selectedSessionID = session.id
         store.sessionControlStateByID[session.id] = .takenOver
         // 固定已知模型，避免没有目录的默认文案影响对输入栏和用量布局的验证。
-        store.appServerModelOptions = [
-            CodexAppServerModelOption(
-                id: "gpt-6-astra", title: "GPT-6 Astra", isDefault: true,
-                supportedReasoningEfforts: ["medium"], defaultReasoningEffort: "medium"
-            )
-        ]
+        store.appServerModelOptions = Self.snapshotDefaultModelOptions
         for (label, collapsed, details) in [("editing", false, false), ("collapsed", true, false), ("details", true, true)] {
             let view = ZStack(alignment: .bottom) {
                 theme.tokens(for: .dark).conversationCanvasBackground
