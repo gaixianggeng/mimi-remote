@@ -46,7 +46,8 @@ enum CodexDesktopTurn: Hashable, Sendable {
     case ended(String)
 
     static func evidence(
-        _ result: CodexAppServerJSONValue?, previous: Self?, now: Date,
+        _ result: CodexAppServerJSONValue?, previous: Self?,
+        confirmedRunningTurnID: String? = nil, now: Date,
         observedProgress: Bool = false
     ) -> Self {
         guard result?["writerHeldElsewhere"]?.boolValue == true,
@@ -57,8 +58,10 @@ enum CodexDesktopTurn: Hashable, Sendable {
             if previous == .ended(id) { return .ended(id) }
             guard status == "inProgress" || status == "interrupted" else { return .unknown }
             // An old incomplete turn alone is inconclusive. A long-running
-            // task can also be confirmed by progress observed across checks.
-            if previous == .running(id) { return .running(id) }
+            // task can also be confirmed by progress observed across checks,
+            // or reconfirmed after foreground return if this connection already
+            // verified the same open turn was running.
+            if previous == .running(id) || confirmedRunningTurnID == id { return .running(id) }
             guard let start = last["startedAt"]?.intValue, start > 0 else { return .unknown }
             let age = now.timeIntervalSince1970 - Double(start)
             guard age >= -30, age <= 300 || observedProgress else { return .unknown }
@@ -74,6 +77,11 @@ extension CodexAppServerSessionRuntime {
     var supportsSessionState: Bool {
         guard runtimeProvider == "codex", let config else { return false }
         return runtimeSupportsMethod("thread/readState/update", in: config)
+    }
+
+    var activeStateConnectionID: UUID? {
+        guard !isRetired, supportsSessionState else { return nil }
+        return connection?.stateID
     }
 
     func receipt(

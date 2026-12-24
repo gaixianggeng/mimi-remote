@@ -90,6 +90,7 @@ extension SessionStore {
             || (incoming.externalSyncState?.transcriptRevision != nil
                 && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
         if existing.codexStateConnection != nil {
+            prepareCodexSyncScope()
             if sessionsByID[incoming.id]?.writerHeldElsewhere == true {
                 if hasExternalSyncSignal || existing.writerHeldElsewhere != true {
                     codexSessionSync.changed.insert(incoming.id)
@@ -97,6 +98,7 @@ extension SessionStore {
             } else {
                 codexSessionSync.lastSuccess[incoming.id] = nil
                 codexSessionSync.unconfirmed[incoming.id] = nil
+                codexSessionSync.confirmedRunning[incoming.id] = nil
                 codexSessionSync.changed.remove(incoming.id)
             }
         }

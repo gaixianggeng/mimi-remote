@@ -1883,6 +1883,7 @@ extension SessionStore {
         if incoming.writerHeldElsewhere == nil, hasActiveWriterConflict(sessionID: incoming.id) {
             incoming.writerHeldElsewhere = true
         }
+        reconcileCodexState(&incoming)
         if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
             incoming.externalSyncState = nil
         } else if incoming.externalSyncState == nil,
@@ -1896,7 +1897,6 @@ extension SessionStore {
                 lastSyncReason: nil
             )
         }
-        reconcileCodexState(&incoming)
         let ownershipPreserved = sessionPreservingSubagentOwnership(incoming)
         let preserved = sessionPreservingLocalCompletedGoal(
             sessionPreservingLocalCompletedStatus(sessionPreservingActiveApproval(ownershipPreserved))

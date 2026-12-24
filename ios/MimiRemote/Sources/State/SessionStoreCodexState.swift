@@ -1,5 +1,10 @@
 import Foundation
 
+struct CodexConfirmedDesktopTurn: Equatable {
+    let connection: UUID
+    let turnID: String
+}
+
 struct CodexSessionSync {
     var scope: HostScope?
     var newestReceipt: [SessionID: UInt64] = [:]
@@ -10,6 +15,9 @@ struct CodexSessionSync {
     var lastCheck: [SessionID: Date] = [:]
     var lastSuccess: [SessionID: Date] = [:]
     var unconfirmed: [SessionID: DesktopTurnSample] = [:]
+    /// 单独保存已在当前连接核实的运行回合身份，过期撤下展示态时不丢失，
+    /// 以便超过 5 分钟的静默长任务在回前台复查后恢复「进行中」。
+    var confirmedRunning: [SessionID: CodexConfirmedDesktopTurn] = [:]
 
     mutating func prune(_ valid: Set<SessionID>) {
         newestReceipt = newestReceipt.filter { valid.contains($0.key) }
@@ -18,6 +26,7 @@ struct CodexSessionSync {
         lastCheck = lastCheck.filter { valid.contains($0.key) }
         unconfirmed = unconfirmed.filter { valid.contains($0.key) }
         lastSuccess = lastSuccess.filter { valid.contains($0.key) }
+        confirmedRunning = confirmedRunning.filter { valid.contains($0.key) }
     }
 }
 
@@ -73,11 +82,13 @@ extension SessionStore {
                 if previous?.writerHeldElsewhere == false { codexSessionSync.changed.insert(id) }
                 codexSessionSync.lastCheck[id] = nil
                 codexSessionSync.lastSuccess[id] = nil
+                codexSessionSync.confirmedRunning[id] = nil
             }
         } else {
             session.desktopTurn = nil
             codexSessionSync.unconfirmed[id] = nil
             codexSessionSync.lastSuccess[id] = nil
+            codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
         reconcileReceipt(&session, connection: connection)
