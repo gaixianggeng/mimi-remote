@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -27,7 +28,7 @@ publisher = _load("publish")
 OWNER = proof.REPO.split("/")[0]
 BRANCH_RE = re.compile(r"codex/(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]*/)*[a-zA-Z0-9_-][a-zA-Z0-9._-]*")
 ACTIVE_STATUSES = frozenset({"queued", "in_progress", "waiting", "pending", "requested"})
-# 与 ci-apple-worker.py 保持一致：候选改动了启动脚本时 worker 会拒绝执行，提前退回托管。
+# 与 ci-apple-worker.py 保持一致：启动脚本改动不能交给 Studio 执行。
 LAUNCH_SCRIPTS = frozenset({
     b"scripts/ci-apple-trial.py",
     b"scripts/ci-apple-go.sh",
@@ -124,7 +125,7 @@ def check_checkout(path, branch, expected):
     if (git(path, "symbolic-ref", "--short", "HEAD", check=False) != branch
             or git(path, "rev-parse", "HEAD") != expected):
         raise RuntimeError(f"{branch} 工作树的分支或提交已变化，请重新核对。")
-    if git(path, "status", "--porcelain", "--untracked-files=all"):
+    if git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError(f"{branch} 工作树有未提交改动，请先处理。")
 
 
@@ -166,6 +167,30 @@ def candidate_tree(main_dir, base, head):
     if not publisher.valid_sha(tree):
         raise RuntimeError("无法核实合并树。")
     return tree
+
+
+def preview_submission(main_dir, base, head):
+    # A normal Studio submission already includes main. A docs-only topic may have diverged.
+    if git(main_dir, "merge-base", base, head) == base:
+        tree = git(main_dir, "rev-parse", f"{head}^{{tree}}")
+        return tree, submission_lanes(main_dir, base, head, tree)[0]
+
+    # Keep merge-tree's objects out of the repository, including when it reports conflicts.
+    objects = git(main_dir, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    previous = os.environ.get("GIT_OBJECT_DIRECTORY")
+    with tempfile.TemporaryDirectory() as tmp:
+        info = Path(tmp) / "info"
+        info.mkdir()
+        (info / "alternates").write_text(objects + "\n")
+        os.environ["GIT_OBJECT_DIRECTORY"] = tmp
+        try:
+            tree = candidate_tree(main_dir, base, head)
+            return tree, submission_lanes(main_dir, base, head, tree)[0]
+        finally:
+            if previous is None:
+                os.environ.pop("GIT_OBJECT_DIRECTORY")
+            else:
+                os.environ["GIT_OBJECT_DIRECTORY"] = previous
 
 
 def merge_main(topic_dir, branch, head, base, tree):
@@ -219,6 +244,17 @@ def scoped_lanes(main_dir, base, head, tree):
     blocked = _blocked_lanes_in(main_dir, base, head, tree)
     eligible = [lane for lane in wanted if lane not in blocked]
     deferred = [lane for lane in wanted if lane in blocked]
+    return eligible, deferred
+
+
+def submission_lanes(main_dir, base, head, tree):
+    eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+    blocked = [lane for lane in deferred if lane != "linux_go"]
+    if blocked:
+        raise RuntimeError(
+            f"Studio 无法验证 {', '.join(blocked)}，已阻止推送。请检查启动脚本和受保护的 CI 改动，"
+            "不能自动改用 GitHub macOS。"
+        )
     return eligible, deferred
 
 
@@ -425,10 +461,12 @@ def main(argv=None):
     parser.add_argument("--branch", help="待提交的 codex/ 分支；默认使用当前分支")
     parser.add_argument("--head", help="同步前已审阅的主题分支完整 SHA，默认取该分支尖端")
     parser.add_argument("--main-dir", type=Path, help="干净的 main 工作树，自动查找并仅允许快进")
-    parser.add_argument("--dry-run", action="store_true", help="仅展示计划，不同步分支、不推送、不执行 Studio")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="仅展示计划，不同步分支、不推送、不执行 Studio")
+    mode.add_argument("--check-ready", action="store_true", help="开 PR 前只读复核远端分支、合并树与 Studio 证明")
     parser.add_argument("--no-rescue", action="store_true", help="发布证明后不自动取消并重跑已在排队的托管 PR Gate")
     parser.add_argument("--rescue-only", action="store_true", help="仅检查并重跑已抢跑托管队列的 PR Gate")
-    parser.add_argument("--fallback-hosted", action="store_true", help="仅在提交前确认 Studio 离线时改走托管")
+    parser.add_argument("--fallback-hosted", action="store_true", help="仅限无需 Mac 的提交，确认 Studio 离线后改用托管 Linux")
     args = parser.parse_args(argv)
 
     cwd = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
@@ -446,6 +484,17 @@ def main(argv=None):
     if topic_dir:
         check_checkout(topic_dir, branch, head)
     main_dir = main_worktree(cwd, args.main_dir)
+    if args.check_ready:
+        base = remote_main()
+        check_checkout(main_dir, "main", base)
+        tree, eligible = preview_submission(main_dir, base, head)
+        if eligible and not (args.fallback_hosted and eligible == ["linux_go"]):
+            missing = missing_lanes(owner_id(), base, head, tree, eligible)
+            if missing:
+                raise RuntimeError(f"缺少 Studio 证明 {', '.join(missing)}，请先重新提交验证。")
+        publisher.check_remote(base, head, branch)
+        print(f"可开 PR：base {base[:12]}，head {head[:12]}，tree {tree[:12]}。")
+        return 0
     base = sync_main(main_dir, args.dry_run or args.rescue_only)
     if base is None:
         if args.rescue_only:
@@ -453,7 +502,7 @@ def main(argv=None):
         return 0
 
     tree = candidate_tree(main_dir, base, head)
-    eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+    eligible, deferred = submission_lanes(main_dir, base, head, tree)
     if args.rescue_only:
         if not eligible or missing_lanes(owner_id(), base, head, tree, eligible):
             raise RuntimeError("缺少完整有效的 Studio 证明，未取消任何任务。")
@@ -472,7 +521,7 @@ def main(argv=None):
             return 0
         head = merge_main(topic_dir, branch, head, base, tree)
         tree = candidate_tree(main_dir, base, head)
-        eligible, deferred = scoped_lanes(main_dir, base, head, tree)
+        eligible, deferred = submission_lanes(main_dir, base, head, tree)
 
     print(f"提交 {head[:12]} -> {branch} (base {base[:12]}, tree {tree[:12]})")
     print("Studio 可承接 lane:", ", ".join(eligible) if eligible else "(无)")
@@ -491,9 +540,9 @@ def main(argv=None):
     uid = owner_id()
     if args.dry_run:
         missing = missing_lanes(uid, base, head, tree, eligible)
-        pr_num = open_pr_number(branch)
-        target = f"PR #{pr_num} 的临时分支" if pr_num else branch
-        print(f"[dry-run] {target}，待验证：{', '.join(missing) or '无'}，确认后推送 {branch}")
+        open_pr_number(branch)
+        plan = f"临时分支验证 {', '.join(missing)}" if missing else "复用现有证明"
+        print(f"[dry-run] {plan}，确认后推送 {branch}")
         return 0
 
     marker = state_dir(cwd) / f"pre-{head}"
@@ -504,21 +553,17 @@ def main(argv=None):
         if missing:
             preflight(topic_dir, branch, head, eligible)
             check_candidate(cwd, main_dir, branch, base, head)
-            if pr_num:
-                pre_branch = temporary_branch(cwd, marker, head)
-            else:
-                push(cwd, head, branch)
-                pre_branch = branch
+            # Even a new topic could be used to open a PR while Studio is still running.
+            pre_branch = temporary_branch(cwd, marker, head)
             try:
                 run_controller(main_dir, host, pre_branch, head, "--publish")
             except subprocess.CalledProcessError as error:
                 if error.returncode in (2, 10):
                     cleanup(cwd, marker, head)
-                    if error.returncode == 10 and args.fallback_hosted:
+                    if error.returncode == 10 and args.fallback_hosted and eligible == ["linux_go"]:
                         check_candidate(cwd, main_dir, branch, base, head)
-                        if pr_num:
-                            push(cwd, head, branch)
-                        print("Studio 已确认离线，本次走托管。")
+                        push(cwd, head, branch)
+                        print("Studio 已确认离线，本次走托管 Linux。")
                         return 0
                 else:
                     print("远端结果未知，保留预验证分支。恢复连接后重新提交。", file=sys.stderr)
@@ -527,8 +572,7 @@ def main(argv=None):
                 raise RuntimeError("Studio 证明不完整，停止更新 PR。")
         cleanup(cwd, marker, head)
         check_candidate(cwd, main_dir, branch, base, head)
-        if pr_num or not missing:
-            push(cwd, head, branch)
+        push(cwd, head, branch)
     print(f"Studio 证明已确认，已推送 {branch}。")
     if not args.no_rescue:
         rescue_hosted_runs(main_dir, branch, base, head, tree, eligible, pr_num)
