@@ -310,8 +310,7 @@ enum WorkspaceSessionGroup: String, CaseIterable {
         }
         if state.isRunning
             || state == .draft
-            || members[session] == .working
-            || (session.writerHeldElsewhere == true && session.isExternallyRunningOnComputer) {
+            || members[session] == .working {
             return .running
         }
         return .recent

@@ -416,6 +416,7 @@ private enum CodexAppServerRequestIDAllocator {
 }
 
 actor CodexAppServerConnection {
+    nonisolated let stateID = UUID()
     private var htmlCatalog: CodexHTMLCatalog?
     private struct ChunkedTurnPage {
         let id: UUID
@@ -690,13 +691,23 @@ actor CodexAppServerConnection {
         guard isInitialized else {
             throw CodexAppServerConnectionError.notInitialized
         }
-        return try await sendRequestEnvelope(
+        let started = DispatchTime.now().uptimeNanoseconds
+        let result = try await sendRequestEnvelope(
             request.request(id: nextRequestID()),
             allowBeforeInitialized: false,
             timeout: timeout,
             localTurnPageID: request.localTurnPageID,
             confirmThreadPermissions: confirmThreadPermissions
         )
+        guard request.method == "thread/list" || request.method == "thread/read",
+              var object = result?.objectValue, object["readStates"] != nil || object["readState"] != nil else {
+            return result
+        }
+        // Stamp locally before crossing back into the runtime actor. An older
+        // list may complete after a readState/changed notification.
+        object["_mimiReadRequest"] = .int(Int64(started))
+        object["_mimiReadConnection"] = .string(stateID.uuidString)
+        return .object(object)
     }
 
     func sendNotification(_ notification: CodexAppServerNotification) async throws {

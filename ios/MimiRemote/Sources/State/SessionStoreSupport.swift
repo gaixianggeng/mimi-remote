@@ -575,6 +575,7 @@ struct SessionHistoryReadState: Codable, Equatable {
     var completionObservedAt: Date?
     var observedRunning = false
     var pendingTurnID: TurnID?
+    var pendingExternalTurn: Bool?
 
     var isUnread: Bool {
         guard let latestCompletion else {
@@ -1889,6 +1890,7 @@ extension SessionStore {
                 incoming.writerHeldElsewhere = true
             }
         }
+        reconcileCodexState(&incoming)
         if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
             incoming.externalSyncState = nil
         } else if incoming.externalSyncState == nil,

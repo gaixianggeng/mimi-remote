@@ -43873,6 +43873,74 @@
         }
       }
     },
+    "ui.computer_status_unknown": {
+      "comment": "Reading and activity status for Codex sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open on computer, activity unconfirmed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑上已打开，运行状态待确认"
+          }
+        }
+      }
+    },
+    "ui.read_mark_not_applied": {
+      "comment": "Reading and activity status for Codex sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not confirm the read mark. Refresh to check it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能确认阅读标记，请刷新后查看。"
+          }
+        }
+      }
+    },
+    "ui.mark_as_read_local": {
+      "comment": "Reading and activity status for Codex sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark as Read on This Device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标为已读（仅本机）"
+          }
+        }
+      }
+    },
+    "ui.mark_as_unread_local": {
+      "comment": "Reading and activity status for Codex sessions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark as Unread on This Device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标为未读（仅本机）"
+          }
+        }
+      }
+    },
     "ui.session_open_on_computer": {
       "comment": "Session list status: another Codex process on the computer holds this session's writer. Says nothing about whether a turn is running.",
       "localizations": {

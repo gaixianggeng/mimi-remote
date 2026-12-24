@@ -597,6 +597,11 @@ func (p *appServerGatewayPolicy) prepareThreadListStageA(
 		return stageA, malformedThreadListPolicyError(frame.ID, metaErr.Error())
 	}
 
+	if ids := binding.pendingThread.readStateIDs; ids != nil {
+		if hasNextCursor || !p.matchesReadStateBatch(rawItems, ids, binding.pendingThread.clientSinkGen) {
+			return stageA, malformedThreadListPolicyError(frame.ID, "thread/list 会话复核结果超出请求范围")
+		}
+	}
 	stageA.responseEnvelope = response
 	stageA.resultFields = resultFields
 	stageA.upstreamListMeta = sanitizedMeta
@@ -1784,6 +1789,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	committed []committedThreadListRow,
 ) ([]byte, error) {
 	p.observeCodexThreadListWriterHolders(committed, stageA.writerHolders)
+	readStates := pageReadStates(p.runtimeID, stageA.resultFields["readStates"], committed)
 	if binding.pendingThread.globalDiscovery {
 		safeItems := make([]map[string]any, 0, len(committed))
 		for _, row := range committed {
@@ -1805,6 +1811,9 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 		safeResult := map[string]any{
 			"data":     safeItems,
 			"listMeta": buildGlobalThreadListMeta(stageA.upstreamListMeta, stageA.hasUpstreamListMeta, stageA.incomplete),
+		}
+		if readStates != nil {
+			safeResult["readStates"] = readStates
 		}
 		if stageA.incomplete || stageA.hasNextCursor {
 			safeResult["nextCursor"] = stageA.preGeneratedToken
@@ -1844,7 +1853,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 
 	resultOut := make(map[string]json.RawMessage, len(stageA.resultFields))
 	for k, v := range stageA.resultFields {
-		if k == "data" || k == "listMeta" {
+		if k == "data" || k == "listMeta" || k == "readStates" {
 			continue
 		}
 		resultOut[k] = v
@@ -1862,6 +1871,9 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 		return nil, err
 	}
 	resultOut["data"] = dataBytes
+	if readStates != nil {
+		resultOut["readStates"] = readStates
+	}
 	if stageA.hasUpstreamListMeta {
 		metaBytes, err := json.Marshal(stageA.upstreamListMeta)
 		if err != nil {

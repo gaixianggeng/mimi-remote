@@ -110,7 +110,9 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		p.setMimiTaskToolsEnabled(requestedMimiTaskTools)
 	}
 	logGatewayForwardedClientTurnSummary(method, rewritten)
-	p.observeCodexClientThreadWatch(method, params)
+	if params["mimiStatusProbe"] != true {
+		p.observeCodexClientThreadWatch(method, params)
+	}
 	return rewritten, nil
 }
 
@@ -143,7 +145,14 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		return fmt.Errorf("mimiAppServerOnly 仅允许 Codex thread/list 或 thread/read 使用 true")
 	}
 
+	if _, present := params["mimiStatusProbe"]; present {
+		if method != "thread/turns/list" || !p.validDesktopProbe(params, clientSinkGen) {
+			return fmt.Errorf("无效的会话状态查询")
+		}
+	}
 	switch method {
+	case "thread/readState/update":
+		return p.validateReadStateEdit(params, clientSinkGen)
 	case "thread/list", "thread/start":
 		if method == "thread/start" {
 			proposal, err := gatewayMimiTaskProposalParam(p.runtimeID, method, params)
@@ -166,6 +175,13 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if method == "thread/list" {
+			var readStateIDs map[string]struct{}
+			if _, present := params["includedThreadIds"]; present {
+				readStateIDs = p.readStateBatchIDs(params, clientSinkGen)
+				if readStateIDs == nil {
+					return fmt.Errorf("thread/list.includedThreadIds 只允许复核当前连接已授权的会话")
+				}
+			}
 			agySearch := agyThreadListUsesSearchTransaction(p.runtimeID, params)
 			explicitAgySearch := agySearch && params["cwd"] != nil
 			if err := validateGatewayThreadListParams(params); err != nil {
@@ -235,6 +251,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 					appServerOnly:    appServerOnly,
+					readStateIDs:     readStateIDs,
 					method:           method,
 					cwd:              cwd,
 					scopeID:          scope.id,
@@ -388,6 +405,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				method: method, threadID: threadID,
 				scopeID: thread.scopeID, clientSinkGen: clientSinkGen,
 				historyPageChunks: params["mimiHistoryChunks"] == true,
+				statusProbe:       params["mimiStatusProbe"] == true,
 			}); err != nil {
 				return err
 			}
@@ -936,6 +954,8 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayThreadListParams(runtimeID, params)
 	case "thread/search":
 		sanitized = sanitizedGatewayThreadSearchParams(params)
+	case "thread/readState/update":
+		sanitized = copyGatewayParams(params, "threadId", "expectedRevision", "operation")
 	case "thread/read":
 		sanitized = map[string]any{"threadId": params["threadId"], "includeTurns": false}
 	case "thread/turns/list":
@@ -1160,6 +1180,9 @@ func sanitizedGatewayThreadTurnsListParams(runtimeID string, params map[string]a
 func sanitizedGatewayThreadListParams(runtimeID string, params map[string]any) map[string]any {
 	keys := []string{"cwd", "limit", "cursor", "sortKey", "sortDirection", "sourceKinds", "archived", "useStateDbOnly"}
 	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	if spec.ID == appServerRuntimeCodexID && params["mimiAppServerOnly"] == true {
+		keys = append(keys, "includedThreadIds")
+	}
 	search := agyGlobalThreadListSearchTerm(runtimeID, params) != ""
 	if spec.ThreadListSearch && !search {
 		keys = append(keys, "searchTerm")

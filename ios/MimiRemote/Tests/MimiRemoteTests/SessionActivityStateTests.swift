@@ -30,11 +30,17 @@ final class SessionActivityStateTests: XCTestCase {
         XCTAssertFalse(held.isRunning)
         XCTAssertTrue(held.isHeldOnComputer, "空闲持有仍是只读，但不是进行中")
 
+        let status = held.displayStatus(foregroundActivity: nil)
+        XCTAssertEqual(status.systemImage, "desktopcomputer")
+        XCTAssertTrue(status.staysVisibleInList)
+        XCTAssertFalse(status.showsSpinner)
+
         // 没有 canAcceptDirectInput=false 的 owner 摘要不算持有（旧协议 / 残留字段）。
         held.canAcceptDirectInput = true
         held.claudeOwner = busyOwner
         XCTAssertEqual(held.activityState, .idle)
         XCTAssertFalse(held.isRunningOnComputer)
+        XCTAssertFalse(held.displayStatus(foregroundActivity: nil).staysVisibleInList)
     }
 
     func testActivityStatePriorityMatchesTheDisplayStatusPriority() {

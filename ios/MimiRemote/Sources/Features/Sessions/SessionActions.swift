@@ -101,7 +101,10 @@ struct SessionRowActionState: Equatable {
     }
 
     var readTitle: String {
-        isUnread ? L10n.text("ui.mark_as_read") : L10n.text("ui.mark_as_unread")
+        if session.codexReceipt == nil, SessionRuntimePresentation.listPresentation(for: session)?.kind == .codex {
+            return isUnread ? L10n.text("ui.mark_as_read_local") : L10n.text("ui.mark_as_unread_local")
+        }
+        return isUnread ? L10n.text("ui.mark_as_read") : L10n.text("ui.mark_as_unread")
     }
 
     var readSystemImage: String {
@@ -295,7 +298,9 @@ private struct SessionRowActionController {
     func toggleReadState() {
         guard canChangeReadState else { return }
 
-        if isUnread {
+        if let seen = session.codexReceipt {
+            Task { await sessionStore.submitReceipt(session, read: seen.unread, visibleTurn: nil) }
+        } else if isUnread {
             sessionStore.markHistorySessionRead(session.id)
         } else {
             sessionStore.markHistorySessionUnread(session.id)

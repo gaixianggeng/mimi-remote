@@ -2110,15 +2110,21 @@ extension SessionStore {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
-            if session.isRunning {
+            if session.desktopTurn == .unknown { continue }
+            if session.blocksHistoryRead {
                 state.observedRunning = true
                 // 新一轮运行开始后，上一轮“刚完成”立即失效；终态快照不完整时也不能让旧时间重新泄漏。
                 state.completionObservedAt = nil
-                if let activeTurnID = normalizedCompletionTurnID(session.activeTurnID) {
+                state.pendingExternalTurn = nil
+                if case let .running(turnID) = session.desktopTurn {
+                    state.pendingExternalTurn = true
+                    state.pendingTurnID = turnID
+                } else if let activeTurnID = normalizedCompletionTurnID(session.activeTurnID) {
                     state.pendingTurnID = activeTurnID
                 }
             } else {
                 let completedAfterObservedRunning = state.observedRunning
+                    && (state.pendingExternalTurn != true || session.confirmedBoundary(for: state.pendingTurnID))
                 let version = SessionCompletionVersion(
                     session: session,
                     completedTurnID: completedAfterObservedRunning ? state.pendingTurnID : nil
@@ -2146,7 +2152,7 @@ extension SessionStore {
                         if wasManuallyUnread {
                             state.manualUnreadCompletion = merged
                             state.readCompletion = nil
-                        } else if selectedSessionID == session.id || wasRead {
+                        } else if (session.codexStateConnection == nil && selectedSessionID == session.id) || wasRead {
                             state.readCompletion = merged
                         }
                         if completedAfterObservedRunning {
@@ -2162,7 +2168,7 @@ extension SessionStore {
                         state.completionObservedAt = completedAfterObservedRunning
                             ? snapshotCompletionObservedAt
                             : nil
-                        if selectedSessionID == session.id {
+                        if session.codexStateConnection == nil && selectedSessionID == session.id {
                             state.readCompletion = version
                         }
                     }
@@ -2173,12 +2179,13 @@ extension SessionStore {
                     state.completionObservedAt = completedAfterObservedRunning
                         ? snapshotCompletionObservedAt
                         : nil
-                    if !completedAfterObservedRunning || selectedSessionID == session.id {
+                    if !completedAfterObservedRunning || (session.codexStateConnection == nil && selectedSessionID == session.id) {
                         state.readCompletion = version
                     }
                 }
                 state.observedRunning = false
                 state.pendingTurnID = nil
+                state.pendingExternalTurn = nil
             }
 
             if state != previousState {
@@ -2198,21 +2205,20 @@ extension SessionStore {
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
-        !session.isRunning
-            && !session.isLocalDraft
-            && unreadHistorySessionIDs.contains(session.id)
+        !session.blocksHistoryRead && unreadHistorySessionIDs.contains(session.id)
     }
 
     func canChangeHistoryReadState(_ session: AgentSession) -> Bool {
-        !session.isRunning
-            && !session.isLocalDraft
-            && historyReadStateBySessionID[session.id]?.latestCompletion != nil
+        guard !session.blocksHistoryRead else { return false }
+        if let receipt = session.codexReceipt {
+            return receipt.connectionID == session.codexStateConnection && session.allowsDirectInput
+        }
+        return historyReadStateBySessionID[session.id]?.latestCompletion != nil
     }
 
     func markHistorySessionRead(_ sessionID: SessionID) {
         guard let session = sessionsByID[sessionID],
-              !session.isRunning,
-              !session.isLocalDraft else {
+              !session.blocksHistoryRead, session.codexReceipt == nil else {
             return
         }
         synchronizeHistoryReadStates()
@@ -2235,8 +2241,7 @@ extension SessionStore {
     /// 因此后续刷新、重启和同一完成版本的重复快照都会保持未读语义。
     func markHistorySessionUnread(_ sessionID: SessionID) {
         guard let session = sessionsByID[sessionID],
-              !session.isRunning,
-              !session.isLocalDraft else {
+              !session.blocksHistoryRead, session.codexReceipt == nil else {
             return
         }
         synchronizeHistoryReadStates()
@@ -2246,6 +2251,9 @@ extension SessionStore {
             return
         }
         state.readCompletion = nil
+        if session.codexStateConnection != nil, selectedSessionID == sessionID {
+            codexSessionSync.manualUnread[sessionID] = currentSelectionLease()
+        }
         state.manualUnreadCompletion = state.latestCompletion
         historyReadStateBySessionID[sessionID] = state
         sessionHistoryReadStateStore.save(
@@ -2259,10 +2267,10 @@ extension SessionStore {
         // 用归并完成后的同一份水位生成两种标记，重复 ID 也以最终状态为准。
         var unread = Set<SessionID>()
         var completed: [SessionID: Date] = [:]
-        for session in sessions where !session.isRunning && !session.isLocalDraft {
-            guard let state = states[session.id] else { continue }
-            if state.isUnread { unread.insert(session.id) }
-            if let date = state.completionObservedAt { completed[session.id] = date }
+        for session in sessions where !session.blocksHistoryRead {
+            let state = states[session.id]
+            if session.codexReceipt?.unread ?? state?.isUnread ?? false { unread.insert(session.id) }
+            if let date = state?.completionObservedAt { completed[session.id] = date }
         }
         setUnreadHistorySessionIDs(unread)
         setHistoryCompletionObservedAtBySessionID(completed)

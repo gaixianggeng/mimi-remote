@@ -117,6 +117,10 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// Codex 会话的 writer 被电脑上另一个 Codex 进程占着（通常是普通 Desktop “This Mac”）。只说明
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
+    // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
+    var codexStateConnection: UUID?
+    var codexReceipt: CodexReadReceipt?
+    var desktopTurn: CodexDesktopTurn?
     /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
     var externalSyncState: ExternalSessionSyncState? = nil
     /// Claude 桌面版"主会话派生会话"的父会话线程 ID，只用于列表分组展示。
@@ -610,6 +614,11 @@ extension AgentSession {
             return foregroundActivity.displayStatus
         }
         switch state {
+        case .running(.external):
+            return AgentSessionDisplayStatus(
+                title: L10n.text("ui.running_on_computer"), systemImage: "desktopcomputer",
+                tone: .active, showsSpinner: true, staysVisibleInList: true
+            )
         case .running(.computer):
             // 电脑上的 Claude Code / 桌面端在跑：是进行中，但不由这里驱动，文字点明在哪跑。
             return AgentSessionDisplayStatus(title: L10n.text("ui.running_on_computer"), systemImage: "desktopcomputer", tone: .active, showsSpinner: true)
@@ -625,7 +634,7 @@ extension AgentSession {
 
         // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。
         // 服务端确认 rollout 正在写入（busy）或等待确认（waiting）时分层展示；静态占锁仍只说“已在电脑打开”，绝不假转圈。
-        if writerHeldElsewhere == true {
+        if isExternallyHeldOnComputer {
             if let reason = externalWaitingReason {
                 return AgentSessionDisplayStatus(
                     title: reason.title,
@@ -645,7 +654,7 @@ extension AgentSession {
                 )
             }
             return AgentSessionDisplayStatus(
-                title: L10n.text("ui.session_open_on_computer"),
+                title: L10n.text(desktopTurn == .unknown ? "ui.computer_status_unknown" : "ui.session_open_on_computer"),
                 systemImage: "desktopcomputer",
                 tone: .neutral,
                 showsSpinner: false,

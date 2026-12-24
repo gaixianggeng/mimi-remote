@@ -515,12 +515,15 @@ extension CodexAppServerSessionRuntime {
         var rawEvidenceByID: [SessionID: RawSortEvidence] = [:]
         rawEvidenceByID.reserveCapacity(rawItems.count)
         for itemObject in rawItems {
-            guard let session = try? agentSession(
+            guard var session = try? agentSession(
                 from: itemObject,
                 projects: projects,
                 fallbackProject: fallbackProject
             ) else {
                 continue
+            }
+            if let value = receipt(object["readStates"]?[session.id], result: result) {
+                session.codexReceipt = value
             }
             sessions.append(session)
             rawEvidenceByID[session.id] = RawSortEvidence.fromWireThread(
@@ -696,7 +699,14 @@ extension CodexAppServerSessionRuntime {
     }
 
     func threadObject(from result: CodexAppServerJSONValue?) -> [String: CodexAppServerJSONValue]? {
-        result?["thread"]?.objectValue
+        guard var thread = result?["thread"]?.objectValue else { return nil }
+        thread.removeValue(forKey: "_mimiReadObservation")
+        if let value = receipt(result?["readState"], result: result) {
+            thread["_mimiReadObservation"] = .object([
+                "value": result?["readState"] ?? .null, "stamp": .int(Int64(value.observed))
+            ])
+        }
+        return thread
     }
 
     func threadGoal(from result: CodexAppServerJSONValue?) -> ThreadGoal? {
@@ -829,6 +839,18 @@ extension CodexAppServerSessionRuntime {
                 ?? false,
             context: context
         )
+        if supportsSessionState, let connection {
+            session.codexStateConnection = connection.stateID
+            if let observation = thread["_mimiReadObservation"],
+               let stamp = observation["stamp"]?.intValue, stamp > 0 {
+                session.codexReceipt = CodexReadReceipt(
+                    observation["value"], connectionID: connection.stateID, observed: UInt64(stamp)
+                )
+            }
+            if session.writerHeldElsewhere == true {
+                session.desktopTurn = .unknown
+            }
+        }
         // Cached identity is useful for display, never as evidence on a new connection.
         if let parent = threadOwnership(from: thread, cached: nil).parentThreadID {
             recordSubagentOwner(child: id, parent: parent)

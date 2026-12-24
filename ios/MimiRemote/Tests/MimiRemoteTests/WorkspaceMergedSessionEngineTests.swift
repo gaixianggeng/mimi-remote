@@ -1311,7 +1311,7 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
     }
 
     @MainActor
-    func testCoordinatorAllAssistantsMatchesSingleAgyListAndOriginBadge() async throws {
+    func testCoordinatorKeepsAgyInBothListsAndOnlyLabelsTheMixedList() async throws {
         let project = AgentProject(id: "ws-1602-joined", name: "demo", path: "/Users/dev/demo")
         let cachedAgy = makeSession(
             id: "agy-cached",
@@ -1405,8 +1405,9 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
             leadingSlot: .geometricGlyph,
             showsRuntimeBadge: false
         )
-        XCTAssertEqual(allBadge, "Other")
-        XCTAssertEqual(singleBadge, "Other", "Origin badge must match between all-assistants and single-assistant lists")
+        XCTAssertEqual(allBadge, "Agy")
+        XCTAssertNil(singleBadge)
+        XCTAssertEqual(singleAgy.visibleSessions.first { $0.id == "agy-cached" }?.sessionOrigin, "other")
     }
 
     @MainActor
