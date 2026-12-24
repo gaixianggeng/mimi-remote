@@ -3636,7 +3636,7 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertEqual(restored.serviceTier, "priority")
     }
 
-    func testDefaultModelPreferencesUseGPT6MediumWithoutSavedSelection() throws {
+    func testCodexFollowsDefaultWithoutPinningOfflineModel() throws {
         let suiteName = "DefaultModelPreferencesInitialTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -3649,7 +3649,8 @@ final class ConversationDataFlowTests: XCTestCase {
             to: &options
         )
 
-        XCTAssertEqual(options.model, "gpt-6-astra")
+        XCTAssertNil(options.model)
+        XCTAssertNil(options.modelProvider)
         XCTAssertEqual(options.reasoningEffort, .medium)
         XCTAssertEqual(CodexAppServerModelOption.builtInFallback.filter(\.isDefault).map(\.model), ["gpt-6-astra"])
         XCTAssertEqual(CodexAppServerModelOption.builtInFallback.first?.defaultReasoningEffort, "medium")
@@ -3748,7 +3749,7 @@ final class ConversationDataFlowTests: XCTestCase {
             defaults: defaults,
             to: &turnOptions
         )
-        XCTAssertEqual(turnOptions.model, "gpt-6-luna")
+        XCTAssertNil(turnOptions.model, "失效的固定项应回到动态跟随，不把临时默认型号固定到草稿")
         XCTAssertEqual(turnOptions.reasoningEffort, .medium)
     }
 

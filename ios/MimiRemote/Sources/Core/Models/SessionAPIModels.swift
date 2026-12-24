@@ -848,6 +848,8 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     var modelSelectionPolicy: ModelSelectionPolicy
     // 只用于输入框，提交时转换成已有的 model/provider 字段，不写入队列格式。
     var harnessComposerModelSource: HarnessComposerModelSource? = nil
+    // 目录尚未加载时暂存固定选项的复合 ID；只在本机解析，不作为模型名编码。
+    var pendingModelOptionID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case runtimeProvider = "runtime_provider"
@@ -1203,8 +1205,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
             "reasoning_effort": reasoningEffort.map { .string($0.rawValue) } ?? .null,
             "developer_instructions": .null
         ]
-        // 默认模型交给 app-server 根据账号 rollout 选择；只有用户显式选模型时才透传，避免
-        // 硬编码模型在没有 rollout 权限的账号上触发 “no rollout found”。
+        // 与 turn/start 顶层保持一致，使用发送前从当前目录解析出的型号。
         if let model = model.flatMap(nonEmptyString) {
             settings["model"] = .string(model)
         }
@@ -1539,6 +1540,28 @@ struct CodexAppServerModelOption: Codable, Hashable, Identifiable {
             return title
         }
         return "\(title) · \(provider)"
+    }
+
+    // Claude CLI 发现失败时也会返回无版本别名。保留有真实标题的自定义 default。
+    var isUnresolvedClaudeAlias: Bool {
+        guard CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "claude" else { return false }
+        let label = title.lowercased()
+        if model == "default", label == "default" { return true }
+        return Self.builtInClaudeFallback.contains {
+            $0.model == model && (label == $0.title.lowercased() || label == $0.model)
+        }
+    }
+
+    /// 保留 model/list 的推荐顺序。调用方先限定当前助手，隐藏型号不参与自动选择。
+    static func catalogDefault(in options: [Self]) -> Self? {
+        options.first { !$0.hidden && $0.isDefault } ?? options.first { !$0.hidden }
+    }
+
+    static func visibleOptions(for runtimeProvider: String?, in options: [Self]) -> [Self] {
+        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return options.filter {
+            !$0.hidden && CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeProvider) == runtime
+        }
     }
 
     static let builtInFallback: [CodexAppServerModelOption] = [

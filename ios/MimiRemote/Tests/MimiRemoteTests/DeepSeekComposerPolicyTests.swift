@@ -217,6 +217,25 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         }
     }
 
+    func testMissingPinnedProviderCannotSwitchToSameNamedDefaultOnFirstTurn() async throws {
+        let suite = "MissingProvider.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let other = CodexAppServerModelOption(id: "shared", provider: "a", runtimeProvider: "deepseek", isDefault: true)
+        let pin = CodexAppServerModelOption(id: "shared", provider: "b", runtimeProvider: "deepseek")
+        defaults.set(pin.id, forKey: DefaultModelPreferences.deepSeekModelOptionIDKey)
+        for initial in [[], [other], [other, pin]] {
+            var draft = CodexAppServerTurnOptions.default
+            DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: initial, defaults: defaults, to: &draft)
+            let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: [], modelOptions: [other]))
+            let resolved = await store.payloadResolvingRequiredModel(.init(prompt: "first", options: draft))
+            XCTAssertNil(resolved.options.model)
+            XCTAssertNotEqual(resolved.options.modelProvider, other.provider)
+            XCTAssertEqual(RuntimeFeatureSupport.submissionError(for: resolved), L10n.text("ui.deepseek_models_unavailable"))
+            XCTAssertEqual(defaults.string(forKey: DefaultModelPreferences.deepSeekModelOptionIDKey), pin.id)
+        }
+    }
+
     func testAvailabilityUsesChannelEvenWhenCatalogIsEmpty() async {
         // 该替身的 channel 字典是**整体替换**默认值，不是合并；要断言 codex 仍可用必须显式列出。
         let store = makeStore(client: MockSessionStoreClient(
