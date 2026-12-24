@@ -625,6 +625,8 @@ final class SessionStore: ObservableObject {
     var isWorkspaceHorizontalScrollActive = false
     /// 每个手机详情页独立登记，旧页退出不能提前结束新页的滚动。与工作区横滑共用延迟队列。
     var scrollingConversationOwners: Set<UUID> = []
+    /// 紧凑「全部」与各项目页可能同时存活。拖动起停无需通知整棵视图树。
+    var scrollingSessionListOwners: Set<UUID> = []
     /// 滚动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
     var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
@@ -632,6 +634,11 @@ final class SessionStore: ObservableObject {
     var sessionSearchGeneration = 0
     var sessionSearchLoadingCursor: String?
     var remoteSessionSearchSnippetByID: [SessionID: String] = [:]
+    var historyGapBoundaries: [SessionID: [HistoryGap]] = [:]
+    var historyFirstPageMarkers: [SessionID: HistoryWindowMarkers] = [:]
+    var economyHistorySessions: Set<SessionID> = []
+    @Published var historyItemFailures: [SessionID: [TurnID: HistoryItemFailure]] = [:]
+    @Published var earlierHistoryFailures: Set<SessionID> = []
     var historyPreviousCursorBySessionID: [SessionID: String] = [:]
     var historyHasMoreBeforeBySessionID: [SessionID: Bool] = [:]
     var historySeenPreviousCursorsBySessionID: [SessionID: Set<String>] = [:]

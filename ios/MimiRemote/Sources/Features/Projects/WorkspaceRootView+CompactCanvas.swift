@@ -170,6 +170,7 @@ extension WorkspaceRootView {
 
     func projectPagerScrollView(tokens: ThemeTokens) -> some View {
         let pageCount = totalPagerPageCount
+        let activeProjectID = includesCompactAllPage && isProjectLayerActive ? effectiveSelectedWorkspaceID : nil
         let pagerPositionBinding: Binding<String?> = includesCompactAllPage
             ? $compactPagerPositionID
             : $selectedWorkspaceID
@@ -203,6 +204,10 @@ extension WorkspaceRootView {
                         .environment(
                             \.workspaceSessionRowsCovered,
                             externalWorkspaceRowsCovered
+                        )
+                        .environment(
+                            \.workspaceSessionPageSelected,
+                            !includesCompactAllPage || activeProjectID == project.id
                         )
                         .refreshable {
                             await refreshWorkspaceContent(projectID: project.id)

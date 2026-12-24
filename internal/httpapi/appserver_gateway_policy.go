@@ -386,6 +386,8 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 				method: method, threadID: threadID,
+				scopeID: thread.scopeID, clientSinkGen: clientSinkGen,
+				historyPageChunks: params["mimiHistoryChunks"] == true,
 			}); err != nil {
 				return err
 			}
@@ -409,6 +411,8 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			turnID, _ := params["turnId"].(string)
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 				method: method, threadID: threadID, itemsTurnID: turnID,
+				scopeID: thread.scopeID, clientSinkGen: clientSinkGen,
+				historyPageChunks: params["mimiHistoryChunks"] == true,
 			}); err != nil {
 				return err
 			}
