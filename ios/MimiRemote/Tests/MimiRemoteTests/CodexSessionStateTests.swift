@@ -216,6 +216,36 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertEqual(store.sessionsByID[first.id]?.desktopTurn, .ended("t"))
     }
 
+    func testMissingWriterObservationDoesNotEndOrRenewRunningTurn() throws {
+        store.upsert(session(nil, held: true))
+        store.updateSession("s") { $0.desktopTurn = .running("t") }
+        store.codexSessionSync.lastSuccess["s"] = now
+        let probe = try XCTUnwrap(store.desktopProbes(now: now).first)
+        var page = session(nil)
+        page.writerHeldElsewhere = nil
+        store.upsert(page)
+        store.applyDesktopProbe(probe, result: .object(["data": .array([])]))
+        XCTAssertEqual(store.sessionsByID["s"]?.desktopTurn, .running("t"))
+        XCTAssertEqual(store.codexSessionSync.lastSuccess["s"], now)
+        store.expireDesktopEvidence(now: now.addingTimeInterval(11))
+        XCTAssertEqual(store.sessionsByID["s"]?.desktopTurn, .unknown)
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
+    }
+
+    func testExplicitWriterReleaseClearsComputerIconImmediately() throws {
+        store.upsert(session(nil, held: true))
+        store.updateSession("s") { $0.desktopTurn = .running("t") }
+        store.codexSessionSync.lastSuccess["s"] = now
+        let probe = try XCTUnwrap(store.desktopProbes(now: now).first)
+        store.applyDesktopProbe(probe, result: .object(["writerHeldElsewhere": .bool(false)]))
+        let released = try XCTUnwrap(store.sessionsByID["s"])
+        XCTAssertEqual(released.writerHeldElsewhere, false)
+        XCTAssertNil(released.desktopTurn)
+        XCTAssertFalse(released.displayStatus(foregroundActivity: nil).staysVisibleInList)
+        XCTAssertNil(store.codexSessionSync.lastSuccess["s"])
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
+    }
+
     func testFastRefreshUpdatesReadStateWithoutReplacingScannedContent() {
         var existing = session(receipt("first", 1))
         existing.title = "完整标题"

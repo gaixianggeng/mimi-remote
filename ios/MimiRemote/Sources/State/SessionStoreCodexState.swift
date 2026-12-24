@@ -56,6 +56,12 @@ extension SessionStore {
             session.codexStateConnection = previous?.codexStateConnection
         }
         guard let connection = session.codexStateConnection else { return }
+        if session.writerHeldElsewhere == nil, previous?.codexStateConnection == connection,
+           previous?.writerHeldElsewhere == true, codexSessionSync.lastSuccess[id] != nil {
+            // A list refresh can lack a verdict for the same reason as a probe.
+            // Do not drop a running row between two successful checks.
+            session.writerHeldElsewhere = true
+        }
         if session.writerHeldElsewhere == true {
             if previous?.codexStateConnection == connection, previous?.writerHeldElsewhere == true {
                 session.desktopTurn = previous?.desktopTurn ?? .unknown

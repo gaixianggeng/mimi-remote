@@ -132,6 +132,19 @@ extension SessionStore {
               current.codexStateConnection == probe.connection, !current.isRunning,
               current.desktopTurn == probe.previous,
               current.externalSyncState?.transcriptRevision == probe.revision, let result else { return }
+        // A missing lock verdict (e.g. lsof timed out) is a failed check. Keep
+        // the last observation only until its existing expiry, without renewing it.
+        guard let held = result["writerHeldElsewhere"]?.boolValue else { return }
+        guard held else {
+            codexSessionSync.lastSuccess[probe.id] = nil
+            codexSessionSync.changed.remove(probe.id)
+            updateSession(probe.id) {
+                $0.writerHeldElsewhere = false
+                $0.desktopTurn = nil
+                $0.externalSyncState = nil
+            }
+            return
+        }
         let now = sessionListNow()
         let next = CodexDesktopTurn.evidence(result, previous: probe.previous, now: now)
         if case .running = next {
