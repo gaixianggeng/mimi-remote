@@ -1473,7 +1473,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(messages.first { $0.itemID == "reasoning_processed" }?.activityPayload?.subtitle, "准备生成最终笑话")
         let historyCommand = try XCTUnwrap(messages.first { $0.itemID == "cmd_processed" })
         XCTAssertEqual(historyCommand.activityPayload?.category, .runCommand)
-        XCTAssertEqual(historyCommand.activityPayload?.displayTitle, "运行 echo joke")
+        XCTAssertEqual(historyCommand.activityPayload?.displayTitle, L10n.format("ui.run_value", "echo joke"))
 
         var projector = CodexAppServerEventProjector()
         let liveCommand = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thr_processed","turnId":"turn_processed","item":{"type":"commandExecution","id":"cmd_processed","command":"echo joke","cwd":"/tmp/processed","processId":null,"source":"exec","status":"completed","commandActions":[],"aggregatedOutput":"ok","exitCode":0,"durationMs":1000}}}"#)

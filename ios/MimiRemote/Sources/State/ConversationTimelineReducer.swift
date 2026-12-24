@@ -16,6 +16,12 @@ struct ConversationTimelineReducer {
         case incrementalFragments
     }
 
+    /// 游标明确给出了整页的相邻窗口。相同或估算的时间戳不能替代这个顺序。
+    struct PageAnchors {
+        let olderTurns: Set<TurnID>
+        let newerTurns: Set<TurnID>
+    }
+
     struct RebaseResult {
         let messages: [ConversationMessage]
         let stableIDAliases: [MessageID: UUID]
@@ -34,7 +40,8 @@ struct ConversationTimelineReducer {
         current rawCurrent: [ConversationMessage],
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
         snapshotOrdering: SnapshotOrdering = .authoritative,
-        resumesStreamingItems: Bool = false
+        resumesStreamingItems: Bool = false,
+        pageAnchors: PageAnchors? = nil
     ) -> RebaseResult {
         let snapshot = deduplicatedSnapshot(rawSnapshot)
         let current = reconcilingLocalUserEchoes(rawCurrent, with: snapshot)
@@ -270,6 +277,23 @@ struct ConversationTimelineReducer {
             if snapshotOrdering == .authoritative
                 || nodes[pair.0].message.turnID == nodes[pair.1].message.turnID {
                 addEdge(pair.0, pair.1)
+            }
+        }
+
+        if let pageAnchors, let first = snapshotNodeIndices.first, let last = snapshotNodeIndices.last {
+            // 重叠页已有共享节点。排他游标返回的独立页则接到旧窗口末尾和新窗口开头。
+            let turns = Set(snapshot.compactMap(\.turnID))
+            if turns.isDisjoint(with: pageAnchors.olderTurns),
+               let left = keptCurrentNodeIndices.last(where: { index in
+                   nodes[index].message.turnID.map(pageAnchors.olderTurns.contains) == true
+               }) {
+                addEdge(left, first)
+            }
+            if turns.isDisjoint(with: pageAnchors.newerTurns),
+               let right = keptCurrentNodeIndices.first(where: { index in
+                   nodes[index].message.turnID.map(pageAnchors.newerTurns.contains) == true
+               }) {
+                addEdge(last, right)
             }
         }
 
