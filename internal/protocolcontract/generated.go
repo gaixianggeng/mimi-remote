@@ -15,10 +15,11 @@ const (
 	MinimumServerRevisionHeader    = "X-Mimi-Minimum-Server-Protocol-Revision"
 	ServerRevisionHeader           = "X-Mimi-Server-Protocol-Revision"
 	MinimumClientRevisionHeader    = "X-Mimi-Minimum-Client-Protocol-Revision"
-	SpecSHA256                     = "51e0028355f7ddbefeede4f710cacb215f26397508029ed5cfd59df89243929b"
+	SpecSHA256                     = "2a851fa1b979c1d081d903e6a25c6356287c281d118f5bb9e7451c0b118814b1"
 )
 
 var currentCapabilities = []string{
+	"a2ui_artifact_v1",
 	"codex_remote_full_access_v1",
 	"file_upload_v1",
 	"interactive_artifact_v1",

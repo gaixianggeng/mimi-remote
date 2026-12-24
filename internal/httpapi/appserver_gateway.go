@@ -353,6 +353,8 @@ type appServerGatewayPolicy struct {
 	// activeServerTurns 让 Claude 观察者在客户端断开时继承真实运行态，避免把仍在
 	// 执行、尚未产生审批的 turn 误判为空闲并提前关闭 bridge 读端。
 	activeServerTurns                 map[string]struct{}
+	turnOutcomes                      map[string]string
+	turnOutcomeOrder                  []string
 	pendingHistory                    map[string]appServerGatewayPendingHistoryRequest
 	historyBudgets                    map[string]appServerGatewayHistoryBudget
 	historyContinuations              map[string]time.Time

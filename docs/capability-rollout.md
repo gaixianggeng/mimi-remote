@@ -56,6 +56,15 @@ iOS、其他 Host 和远端动态配置都不能打开被服务端关闭的能�
 恢复时只移除这个名称，再重启并检查 `/api/version` 的声明。该开关不影响 agy 的本地嵌入和
 Codex、Claude、agy 的普通项目文件。详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。
 
+### 项目 A2UI 产物授权 `a2ui_artifact_v1`
+
+支持本机工作区文件读取的 macOS / Linux 主机（本机 Codex、Claude Code 或 Antigravity 至少启用一项）
+在未被本地配置禁用时声明 `a2ui_artifact_v1`。关闭后只停用 `.a2ui.jsonl` 的 `mimiPresentation`
+授权与读取，不影响 `interactive_artifact_v1`、普通项目文件读取和会话链路。
+
+要单独关闭，在 `capabilities.disabled` 追加 `a2ui_artifact_v1` 并重启 agentd；恢复时只移除该项并核对
+`/api/version`。Windows 主机及仅启用远端 SSH Codex 的主机保持 `dependency_unavailable`。
+
 ### 禁用 `file_upload_v1`
 
 macOS / Linux 使用 `jq` 只修改 `capabilities.disabled`。临时文件和备份沿用配置文件

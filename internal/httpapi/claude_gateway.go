@@ -255,6 +255,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	defer client.Close()
+	defer r.bindHTMLClient(client, req)()
 
 	if !r.cfg.Claude.Enabled {
 		writeGatewayRuntimeError(client, "CLAUDE_DISABLED", "Claude Code runtime 未启用")
@@ -648,7 +649,7 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 				monitor.recordDropped("upstream_to_client", maxLine, 0)
 			}
 		} else if payload := bytes.TrimSpace(line); len(payload) > 0 {
-			if reason, ok := forwardClaudeBridgeFrame(payload, client, clientWriteMu, policy, monitor, writeInternalRequest); ok {
+			if reason, ok := forwardClaudeBridgeFrameWithContext(ctx, payload, client, clientWriteMu, policy, monitor, writeInternalRequest); ok {
 				return reason
 			}
 			// Only frames we finished handling advance the cursor, so whatever
@@ -675,6 +676,10 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 // forwards it to the client. It returns a non-empty close reason + true only
 // when the caller must tear the connection down (client or internal write failed).
 func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
+	return forwardClaudeBridgeFrameWithContext(context.Background(), payload, client, clientWriteMu, policy, monitor, writeInternalRequest)
+}
+
+func forwardClaudeBridgeFrameWithContext(ctx context.Context, payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
 	policyStart := time.Now()
 	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
 	if len(decision.upstreamRequest) > 0 {
@@ -714,9 +719,16 @@ func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWrit
 		}
 		return "", false
 	}
-	frame := append([]byte(nil), decision.forwardPayload...)
+	frame, finishArtifacts := policy.prepareHTMLDelivery(client, policy.activeSinkGen(), decision.forwardPayload, decision.artifactHistory)
+	if finishArtifacts == nil && len(frame) == len(decision.forwardPayload) && bytes.Equal(frame, decision.forwardPayload) {
+		frame = append([]byte(nil), decision.forwardPayload...)
+	}
 	writeStart := time.Now()
-	if err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, frame); err != nil {
+	err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, frame)
+	if finishArtifacts != nil {
+		finishArtifacts(err == nil && (ctx == nil || ctx.Err() == nil))
+	}
+	if err != nil {
 		return gatewayCloseReason("client_write", err), true
 	}
 	pinGrace = appServerHistoryMediaReadGrace

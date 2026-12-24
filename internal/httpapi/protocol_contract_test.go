@@ -72,9 +72,12 @@ func TestVersionResponseMatchesSharedCurrentGoldenFixture(t *testing.T) {
 		// Windows 没有逐级无符号链接的文件打开保证，不提供额外的目录读取能力。
 		version := expected.(map[string]any)
 		version["capabilities"] = version["capabilities"].([]any)[:2]
-		status := version["capability_statuses"].([]any)[2].(map[string]any)
-		status["state"] = "dependency_unavailable"
-		status["reason"] = "storage_unavailable"
+		statuses := version["capability_statuses"].([]any)
+		for _, idx := range []int{2, 3} {
+			status := statuses[idx].(map[string]any)
+			status["state"] = "dependency_unavailable"
+			status["reason"] = "storage_unavailable"
+		}
 	}
 	actualJSON, _ := json.Marshal(actual)
 	expectedJSON, _ := json.Marshal(expected)
