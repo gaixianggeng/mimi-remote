@@ -1085,16 +1085,19 @@ struct AgentAPIClient {
 		actionID: String,
 		deviceID: String,
         ticket: String? = nil,
+        includeResult: Bool = false,
 		timeout: TimeInterval = 10
 	) async throws -> PushActionRouteResponse {
 		let action = actionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? actionID
 		let device = deviceID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? deviceID
+        let result = includeResult && ticket != nil ? "&include_result=1" : ""
 		return try await request(
-			path: "/api/push/actions/route?action_id=\(action)&device_id=\(device)",
+			path: "/api/push/actions/route?action_id=\(action)&device_id=\(device)\(result)",
 			method: "GET",
             headers: Self.pushHeaders(ticket),
 			body: Optional<Data>.none,
-			timeout: timeout
+			timeout: timeout,
+            maxResponseBytes: result.isEmpty ? nil : 256 * 1024
 		)
 	}
 

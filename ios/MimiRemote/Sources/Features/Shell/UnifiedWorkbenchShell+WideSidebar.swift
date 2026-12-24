@@ -835,7 +835,8 @@ extension UnifiedWorkbenchShell {
     func wideSessionDetailBackBreadcrumb(
         session: AgentSession?,
         tokens: ThemeTokens,
-        layout: WorkbenchLayout
+        layout: WorkbenchLayout,
+        onBack: (() -> Void)? = nil
     ) -> some View {
         let project = session.flatMap { current in
             sessionStore.sidebarProjects.first { $0.id == current.projectID }
@@ -848,7 +849,9 @@ extension UnifiedWorkbenchShell {
         }
 
         Button {
-            if let project {
+            if let onBack {
+                onBack()
+            } else if let project {
                 selectWideWorkspace(id: project.id, layout: layout)
             } else {
                 selectWideWorkspace(id: "all", layout: layout)

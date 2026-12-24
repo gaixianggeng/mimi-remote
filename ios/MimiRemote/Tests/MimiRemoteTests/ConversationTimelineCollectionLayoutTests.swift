@@ -56,6 +56,24 @@ extension ConversationScrollStabilityTests {
         )
     }
 
+    func testNotificationSpaceTracksPrependAndDisappearsWhenReadingOlderMessages() {
+        let (layout, list) = makeLayoutAndCollectionView(
+            height: 800, contentInset: UIEdgeInsets(top: 60, left: 0, bottom: 140, right: 0)
+        )
+        let rows = [makeItem(id: "prior", estimatedHeight: 900), makeItem(id: "reply", estimatedHeight: 100)]
+        layout.update(items: rows, tailSentinelHeight: 8, layoutToken: 1)
+        layout.reserveNotificationPosition(rowID: "reply", offset: 0)
+        XCTAssertEqual(layout.collectionViewContentSize.height, 1500)
+
+        layout.update(items: [makeItem(id: "older", estimatedHeight: 200)] + rows, tailSentinelHeight: 8, layoutToken: 1)
+        list.contentOffset.y = 1040
+        layout.releaseNotificationPositionIfScrolledAway()
+        XCTAssertEqual(layout.collectionViewContentSize.height, 1700, "轻触不能把短回复拉回列表底部")
+        list.contentOffset.y = 400
+        layout.releaseNotificationPositionIfScrolledAway()
+        XCTAssertEqual(layout.collectionViewContentSize.height, 1208, "已上翻时不能在历史末尾留下额外空白")
+    }
+
     func testPersistentHeightCacheRetainsMeasuredTallRowAfterPrependAndUpdates() {
         let (layout, collectionView) = makeLayoutAndCollectionView()
         let initialItems = (0..<10).map { makeItem(id: "row-\($0)", estimatedHeight: 96) }

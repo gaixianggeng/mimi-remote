@@ -103,6 +103,7 @@ final class LockScreenApprovalStore: ObservableObject {
     @Published private(set) var notificationProfileIDs = Set<String>()
     @Published private(set) var sourceWarnings = [String: String]()
     @Published private(set) var tokenRevision = 0
+    let resultCache: NotificationResultCache
     /// v2 来源成功写入远端登记后发送 profileID，供实时活动协调器及时补检该来源的远端票据。
     let sourceRegistrationDidWrite = PassthroughSubject<String, Never>()
     private var sources: PushSourceRegistry?
@@ -143,6 +144,7 @@ final class LockScreenApprovalStore: ObservableObject {
         ticketStore: PushTicketStore = PushTicketStore(),
 		identityStore: PushInstallationIdentityStore = PushInstallationIdentityStore(),
         environment: PushEnvironment = .current(),
+        resultCache: NotificationResultCache = NotificationResultCache(),
 		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCacheWriter.clear() },
 		providerClientFactory: @escaping ProviderClientFactory = { PushProviderClient(baseURL: $0) },
 		permissionUndetermined: (() async -> Bool)? = nil,
@@ -152,6 +154,7 @@ final class LockScreenApprovalStore: ObservableObject {
         self.center = center
         self.ticketStore = ticketStore
         self.environment = environment
+        self.resultCache = resultCache
 		self.notificationsEnabled = MessageNotificationPreferences.migrate(in: defaults)
 		self.clearNotificationTitleCache = clearNotificationTitleCache
 		self.providerClientFactory = providerClientFactory
@@ -232,6 +235,7 @@ final class LockScreenApprovalStore: ObservableObject {
         defaults.set(enabled, forKey: MessageNotificationPreferences.key)
 		notificationsEnabled = enabled
         if !enabled {
+            resultCache.clear()
             for id in sources?.index.keys.map({ $0 }) ?? [] { sources?.markRemoving(id) }
             sourceWarnings.removeAll()
         }
@@ -1405,7 +1409,16 @@ extension LockScreenApprovalStore {
         if let pendingLegacyRemoval { ids.remove(pendingLegacyRemoval) }
         ids.subtract(forgotten)
         if !notificationsEnabled { ids.removeAll() }
+        for id in notificationProfileIDs.subtracting(ids) { resultCache.remove(profileID: id) }
         if notificationProfileIDs != ids { notificationProfileIDs = ids }
+    }
+
+    func resultKey(scope: HostScope, runtime: String, threadID: String, cwd: String) -> NotificationResultCache.Key? {
+        guard notificationsEnabled, notificationProfileIDs.contains(scope.profileID),
+              let source = sources?.index[scope.profileID], !source.removing,
+              let expiry = source.expires, expiry > Date(),
+              source.tag == NotificationSessionTag.profileTag(installationID: scope.installationID) else { return nil }
+        return NotificationResultCache.Key(scope: scope, runtime: runtime, threadID: threadID, cwd: cwd)
     }
 
     func reportedProvider(for id: String) -> String? {

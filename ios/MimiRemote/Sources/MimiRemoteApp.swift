@@ -160,6 +160,26 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
         pendingRoute = nil
     }
 
+    /// 两个入口共用导航权，只有最后一次仍在等待打开的点击能盖住工作台。
+    var pendingSessionOpenIntent: UUID? {
+        if let pendingRouteIntent, navigationOwnership.isCurrent(pendingRouteIntent) {
+            return pendingRouteIntent
+        }
+        guard let delivery = approvalInbox.pending, delivery.opensSession,
+              navigationOwnership.isCurrent(delivery.navigationIntent) else { return nil }
+        return delivery.navigationIntent
+    }
+
+    func cancelSessionOpen(_ intent: UUID) {
+        guard pendingSessionOpenIntent == intent, !navigationOwnership.hasCommitted(intent) else { return }
+        navigationOwnership.userNavigated()
+        if let pendingRoute, pendingRouteIntent == intent {
+            consume(pendingRoute)
+        } else if let delivery = approvalInbox.pending, delivery.navigationIntent == intent {
+            approvalInbox.consume(delivery)
+        }
+    }
+
     /// 每个 Scene 独立登记当前真正可见的会话；任一窗口正在展示目标会话时，
     /// 对应运行态通知都不应再用横幅和声音重复打断用户。
     func setVisibleSessionRoute(

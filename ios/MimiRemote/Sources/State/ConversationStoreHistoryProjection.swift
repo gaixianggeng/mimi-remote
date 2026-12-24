@@ -320,7 +320,7 @@ extension ConversationStore {
         )
     }
 
-    private func historyStableID(for item: CodexHistoryMessage) -> MessageID? {
+    func historyStableID(for item: CodexHistoryMessage) -> MessageID? {
         if let stableID = appServerStableMessageID(turnID: item.turnID, itemID: item.itemID) {
             return stableID
         }

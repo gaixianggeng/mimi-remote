@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -13,6 +14,8 @@ struct LockScreenApprovalDelivery: Equatable, Identifiable {
     /// 系统回调给出的真实 UNNotificationRequest.identifier。
     /// 静默推送没有这个回调值，Store 会从 deliveredNotifications() 反查。
     let requestIdentifier: String?
+
+    var opensSession: Bool { decision == nil && notification.event != .resolved }
 
 	var id: String {
 		notification.approvalIdentifier + "|" + (decision?.rawValue ?? "open") + "|" + navigationIntent.uuidString
@@ -49,6 +52,21 @@ enum NotificationDeliveryOutcome: Equatable, Sendable {
 final class LockScreenApprovalInbox: ObservableObject {
     @Published private(set) var pending: LockScreenApprovalDelivery?
     var navigationOwnership = NotificationNavigationOwnership()
+    private let locatingResult = CurrentValueSubject<UUID?, Never>(nil)
+
+    /// 会话列表和旧会话恢复让出第一个请求窗口。只等定位，不等 thread/read；
+    /// 否则通知断线时等 bootstrap，bootstrap 又在等通知。慢定位也不能无限挡住重连。
+    func prioritizeResultLookup() async {
+        guard let id = locatingResult.value, navigationOwnership.isCurrent(id) else { return }
+        let deadline = Just(()).delay(for: .seconds(2), scheduler: DispatchQueue.main)
+        for await intent in locatingResult.prefix(untilOutputFrom: deadline).values {
+            if intent != id { return }
+        }
+    }
+
+    func finishLookup(_ intent: UUID) {
+        if locatingResult.value == intent { locatingResult.send(nil) }
+    }
 
 	@discardableResult
 	func receive(
@@ -63,25 +81,28 @@ final class LockScreenApprovalInbox: ObservableObject {
 		) else {
 			return false
 		}
-        if delivery.decision == nil, delivery.notification.event != .resolved {
+        if delivery.opensSession {
             _ = navigationOwnership.accept(delivery.navigationIntent)
         }
+		locatingResult.send(delivery.notification.event == .completed ? delivery.navigationIntent : nil)
 		pending = delivery
 		return true
     }
 
     /// 仅用户明确点按重试才重新排入查看操作。不能抢走后续点击或重放审批。
     func retryOpen(_ delivery: LockScreenApprovalDelivery) -> Bool {
-        guard delivery.decision == nil, delivery.notification.event != .resolved,
+        guard delivery.opensSession,
               navigationOwnership.isCurrent(delivery.navigationIntent),
               pending == nil || pending == delivery else { return false }
         _ = navigationOwnership.accept(delivery.navigationIntent)
+        locatingResult.send(delivery.notification.event == .completed ? delivery.navigationIntent : nil)
         pending = delivery
         return true
     }
 
     func consume(_ delivery: LockScreenApprovalDelivery) {
         guard pending == delivery else { return }
+        finishLookup(delivery.navigationIntent)
         pending = nil
     }
 

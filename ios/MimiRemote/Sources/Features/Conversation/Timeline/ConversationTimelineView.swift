@@ -14,6 +14,7 @@ struct ConversationTimelineView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var accessibilityVoiceOverEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -209,7 +210,7 @@ struct ConversationTimelineView: View {
         let automaticPreviewMessageID: String? = (explicitSessionID == nil && isDetailActive && isTimelineReadable)
             ? ConversationPreviewTarget.latestReply(in: timelineItems)
             : nil
-        let readTarget = visibleReadTarget(latest: automaticPreviewMessageID, rows: timelineItems)
+        let readTarget = visibleReadTarget(latest: automaticPreviewMessageID, rows: timelineItems, revision: source.revision)
         let environmentBridge = makeEnvironmentBridge(automaticPreviewMessageID: automaticPreviewMessageID)
         let environmentToken = makeEnvironmentToken(
             rowContext: rowContext,
@@ -226,6 +227,7 @@ struct ConversationTimelineView: View {
         let keyboardDismissMode: UIScrollView.KeyboardDismissMode =
             (phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil)
             ? .onDrag : .interactive
+        let handoff = notificationHandoff(in: timelineSnapshot)
 
         return ZStack(alignment: .bottom) {
             // 使用确定性 1D 布局的 UICollectionView 承载消息行：持久化每行实测高度、
@@ -313,11 +315,21 @@ struct ConversationTimelineView: View {
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
         }
+        .task(id: handoff) {
+            guard let handoff, !Task.isCancelled,
+                  handoff == notificationHandoff(in: presentedSnapshot),
+                  let reading = sessionStore.notificationNavigation.reading else { return }
+            if scrollController.resumeNotificationReading(rowID: handoff.rowID, offset: reading.scrollOffset) {
+                sessionStore.notificationNavigation.reading = nil
+            }
+        }
         .task(id: readTarget) {
             guard let readTarget else { return }
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            guard !Task.isCancelled, scrollController.visibleTailRows.contains(readTarget.messageID) else { return }
-            await sessionStore.acknowledgeVisibleResult(readTarget)
+            await sessionStore.acknowledgeVisibleResult(readTarget) {
+                !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
+                    && scrollController.visibleTailRows.contains(readTarget.messageID)
+            }
         }
         .onAppear {
             guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
@@ -804,20 +816,29 @@ struct ConversationTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleCodexResult? {
-        guard let latest, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
-              scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
-              let id = displayedSessionID, let session = sessionStore.sessionsByID[id],
-              let connection = session.codexStateConnection, sessionStore.isHistorySessionUnread(session),
+    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem], revision: UInt64) -> VisibleSessionResult? {
+        // 通知预览会禁用下层工作台。时间线此时要排版和定位，但用户还看不到列表里的最新回复。
+        guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
+              !scrollController.isInteracting, scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
+              let id = displayedSessionID, id == sessionStore.selectedSessionID,
+              let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
+        let lease = sessionStore.currentSelectionLease()
+        let connection = session.codexStateConnection
+        var local: VisibleSessionResult.Local?
+        if connection == nil {
+            guard sessionStore.deferredNotificationRead?.lease == lease,
+                  let completion = sessionStore.historyReadStateBySessionID[id]?.latestCompletion else { return nil }
+            local = .init(completion: completion, revision: revision, replyID: latest)
+        }
         for case let .message(message) in rows.reversed()
             where (message.stableID ?? message.id.uuidString) == latest {
             let rowID = ConversationTimelineItem.message(message).id
             guard let turn = message.turnID, !turn.isEmpty,
                   scrollController.visibleTailRows.contains(rowID) else { return nil }
-            return VisibleCodexResult(
-                lease: sessionStore.currentSelectionLease(), connectionID: connection,
-                receipt: session.codexReceipt, turnID: turn, messageID: rowID
+            return VisibleSessionResult(
+                lease: lease, connectionID: connection, receipt: session.codexReceipt,
+                local: local, turnID: turn, messageID: rowID
             )
         }
         return nil
@@ -965,6 +986,25 @@ struct ConversationTimelineView: View {
 
     private var workbenchSecondaryText: Color {
         themeStore.tokens(for: colorScheme).secondaryText
+    }
+
+    private struct NotificationHandoff: Equatable {
+        let readingID: UUID
+        let rowID: String
+    }
+
+    private func notificationHandoff(in snapshot: ConversationTimelineSnapshot) -> NotificationHandoff? {
+        guard explicitSessionID == nil, isPhoneDetailActive, scenePhase == .active,
+              let reading = sessionStore.notificationNavigation.reading, let id = reading.positioningID,
+              sessionStore.notificationNavigation.hasCommitted(reading.delivery.navigationIntent),
+              reading.scope == sessionStore.appStore.activeHostScope,
+              let session = sessionStore.selectedSession, session.id == reading.threadID || session.resumeID == reading.threadID,
+              snapshot.scope == conversationStore.scopedSessionID(for: session.id),
+              scrollController.isReadable, !scrollController.isInteracting else { return nil }
+        for case .message(let message) in snapshot.rows where reading.matchesReply(message) {
+            return NotificationHandoff(readingID: id, rowID: ConversationTimelineItem.message(message).id)
+        }
+        return nil
     }
 
     private func publishTimelineSource(

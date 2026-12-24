@@ -1,9 +1,345 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
 @MainActor
 final class PushSourceRegistryTests: XCTestCase {
+    func testCompletedReplyIsReadableBeforeHistoryWithoutSelectingOrGrantingControl() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let (app, notification) = try await flow.resultSource()
+        let client = flow.client("r")
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        store.pushRegistrationStore = flow.store
+        let inbox = LockScreenApprovalInbox()
+        inbox.navigationOwnership = store.notificationNavigation
+        XCTAssertTrue(inbox.receive(userInfo: notification, actionIdentifier: LockScreenApprovalCategory.detailsActionID))
+        let delivery = try XCTUnwrap(inbox.pending)
+        let proof = try await flow.store.verifiedRouteTicket(delivery.notification, id: "r", client: client)
+        let device = delivery.notification.deviceID
+        let regular = try await client.pushActionRoute(actionID: "notice", deviceID: device, ticket: proof)
+        XCTAssertNil(regular.resultPreview, "普通对账没有请求正文")
+        store.beginNotificationReading(delivery, destination: regular, authorizedAt: Date())
+        XCTAssertNil(store.notificationNavigation.reading)
+        let route = try await client.pushActionRoute(actionID: "notice", deviceID: device, ticket: proof, includeResult: true)
+        store.beginNotificationReading(delivery, destination: route, authorizedAt: Date())
+        let reading = try XCTUnwrap(store.notificationNavigation.reading)
+        XCTAssertTrue(reading.isTarget)
+        XCTAssertEqual(reading.reply?.text, "本轮结果已生成。")
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertTrue(store.conversationStore.messages(for: route.threadID).isEmpty)
+        XCTAssertFalse(store.notificationNavigation.hasCommitted(delivery.navigationIntent))
+        store.finishNotificationReading(delivery.navigationIntent, outcome: .unavailable(message: "offline"))
+        XCTAssertEqual(store.notificationNavigation.reading?.phase, .retry)
+        let message = ConversationMessage(turnID: reading.turnID, itemID: "other", role: .assistant,
+                                          content: "不是该条回复", sendStatus: .confirmed, turnLifecycle: .completed)
+        XCTAssertFalse(reading.matchesHistory([message]))
+        store.notificationNavigation.reading?.historyLoaded = true
+        store.finishNotificationReading(delivery.navigationIntent, outcome: .opened)
+        XCTAssertEqual(store.notificationNavigation.reading?.phase, .historyAvailable, "不能拿历史首屏里的另一条消息覆盖本轮回复")
+        store.notificationNavigation.userNavigated()
+        store.beginNotificationReading(delivery, destination: route, authorizedAt: Date())
+        XCTAssertNil(store.notificationNavigation.reading, "失效点击不能重新显示正文")
+
+        var wrongDevice = try XCTUnwrap(notification["mimi"] as? [String: Any])
+        wrongDevice["device_id"] = "other"
+        XCTAssertTrue(inbox.receive(userInfo: ["mimi": wrongDevice], actionIdentifier: LockScreenApprovalCategory.detailsActionID))
+        store.beginNotificationReading(try XCTUnwrap(inbox.pending), destination: route, authorizedAt: Date())
+        XCTAssertNil(store.notificationNavigation.reading, "同一来源的其他设备不能复用定位结果")
+    }
+
+    func testNotificationWaitsForVisibleReplyAndKeepsReadingPositionInsteadOfJumpingToNewerTurn() async throws {
+        try await checkNotificationHandoff(runtime: "codex")
+    }
+
+    func testClaudeNotificationDoesNotReadNewerRepliesBehindPreview() async throws {
+        try await checkNotificationHandoff(runtime: "claude")
+    }
+
+    func testClaudeHistoryRecheckCannotAcknowledgeAnUndisplayedReply() async throws {
+        var session = makeSession(id: "thread", projectID: "demo", title: "会话", status: "history",
+                                  source: "claude", runtimeProvider: "claude")
+        let replies = ["earlier", "newer"].enumerated().map { index, turn in
+            CodexHistoryMessage(id: turn, role: "assistant", content: turn, createdAt: Date(timeIntervalSince1970: Double(index)),
+                                turnID: turn, itemID: "reply", sendStatus: .confirmed, turnLifecycle: .completed)
+        }
+        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session], messagesResult: replies)
+        let messages = ConversationStore()
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: messages, logStore: LogStore(),
+                                 clientFactory: { client })
+        store.sessions = [session]
+        let lease = try XCTUnwrap(store.commitSelection(projectID: session.projectID, sessionID: session.id, reason: .notification))
+        store.deferredNotificationRead = (lease, nil)
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: [replies[0]]) }
+        await store.loadHistory(for: session, quiet: true)
+        let visible = try XCTUnwrap(messages.messages(for: session.id).last)
+        let replyID = try XCTUnwrap(visible.stableID)
+        func checkAfterListUpdate(at time: TimeInterval) async throws {
+            session.updatedAt = Date(timeIntervalSince1970: time)
+            store.sessions = [session]
+            let completion = try XCTUnwrap(store.historyReadStateBySessionID[session.id]?.latestCompletion)
+            let target = VisibleSessionResult(
+                lease: lease, connectionID: nil, receipt: nil,
+                local: .init(completion: completion, revision: messages.timelineSource(for: session.id).revision, replyID: replyID),
+                turnID: "earlier", messageID: ConversationTimelineItem.message(visible).id
+            )
+            await store.acknowledgeVisibleResult(target) { true }
+        }
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: []) }
+        try await checkAfterListUpdate(at: 40)
+        XCTAssertEqual(messages.messages(for: session.id).last?.turnID, "earlier")
+        XCTAssertTrue(store.isHistorySessionUnread(session), "空页保留旧气泡，不能证明用户看到了更新后的结果")
+        try await checkAfterListUpdate(at: 40)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "重新停留在旧行时仍不能用空页确认已读")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2, "同一版本不能因空页反复补查")
+        client.messagesPageHandler = nil
+        try await checkAfterListUpdate(at: 50)
+        XCTAssertEqual(messages.messages(for: session.id).last?.turnID, "newer")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 3)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "补查带回另一条回复，不能用旧行的停留时间确认已读")
+    }
+
+    private func checkNotificationHandoff(runtime: String) async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let (app, payload) = try await flow.resultSource(runtime: runtime)
+        var session = makeSession(id: "thread-1", projectID: "demo", title: "会话", status: "history",
+                                  source: runtime, runtimeProvider: runtime)
+        if runtime == "codex" { session.codexStateConnection = UUID() }
+        let text = (0..<90).map { "第 \($0) 段，继续阅读。" }.joined(separator: "\n\n")
+        let history = ["older", "target", "newer"].enumerated().map { index, turn in
+            CodexHistoryMessage(id: turn, role: "assistant", content: turn == "newer" ? "简短回复" : text,
+                                createdAt: Date(timeIntervalSince1970: Double(index)), turnID: turn, itemID: "reply",
+                                sendStatus: .confirmed, turnLifecycle: .completed)
+        }
+        let other = makeSession(id: "thread-2", projectID: session.projectID, title: "另一会话", status: "history",
+                                source: runtime, runtimeProvider: runtime)
+        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session],
+                                            sessionResponses: [other.id: SessionResponse(session: other)], messagesResult: history)
+        let messages = ConversationStore()
+        let store = SessionStore(appStore: app, conversationStore: messages, logStore: LogStore(),
+                                 sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: flow.defaults),
+                                 clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
+        defer { store.disconnectWebSocket() }
+        store.sessions = [session]
+        if runtime == "codex" {
+            store.markHistorySessionUnread(session.id)
+        } else {
+            session.updatedAt = Date(timeIntervalSince1970: 20)
+            store.sessions = [session]
+        }
+        XCTAssertTrue(store.isHistorySessionUnread(session))
+        store.pushRegistrationStore = flow.store
+        let delivery = try XCTUnwrap(LockScreenApprovalDelivery(userInfo: payload, actionIdentifier: LockScreenApprovalCategory.detailsActionID))
+        func showReply(_ turn: String, text: String, scrolling: Bool) async {
+            let intent = store.notificationNavigation.accept(delivery.navigationIntent)
+            let route = PushActionRouteResponse(runtime: runtime, threadID: session.id, projectID: "demo", scopeID: "demo",
+                                                cwd: session.dir, kind: "message", threadAuthorized: true,
+                                                resultPreview: .init(turnID: turn, itemID: "reply", text: text))
+            store.beginNotificationReading(delivery, destination: route, authorizedAt: Date())
+            store.notificationNavigation.reading?.isScrolling = scrolling
+            let target = SessionNotificationRoute.current(profileID: app.notificationRoutingProfileID, projectID: session.projectID,
+                                                          sessionID: session.id, runtimeProvider: runtime)
+            let outcome = await store.openSessionFromNotification(target, navigationIntent: intent)
+            XCTAssertEqual(outcome, .opened)
+            store.finishNotificationReading(intent, outcome: outcome)
+        }
+        func rowID(_ turn: String) throws -> String {
+            let message = try XCTUnwrap(messages.messages(for: session.id).first { $0.turnID == turn })
+            return ConversationTimelineItem.message(message).id
+        }
+        await showReply("outside", text: "首屏之外的旧回复", scrolling: false)
+        XCTAssertEqual(store.notificationNavigation.reading?.phase, .historyAvailable)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "停在旧通知时，选中会话不能清掉新回复的未读")
+        session.updatedAt = Date(timeIntervalSince1970: 30)
+        store.sessions = [session]
+        XCTAssertTrue(store.isHistorySessionUnread(session), "预览挡住时间线期间的列表刷新也不能代读")
+
+        let reminder = SessionNotificationRoute.current(profileID: app.notificationRoutingProfileID, projectID: other.projectID,
+                                                        sessionID: other.id, runtimeProvider: runtime)
+        let opened = await store.openSessionFromNotification(reminder)
+        XCTAssertEqual(opened, .opened)
+        XCTAssertEqual(store.selectedSessionID, other.id)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "另一条无预览的通知补入索引时，不能代读上一会话")
+
+        await showReply("target", text: text, scrolling: true)
+        XCTAssertEqual(store.notificationNavigation.reading?.phase, .positioning)
+
+        let root = ConversationView()
+            .environment(\.scenePhase, .active)
+            .environmentObject(store).environmentObject(messages).environmentObject(ThemeStore(defaults: flow.defaults))
+        let host = UIHostingController(rootView: root.disabled(true))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1133)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previous?.makeKey()
+        }
+        let list = try await waitForConversationTimelineAtBottom(in: host.view, timeout: 8)
+        let layout = try XCTUnwrap((list as? UICollectionView)?.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        func readingOffset(_ row: String) async throws -> CGFloat {
+            for _ in 0..<100 where store.notificationNavigation.reading != nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(store.notificationNavigation.reading)
+            let frame = try XCTUnwrap(layout.frame(forItemID: row))
+            return list.contentOffset.y + list.adjustedContentInset.top - frame.minY
+        }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertNotNil(store.notificationNavigation.reading, "惯性滚动结束前不能撤掉正文")
+        XCTAssertTrue(store.isHistorySessionUnread(session), "预览旧回复时，被遮住的最新一轮不能标为已读")
+        store.notificationNavigation.reading?.scrollOffset = 420
+        store.notificationNavigation.reading?.isScrolling = false
+        let longOffset = try await readingOffset(rowID("target"))
+        XCTAssertEqual(longOffset, 420, accuracy: 2)
+        host.rootView = root.disabled(false)
+        store.synchronizeHistoryReadStates()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(store.isHistorySessionUnread(session), "接替预览后停在旧回复处，仍未读到末尾")
+
+        let requests = client.requestedMessageSessionIDs.count
+        if runtime == "claude" {
+            // 列表晚于首屏返回，只有时间戳推进，本轮正文没有变。
+            session.updatedAt = Date(timeIntervalSince1970: 40)
+            store.sessions = [session]
+        }
+        list.delegate?.scrollViewWillBeginDragging?(list)
+        await Task.yield()
+        let bottom = list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom
+        list.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+        list.delegate?.scrollViewDidScroll?(list)
+        list.delegate?.scrollViewDidEndDragging?(list, willDecelerate: false)
+        for _ in 0..<100 where store.isHistorySessionUnread(session) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isHistorySessionUnread(session), "在原页面滚到最新一轮也应确认已读")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count - requests, runtime == "claude" ? 1 : 0)
+        store.markHistorySessionUnread(session.id)
+        host.rootView = root.disabled(true)
+        await showReply("newer", text: "简短回复", scrolling: false)
+        XCTAssertEqual(store.notificationNavigation.reading?.phase, .positioning)
+        let shortOffset = try await readingOffset(rowID("newer"))
+        XCTAssertEqual(shortOffset, 0, accuracy: 2, "补齐前面的历史不能把短回复从页首推到页尾")
+        host.rootView = root.disabled(false)
+        for _ in 0..<100 where store.isHistorySessionUnread(session) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isHistorySessionUnread(session), "最新一轮真正可见后应恢复已读确认")
+        store.markHistorySessionUnread(session.id)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(store.isHistorySessionUnread(session), "当前页面不能撤销用户手动标记的未读")
+        messages.append(ConversationMessage(turnID: "next", itemID: "reply", role: .assistant, content: "下一条消息",
+                                            sendStatus: .confirmed, turnLifecycle: .completed), sessionID: session.id)
+        let next = try rowID("next")
+        for _ in 0..<100 where layout.frame(forItemID: next) == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let end = try XCTUnwrap(layout.frame(forItemID: next)).maxY
+        XCTAssertEqual(list.contentSize.height - end, ConversationMetrics.timelineTailSentinelHeight, accuracy: 1)
+    }
+
+    func testLocalResultNeedsFreshAuthorizationAndNeverLabelsAnotherTurnAsCurrent() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let (app, notification) = try await flow.resultSource()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        store.pushRegistrationStore = flow.store
+        let session = makeSession(id: "thread-1", projectID: "demo", title: "会话", status: "history",
+                                  source: "codex", runtimeProvider: "codex")
+        store.sessions = [session]
+        let key = try XCTUnwrap(flow.store.resultKey(scope: app.activeHostScope, runtime: "codex", threadID: session.id, cwd: session.dir))
+        for (kind, lifecycle) in [(MessageKind.commentary, ConversationTurnLifecycle.completed), (.message, .failed), (.message, .inProgress)] {
+            store.conversationStore.append(ConversationMessage(
+                turnID: "private", itemID: "i", role: .assistant, kind: kind, content: "非最终回复",
+                sendStatus: .confirmed, turnLifecycle: lifecycle
+            ), sessionID: session.id)
+        }
+        store.saveNotificationReply(sessionID: session.id)
+        let excluded = await flow.store.resultCache.read(key)
+        XCTAssertNil(excluded)
+        store.conversationStore.append(ConversationMessage(
+            turnID: "older", itemID: "answer", role: .assistant, content: "已有回复", sendStatus: .confirmed, turnLifecycle: .completed
+        ), sessionID: session.id)
+        store.saveNotificationReply(sessionID: session.id, completedTurn: "older")
+        flow.restart()
+        store.pushRegistrationStore = flow.store
+        let delivery = try XCTUnwrap(LockScreenApprovalDelivery(userInfo: notification, actionIdentifier: LockScreenApprovalCategory.detailsActionID))
+        let intent = store.notificationNavigation.accept(delivery.navigationIntent)
+        for authorized in [false, true] {
+            let response = PushActionRouteResponse(
+                runtime: "codex", threadID: session.id, projectID: "demo", scopeID: "demo", cwd: session.dir,
+                kind: "message", threadAuthorized: authorized,
+                resultPreview: .init(turnID: "newer", itemID: nil, text: nil)
+            )
+            store.beginNotificationReading(delivery, destination: response, authorizedAt: Date())
+            if !authorized { XCTAssertNil(store.notificationNavigation.reading) }
+        }
+        for _ in 0..<100 where store.notificationNavigation.reading?.reply == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let reading = try XCTUnwrap(store.notificationNavigation.reading)
+        XCTAssertEqual(reading.reply?.text, "已有回复")
+        XCTAssertFalse(reading.isTarget)
+        XCTAssertFalse(reading.matchesHistory(store.conversationStore.messages(for: session.id)))
+        store.notificationNavigation.reading?.historyLoaded = true
+        store.finishNotificationReading(intent, outcome: .opened)
+        XCTAssertNil(store.notificationNavigation.reading)
+        let miss = PushActionRouteResponse(
+            runtime: "codex", threadID: session.id, projectID: "demo", scopeID: "demo", cwd: "/other",
+            kind: "message", threadAuthorized: true, resultPreview: .init(turnID: "newer", itemID: nil, text: nil)
+        )
+        store.beginNotificationReading(delivery, destination: miss, authorizedAt: Date())
+        for _ in 0..<100 where store.notificationNavigation.reading != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(store.notificationNavigation.reading, "未命中时应让出会话页，不能盖住已有历史")
+        flow.store.setNotificationsEnabled(false)
+        let removed = await flow.store.resultCache.read(key)
+        XCTAssertNil(removed)
+    }
+
+    func testResultCacheProtectionScopeExpiryAndProfileRemoval() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let cache = NotificationResultCache(directory: directory)
+        defer { cache.clear() }
+        func key(_ profile: String = "mac", _ installation: String = "install", _ runtime: String = "codex",
+                 _ thread: String = "thread", _ cwd: String = "/project") throws -> NotificationResultCache.Key {
+            try XCTUnwrap(.init(scope: HostScope(profileID: profile, installationID: installation, generation: 0),
+                                runtime: runtime, threadID: thread, cwd: cwd))
+        }
+        let reply = NotificationResultPreview(turnID: "one", itemID: "i", text: "answer")
+        let target = try key()
+        cache.save(reply, for: target)
+        for other in try [key("b"), key("mac", "new"), key("mac", "install", "claude"),
+                          key("mac", "install", "codex", "other"), key("mac", "install", "codex", "thread", "/other")] {
+            let miss = await cache.read(other)
+            XCTAssertNil(miss)
+        }
+        let url = directory.appending(path: target.filename)
+        XCTAssertEqual(try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+#if !targetEnvironment(simulator)
+        // Simulator 的文件系统不提供 iOS 数据保护等级，必须在设备上核对。
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .complete)
+#endif
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-86401)], ofItemAtPath: url.path)
+        let expired = await cache.read(target)
+        XCTAssertNil(expired)
+        cache.save(reply, for: target)
+        cache.save(reply, for: try key("b"))
+        cache.remove(profileID: "mac")
+        let removed = await cache.read(target)
+        let kept = await cache.read(try key("b"))
+        XCTAssertNil(removed)
+        XCTAssertEqual(kept, reply)
+    }
+
     func testTwoSourcesSurviveRestartRenewIndependentlyAndForgetOnlyOne() async throws {
         let flow = try Flow()
         defer { flow.close() }
@@ -253,6 +589,7 @@ final class PushSourceRegistryTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults: UserDefaults
         let keychain = TestKeychainOperations()
+        let cache = NotificationResultCache(directory: URL.temporaryDirectory.appending(path: UUID().uuidString))
         let session: URLSession
         var store: LockScreenApprovalStore!
 
@@ -269,7 +606,7 @@ final class PushSourceRegistryTests: XCTestCase {
             let transport = session
             store = LockScreenApprovalStore(
                 defaults: defaults, ticketStore: PushTicketStore(keychain: keychain),
-                identityStore: PushInstallationIdentityStore(keychain: keychain), clearNotificationTitleCache: {},
+                identityStore: PushInstallationIdentityStore(keychain: keychain), resultCache: cache, clearNotificationTitleCache: {},
                 providerClientFactory: { PushProviderClient(baseURL: $0, session: transport) },
                 requestAuthorization: { true }
             )
@@ -291,6 +628,25 @@ final class PushSourceRegistryTests: XCTestCase {
 
         func sync(_ id: String) async {
             await store.synchronize(client: client(id), profileID: id, expectedTag: id)
+        }
+
+        func resultSource(runtime: String = "codex") async throws -> (AppStore, [AnyHashable: Any]) {
+            let profile = ConnectionProfile(id: "r", displayName: "Mac", endpoint: "https://r.example",
+                                            lastSuccessfulAt: nil, installationID: "install-r")
+            defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+            defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+            let tokens = TokenStore(keychain: keychain)
+            try tokens.save("fixture", profileID: profile.id)
+            let app = AppStore(defaults: defaults, tokenStore: tokens, prefersLocalConnection: false, agentAPISession: session)
+            let tag = NotificationSessionTag.profileTag(installationID: "install-r")
+            await store.synchronize(client: client(profile.id), profileID: profile.id, expectedTag: tag)
+            let payload: [String: Any] = [
+                "version": 1, "event": "turn.completed", "action_id": "notice", "runtime": runtime,
+                "profile_id": tag, "device_id": try record(profile.id).deviceID, "host_tag": "A1C3",
+                "session_tag": NotificationSessionTag.messageTag(threadID: "thread-1"),
+                "expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(300))
+            ]
+            return (app, ["mimi": payload])
         }
 
         func makeLiveActivityCoordinator(
@@ -320,6 +676,7 @@ final class PushSourceRegistryTests: XCTestCase {
         }
 
         func close() {
+            cache.clear()
             session.invalidateAndCancel()
             defaults.removePersistentDomain(forName: suite)
             SourceTransport.reset()
@@ -406,8 +763,18 @@ private final class SourceTransport: URLProtocol {
 
     private func handle(_ url: URL) -> (Int, [String: Any]) {
         let id = String(url.host!.prefix(1))
+        if url.path == "/api/push/actions/route" {
+            guard let entry = Self.entries[id], request.value(forHTTPHeaderField: "X-Mimi-Push-Ticket") == entry.proof else { return (403, [:]) }
+            var route: [String: Any] = ["runtime": "codex", "thread_id": "thread-1", "project_id": "demo",
+                                         "scope_id": "demo", "cwd": "/tmp/demo", "kind": "message", "thread_authorized": true]
+            if url.query?.contains("include_result=1") == true {
+                route["result_preview"] = ["turn_id": "one", "item_id": "answer-1", "text": "本轮结果已生成。"]
+            }
+            return (200, route)
+        }
         if url.path.hasSuffix("/status") {
-            return (200, ["enabled": true, "provider_configured": true, "profile_id": id,
+            let tag = id == "r" ? NotificationSessionTag.profileTag(installationID: "install-r") : id
+            return (200, ["enabled": true, "provider_configured": true, "profile_id": tag,
                           "supports_registration_v2": true, "supports_terminal_only": true,
                           "live_activity": true, "devices": []])
         }

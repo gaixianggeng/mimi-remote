@@ -1187,6 +1187,9 @@ extension SessionStore {
         }
         if case .turnCompleted(let metadata) = event {
             let id = metadata.sessionID ?? sessionID
+            if let turn = metadata.turnID, metadata.turnLifecycle == .completed {
+                saveNotificationReply(sessionID: id, completedTurn: turn)
+            }
             if id == selectedSessionID,
                statusMessage == L10n.text("ui.stopping_current_reply") {
                 setStatusMessage(nil)
@@ -2120,6 +2123,7 @@ extension SessionStore {
                     state.pendingTurnID = activeTurnID
                 }
             } else {
+                let readOnSelection = readsHistoryOnSelection(session)
                 let completedAfterObservedRunning = state.observedRunning
                     && (state.pendingExternalTurn != true || session.confirmedBoundary(for: state.pendingTurnID))
                 let version = SessionCompletionVersion(
@@ -2149,7 +2153,7 @@ extension SessionStore {
                         if wasManuallyUnread {
                             state.manualUnreadCompletion = merged
                             state.readCompletion = nil
-                        } else if (session.codexStateConnection == nil && selectedSessionID == session.id) || wasRead {
+                        } else if readOnSelection || wasRead {
                             state.readCompletion = merged
                         }
                         if completedAfterObservedRunning {
@@ -2165,7 +2169,7 @@ extension SessionStore {
                         state.completionObservedAt = completedAfterObservedRunning
                             ? snapshotCompletionObservedAt
                             : nil
-                        if session.codexStateConnection == nil && selectedSessionID == session.id {
+                        if readOnSelection {
                             state.readCompletion = version
                         }
                     }
@@ -2176,7 +2180,7 @@ extension SessionStore {
                     state.completionObservedAt = completedAfterObservedRunning
                         ? snapshotCompletionObservedAt
                         : nil
-                    if !completedAfterObservedRunning || (session.codexStateConnection == nil && selectedSessionID == session.id) {
+                    if !completedAfterObservedRunning || readOnSelection {
                         state.readCompletion = version
                     }
                 }
@@ -2199,6 +2203,11 @@ extension SessionStore {
             )
         }
         publishHistoryIndicators(from: next)
+    }
+
+    func readsHistoryOnSelection(_ session: AgentSession) -> Bool {
+        selectedSessionID == session.id && session.codexStateConnection == nil
+            && notificationNavigation.reading == nil && deferredNotificationRead?.lease != currentSelectionLease()
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
@@ -2224,6 +2233,7 @@ extension SessionStore {
               state.readCompletion?.representsSameCompletion(as: latest) != true else {
             return
         }
+        if deferredNotificationRead?.lease.sessionID == sessionID { deferredNotificationRead = nil }
         state.readCompletion = latest
         state.manualUnreadCompletion = nil
         historyReadStateBySessionID[sessionID] = state
@@ -2248,7 +2258,7 @@ extension SessionStore {
             return
         }
         state.readCompletion = nil
-        if session.codexStateConnection != nil, selectedSessionID == sessionID {
+        if selectedSessionID == sessionID, !readsHistoryOnSelection(session) {
             codexSessionSync.manualUnread[sessionID] = currentSelectionLease()
         }
         state.manualUnreadCompletion = state.latestCompletion
@@ -2710,8 +2720,15 @@ extension SessionStore {
     /// 后续任何用户选择都会推进代次，使旧请求完成时无法再提交导航。
     @discardableResult
     func reserveSelectionIntent() -> SessionSelectionLease {
+        let previous = currentSelectionLease()
         selectionGeneration &+= 1
-        return currentSelectionLease()
+        let intent = currentSelectionLease()
+        // 预留意图尚未离开当前页面。新目标补入索引或解析失败时，原页面的未读保护仍有效。
+        if deferredNotificationRead?.lease == previous { deferredNotificationRead?.lease = intent }
+        if let id = previous.sessionID, codexSessionSync.manualUnread[id] == previous {
+            codexSessionSync.manualUnread[id] = intent
+        }
+        return intent
     }
 
     @discardableResult
@@ -2733,6 +2750,7 @@ extension SessionStore {
             selectedSessionID = sessionID
         }
         let committedLease = currentSelectionLease()
+        deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? (committedLease, nil) : nil
         lastSelectionCommit = SessionSelectionCommit(
             sequence: committedLease.generation,
             projectID: projectID,

@@ -928,13 +928,13 @@ actor CodexAppServerSessionRuntime {
         guard let thread = threadObject(from: result) else {
             throw CodexAppServerSessionRuntimeError.sessionNotFound(id)
         }
-        _ = await refreshRateLimitIfAvailable(force: true)
         let session = try agentSession(from: thread, projects: try await projects(), fallbackProject: nil)
         contextsBySessionID[id] = CodexAppServerSessionContext(
             session: session,
             cwd: session.dir,
             activeTurnID: session.activeTurnID
         )
+        scheduleRateLimitRefreshIfAvailable()
         return SessionResponse(session: session, recentOutput: nil, lastSeq: session.lastSeq)
     }
 

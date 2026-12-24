@@ -225,6 +225,44 @@ final class NotificationRouteResolutionTests: XCTestCase {
         XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
     }
 
+    func testDirectReadReturnsBeforeAccountRateLimitResponse() async throws {
+        let project = makeProject(id: "proj_notification_quota")
+        let transport = FakeCodexAppServerTransport()
+        let config = makeDirectAppServerConfig(
+            project: project,
+            allowedMethods: ["initialize", "initialized", "thread/read", "account/rateLimits/read"]
+        )
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "test-token",
+            transportFactory: { transport }, configProvider: { config }
+        )
+        let client = CodexAppServerSessionAPIClient(runtime: runtime)
+        let returned = expectation(description: "会话直读不等待账号额度")
+        let read = Task {
+            let response = try await client.session(id: "notice-quota", afterSeq: nil)
+            returned.fulfill()
+            return response.session
+        }
+        let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
+        let request = try await waitForFakeAppServerRequest(transport, method: "thread/read")
+        let thread = appServerThreadJSON(id: "notice-quota", cwd: project.path, source: "appServer", updatedAt: 1_780_490_700)
+        transportResponse(transport, id: request.id, result: #"{"thread":\#(thread)}"#)
+
+        let quota = try await waitForFakeAppServerRequest(transport, method: "account/rateLimits/read")
+        await fulfillment(of: [returned], timeout: 2)
+        transportResponse(transport, id: quota.id, result: #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}}"#)
+        let session = try await read.value
+        XCTAssertEqual(session.id, "notice-quota")
+        XCTAssertNil(session.rateLimit)
+        _ = await runtime.rateLimitRefreshTask?.value
+        let events = await runtime.bufferedEvents(sessionID: session.id, replayPolicy: .all)
+        XCTAssertTrue(events.contains { event in
+            guard case .session(let updated) = event else { return false }
+            return updated.id == session.id && updated.rateLimit?.primaryUsedPercent == 42
+        }, "后台额度返回后应更新本次直读的会话")
+    }
+
     func testReadFailureFallsBackToRuntimeAwareListAndTriesClaudeOnce() async {
         let project = makeProject(id: "proj_read_fallback")
         let filler = makeSession(id: "codex_filler", projectID: project.id, title: "Codex", status: "history", source: "codex")
@@ -658,6 +696,31 @@ final class NotificationRouteResolutionTests: XCTestCase {
         XCTAssertEqual(client.listCallCount, 0, "直读命中不再请求列表")
     }
 
+    func testStartupRestorationDuringDirectReadCannotSupersedeNotification() async {
+        let project = makeProject(id: "proj_notification_restore")
+        let target = makeSession(id: "notice", projectID: project.id, title: "通知目标", status: "history", source: "codex")
+        let previous = makeSession(id: "previous", projectID: project.id, title: "上次会话", status: "history", source: "codex")
+        let client = BlockingNotificationReadClient(projects: [project], response: SessionResponse(session: target))
+        let store = makeStore(client: client)
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.sessions = [previous]
+        let route = notificationRoute(for: target, store: store)
+        let intent = store.notificationNavigation.accept()
+        let open = Task { await store.openSessionFromNotification(route, navigationIntent: intent) }
+        await client.waitForBlockedRead()
+
+        let restored = await store.selectSession(previous, reason: .restoration, ifCurrent: store.currentSelectionLease())
+        XCTAssertTrue(restored)
+        XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+        client.releaseBlockedRead()
+
+        let outcome = await open.value
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.lastSelectionCommit?.reason, .notification)
+    }
+
     func testUserSelectionDuringRefreshSupersedesNotification() async {
         let project = makeProject(id: "proj_user_supersedes")
         let target = makeSession(id: "thread-user-target", projectID: project.id, title: "通知目标", status: "history", source: "codex")
@@ -846,6 +909,37 @@ final class NotificationRouteResolutionTests: XCTestCase {
         XCTAssertEqual(outcomeA, .superseded)
         XCTAssertEqual(outcomeB, .opened)
         XCTAssertEqual(store.selectedSessionID, b.id)
+    }
+
+    func testOnlyLatestSessionTapShowsLoadingAndCanBeCancelled() throws {
+        let adapter = SessionNotificationResponseAdapter()
+        let inbox = adapter.approvalInbox
+        let details = LockScreenApprovalCategory.detailsActionID
+        XCTAssertTrue(inbox.receive(userInfo: payload(overrides: [:]), actionIdentifier: LockScreenApprovalCategory.allowActionID))
+        XCTAssertNil(adapter.pendingSessionOpenIntent)
+        XCTAssertTrue(inbox.receive(userInfo: payload(overrides: ["event": "approval.resolved"]), actionIdentifier: details))
+        XCTAssertNil(adapter.pendingSessionOpenIntent)
+
+        let route = SessionNotificationRoute.current(profileID: "mac", projectID: "project", sessionID: "a")
+        adapter.receive(route: route)
+        let local = try XCTUnwrap(adapter.pendingSessionOpenIntent)
+        XCTAssertTrue(inbox.receive(userInfo: payload(overrides: [:]), actionIdentifier: details))
+        let remote = try XCTUnwrap(inbox.pending)
+        adapter.cancelSessionOpen(local)
+        XCTAssertEqual(adapter.pendingSessionOpenIntent, remote.navigationIntent)
+        adapter.cancelSessionOpen(remote.navigationIntent)
+        XCTAssertNil(inbox.pending)
+        XCTAssertNil(adapter.pendingSessionOpenIntent, "取消不应复活更早的本地通知")
+        XCTAssertFalse(inbox.retryOpen(remote))
+
+        adapter.receive(route: route)
+        adapter.cancelSessionOpen(try XCTUnwrap(adapter.pendingSessionOpenIntent))
+        XCTAssertNil(adapter.pendingRoute)
+        adapter.receive(route: route)
+        let committed = try XCTUnwrap(adapter.pendingSessionOpenIntent)
+        XCTAssertTrue(adapter.navigationOwnership.claim(committed))
+        adapter.cancelSessionOpen(committed)
+        XCTAssertTrue(adapter.navigationOwnership.hasCommitted(committed))
     }
 
     func testInboxIntentExistsBeforeGateAndUserNavigationRevokesIt() async throws {

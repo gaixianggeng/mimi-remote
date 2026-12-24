@@ -48,8 +48,32 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
     private var cachedLayoutToken: Int = 0
     private var itemFrames: [CGRect] = []
     private var sentinelFrame: CGRect = .zero
-    private var totalContentHeight: CGFloat = 0
     private var indexByID: [String: Int] = [:]
+
+    // 历史补齐时，短回复下方可能没有足够内容让它保持在页首。只为这一条回复留出缺少的空间，
+    // 上翻到自然滚动范围或出现下一条消息后恢复原来的列表末尾。
+    private var notificationAnchor: (rowID: String, offset: CGFloat)?
+
+    private var totalContentHeight: CGFloat {
+        guard let notificationAnchor, let collectionView,
+              let frame = frame(forItemID: notificationAnchor.rowID) else { return sentinelFrame.maxY }
+        let visibleHeight = collectionView.bounds.inset(by: collectionView.adjustedContentInset).height
+        return max(sentinelFrame.maxY, frame.minY + notificationAnchor.offset + visibleHeight)
+    }
+
+    func reserveNotificationPosition(rowID: String, offset: CGFloat) {
+        notificationAnchor = (rowID, offset)
+        if totalContentHeight <= sentinelFrame.maxY { notificationAnchor = nil }
+        invalidateLayout()
+    }
+
+    func releaseNotificationPositionIfScrolledAway() {
+        guard notificationAnchor != nil, let collectionView else { return }
+        let visible = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
+        guard visible.minY <= 0 || visible.maxY <= sentinelFrame.maxY else { return }
+        notificationAnchor = nil
+        invalidateLayout()
+    }
 
     override var collectionViewContentSize: CGSize {
         let width = collectionView?.bounds.width ?? cachedWidth
@@ -62,7 +86,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
         itemFrames.removeAll(keepingCapacity: true)
         indexByID.removeAll(keepingCapacity: true)
         sentinelFrame = .zero
-        totalContentHeight = 0
+        notificationAnchor = nil
         pendingTargetOffsetY = nil
     }
 
@@ -79,6 +103,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
                 heightCache[key]?.isExact = false
             }
         }
+        if items.last?.id != nextItems.last?.id { notificationAnchor = nil }
         items = nextItems
         tailSentinelHeight = max(1, nextSentinelHeight)
         indexByID.removeAll(keepingCapacity: true)
@@ -138,7 +163,6 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
             cursorY += resolvedHeight
         }
         sentinelFrame = CGRect(x: 0, y: cursorY, width: effectiveWidth, height: tailSentinelHeight)
-        totalContentHeight = cursorY + tailSentinelHeight
     }
 
     override func prepare() {
@@ -152,6 +176,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
 
     override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
         abs(newBounds.width - cachedWidth) > 0.5
+            || (notificationAnchor != nil && newBounds.height != collectionView?.bounds.height)
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
@@ -234,6 +259,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
 
         guard abs(delta) > 0.5 else { return context }
 
+        let oldContentHeight = totalContentHeight
         let oldFrame = itemFrames[index]
         itemFrames[index].size.height = newHeight
         if index + 1 < itemFrames.count {
@@ -242,9 +268,7 @@ final class ConversationTimelineCollectionLayout: UICollectionViewLayout {
             }
         }
         sentinelFrame.origin.y += delta
-        let oldContentHeight = totalContentHeight
-        totalContentHeight += delta
-        context.contentSizeAdjustment = CGSize(width: 0, height: delta)
+        context.contentSizeAdjustment = CGSize(width: 0, height: totalContentHeight - oldContentHeight)
 
         let minOffsetY = -collectionView.adjustedContentInset.top
         let currentOffsetY = collectionView.contentOffset.y

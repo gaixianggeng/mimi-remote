@@ -549,7 +549,8 @@ extension SessionStore {
     func refreshUntilLoaded(
         maxWait: TimeInterval,
         autoAttach: Bool,
-        preparesForegroundRuntime: Bool = false
+        preparesForegroundRuntime: Bool = false,
+        recoverySelection: SessionSelectionLease? = nil
     ) async -> ConnectionFirstLoadOutcome {
         // 整个退避重试期都属于首屏的预热窗口：中途的 errorMessage 只是本轮尝试的结果，
         // 直到这里返回才可能成为对用户的结论。冷启动可能有多个循环并发跑，各自持有一份，
@@ -560,7 +561,10 @@ extension SessionStore {
         let deadline = Date().addingTimeInterval(max(0, maxWait))
         var attempt = 0
         while !Task.isCancelled, scope == ConnectionProbeScope(appStore) {
-            let outcome = await refreshAll(autoAttach: autoAttach, preparesForegroundRuntime: preparesForegroundRuntime)
+            let outcome = await refreshAll(
+                autoAttach: autoAttach, preparesForegroundRuntime: preparesForegroundRuntime,
+                recoverySelection: recoverySelection
+            )
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return .cancelled }
             guard outcome == .failed else { return outcome }
             if connectionTermination != nil || appStore.requiresRePairing || Date() >= deadline {
@@ -697,7 +701,8 @@ extension SessionStore {
     @discardableResult
     func refreshAll(
         autoAttach: Bool = false,
-        preparesForegroundRuntime: Bool = false
+        preparesForegroundRuntime: Bool = false,
+        recoverySelection: SessionSelectionLease? = nil
     ) async -> ConnectionFirstLoadOutcome {
         guard !Task.isCancelled else { return .cancelled }
 #if DEBUG
@@ -736,7 +741,8 @@ extension SessionStore {
                 }
             }
         }
-        let requestedSelectionLease = currentSelectionLease()
+        // 回前台的列表重试可以更新目录，但不能借用通知新提交的选择去准备历史或断开订阅。
+        let requestedSelectionLease = recoverySelection ?? currentSelectionLease()
         let requestedProjectID = requestedSelectionLease.projectID
         let preparesRuntime = preparesForegroundRuntime && canPrepareTailcatForegroundRuntime
         // 已验证线路可并行读取首选 Runtime 配置，列表仍使用正常业务连接。

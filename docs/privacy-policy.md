@@ -63,6 +63,10 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 消息通知偏好默认开启。首次查看运行中的会话时，如尚未授权，App 会显示一次可关闭的提示。点按开启或主动设置定时提醒时，App 才会请求系统权限。已授权后，App 会在每台支持多电脑通知的已配对电脑上分别登记会话结束通知。切换电脑不影响其他来源。各来源凭据分别保存在本机钥匙串中。忘记电脑时仅撤销该来源的通知凭据。新版仅在本轮完成、失败或中断时提醒。审批、提问和等待状态留在会话内。旧版设备仍可能接收下文列出的审批和等待通知。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
 
+为让你点开完成通知时先读到回复，你的电脑可在内存中暂存 Codex 或 Claude 的回复快照，最多 32 条，每条不超过 32 KiB，最长 1 小时，服务重启后清空。App 还可在受系统文件保护、不参与备份的私有缓存中保存最多 32 条已完成的回复。App 只使用写入未满 24 小时的缓存，下次启动或写入时清理过期文件。关闭消息通知会清理 App 的回复缓存，忘记电脑会清理该电脑的缓存。
+
+每次点开通知，App 都要先通过私有连接向来源电脑重新确认会话访问权限，才能显示回复预览，包括本机已有的缓存。回复正文不会放入推送，也不会发给通知服务、Apple 或通知扩展。
+
 官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后，实时发送给该服务的字段仅限：
 
 - 签发推送凭据时：协议版本（`version`）、APNs 环境（`environment`：`production` 或 `sandbox`）、凭据类型（`kind`）、本次安装的 APNs 设备 Token（`device_token`），以及随机安装标识（`installation`）。服务将设备 Token、安装标识的加盐 SHA-256 摘要、Topic、环境与到期时间封装为加密的不透明推送凭据（`ticket`）返回，由你的电脑保存。撤销凭据时仅发送协议版本与该加密凭据。
@@ -171,6 +175,10 @@ Canceling auto-renewal does not immediately delete records or end access for a p
 #### Message notifications
 
 The notification preference defaults to on. If permission is undecided, a dismissible suggestion appears once in a running session. The app requests permission when you choose to enable notifications or schedule a reminder. Once you grant permission, the app registers each paired computer that supports multi-computer notifications. Switching computers keeps other registrations active. Credentials are stored separately in the device’s Keychain. Forgetting a computer revokes its notification credentials only. The current app only notifies you when a turn completes, fails, or stops. Questions and approvals stay in the session. Earlier versions can still receive approval and waiting notifications as described below. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
+
+To let you read a reply while the session loads, your computer may keep up to 32 Codex or Claude reply previews in memory for up to one hour, each limited to 32 KiB. Restarting the service clears these previews. The app may also cache up to 32 completed replies in private, file-protected storage excluded from backups. It only uses entries less than 24 hours old and removes expired files at the next launch or cache write. Turning off message notifications clears the app’s reply cache. Forgetting a computer clears its entries.
+
+Each time you open a notification, the app must confirm session access with the originating computer over your private connection before displaying a preview, even if the reply is already cached. The reply text stays out of the push payload and is not sent to the notification service, Apple, or the notification extension.
 
 The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled, the fields sent to the service in real time are limited to:
 

@@ -653,8 +653,7 @@ extension SessionStore {
         }
     }
 
-    /// 打开本地通知对应会话。安全边界：只允许当前 profile，最多做一次有界刷新
-    /// （thread/read 直读 + 首屏列表兜底），绝不自动切 Mac。
+    /// 只打开当前 profile 的会话。连接预热期间的瞬时失败可在恢复后补查一次，不自动切 Mac。
     /// 除“用户已明确去往别处”（.superseded）外，打不开都必须给出提示，并在每个决策点留下阶段诊断。
     func openSessionFromNotification(
         _ route: SessionNotificationRoute,
@@ -690,8 +689,7 @@ extension SessionStore {
         guard ownsResolution() else {
             return finish(.superseded, reason: "notification_replaced")
         }
-        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路；
-        // 代次被自动推进时重新预留即可。nil 视为“现在预留”。
+        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路。
         if let expectedLease,
            !isSelectionLeaseCurrent(expectedLease),
            notificationIntentSuperseded(since: expectedLease, target: route.sessionID) {
@@ -700,7 +698,9 @@ extension SessionStore {
         guard route.profileID == appStore.notificationRoutingProfileID else {
             return finish(notificationProfileSwitchOutcome(for: route), reason: "profile_mismatch")
         }
-        var intent = reserveSelectionIntent()
+        // 预热时提前推进代次，会让首屏误以为用户已离开，吞掉连接错误并停止重试。
+        // 解析期间由 navigationIntent 排他，真正提交选择时再推进代次。
+        var intent = isConnectionWarmUpActive ? currentSelectionLease() : reserveSelectionIntent()
 
         let targetSession: AgentSession
         let resolution: String
@@ -712,7 +712,9 @@ extension SessionStore {
             resolution = "local"
         } else {
             do {
-                let refreshed = try await refreshSessionForNotification(route)
+                let refreshed = try await resolveUncachedNotificationSession(route) {
+                    ownsResolution() && !notificationIntentSuperseded(since: intent, target: route.sessionID)
+                }
                 guard ownsResolution() else {
                     return finish(.superseded, reason: "notification_replaced_during_resolution")
                 }
@@ -875,8 +877,7 @@ extension SessionStore {
             return false
         }
         HostSwitchSignpost.event("conversation_open")
-        // New Codex gateways acknowledge only after the actual result is visible.
-        if session.codexStateConnection == nil { markHistorySessionRead(session.id) }
+        if readsHistoryOnSelection(session) { markHistorySessionRead(session.id) }
         if let previousSession, previousSession.id != session.id {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
@@ -941,6 +942,11 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
+            if let reading = notificationNavigation.reading,
+               reading.threadID == session.id || reading.threadID == session.resumeID,
+               notificationNavigation.hasCommitted(reading.delivery.navigationIntent) {
+                notificationNavigation.reading?.historyLoaded = didRefreshHistory
+            }
             if isConnectingForCodexTakeover(refreshed) { return true }
             if refreshed.cwdMissing == true
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
@@ -1820,7 +1826,8 @@ extension SessionStore {
     func resumeFromForeground(
         failedTailcatPathGeneration: Int? = nil,
         preparesForegroundRuntime: Bool = false,
-        resumesRemoteWork: Bool = true
+        resumesRemoteWork: Bool = true,
+        onConnectionReady: @MainActor () async -> Void = {}
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1869,8 +1876,12 @@ extension SessionStore {
               connectionTermination == nil, !appStore.requiresRePairing else {
             return
         }
+        // 凭据、线路和主机能力已经就绪。旧会话历史和列表仍由本代恢复任务负责。
+        await onConnectionReady()
+        guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == foregroundSelectionLease.hostScope,
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
         var recoveryHistory: Task<Bool, Never>?
-        if let reconnectSessionID, selectedSessionID == reconnectSessionID {
+        if let reconnectSessionID, selectedSessionID == reconnectSessionID, isSelectionLeaseCurrent(foregroundSelectionLease) {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量
             // 最新 Turn 对账，与前台刷新并行；精确终态会保护后续陈旧 running 列表。
             resumeTurnCompletionReconciliationIfNeeded(
@@ -1880,7 +1891,8 @@ extension SessionStore {
             // 完整历史走会话所属 Runtime 的通道（路由跨 bundle 沿用），不依赖工作区列表结果。
             // 与列表刷新并行发出，别的 Runtime 列表慢或失败时不再拖住它（#790）。
             recoveryHistory = Task {
-                guard !Task.isCancelled else { return false }
+                // 排队期间通知可能重新选中同一会话，旧恢复不能取消通知刚发出的历史读取。
+                guard !Task.isCancelled, isSelectionLeaseCurrent(foregroundSelectionLease) else { return false }
                 return await reconcileHistoryForRecovery(
                     sessionID: reconnectSessionID,
                     generation: recoveryGeneration,
@@ -1889,8 +1901,10 @@ extension SessionStore {
             }
         }
         // 回前台同样可能赶上 gateway 还没恢复；做几秒的高频重试，避免单次失败后又卡到下次切换。
-        // 正常情况下首次 refreshAll 就成功（errorMessage 为 nil），立即返回，不会有额外开销。
-        await refreshUntilLoaded(maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime)
+        await refreshUntilLoaded(
+            maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime,
+            recoverySelection: foregroundSelectionLease
+        )
         guard !Task.isCancelled, !isAppInBackground else {
             // 并行的恢复历史不继承本任务的取消。撤掉本代 job，迟到响应才不会在后台落地。
             recoveryHistory?.cancel()
@@ -1906,12 +1920,13 @@ extension SessionStore {
            !Task.isCancelled,
            !isAppInBackground,
            recoveryGeneration == recoveryHistoryGeneration,
+           isSelectionLeaseCurrent(foregroundSelectionLease),
            let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
            let session = sessionsByID[reconnectSessionID],
            !session.isLocalDraft {
             // 状态点读必须在列表落地之后：列表请求发出更早，晚到的快照不能盖掉点读结果。
-            await reconcileSessionStateAfterHistoryRefresh(session)
+            await reconcileSessionStateAfterHistoryRefresh(session, selection: foregroundSelectionLease)
         }
         guard !Task.isCancelled, !isAppInBackground else { return }
         ensureAllQueuedSessionMonitoring()

@@ -402,6 +402,9 @@ final class ConversationTimelineScrollController {
             isInteracting = false
             ownsAnimation = false
             interactionStartOffset = nil
+            if wasInteracting, let list = viewport.scrollView as? UICollectionView {
+                (list.collectionViewLayout as? ConversationTimelineCollectionLayout)?.releaseNotificationPositionIfScrolledAway()
+            }
             if wasInteracting, reachedTail {
                 if isReadable { mode = .followingTail }
                 hasUnseenTail = false
@@ -503,6 +506,30 @@ final class ConversationTimelineScrollController {
         mode = .readingHistory
         pending = .revealItem(id)
         schedulePending()
+    }
+
+    /// 在只读正文仍盖住列表时完成交接。先让离屏行实测，再恢复回复内偏移，避免首屏贴底抢回位置。
+    func resumeNotificationReading(rowID: String, offset: CGFloat) -> Bool {
+        guard isActive, isReadable, !isInteracting, !viewport.isUserScrolling, let execute,
+              let list = viewport.scrollView as? UICollectionView, list.window != nil,
+              let layout = list.collectionViewLayout as? ConversationTimelineCollectionLayout,
+              layout.frame(forItemID: rowID) != nil else { return false }
+        beginInput()
+        mode = .readingHistory
+        execute(.init(target: .anchorItem(rowID), animated: false))
+        guard let row = layout.frame(forItemID: rowID), let metrics = viewport.metrics else { return false }
+        let withinRow = min(offset, max(0, row.height - ConversationMetrics.hitTarget))
+        layout.reserveNotificationPosition(rowID: rowID, offset: withinRow)
+        list.layoutIfNeeded()
+        let target = row.minY + metrics.minimumOffsetY + withinRow
+        execute(.init(target: .offset(target), animated: false))
+        list.layoutIfNeeded()
+        guard let frame = layout.frame(forItemID: rowID),
+              frame.intersects(list.bounds.inset(by: list.adjustedContentInset)) else { return false }
+        if let current = viewport.metrics, current.maximumOffsetY - current.contentOffsetY <= Self.tailTolerance {
+            mode = .followingTail
+        }
+        return true
     }
 
     func beginLoadingEarlierHistory() {

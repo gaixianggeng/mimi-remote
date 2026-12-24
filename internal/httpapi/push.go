@@ -260,7 +260,7 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 		writeError(w, http.StatusForbidden, "会话不在授权范围内")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"runtime":           record.Runtime,
 		"thread_id":         record.ThreadID,
 		"project_id":        record.ProjectID,
@@ -269,7 +269,13 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 		"kind":              record.Kind,
 		"state":             state,
 		"thread_authorized": authorized,
-	})
+	}
+	if record.Protected && req.URL.Query().Get("include_result") == "1" {
+		if preview, ok := r.notificationResult(record); ok {
+			response["result_preview"] = preview
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func locateRecordFromAction(action pushbridge.Action, deviceID string) (pushbridge.LocateRecord, bool) {

@@ -87,9 +87,9 @@ final class CodexSessionStateTests: XCTestCase {
     func testRapidReturnWaitsForPriorEditWithoutAcknowledgingANewerResult() async throws {
         store.upsert(session(receipt("v", 1, first: unread)))
         store.selectedSessionID = "s"
-        let target = VisibleCodexResult(
+        let target = VisibleSessionResult(
             lease: store.currentSelectionLease(), connectionID: connection,
-            receipt: store.sessionsByID["s"]?.codexReceipt, turnID: "latest", messageID: "m"
+            receipt: store.sessionsByID["s"]?.codexReceipt, local: nil, turnID: "latest", messageID: "m"
         )
         store.codexSessionSync.pendingEdits.insert("s")
         let wait = Task { await store.visibleSessionReadyToRead(target) }
@@ -173,6 +173,10 @@ final class CodexSessionStateTests: XCTestCase {
         store.acceptReceipt(receipt("b", 2, first: manual), for: "s")
         XCTAssertEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
         XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        let pending = store.reserveSelectionIntent()
+        XCTAssertEqual(store.codexSessionSync.manualUnread["s"], pending, "预留导航不结束本次阅读")
+        store.commitSelection(projectID: nil, sessionID: "s", reason: .userOpen)
+        XCTAssertNotEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
         store.acceptReceipt(receipt("c", 3), for: "s")
         store.acceptReceipt(receipt("d", 4, first: unread), for: "s")
         XCTAssertNil(store.codexSessionSync.manualUnread["s"])

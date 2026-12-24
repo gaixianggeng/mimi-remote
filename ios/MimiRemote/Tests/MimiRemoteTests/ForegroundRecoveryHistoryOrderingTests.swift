@@ -245,6 +245,93 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
                        "缺少完整快照且没有补齐任务时不能省略内容回放")
     }
 
+    func testForegroundRecoveryKeepsNotificationReadForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex")
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let client = fixture.client
+        client.historyPage = recoveredHistoryPage()
+        client.blocksHistory = true
+        client.listBehavior = .blocked
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        var open: Task<SessionNotificationOpenOutcome, Never>?
+        let resume = Task {
+            await store.resumeFromForeground {
+                open = Task { await store.openSessionFromNotification(route) }
+                await self.waitUntil("通知先开始读取挂起前的会话") { client.blockedHistoryCount == 1 }
+            }
+        }
+        await waitUntil("恢复任务继续刷新列表") { client.blockedListCount == 1 }
+        client.releaseBlockedHistory()
+        let outcome = await open?.value
+        client.releaseBlockedLists(with: fixture.listPage)
+        await resume.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertTrue(hasRecoveredAnswer(store, fixture.session.id))
+        XCTAssertEqual(client.historyRequestCount, 2, "只有离开前的首屏和通知直读，旧恢复不能取代通知")
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false, "通知应当拿到成功的首屏")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "迟到的恢复列表不能断开通知建立的订阅")
+    }
+
+    func testForegroundListRetryKeepsSubscriptionOpenedDuringBackoff() async {
+        let gate = SessionListSleepGate()
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex",
+                                  sessionListSleep: { _ in await gate.wait() })
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        fixture.client.listBehavior = .failing
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("恢复列表失败后进入退避") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        let completed = fixture.client.completedListCount
+        fixture.client.listBehavior = .immediate
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertGreaterThan(fixture.client.completedListCount, completed, "列表仍应完成重试")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "重试不能接管新的会话选择")
+    }
+
+    func testLateForegroundStateReadKeepsNotificationSubscriptionForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let gate = SessionListSleepGate()
+        var stale = fixture.session
+        stale.status = SessionStatus.running.rawValue
+        fixture.client.pointReadSession = stale
+        fixture.client.pointReadGate = gate
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("旧恢复已经采样运行状态") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "claude"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertEqual(store.selectedSession?.isRunning, false, "旧点读不能覆盖通知打开后的状态")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "旧点读不能断开新订阅")
+    }
+
     func testRecoveryHistoryLandsWhileCodexListIsStillPending() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let client = fixture.client
@@ -600,6 +687,7 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
     var blocksHistory = false
     var historyError: Error?
     var pointReadSession: AgentSession?
+    var pointReadGate: SessionListSleepGate?
     private(set) var completedListCount = 0
     private(set) var listFailureCount = 0
     private(set) var listRuntimeProviders: [String] = []
@@ -711,6 +799,10 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
         pointReadCount += 1
         guard let pointReadSession, pointReadSession.id == id else {
             throw MockError.unimplemented
+        }
+        if let gate = pointReadGate {
+            pointReadGate = nil
+            await gate.wait()
         }
         return SessionResponse(session: pointReadSession)
     }
