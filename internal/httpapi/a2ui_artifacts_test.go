@@ -213,6 +213,36 @@ func TestA2UIArtifactExtractionAndCodeFenceExclusions(t *testing.T) {
 	}
 }
 
+func TestA2UIArtifactBlockquoteBoundaries(t *testing.T) {
+	workspace := t.TempDir()
+	const link = "[Panel](./ui/dashboard.a2ui.jsonl)"
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		want   int
+	}{
+		{"lazy continuation", "> Example:\n", 0},
+		{"nested and indented continuation", "  > > Example:\r\nmore text\r\n   ", 0},
+		{"nonbreaking space", "> Example:\n\u00a0\n", 0},
+		{"non-interrupting ordered marker", "> Example:\n2. ", 0},
+		{"blank line", "> Example:\n[Sample](./quoted.a2ui.jsonl)\n \t\n", 1},
+		{"empty quote", "> Example:\n>\n", 1},
+		{"quoted heading", "> # Example\n", 1},
+		{"new heading", "> Example:\n## ", 1},
+		{"new list", "> Example:\n- ", 1},
+		{"new ordered list", "> Example:\n1. ", 1},
+		{"thematic break", "> Example:\n---\n", 1},
+		{"fenced block", "> Example:\n~~~\n[Sample](./code.a2ui.jsonl)\n~~~\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs := extractA2UIArtifactReferences(tc.prefix+link, workspace, "")
+			if len(refs) != tc.want || (tc.want == 1 && refs[0].relPath != "ui/dashboard.a2ui.jsonl") {
+				t.Fatalf("got %v, want %d dashboard references", refs, tc.want)
+			}
+		})
+	}
+}
+
 func TestA2UIArtifactAuthorizedReadAcrossAllThreeRuntimes(t *testing.T) {
 	for _, runtimeID := range []string{appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID} {
 		t.Run(runtimeID, func(t *testing.T) {
@@ -486,6 +516,17 @@ func TestA2UIArtifactRejectsNonCompletedTurnsNonAssistantAndCodeExamples(t *test
 						"threadId": "thread-a2ui",
 						"turnId":   "turn-code",
 						"item":     a2uiAssistantItem(appServerRuntimeCodexID, "```md\n[Panel](./ui/dashboard.a2ui.jsonl)\n```"),
+					},
+				},
+			},
+			{
+				name: "lazy blockquote continuation",
+				payload: map[string]any{
+					"method": "item/completed",
+					"params": map[string]any{
+						"threadId": "thread-a2ui",
+						"turnId":   "turn-quote",
+						"item":     a2uiAssistantItem(appServerRuntimeCodexID, "> Example:\n[Panel](./ui/dashboard.a2ui.jsonl)"),
 					},
 				},
 			},
