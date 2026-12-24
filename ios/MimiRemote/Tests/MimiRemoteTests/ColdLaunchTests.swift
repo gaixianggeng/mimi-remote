@@ -46,6 +46,47 @@ final class ColdLaunchTests: XCTestCase {
         XCTAssertNil(stage(), "恢复到已有会话后交给详情页")
     }
 
+    func testLaunchHoldsThroughBootstrapAndPartialSessionsUntilInitialLibrarySettles() {
+        let (app, sessions) = makeStores()
+        let start = ContinuousClock.now
+        let launch = ColdLaunch(start: start)
+        func stage(_ route: WorkbenchRestorationRoute = .sessions, complete: Bool = false) -> ColdLaunch.Stage? {
+            launch.stage(
+                app: app, sessions: sessions, route: route, bootstrapped: complete,
+                hasExternalDestination: false, now: start
+            )
+        }
+
+        app.markLiveConnectionEstablished()
+        sessions.loadedWorkspaceCatalogScope = app.activeHostScope
+        sessions.recentWorkspaces = [AgentWorkspace(id: "first", name: "app", path: "/app")]
+        sessions.sessions = [
+            AgentSession(
+                id: "s1", projectID: "first", project: "app", dir: "/app", title: "首条会话",
+                status: SessionStatus.completed.rawValue, source: "codex", resumeID: "s1",
+                createdAt: nil, updatedAt: Date(timeIntervalSince1970: 1)
+            )
+        ]
+
+        XCTAssertEqual(
+            stage(.sessions, complete: true), .sessions,
+            "bootstrap 返回且首个工作区已写入 sessions 后，只要会话页仍在等初始会话库落定，就不能提前退场露出圆环"
+        )
+        XCTAssertEqual(
+            stage(.session(id: "sample", source: .sessions), complete: false), .restoring,
+            "恢复目标会话尚未选中时，首个工作区写入列表不应提前切到列表加载态"
+        )
+        XCTAssertNil(stage(.session(id: "sample", source: .sessions), complete: true))
+
+        sessions.setErrorMessage("load failed")
+        XCTAssertNil(stage(.sessions, complete: true), "出现可读错误时必须立即让出页面展示重试入口")
+        sessions.setErrorMessage(nil)
+        XCTAssertEqual(stage(.sessions, complete: true), .sessions)
+
+        sessions.settleInitialSessionLibrary(profileID: app.activeHostScope.profileID)
+        XCTAssertNil(stage(.sessions, complete: true), "初始会话库落定后直接淡出到可用列表")
+    }
+
     func testLaunchBudgetDoesNotEndConnectionWarmUpOrReplay() {
         let (app, sessions) = makeStores()
         let start = ContinuousClock.now
