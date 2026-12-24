@@ -8,6 +8,8 @@ final class A2UIP0GalleryUITests: XCTestCase {
             "--debug-a2ui-p0-gallery",
             "--debug-a2ui-existing-draft",
             "-app.language", "en",
+            "-AppleLanguages", "(en)",
+            "-AppleLocale", "en_US",
             "-appearance.theme.mode", "light",
         ]
         app.launch()
@@ -126,6 +128,8 @@ final class A2UIP0GalleryUITests: XCTestCase {
             "--debug-a2ui-p0-gallery",
             "--debug-a2ui-existing-draft",
             "-app.language", "en",
+            "-AppleLanguages", "(en)",
+            "-AppleLocale", "en_US",
             "-appearance.theme.mode", "dark",
         ]
         app.launch()
