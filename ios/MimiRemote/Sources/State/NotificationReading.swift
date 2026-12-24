@@ -2,7 +2,7 @@ import Foundation
 
 /// 与工作台的可写会话分开。每次定位重新授权，读到的预览永不合并进时间线。
 struct NotificationReading {
-    enum Phase { case syncing, retry, historyAvailable }
+    enum Phase { case syncing, positioning, retry, historyAvailable }
 
     let id = UUID()
     let delivery: LockScreenApprovalDelivery
@@ -14,15 +14,20 @@ struct NotificationReading {
     var reply: NotificationResultPreview?
     var phase: Phase = .syncing
     var historyLoaded = false
+    var isScrolling = false
+    var scrollOffset: CGFloat = 0
 
     var isTarget: Bool { reply?.turnID == turnID }
+    var positioningID: UUID? { phase == .positioning && !isScrolling ? id : nil }
+
+    func matchesReply(_ message: ConversationMessage) -> Bool {
+        message.role == .assistant && message.kind == .message && message.turnID == turnID &&
+            message.turnLifecycle == .completed && message.sendStatus == .confirmed && !message.content.isEmpty &&
+            (!isTarget || message.itemID == reply?.itemID)
+    }
 
     func matchesHistory(_ messages: [ConversationMessage]) -> Bool {
-        messages.contains { message in
-            message.role == .assistant && message.kind == .message && message.turnID == turnID &&
-                message.turnLifecycle == .completed && message.sendStatus == .confirmed && !message.content.isEmpty &&
-                (!isTarget || message.itemID == reply?.itemID)
-        }
+        messages.contains(where: matchesReply)
     }
 }
 
@@ -70,11 +75,14 @@ extension SessionStore {
         }
         switch outcome {
         case .opened where reading.historyLoaded:
-            // 旧通知可能已在历史首屏之外。不能用另一轮替换眼前正在读的本轮回复。
-            if reading.isTarget && !reading.matchesHistory(conversationStore.messages(for: selectedSessionID)) {
-                notificationNavigation.reading?.phase = .historyAvailable
-            } else {
+            if !reading.isTarget {
                 notificationNavigation.reading = nil
+            } else if reading.matchesHistory(conversationStore.messages(for: selectedSessionID)) {
+                // 历史请求结束时，列表可能仍在测高或定位到末尾。让实际排好版的目标行接管。
+                notificationNavigation.reading?.phase = .positioning
+            } else {
+                // 旧通知可能已在历史首屏之外。不能用另一轮替换眼前正在读的本轮回复。
+                notificationNavigation.reading?.phase = .historyAvailable
             }
         case .opened, .unavailable:
             notificationNavigation.reading?.phase = .retry

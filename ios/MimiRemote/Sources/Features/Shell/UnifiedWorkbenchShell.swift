@@ -18,6 +18,7 @@ struct UnifiedWorkbenchShell: View {
 
     @Binding var showingInspector: Bool
     @Binding var restorationRoute: WorkbenchRestorationRoute
+    var notificationDetail: NotificationDetailPresentation? = nil
     var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
     @StateObject var settingsNavigation = SettingsNavigationState(isWorkbench: true)
@@ -122,6 +123,22 @@ struct UnifiedWorkbenchShell: View {
                     )
                 }
             }
+            // 前台提醒和操作反馈属于工作台，不盖住正在核验来源的通知。
+            .operationFeedbackToasts(
+                showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: false),
+                presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
+            )
+            .foregroundSessionNoticeToasts()
+            // 保持真实导航栈和时间线挂载，在同一详情列完成选路、测高与定位。
+            .disabled(notificationDetail != nil)
+            .allowsHitTesting(notificationDetail == nil)
+            .accessibilityHidden(notificationDetail != nil)
+            .overlay {
+                if let notificationDetail {
+                    notificationDetailBox(notificationDetail, layout: layout, tokens: tokens)
+                        .id(notificationDetail.intent)
+                }
+            }
             .sheet(
                 item: sheetPresentationBinding,
                 onDismiss: dismissSheet
@@ -131,7 +148,7 @@ struct UnifiedWorkbenchShell: View {
                     layout: layout
                 )
             }
-            .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
+            .focusedSceneValue(\.workbenchCommands, notificationDetail == nil ? keyboardCommandActions(layout: layout) : nil)
             .sheet(isPresented: $isSessionJumpPanelPresented) {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),
@@ -248,11 +265,6 @@ struct UnifiedWorkbenchShell: View {
                 networkUnavailableBanner(tokens: tokens)
             }
         }
-        // 所有 setStatusMessage 写入口的统一可见呈现（#508）。
-        .operationFeedbackToasts(
-            showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: false),
-            presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
-        )
     }
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
@@ -412,15 +424,18 @@ struct UnifiedWorkbenchShell: View {
         .navigationSplitViewStyle(.balanced)
     }
 
+    var floatingSidebarProgress: CGFloat {
+        didRestoreFloatingSidebarVisibility
+            ? floatingSidebarPresentation.renderTargetProgress
+            : (storedFloatingSidebarVisible ? 1 : 0)
+    }
+
     func floatingLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
         let sidebarWidth = WorkbenchSidebarSurfaceMetrics.overlayWidth
-        let renderTargetProgress = didRestoreFloatingSidebarVisibility
-            ? floatingSidebarPresentation.renderTargetProgress
-            : (storedFloatingSidebarVisible ? 1 : 0)
         let keepsOpenSurfaceInteractive = didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.keepsOpenSurfaceInteractive
             : storedFloatingSidebarVisible
@@ -474,7 +489,7 @@ struct UnifiedWorkbenchShell: View {
         }
         .modifier(
             FloatingSidebarProgressModifier(
-                progress: renderTargetProgress,
+                progress: floatingSidebarProgress,
                 tracker: floatingSidebarRenderedProgress
             )
         )
@@ -1160,6 +1175,15 @@ struct UnifiedWorkbenchShell: View {
         }
     }
 
+    func returnFromCompactSession(layout: WorkbenchLayout) {
+        let activeTab = navigationState.compactCanvasMode.compactTab
+        applyInteractiveNavigation(
+            .compactPathChanged(tab: activeTab, path: []),
+            lane: activeTab == .workspaces ? .compactWorkspacesPath : .compactSessionsPath,
+            layout: layout
+        )
+    }
+
     func sessionDetail(
         destinationSessionID: SessionID? = nil,
         layout: WorkbenchLayout,
@@ -1239,17 +1263,7 @@ struct UnifiedWorkbenchShell: View {
                             canPresentSessionDetail: canPresentSessionDetail,
                             layout: layout,
                             tokens: tokens,
-                            onBack: {
-                                let activeTab = navigationState.compactCanvasMode.compactTab
-                                let lane: WorkbenchNavigationBindingScheduler.Lane = activeTab == .workspaces
-                                    ? .compactWorkspacesPath
-                                    : .compactSessionsPath
-                                applyInteractiveNavigation(
-                                    .compactPathChanged(tab: activeTab, path: []),
-                                    lane: lane,
-                                    layout: layout
-                                )
-                            },
+                            onBack: { returnFromCompactSession(layout: layout) },
                             onOpenOtherWorkspaceForDraft: {
                                 guard let detailSessionID else { return }
                                 draftOpenWorkspacePresenter.present(draftSessionID: detailSessionID)

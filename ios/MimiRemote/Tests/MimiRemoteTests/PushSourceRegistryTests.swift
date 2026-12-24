@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -47,6 +48,83 @@ final class PushSourceRegistryTests: XCTestCase {
         XCTAssertTrue(inbox.receive(userInfo: ["mimi": wrongDevice], actionIdentifier: LockScreenApprovalCategory.detailsActionID))
         store.beginNotificationReading(try XCTUnwrap(inbox.pending), destination: route, authorizedAt: Date())
         XCTAssertNil(store.notificationNavigation.reading, "同一来源的其他设备不能复用定位结果")
+    }
+
+    func testNotificationWaitsForVisibleReplyAndKeepsReadingPositionInsteadOfJumpingToNewerTurn() async throws {
+        let flow = try Flow()
+        defer { flow.close() }
+        let (app, payload) = try await flow.resultSource()
+        let session = makeSession(id: "thread-1", projectID: "demo", title: "会话", status: "history", source: "codex")
+        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session])
+        let messages = ConversationStore()
+        let store = SessionStore(appStore: app, conversationStore: messages, logStore: LogStore(), clientFactory: { client })
+        store.sessions = [session]
+        store.pushRegistrationStore = flow.store
+        let delivery = try XCTUnwrap(LockScreenApprovalDelivery(userInfo: payload, actionIdentifier: LockScreenApprovalCategory.detailsActionID))
+        let text = (0..<90).map { "第 \($0) 段，继续阅读。" }.joined(separator: "\n\n")
+        func showReply(_ turn: String, text: String, scrolling: Bool) {
+            let intent = store.notificationNavigation.accept(delivery.navigationIntent)
+            let route = PushActionRouteResponse(runtime: "codex", threadID: session.id, projectID: "demo", scopeID: "demo",
+                                                cwd: session.dir, kind: "message", threadAuthorized: true,
+                                                resultPreview: .init(turnID: turn, itemID: "reply", text: text))
+            store.beginNotificationReading(delivery, destination: route, authorizedAt: Date())
+            XCTAssertTrue(store.notificationNavigation.claim(intent))
+            store.commitSelection(projectID: session.projectID, sessionID: session.id, reason: .notification)
+            store.notificationNavigation.reading?.isScrolling = scrolling
+            store.notificationNavigation.reading?.historyLoaded = true
+            store.finishNotificationReading(intent, outcome: .opened)
+            XCTAssertEqual(store.notificationNavigation.reading?.phase, .positioning)
+        }
+        func append(_ turn: String, text: String) -> String {
+            let message = ConversationMessage(turnID: turn, itemID: "reply", role: .assistant, content: text,
+                                              sendStatus: .confirmed, turnLifecycle: .completed)
+            messages.append(message, sessionID: session.id)
+            return ConversationTimelineItem.message(message).id
+        }
+        _ = append("older", text: text)
+        let target = append("target", text: text)
+        let latest = append("newer", text: "简短回复")
+        showReply("target", text: text, scrolling: true)
+
+        let root = ConversationView()
+            .environment(\.scenePhase, .active)
+            .environmentObject(store).environmentObject(messages).environmentObject(ThemeStore(defaults: flow.defaults))
+        let host = UIHostingController(rootView: root)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1133)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previous?.makeKey()
+        }
+        let list = try await waitForConversationTimelineAtBottom(in: host.view, timeout: 8)
+        let layout = try XCTUnwrap((list as? UICollectionView)?.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        func readingOffset(_ row: String) async throws -> CGFloat {
+            for _ in 0..<100 where store.notificationNavigation.reading != nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(store.notificationNavigation.reading)
+            let frame = try XCTUnwrap(layout.frame(forItemID: row))
+            return list.contentOffset.y + list.adjustedContentInset.top - frame.minY
+        }
+        XCTAssertNotNil(store.notificationNavigation.reading, "惯性滚动结束前不能撤掉正文")
+        store.notificationNavigation.reading?.scrollOffset = 420
+        store.notificationNavigation.reading?.isScrolling = false
+        let longOffset = try await readingOffset(target)
+        XCTAssertEqual(longOffset, 420, accuracy: 2)
+
+        showReply("newer", text: "简短回复", scrolling: false)
+        let shortOffset = try await readingOffset(latest)
+        XCTAssertEqual(shortOffset, 0, accuracy: 2, "补齐前面的历史不能把短回复从页首推到页尾")
+        let next = append("next", text: "下一条消息")
+        for _ in 0..<100 where layout.frame(forItemID: next) == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let end = try XCTUnwrap(layout.frame(forItemID: next)).maxY
+        XCTAssertEqual(list.contentSize.height - end, ConversationMetrics.timelineTailSentinelHeight, accuracy: 1)
     }
 
     func testLocalResultNeedsFreshAuthorizationAndNeverLabelsAnotherTurnAsCurrent() async throws {

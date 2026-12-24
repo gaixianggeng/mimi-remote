@@ -29826,12 +29826,6 @@
         }
       }
     },
-    "ui.notification_reply": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Reply from this notification" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "本次通知的回复" } }
-      }
-    },
     "ui.notification_saved_reply": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Previously saved reply" } },

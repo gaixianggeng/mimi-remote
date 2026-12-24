@@ -1283,41 +1283,34 @@ struct RootView: View {
         return intent
     }
 
-    private var appShell: some View {
-        let loadingIntent = notificationLoadingIntent
+    private var notificationDetail: NotificationDetailPresentation? {
+        guard let intent = notificationLoadingIntent else { return nil }
         let reading = activeReading
-        return UnifiedWorkbenchShell(
-            showingInspector: $showingLogInspector,
-            restorationRoute: workbenchRouteBinding
+        let delivery = reading?.delivery ?? notificationResponseAdapter.approvalInbox.pending
+        return NotificationDetailPresentation(
+            intent: intent,
+            reading: scenePhase == .active ? reading : nil,
+            reference: NotificationRouteDiagnostics.shortReference(delivery?.notification.actionID),
+            close: {
+                guard sessionStore.notificationNavigation.isCurrent(intent) else { return }
+                sessionStore.notificationNavigation.reading = nil
+                notificationResponseAdapter.cancelSessionOpen(intent)
+            },
+            retry: { if let delivery { retryOpening(delivery) } }
         )
-        // 工作台挂载后才接管前台回复提醒；首次配置页仍走系统横幅（#510）。
+    }
+
+    private var appShell: some View {
+        UnifiedWorkbenchShell(
+            showingInspector: $showingLogInspector,
+            restorationRoute: workbenchRouteBinding,
+            notificationDetail: notificationDetail
+        )
         .environment(\.taskNotificationOffer, notificationOffer)
-        .foregroundSessionNoticeToasts()
         // 操作反馈和回复提醒都落在当前页导航栏与会话页状态卡片之下（#738）。
         .inAppNoticePlacementScope()
-        // 保持工作台挂载，才能接收 lastSelectionCommit 并一次切到目标详情。
-        .disabled(loadingIntent != nil)
-        .allowsHitTesting(loadingIntent == nil)
-        .accessibilityHidden(loadingIntent != nil)
-        .onChange(of: reading?.id) { _, id in
+        .onChange(of: activeReading?.id) { _, id in
             if id == nil { sessionStore.notificationNavigation.reading = nil }
-        }
-        .overlay {
-            if let loadingIntent {
-                let delivery = reading?.delivery ?? notificationResponseAdapter.approvalInbox.pending
-                NotificationSessionReadingView(
-                    reading: scenePhase == .active ? reading : nil,
-                    reference: NotificationRouteDiagnostics.shortReference(delivery?.notification.actionID),
-                    close: {
-                        guard sessionStore.notificationNavigation.isCurrent(loadingIntent) else { return }
-                        sessionStore.notificationNavigation.reading = nil
-                        notificationResponseAdapter.cancelSessionOpen(loadingIntent)
-                    }
-                ) {
-                    if let delivery { retryOpening(delivery) }
-                }
-                .id(loadingIntent)
-            }
         }
     }
 }
