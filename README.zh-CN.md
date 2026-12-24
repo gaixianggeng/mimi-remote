@@ -1,4 +1,4 @@
-<p align="center"><img src="ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-ios-marketing-1024x1024@1x.png" alt="Mimi Remote App 图标" width="112" /></p>
+<p align="center"><a href="artifacts/designs/mi-loop/README.md"><img src="ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-ios-marketing-1024x1024@1x.png" alt="Mimi Remote 的 mi 回环字标与设计母版" width="112" /></a></p>
 
 <h1 align="center">Mimi Remote</h1>
 

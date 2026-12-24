@@ -1,8 +1,10 @@
-# Mimi Remote · B 回环 · 1.0
+# Mimi Remote · mi 回环字标
 
 Mimi Remote 使用小写 `mi` 回环字标。两个波峰共用一个回环，右侧竖笔比主体粗 25%。[设计参数](mimi-b.json)固定几何形状与两套配色，不依赖字体。母版包含方形背景，不预切系统圆角。
 
 <img src="B-Loop-light.svg" width="172" alt="浅色版"> <img src="B-Loop-dark.svg" width="172" alt="深色版">
+
+制作产品介绍时，可直接使用[浅色图标](../../../web/assets/app-icon.png)或[深色图标](../../../ios/MimiRemote/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-ios-dark-1024x1024.png)。官网使用[分享图](../../../web/assets/og.png)和[产品预览](../../../web/assets/demo/)。更新素材前，先核对主线上的[字标母版](https://github.com/gaixianggeng/mimi-remote/tree/main/artifacts/designs/mi-loop)，以免误用旧分支中的图标。
 
 ## 生成项目图标
 

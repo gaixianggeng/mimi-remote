@@ -91,9 +91,29 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(client.runtimeTitles, "Codex、Claude Code")
         XCTAssertNotNil(client.start)
         XCTAssertEqual(snapshot.summary, "1 个客户端 · 2 条未识别连接")
+        XCTAssertEqual(ClientPresence.State.online(snapshot).overviewTitle, "1 个客户端已连接（iPad） · 2 条未识别连接")
         XCTAssertEqual(ClientSnapshot(clients: [], unidentifiedConnections: 1).summary, "1 条未识别连接")
         XCTAssertThrowsError(try JSONDecoder().decode(ClientSnapshot.self, from: Data("{}".utf8)))
         XCTAssertEqual(AgentCommandClient.diagnosticsArguments(action: .clients), ["diagnostics", "clients", "--json"])
+    }
+
+    func testOverviewConnectionSummarySeparatesEmptyUnknownAndUnavailable() {
+        typealias State = ClientPresence.State
+        let empty = ClientSnapshot(clients: [], unidentifiedConnections: 0)
+        let unknown = ClientSnapshot(clients: [], unidentifiedConnections: 2)
+        XCTAssertEqual(State.online(empty).overviewTitle, "暂无客户端连接")
+        XCTAssertEqual(State.online(unknown).overviewTitle, "2 条未识别连接")
+        XCTAssertEqual(State.unavailable.overviewTitle, "暂时无法获取在线状态")
+        XCTAssertEqual(State.offline.overviewTitle, "服务未就绪")
+        XCTAssertEqual(State.loading.overviewTitle, "正在检查连接…")
+    }
+
+    func testOverviewConnectionSummaryPreservesTotalAndLimitsPlatformNames() {
+        let clients = ["ipad", "iphone", "legacy", "mac"].enumerated().map { index, platform in
+            ClientSnapshot.Client(id: index, platform: platform, runtimes: [], connectedAt: "")
+        }
+        let snapshot = ClientSnapshot(clients: clients, unidentifiedConnections: 0)
+        XCTAssertEqual(ClientPresence.State.online(snapshot).overviewTitle, "4 个客户端已连接（iPad、iPhone、Mimi Remote…）")
     }
 
     func testClientRefreshAddsPlatformAndAgentSelectionAfterUpgrade() async {
@@ -152,10 +172,14 @@ final class WorkspaceTests: XCTestCase {
         }
         var iterator = opened.stream.makeAsyncIterator()
         _ = await iterator.next()
+        let originalRevision = presence.snapshotRevision
         await presence.refresh(ready: false) { throw URLError(.notConnectedToInternet) }
+        let acceptedRevision = presence.snapshotRevision
+        XCTAssertNotEqual(originalRevision, acceptedRevision)
         stream.continuation.yield(ClientSnapshot(clients: [], unidentifiedConnections: 0))
         await task.value
         XCTAssertEqual(presence.state, .offline)
+        XCTAssertEqual(presence.snapshotRevision, acceptedRevision)
     }
 
     func testSessionScopeCombinesSelectionsWithinHostAvailability() {
@@ -281,11 +305,105 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(store.pairing)
     }
 
+    func testWorkspaceDefaultsToMoonlightAndKeepsPreviousSelections() {
+        XCTAssertEqual(WorkspaceCover.defaultCover, .moonlit)
+        XCTAssertEqual(WorkspaceCover.allCases.count, 8)
+        XCTAssertEqual(WorkspaceCover(rawValue: "OrbitAtlantis"), .atlantis)
+        XCTAssertEqual(WorkspaceCover(rawValue: "OrbitBahamas"), .bahamas)
+        XCTAssertEqual(WorkspaceCover(rawValue: "OrbitRollout"), .rollout)
+        XCTAssertEqual(WorkspaceCover(rawValue: "OrbitHorizon"), .horizon)
+    }
+
+    func testSpaceCoversResolveInApplicationBundle() throws {
+        for cover in WorkspaceCover.allCases {
+            let image = try XCTUnwrap(NSImage(named: cover.rawValue), cover.title)
+            XCTAssertGreaterThan(image.size.width, 1000, cover.title)
+            XCTAssertTrue(cover.credit.contains("NASA"))
+        }
+    }
+
+    func testCoverImportNeverOverridesANewerSelection() {
+        let workspace = WorkspaceState()
+        let photo = NSImage(size: NSSize(width: 8, height: 8))
+        let first = workspace.beginCoverImport()
+        workspace.useBuiltInCover()
+        XCTAssertFalse(workspace.finishCoverImport(first, image: photo))
+        XCTAssertNil(workspace.localCover)
+
+        let slow = workspace.beginCoverImport()
+        let latest = workspace.beginCoverImport()
+        XCTAssertTrue(workspace.finishCoverImport(latest, image: photo))
+        XCTAssertFalse(workspace.finishCoverImport(slow, image: nil))
+        XCTAssertTrue(workspace.localCover === photo)
+        workspace.useBuiltInCover()
+        XCTAssertNil(workspace.localCover)
+    }
+
+    func testLocalCoverDownsamplesAndRejectsInvalidData() throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 4000, pixelsHigh: 500, bitsPerSample: 8, samplesPerPixel: 3,
+            hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+        let image = try XCTUnwrap(WorkspaceCover.readLocalImage(url))
+        XCTAssertEqual(image.width, 3200)
+        XCTAssertEqual(image.height, 400)
+        try Data("invalid".utf8).write(to: url)
+        XCTAssertNil(WorkspaceCover.readLocalImage(url))
+    }
+
+    func testOverviewFollowsScopeAndOpensFeaturedSession() throws {
+        let host = HostStore.preview(.ready)
+        let workspace = host.workspace
+        workspace.prepareDemo()
+        let scope = SessionScope(host: SessionRuntime.allCases, clients: [])
+        let sessions = workspace.sessions
+        let rows = sessions.recent(for: scope, limit: 5)
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(rows.first?.id, sessions.sessions.max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }?.id)
+        sessions.choose(.claude)
+        XCTAssertTrue(sessions.hasRecent(for: scope))
+        XCTAssertFalse(sessions.hasRecent(for: SessionScope(host: [.codex], clients: [])))
+        sessions.query = "unrelated query"
+        let latest = try XCTUnwrap(sessions.recent(for: scope, limit: 5).first)
+        XCTAssertEqual(latest.runtime, .claude)
+        let header = OverviewHeader(store: host, latest: latest)
+        XCTAssertEqual(header.featured?.id, latest.id)
+        workspace.showSession(latest)
+        XCTAssertEqual(workspace.page, .sessions)
+        XCTAssertTrue(sessions.isShowingDetail)
+        XCTAssertEqual(sessions.selectedSession?.id, latest.id)
+        XCTAssertEqual(sessions.scrollAnchor, latest.id)
+        XCTAssertTrue(sessions.query.isEmpty)
+        host.lifecycle = .stopped
+        XCTAssertNil(header.featured)
+    }
+
+    func testDeviceLinkShowsClientListWithoutDismissingAnActiveSheet() {
+        let workspace = WorkspaceState()
+        workspace.reveal(.lan)
+        workspace.navigate(.overview)
+        workspace.sheet = .pairing
+        workspace.showClients()
+        XCTAssertEqual(workspace.page, .overview)
+        XCTAssertTrue(workspace.networks.isPresented)
+        workspace.sheet = nil
+        workspace.showClients()
+        XCTAssertEqual(workspace.page, .connections)
+        XCTAssertFalse(workspace.networks.isPresented)
+        XCTAssertEqual(workspace.networks.selected, .lan)
+    }
+
     func testNativeLayoutsFitInNormalAndCompactWindows() async {
         for (width, height, dark, page) in [
             (1060, 680, true, WorkspacePage.overview),
             (1060, 680, false, .overview),
             (1060, 680, false, .connections),
+            (600, 480, true, .overview),
+            (600, 480, false, .connections),
+            (600, 480, true, .diagnostics),
             (600, 480, false, .sessions),
             (1060, 680, true, .sessions),
             (600, 480, true, .assistants),
