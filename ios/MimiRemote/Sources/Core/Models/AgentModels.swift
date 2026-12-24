@@ -634,7 +634,7 @@ extension AgentSession {
 
         // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。
         // 服务端确认 rollout 正在写入（busy）或等待确认（waiting）时分层展示；静态占锁仍只说“已在电脑打开”，绝不假转圈。
-        if writerHeldElsewhere == true {
+        if isExternallyHeldOnComputer {
             if let reason = externalWaitingReason {
                 return AgentSessionDisplayStatus(
                     title: reason.title,

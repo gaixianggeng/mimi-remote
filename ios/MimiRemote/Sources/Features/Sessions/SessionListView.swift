@@ -1408,6 +1408,7 @@ struct SessionListView: View {
                     projectIdentity: showsProject ? projectLabel : nil,
                     disambiguationSubtitle: disambiguationSubtitles[session.id],
                     leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: effectiveRuntimeFilter.isAll,
                     // iPad 宽列保留普通摘要；窄屏仅在搜索命中或同名消歧时显示第二行。
                     showsSessionPreview: usesWideIPadRow,
                     currentDate: sessionStore.sessionListNow,

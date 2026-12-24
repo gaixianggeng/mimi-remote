@@ -385,8 +385,8 @@ struct SessionRuntimeBadge: View {
     }
 }
 
-/// Antigravity 会话来源小标识（`CLI` / `Other`），与时间戳并列但不抢夺标题主视觉。
-struct SessionOriginBadge: View {
+/// 混合列表的助手名由行级 VoiceOver 标签完整朗读。
+private struct SessionListAssistantBadge: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
 
@@ -394,24 +394,23 @@ struct SessionOriginBadge: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let isCLI = title.caseInsensitiveCompare("CLI") == .orderedSame
 
         Text(title)
             .font(themeStore.uiFont(size: 9.5, weight: .medium))
-            .foregroundStyle(isCLI ? tokens.secondaryText : tokens.tertiaryText)
+            .foregroundStyle(tokens.secondaryText)
             .lineLimit(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(
-                tokens.elevatedSurface.opacity(isCLI ? 0.82 : 0.56),
+                tokens.elevatedSurface.opacity(0.56),
                 in: Capsule()
             )
             .overlay {
                 Capsule()
-                    .stroke(tokens.border.opacity(isCLI ? 0.56 : 0.44), lineWidth: 0.5)
+                    .stroke(tokens.border.opacity(0.44), lineWidth: 0.5)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .accessibilityLabel(title)
+            .accessibilityHidden(true)
     }
 }
 
@@ -682,17 +681,12 @@ struct SessionIndexRow: View {
         return hasSearchSnippet ? 2 : 1
     }
 
-    /// 同一会话在所有筛选中的来源标识必须一致：
-    /// Antigravity 的 `CLI` / `Other` 来源优先于通用助手标签，避免「全部助手」显示 `Agy`、
-    /// 单助手筛选却显示来源胶囊（#1602）；其余运行时仍只在需要时显示精简助手标签。
+    /// 来源属于会话详情，列表中的标签只回答它属于哪个助手。
     static func badgeTitle(
         for session: AgentSession,
         leadingSlot: SessionIndexRowLeadingSlot,
         showsRuntimeBadge: Bool
     ) -> String? {
-        if let originBadgeTitle = session.antigravityOriginBadgeTitle {
-            return originBadgeTitle
-        }
         guard leadingSlot == .geometricGlyph, showsRuntimeBadge else {
             return nil
         }
@@ -981,7 +975,7 @@ struct SessionIndexRow: View {
                 leadingSlot: leadingSlot,
                 showsRuntimeBadge: showsRuntimeBadge
             ) {
-                SessionOriginBadge(title: badgeTitle)
+                SessionListAssistantBadge(title: badgeTitle)
                     .layoutPriority(2)
             }
 

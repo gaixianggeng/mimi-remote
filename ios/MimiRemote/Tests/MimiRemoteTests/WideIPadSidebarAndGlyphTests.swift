@@ -345,7 +345,7 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
         XCTAssertEqual(unreadHeight, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
     }
 
-    func testOriginBadgeStaysConsistentAcrossRuntimeFilters() {
+    func testRuntimeBadgeIdentifiesTheAssistantRegardlessOfOrigin() {
         var agyCLI = makeSession(id: "agy-cli", projectID: "p-1", status: "history", runtimeProvider: "agy")
         agyCLI.sessionOrigin = "cli"
         var agyOther = makeSession(id: "agy-other", projectID: "p-1", status: "history", runtimeProvider: "agy")
@@ -361,8 +361,7 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
                     leadingSlot: .geometricGlyph,
                     showsRuntimeBadge: showsRuntimeBadge
                 ),
-                "CLI",
-                "Antigravity CLI origin must be identical in all-assistants and single-assistant filters"
+                showsRuntimeBadge ? "Agy" : nil
             )
             XCTAssertEqual(
                 SessionIndexRow.badgeTitle(
@@ -370,7 +369,7 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
                     leadingSlot: .geometricGlyph,
                     showsRuntimeBadge: showsRuntimeBadge
                 ),
-                "Other"
+                showsRuntimeBadge ? "Agy" : nil
             )
             XCTAssertEqual(
                 SessionIndexRow.badgeTitle(
