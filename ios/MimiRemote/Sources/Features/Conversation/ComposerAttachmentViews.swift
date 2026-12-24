@@ -1081,42 +1081,67 @@ struct AddContentPanel: View {
         .scrollIndicators(.hidden)
     }
 
+    private func interactiveShortcutButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tokens: ThemeTokens,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(themeStore.uiFont(.callout, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 36, height: 36)
+                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(themeStore.uiFont(.callout, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                    Text(subtitle)
+                        .font(themeStore.uiFont(.caption))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.leading)
+                Image(systemName: "plus.circle.fill")
+                    .foregroundStyle(tokens.accent)
+            }
+            .padding(10)
+            .frame(minHeight: 54)
+            .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+    }
+
     private func shortcutList(tokens: ThemeTokens) -> some View {
         ScrollView {
             LazyVStack(spacing: 7) {
                 if showsInteractivePromptShortcut {
-                    Button {
-                        onShortcut(A2UIP0Prompt.visiblePrompt())
-                    } label: {
-                        HStack(spacing: 11) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(themeStore.uiFont(.callout, weight: .semibold))
-                                .foregroundStyle(tokens.accent)
-                                .frame(width: 36, height: 36)
-                                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L10n.text("ui.a2ui_shortcut_title"))
-                                    .font(themeStore.uiFont(.callout, weight: .semibold))
-                                    .foregroundStyle(tokens.primaryText)
-                                Text(L10n.text("ui.a2ui_shortcut_subtitle"))
-                                    .font(themeStore.uiFont(.caption))
-                                    .foregroundStyle(tokens.secondaryText)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .multilineTextAlignment(.leading)
-                            Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(tokens.accent)
-                        }
-                        .padding(10)
-                        .frame(minHeight: 54)
-                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_generate"),
+                        subtitle: L10n.text("ui.a2ui_generate_subtitle"),
+                        icon: "wand.and.stars",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.generationPrompt())
                     }
-                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityIdentifier("composer.controls.generate")
+
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_shortcut_title"),
+                        subtitle: L10n.text("ui.a2ui_shortcut_subtitle"),
+                        icon: "slider.horizontal.3",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.visiblePrompt())
+                    }
                     .accessibilityIdentifier("composer.a2ui.prompt")
                 }
 

@@ -39,6 +39,38 @@ final class A2UIFormValidatorTests: XCTestCase {
         XCTAssertTrue(zhPrompt.hasSuffix("\n\n我的需求："))
     }
 
+    func testInteractiveGenerationAndRedoPromptsMatchP0ContractInBothLanguages() throws {
+        let document = try A2UIFormValidator.validate(jsonl: A2UIP0Prompt.writableExampleJSONL)
+        XCTAssertEqual(document.surfaceID, "planOptions")
+
+        for (language, suffix) in [(AppLanguage.english, "\n\nRequest: "), (.simplifiedChinese, "\n\n我的需求：")] {
+            let prompt = A2UIP0Prompt.generationPrompt(for: language)
+            XCTAssertTrue(prompt.contains(A2UIP0Prompt.writableExampleJSONL))
+            XCTAssertTrue(prompt.hasSuffix(suffix))
+            for term in ["A2UI 1.0", ".a2ui.jsonl", ".html", "Markdown", "@path", "dataModel", "ChoicePicker", "Slider"] {
+                XCTAssertTrue(prompt.contains(term), "Missing \(term) in \(language)")
+            }
+            // P0 主线尚未合入 #1604 原生 ProgressRing，不能在原生白名单里承诺该组件。
+            XCTAssertFalse(prompt.contains("ProgressRing"))
+            XCTAssertFalse(prompt.contains("Countdown"))
+
+            let redo = A2UIP0Prompt.redoHTMLPrompt(for: language)
+            for term in ["UTF-8", ".html", "CSS", "JavaScript", "Markdown"] {
+                XCTAssertTrue(redo.contains(term), "Missing \(term) in redo \(language)")
+            }
+        }
+    }
+
+    func testValidationFailureCanRedoAsHTMLPolicyExcludesOversizedPayloads() {
+        XCTAssertFalse(A2UIValidationFailure.payloadTooLarge(actualBytes: 200_000, limitBytes: 131_072).canRedoAsHTML)
+        XCTAssertFalse(A2UIValidationFailure.lineTooLarge(lineNumber: 1, actualBytes: 70_000, limitBytes: 65_536).canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.emptyPayload.canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.malformedJSON(lineNumber: 1).canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.disallowedComponent("ProgressRing").canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.actionOrChecksNotAllowed.canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.sendDataModelNotAllowed.canRedoAsHTML)
+    }
+
     func testRealCodexReleaseCheckPayloadsPassStrictValidation() throws {
         // 真实真机 QA 产物 1（camelCase surfaceId、steps:110、unit:"s"、空多选 checks:[]、中文标签）。
         let camelCasePayload = #"{"version":"1.0","createSurface":{"surfaceId":"releaseCheck","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json","components":[{"id":"root","component":"Column","children":["titleText","hintText","dividerMain","environmentPicker","checksPicker","timeoutSlider"]},{"id":"titleText","component":"Text","text":"发布前检查","variant":"body"},{"id":"hintText","component":"Text","text":"选择目标环境，勾选检查项，并调整超时时长。","variant":"caption"},{"id":"dividerMain","component":"Divider","axis":"horizontal"},{"id":"environmentPicker","component":"ChoicePicker","label":"目标环境","variant":"mutuallyExclusive","displayStyle":"chips","options":[{"label":"模拟器","value":"simulator"},{"label":"iPad","value":"ipad"},{"label":"Mac","value":"mac"}],"value":{"@path":"/release/environment"}},{"id":"checksPicker","component":"ChoicePicker","label":"发布检查项","variant":"multipleSelection","displayStyle":"checkbox","options":[{"label":"单测","value":"unit"},{"label":"真机","value":"device"},{"label":"视觉","value":"visual"},{"label":"文案","value":"copy"}],"value":{"@path":"/release/checks"}},{"id":"timeoutSlider","component":"Slider","label":"超时时长（秒）","min":10,"max":120,"steps":110,"value":{"@path":"/release/timeoutSeconds"},"@metadata":{"extensions":{"unit":"s"}}}],"dataModel":{"release":{"environment":["simulator"],"checks":[],"timeoutSeconds":60}}}}"#

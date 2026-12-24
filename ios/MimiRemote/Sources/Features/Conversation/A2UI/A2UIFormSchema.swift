@@ -84,6 +84,17 @@ enum A2UIValidationFailure: Error, Equatable, LocalizedError {
     var errorDescription: String? {
         L10n.text("ui.a2ui_fallback_detail")
     }
+
+    /// 仅内容畸形、不支持或超出结构预算的校验失败提供「改用离线网页重做」；
+    /// 超大载荷仍保留错误提示与重试路径，避免把体量超限误导为格式不兼容。
+    var canRedoAsHTML: Bool {
+        switch self {
+        case .payloadTooLarge, .lineTooLarge:
+            return false
+        default:
+            return true
+        }
+    }
 }
 
 struct A2UIOptionDescriptor: Equatable, Sendable {

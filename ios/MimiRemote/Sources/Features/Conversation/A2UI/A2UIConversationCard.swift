@@ -33,6 +33,7 @@ private struct A2UIConversationCardBody: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @State private var redoReview: A2UIRedoHTMLReviewSession?
 
     private var cardScope: A2UICardScope {
         controller.cardScope(for: descriptor, messageID: messageID, in: scope)
@@ -59,6 +60,11 @@ private struct A2UIConversationCardBody: View {
             }
         }
         .frame(maxWidth: 580, alignment: .leading)
+        .sheet(item: $redoReview) { session in
+            A2UIRedoHTMLReviewSheetView(session: session, controller: controller)
+                .environmentObject(sessionStore)
+                .environmentObject(themeStore)
+        }
     }
 
     private func collapsedCard(tokens: ThemeTokens) -> some View {
@@ -191,13 +197,28 @@ private struct A2UIConversationCardBody: View {
 
     private func validationFailedCard(failure: A2UIValidationFailure, tokens: ThemeTokens) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let canRedo = controller.redoDestination(for: cardScope, in: scope, sessionStore: sessionStore) != nil
         return VStack(alignment: .leading, spacing: 0) {
             cardHeader(tokens: tokens, showsRefresh: true)
             Divider()
             A2UIFormFallbackView(
                 failure: failure,
                 blockOrdinal: descriptor.anchor,
-                tokens: tokens
+                tokens: tokens,
+                onRedoAsHTML: canRedo ? {
+                    guard let destination = controller.redoDestination(
+                        for: cardScope,
+                        in: scope,
+                        sessionStore: sessionStore
+                    ) else {
+                        return
+                    }
+                    redoReview = A2UIRedoHTMLReviewSession(
+                        cardScope: cardScope,
+                        conversationScope: scope,
+                        destination: destination
+                    )
+                } : nil
             )
             .padding(10)
         }
