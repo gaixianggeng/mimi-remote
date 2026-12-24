@@ -374,7 +374,9 @@ extension SessionStore {
             sessionID: sessionID, page: result.page, firstPageMode: job.loadMode,
             preserveExistingCursorOnEmptyPage: true
         )
-        historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
+        if !current.invalidatedA2UIReuse {
+            historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
+        }
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
         // thread/items/list。这时快照不完整，既不能标 .full 也不能清掉提示。
         let pageReportsIncompleteItems = !(result.page.notice ?? "")
