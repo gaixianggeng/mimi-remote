@@ -96,6 +96,7 @@ extension SessionStore {
                 }
             } else {
                 codexSessionSync.lastSuccess[incoming.id] = nil
+                codexSessionSync.unconfirmed[incoming.id] = nil
                 codexSessionSync.changed.remove(incoming.id)
             }
         }
@@ -176,16 +177,6 @@ extension AppStore {
             DispatchQueue.main.async { [weak self, weak bundle] in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
                 self.memberIndex.receive(update)
-            }
-        }
-    }
-
-    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
-    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
-        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
-            Task { @MainActor in
-                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                self.sessionIndexObserver?(session)
             }
         }
     }

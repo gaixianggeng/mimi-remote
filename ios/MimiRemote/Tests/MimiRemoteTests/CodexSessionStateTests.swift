@@ -55,8 +55,60 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertEqual(CodexDesktopTurn.evidence(latest(.null, held: false), previous: .running("t"), now: now), .unknown)
         XCTAssertEqual(CodexDesktopTurn.evidence(latest(.null, start: 100), previous: nil, now: now), .unknown)
         XCTAssertEqual(CodexDesktopTurn.evidence(latest(.null, start: 100), previous: .running("t"), now: now), .running("t"))
+        XCTAssertEqual(CodexDesktopTurn.evidence(latest(.null, start: 100), previous: .unknown, now: now, observedProgress: true), .running("t"))
+        XCTAssertEqual(CodexDesktopTurn.evidence(latest(.null, held: false), previous: .unknown, now: now, observedProgress: true), .unknown)
         XCTAssertEqual(CodexDesktopTurn.evidence(latest(.int(999)), previous: .running("t"), now: now), .ended("t"))
         XCTAssertNotEqual(CodexDesktopTurn.evidence(latest(.null), previous: .ended("t"), now: now), .running("t"))
+    }
+
+    func testOldOpenTurnNeedsProgressOnTheSameConnectionAndTurn() throws {
+        func observed(_ id: String, _ date: Date, _ time: Date, on other: UUID? = nil) throws -> DesktopTurnSample {
+            var row = session(nil, held: true)
+            row.updatedAt = date
+            row.codexStateConnection = other ?? connection
+            return try XCTUnwrap(DesktopTurnSample(.object([
+                "writerHeldElsewhere": .bool(true),
+                "data": .array([.object([
+                    "id": .string(id), "status": .string("interrupted"), "completedAt": .null
+                ])])
+            ]), session: row, now: time))
+        }
+        let early = now.addingTimeInterval(-15)
+        let first = try observed("t", early, early)
+        let progress = try observed("t", now, now)
+        XCTAssertTrue(progress.advanced(since: first))
+        XCTAssertFalse(progress.advanced(since: nil))
+        XCTAssertFalse(try observed("t", early, now).advanced(since: first))
+        XCTAssertFalse(try observed("other", now, now).advanced(since: first))
+        XCTAssertFalse(try observed("t", now, now, on: UUID()).advanced(since: first))
+        XCTAssertFalse(try observed("t", now, now.addingTimeInterval(60)).advanced(since: first))
+    }
+
+    func testRapidReturnWaitsForPriorEditWithoutAcknowledgingANewerResult() async throws {
+        store.upsert(session(receipt("v", 1, first: unread)))
+        store.selectedSessionID = "s"
+        let target = VisibleCodexResult(
+            lease: store.currentSelectionLease(), connectionID: connection,
+            receipt: store.sessionsByID["s"]?.codexReceipt, turnID: "latest", messageID: "m"
+        )
+        store.codexSessionSync.pendingEdits.insert("s")
+        let wait = Task { await store.visibleSessionReadyToRead(target) }
+        try await Task.sleep(for: .milliseconds(30))
+        store.codexSessionSync.pendingEdits.remove("s")
+        let result = await wait.value
+        XCTAssertEqual(result?.id, "s")
+        store.codexSessionSync.pendingEdits.insert("s")
+        let stale = Task { await store.visibleSessionReadyToRead(target) }
+        try await Task.sleep(for: .milliseconds(30))
+        store.acceptReceipt(receipt("newer", 2, first: unread), for: "s")
+        store.codexSessionSync.pendingEdits.remove("s")
+        let invalidated = await stale.value
+        XCTAssertNil(invalidated)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        store.selectedSessionID = "other"
+        store.selectedSessionID = "s"
+        let previousVisit = await store.visibleSessionReadyToRead(target)
+        XCTAssertNil(previousVisit)
     }
 
     func testReceiptBeforeCompletionIsHiddenDuringWorkAndRevealedWhileStillHeld() throws {
@@ -175,6 +227,20 @@ final class CodexSessionStateTests: XCTestCase {
         let values = try await refresh.value
         XCTAssertEqual(values.count, 1)
         XCTAssertEqual(values["s"]?.position, .manual)
+
+        let beforeOpen = await transport.sentMessages().count
+        let delayed = Task { try await runtime.editReceipt(id: "s", seen: seen, read: true, visibleTurn: "pending") }
+        let initial = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: beforeOpen)
+        transportResponse(transport, id: initial.id, result: #"{"data":[{"id":"pending","status":"interrupted","completedAt":null}]}"#)
+        let recheck = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: beforeOpen + 1)
+        transportResponse(transport, id: recheck.id, result: #"{"data":[{"id":"pending","status":"completed","completedAt":1000}]}"#)
+        let delayedWrite = try await waitForFakeAppServerRequest(transport, method: "thread/readState/update", after: beforeOpen)
+        XCTAssertEqual(delayedWrite.params?["expectedRevision"], .string("opaque"))
+        transportResponse(transport, id: delayedWrite.id, result: #"{"readState":{"revision":"applied","firstUnread":null}}"#)
+        let delayedResult = try await delayed.value
+        XCTAssertFalse(delayedResult.unread)
+        let afterDelayed = await transport.sentMessages().count
+        XCTAssertEqual(afterDelayed, beforeOpen + 3)
 
         let beforeStale = await transport.sentMessages().count
         let stale = Task { try await runtime.editReceipt(id: "s", seen: seen, read: true, visibleTurn: "early") }

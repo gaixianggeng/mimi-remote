@@ -12,9 +12,9 @@
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
 | 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |
 
-## iPhone 真机验收
+## iPhone 和 iPad 真机验收
 
-- 用户要求真机验收时，默认复用已连接的 iPhone、日常 Mimi App、现有配对和真实会话。需要更新时，用 `IOS_TARGET_MODE=device bash ./scripts/ios-dev.sh run` 原位覆盖同一 Bundle ID 的开发包，无需逐次确认。默认不另建验收包或测试会话，不卸载、不清数据、不重置配对。
+- 用户要求真机验收时，核对并锁定用户指定的 iPhone 或 iPad，默认复用日常 Mimi App、现有配对和真实会话。需要更新时，用 `IOS_TARGET_MODE=device IOS_DEVICE_ID="$device_id" bash ./scripts/ios-dev.sh run` 原位覆盖同一 Bundle ID 的开发包，无需逐次确认。默认不另建验收包或测试会话，不卸载、不清数据、不重置配对。
 - 用户协调同一时间只让一个会话操作设备。执行前核对目标、签名和租约，发现占用先等待，不抢锁。完成后释放本次租约。
 - 联动验收对照同一条会话在真实桌面端和手机上的可见状态，核对运行、结束、电脑占用和双向已读未读，记录延迟与差异。优先用当前任务，避免改变无关会话。证据脱敏，明确区分真机实测、示例和未验证项。
 

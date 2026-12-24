@@ -37,6 +37,37 @@ final class DesktopStatusRows {
     var visibleIDs: Set<SessionID> { Set(counts.keys) }
 }
 
+/// A lock and an old unfinished turn are insufficient on first load. Wait for
+/// the same open turn to advance while this connection is observing it.
+struct DesktopTurnSample {
+    let connection: UUID
+    let turn: String
+    let updated: Date
+    let observed: Date
+
+    init?(_ result: CodexAppServerJSONValue, session: AgentSession, now: Date) {
+        guard let connection = session.codexStateConnection,
+              result["writerHeldElsewhere"]?.boolValue == true,
+              let last = result["data"]?.arrayValue?.first,
+              let id = last["id"]?.stringValue, !id.isEmpty,
+              let status = last["status"]?.stringValue, ["inProgress", "interrupted"].contains(status),
+              last["completedAt"] == .null,
+              let date = [session.externalSyncState?.transcriptUpdatedAt, session.updatedAt].compactMap({ $0 }).max()
+        else { return nil }
+        self.connection = connection
+        turn = id
+        updated = date
+        observed = now
+    }
+
+    func advanced(since previous: Self?) -> Bool {
+        guard let previous, previous.connection == connection, previous.turn == turn else { return false }
+        return updated > previous.updated && updated > previous.observed.addingTimeInterval(-1)
+            && (-5...45).contains(observed.timeIntervalSince(updated))
+            && (0...45).contains(observed.timeIntervalSince(previous.observed))
+    }
+}
+
 extension SessionStore {
     struct Probe {
         let id: SessionID
@@ -136,6 +167,7 @@ extension SessionStore {
         // the last observation only until its existing expiry, without renewing it.
         guard let held = result["writerHeldElsewhere"]?.boolValue else { return }
         guard held else {
+            codexSessionSync.unconfirmed[probe.id] = nil
             codexSessionSync.lastSuccess[probe.id] = nil
             codexSessionSync.changed.remove(probe.id)
             updateSession(probe.id) {
@@ -146,7 +178,12 @@ extension SessionStore {
             return
         }
         let now = sessionListNow()
-        let next = CodexDesktopTurn.evidence(result, previous: probe.previous, now: now)
+        let sample = DesktopTurnSample(result, session: current, now: now)
+        let next = CodexDesktopTurn.evidence(
+            result, previous: probe.previous, now: now,
+            observedProgress: sample?.advanced(since: codexSessionSync.unconfirmed[probe.id]) == true
+        )
+        codexSessionSync.unconfirmed[probe.id] = next == .unknown ? sample : nil
         if case .running = next {
             codexSessionSync.lastSuccess[probe.id] = now
         } else {

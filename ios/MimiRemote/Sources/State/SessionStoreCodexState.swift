@@ -9,12 +9,14 @@ struct CodexSessionSync {
     var changed: Set<SessionID> = []
     var lastCheck: [SessionID: Date] = [:]
     var lastSuccess: [SessionID: Date] = [:]
+    var unconfirmed: [SessionID: DesktopTurnSample] = [:]
 
     mutating func prune(_ valid: Set<SessionID>) {
         newestReceipt = newestReceipt.filter { valid.contains($0.key) }
         manualUnread = manualUnread.filter { valid.contains($0.key) }
         changed.formIntersection(valid)
         lastCheck = lastCheck.filter { valid.contains($0.key) }
+        unconfirmed = unconfirmed.filter { valid.contains($0.key) }
         lastSuccess = lastSuccess.filter { valid.contains($0.key) }
     }
 }
@@ -67,12 +69,14 @@ extension SessionStore {
                 session.desktopTurn = previous?.desktopTurn ?? .unknown
             } else {
                 session.desktopTurn = .unknown
+                codexSessionSync.unconfirmed[id] = nil
                 if previous?.writerHeldElsewhere == false { codexSessionSync.changed.insert(id) }
                 codexSessionSync.lastCheck[id] = nil
                 codexSessionSync.lastSuccess[id] = nil
             }
         } else {
             session.desktopTurn = nil
+            codexSessionSync.unconfirmed[id] = nil
             codexSessionSync.lastSuccess[id] = nil
             codexSessionSync.changed.remove(id)
         }
@@ -151,11 +155,26 @@ extension SessionStore {
         }
     }
 
-    func acknowledgeVisibleResult(_ target: VisibleCodexResult) async {
-        guard isSelectionLeaseCurrent(target.lease), let id = target.lease.sessionID,
+    /// A previous visit may still be finishing its read-only boundary check.
+    /// Wait only for that in-flight operation. Never inherit a new revision
+    /// or retry a write after a conflict.
+    func visibleSessionReadyToRead(_ target: VisibleCodexResult) async -> AgentSession? {
+        guard let id = target.lease.sessionID else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !Task.isCancelled, isSelectionLeaseCurrent(target.lease),
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
-              isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease else { return }
+              isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease {
+            if !codexSessionSync.pendingEdits.contains(id) { return session }
+            guard ContinuousClock.now < deadline else { return nil }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
+        }
+        return nil
+    }
+
+    func acknowledgeVisibleResult(_ target: VisibleCodexResult) async {
+        guard let session = await visibleSessionReadyToRead(target) else { return }
+        let id = session.id
         if session.codexReceipt == nil {
             markHistorySessionRead(id)
         } else {

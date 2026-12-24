@@ -46,7 +46,8 @@ enum CodexDesktopTurn: Hashable, Sendable {
     case ended(String)
 
     static func evidence(
-        _ result: CodexAppServerJSONValue?, previous: Self?, now: Date
+        _ result: CodexAppServerJSONValue?, previous: Self?, now: Date,
+        observedProgress: Bool = false
     ) -> Self {
         guard result?["writerHeldElsewhere"]?.boolValue == true,
               let last = result?["data"]?.arrayValue?.first,
@@ -55,11 +56,12 @@ enum CodexDesktopTurn: Hashable, Sendable {
         if end == .null {
             if previous == .ended(id) { return .ended(id) }
             guard status == "inProgress" || status == "interrupted" else { return .unknown }
-            // A crashed owner can leave an incomplete old turn. Only continue
-            // verified work or accept a recent start on first observation.
+            // An old incomplete turn alone is inconclusive. A long-running
+            // task can also be confirmed by progress observed across checks.
             if previous == .running(id) { return .running(id) }
-            guard let start = last["startedAt"]?.intValue, start > 0,
-                  (-30...300).contains(now.timeIntervalSince1970 - Double(start)) else { return .unknown }
+            guard let start = last["startedAt"]?.intValue, start > 0 else { return .unknown }
+            let age = now.timeIntervalSince1970 - Double(start)
+            guard age >= -30, age <= 300 || observedProgress else { return .unknown }
             return .running(id)
         }
         guard ["completed", "failed", "interrupted"].contains(status),
@@ -134,7 +136,15 @@ extension CodexAppServerSessionRuntime {
             throw CancellationError()
         }
         if let visibleTurn {
-            let response = try await probeDesktopTurn(id, on: seen.connectionID)
+            var response = try await probeDesktopTurn(id, on: seen.connectionID)
+            // The final reply can render just before its completion is durable.
+            // Recheck this same open turn once, before sending any edit.
+            if let pending = response?["data"]?.arrayValue?.first,
+               pending["id"]?.stringValue == visibleTurn, pending["completedAt"] == .null,
+               let status = pending["status"]?.stringValue, status == "inProgress" || status == "interrupted" {
+                try await Task.sleep(for: .milliseconds(800))
+                response = try await probeDesktopTurn(id, on: seen.connectionID)
+            }
             guard let last = response?["data"]?.arrayValue?.first,
                   last["id"]?.stringValue == visibleTurn, last["status"]?.stringValue == "completed",
                   (last["completedAt"]?.intValue ?? 0) > 0 else { throw CancellationError() }
