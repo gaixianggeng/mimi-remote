@@ -72,7 +72,18 @@ extension SessionStore {
     var isRetryingSelectedWriterConflict: Bool {
         guard let lease = selectedWriterConflictLease else { return false }
         return writerConflictRetryLease == lease
-            && (isRefreshingSelectedSession || webSocketStatus == .connecting)
+            && (isRefreshingSelectedSession || webSocketStatus == .connecting
+                || selectedSession?.writerHeldElsewhere == false)
+    }
+
+    func beginWriterConflictReconnectIfReleased(for session: AgentSession) -> HostSessionLease? {
+        guard hasActiveWriterConflict(sessionID: session.id),
+              session.writerHeldElsewhere == false,
+              !shouldEnterDesktopHeldModeWithoutWriterAttach(session) else { return nil }
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
+        guard desktopQueues[lease]?.isSending != true else { return nil }
+        writerConflictRetryLease = lease
+        return lease
     }
 
     /// 本机共享模式下，已通过只读锁检测或历史冲突确认为电脑端占用的 Codex 会话，
@@ -233,12 +244,19 @@ extension SessionStore {
     }
 
     // 外部进程还在运行时也可能上报 interrupted，此时没有 interruptedAt。
-    func refreshDesktopQueueInterruption(for lease: HostSessionLease) async {
+    func refreshDesktopQueueInterruption(for lease: HostSessionLease, userInitiated: Bool = false) async {
         guard desktopQueueLease == lease, let state = desktopQueues[lease], state.available,
               !state.isSending, !isNetworkUnavailable, let source = selectedSession else { return }
         let selection = currentSelectionLease()
         let checkID = UUID()
         desktopProgressCheckID = checkID
+        let tracksChecking = userInitiated && state.pendingID == nil && !state.isChecking
+        if tracksChecking { desktopQueues[lease]?.isChecking = true }
+        defer {
+            if tracksChecking, desktopProgressCheckID == checkID, desktopQueues[lease]?.pendingID == nil {
+                desktopQueues[lease]?.isChecking = false
+            }
+        }
         do {
             let snapshot = try await desktopContinuationClient(for: lease.sessionID)
                 .desktopSnapshot(sessionID: lease.sessionID, includeInterrupted: true)
@@ -247,13 +265,20 @@ extension SessionStore {
                   desktopQueues[lease]?.pendingID == state.pendingID,
                   desktopQueues[lease]?.latestTurnID == state.latestTurnID else { return }
             if let snapshot {
-                guard snapshot.sessionID == lease.sessionID, snapshot.cwd == source.dir,
-                      state.latestTurnID == nil || state.latestTurnID == snapshot.turnID else { return }
-            }
-            let stopped = snapshot?.interruptedAt != nil && snapshot?.goal != .active && snapshot?.firstQueued != nil
-            let turnID = stopped ? snapshot?.turnID : nil
-            if desktopQueues[lease]?.interruptedTurnID != turnID {
-                desktopQueues[lease]?.interruptedTurnID = turnID
+                guard snapshot.sessionID == lease.sessionID,
+                      WorkspacePathIdentity.normalizedPath(snapshot.cwd) == WorkspacePathIdentity.normalizedPath(source.dir)
+                else { return }
+                let stopped = snapshot.interruptedAt != nil && snapshot.goal != .active && snapshot.firstQueued != nil
+                if stopped, let latest = state.latestTurnID, latest != snapshot.turnID {
+                    // 旧回合中断不覆盖已更新回合；但电脑恢复并启动新回合时应立即清除暂停态。
+                    return
+                }
+                let turnID = stopped ? snapshot.turnID : nil
+                if desktopQueues[lease]?.interruptedTurnID != turnID {
+                    desktopQueues[lease]?.interruptedTurnID = turnID
+                }
+            } else if desktopQueues[lease]?.interruptedTurnID != nil {
+                desktopQueues[lease]?.interruptedTurnID = nil
             }
         } catch {
             // 旧主机可能不支持只读快照。保留最后的已知状态，不用等待时长代替。
@@ -410,11 +435,13 @@ extension SessionStore {
     // 仅关闭本机的等待提示，不删除电脑上的消息，也不推断本轮已经中断。
     func dismissStalledDesktopText(for lease: HostSessionLease, id: ClientMessageID) {
         guard desktopQueueLease == lease,
-              let state = desktopQueues[lease],
+              var state = desktopQueues[lease],
               state.pendingID == id,
               state.delivery == .queued,
               state.queueWaitTimedOut else { return }
-        desktopQueues[lease] = desktopQueues[lease]?.readyForNextMessage
+        // 多条排队同时等待超时时一次收起本机提示，避免弹出更早的过期回执让提示条反复残留。
+        state.earlierReceipts.removeAll()
+        desktopQueues[lease] = state.readyForNextMessage
     }
 
     // 清空连接前保留当前主机的输入。已提交的消息只能核对，不能变回可重复发送的草稿。

@@ -1573,39 +1573,59 @@ extension ComposerView {
     }
 
     @ViewBuilder
+    private var runningControlActions: some View {
+        HStack(spacing: 8) {
+            if foldsRunningFollowUpDeliveryIntoOptions {
+                Menu {
+                    followUpDeliveryMenuItems
+                } label: {
+                    Label(
+                        guidedFollowUpEnabled && canUseGuidedFollowUp
+                            ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send"),
+                        systemImage: "chevron.down"
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("composer.deliveryChoice")
+            }
+            Button { sessionStore.interruptSelectedTurn() } label: {
+                Label(L10n.text("ui.control_stop"), systemImage: "stop.fill")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!canInterruptSelectedSession)
+            .accessibilityIdentifier("composer.stopCurrentReply")
+        }
+    }
+
+    @ViewBuilder
     var composerStatusTray: some View {
         if showsTurnStopButton,
            let session = sessionStore.selectedSession, sessionStore.supportsCodexThreadManagement(session) {
-            HStack(spacing: 8) {
-                Label(
-                    canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
-                    systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
-                )
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("composer.controllable")
-                Spacer(minLength: 0)
-                if foldsRunningFollowUpDeliveryIntoOptions, primaryComposerAction != .stopCurrentReply {
-                    Menu {
-                        followUpDeliveryMenuItems
-                    } label: {
-                        Label(
-                            guidedFollowUpEnabled && canUseGuidedFollowUp
-                                ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send"),
-                            systemImage: "chevron.down"
-                        )
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+            let statusLabel = Label(
+                canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
+                systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
+            )
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityIdentifier("composer.controllable")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    statusLabel.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    if primaryComposerAction != .stopCurrentReply {
+                        runningControlActions.fixedSize(horizontal: true, vertical: false)
                     }
-                    .accessibilityIdentifier("composer.deliveryChoice")
                 }
-                if primaryComposerAction != .stopCurrentReply {
-                    Button { sessionStore.interruptSelectedTurn() } label: {
-                        Label(L10n.text("ui.control_stop"), systemImage: "stop.fill")
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                VStack(alignment: .leading, spacing: 2) {
+                    statusLabel
+                    if primaryComposerAction != .stopCurrentReply {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            runningControlActions
+                        }
                     }
-                    .disabled(!canInterruptSelectedSession)
-                    .accessibilityIdentifier("composer.stopCurrentReply")
                 }
             }
             .padding(.horizontal, 10)

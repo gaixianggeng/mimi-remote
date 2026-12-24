@@ -1587,6 +1587,111 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertTrue(queue.writes.isEmpty)
     }
 
+    func testReopenAfterListReleaseSurvivesSparseRefreshAndBlocksQueueDuringReconnect() async throws {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "fixture"
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        await store.prepareDesktopQueue(for: lease)
+        store.updateDesktopText("重连中保留草稿", for: lease)
+        store.returnToSessionList()
+
+        var released = fixture.source
+        released.writerHeldElsewhere = false
+        store.mergeSessionPage([released])
+        // 后续稀疏刷新不含 writerHeldElsewhere 时，不能把已确认释放的会话重新翻回占用态。
+        store.mergeSessionPage([fixture.source])
+        let afterSparse = try XCTUnwrap(store.sessionsByID[lease.sessionID])
+        XCTAssertEqual(afterSparse.writerHeldElsewhere, false)
+        XCTAssertFalse(store.shouldEnterDesktopHeldModeWithoutWriterAttach(afterSparse))
+
+        let opened = await store.selectSession(afterSparse)
+        XCTAssertTrue(opened)
+        XCTAssertTrue(store.isRetryingSelectedWriterConflict)
+        XCTAssertNil(store.desktopQueueLease)
+        await store.sendDesktopText(for: lease)
+        XCTAssertTrue(queue.writes.isEmpty)
+
+        let socket = try XCTUnwrap(store.webSocket as? MockWebSocketClient)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertFalse(store.isRetryingSelectedWriterConflict)
+        XCTAssertTrue(store.canControlSession(store.selectedSession))
+        XCTAssertEqual(store.composerDraft(for: .session(lease.sessionID)).text, "重连中保留草稿")
+    }
+
+    func testDesktopInterruptionClearsOnNextTurnWithNormalizedPathAndIgnoresStaleTurn() async {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let id = lease.sessionID
+        store.desktopQueues[lease]?.latestTurnID = "turn-1"
+        store.updateDesktopText("继续", for: lease)
+
+        desktop.snapshots[id] = DesktopTurnSnapshot(
+            sessionID: id, cwd: fixture.source.dir + "/", turnID: "turn-1", interruptedAt: Date(),
+            goal: nil, firstQueued: .init(id: "head", clientID: "q", preview: "text"), supportsQueueStart: true
+        )
+        await store.refreshDesktopQueueInterruption(for: lease, userInitiated: true)
+        XCTAssertEqual(store.desktopQueues[lease]?.interruptedTurnID, "turn-1")
+        XCTAssertEqual(store.desktopQueues[lease]?.isChecking, false)
+        XCTAssertEqual(store.desktopQueues[lease]?.canSend, false)
+
+        // 电脑恢复并启动新回合时，即使本机 latestTurnID 尚未刷新，也应解除暂停态。
+        desktop.snapshots[id] = DesktopTurnSnapshot(
+            sessionID: id, cwd: fixture.source.dir + "/", turnID: "turn-2", interruptedAt: nil,
+            goal: nil, firstQueued: nil, supportsQueueStart: true
+        )
+        await store.refreshDesktopQueueInterruption(for: lease, userInitiated: true)
+        XCTAssertNil(store.desktopQueues[lease]?.interruptedTurnID)
+        XCTAssertEqual(store.desktopQueues[lease]?.canSend, true)
+
+        // 本机已推进到 turn-2 时，旧回合 turn-1 的中断快照不得重新锁住输入。
+        store.desktopQueues[lease]?.latestTurnID = "turn-2"
+        desktop.snapshots[id] = DesktopTurnSnapshot(
+            sessionID: id, cwd: fixture.source.dir, turnID: "turn-1", interruptedAt: Date(),
+            goal: nil, firstQueued: .init(id: "head", clientID: "q", preview: "text"), supportsQueueStart: true
+        )
+        await store.refreshDesktopQueueInterruption(for: lease)
+        XCTAssertNil(store.desktopQueues[lease]?.interruptedTurnID)
+    }
+
+    func testDismissStalledDesktopTextClearsAllQueuedReceiptsInOneAction() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("first", for: lease)
+        await store.sendDesktopText(for: lease)
+        store.updateDesktopText("second", for: lease)
+        await store.sendDesktopText(for: lease)
+        store.updateDesktopText("unsent", for: lease)
+        let latestID = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        store.desktopQueues[lease]?.earlierReceipts[0].deadline = .now.advanced(by: .seconds(-5))
+        store.desktopQueues[lease]?.waitDeadline = .now.advanced(by: .seconds(-1))
+        await store.waitForDesktopQueueDeadline(for: lease, id: latestID)
+        XCTAssertEqual(store.desktopQueues[lease]?.queueWaitTimedOut, true)
+
+        store.dismissStalledDesktopText(for: lease, id: latestID)
+        XCTAssertNil(store.desktopQueues[lease]?.pendingID)
+        XCTAssertEqual(store.desktopQueues[lease]?.receipts, [])
+        XCTAssertEqual(store.desktopQueues[lease]?.queueWaitTimedOut, false)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "unsent")
+        XCTAssertEqual(desktop.writes, ["first", "second"])
+    }
+
+    func testCanOpenDesktopSideChatMatchesDirectoryBoundary() {
+        let (fixture, _) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        XCTAssertTrue(store.canOpenDesktopSideChat(for: lease))
+        store.projects = [AgentProject(id: fixture.source.projectID, name: fixture.source.project, path: fixture.source.dir + "/other")]
+        XCTAssertFalse(store.canOpenDesktopSideChat(for: lease))
+    }
+
     func testUnsupportedDesktopQueueStillReprobesOnReenterWithoutPassiveConnectingOverlay() async throws {
         let project = makeProject(id: "proj-unsupported-reenter")
         let session = makeSession(

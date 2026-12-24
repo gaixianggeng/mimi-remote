@@ -56,16 +56,21 @@ extension SessionStore {
         return excerpt.isEmpty ? nil : L10n.text("ui.desktop_excerpt_intro") + "\n\n" + excerpt
     }
 
-    // 创建本地草稿，不发起服务器 fork，也不自动发送所选片段。
-    func openDesktopSideChat(_ lease: HostSessionLease, excerpt: String) throws {
+    func canOpenDesktopSideChat(for lease: HostSessionLease) -> Bool {
         guard desktopQueueLease == lease, let source = selectedSession, source.allowsDirectInput,
               source.cwdMissing != true, !archivedSessionIDs.contains(source.id),
               desktopHandoffInFlight == nil, desktopQueues[lease]?.isSending != true,
-              !excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let project = sidebarProjectsByID[source.projectID] ?? projectsByID[source.projectID],
               !project.path.isEmpty,
               WorkspacePathIdentity.normalizedPath(project.path) == WorkspacePathIdentity.normalizedPath(source.dir),
-              !sessions.contains(where: \.isLocalDraft),
+              !sessions.contains(where: \.isLocalDraft) else { return false }
+        return true
+    }
+
+    // 创建本地草稿，不发起服务器 fork，也不自动发送所选片段。
+    func openDesktopSideChat(_ lease: HostSessionLease, excerpt: String) throws {
+        guard canOpenDesktopSideChat(for: lease), let source = selectedSession,
+              !excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               createLocalDraftSession(
                   optionalProjectID: source.projectID, runtimeProvider: source.runtimeProvider ?? source.source,
                   ifCurrent: currentSelectionLease()

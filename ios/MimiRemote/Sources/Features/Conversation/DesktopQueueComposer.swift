@@ -46,9 +46,13 @@ struct DesktopQueueContainer: View {
                     onSend: { Task { await store.sendDesktopText(for: lease) } },
                     onCheck: {
                         Task {
-                            if let id = state.pendingID { await store.checkDesktopQueue(for: lease, id: id) }
+                            if let id = state.pendingID {
+                                await store.checkDesktopQueue(for: lease, id: id)
+                            } else {
+                                store.refreshDesktopQueueHistory(for: lease)
+                            }
                             await store.refreshDesktopSettings(for: lease)
-                            await store.refreshDesktopQueueInterruption(for: lease)
+                            await store.refreshDesktopQueueInterruption(for: lease, userInitiated: true)
                         }
                     },
                     recovery: recoveryAction(for: state),
@@ -270,7 +274,7 @@ struct DesktopQueueComposer: View {
                         .font(.footnote)
                         .foregroundStyle(tokens.warning)
                         .padding(.horizontal, 10)
-                        .accessibilityIdentifier("desktopQueue.status")
+                        .accessibilityIdentifier(isWarningStatus ? "desktopQueue.rejectedDraft" : "desktopQueue.status")
                 }
                 if state.delivery != nil && (state.pendingID == nil || isWarningStatus) {
                     embeddedStatusRow(tokens: tokens)
@@ -530,6 +534,15 @@ struct DesktopQueueComposer: View {
         return L10n.format("ui.desktop_receipts_count", state.receipts.count)
     }
 
+    private func receiptStatus(for receipt: DesktopQueueState.Receipt) -> String {
+        if offline { return L10n.text("ui.desktop_offline") }
+        if receipt.id == state.pendingID { return status }
+        if let deadline = receipt.deadline, deadline <= .now {
+            return L10n.text("ui.desktop_queue_stalled")
+        }
+        return L10n.text("ui.desktop_queue_pending")
+    }
+
     private var receiptList: some View {
         NavigationStack {
             List {
@@ -537,7 +550,7 @@ struct DesktopQueueComposer: View {
                     ForEach(state.receipts) { receipt in
                         VStack(alignment: .leading, spacing: 5) {
                             Text(receipt.text).textSelection(.enabled)
-                            Text(receipt.id == state.pendingID ? status : L10n.text("ui.desktop_queue_pending"))
+                            Text(receiptStatus(for: receipt))
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }

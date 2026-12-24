@@ -119,7 +119,7 @@ struct DesktopContinuationSheet: View {
                     if isFork && noCompleteTurn && !busy {
                         if store.sessions.contains(where: \.isLocalDraft) {
                             Text(L10n.text("ui.desktop_existing_draft")).font(.footnote)
-                        } else if !excerpt.isEmpty {
+                        } else if !excerpt.isEmpty, store.canOpenDesktopSideChat(for: lease) {
                             Text(L10n.text("ui.desktop_excerpt_detail")).font(.footnote)
                             Text(excerpt).font(.callout).textSelection(.enabled)
                         }
@@ -234,7 +234,7 @@ struct DesktopContinuationSheet: View {
     private var actions: some View {
         if isFork {
             if noCompleteTurn {
-                if !excerpt.isEmpty, !store.sessions.contains(where: \.isLocalDraft) {
+                if !excerpt.isEmpty, store.canOpenDesktopSideChat(for: lease) {
                     actionButton(L10n.text("ui.desktop_side_chat"), identifier: "desktopFork.sideChat") {
                         do {
                             try store.openDesktopSideChat(lease, excerpt: excerpt)
