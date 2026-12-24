@@ -51,16 +51,30 @@ extension CodexAppServerSessionRuntime {
         if negotiated, var params = request.params?.objectValue {
             params["mimiHistoryChunks"] = .bool(true)
             spec = CodexAppServerRequestSpec(method: request.method, params: .object(params))
+            if request.method == "thread/turns/list" { spec.localTurnPageID = UUID() }
         }
-        let result = try await sendRecoveringFromStaleInitialization(spec, timeout: timeout)
+        var source: CodexAppServerConnection?
+        let result = try await sendRecoveringFromStaleInitialization(spec, timeout: timeout) {
+            source = $0
+        }
         let boundary = firstPageSessionID.map(makeHistoryReplayBoundary)
         guard negotiated, let manifest = result?.objectValue?["mimiHistoryPage"] else {
             return (result, boundary)
         }
-        guard result?.objectValue?.count == 1 else { throw HistoryChunkFailure.invalidContent }
-        let value = try await Self.readHistoryChunks(manifest) { id in
-            if let readChunk { return try await readChunk(id) }
-            return try await self.readHistoryOutput(id: id)
+        let value: CodexAppServerJSONValue
+        do {
+            guard result?.objectValue?.count == 1 else { throw HistoryChunkFailure.invalidContent }
+            value = try await Self.readHistoryChunks(manifest) { id in
+                if let readChunk { return try await readChunk(id) }
+                return try await self.readHistoryOutput(id: id)
+            }
+            try Task.checkCancellation()
+        } catch {
+            if let id = spec.localTurnPageID { await source?.finishChunkedTurnPage(id, value: nil) }
+            throw error
+        }
+        if let id = spec.localTurnPageID, let source, source === connection {
+            await source.finishChunkedTurnPage(id, value: value)
         }
         return (value, boundary)
     }

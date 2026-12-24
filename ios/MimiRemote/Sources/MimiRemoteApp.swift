@@ -617,6 +617,8 @@ struct MimiRemoteApp: App {
             DebugAgyHTMLPreviewFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-a2ui-p0-gallery") {
             DebugA2UIP0GalleryFixture()
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-a2ui-conversation") {
+            DebugA2UIConversationFixture()
         } else if ProcessInfo.processInfo.arguments.contains("--debug-desktop-queue-fixture") {
             DebugDesktopQueueFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-seed-perf-workspace-ui") {
