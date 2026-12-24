@@ -35,6 +35,10 @@ struct MimiRelayStatusHeader: View {
 struct MimiRelayTicket: View {
     let entitlement: ManagedConnectionEntitlement
     @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .caption) private var badgeSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 22
+    @ScaledMetric(relativeTo: .subheadline) private var dateSize: CGFloat = 15
 
     private var legacy: Bool { entitlement.productID == ManagedConnectionProductID.betaRedemption }
 
@@ -56,39 +60,51 @@ struct MimiRelayTicket: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(badge)
-                .font(themeStore.uiFont(.caption, weight: .semibold))
-                .padding(.horizontal, 11).padding(.vertical, 6)
-                .background(.white.opacity(0.18), in: Capsule())
-                .padding(.bottom, 8)
-            Text(title).font(themeStore.uiFont(.title2, weight: .bold))
-            let date = entitlement.expiresAt.formatted(date: .abbreviated, time: .omitted)
-            Text(entitlement.status == .trial
-                ? L10n.format("ui.relay_ticket_trial", date)
-                : L10n.format("ui.managed_subscription_valid_until", date))
-                .font(themeStore.uiFont(.subheadline))
+        // 先保证套餐和有效期可读。并排放不下时让文字独占整行并自然换行。
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                details.fixedSize()
+                Spacer(minLength: 12)
+                Image("MimiRelayTicketArtwork")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(minWidth: 72, idealWidth: 72, maxWidth: 118, maxHeight: 118)
+                    .accessibilityHidden(true)
+            }
+            details.fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(.white)
         .padding(20)
         .frame(maxWidth: .infinity, minHeight: 158, alignment: .leading)
-        .background {
-            GeometryReader { proxy in
-                Image("MimiRelayHero")
-                    .resizable().scaledToFill()
-                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
-                    .clipped()
-                    .overlay {
-                        LinearGradient(
-                            colors: [Color(red: 0.21, green: 0.055, blue: 0.23), Color(red: 0.24, green: 0.06, blue: 0.27).opacity(0.86), .black.opacity(0.38)],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                    }
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.15, green: 0.05, blue: 0.13),
+                    Color(red: 0.28, green: 0.08, blue: 0.21),
+                    Color(red: 0.47, green: 0.19, blue: 0.32)
+                ],
+                startPoint: .bottomLeading, endPoint: .topTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 22)
+        )
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("settings.managedSubscription.ticket")
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(badge)
+                .font(themeStore.uiFont(size: badgeSize, weight: .semibold))
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(.white.opacity(0.18), in: Capsule())
+                .padding(.bottom, 8)
+            Text(title).font(themeStore.uiFont(size: titleSize, weight: .bold))
+            let date = entitlement.expiresAt.formatted(.dateTime.year().month().day().locale(locale))
+            Text(entitlement.status == .trial
+                ? L10n.format("ui.relay_ticket_trial", date)
+                : L10n.format("ui.managed_subscription_valid_until", date))
+                .font(themeStore.uiFont(size: dateSize))
+        }
     }
 }
 
