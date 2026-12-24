@@ -205,6 +205,7 @@ struct ConversationTimelineView: View {
         let automaticPreviewMessageID: String? = (explicitSessionID == nil && isDetailActive && isTimelineReadable)
             ? ConversationPreviewTarget.latestReply(in: timelineItems)
             : nil
+        let readTarget = visibleReadTarget(latest: automaticPreviewMessageID, rows: timelineItems)
         let environmentBridge = makeEnvironmentBridge(automaticPreviewMessageID: automaticPreviewMessageID)
         let environmentToken = makeEnvironmentToken(
             rowContext: rowContext,
@@ -299,6 +300,12 @@ struct ConversationTimelineView: View {
             ) {
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
+        }
+        .task(id: readTarget) {
+            guard let readTarget else { return }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard !Task.isCancelled, scrollController.visibleTailRows.contains(readTarget.messageID) else { return }
+            await sessionStore.acknowledgeVisibleResult(readTarget)
         }
         .onAppear {
             guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
@@ -762,6 +769,25 @@ struct ConversationTimelineView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleCodexResult? {
+        guard let latest, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
+              scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
+              let id = displayedSessionID, let session = sessionStore.sessionsByID[id],
+              let connection = session.codexStateConnection, sessionStore.isHistorySessionUnread(session),
+              !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
+        for case let .message(message) in rows.reversed()
+            where (message.stableID ?? message.id.uuidString) == latest {
+            let rowID = ConversationTimelineItem.message(message).id
+            guard let turn = message.turnID, !turn.isEmpty,
+                  scrollController.visibleTailRows.contains(rowID) else { return nil }
+            return VisibleCodexResult(
+                lease: sessionStore.currentSelectionLease(), connectionID: connection,
+                receipt: session.codexReceipt, turnID: turn, messageID: rowID
+            )
+        }
+        return nil
     }
 
     private func shouldShowReturnToTailButton(timelineItems: [ConversationTimelineItem]) -> Bool {

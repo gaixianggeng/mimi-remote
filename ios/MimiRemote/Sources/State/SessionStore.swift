@@ -531,6 +531,8 @@ final class SessionStore: ObservableObject {
     #if DEBUG
     var historyReadSyncCountForTesting = 0
     #endif
+    let desktopStatusRows = DesktopStatusRows()
+    var codexSessionSync = CodexSessionSync()
     var historyReadStateBySessionID: [SessionID: SessionHistoryReadState] = [:]
     var sessionArchiveMutationToken: UInt64 = 0
     var sessionArchiveMutationsByKey: [ScopedSessionID: SessionArchiveMutation] = [:]

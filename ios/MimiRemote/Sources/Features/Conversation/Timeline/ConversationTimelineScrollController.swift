@@ -102,7 +102,8 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private var metrics: ConversationTimelineScrollMetrics?
     @ObservationIgnored private var interactionStartOffset: CGFloat?
     @ObservationIgnored private var ownsAnimation = false
-    @ObservationIgnored private var isTailVisible = false
+    @ObservationIgnored private(set) var isTailVisible = false
+    private(set) var visibleTailRows: Set<String> = []
     @ObservationIgnored private var attemptedInitialPosition = false
     @ObservationIgnored private var awaitingNativeTailHandoff = false
     @ObservationIgnored private var inputGeneration = 0
@@ -186,6 +187,7 @@ final class ConversationTimelineScrollController {
             isReadable = false
             attemptedInitialPosition = false
             isTailVisible = false
+            visibleTailRows = []
             metrics = nil
         } else if snapshot.changes.contains(.localSubmission) {
             // 来源层保留明确发送意图，即使同一批次的尾消息已经变成 assistant 也不能丢失。
@@ -362,9 +364,11 @@ final class ConversationTimelineScrollController {
         }
     }
 
-    func tailVisibilityChanged(_ visible: Bool, epoch expectedEpoch: Int) {
+    func tailVisibilityChanged(_ visible: Bool, epoch expectedEpoch: Int, rows: Set<String> = []) {
         guard isActive, epoch == expectedEpoch else { return }
         isTailVisible = visible
+        let visibleRows = visible ? rows : []
+        if visibleTailRows != visibleRows { visibleTailRows = visibleRows }
         confirmInitialPosition()
     }
 
@@ -539,6 +543,7 @@ final class ConversationTimelineScrollController {
         rowIDs = []
         metrics = nil
         isTailVisible = false
+        visibleTailRows = []
         attemptedInitialPosition = false
         ownsAnimation = false
         isActive = true

@@ -572,6 +572,7 @@ struct SessionHistoryReadState: Codable, Equatable {
     var completionObservedAt: Date?
     var observedRunning = false
     var pendingTurnID: TurnID?
+    var pendingExternalTurn: Bool?
 
     var isUnread: Bool {
         guard let latestCompletion else {
@@ -1895,6 +1896,7 @@ extension SessionStore {
                 lastSyncReason: nil
             )
         }
+        reconcileCodexState(&incoming)
         let ownershipPreserved = sessionPreservingSubagentOwnership(incoming)
         let preserved = sessionPreservingLocalCompletedGoal(
             sessionPreservingLocalCompletedStatus(sessionPreservingActiveApproval(ownershipPreserved))

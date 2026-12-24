@@ -272,6 +272,7 @@ actor CodexAppServerSessionRuntime {
     var completedDeferredStateReplaySessionIDs: Set<SessionID> = []
     // 列表级实时更新（#683）：没有邮箱的会话收到权威快照（状态、持有方、标题）时交给它，
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
+    var receiptObserver: (@Sendable (SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
@@ -4087,6 +4088,10 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
+        if notification.method == "thread/readState/changed" {
+            receiveReadReceipt(notification.params)
+            return
+        }
         if notification.method == "_mimi/turn/promptSuggestion" || notification.method == "thread/claudeProgress/updated" {
             // Mimi 的 Claude 扩展，不作为 Codex 原生能力，也不改变已完成回合的活动状态。
             if runtimeProvider == "claude", let event = projector.project(notification) { emit(event) }

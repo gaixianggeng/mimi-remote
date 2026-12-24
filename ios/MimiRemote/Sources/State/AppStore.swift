@@ -84,6 +84,7 @@ final class AppStore: ObservableObject {
     private var runtimeRoutesHostKey: String?
     /// SessionStore 注入：Runtime 对没有被页面订阅的会话收到的权威快照（#683）。
     /// 只保存一份；bundle 换代（切主机、快速切换）时由 `activeRuntimeBundle` 的 didSet 重新挂上。
+    var codexReceiptObserver: ((SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: ((AgentSession) -> Void)? {
         didSet {
             if let activeRuntimeBundle {
@@ -1975,16 +1976,6 @@ final class AppStore: ObservableObject {
         activeRuntimeIdentity = identity
         activeRuntimeBundle = bundle
         return bundle
-    }
-
-    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
-    private func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
-        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
-            Task { @MainActor in
-                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                self.sessionIndexObserver?(session)
-            }
-        }
     }
 
     private func resetDirectRuntime() {

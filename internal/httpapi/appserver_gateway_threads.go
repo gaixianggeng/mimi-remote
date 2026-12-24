@@ -575,6 +575,12 @@ func (p *appServerGatewayPolicy) finishUpstreamThreadResponse(payload []byte, fr
 		}
 		return decision.forwardPayload, decision.forward, decision.policyErr
 	}
+	if pending.statusProbe {
+		if !p.completePendingThreadResponse(key, pending, nil) {
+			return nil, false, nil
+		}
+		return p.desktopProbeResponse(frame, pending)
+	}
 	if pending.method == "thread/turns/list" || pending.method == "thread/items/list" {
 		p.completePendingThreadResponse(key, pending, p.relatedThreadsFromResult(frame.Result, pending))
 		return payload, true, nil
@@ -763,6 +769,9 @@ func (p *appServerGatewayPolicy) inboundNotificationAllowed(frame *appServerGate
 		return p.inboundResolvedNotificationAllowed(frame.Params)
 	}
 	threadID := appServerGatewayThreadIDFromParams(frame.Params)
+	if method == "thread/readState/changed" {
+		return p.allowReadStateNotification(frame.Params)
+	}
 	if method == "thread/started" {
 		return p.allowInboundStartedThread(frame.Params, threadID)
 	}

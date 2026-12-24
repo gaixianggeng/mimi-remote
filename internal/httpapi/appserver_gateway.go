@@ -161,6 +161,7 @@ var appServerAllowedMethods = map[string]struct{}{
 	"thread/resume":           {},
 	"thread/fork":             {},
 	"thread/read":             {},
+	"thread/readState/update": {},
 	"thread/turns/list":       {},
 	"thread/items/list":       {},
 	"thread/queue/add":        {},
@@ -371,6 +372,8 @@ type appServerGatewayPolicy struct {
 }
 
 type appServerGatewayPendingThreadRequest struct {
+	statusProbe            bool
+	readStateIDs           map[string]struct{}
 	appServerOnly          bool
 	pendingSeq             uint64
 	clientSinkGen          uint64

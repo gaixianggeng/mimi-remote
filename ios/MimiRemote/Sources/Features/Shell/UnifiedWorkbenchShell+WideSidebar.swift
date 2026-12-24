@@ -710,6 +710,7 @@ extension UnifiedWorkbenchShell {
                 presentation: $sessionActionPresentation
             )
         }
+        .observeDesktopStatus(session.id)
         .accessibilityAddTraits(isFocused ? .isSelected : [])
         .accessibilityIdentifier("sidebar.session.\(session.id)")
     }

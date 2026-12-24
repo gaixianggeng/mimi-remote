@@ -22,7 +22,7 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
         case .all:
             return true
         case .active:
-            return session.isRunning || members[session] != nil
+            return session.isRunning || session.activityState.isRunning || members[session] != nil
         case .needsAttention:
             // 失败是否算「待你处理」与侧栏、工作区页同一判定（12 小时窗口，#546）。
             return session.status == SessionStatus.waitingForApproval.rawValue ||
@@ -31,7 +31,7 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
                 session.pendingUserInput != nil ||
                 SessionAttentionPolicy.needsAttention(session, now: now, members: members)
         case .history:
-            return !session.isRunning && members[session] == nil
+            return !session.isRunning && !session.activityState.isRunning && members[session] == nil
         }
     }
 }
@@ -79,8 +79,7 @@ struct SessionListPartition: Equatable {
                 let state = session.activityState
                 if state.isRunning
                     || state == .draft
-                    || members[session] == .working
-                    || (session.writerHeldElsewhere == true && session.isExternallyRunningOnComputer) {
+                    || members[session] == .working {
                     activeList.append(session)
                 } else if pinnedIDs.contains(session.id) {
                     pinnedList.append(session)

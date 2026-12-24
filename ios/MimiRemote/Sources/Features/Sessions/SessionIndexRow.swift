@@ -780,6 +780,7 @@ struct SessionIndexRow: View {
                     .padding(.vertical, 3)
             }
         }
+        .observeDesktopStatus(session.id)
         // 选中态过去还在最左画一条 3pt 胶囊。前导状态槽占的正是同一个位置，
         // 两者叠在一起会读成"状态变了"；选中只留背景填充。
     }

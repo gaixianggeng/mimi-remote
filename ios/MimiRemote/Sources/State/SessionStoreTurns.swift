@@ -866,10 +866,9 @@ extension SessionStore {
         ) else {
             return false
         }
-        // 选择提交意味着详情已经成为当前可见目标；历史加载即使随后失败，也不能让列表
-        // 继续把用户刚打开过的完成结果标成未读。
         HostSwitchSignpost.event("conversation_open")
-        markHistorySessionRead(session.id)
+        // New Codex gateways acknowledge only after the actual result is visible.
+        if session.codexStateConnection == nil { markHistorySessionRead(session.id) }
         if let previousSession, previousSession.id != session.id {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }

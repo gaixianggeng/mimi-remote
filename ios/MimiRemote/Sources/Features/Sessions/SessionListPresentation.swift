@@ -721,8 +721,7 @@ enum SessionListPresentation {
     /// 先恢复纯活动时间顺序，避免 Store 的置顶投影改变各动态分区内部顺序；重复 ID 只保留第一次出现的会话。
     ///
     /// “刚完成”只读取 Store 观察到终态转换的本地时间，并限制时间窗口和条数。它与
-    /// Mimi 本地未读水位无关：Codex Desktop 没有向当前协议回传已读回执，不能让
-    /// 本地未读冒充跨 App 完成状态。超过条数上限的完成会话继续参与置顶/最近，不会被静默丢弃。
+    /// 本机或共享的阅读记录无关。超过条数上限的会话继续参与置顶/最近。
     static func sidebarSections(
         _ sessions: [AgentSession],
         pinnedIDs: Set<SessionID> = [],

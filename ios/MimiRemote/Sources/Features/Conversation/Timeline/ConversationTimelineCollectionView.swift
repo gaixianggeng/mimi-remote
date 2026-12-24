@@ -794,7 +794,16 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         let visibleRect = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
         let intersection = sentinelRect.intersection(visibleRect)
         let tailVisible = !sentinelRect.isEmpty && !intersection.isNull && intersection.height >= sentinelRect.height * 0.5
-        controller.tailVisibilityChanged(tailVisible, epoch: currentEpoch)
+        // The bottom sentinel can be visible with a long tool summary covering
+        // the reply. Only acknowledge messages actually mounted in the viewport.
+        var visibleRows = Set<String>()
+        if tailVisible, environmentBridge?.automaticPreviewMessageID != nil, collectionView.window != nil {
+            for case let cell as ConversationTimelineHostingCell in collectionView.visibleCells {
+                guard let id = cell.renderedItemID, cell.frame.intersection(visibleRect).height >= 12 else { continue }
+                visibleRows.insert(id)
+            }
+        }
+        controller.tailVisibilityChanged(tailVisible, epoch: currentEpoch, rows: visibleRows)
     }
 
     private func hasContentHashDifference(newRows: [ConversationTimelineCollectionRow]) -> Bool {
