@@ -109,6 +109,8 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         openShortcuts(in: unnegotiatedApp, tapCenter: true)
         XCTAssertTrue(unnegotiatedApp.staticTexts["Click to insert input box"].waitForExistence(timeout: 6))
         XCTAssertFalse(unnegotiatedApp.buttons["composer.a2ui.prompt"].exists)
+        XCTAssertFalse(unnegotiatedApp.buttons["composer.controls.generate"].exists)
+        XCTAssertFalse(unnegotiatedApp.buttons["composer.controls.visualPrompt"].exists)
         unnegotiatedApp.terminate()
 
         // 404 file_not_found：展示独立缺失文件错误卡与重试按钮，原始正文保持可用。
@@ -126,6 +128,99 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(errorMessage.waitForExistence(timeout: 12))
         XCTAssertTrue(errorMessage.label.contains("not found"))
         XCTAssertTrue(missingApp.buttons["conversation.a2ui.retry.0"].waitForExistence(timeout: 6))
+        XCTAssertFalse(missingApp.buttons["conversation.a2ui.redoHTML.0"].exists)
+    }
+
+    func testGenerateInteractiveShortcutPreservesDraftAndKeepsExistingPreset() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--debug-a2ui-conversation",
+            "--debug-a2ui-existing-draft",
+            "-app.language", "zh-Hans",
+            "-appearance.theme.mode", "light",
+        ]
+        app.launch()
+        defer { app.terminate() }
+
+        let composerInput = app.textViews["composer.textInput"].firstMatch
+        XCTAssertTrue(composerInput.waitForExistence(timeout: 10))
+        let initialDraft = (composerInput.value as? String) ?? ""
+        XCTAssertTrue(initialDraft.contains("保留原回复草稿"))
+
+        openShortcuts(in: app)
+        let generate = app.buttons["composer.controls.generate"].firstMatch
+        let existingPreset = app.buttons["composer.a2ui.prompt"].firstMatch
+        let visualPreset = app.buttons["composer.controls.visualPrompt"].firstMatch
+        XCTAssertTrue(generate.waitForExistence(timeout: 6))
+        XCTAssertTrue(existingPreset.waitForExistence(timeout: 6))
+        XCTAssertTrue(visualPreset.waitForExistence(timeout: 6))
+        XCTAssertGreaterThanOrEqual(generate.frame.height, 44)
+        retainScreenshot(app, as: "a2ui-generate-shortcut-zh")
+
+        generate.tap()
+        let updatedDraft = (composerInput.value as? String) ?? ""
+        XCTAssertTrue(updatedDraft.contains("保留原回复草稿"))
+        XCTAssertTrue(updatedDraft.contains("A2UI 1.0"))
+        XCTAssertTrue(updatedDraft.contains(".a2ui.jsonl"))
+        XCTAssertTrue(updatedDraft.contains(".html"))
+        XCTAssertTrue(updatedDraft.contains("Markdown"))
+        XCTAssertTrue(updatedDraft.contains("createSurface"))
+        XCTAssertTrue(composerInput.isEnabled)
+        retainScreenshot(app, as: "a2ui-generate-draft-zh")
+    }
+
+    func testMalformedA2UICardOffersRedoHTMLReviewCancelAndAppend() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--debug-a2ui-conversation",
+            "--debug-a2ui-error=malformed",
+            "--debug-a2ui-existing-draft",
+            "-app.language", "en",
+            "-appearance.theme.mode", "dark",
+        ]
+        app.launch()
+        defer { app.terminate() }
+
+        let fallback = app.descendants(matching: .any)["a2ui.card.fallback.0"].firstMatch
+        let redo = app.buttons["conversation.a2ui.redoHTML.0"].firstMatch
+        XCTAssertTrue(fallback.waitForExistence(timeout: 12))
+        XCTAssertTrue(redo.waitForExistence(timeout: 6))
+        XCTAssertGreaterThanOrEqual(redo.frame.height, 44)
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+
+        let composerInput = app.textViews["composer.textInput"].firstMatch
+        XCTAssertTrue(composerInput.waitForExistence(timeout: 6))
+        let initialDraft = (composerInput.value as? String) ?? ""
+        XCTAssertTrue(initialDraft.contains("Keep existing reply draft"))
+        retainScreenshot(app, as: "a2ui-malformed-redo-button-dark")
+
+        redo.tap()
+        let summary = app.staticTexts["a2ui.review.summary"].firstMatch
+        XCTAssertTrue(summary.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.segmentedControls["a2ui.review.format"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["a2ui.review.comment"].firstMatch.exists)
+        XCTAssertTrue(summary.label.contains(".html"))
+        XCTAssertTrue(summary.label.contains("UTF-8"))
+        retainScreenshot(app, as: "a2ui-malformed-redo-review-dark")
+
+        app.buttons["a2ui.review.cancel"].firstMatch.tap()
+        XCTAssertTrue(summary.waitForNonExistence(timeout: 6))
+        XCTAssertEqual((composerInput.value as? String) ?? "", initialDraft)
+
+        redo.tap()
+        XCTAssertTrue(summary.waitForExistence(timeout: 6))
+        let reviewed = summary.label
+        app.buttons["a2ui.review.append"].firstMatch.tap()
+        XCTAssertTrue(summary.waitForNonExistence(timeout: 6))
+
+        let updatedDraft = (composerInput.value as? String) ?? ""
+        XCTAssertTrue(updatedDraft.contains("Keep existing reply draft"))
+        XCTAssertTrue(updatedDraft.contains(reviewed))
+        XCTAssertFalse(updatedDraft.contains("/tmp/"))
+        XCTAssertFalse(updatedDraft.contains("rollout.a2ui.jsonl"))
+        XCTAssertTrue(app.buttons["composer.attachment.remove"].exists)
     }
 
     private func openShortcuts(in app: XCUIApplication, tapCenter: Bool = false) {

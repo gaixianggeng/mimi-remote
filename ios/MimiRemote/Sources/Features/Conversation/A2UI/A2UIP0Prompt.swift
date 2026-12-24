@@ -22,4 +22,18 @@ enum A2UIP0Prompt {
     static func visiblePrompt(for language: AppLanguage = AppLanguage.stored()) -> String {
         "\(instructions(for: language))\n\n```jsonl\n\(writableExampleJSONL)\n```\n\n\(requestSlot(for: language))"
     }
+
+    static func generationInstructions(for language: AppLanguage = AppLanguage.stored()) -> String {
+        L10n.text("ui.a2ui_generate_prompt", language: language)
+    }
+
+    /// 统一入口草稿：把输入光标留在示例 JSONL 代码块外，便于用户直接补充目标。
+    static func generationPrompt(for language: AppLanguage = AppLanguage.stored()) -> String {
+        "\(generationInstructions(for: language))\n\n```jsonl\n\(writableExampleJSONL)\n```\n\n\(requestSlot(for: language))"
+    }
+
+    /// 固定重做请求：绝不把不可信文件内容、文件名或路径拼接进新指令。
+    static func redoHTMLPrompt(for language: AppLanguage = AppLanguage.stored()) -> String {
+        L10n.text("ui.a2ui_redo_html_prompt", language: language)
+    }
 }
