@@ -1501,7 +1501,8 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         canHydrateTurnItems: Bool,
         canRefreshThreadMetadata: Bool? = nil,
-        recoveringInterruptedTurnID: TurnID?
+        recoveringInterruptedTurnID: TurnID?,
+        readChunk: ((String) async throws -> FileReadResponse)? = nil
     ) async throws -> HistoryMessagesPage {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
         let cursor = Self.decodeThreadTurnsCursor(before)
@@ -1522,8 +1523,9 @@ actor CodexAppServerSessionRuntime {
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
         let result: CodexAppServerJSONValue?
+        let boundary: HistoryReplayBoundary?
         do {
-            result = try await sendRecoveringFromStaleInitialization(
+            (result, boundary) = try await sendHistoryPage(
                 builder.threadTurnsList(
                     threadID: sessionID,
                     cursor: cursor,
@@ -1531,7 +1533,9 @@ actor CodexAppServerSessionRuntime {
                     sortDirection: "desc",
                     itemsView: "summary"
                 ),
-                timeout: longRunningRequestTimeout
+                timeout: longRunningRequestTimeout,
+                firstPageSessionID: cursor == nil ? sessionID : nil,
+                readChunk: readChunk
             )
         } catch {
             // CLI 0.167 在首条用户消息之前尚未落盘。这个明确的空历史结果不能阻塞首轮发送；
@@ -1543,6 +1547,7 @@ actor CodexAppServerSessionRuntime {
                 throw error
             }
             result = .object(["data": .array([]), "nextCursor": .null])
+            boundary = makeHistoryReplayBoundary(sessionID: sessionID)
         }
         guard let object = result?.objectValue else {
             throw AgentAPIError.invalidResponse
@@ -1685,14 +1690,16 @@ actor CodexAppServerSessionRuntime {
                 )
             }
         )
-        if cursor == nil {
-            page.replayBoundary = HistoryReplayBoundary(
-                runtimeID: historyReplayRuntimeID,
-                sessionID: sessionID,
-                generation: advanceBufferedEventGeneration(sessionID: sessionID)
-            )
-        }
+        page.replayBoundary = boundary
         return page
+    }
+
+    func makeHistoryReplayBoundary(sessionID: SessionID) -> HistoryReplayBoundary {
+        HistoryReplayBoundary(
+            runtimeID: historyReplayRuntimeID,
+            sessionID: sessionID,
+            generation: advanceBufferedEventGeneration(sessionID: sessionID)
+        )
     }
 
     func historyTurnItemsPage(
@@ -1704,7 +1711,7 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable("thread/items/list")
         }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
-        let result = try await sendRecoveringFromStaleInitialization(
+        let (result, _) = try await sendHistoryPage(
             builder.threadItemsList(
                 threadID: sessionID,
                 turnID: continuation.turnID,
