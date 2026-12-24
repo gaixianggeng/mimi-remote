@@ -14,6 +14,7 @@ struct ConversationTimelineView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var accessibilityVoiceOverEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -814,7 +815,8 @@ struct ConversationTimelineView: View {
     }
 
     private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleCodexResult? {
-        guard let latest, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
+        // 通知预览会禁用下层工作台。时间线此时要排版和定位，但用户还看不到列表里的最新回复。
+        guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
               scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
               let id = displayedSessionID, let session = sessionStore.sessionsByID[id],
               let connection = session.codexStateConnection, sessionStore.isHistorySessionUnread(session),

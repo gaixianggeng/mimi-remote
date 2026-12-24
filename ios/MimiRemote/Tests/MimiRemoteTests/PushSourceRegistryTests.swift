@@ -54,11 +54,16 @@ final class PushSourceRegistryTests: XCTestCase {
         let flow = try Flow()
         defer { flow.close() }
         let (app, payload) = try await flow.resultSource()
-        let session = makeSession(id: "thread-1", projectID: "demo", title: "会话", status: "history", source: "codex")
+        var session = makeSession(id: "thread-1", projectID: "demo", title: "会话", status: "history", source: "codex")
+        session.codexStateConnection = UUID()
         let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session])
         let messages = ConversationStore()
-        let store = SessionStore(appStore: app, conversationStore: messages, logStore: LogStore(), clientFactory: { client })
+        let store = SessionStore(appStore: app, conversationStore: messages, logStore: LogStore(),
+                                 sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: flow.defaults),
+                                 clientFactory: { client })
         store.sessions = [session]
+        store.markHistorySessionUnread(session.id)
+        XCTAssertTrue(store.isHistorySessionUnread(session))
         store.pushRegistrationStore = flow.store
         let delivery = try XCTUnwrap(LockScreenApprovalDelivery(userInfo: payload, actionIdentifier: LockScreenApprovalCategory.detailsActionID))
         let text = (0..<90).map { "第 \($0) 段，继续阅读。" }.joined(separator: "\n\n")
@@ -89,7 +94,7 @@ final class PushSourceRegistryTests: XCTestCase {
         let root = ConversationView()
             .environment(\.scenePhase, .active)
             .environmentObject(store).environmentObject(messages).environmentObject(ThemeStore(defaults: flow.defaults))
-        let host = UIHostingController(rootView: root)
+        let host = UIHostingController(rootView: root.disabled(true))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.keyWindow
         let window = UIWindow(windowScene: scene)
@@ -110,7 +115,9 @@ final class PushSourceRegistryTests: XCTestCase {
             let frame = try XCTUnwrap(layout.frame(forItemID: row))
             return list.contentOffset.y + list.adjustedContentInset.top - frame.minY
         }
+        try await Task.sleep(for: .milliseconds(600))
         XCTAssertNotNil(store.notificationNavigation.reading, "惯性滚动结束前不能撤掉正文")
+        XCTAssertTrue(store.isHistorySessionUnread(session), "预览旧回复时，被遮住的最新一轮不能标为已读")
         store.notificationNavigation.reading?.scrollOffset = 420
         store.notificationNavigation.reading?.isScrolling = false
         let longOffset = try await readingOffset(target)
@@ -119,6 +126,11 @@ final class PushSourceRegistryTests: XCTestCase {
         showReply("newer", text: "简短回复", scrolling: false)
         let shortOffset = try await readingOffset(latest)
         XCTAssertEqual(shortOffset, 0, accuracy: 2, "补齐前面的历史不能把短回复从页首推到页尾")
+        host.rootView = root.disabled(false)
+        for _ in 0..<100 where store.isHistorySessionUnread(session) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(store.isHistorySessionUnread(session), "最新一轮真正可见后应恢复已读确认")
         let next = append("next", text: "下一条消息")
         for _ in 0..<100 where layout.frame(forItemID: next) == nil {
             try await Task.sleep(for: .milliseconds(20))
