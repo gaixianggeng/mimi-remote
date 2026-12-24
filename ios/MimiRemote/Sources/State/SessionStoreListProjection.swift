@@ -906,6 +906,11 @@ extension SessionStore {
         historyHasMoreBeforeBySessionID = historyHasMoreBeforeBySessionID.filter { validSessionIDs.contains($0.key) }
         historySeenPreviousCursorsBySessionID = historySeenPreviousCursorsBySessionID.filter { validSessionIDs.contains($0.key) }
         historySessionsWithAdditionalPages.formIntersection(validSessionIDs)
+        economyHistorySessions.formIntersection(validSessionIDs)
+        historyGapBoundaries = historyGapBoundaries.filter { validSessionIDs.contains($0.key) }
+        historyFirstPageMarkers = historyFirstPageMarkers.filter { validSessionIDs.contains($0.key) }
+        earlierHistoryFailures.formIntersection(validSessionIDs)
+        historyItemFailures = historyItemFailures.filter { validSessionIDs.contains($0.key) }
         historySnapshotSeqBySessionID = historySnapshotSeqBySessionID.filter { validSessionIDs.contains($0.key) }
         historyReplayBoundaryBySessionID = historyReplayBoundaryBySessionID.filter { validSessionIDs.contains($0.key) }
         historyPageRequestTokenBySessionID = historyPageRequestTokenBySessionID.filter { validSessionIDs.contains($0.key) }

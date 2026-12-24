@@ -892,26 +892,43 @@ final class ConversationDataFlowTests: XCTestCase {
             CGPoint(x: 0, y: -firstScrollView.adjustedContentInset.top),
             animated: false
         )
+        XCTAssertGreaterThan(distanceFromBottom(firstScrollView), 200)
+        let expected = conversationStore.messages(for: secondSessionID).map(\.id)
+        let expectedIDs = Set(expected)
+        let last = try XCTUnwrap(expected.last)
         sessionStore.selectedSessionID = secondSessionID
 
-        var secondSessionOffsetSamples: [CGFloat] = []
-        let samplingDeadline = Date().addingTimeInterval(1.1)
+        // 列表可以跨会话复用。以首个显示 B 内容的帧开始取样，不能等贴底后才检查。
+        let timeout = Date().addingTimeInterval(8)
+        var sampleUntil: Date?
         repeat {
             host.view.layoutIfNeeded()
-            if let candidate = conversationTimelineScrollView(in: host.view),
-               candidate !== firstScrollView,
-               !conversationTimelineIsStabilizing(in: host.view) {
-                secondSessionOffsetSamples.append(distanceFromBottom(candidate))
+            if let list = conversationTimelineScrollView(in: host.view) as? UICollectionView,
+               let layout = list.collectionViewLayout as? ConversationTimelineCollectionLayout,
+               isViewEffectivelyVisible(list, within: host.view),
+               !conversationTimelineIsStabilizing(in: host.view),
+               layout.items.contains(where: { !expectedIDs.isDisjoint(with: $0.anchorMessageIDs) }) {
+                XCTAssertLessThanOrEqual(distanceFromBottom(list), 4)
+                XCTAssertEqual(layout.items.flatMap(\.anchorMessageIDs), expected)
+                var visible = Set<UUID>()
+                var pending: [UIView] = list.visibleCells
+                while let view = pending.popLast() {
+                    guard !view.isHidden, view.alpha > 0.01 else { continue }
+                    if let marker = view as? ConversationHistoryAnchorView.MarkerView {
+                        visible.formUnion(marker.messageIDs)
+                    } else if !(view is UITextView) {
+                        pending.append(contentsOf: view.subviews)
+                    }
+                }
+                XCTAssertTrue(visible.isSubset(of: expectedIDs), "切换后仍在显示 A 的消息")
+                XCTAssertTrue(visible.contains(last), "B 的最后一条消息不可见")
+                if sampleUntil == nil { sampleUntil = Date().addingTimeInterval(1.1) }
+            } else if sampleUntil != nil {
+                return XCTFail("切换后的可读时间线不能再次消失或退回旧会话")
             }
             try await Task.sleep(nanoseconds: 16_000_000)
-        } while Date() < samplingDeadline
-
-        XCTAssertFalse(secondSessionOffsetSamples.isEmpty, "切换会话后应建立独立的 List")
-        XCTAssertLessThanOrEqual(
-            secondSessionOffsetSamples.max() ?? .infinity,
-            4,
-            "切换后的首帧和 900ms 旧兜底窗口内都不能出现可见的顶部跳转"
-        )
+        } while Date() < (sampleUntil ?? timeout)
+        XCTAssertNotNil(sampleUntil, "一直没有显示 B 的消息")
 
         let secondScrollView = try await waitForConversationTimelineAtBottom(
             in: host.view,
