@@ -814,21 +814,25 @@ struct ConversationTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleCodexResult? {
+    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleSessionResult? {
         // 通知预览会禁用下层工作台。时间线此时要排版和定位，但用户还看不到列表里的最新回复。
         guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
               scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
-              let id = displayedSessionID, let session = sessionStore.sessionsByID[id],
-              let connection = session.codexStateConnection, sessionStore.isHistorySessionUnread(session),
+              let id = displayedSessionID, id == sessionStore.selectedSessionID,
+              let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
+        let lease = sessionStore.currentSelectionLease()
+        let connection = session.codexStateConnection
+        guard connection != nil || sessionStore.deferredNotificationRead == lease else { return nil }
         for case let .message(message) in rows.reversed()
             where (message.stableID ?? message.id.uuidString) == latest {
             let rowID = ConversationTimelineItem.message(message).id
             guard let turn = message.turnID, !turn.isEmpty,
                   scrollController.visibleTailRows.contains(rowID) else { return nil }
-            return VisibleCodexResult(
-                lease: sessionStore.currentSelectionLease(), connectionID: connection,
-                receipt: session.codexReceipt, turnID: turn, messageID: rowID
+            return VisibleSessionResult(
+                lease: lease, connectionID: connection, receipt: session.codexReceipt,
+                localCompletion: connection == nil ? sessionStore.historyReadStateBySessionID[id]?.latestCompletion : nil,
+                turnID: turn, messageID: rowID
             )
         }
         return nil

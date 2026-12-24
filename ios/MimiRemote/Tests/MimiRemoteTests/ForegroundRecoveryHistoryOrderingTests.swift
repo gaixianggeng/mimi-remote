@@ -245,6 +245,38 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
                        "缺少完整快照且没有补齐任务时不能省略内容回放")
     }
 
+    func testForegroundRecoveryKeepsNotificationReadForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex")
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let client = fixture.client
+        client.historyPage = recoveredHistoryPage()
+        client.blocksHistory = true
+        client.listBehavior = .blocked
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        var open: Task<SessionNotificationOpenOutcome, Never>?
+        let resume = Task {
+            await store.resumeFromForeground {
+                open = Task { await store.openSessionFromNotification(route) }
+                await self.waitUntil("通知先开始读取挂起前的会话") { client.blockedHistoryCount == 1 }
+            }
+        }
+        await waitUntil("恢复任务继续刷新列表") { client.blockedListCount == 1 }
+        client.releaseBlockedHistory()
+        let outcome = await open?.value
+        client.releaseBlockedLists(with: fixture.listPage)
+        await resume.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertTrue(hasRecoveredAnswer(store, fixture.session.id))
+        XCTAssertEqual(client.historyRequestCount, 2, "只有离开前的首屏和通知直读，旧恢复不能取代通知")
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false, "通知应当拿到成功的首屏")
+    }
+
     func testRecoveryHistoryLandsWhileCodexListIsStillPending() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let client = fixture.client

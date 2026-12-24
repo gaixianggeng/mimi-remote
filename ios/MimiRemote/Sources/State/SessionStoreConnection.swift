@@ -2123,6 +2123,7 @@ extension SessionStore {
                     state.pendingTurnID = activeTurnID
                 }
             } else {
+                let readOnSelection = readsHistoryOnSelection(session)
                 let completedAfterObservedRunning = state.observedRunning
                     && (state.pendingExternalTurn != true || session.confirmedBoundary(for: state.pendingTurnID))
                 let version = SessionCompletionVersion(
@@ -2152,7 +2153,7 @@ extension SessionStore {
                         if wasManuallyUnread {
                             state.manualUnreadCompletion = merged
                             state.readCompletion = nil
-                        } else if (session.codexStateConnection == nil && selectedSessionID == session.id) || wasRead {
+                        } else if readOnSelection || wasRead {
                             state.readCompletion = merged
                         }
                         if completedAfterObservedRunning {
@@ -2168,7 +2169,7 @@ extension SessionStore {
                         state.completionObservedAt = completedAfterObservedRunning
                             ? snapshotCompletionObservedAt
                             : nil
-                        if session.codexStateConnection == nil && selectedSessionID == session.id {
+                        if readOnSelection {
                             state.readCompletion = version
                         }
                     }
@@ -2179,7 +2180,7 @@ extension SessionStore {
                     state.completionObservedAt = completedAfterObservedRunning
                         ? snapshotCompletionObservedAt
                         : nil
-                    if !completedAfterObservedRunning || (session.codexStateConnection == nil && selectedSessionID == session.id) {
+                    if !completedAfterObservedRunning || readOnSelection {
                         state.readCompletion = version
                     }
                 }
@@ -2202,6 +2203,11 @@ extension SessionStore {
             )
         }
         publishHistoryIndicators(from: next)
+    }
+
+    func readsHistoryOnSelection(_ session: AgentSession) -> Bool {
+        selectedSessionID == session.id && session.codexStateConnection == nil
+            && notificationNavigation.reading == nil && deferredNotificationRead != currentSelectionLease()
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
@@ -2227,6 +2233,7 @@ extension SessionStore {
               state.readCompletion?.representsSameCompletion(as: latest) != true else {
             return
         }
+        if deferredNotificationRead?.sessionID == sessionID { deferredNotificationRead = nil }
         state.readCompletion = latest
         state.manualUnreadCompletion = nil
         historyReadStateBySessionID[sessionID] = state
@@ -2251,7 +2258,7 @@ extension SessionStore {
             return
         }
         state.readCompletion = nil
-        if session.codexStateConnection != nil, selectedSessionID == sessionID {
+        if selectedSessionID == sessionID, !readsHistoryOnSelection(session) {
             codexSessionSync.manualUnread[sessionID] = currentSelectionLease()
         }
         state.manualUnreadCompletion = state.latestCompletion
@@ -2736,6 +2743,7 @@ extension SessionStore {
             selectedSessionID = sessionID
         }
         let committedLease = currentSelectionLease()
+        deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? committedLease : nil
         lastSelectionCommit = SessionSelectionCommit(
             sequence: committedLease.generation,
             projectID: projectID,

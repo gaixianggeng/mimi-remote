@@ -169,13 +169,21 @@ extension SessionStore {
     /// A previous visit may still be finishing its read-only boundary check.
     /// Wait only for that in-flight operation. Never inherit a new revision
     /// or retry a write after a conflict.
-    func visibleSessionReadyToRead(_ target: VisibleCodexResult) async -> AgentSession? {
+    func visibleSessionReadyToRead(_ target: VisibleSessionResult) async -> AgentSession? {
         guard let id = target.lease.sessionID else { return nil }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !Task.isCancelled, isSelectionLeaseCurrent(target.lease),
+        while !Task.isCancelled, isSelectionLeaseCurrent(target.lease), notificationNavigation.reading == nil,
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
               isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease {
+            if target.connectionID == nil {
+                // 本机水位没有服务端版本冲突保护。停留计时期间列表可能已经推进到下一轮。
+                guard deferredNotificationRead == target.lease, session.codexReceipt == nil,
+                      let completion = historyReadStateBySessionID[id]?.latestCompletion,
+                      completion == target.localCompletion else { return nil }
+                if let turn = completion.turnID { return turn == target.turnID ? session : nil }
+                return canReuseLoadedHistory(for: session, loadMode: .full) ? session : nil
+            }
             if !codexSessionSync.pendingEdits.contains(id) { return session }
             guard ContinuousClock.now < deadline else { return nil }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
@@ -183,7 +191,7 @@ extension SessionStore {
         return nil
     }
 
-    func acknowledgeVisibleResult(_ target: VisibleCodexResult) async {
+    func acknowledgeVisibleResult(_ target: VisibleSessionResult) async {
         guard let session = await visibleSessionReadyToRead(target) else { return }
         let id = session.id
         if session.codexReceipt == nil {
@@ -194,10 +202,11 @@ extension SessionStore {
     }
 }
 
-struct VisibleCodexResult: Equatable {
+struct VisibleSessionResult: Equatable {
     let lease: SessionSelectionLease
-    let connectionID: UUID
+    let connectionID: UUID?
     let receipt: CodexReadReceipt?
+    let localCompletion: SessionCompletionVersion?
     let turnID: String
     let messageID: String
 }

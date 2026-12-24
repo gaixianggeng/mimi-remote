@@ -877,8 +877,7 @@ extension SessionStore {
             return false
         }
         HostSwitchSignpost.event("conversation_open")
-        // New Codex gateways acknowledge only after the actual result is visible.
-        if session.codexStateConnection == nil { markHistorySessionRead(session.id) }
+        if readsHistoryOnSelection(session) { markHistorySessionRead(session.id) }
         if let previousSession, previousSession.id != session.id {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
@@ -1882,7 +1881,7 @@ extension SessionStore {
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == foregroundSelectionLease.hostScope,
               connectionTermination == nil, !appStore.requiresRePairing else { return }
         var recoveryHistory: Task<Bool, Never>?
-        if let reconnectSessionID, selectedSessionID == reconnectSessionID {
+        if let reconnectSessionID, selectedSessionID == reconnectSessionID, isSelectionLeaseCurrent(foregroundSelectionLease) {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量
             // 最新 Turn 对账，与前台刷新并行；精确终态会保护后续陈旧 running 列表。
             resumeTurnCompletionReconciliationIfNeeded(
@@ -1892,7 +1891,8 @@ extension SessionStore {
             // 完整历史走会话所属 Runtime 的通道（路由跨 bundle 沿用），不依赖工作区列表结果。
             // 与列表刷新并行发出，别的 Runtime 列表慢或失败时不再拖住它（#790）。
             recoveryHistory = Task {
-                guard !Task.isCancelled else { return false }
+                // 排队期间通知可能重新选中同一会话，旧恢复不能取消通知刚发出的历史读取。
+                guard !Task.isCancelled, isSelectionLeaseCurrent(foregroundSelectionLease) else { return false }
                 return await reconcileHistoryForRecovery(
                     sessionID: reconnectSessionID,
                     generation: recoveryGeneration,
@@ -1918,6 +1918,7 @@ extension SessionStore {
            !Task.isCancelled,
            !isAppInBackground,
            recoveryGeneration == recoveryHistoryGeneration,
+           isSelectionLeaseCurrent(foregroundSelectionLease),
            let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
            let session = sessionsByID[reconnectSessionID],

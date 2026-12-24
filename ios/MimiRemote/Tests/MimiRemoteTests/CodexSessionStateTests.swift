@@ -87,9 +87,9 @@ final class CodexSessionStateTests: XCTestCase {
     func testRapidReturnWaitsForPriorEditWithoutAcknowledgingANewerResult() async throws {
         store.upsert(session(receipt("v", 1, first: unread)))
         store.selectedSessionID = "s"
-        let target = VisibleCodexResult(
+        let target = VisibleSessionResult(
             lease: store.currentSelectionLease(), connectionID: connection,
-            receipt: store.sessionsByID["s"]?.codexReceipt, turnID: "latest", messageID: "m"
+            receipt: store.sessionsByID["s"]?.codexReceipt, localCompletion: nil, turnID: "latest", messageID: "m"
         )
         store.codexSessionSync.pendingEdits.insert("s")
         let wait = Task { await store.visibleSessionReadyToRead(target) }
