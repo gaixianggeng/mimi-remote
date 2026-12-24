@@ -38,6 +38,9 @@ struct DesktopQueueState: Equatable {
         next.submissionUnsupported = submissionUnsupported
         next.earlierReceipts = earlierReceipts
         next.restoreLastReceipt()
+        if next.pendingID == nil && next.rejectedDraft {
+            next.delivery = .rejected
+        }
         return next
     }
 

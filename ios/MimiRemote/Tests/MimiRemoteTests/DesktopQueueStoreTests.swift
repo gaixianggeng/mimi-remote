@@ -732,6 +732,28 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertEqual(desktop.writes, ["one", "two"])
     }
 
+    func testPriorReceiptConfirmationKeepsRejectedDraftVisibleUntilEdited() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("first", for: lease)
+        await store.sendDesktopText(for: lease)
+        let first = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        desktop.response = .rejected
+        store.updateDesktopText("second", for: lease)
+        await store.sendDesktopText(for: lease)
+
+        desktop.checked = .started
+        await store.checkDesktopQueue(for: lease, id: first)
+        XCTAssertNil(store.desktopQueues[lease]?.pendingID)
+        XCTAssertEqual(store.desktopQueues[lease]?.delivery, .rejected)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "second")
+        store.updateDesktopText("revised", for: lease)
+        XCTAssertNil(store.desktopQueues[lease]?.delivery)
+        XCTAssertEqual(desktop.writes, ["first", "second"])
+    }
+
     func testDesktopUncertainSubmissionBlocksOnlySendingAndPreservesPreviousReceipt() async throws {
         let (fixture, desktop) = prepareDesktopFixture()
         let store = fixture.store
