@@ -287,8 +287,13 @@ extension SessionStore {
         let operationID = UUID()
         mimiRelay.operationID = operationID
         mimiRelayNotice = L10n.text("ui.relay_trying_free")
+        // 旧代理停止到备用线路验证完成之间，首屏和通知仍在等待同一台电脑。
+        let warmUp = beginConnectionWarmUp()
         mimiRelay.task = Task { @MainActor in
-            defer { finishMimiRelay(operationID) }
+            defer {
+                endConnectionWarmUp(warmUp)
+                finishMimiRelay(operationID)
+            }
             // 尽量先补齐旧档案；即使过期，仍健康的直连也可登记免费授权。
             if let id = appStore.activeConnectionProfileID, !controller.hasFreeRoute(profileID: id),
                appStore.connectionStatus.isConnected {

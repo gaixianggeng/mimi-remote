@@ -653,8 +653,7 @@ extension SessionStore {
         }
     }
 
-    /// 打开本地通知对应会话。安全边界：只允许当前 profile，最多做一次有界刷新
-    /// （thread/read 直读 + 首屏列表兜底），绝不自动切 Mac。
+    /// 只打开当前 profile 的会话。连接预热期间的瞬时失败可在恢复后补查一次，不自动切 Mac。
     /// 除“用户已明确去往别处”（.superseded）外，打不开都必须给出提示，并在每个决策点留下阶段诊断。
     func openSessionFromNotification(
         _ route: SessionNotificationRoute,
@@ -690,8 +689,7 @@ extension SessionStore {
         guard ownsResolution() else {
             return finish(.superseded, reason: "notification_replaced")
         }
-        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路；
-        // 代次被自动推进时重新预留即可。nil 视为“现在预留”。
+        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路。
         if let expectedLease,
            !isSelectionLeaseCurrent(expectedLease),
            notificationIntentSuperseded(since: expectedLease, target: route.sessionID) {
@@ -700,7 +698,9 @@ extension SessionStore {
         guard route.profileID == appStore.notificationRoutingProfileID else {
             return finish(notificationProfileSwitchOutcome(for: route), reason: "profile_mismatch")
         }
-        var intent = reserveSelectionIntent()
+        // 预热时提前推进代次，会让首屏误以为用户已离开，吞掉连接错误并停止重试。
+        // 解析期间由 navigationIntent 排他，真正提交选择时再推进代次。
+        var intent = isConnectionWarmUpActive ? currentSelectionLease() : reserveSelectionIntent()
 
         let targetSession: AgentSession
         let resolution: String
@@ -712,7 +712,9 @@ extension SessionStore {
             resolution = "local"
         } else {
             do {
-                let refreshed = try await refreshSessionForNotification(route)
+                let refreshed = try await resolveUncachedNotificationSession(route) {
+                    ownsResolution() && !notificationIntentSuperseded(since: intent, target: route.sessionID)
+                }
                 guard ownsResolution() else {
                     return finish(.superseded, reason: "notification_replaced_during_resolution")
                 }

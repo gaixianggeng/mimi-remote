@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 通知目标会话的网络解析结果。
@@ -289,8 +290,68 @@ extension SessionStore {
 
     // MARK: - 网络解析
 
-    /// thread/read 直读。凭据失效与取消直接抛出；其它失败（线程不存在、网关未授权、传输错误）
-    /// 记录后返回 missing，由调用方走列表兜底。
+    /// 通知定位的 HTTP 请求已经成功，不代表会话网关也已就绪。首读仍与启动并行；
+    /// 只有连接暂时失败才跟随现有预热，不另起一轮探测，也不重放通知动作。
+    func resolveUncachedNotificationSession(
+        _ route: SessionNotificationRoute,
+        isCurrent: () -> Bool
+    ) async throws -> NotificationSessionRefreshResult {
+        let startedDuringWarmUp = isConnectionWarmUpActive
+        do {
+            return try await refreshSessionForNotification(route)
+        } catch {
+            guard startedDuringWarmUp || isConnectionWarmUpActive,
+                  Self.isTransientNotificationConnectionError(error) else { throw error }
+            let correlation = NotificationRouteDiagnostics.shortReference(route.sessionID)
+            NotificationRouteDiagnostics.record(
+                stage: NotificationRouteDiagnostics.Stage.sessionOpen,
+                outcome: "waiting_for_connection", reason: Self.notificationReadFailureReason(error),
+                correlation: correlation
+            )
+            // 首屏可能早于其它预热任务完成；命中就直接打开。最迟等一个冷启动窗口。
+            let changes = $isConnectionWarmUpActive
+                .combineLatest($sessions, $connectionTermination, $networkReachabilityStatus)
+                .combineLatest(appStore.$activeHostState, appStore.$connectionTermination, $lastSelectionCommit)
+                .prefix(untilOutputFrom: Just(()).delay(for: .seconds(45), scheduler: DispatchQueue.main))
+            for await _ in changes.values {
+                guard isCurrent(), !isAppInBackground else { throw CancellationError() }
+                guard route.profileID == appStore.notificationRoutingProfileID else { return .profileSwitched }
+                guard connectionTermination == nil, !appStore.requiresRePairing,
+                      !isNetworkUnavailable, appStore.isConfigured else { throw error }
+                if let target = localSessionForNotification(threadID: route.sessionID) {
+                    NotificationRouteDiagnostics.record(
+                        stage: NotificationRouteDiagnostics.Stage.sessionOpen,
+                        outcome: "warm_up_hit", correlation: correlation
+                    )
+                    return .found(target)
+                }
+                if !isConnectionWarmUpActive {
+                    // 首屏之外的会话需要用恢复后的线路重新取 client，旧端口可能已关闭。
+                    return try await refreshSessionForNotification(route)
+                }
+            }
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private static func isTransientNotificationConnectionError(_ error: Error) -> Bool {
+        switch error {
+        case CodexAppServerSessionRuntimeError.gatewayUnavailable, CodexAppServerConnectionError.notInitialized:
+            return true
+        case CodexAppServerConnectionError.outcomeUnknown(let method, _, let cause):
+            // 已发出的只读请求在断线时也会被标成结果未知，不重试写操作或主动取消。
+            return ["initialize", "thread/read", "thread/list"].contains(method)
+                && cause != L10n.text("ui.request_cancelled_after_sending")
+        case CodexAppServerConnectionError.appServer(let failure):
+            return failure.data?.objectValue?["reason"]?.stringValue == "codex_upstream_unavailable"
+        default:
+            return AppStore.isTransientGatewayProbeFailure(error)
+        }
+    }
+
+    /// thread/read 直读。取消、凭据失效以及需要等线路恢复的失败直接抛出；
+    /// 线程不存在、网关未授权等仍由调用方走列表兜底。
     func readNotificationSession(
         _ route: SessionNotificationRoute,
         workspace: AgentWorkspace?,
@@ -298,10 +359,12 @@ extension SessionStore {
     ) async throws -> NotificationSessionRefreshResult {
         let correlation = NotificationRouteDiagnostics.shortReference(route.sessionID)
         let startedAt = Date()
+        let startedDuringWarmUp = isConnectionWarmUpActive
         let response: SessionResponse
         do {
             response = try await client.session(id: route.sessionID, afterSeq: nil)
         } catch {
+            try Task.checkCancellation()
             if isCancellationError(error) || appStore.acceptsCredentialInvalidation(error) {
                 throw error
             }
@@ -312,6 +375,9 @@ extension SessionStore {
                 correlation: correlation,
                 elapsedMilliseconds: NotificationRouteDiagnostics.elapsedMilliseconds(since: startedAt)
             )
+            if (startedDuringWarmUp || isConnectionWarmUpActive), Self.isTransientNotificationConnectionError(error) {
+                throw error
+            }
             return .missing
         }
         guard route.profileID == appStore.notificationRoutingProfileID else {
@@ -477,7 +543,18 @@ extension SessionStore {
 
     /// 只输出枚举式原因；HTTP 状态可以帮助区分“线程不存在”和“网关未授权”，错误文本不进日志。
     static func notificationReadFailureReason(_ error: Error) -> String {
-        if let apiError = error as? AgentAPIError {
+        switch error {
+        case CodexAppServerConnectionError.transport(let underlying):
+            return notificationReadFailureReason(underlying)
+        case CodexAppServerConnectionError.outcomeUnknown:
+            return "read_outcome_unknown"
+        case CodexAppServerConnectionError.timeout:
+            return "read_timeout"
+        case CodexAppServerConnectionError.disconnected:
+            return "read_disconnected"
+        case let urlError as URLError:
+            return "read_url_\(urlError.errorCode)"
+        case let apiError as AgentAPIError:
             switch apiError {
             case .server(let status, _):
                 return "read_http_\(status)"
@@ -486,7 +563,8 @@ extension SessionStore {
             case .invalidEndpoint, .insecurePublicHTTPEndpoint, .credentialsInvalid:
                 return "read_endpoint"
             }
+        default:
+            return "read_transport"
         }
-        return "read_transport"
     }
 }

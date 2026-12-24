@@ -164,6 +164,102 @@ final class NotificationRoutingGateTests: XCTestCase {
         XCTAssertEqual(store.connectedSessionID, target.id)
     }
 
+    @MainActor
+    func testNotificationDuringFailedBootstrapRetriesBeyondFirstPageWithFreshClient() async {
+        let project = makeProject(id: "proj_notice_recovery")
+        let target = makeSession(id: "deep", projectID: project.id, title: "较早的会话", status: "history", source: "codex")
+        let firstPage = PreparedConnectionGate()
+        let bootstrap = MockSessionStoreClient(projects: [project], sessions: [])
+        bootstrap.workspacePageHandler = { _, _ in
+            await firstPage.wait()
+            throw URLError(.cannotConnectToHost)
+        }
+        let read = expectation(description: "通知在首屏完成前开始直读")
+        let old = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionHandler: { _, _ in
+                read.fulfill()
+                throw CodexAppServerConnectionError.outcomeUnknown(
+                    method: "thread/read", id: .int(1), cause: URLError(.networkConnectionLost).localizedDescription
+                )
+            }, workspaceSessionsError: [project.id: URLError(.cannotConnectToHost)]
+        )
+        let recovered = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionResponses: [target.id: SessionResponse(session: target)]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        var client = bootstrap
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.selectedProjectID = project.id
+        // 隔离后台的全库索引刷新，只统计启动首屏和通知自身发起的查询。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+        let launch = Task { await store.bootstrap() }
+        await firstPage.waitUntilStarted()
+        client = old
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id,
+            sessionID: target.id, runtimeProvider: "codex"
+        )
+        let open = Task { await store.openSessionFromNotification(route) }
+        await fulfillment(of: [read], timeout: 2)
+        client = recovered
+        await firstPage.release()
+        await launch.value
+        let outcome = await open.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        XCTAssertEqual(old.requestedSessionIDs, [target.id])
+        XCTAssertTrue(old.requestedWorkspaceIDs.isEmpty, "不能用失效的连接补查列表")
+        XCTAssertEqual(recovered.requestedWorkspaceIDs, [project.id], "通知不能中断正在进行的首屏重连")
+        XCTAssertEqual(recovered.requestedSessionIDs, [target.id])
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testCancellingNotificationWhileConnectingStopsBeforeRetry() async {
+        let project = makeProject(id: "proj_cancel_notice")
+        let read = expectation(description: "首读失败")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionHandler: { _, _ in
+                read.fulfill()
+                throw URLError(.timedOut)
+            }, workspaceSessionsError: [project.id: URLError(.cannotConnectToHost)]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.projects = [project]
+        let token = store.beginConnectionWarmUp()
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id,
+            sessionID: "cancelled", runtimeProvider: "codex"
+        )
+        let finished = expectation(description: "取消不等待连接恢复")
+        let open = Task {
+            defer { finished.fulfill() }
+            return await store.openSessionFromNotification(route)
+        }
+        await fulfillment(of: [read], timeout: 2)
+        open.cancel()
+        await fulfillment(of: [finished], timeout: 2)
+        store.endConnectionWarmUp(token)
+        let outcome = await open.value
+
+        XCTAssertEqual(outcome, .superseded)
+        XCTAssertEqual(client.requestedSessionIDs, [route.sessionID])
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.operationFeedback)
+    }
+
     func testClosedReasonFollowsLifecyclePriority() {
         XCTAssertEqual(
             NotificationRoutingGate(bootstrapped: false, sceneActive: false, foregroundResumeInFlight: true).closedReason,
