@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,13 +15,14 @@ import (
 )
 
 type htmlBlock struct {
-	BlockID    string `json:"blockId"`
-	ArtifactID string `json:"artifactId"`
-	ThreadID   string `json:"threadId"`
-	TurnID     string `json:"turnId"`
-	ItemID     string `json:"itemId"`
-	Anchor     int    `json:"anchor"`
-	Kind       string `json:"kind"`
+	BlockID      string `json:"blockId"`
+	ArtifactID   string `json:"artifactId"`
+	ThreadID     string `json:"threadId"`
+	TurnID       string `json:"turnId"`
+	ItemID       string `json:"itemId"`
+	Anchor       int    `json:"anchor"`
+	Kind         string `json:"kind"`
+	RelativePath string `json:"relativePath,omitempty"`
 }
 
 // Called after filtering and sink selection, before writing a real downstream frame.
@@ -28,16 +30,24 @@ type htmlBlock struct {
 func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 	conn *websocket.Conn, gen uint64, payload []byte, history *appServerGatewayPendingHistoryRequest,
 ) ([]byte, func(bool)) {
-	if p == nil || p.runtimeID != appServerRuntimeCodexID || p.router == nil ||
-		(!bytes.Contains(payload, []byte("visualize")) && !bytes.Contains(payload, []byte("mimiPresentation")) &&
-			!bytes.Contains(payload, []byte("mimi-visualization"))) {
+	if p == nil || p.router == nil || conn == nil || p.router.artifacts.boundCount.Load() == 0 {
 		return payload, nil
 	}
 	r := p.router
 	r.artifacts.mu.Lock()
-	bound := r.artifacts.clients[conn] != nil
+	client := r.artifacts.clients[conn]
+	allowHTML := client != nil && client.allowHTML
+	allowA2UI := client != nil && client.allowA2UI
 	r.artifacts.mu.Unlock()
-	if !bound {
+	if !allowHTML && !allowA2UI {
+		return payload, nil
+	}
+
+	mayHTML := allowHTML && p.runtimeID == appServerRuntimeCodexID &&
+		(bytes.Contains(payload, []byte("visualize")) || bytes.Contains(payload, []byte("mimi-visualization")))
+	mayA2UI := allowA2UI && a2uiRuntimeLocal(r.cfg, p.runtimeID) && containsA2UISuffixFold(payload)
+	mayForged := bytes.Contains(payload, []byte("mimiPresentation"))
+	if !mayHTML && !mayA2UI && !mayForged {
 		return payload, nil
 	}
 
@@ -50,89 +60,128 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 	_, forged := frame["mimiPresentation"]
 	delete(frame, "mimiPresentation")
 	_, hasRequestID := frame["id"]
+	isHistory := history != nil && history.artifactSinkGen == gen
+	isLiveItem := !isHistory && frame["method"] == "item/completed" && !hasRequestID
 	var threadID string
-	if history != nil && history.artifactSinkGen == gen {
+	if isHistory {
 		threadID = history.threadID
-	} else if frame["method"] == "item/completed" && !hasRequestID {
+	} else if isLiveItem {
 		params, _ := frame["params"].(map[string]any)
 		threadID, _ = params["threadId"].(string)
 	}
 	thread, ok := p.allowedThread(threadID)
-	home, local := htmlLocalHome(r.cfg)
-	authorized := local && ok && !thread.pushSeededOnly && !thread.cwdMissing && thread.id == threadID &&
-		thread.runtimeID == appServerRuntimeCodexID && thread.cwd != "" && thread.scopeID != "" &&
+	commonAuthorized := ok && !thread.pushSeededOnly && !thread.cwdMissing && thread.id == threadID &&
+		thread.runtimeID == p.runtimeID && thread.cwd != "" && thread.scopeID != "" &&
 		!p.isClosed() && p.activeSinkGen() == gen
+	home, local := htmlLocalHome(r.cfg)
+	htmlAuthorized := mayHTML && r.capabilities.enabled(htmlArtifactCapability) && local &&
+		commonAuthorized && thread.runtimeID == appServerRuntimeCodexID
+	a2uiAuthorized := mayA2UI && r.capabilities.enabled(a2uiArtifactCapability) &&
+		a2uiRuntimeLocal(r.cfg, p.runtimeID) && commonAuthorized && filepath.IsAbs(thread.cwd)
+	configuredRoot := ""
+	if a2uiAuthorized {
+		configuredRoot = r.configuredWorkspaceAliasForThread(thread.scopeID, thread.cwd)
+	}
+
 	var grants []*htmlGrant
 	var projected []map[string]any
 	changed := forged
-	visit := func(turnID string, item map[string]any) {
+	visit := func(turnID, turnStatus string, isItemsList bool, parentItemID string, item map[string]any) {
 		if item["type"] != "agentMessage" {
 			return
 		}
 		content, _ := item["text"].(string)
-		if !strings.Contains(content, "visualize") && !strings.Contains(content, "mimi-visualization") {
-			return
-		}
 		itemID, _ := item["id"].(string)
-		accept := authorized && turnID != "" && itemID != "" && len(turnID) <= 256 && len(itemID) <= 256 &&
-			item["phase"] != "commentary"
-		before := len(grants)
-		var contentHash [32]byte
-		var contentHashed bool
-		updated := rewriteHTMLMarkers(content, func(path string, ordinal int) string {
-			if !accept || len(grants) >= 32 || ordinal >= 12 {
-				return ""
-			}
-			var forkProof *htmlForkGrantProof
-			if !validVisualizationPath(home, threadID, path) {
-				if history == nil || history.forkHTML == nil || item["phase"] != "final_answer" {
+		if mayHTML && (strings.Contains(content, "visualize") || strings.Contains(content, "mimi-visualization")) &&
+			(turnStatus == "" || turnStatus == "completed") {
+			accept := htmlAuthorized && turnID != "" && itemID != "" && len(turnID) <= 256 && len(itemID) <= 256 &&
+				item["phase"] != "commentary"
+			before := len(grants)
+			var contentHash [32]byte
+			var contentHashed bool
+			updated := rewriteHTMLMarkers(content, func(path string, ordinal int) string {
+				if !accept || len(grants) >= 32 || ordinal >= 12 {
 					return ""
 				}
-				proof, ok := history.forkHTML[htmlForkMarkerKey{turnID: turnID, itemID: itemID, path: path, anchor: ordinal}]
-				if !ok || proof.parentThreadID == "" || proof.parentThreadID == threadID {
+				var forkProof *htmlForkGrantProof
+				if !validVisualizationPath(home, threadID, path) {
+					if history == nil || history.forkHTML == nil || item["phase"] != "final_answer" {
+						return ""
+					}
+					proof, ok := history.forkHTML[htmlForkMarkerKey{turnID: turnID, itemID: itemID, path: path, anchor: ordinal}]
+					if !ok || proof.parentThreadID == "" || proof.parentThreadID == threadID {
+						return ""
+					}
+					if !contentHashed {
+						contentHash = sha256.Sum256([]byte(content))
+						contentHashed = true
+					}
+					if proof.contentHash != contentHash || proof.contentLen != len(content) {
+						return ""
+					}
+					forkProof = &proof
+				}
+				anchor, _ := json.Marshal([]any{threadID, turnID, itemID, ordinal, path})
+				digest := sha256.Sum256(anchor)
+				var opaque [16]byte
+				if _, err := rand.Read(opaque[:]); err != nil {
 					return ""
 				}
-				if !contentHashed {
-					contentHash = sha256.Sum256([]byte(content))
-					contentHashed = true
+				descriptor := htmlBlock{
+					BlockID: hex.EncodeToString(digest[:16]), ArtifactID: hex.EncodeToString(opaque[:]),
+					ThreadID: threadID, TurnID: turnID, ItemID: itemID, Anchor: ordinal, Kind: htmlArtifactKind,
 				}
-				if proof.contentHash != contentHash || proof.contentLen != len(content) {
-					return ""
-				}
-				forkProof = &proof
-			}
-			anchor, _ := json.Marshal([]any{threadID, turnID, itemID, ordinal, path})
-			digest := sha256.Sum256(anchor)
-			var opaque [16]byte
-			if _, err := rand.Read(opaque[:]); err != nil {
-				return ""
-			}
-			descriptor := htmlBlock{
-				BlockID: hex.EncodeToString(digest[:16]), ArtifactID: hex.EncodeToString(opaque[:]),
-				ThreadID: threadID, TurnID: turnID, ItemID: itemID, Anchor: ordinal, Kind: "html",
-			}
-			grants = append(grants, &htmlGrant{
-				policy: p, sinkGen: gen, owner: thread, path: path, forkProof: forkProof,
-				descriptor: descriptor, delivered: make(chan struct{}), expires: time.Now().Add(htmlGrantTTL),
+				grants = append(grants, &htmlGrant{
+					policy: p, sinkGen: gen, owner: thread, path: path, forkProof: forkProof,
+					descriptor: descriptor, delivered: make(chan struct{}), expires: time.Now().Add(htmlGrantTTL),
+				})
+				return descriptor.BlockID
 			})
-			return descriptor.BlockID
-		})
-		if content != updated {
-			item["text"] = updated
-			changed = true
+			if content != updated {
+				item["text"] = updated
+				changed = true
+			}
+			if len(grants) > before {
+				projected = append(projected, item)
+			}
 		}
-		if len(grants) > before {
-			projected = append(projected, item)
+		if a2uiAuthorized && containsA2UISuffixFold([]byte(content)) {
+			itemParent, _ := item["parentItemId"].(string)
+			turnEligible := false
+			switch {
+			case isHistory && !isItemsList:
+				turnEligible = parentItemID == "" && itemParent == "" && turnStatus == "completed"
+			case isItemsList:
+				turnEligible = parentItemID == "" && itemParent == "" &&
+					(turnStatus == "completed" || (turnStatus == "" && p.isHistoryTurnCompletedForA2UI(threadID, turnID)))
+			case isLiveItem:
+				turnEligible = parentItemID == "" && itemParent == "" &&
+					(turnStatus == "" || turnStatus == "completed") &&
+					!p.isTerminalFailureTurnForA2UI(threadID, turnID)
+			}
+			if turnEligible && turnID != "" && itemID != "" && len(turnID) <= 256 && len(itemID) <= 256 &&
+				a2uiAssistantPhaseAllowed(item) && a2uiItemStatusAllowed(item) {
+				before := len(grants)
+				grants = p.appendA2UIGrants(grants, gen, thread, configuredRoot, turnID, itemID, content)
+				if len(grants) > before {
+					changed = true
+				}
+			}
 		}
 	}
-	if history != nil {
+	if isHistory {
 		result, _ := frame["result"].(map[string]any)
-		visitHTMLHistory(result, *history, visit)
-	} else if threadID != "" {
+		visitArtifactHistory(result, *history, visit)
+	} else if isLiveItem && threadID != "" {
 		params, _ := frame["params"].(map[string]any)
 		item, _ := params["item"].(map[string]any)
 		turn, _ := params["turnId"].(string)
-		visit(turn, item)
+		turnStatus, _ := params["turnStatus"].(string)
+		if turnStatus == "" {
+			turnStatus, _ = params["status"].(string)
+		}
+		parentItemID, _ := params["parentItemId"].(string)
+		visit(turn, strings.TrimSpace(turnStatus), false, strings.TrimSpace(parentItemID), item)
 	}
 	if !changed {
 		return payload, nil
@@ -146,7 +195,8 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 		frame["mimiPresentation"] = map[string]any{"blocks": blocks}
 	}
 	updated, err := json.Marshal(frame)
-	if err == nil && len(updated) <= appServerGatewayHistoryResponseCapBytes {
+	withinCap := len(updated) <= appServerGatewayHistoryResponseCapBytes || (history != nil && history.redactOnly)
+	if err == nil && withinCap {
 		if len(grants) == 0 {
 			return updated, nil
 		}
@@ -168,7 +218,7 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(frame); err == nil {
 		data := bytes.TrimSuffix(fallback.Bytes(), []byte{'\n'})
-		if history == nil || len(data) <= appServerGatewayHistoryResponseCapBytes {
+		if history == nil || history.redactOnly || len(data) <= appServerGatewayHistoryResponseCapBytes {
 			return data, nil
 		}
 	}
@@ -181,7 +231,24 @@ func (p *appServerGatewayPolicy) prepareHTMLDelivery(
 	return []byte("{}"), nil
 }
 
-func visitHTMLHistory(result map[string]any, request appServerGatewayPendingHistoryRequest, visit func(string, map[string]any)) {
+func visitHTMLHistory(
+	result map[string]any,
+	request appServerGatewayPendingHistoryRequest,
+	visit func(turnID string, item map[string]any),
+) {
+	visitArtifactHistory(result, request, func(turnID, turnStatus string, _ bool, _ string, item map[string]any) {
+		if turnStatus != "" && turnStatus != "completed" {
+			return
+		}
+		visit(turnID, item)
+	})
+}
+
+func visitArtifactHistory(
+	result map[string]any,
+	request appServerGatewayPendingHistoryRequest,
+	visit func(turnID, turnStatus string, isItemsList bool, parentItemID string, item map[string]any),
+) {
 	data, _ := result["data"].([]any)
 	switch request.method {
 	case "thread/items/list":
@@ -191,8 +258,10 @@ func visitHTMLHistory(result map[string]any, request appServerGatewayPendingHist
 			if turn == "" || turn != request.filterFingerprint {
 				continue
 			}
+			turnStatus, _ := entry["turnStatus"].(string)
+			parentItemID, _ := entry["parentItemId"].(string)
 			item, _ := entry["item"].(map[string]any)
-			visit(turn, item)
+			visit(turn, strings.TrimSpace(turnStatus), true, strings.TrimSpace(parentItemID), item)
 		}
 		return
 	case "thread/resume", "thread/read":
@@ -207,14 +276,13 @@ func visitHTMLHistory(result map[string]any, request appServerGatewayPendingHist
 	}
 	for _, value := range data {
 		turn, _ := value.(map[string]any)
-		if status, _ := turn["status"].(string); status != "" && status != "completed" {
-			continue
-		}
+		status, _ := turn["status"].(string)
+		status = strings.TrimSpace(status)
 		turnID, _ := turn["id"].(string)
 		items, _ := turn["items"].([]any)
 		for _, value := range items {
 			item, _ := value.(map[string]any)
-			visit(turnID, item)
+			visit(turnID, status, false, "", item)
 		}
 	}
 }

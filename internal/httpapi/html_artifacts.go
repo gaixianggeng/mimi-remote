@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gaixianggeng/mimi-remote/internal/auth"
@@ -48,16 +49,19 @@ func htmlHomeAvailable(cfg config.Config) bool {
 // The request header binds a read to one live downstream socket, including when a broker
 // reuses the upstream connection. Neither the public client ID nor a block ID is a credential.
 type htmlArtifactRegistry struct {
-	mu      sync.Mutex
-	clients map[*websocket.Conn]*htmlClient
-	reads   int
+	mu         sync.Mutex
+	clients    map[*websocket.Conn]*htmlClient
+	reads      int
+	boundCount atomic.Int64
 }
 
 type htmlClient struct {
-	binding [32]byte
-	grants  map[string]*htmlGrant
-	reading bool
-	ctx     context.Context
+	binding   [32]byte
+	grants    map[string]*htmlGrant
+	reading   bool
+	ctx       context.Context
+	allowHTML bool
+	allowA2UI bool
 }
 
 type htmlGrant struct {
@@ -65,6 +69,7 @@ type htmlGrant struct {
 	sinkGen    uint64
 	owner      appServerGatewayAllowedThread
 	path       string
+	relPath    string
 	forkProof  *htmlForkGrantProof
 	descriptor htmlBlock
 	expires    time.Time
@@ -86,8 +91,11 @@ func htmlBinding(req *http.Request) ([32]byte, bool) {
 
 func (r *Router) bindHTMLClient(conn *websocket.Conn, req *http.Request) func() {
 	binding, ok := htmlBinding(req)
+	wantsHTML, wantsA2UI, capsOK := artifactClientCapabilities(req)
+	allowHTML := wantsHTML && r.capabilities.enabled(htmlArtifactCapability)
+	allowA2UI := wantsA2UI && r.capabilities.enabled(a2uiArtifactCapability)
 	// The general gateway can support legacy auth. Artifacts always require the strict header.
-	if !ok || !r.capabilities.enabled(htmlArtifactCapability) ||
+	if !ok || !capsOK || (!allowHTML && !allowA2UI) ||
 		!auth.NewWithOptions(r.cfg.Auth.Token, false, auth.Options{}).ValidRequest(req) {
 		return func() {}
 	}
@@ -103,13 +111,21 @@ func (r *Router) bindHTMLClient(conn *websocket.Conn, req *http.Request) func() 
 		registry.clients = make(map[*websocket.Conn]*htmlClient)
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	client := &htmlClient{binding: binding, grants: make(map[string]*htmlGrant), ctx: ctx}
+	client := &htmlClient{
+		binding:   binding,
+		grants:    make(map[string]*htmlGrant),
+		ctx:       ctx,
+		allowHTML: allowHTML,
+		allowA2UI: allowA2UI,
+	}
 	registry.clients[conn] = client
+	registry.boundCount.Store(int64(len(registry.clients)))
 	return func() {
 		registry.mu.Lock()
 		defer registry.mu.Unlock()
 		if registry.clients[conn] == client {
 			delete(registry.clients, conn)
+			registry.boundCount.Store(int64(len(registry.clients)))
 			cancel()
 		}
 	}
@@ -208,12 +224,26 @@ func (s *htmlArtifactRegistry) acquire(ctx context.Context, binding [32]byte, id
 }
 
 func (r *Router) grantCurrent(ctx context.Context, binding [32]byte, g *htmlGrant) bool {
-	if ctx.Err() != nil || g.clientCtx.Err() != nil || g.policy.router != r || g.policy.isClosed() || g.policy.activeSinkGen() != g.sinkGen ||
-		!time.Now().Before(g.expires) {
+	if g == nil || ctx.Err() != nil || g.clientCtx.Err() != nil || g.policy.router != r || g.policy.isClosed() ||
+		g.policy.activeSinkGen() != g.sinkGen || !time.Now().Before(g.expires) ||
+		!r.artifactCapabilityEnabledForKind(g.descriptor.Kind) {
+		return false
+	}
+	switch g.descriptor.Kind {
+	case htmlArtifactKind:
+		if g.owner.runtimeID != appServerRuntimeCodexID {
+			return false
+		}
+	case a2uiArtifactKind:
+		if !a2uiRuntimeLocal(r.cfg, g.owner.runtimeID) ||
+			g.policy.isTerminalFailureTurnForA2UI(g.owner.id, g.descriptor.TurnID) {
+			return false
+		}
+	default:
 		return false
 	}
 	thread, ok := g.policy.allowedThread(g.owner.id)
-	if !ok || thread.id != g.owner.id || thread.runtimeID != appServerRuntimeCodexID || thread.pushSeededOnly || thread.cwdMissing ||
+	if !ok || thread.id != g.owner.id || thread.runtimeID != g.owner.runtimeID || thread.pushSeededOnly || thread.cwdMissing ||
 		thread.cwd != g.owner.cwd || thread.scopeID != g.owner.scopeID {
 		return false
 	}
@@ -225,6 +255,10 @@ func (r *Router) grantCurrent(ctx context.Context, binding [32]byte, g *htmlGran
 	defer r.artifacts.mu.Unlock()
 	for _, client := range r.artifacts.clients {
 		if client.binding == binding && client.grants[g.descriptor.ArtifactID] == g {
+			if (g.descriptor.Kind == htmlArtifactKind && !client.allowHTML) ||
+				(g.descriptor.Kind == a2uiArtifactKind && !client.allowA2UI) {
+				return false
+			}
 			return ctx.Err() == nil && g.policy.activeSinkGen() == g.sinkGen
 		}
 	}
@@ -239,8 +273,8 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if !r.capabilities.enabled(htmlArtifactCapability) {
-		r.capabilities.writeUnavailable(w, htmlArtifactCapability)
+	if !r.capabilities.enabled(htmlArtifactCapability) && !r.capabilities.enabled(a2uiArtifactCapability) {
+		r.capabilities.writeUnavailable(w, r.primaryUnavailableArtifactCapability())
 		return
 	}
 	var input struct {
@@ -279,13 +313,18 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	data, err := r.readVisualizationFile(ctx, g)
+	data, err := r.readArtifactFile(ctx, g)
 	if !r.forkProofCurrent(g) || !r.grantCurrent(ctx, binding, g) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if errors.Is(err, errHTMLTooLarge) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		w.Header().Set(artifactErrorHeader, artifactErrorFileNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if err != nil {
@@ -309,6 +348,17 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 
 var errHTMLTooLarge = errors.New("HTML preview exceeds size limit")
 
+func (r *Router) readArtifactFile(ctx context.Context, g *htmlGrant) ([]byte, error) {
+	switch g.descriptor.Kind {
+	case htmlArtifactKind:
+		return r.readVisualizationFile(ctx, g)
+	case a2uiArtifactKind:
+		return r.readA2UIArtifactFile(ctx, g)
+	default:
+		return nil, errFilePathOutsideScope
+	}
+}
+
 func (r *Router) readVisualizationFile(ctx context.Context, g *htmlGrant) ([]byte, error) {
 	home, ok := htmlLocalHome(r.cfg)
 	threadID := g.owner.id
@@ -318,9 +368,15 @@ func (r *Router) readVisualizationFile(ctx context.Context, g *htmlGrant) ([]byt
 	if !ok || !validVisualizationPath(home, threadID, g.path) {
 		return nil, errFilePathOutsideScope
 	}
-	// Open every component beneath the configured home with O_NOFOLLOW. Never grant
-	// a directory or add a visualization to the ordinary /api/files/read exceptions.
-	f, err := openPreviewFileNoFollow(home, g.path)
+	return readVerifiedArtifactFile(ctx, home, g.path, htmlMaxSize)
+}
+
+// readVerifiedArtifactFile 从已核验的授权根逐级 O_NOFOLLOW 打开目标文件，
+// 读取前后双重验证文件身份、属主、单硬链接、大小上限与修改时间，关闭 TOCTOU 窗口。
+func readVerifiedArtifactFile(ctx context.Context, root, path string, maxSize int64) ([]byte, error) {
+	// Open every component beneath the configured root with O_NOFOLLOW. Never grant
+	// a directory or add an artifact to the ordinary /api/files/read exceptions.
+	f, err := openPreviewFileNoFollow(root, path)
 	if err != nil {
 		return nil, err
 	}
@@ -329,26 +385,26 @@ func (r *Router) readVisualizationFile(ctx context.Context, g *htmlGrant) ([]byt
 	if err != nil || !before.Mode().IsRegular() || !fileOwnedByCurrentUserWithSingleLink(before) {
 		return nil, errFilePathOutsideScope
 	}
-	if before.Size() > htmlMaxSize {
+	if before.Size() > maxSize {
 		return nil, errHTMLTooLarge
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(htmlContextReader{ctx, f}, htmlMaxSize+1))
+	data, err := io.ReadAll(io.LimitReader(htmlContextReader{ctx, f}, maxSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > htmlMaxSize {
+	if int64(len(data)) > maxSize {
 		return nil, errHTMLTooLarge
 	}
-	current, err := openPreviewFileNoFollow(home, g.path)
+	current, err := openPreviewFileNoFollow(root, path)
 	if err != nil {
 		return nil, err
 	}
 	defer current.Close()
 	after, err := current.Stat()
-	if err != nil || !os.SameFile(before, after) || !fileOwnedByCurrentUserWithSingleLink(after) ||
+	if err != nil || !os.SameFile(before, after) || !after.Mode().IsRegular() || !fileOwnedByCurrentUserWithSingleLink(after) ||
 		before.Size() != after.Size() || int64(len(data)) != before.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return nil, errFilePathOutsideScope
 	}

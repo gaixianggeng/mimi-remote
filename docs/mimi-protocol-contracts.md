@@ -69,6 +69,23 @@ capability 只决定功能是否可用，不替代协议兼容判断。旧服务
 授权信息仅在连接内存中使用。绑定值、短期引用和页面内容不得写入日志或聊天历史。
 详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。
 
+### 可选的 A2UI 产物读取
+
+`a2ui_artifact_v1` 独立于 `interactive_artifact_v1`，覆盖本机 Codex、Claude Code 与 Antigravity
+会话工作区内的 `.a2ui.jsonl` 项目产物。已认证客户端在建立 WebSocket 网关连接时同时提供
+`X-Mimi-Artifact-Binding` 与 `X-Mimi-Artifact-Capabilities`（包含 `a2ui_artifact_v1`）；
+未声明该能力的旧客户端保留原始正文与链接，不接收 `kind: "a2ui"` 的 `mimiPresentation.blocks`。
+
+网关只为已授权、已完成、非失败、非中断且非 `commentary` 阶段的助手回复签发短期 `artifactId`，
+排除用户消息、工具输出、围栏/缩进代码块、引用块与行内代码示例。每个 `kind: "a2ui"` 描述项包含
+`blockId`、`artifactId`、`threadId`、`turnId`、`itemId`、`anchor`、`kind` 与工作区相对路径
+`relativePath`，不泄露宿主机绝对路径。客户端继续调用 `POST /api/artifacts/read`（只传不透明
+`artifactId` 与可选 `knownContentVersion`），服务端按连接绑定、sink 代次、runtime、会话工作区
+与逐级 `O_NOFOLLOW` 文件身份复核后返回最多 128 KiB 的字节内容与 `X-Mimi-Content-Version`；
+已知版本一致返回 204，超限返回 413，有效引用触发并发上限返回 429 与 `Retry-After: 1`，
+有效引用对应文件缺失时返回 404 与 `X-Mimi-Artifact-Error: file_not_found`。Windows 与远端 SSH Codex
+后端不开放本机文件读取授权。
+
 ### 更新流程
 
 1. 先编辑 `contracts/mimi-protocol/contract.json` 和对应 fixtures。
