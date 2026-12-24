@@ -110,6 +110,7 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(unnegotiatedApp.staticTexts["Click to insert input box"].waitForExistence(timeout: 6))
         XCTAssertFalse(unnegotiatedApp.buttons["composer.a2ui.prompt"].exists)
         XCTAssertFalse(unnegotiatedApp.buttons["composer.controls.generate"].exists)
+        XCTAssertFalse(unnegotiatedApp.buttons["composer.controls.visualPrompt"].exists)
         unnegotiatedApp.terminate()
 
         // 404 file_not_found：展示独立缺失文件错误卡与重试按钮，原始正文保持可用。
@@ -150,8 +151,10 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         openShortcuts(in: app)
         let generate = app.buttons["composer.controls.generate"].firstMatch
         let existingPreset = app.buttons["composer.a2ui.prompt"].firstMatch
+        let visualPreset = app.buttons["composer.controls.visualPrompt"].firstMatch
         XCTAssertTrue(generate.waitForExistence(timeout: 6))
         XCTAssertTrue(existingPreset.waitForExistence(timeout: 6))
+        XCTAssertTrue(visualPreset.waitForExistence(timeout: 6))
         XCTAssertGreaterThanOrEqual(generate.frame.height, 44)
         retainScreenshot(app, as: "a2ui-generate-shortcut-zh")
 

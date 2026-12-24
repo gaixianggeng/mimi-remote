@@ -50,7 +50,7 @@ final class A2UIFormValidatorTests: XCTestCase {
             for term in ["A2UI 1.0", ".a2ui.jsonl", ".html", "Markdown", "@path", "dataModel", "ChoicePicker", "Slider"] {
                 XCTAssertTrue(prompt.contains(term), "Missing \(term) in \(language)")
             }
-            // P0 主线尚未合入 #1604 原生 ProgressRing，不能在原生白名单里承诺该组件。
+            // 统一入口仅内嵌基础 P0 示例，不在此提示词中无 schema 承诺 P1a 视觉扩展组件。
             XCTAssertFalse(prompt.contains("ProgressRing"))
             XCTAssertFalse(prompt.contains("Countdown"))
 
@@ -66,9 +66,13 @@ final class A2UIFormValidatorTests: XCTestCase {
         XCTAssertFalse(A2UIValidationFailure.lineTooLarge(lineNumber: 1, actualBytes: 70_000, limitBytes: 65_536).canRedoAsHTML)
         XCTAssertTrue(A2UIValidationFailure.emptyPayload.canRedoAsHTML)
         XCTAssertTrue(A2UIValidationFailure.malformedJSON(lineNumber: 1).canRedoAsHTML)
-        XCTAssertTrue(A2UIValidationFailure.disallowedComponent("ProgressRing").canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.disallowedComponent("Button").canRedoAsHTML)
         XCTAssertTrue(A2UIValidationFailure.actionOrChecksNotAllowed.canRedoAsHTML)
         XCTAssertTrue(A2UIValidationFailure.sendDataModelNotAllowed.canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.visualBudgetExceeded.canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.invalidVisualDefinition(componentID: "ring").canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.hiddenEditableInput(componentID: "slider").canRedoAsHTML)
+        XCTAssertTrue(A2UIValidationFailure.invalidVisualReference(componentID: "ring").canRedoAsHTML)
     }
 
     func testRealCodexReleaseCheckPayloadsPassStrictValidation() throws {
