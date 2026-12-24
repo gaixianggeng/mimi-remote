@@ -48,13 +48,21 @@ extension SessionStore {
     var a2uiConversationScope: A2UIConversationScope {
         let session = selectedSession
         let provider = ConversationTimelineProvider(runtimeProvider: session?.runtimeProvider ?? session?.source)
+        // 重连预检的历史页可能先重签卡片，随后事件订阅才推进连接代次。
+        // 前台和网络恢复在挂接前同步消费暂停标记；未挂接的只读会话无需等待 connected。
+        let reconnecting = session.map {
+            let suspended = appLifecycleSuspendedSessionID == $0.id || networkSuspendedSessionID == $0.id
+            if webSocketStatus == .disconnected { return suspended }
+            return webSocketStatus == .connecting && webSocketReconnectAttemptBySessionID[$0.id] != nil
+                && webSocketStatusLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: $0.id)
+        } ?? false
         return A2UIConversationScope(
             selection: currentSelectionLease(),
             provider: provider,
             socketGeneration: webSocketConnectionGeneration,
             credentialGeneration: appStore.credentialLifecycleGeneration,
             allowsA2UI: appStore.allowsA2UIArtifact,
-            available: session != nil && !isConnectionSwitchInProgress && connectionTermination == nil
+            available: session != nil && !reconnecting && !isConnectionSwitchInProgress && connectionTermination == nil
                 && appStore.connectionTermination == nil && !appStore.requiresRePairing
         )
     }
@@ -157,6 +165,7 @@ extension SessionStore {
         case .cleared(let runtimeProvider):
             let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
             if let keys = a2uiDescriptorOrderByRuntime.removeValue(forKey: provider), !keys.isEmpty {
+                invalidateA2UIHistoryReuse(for: Set(keys.map(\.sessionID)))
                 var updated = a2uiDescriptorsByItem
                 for key in keys {
                     updated.removeValue(forKey: key)
@@ -172,8 +181,31 @@ extension SessionStore {
         }
     }
 
+    /// 正文仍可展示，但只有在新连接上重新读取 Turn 和 Item 才能重签卡片。
+    /// 同时失效已应用的签名和首屏短缓存，不影响未收到过卡片的会话或已加载的翻页内容。
+    private func invalidateA2UIHistoryReuse(for sessionIDs: Set<SessionID>) {
+        let profileID = appStore.activeHostScope.profileID
+        func affected(_ key: HistoryFirstPageRequestKey) -> Bool {
+            key.profileID == profileID && key.loadMode == .full && sessionIDs.contains(key.sessionID)
+        }
+        for sessionID in sessionIDs {
+            historyLoadedSignatureBySessionID.removeValue(forKey: sessionID)
+            if let job = historyLoadJobsBySessionID[sessionID], job.loadMode == .full {
+                cancelHistoryLoadJob(job, sessionID: sessionID)
+            }
+            pauseHistoryItemEnrichment(sessionID: sessionID)
+        }
+        for key in historyFirstPageInFlightByKey.keys.filter(affected) {
+            historyFirstPageInFlightByKey.removeValue(forKey: key)?.task.cancel()
+        }
+        historyFirstPageCacheByKey = historyFirstPageCacheByKey.filter { !affected($0.key) }
+    }
+
     func clearAllA2UIArtifacts() {
         let hadEntries = !a2uiDescriptorsByItem.isEmpty || !a2uiDescriptorOrderByRuntime.isEmpty
+        if !a2uiDescriptorsByItem.isEmpty {
+            invalidateA2UIHistoryReuse(for: Set(a2uiDescriptorsByItem.keys.map(\.sessionID)))
+        }
         a2uiDescriptorsByItem = [:]
         a2uiDescriptorOrderByRuntime = [:]
         lastRevokedA2UITurn = nil
