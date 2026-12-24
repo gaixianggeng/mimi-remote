@@ -88,7 +88,9 @@ extension SessionStore {
                let bundle = appStore.activeRuntimeBundle {
                 let probes = desktopProbes(now: sessionListNow())
                 for offset in stride(from: 0, to: probes.count, by: 2) {
-                    guard !Task.isCancelled, appStore.activeHostScope == scope else { return }
+                    guard !Task.isCancelled else { return }
+                    // 换主机或重连时只放弃旧批次。两端选中同一项目时，前台任务不会重建。
+                    guard appStore.activeHostScope == scope, appStore.activeRuntimeBundle === bundle else { break }
                     let pair = probes[offset..<min(offset + 2, probes.count)]
                     await withTaskGroup(of: (SessionID, CodexAppServerJSONValue?).self) { group in
                         let runtime = bundle.codex
@@ -112,6 +114,7 @@ extension SessionStore {
                     await refreshStaleVisibleReceipts(bundle: bundle, scope: scope)
                 }
             }
+            guard appStore.activeHostScope == scope else { continue }
             expireDesktopEvidence(now: sessionListNow())
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
