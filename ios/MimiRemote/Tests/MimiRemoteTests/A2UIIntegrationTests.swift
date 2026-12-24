@@ -1255,6 +1255,82 @@ final class A2UIIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testClearedDuringInFlightHistoryLoadPreservesRetryWithoutCachingStaleReuse() async throws {
+        let client = A2UIStubSessionAPIClient()
+        let (_, store, session) = Self.makeStores(provider: "codex", negotiated: true, apiClient: client)
+        let card = A2UIArtifactDescriptor(
+            sessionID: session.id, item: validItem, blockID: validBlockID,
+            anchor: 0, relativePath: "plans/plan.a2ui.jsonl"
+        )
+        await store.loadHistory(for: session)
+        store.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [card]))
+        client.messagesHandler = { _, _, _ in
+            if client.historyRequestCount == 2 {
+                // 模拟旧连接在途断开：发 `.cleared` 后由 readHistoryWindow 切新连接重试。
+                await MainActor.run { store.applyA2UIArtifactEvent(.cleared(runtimeProvider: "codex")) }
+                throw CodexAppServerConnectionError.disconnected
+            }
+            await MainActor.run { store.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [card])) }
+            return []
+        }
+        let didLoad = await store.loadHistory(for: session, force: true)
+        XCTAssertTrue(didLoad)
+        XCTAssertEqual(client.historyRequestCount, 3)
+        XCTAssertTrue(store.isA2UIDescriptorAuthorized(card))
+        XCTAssertFalse(store.hasRecentFullHistoryFirstPage(sessionID: session.id))
+        XCTAssertFalse(store.canReuseLoadedHistory(for: session, loadMode: .full))
+
+        // 若旧连接在断线前抢先返回响应且无重签，也不得写回签名阻塞后续补拉。
+        client.messagesHandler = { _, _, _ in
+            if client.historyRequestCount == 4 {
+                await MainActor.run { store.applyA2UIArtifactEvent(.cleared(runtimeProvider: "codex")) }
+            }
+            return []
+        }
+        let staleLoaded = await store.loadHistory(for: session, force: true)
+        XCTAssertTrue(staleLoaded)
+        XCTAssertFalse(store.isA2UIDescriptorAuthorized(card))
+        XCTAssertFalse(store.hasRecentFullHistoryFirstPage(sessionID: session.id))
+        XCTAssertFalse(store.canReuseLoadedHistory(for: session, loadMode: .full))
+        let reloaded = await store.loadHistory(for: session)
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(client.historyRequestCount, 5)
+    }
+
+    @MainActor
+    func testReconnectPreflightReloadsHistoryWhenClearedArrivesDuringSessionRead() async throws {
+        let client = A2UIStubSessionAPIClient()
+        let (_, store, session) = Self.makeStores(provider: "claude", negotiated: true, apiClient: client)
+        let response = try makeSessionResponse(session: session, recentOutput: nil)
+        client.reconnectSession = response
+        let card = A2UIArtifactDescriptor(
+            sessionID: session.id, item: validItem, blockID: validBlockID,
+            anchor: 0, relativePath: "plans/plan.a2ui.jsonl"
+        )
+        _ = await store.refreshSessionSnapshotBeforeReconnect(
+            sessionID: session.id, reconnectGeneration: store.webSocketReconnectGeneration
+        )
+        XCTAssertEqual(client.historyRequestCount, 1)
+        XCTAssertTrue(store.hasRecentFullHistoryFirstPage(sessionID: session.id))
+        store.applyA2UIArtifactEvent(.granted(runtimeProvider: "claude", descriptors: [card]))
+
+        client.sessionHandler = { _, _ in
+            await MainActor.run { store.applyA2UIArtifactEvent(.cleared(runtimeProvider: "claude")) }
+            return response
+        }
+        _ = await store.refreshSessionSnapshotBeforeReconnect(
+            sessionID: session.id, reconnectGeneration: store.webSocketReconnectGeneration
+        )
+        XCTAssertEqual(client.historyRequestCount, 2)
+        // 无失效事件时，4 秒短缓存窗仍跳过重复首屏拉取。
+        client.sessionHandler = nil
+        _ = await store.refreshSessionSnapshotBeforeReconnect(
+            sessionID: session.id, reconnectGeneration: store.webSocketReconnectGeneration
+        )
+        XCTAssertEqual(client.historyRequestCount, 2)
+    }
+
+    @MainActor
     func testRevocationVersionPrunesClearedDisconnectAndCoalescedMultiTurnRevocations() async throws {
         let mockClient = A2UIStubSessionAPIClient()
         let (_, sessionStore, session) = Self.makeStores(
@@ -2060,6 +2136,8 @@ private actor AsyncGate {
 
 private final class A2UIStubSessionAPIClient: SessionStoreAPIClient {
     var reconnectSession: SessionResponse?
+    var sessionHandler: ((String, EventSequence?) async throws -> SessionResponse)?
+    var messagesHandler: ((SessionID, String?, Int?) async throws -> [CodexHistoryMessage])?
     var historyRequestCount = 0
     var readA2UICount = 0
     var readFileCount = 0
@@ -2098,6 +2176,7 @@ private final class A2UIStubSessionAPIClient: SessionStoreAPIClient {
         reconnectSession.map { [$0.session] } ?? []
     }
     func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
+        if let sessionHandler { return try await sessionHandler(id, afterSeq) }
         guard let reconnectSession, reconnectSession.session.id == id else { throw AgentAPIError.invalidResponse }
         return reconnectSession
     }
@@ -2107,6 +2186,7 @@ private final class A2UIStubSessionAPIClient: SessionStoreAPIClient {
     func stopSession(id: String) async throws {}
     func messages(sessionID: String, before: String?, limit: Int?) async throws -> [CodexHistoryMessage] {
         historyRequestCount += 1
+        if let messagesHandler { return try await messagesHandler(sessionID, before, limit) }
         return []
     }
 }

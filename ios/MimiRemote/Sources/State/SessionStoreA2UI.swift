@@ -165,7 +165,7 @@ extension SessionStore {
         case .cleared(let runtimeProvider):
             let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
             if let keys = a2uiDescriptorOrderByRuntime.removeValue(forKey: provider), !keys.isEmpty {
-                invalidateA2UIHistoryReuse(for: Set(keys.map(\.sessionID)))
+                invalidateA2UIHistoryReuse(for: Set(keys.map(\.sessionID)), cancelInFlight: false)
                 var updated = a2uiDescriptorsByItem
                 for key in keys {
                     updated.removeValue(forKey: key)
@@ -183,20 +183,29 @@ extension SessionStore {
 
     /// 正文仍可展示，但只有在新连接上重新读取 Turn 和 Item 才能重签卡片。
     /// 同时失效已应用的签名和首屏短缓存，不影响未收到过卡片的会话或已加载的翻页内容。
-    private func invalidateA2UIHistoryReuse(for sessionIDs: Set<SessionID>) {
+    /// 单连接 `.cleared` 仅摘除复用入口并标记在途任务不写回签名，不取消正在切新连接重试的恢复请求。
+    private func invalidateA2UIHistoryReuse(for sessionIDs: Set<SessionID>, cancelInFlight: Bool) {
         let profileID = appStore.activeHostScope.profileID
         func affected(_ key: HistoryFirstPageRequestKey) -> Bool {
             key.profileID == profileID && key.loadMode == .full && sessionIDs.contains(key.sessionID)
         }
         for sessionID in sessionIDs {
             historyLoadedSignatureBySessionID.removeValue(forKey: sessionID)
-            if let job = historyLoadJobsBySessionID[sessionID], job.loadMode == .full {
-                cancelHistoryLoadJob(job, sessionID: sessionID)
+            if var job = historyLoadJobsBySessionID[sessionID], job.loadMode == .full {
+                if cancelInFlight {
+                    cancelHistoryLoadJob(job, sessionID: sessionID)
+                } else {
+                    job.invalidatedA2UIReuse = true
+                    historyLoadJobsBySessionID[sessionID] = job
+                }
             }
             pauseHistoryItemEnrichment(sessionID: sessionID)
         }
         for key in historyFirstPageInFlightByKey.keys.filter(affected) {
-            historyFirstPageInFlightByKey.removeValue(forKey: key)?.task.cancel()
+            let inFlight = historyFirstPageInFlightByKey.removeValue(forKey: key)
+            if cancelInFlight {
+                inFlight?.task.cancel()
+            }
         }
         historyFirstPageCacheByKey = historyFirstPageCacheByKey.filter { !affected($0.key) }
     }
@@ -204,7 +213,7 @@ extension SessionStore {
     func clearAllA2UIArtifacts() {
         let hadEntries = !a2uiDescriptorsByItem.isEmpty || !a2uiDescriptorOrderByRuntime.isEmpty
         if !a2uiDescriptorsByItem.isEmpty {
-            invalidateA2UIHistoryReuse(for: Set(a2uiDescriptorsByItem.keys.map(\.sessionID)))
+            invalidateA2UIHistoryReuse(for: Set(a2uiDescriptorsByItem.keys.map(\.sessionID)), cancelInFlight: true)
         }
         a2uiDescriptorsByItem = [:]
         a2uiDescriptorOrderByRuntime = [:]
