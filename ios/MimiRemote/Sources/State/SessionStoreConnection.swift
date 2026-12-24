@@ -2207,7 +2207,7 @@ extension SessionStore {
 
     func readsHistoryOnSelection(_ session: AgentSession) -> Bool {
         selectedSessionID == session.id && session.codexStateConnection == nil
-            && notificationNavigation.reading == nil && deferredNotificationRead != currentSelectionLease()
+            && notificationNavigation.reading == nil && deferredNotificationRead?.lease != currentSelectionLease()
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
@@ -2233,7 +2233,7 @@ extension SessionStore {
               state.readCompletion?.representsSameCompletion(as: latest) != true else {
             return
         }
-        if deferredNotificationRead?.sessionID == sessionID { deferredNotificationRead = nil }
+        if deferredNotificationRead?.lease.sessionID == sessionID { deferredNotificationRead = nil }
         state.readCompletion = latest
         state.manualUnreadCompletion = nil
         historyReadStateBySessionID[sessionID] = state
@@ -2724,7 +2724,7 @@ extension SessionStore {
         selectionGeneration &+= 1
         let intent = currentSelectionLease()
         // 预留意图尚未离开当前页面。新目标补入索引或解析失败时，原页面的未读保护仍有效。
-        if deferredNotificationRead == previous { deferredNotificationRead = intent }
+        if deferredNotificationRead?.lease == previous { deferredNotificationRead?.lease = intent }
         if let id = previous.sessionID, codexSessionSync.manualUnread[id] == previous {
             codexSessionSync.manualUnread[id] = intent
         }
@@ -2750,7 +2750,7 @@ extension SessionStore {
             selectedSessionID = sessionID
         }
         let committedLease = currentSelectionLease()
-        deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? committedLease : nil
+        deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? (committedLease, nil) : nil
         lastSelectionCommit = SessionSelectionCommit(
             sequence: committedLease.generation,
             projectID: projectID,

@@ -440,7 +440,7 @@ final class SessionStore: ObservableObject {
     var relatedSessionSocketGeneration = 0
     let notificationNavigation = NotificationNavigationOwnership()
     // 预览撤掉后仍可能停在旧回复。只有本次选择实际看到末尾，才恢复本机的选中即读。
-    var deferredNotificationRead: SessionSelectionLease?
+    var deferredNotificationRead: (lease: SessionSelectionLease, replyID: MessageID?)?
     var sessionCreationLoadingLease: SessionSelectionLease?
     // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
     @Published var submittingLocalDrafts: Set<HostSessionLease> = []

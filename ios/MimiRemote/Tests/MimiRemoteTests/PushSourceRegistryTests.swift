@@ -71,23 +71,33 @@ final class PushSourceRegistryTests: XCTestCase {
                                  clientFactory: { client })
         store.sessions = [session]
         let lease = try XCTUnwrap(store.commitSelection(projectID: session.projectID, sessionID: session.id, reason: .notification))
-        store.deferredNotificationRead = lease
+        store.deferredNotificationRead = (lease, nil)
         client.messagesPageHandler = { _ in HistoryMessagesPage(messages: [replies[0]]) }
         await store.loadHistory(for: session, quiet: true)
         let visible = try XCTUnwrap(messages.messages(for: session.id).last)
-        session.updatedAt = Date(timeIntervalSince1970: 40)
-        store.sessions = [session]
-        let target = VisibleSessionResult(
-            lease: lease, connectionID: nil, receipt: nil,
-            localCompletion: store.historyReadStateBySessionID[session.id]?.latestCompletion,
-            localTimelineRevision: messages.timelineSource(for: session.id).revision,
-            turnID: "earlier", messageID: ConversationTimelineItem.message(visible).id
-        )
+        let replyID = try XCTUnwrap(visible.stableID)
+        func checkAfterListUpdate(at time: TimeInterval) async throws {
+            session.updatedAt = Date(timeIntervalSince1970: time)
+            store.sessions = [session]
+            let completion = try XCTUnwrap(store.historyReadStateBySessionID[session.id]?.latestCompletion)
+            let target = VisibleSessionResult(
+                lease: lease, connectionID: nil, receipt: nil,
+                local: .init(completion: completion, revision: messages.timelineSource(for: session.id).revision, replyID: replyID),
+                turnID: "earlier", messageID: ConversationTimelineItem.message(visible).id
+            )
+            await store.acknowledgeVisibleResult(target) { true }
+        }
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: []) }
+        try await checkAfterListUpdate(at: 40)
+        XCTAssertEqual(messages.messages(for: session.id).last?.turnID, "earlier")
+        XCTAssertTrue(store.isHistorySessionUnread(session), "空页保留旧气泡，不能证明用户看到了更新后的结果")
+        try await checkAfterListUpdate(at: 40)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "重新停留在旧行时仍不能用空页确认已读")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2, "同一版本不能因空页反复补查")
         client.messagesPageHandler = nil
-        await store.acknowledgeVisibleResult(target) { true }
-
+        try await checkAfterListUpdate(at: 50)
         XCTAssertEqual(messages.messages(for: session.id).last?.turnID, "newer")
-        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2)
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 3)
         XCTAssertTrue(store.isHistorySessionUnread(session), "补查带回另一条回复，不能用旧行的停留时间确认已读")
     }
 

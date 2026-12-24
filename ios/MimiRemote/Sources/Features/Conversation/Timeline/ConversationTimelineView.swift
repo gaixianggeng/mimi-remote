@@ -825,7 +825,12 @@ struct ConversationTimelineView: View {
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
         let lease = sessionStore.currentSelectionLease()
         let connection = session.codexStateConnection
-        guard connection != nil || sessionStore.deferredNotificationRead == lease else { return nil }
+        var local: VisibleSessionResult.Local?
+        if connection == nil {
+            guard sessionStore.deferredNotificationRead?.lease == lease,
+                  let completion = sessionStore.historyReadStateBySessionID[id]?.latestCompletion else { return nil }
+            local = .init(completion: completion, revision: revision, replyID: latest)
+        }
         for case let .message(message) in rows.reversed()
             where (message.stableID ?? message.id.uuidString) == latest {
             let rowID = ConversationTimelineItem.message(message).id
@@ -833,9 +838,7 @@ struct ConversationTimelineView: View {
                   scrollController.visibleTailRows.contains(rowID) else { return nil }
             return VisibleSessionResult(
                 lease: lease, connectionID: connection, receipt: session.codexReceipt,
-                localCompletion: connection == nil ? sessionStore.historyReadStateBySessionID[id]?.latestCompletion : nil,
-                localTimelineRevision: connection == nil ? revision : nil,
-                turnID: turn, messageID: rowID
+                local: local, turnID: turn, messageID: rowID
             )
         }
         return nil

@@ -166,9 +166,7 @@ extension SessionStore {
         }
     }
 
-    /// A previous visit may still be finishing its read-only boundary check.
-    /// Wait only for that in-flight operation. Never inherit a new revision
-    /// or retry a write after a conflict.
+    /// 等待尚未结束的回执操作或校准本机历史后，仍只确认用户看到的版本，不继承新版本。
     func visibleSessionReadyToRead(_ target: VisibleSessionResult) async -> AgentSession? {
         guard let id = target.lease.sessionID else { return nil }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
@@ -179,12 +177,13 @@ extension SessionStore {
               isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease {
             if target.connectionID == nil {
                 // 本机水位没有服务端版本冲突保护。停留计时期间列表可能已经推进到下一轮。
-                guard deferredNotificationRead == target.lease, session.codexReceipt == nil,
-                      let completion = historyReadStateBySessionID[id]?.latestCompletion,
-                      completion == target.localCompletion,
-                      conversationStore.timelineSource(for: id).revision == target.localTimelineRevision else { return nil }
-                if let turn = completion.turnID { return turn == target.turnID ? session : nil }
-                if canReuseLoadedHistory(for: session, loadMode: .full) { return session }
+                guard let pending = deferredNotificationRead, pending.lease == target.lease, session.codexReceipt == nil,
+                      let local = target.local, local.completion == historyReadStateBySessionID[id]?.latestCompletion,
+                      local.revision == conversationStore.timelineSource(for: id).revision else { return nil }
+                if let turn = local.completion.turnID { return turn == target.turnID ? session : nil }
+                if canReuseLoadedHistory(for: session, loadMode: .full) {
+                    return pending.replyID == local.replyID ? session : nil
+                }
                 // 列表可能只是晚于正文更新。只补查一次；正文变化须等新行实际可见后重新计时。
                 guard !checkedHistory, hasLoadedFullHistorySnapshot(sessionID: id),
                       let signature = historyLoadedSignatureBySessionID[id], signature != HistoryLoadSignature(session: session),
@@ -211,11 +210,16 @@ extension SessionStore {
 }
 
 struct VisibleSessionResult: Equatable {
+    struct Local: Equatable {
+        let completion: SessionCompletionVersion
+        let revision: UInt64
+        let replyID: MessageID
+    }
+
     let lease: SessionSelectionLease
     let connectionID: UUID?
     let receipt: CodexReadReceipt?
-    let localCompletion: SessionCompletionVersion?
-    let localTimelineRevision: UInt64?
+    let local: Local?
     let turnID: String
     let messageID: String
 }
