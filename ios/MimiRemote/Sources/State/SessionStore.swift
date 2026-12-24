@@ -473,9 +473,9 @@ final class SessionStore: ObservableObject {
     var preparedRecoverySocket: (sessionID: SessionID, socket: any HistoryRecoverySocket)?
     var reconciledRecoveryGenerationBySessionID: [SessionID: UInt64] = [:]
     var recoveryHistorySucceededBySessionID: [SessionID: Bool] = [:]
-    var networkSuspendedSessionID: SessionID?
+    @Published var networkSuspendedSessionID: SessionID?
     var networkRecoveryTask: Task<Void, Never>?
-    var appLifecycleSuspendedSessionID: SessionID?
+    @Published var appLifecycleSuspendedSessionID: SessionID?
     @Published var isAppInBackground = false
     /// 系统相机外链唤起时可能早于 `resumeFromForeground()` 抵达；按 ID 挂起直到前台恢复完成。
     var foregroundResumeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]

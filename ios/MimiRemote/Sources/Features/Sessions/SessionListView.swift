@@ -1000,7 +1000,7 @@ struct SessionListView: View {
         case .connecting:
             ConnectionWarmUpView()
         case .loading:
-            LoadingStateView(message: L10n.text("ui.loading_sessions"))
+            LoadingStateView(message: L10n.text("ui.loading_sessions"), indicator: .connection)
                 .accessibilityIdentifier("sessions.loading")
         case .searching:
             LoadingStateView(message: L10n.text("ui.searching_historical_conversations"))

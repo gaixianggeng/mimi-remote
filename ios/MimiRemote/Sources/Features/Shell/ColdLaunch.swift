@@ -34,21 +34,41 @@ struct ColdLaunch {
         app: AppStore, sessions: SessionStore, route: WorkbenchRestorationRoute,
         bootstrapped: Bool, hasExternalDestination: Bool, now: ContinuousClock.Instant = .now
     ) -> Stage? {
-        guard let deadline, now < deadline, !bootstrapped, !hasExternalDestination,
+        guard let deadline, now < deadline, !hasExternalDestination,
               app.isConfigured, app.connectionTermination == nil,
               !sessions.isNetworkUnavailable, sessions.connectionTermination == nil,
               !sessions.isConnectionSwitchInProgress, sessions.operationFeedback == nil else { return nil }
 
         // 首帧先于 beginConnectionWarmUp。隧道建立中探测失败仍会重试，先保持过渡。
         if case .failed = app.connectionStatus, !sessions.isEstablishingConnection { return nil }
-        guard sessions.selectedSessionID == nil, sessions.sessions.isEmpty else { return nil }
-        // 工作区目录通常比会话首屏先到。空目录可以立即操作，有常用目录则沿用列表的首屏信号。
+        guard sessions.selectedSessionID == nil else { return nil }
+        // 预热结束后出现可读错误时立即让出页面，保留原有错误提示与重试入口。
+        let hasError = !(sessions.userFacingErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasError, !sessions.isEstablishingConnection { return nil }
+
+        // 工作区目录通常比会话首屏先到。空目录可以立即操作；有常用目录时，会话页在
+        // settledInitialSessionLibraryProfileIDs 落定前会展示整页圆环加载，因此不能因
+        // bootstrap 返回或首个工作区写入 sessions 而提前退场。
         let catalogReady = sessions.loadedWorkspaceCatalogScope == app.activeHostScope
         let hasRecents = !sessions.recentWorkspaces.isEmpty
-        if route == .workspaces {
-            if catalogReady || hasRecents || !sessions.sidebarProjects.isEmpty { return nil }
-        } else if catalogReady {
-            if !hasRecents || sessions.settledInitialSessionLibraryProfileIDs.contains(app.activeHostScope.profileID) {
+        let awaitsInitialLibrary = hasRecents
+            && !sessions.settledInitialSessionLibraryProfileIDs.contains(app.activeHostScope.profileID)
+
+        switch route {
+        case .workspaces:
+            if bootstrapped || !sessions.sessions.isEmpty || catalogReady || hasRecents || !sessions.sidebarProjects.isEmpty {
+                return nil
+            }
+        case .sessions:
+            if awaitsInitialLibrary {
+                return app.connectionStatus.isConnected ? .sessions : .connecting
+            }
+            if bootstrapped || !sessions.sessions.isEmpty || catalogReady {
+                return nil
+            }
+        case .session:
+            // 恢复上次会话期间，首个工作区先写入 sessions 时目标会话尚未选中，继续由开屏衔接。
+            if bootstrapped || (catalogReady && !hasRecents) {
                 return nil
             }
         }
