@@ -210,7 +210,7 @@ struct ConversationTimelineView: View {
         let automaticPreviewMessageID: String? = (explicitSessionID == nil && isDetailActive && isTimelineReadable)
             ? ConversationPreviewTarget.latestReply(in: timelineItems)
             : nil
-        let readTarget = visibleReadTarget(latest: automaticPreviewMessageID, rows: timelineItems)
+        let readTarget = visibleReadTarget(latest: automaticPreviewMessageID, rows: timelineItems, revision: source.revision)
         let environmentBridge = makeEnvironmentBridge(automaticPreviewMessageID: automaticPreviewMessageID)
         let environmentToken = makeEnvironmentToken(
             rowContext: rowContext,
@@ -326,8 +326,10 @@ struct ConversationTimelineView: View {
         .task(id: readTarget) {
             guard let readTarget else { return }
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            guard !Task.isCancelled, scrollController.visibleTailRows.contains(readTarget.messageID) else { return }
-            await sessionStore.acknowledgeVisibleResult(readTarget)
+            await sessionStore.acknowledgeVisibleResult(readTarget) {
+                !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
+                    && scrollController.visibleTailRows.contains(readTarget.messageID)
+            }
         }
         .onAppear {
             guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
@@ -814,10 +816,10 @@ struct ConversationTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem]) -> VisibleSessionResult? {
+    private func visibleReadTarget(latest: String?, rows: [ConversationTimelineItem], revision: UInt64) -> VisibleSessionResult? {
         // 通知预览会禁用下层工作台。时间线此时要排版和定位，但用户还看不到列表里的最新回复。
         guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
-              scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
+              !scrollController.isInteracting, scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
               let id = displayedSessionID, id == sessionStore.selectedSessionID,
               let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
@@ -832,6 +834,7 @@ struct ConversationTimelineView: View {
             return VisibleSessionResult(
                 lease: lease, connectionID: connection, receipt: session.codexReceipt,
                 localCompletion: connection == nil ? sessionStore.historyReadStateBySessionID[id]?.latestCompletion : nil,
+                localTimelineRevision: connection == nil ? revision : nil,
                 turnID: turn, messageID: rowID
             )
         }

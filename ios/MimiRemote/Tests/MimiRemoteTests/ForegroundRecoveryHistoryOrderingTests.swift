@@ -305,6 +305,33 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(store.connectedSessionID, fixture.session.id, "重试不能接管新的会话选择")
     }
 
+    func testLateForegroundStateReadKeepsNotificationSubscriptionForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let gate = SessionListSleepGate()
+        var stale = fixture.session
+        stale.status = SessionStatus.running.rawValue
+        fixture.client.pointReadSession = stale
+        fixture.client.pointReadGate = gate
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("旧恢复已经采样运行状态") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "claude"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertEqual(store.selectedSession?.isRunning, false, "旧点读不能覆盖通知打开后的状态")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "旧点读不能断开新订阅")
+    }
+
     func testRecoveryHistoryLandsWhileCodexListIsStillPending() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let client = fixture.client
@@ -660,6 +687,7 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
     var blocksHistory = false
     var historyError: Error?
     var pointReadSession: AgentSession?
+    var pointReadGate: SessionListSleepGate?
     private(set) var completedListCount = 0
     private(set) var listFailureCount = 0
     private(set) var listRuntimeProviders: [String] = []
@@ -771,6 +799,10 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
         pointReadCount += 1
         guard let pointReadSession, pointReadSession.id == id else {
             throw MockError.unimplemented
+        }
+        if let gate = pointReadGate {
+            pointReadGate = nil
+            await gate.wait()
         }
         return SessionResponse(session: pointReadSession)
     }

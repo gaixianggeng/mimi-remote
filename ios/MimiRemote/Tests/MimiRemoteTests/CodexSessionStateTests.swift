@@ -89,7 +89,8 @@ final class CodexSessionStateTests: XCTestCase {
         store.selectedSessionID = "s"
         let target = VisibleSessionResult(
             lease: store.currentSelectionLease(), connectionID: connection,
-            receipt: store.sessionsByID["s"]?.codexReceipt, localCompletion: nil, turnID: "latest", messageID: "m"
+            receipt: store.sessionsByID["s"]?.codexReceipt, localCompletion: nil, localTimelineRevision: nil,
+            turnID: "latest", messageID: "m"
         )
         store.codexSessionSync.pendingEdits.insert("s")
         let wait = Task { await store.visibleSessionReadyToRead(target) }

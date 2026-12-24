@@ -1926,7 +1926,7 @@ extension SessionStore {
            let session = sessionsByID[reconnectSessionID],
            !session.isLocalDraft {
             // 状态点读必须在列表落地之后：列表请求发出更早，晚到的快照不能盖掉点读结果。
-            await reconcileSessionStateAfterHistoryRefresh(session)
+            await reconcileSessionStateAfterHistoryRefresh(session, selection: foregroundSelectionLease)
         }
         guard !Task.isCancelled, !isAppInBackground else { return }
         ensureAllQueuedSessionMonitoring()

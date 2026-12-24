@@ -971,6 +971,7 @@ extension SessionStore {
         successStatusMessage: String? = L10n.text("ui.the_current_session_has_been_refreshed"),
         reason: HistoryLoadReason = .manualFull
     ) async -> Bool {
+        let selection = currentSelectionLease()
         isRefreshingSelectedSession = true
         defer { isRefreshingSelectedSession = false }
 
@@ -982,14 +983,16 @@ extension SessionStore {
             reason: reason,
             successStatusMessage: successStatusMessage
         )
-        if didLoad {
+        if didLoad, isSelectionLeaseCurrent(selection) {
             if !session.isRunning {
                 clearForegroundActivity(sessionID: session.id)
                 clearRuntimeActivity(sessionID: session.id)
             }
             // 手动刷新当前会话只等待历史页接口；列表/运行态校准放到后台，
             // 避免 thread/list 之类的慢接口把“刷新历史”按钮继续卡住。
-            scheduleSessionStateReconciliationAfterHistoryRefresh(session)
+            Task { [weak self] in
+                await self?.reconcileSessionStateAfterHistoryRefresh(session, selection: selection)
+            }
             setErrorMessage(nil)
         }
         return didLoad
@@ -1098,21 +1101,15 @@ extension SessionStore {
         )
     }
 
-    func scheduleSessionStateReconciliationAfterHistoryRefresh(_ session: AgentSession) {
-        Task { @MainActor [weak self] in
-            guard let self else {
-                return
-            }
-            await self.reconcileSessionStateAfterHistoryRefresh(session)
-        }
-    }
-
-    func reconcileSessionStateAfterHistoryRefresh(_ session: AgentSession) async {
+    func reconcileSessionStateAfterHistoryRefresh(_ session: AgentSession, selection: SessionSelectionLease) async {
+        guard selection.sessionID == session.id, isSelectionLeaseCurrent(selection), !Task.isCancelled else { return }
         let provider = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
         if session.isRunning || provider == "agy" || provider == "claude" {
             do {
                 let client = try clientFactory()
                 let response = try await client.session(id: session.id, afterSeq: logStore.lastSeq(for: session.id))
+                // 通知可能重新选中同一会话并建好新订阅。旧点读不能改写状态或断开这次连接。
+                guard isSelectionLeaseCurrent(selection), !Task.isCancelled else { return }
                 let refreshed = self.session(response.session, in: workspaceForSession(session))
                 upsert(refreshed)
                 if !refreshed.isRunning {
@@ -1130,6 +1127,7 @@ extension SessionStore {
                 }
             } catch {
                 // 运行态快照读取失败时，后台静默用列表刷新重新同步 app-server 线程状态。
+                guard isSelectionLeaseCurrent(selection), !Task.isCancelled else { return }
                 await refreshSessionListQuietlyIfStillSelected(projectID: session.projectID)
             }
         } else {

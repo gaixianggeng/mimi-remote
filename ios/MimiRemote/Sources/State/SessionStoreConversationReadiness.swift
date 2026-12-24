@@ -86,6 +86,7 @@ extension SessionStore {
             recoveryHistorySucceededBySessionID[sessionID] = true
             return true
         }
+        let selection = currentSelectionLease()
         // Codex 最后一个观察者离开时会退订。先建立监听再取首屏，否则在取得快照与
         // thread/resume 之间产生的增量既不在历史里，也进不了实时邮箱。
         if Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == "codex",
@@ -93,7 +94,6 @@ extension SessionStore {
            session.cwdMissing != true, selectedSessionID == sessionID, connectedSessionID == nil,
            !isAppInBackground, !isNetworkUnavailable, connectionTermination == nil, !appStore.requiresRePairing,
            let socket = (sessionWebSocketFactory?(session) ?? webSocketFactory()) as? any HistoryRecoverySocket {
-            let selection = currentSelectionLease()
             let connection = webSocketConnectionGeneration
             let preparationError: Error?
             do {
@@ -134,7 +134,7 @@ extension SessionStore {
         recoveryHistorySucceededBySessionID[sessionID] = didLoadHistorySnapshot
         if didLoadHistorySnapshot, reconcilesSessionState, let refreshed = sessionsByID[sessionID] {
             // 历史内容和 thread 状态是两个权威面；随后再校准一次状态，清除陈旧 running。
-            await reconcileSessionStateAfterHistoryRefresh(refreshed)
+            await reconcileSessionStateAfterHistoryRefresh(refreshed, selection: selection)
         }
         return didLoadHistorySnapshot
     }

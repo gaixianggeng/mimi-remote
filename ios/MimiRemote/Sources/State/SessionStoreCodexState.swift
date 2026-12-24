@@ -172,6 +172,7 @@ extension SessionStore {
     func visibleSessionReadyToRead(_ target: VisibleSessionResult) async -> AgentSession? {
         guard let id = target.lease.sessionID else { return nil }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var checkedHistory = false
         while !Task.isCancelled, isSelectionLeaseCurrent(target.lease), notificationNavigation.reading == nil,
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
@@ -180,9 +181,16 @@ extension SessionStore {
                 // 本机水位没有服务端版本冲突保护。停留计时期间列表可能已经推进到下一轮。
                 guard deferredNotificationRead == target.lease, session.codexReceipt == nil,
                       let completion = historyReadStateBySessionID[id]?.latestCompletion,
-                      completion == target.localCompletion else { return nil }
+                      completion == target.localCompletion,
+                      conversationStore.timelineSource(for: id).revision == target.localTimelineRevision else { return nil }
                 if let turn = completion.turnID { return turn == target.turnID ? session : nil }
-                return canReuseLoadedHistory(for: session, loadMode: .full) ? session : nil
+                if canReuseLoadedHistory(for: session, loadMode: .full) { return session }
+                // 列表可能只是晚于正文更新。只补查一次；正文变化须等新行实际可见后重新计时。
+                guard !checkedHistory, hasLoadedFullHistorySnapshot(sessionID: id),
+                      let signature = historyLoadedSignatureBySessionID[id], signature != HistoryLoadSignature(session: session),
+                      await loadHistory(for: session, quiet: true) else { return nil }
+                checkedHistory = true
+                continue
             }
             if !codexSessionSync.pendingEdits.contains(id) { return session }
             guard ContinuousClock.now < deadline else { return nil }
@@ -191,8 +199,8 @@ extension SessionStore {
         return nil
     }
 
-    func acknowledgeVisibleResult(_ target: VisibleSessionResult) async {
-        guard let session = await visibleSessionReadyToRead(target) else { return }
+    func acknowledgeVisibleResult(_ target: VisibleSessionResult, isVisible: () -> Bool) async {
+        guard isVisible(), let session = await visibleSessionReadyToRead(target), isVisible() else { return }
         let id = session.id
         if session.codexReceipt == nil {
             markHistorySessionRead(id)
@@ -207,6 +215,7 @@ struct VisibleSessionResult: Equatable {
     let connectionID: UUID?
     let receipt: CodexReadReceipt?
     let localCompletion: SessionCompletionVersion?
+    let localTimelineRevision: UInt64?
     let turnID: String
     let messageID: String
 }

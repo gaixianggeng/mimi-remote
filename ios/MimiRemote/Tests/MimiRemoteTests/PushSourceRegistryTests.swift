@@ -58,6 +58,39 @@ final class PushSourceRegistryTests: XCTestCase {
         try await checkNotificationHandoff(runtime: "claude")
     }
 
+    func testClaudeHistoryRecheckCannotAcknowledgeAnUndisplayedReply() async throws {
+        var session = makeSession(id: "thread", projectID: "demo", title: "会话", status: "history",
+                                  source: "claude", runtimeProvider: "claude")
+        let replies = ["earlier", "newer"].enumerated().map { index, turn in
+            CodexHistoryMessage(id: turn, role: "assistant", content: turn, createdAt: Date(timeIntervalSince1970: Double(index)),
+                                turnID: turn, itemID: "reply", sendStatus: .confirmed, turnLifecycle: .completed)
+        }
+        let client = MockSessionStoreClient(projects: [makeProject(id: "demo")], sessions: [session], messagesResult: replies)
+        let messages = ConversationStore()
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: messages, logStore: LogStore(),
+                                 clientFactory: { client })
+        store.sessions = [session]
+        let lease = try XCTUnwrap(store.commitSelection(projectID: session.projectID, sessionID: session.id, reason: .notification))
+        store.deferredNotificationRead = lease
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: [replies[0]]) }
+        await store.loadHistory(for: session, quiet: true)
+        let visible = try XCTUnwrap(messages.messages(for: session.id).last)
+        session.updatedAt = Date(timeIntervalSince1970: 40)
+        store.sessions = [session]
+        let target = VisibleSessionResult(
+            lease: lease, connectionID: nil, receipt: nil,
+            localCompletion: store.historyReadStateBySessionID[session.id]?.latestCompletion,
+            localTimelineRevision: messages.timelineSource(for: session.id).revision,
+            turnID: "earlier", messageID: ConversationTimelineItem.message(visible).id
+        )
+        client.messagesPageHandler = nil
+        await store.acknowledgeVisibleResult(target) { true }
+
+        XCTAssertEqual(messages.messages(for: session.id).last?.turnID, "newer")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2)
+        XCTAssertTrue(store.isHistorySessionUnread(session), "补查带回另一条回复，不能用旧行的停留时间确认已读")
+    }
+
     private func checkNotificationHandoff(runtime: String) async throws {
         let flow = try Flow()
         defer { flow.close() }
@@ -160,6 +193,12 @@ final class PushSourceRegistryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(store.isHistorySessionUnread(session), "接替预览后停在旧回复处，仍未读到末尾")
 
+        let requests = client.requestedMessageSessionIDs.count
+        if runtime == "claude" {
+            // 列表晚于首屏返回，只有时间戳推进，本轮正文没有变。
+            session.updatedAt = Date(timeIntervalSince1970: 40)
+            store.sessions = [session]
+        }
         list.delegate?.scrollViewWillBeginDragging?(list)
         await Task.yield()
         let bottom = list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom
@@ -170,6 +209,7 @@ final class PushSourceRegistryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertFalse(store.isHistorySessionUnread(session), "在原页面滚到最新一轮也应确认已读")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count - requests, runtime == "claude" ? 1 : 0)
         store.markHistorySessionUnread(session.id)
         host.rootView = root.disabled(true)
         await showReply("newer", text: "简短回复", scrolling: false)
