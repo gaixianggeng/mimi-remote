@@ -123,6 +123,8 @@ if [[ "$from_formula" == true ]]; then
   # PNG 旧入口带方底，不能覆盖连接页和 Widget 的透明模板。
   activity_dir="$ROOT_DIR/ios/MimiRemote/WidgetExtension/WidgetAssets.xcassets/LiveActivityAppIcon.imageset"
   cp "$temp_dir/LiveActivityAppIcon@2x.png" "$temp_dir/LiveActivityAppIcon@3x.png" "$activity_dir/"
+  # 开屏会放大到 196 pt，直接沿用相同轮廓的矢量模板。
+  cp "$design/Mimi-MenuBar.svg" "$ROOT_DIR/ios/MimiRemote/Resources/Assets.xcassets/LaunchLoop.imageset/LaunchLoop.svg"
   cp "$temp_dir/dmg-background.png" "$ROOT_DIR/scripts/assets/macos-installer/"
   cp "$temp_dir/app-icon-256.webp" "$ROOT_DIR/web/assets/"
   cp "$temp_dir/mimi-remote.ico" "$ROOT_DIR/packaging/windows/"

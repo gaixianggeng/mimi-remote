@@ -421,6 +421,8 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
 
 @main
 struct MimiRemoteApp: App {
+    // 所有窗口共用一次冷启动预算。重建 Scene 或再次前台激活都不重置。
+    @State private var coldLaunch = ColdLaunch()
 #if canImport(UIKit)
     // Device Token 只在 UIApplicationDelegate 回调里出现，SwiftUI App 拿不到它。
     @UIApplicationDelegateAdaptor(PushApplicationDelegate.self) private var pushDelegate
@@ -620,10 +622,10 @@ struct MimiRemoteApp: App {
         } else if ProcessInfo.processInfo.arguments.contains("--debug-seed-perf-workspace-ui") {
             DebugWorkspacePerfFixtureView(appStore: appStore)
         } else {
-            RootView()
+            RootView(coldLaunch: $coldLaunch)
         }
 #else
-        RootView()
+        RootView(coldLaunch: $coldLaunch)
 #endif
     }
 
@@ -654,6 +656,7 @@ struct MimiRemoteApp: App {
                     Text(ManagedRedemptionLink.retiredMessage)
                 }
                 .onOpenURL { url in
+                    coldLaunch.dismiss()
                     if let link = MimiTurnActivityLink(url: url) {
                         // 点按 Live Activity：本机能映射到会话就打开它；冷启动时等会话列表加载，
                         // 映射不到只回到 App。

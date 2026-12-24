@@ -46,6 +46,23 @@ extension HostStatusStoreTests {
 
     private typealias Sampler = (Double, Double) -> (red: Int, alpha: Int)
 
+    func testLaunchHighlightFollowsEnlargedMarkWithoutFillingGaps() throws {
+        func frame(_ elapsed: Double) throws -> Sampler {
+            let renderer = ImageRenderer(content:
+                ConnectionLoop.StrokeFrame(elapsed: elapsed, launchWidth: 180).environment(\.colorScheme, .light)
+            )
+            renderer.scale = 3
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size, CGSize(width: 180, height: 108))
+            return try sampler(for: image)
+        }
+        let start = try frame(0.22)
+        let finish = try frame(1.575)
+        XCTAssertGreaterThan(start(0.107, 0.57).red, finish(0.107, 0.57).red + 30)
+        XCTAssertGreaterThan(finish(0.925, 0.125).red, start(0.925, 0.125).red + 30)
+        XCTAssertEqual(finish(0.925, 0.25).alpha, 0)
+    }
+
     private func sampler(for source: UIImage) throws -> Sampler {
         let image = try XCTUnwrap(source.cgImage)
         let w = image.width, h = image.height
