@@ -33,6 +33,7 @@ AppReviewPromptCoordinatorTests
 AppleVoiceStartupWatchdogTests
 CarStatusSnapshotTests
 CodexAppServerConnectionReliabilityTests
+ColdLaunchTests
 CommunityContactTests
 CompactWorkspaceCanvasTests
 ComposerClipboardImageTests

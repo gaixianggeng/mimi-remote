@@ -102,6 +102,7 @@ struct RootWorkbenchPresentation: Equatable {
 }
 
 struct RootView: View {
+    @Binding var coldLaunch: ColdLaunch
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -169,6 +170,7 @@ struct RootView: View {
                     }
             }
         }
+        .modifier(ColdLaunchOverlay(launch: $coldLaunch, stage: coldLaunchStage))
         .onAppear {
             workbenchPresentation.synchronize(
                 canEnterWorkbench: appStore.canEnterWorkbench,
@@ -353,6 +355,7 @@ struct RootView: View {
             case .ignore:
                 return
             case .cancel:
+                coldLaunch.dismiss()
                 unlockDuringRecovery = false
                 sessionStore.cancelMimiRelay()
                 foregroundResumeTask?.cancel()
@@ -386,6 +389,7 @@ struct RootView: View {
             persistSessionRestoreSnapshotIfNeeded(session)
         }
         .onChange(of: appStore.activeConnectionProfileID) { _, profileID in
+            coldLaunch.dismiss()
             unlockDuringRecovery = false
             foregroundResumeTask?.cancel()
             foregroundResumeTask = nil
@@ -435,6 +439,18 @@ struct RootView: View {
         } message: {
             Text(notificationRouteAlertMessage ?? L10n.text("ui.please_try_again_later"))
         }
+    }
+
+    private var coldLaunchStage: ColdLaunch.Stage? {
+        guard coldLaunch.deadline != nil else { return nil }
+        return coldLaunch.stage(
+            app: appStore, sessions: sessionStore, route: workbenchRoute,
+            bootstrapped: hasCompletedInitialBootstrap,
+            hasExternalDestination: notificationResponseAdapter.pendingRoute != nil
+                || notificationResponseAdapter.foregroundNotice != nil
+                || notificationResponseAdapter.approvalInbox.pending != nil
+                || initialSetupQRScannerPresentation.isCoverPresented
+        )
     }
 
     private func migrateLegacyWorkspaceAppearance() {
