@@ -416,6 +416,9 @@ private enum CodexAppServerRequestIDAllocator {
 
 actor CodexAppServerConnection {
     private var htmlCatalog: CodexHTMLCatalog?
+    private var artifactReadOwner: UUID?
+    private var cancelActiveArtifactRead: (() -> Void)?
+    private var artifactReadWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var a2uiEventHandler: (@Sendable (A2UIArtifactEvent) -> Void)?
     private let transport: CodexAppServerTransport
     private let encoder: JSONEncoder
@@ -429,6 +432,7 @@ actor CodexAppServerConnection {
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
     #if DEBUG
+    var queuedArtifactReadCountForTesting: Int { artifactReadWaiters.count }
     private var beforeBeginSendingHookForTesting: (@Sendable () async -> Void)?
     private var onThreadListSendHandledForTesting: (@Sendable () -> Void)?
     #endif
@@ -477,6 +481,68 @@ actor CodexAppServerConnection {
             return false
         }
         return isConnected && isInitialized && !receiveTask.isCancelled
+    }
+
+    /// 网关按连接限制并发数。HTML 与 A2UI 共用一个位置，轮到时再查授权，
+    /// 等待 HTTP 响应期间仍可接收新授权、撤销和其他 WebSocket 消息。
+    func withArtifactReadSlot<Value: Sendable>(
+        _ read: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            guard isReadyForRequests() else { throw CodexAppServerConnectionError.disconnected }
+            if artifactReadOwner == nil {
+                artifactReadOwner = id
+            } else {
+                try await withCheckedThrowingContinuation { continuation in
+                    artifactReadWaiters.append((id, continuation))
+                }
+            }
+            defer { finishArtifactRead(id) }
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+
+            let task = Task {
+                try Task.checkCancellation()
+                return try await read()
+            }
+            cancelActiveArtifactRead = { task.cancel() }
+            let result = await task.result
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+            return try result.get()
+        } onCancel: {
+            Task { await self.cancelArtifactRead(id) }
+        }
+    }
+
+    private func cancelArtifactRead(_ id: UUID) {
+        if id == artifactReadOwner {
+            // 请求真正退出后再交接，避免取消与下一次读取重叠。
+            cancelActiveArtifactRead?()
+        } else if let index = artifactReadWaiters.firstIndex(where: { $0.id == id }) {
+            artifactReadWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func finishArtifactRead(_ id: UUID) {
+        guard artifactReadOwner == id else { return }
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = artifactReadWaiters.first?.id
+        if artifactReadOwner != nil {
+            artifactReadWaiters.removeFirst().continuation.resume()
+        }
+    }
+
+    private func invalidateArtifactReads() {
+        cancelActiveArtifactRead?()
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = nil
+        for waiter in artifactReadWaiters {
+            waiter.continuation.resume(throwing: CodexAppServerConnectionError.disconnected)
+        }
+        artifactReadWaiters.removeAll()
     }
 
     func htmlAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
@@ -529,6 +595,7 @@ actor CodexAppServerConnection {
         preservesInitializeCancellation: Bool = false,
         allowsA2UIArtifact: Bool = false
     ) async throws {
+        invalidateArtifactReads()
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
@@ -588,6 +655,7 @@ actor CodexAppServerConnection {
     }
 
     func disconnect() async {
+        invalidateArtifactReads()
         let clearedProvider = htmlCatalog?.runtimeProvider
         htmlCatalog = nil
         receiveTask?.cancel()
@@ -1293,6 +1361,7 @@ actor CodexAppServerConnection {
     }
 
     private func markDisconnected(with error: Error) {
+        invalidateArtifactReads()
         let clearedProvider = htmlCatalog?.runtimeProvider
         htmlCatalog = nil
         isConnected = false

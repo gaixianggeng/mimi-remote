@@ -418,6 +418,130 @@ final class A2UIIntegrationTests: XCTestCase {
         }
     }
 
+    func testHTMLAndA2UIShareConnectionReadSlotAndCancelQueuedRead() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [A2UIReaderTestProtocol.self]
+        let htmlBlock = String(repeating: "a", count: 32)
+        let htmlArtifact = String(repeating: "b", count: 32)
+        let transport = A2UIScriptedTransport(
+            sessionID: "session-codex", turnID: "turn-1", itemID: "item-1",
+            blockID: validBlockID, artifactID: validArtifactID, grantOnConnect: true
+        )
+        try transport.injectHTMLGrant(blockID: htmlBlock, artifactID: htmlArtifact)
+        let runtime = Self.makeRuntime(
+            provider: "codex", endpoint: "https://scripted-by-artifact.a2ui.invalid", allowsA2UI: true,
+            transport: transport, configuration: configuration
+        )
+        let active = try await runtime.ensureConnection()
+        let lock = NSLock()
+        var requests: [String] = []
+        A2UIReaderTestProtocol.setScriptedHandler { id in
+            lock.withLock { requests.append(id) }
+            return 200
+        }
+        defer { A2UIReaderTestProtocol.setScriptedHandler(nil) }
+
+        // 先占住网关唯一的位置，确保两种 runtime 入口都进同一队列。
+        let gate = AsyncGate()
+        let entered = expectation(description: "first read holds slot")
+        let first = Task {
+            try await active.withArtifactReadSlot {
+                entered.fulfill()
+                await gate.wait()
+            }
+        }
+        defer { Task { await gate.open() } }
+        await fulfillment(of: [entered], timeout: 3)
+        let item = validItem
+        let block = validBlockID
+        let html = Task {
+            try await runtime.readHTMLVisualization(sessionID: "session-codex", item: item, blockID: htmlBlock)
+        }
+        try await waitForArtifactQueue(active, count: 1)
+        let cancelled = Task {
+            try await runtime.readA2UIArtifact(sessionID: "session-codex", item: item, blockID: block)
+        }
+        try await waitForArtifactQueue(active, count: 2)
+        let form = Task {
+            try await runtime.readA2UIArtifact(sessionID: "session-codex", item: item, blockID: block)
+        }
+        try await waitForArtifactQueue(active, count: 3)
+        cancelled.cancel()
+        try await waitForArtifactQueue(active, count: 2)
+        XCTAssertTrue(lock.withLock { requests.isEmpty })
+        await gate.open()
+        try await first.value
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled read must not run")
+        } catch is CancellationError {}
+        _ = try await html.value
+        _ = try await form.value
+        XCTAssertEqual(lock.withLock { requests }, [htmlArtifact, validArtifactID])
+        XCTAssertEqual(transport.historyRefreshCount, 0)
+        await runtime.shutdownForHostSwitch()
+    }
+
+    func testDisconnectCancelsActiveAndQueuedArtifactReadsWithoutBlockingReconnect() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [A2UIReaderTestProtocol.self]
+        let block = validBlockID
+        let artifact = validArtifactID
+        let runtime = Self.makeRuntime(
+            provider: "codex", endpoint: "https://ok.a2ui.invalid", allowsA2UI: true,
+            transportFactory: {
+                A2UIScriptedTransport(
+                    sessionID: "session-codex", turnID: "turn-1", itemID: "item-1",
+                    blockID: block, artifactID: artifact, grantOnConnect: true
+                )
+            }, configuration: configuration
+        )
+        let active = try await runtime.ensureConnection()
+        let entered = expectation(description: "read started")
+        let interrupted = expectation(description: "active read cancelled")
+        let first = Task {
+            try await active.withArtifactReadSlot {
+                entered.fulfill()
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch is CancellationError {
+                    interrupted.fulfill()
+                    throw CancellationError()
+                }
+            }
+        }
+        defer { first.cancel() }
+        await fulfillment(of: [entered], timeout: 3)
+        let item = validItem
+        let pending = Task {
+            try await runtime.readA2UIArtifact(sessionID: "session-codex", item: item, blockID: block)
+        }
+        try await waitForArtifactQueue(active, count: 1)
+        await runtime.retireConnection(active)
+        await fulfillment(of: [interrupted], timeout: 3)
+        do {
+            _ = try await pending.value
+            XCTFail("Queued read must not migrate to a replacement socket")
+        } catch CodexAppServerConnectionError.disconnected {}
+        do {
+            try await first.value
+            XCTFail("Retired socket must not deliver a result")
+        } catch CodexAppServerConnectionError.disconnected {}
+        _ = try await runtime.readA2UIArtifact(sessionID: "session-codex", item: item, blockID: block)
+        await runtime.shutdownForHostSwitch()
+    }
+
+    private func waitForArtifactQueue(_ active: CodexAppServerConnection, count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await active.queuedArtifactReadCountForTesting != count {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Expected \(count) queued artifact reads")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     func testLiveTurnRevocationClearsGrantsOnFailedOrInterruptedTurn() async throws {
         let transport = A2UIScriptedTransport(
             sessionID: "session-rev",
@@ -1635,6 +1759,7 @@ private extension A2UIIntegrationTests {
             runtimeProvider: provider,
             allowsA2UIArtifact: allowsA2UI,
             transportFactory: transportFactory,
+            htmlReader: CodexHTMLReader(configuration: configuration),
             a2uiReader: A2UIArtifactReader(configuration: configuration),
             initialConfig: config,
             configProvider: { config }
@@ -1762,6 +1887,22 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         self.refreshArtifactID = refreshArtifactID ?? artifactID
         self.grantOnConnect = grantOnConnect
         self.historyResults = historyResults
+    }
+
+    func injectHTMLGrant(blockID: String, artifactID: String) throws {
+        let text = "<mimi-visualization id=\"\(blockID)\"></mimi-visualization>"
+        let frame: [String: Any] = [
+            "method": "item/completed",
+            "params": [
+                "threadId": sessionID, "turnId": turnID,
+                "item": ["id": itemID, "type": "agentMessage", "text": text]
+            ] as [String: Any],
+            "mimiPresentation": ["blocks": [[
+                "blockId": blockID, "artifactId": artifactID, "kind": "html",
+                "threadId": sessionID, "turnId": turnID, "itemId": itemID, "anchor": 0
+            ] as [String: Any]]]
+        ]
+        enqueue(String(decoding: try JSONSerialization.data(withJSONObject: frame), as: UTF8.self))
     }
 
     func injectLiveGrant(artifactID: String) {

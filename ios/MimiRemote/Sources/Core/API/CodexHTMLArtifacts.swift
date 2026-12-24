@@ -327,6 +327,14 @@ extension CodexAppServerSessionRuntime {
         try checkConnectionLifetime()
         guard runtimeProvider == "codex" else { throw HTMLPreviewFailure.unavailable }
         let active = try await ensureConnection()
+        return try await active.withArtifactReadSlot {
+            try await self.readHTMLVisualization(on: active, sessionID: sessionID, item: item, blockID: blockID)
+        }
+    }
+
+    private func readHTMLVisualization(
+        on active: CodexAppServerConnection, sessionID: SessionID, item: HTMLArtifact.Item, blockID: String
+    ) async throws -> HTMLPreviewDocument {
         var access = await active.htmlAccess(sessionID: sessionID, item: item, blockID: blockID)
         for attempt in 0...1 {
             try checkConnectionLifetime()

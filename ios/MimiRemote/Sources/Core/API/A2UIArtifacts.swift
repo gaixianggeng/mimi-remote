@@ -350,6 +350,23 @@ extension CodexAppServerSessionRuntime {
             throw A2UIArtifactFetchFailure.unavailable
         }
         let active = try await ensureConnection()
+        return try await active.withArtifactReadSlot {
+            try await self.readA2UIArtifact(
+                on: active, sessionID: sessionID, item: item, blockID: blockID,
+                knownContentVersion: knownContentVersion, allowHistoryRefresh: allowHistoryRefresh
+            )
+        }
+    }
+
+    private func readA2UIArtifact(
+        on active: CodexAppServerConnection,
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        guard allowsA2UIArtifact else { throw A2UIArtifactFetchFailure.unavailable }
         var record = await active.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)
         var usedHistoryRefresh = false
         var triedArtifactIDs: Set<String> = []
