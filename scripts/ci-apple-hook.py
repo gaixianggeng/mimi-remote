@@ -85,7 +85,7 @@ def main():
         return
     for head in args.check:
         tree = submit["candidate_tree"](root, base, head)
-        eligible, _ = submit["scoped_lanes"](root, base, head, tree)
+        eligible, _ = submit["submission_lanes"](root, base, head, tree)
         if eligible and submit["missing_lanes"](submit["owner_id"](), base, head, tree, eligible):
             command = shlex.join(["python3", "-I", "-B", str(root / "scripts/ci-apple-submit.py"), "--head", head])
             raise RuntimeError(f"缺少 Studio 证明。请在已审阅的主题分支运行：\n{command}")
