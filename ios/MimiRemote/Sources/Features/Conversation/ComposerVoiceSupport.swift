@@ -462,7 +462,7 @@ struct AdvancedTurnOptionsSheet: View {
         if let modelID {
             return scoped.first { $0.model.caseInsensitiveCompare(modelID) == .orderedSame }
         }
-        return scoped.first(where: \.isDefault) ?? scoped.first
+        return CodexAppServerModelOption.catalogDefault(in: scoped)
     }
 
     private var serviceTierOptions: [CodexAppServerModelServiceTier] {
