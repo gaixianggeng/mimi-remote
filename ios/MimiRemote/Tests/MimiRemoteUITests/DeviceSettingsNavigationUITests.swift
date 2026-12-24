@@ -263,13 +263,22 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             "v4 改由下拉刷新与后台自动拉取，导航栏右上不再重复放置单独刷新按钮"
         )
         let codexValue = codex.value as? String ?? ""
-        XCTAssertTrue(codexValue.contains("GPT-6 Astra"), "Codex 摘要应展示生效模型名：actual=\(codexValue)")
+        XCTAssertTrue(
+            codexValue.contains("跟随默认") || codexValue.contains("正在加载模型…"),
+            "离线 Codex 不得将内置型号标为已确认的默认项：actual=\(codexValue)"
+        )
         let claudeValue = claude.value as? String ?? ""
         XCTAssertTrue(
             claudeValue.contains("跟随默认") || claudeValue.contains("正在加载模型…"),
             "未确认模型时应诚实展示单行「跟随默认」摘要：actual=\(claudeValue)"
         )
         capture("default-model-resolved-display")
+        codex.tap()
+        let follow = element("settings.defaultModels.option.codex.default")
+        XCTAssertTrue(follow.waitForExistence(timeout: 8))
+        XCTAssertTrue(follow.label.contains("跟随 Codex 默认"))
+        XCTAssertFalse(follow.label.contains("GPT-6"))
+        capture("codex-default-without-catalog")
     }
 
     func testAllSettingsDestinationsRemainReachable() throws {

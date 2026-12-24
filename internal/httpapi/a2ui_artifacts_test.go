@@ -163,6 +163,9 @@ func (f a2uiFixture) request(t *testing.T, body any, edit func(*http.Request)) *
 }
 
 func TestA2UIArtifactExtractionAndCodeFenceExclusions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX workspace path extraction is disabled on Windows")
+	}
 	workspace := "/private/tmp/workspace"
 	configured := "/tmp/workspace"
 	content := strings.Join([]string{
@@ -207,6 +210,38 @@ func TestA2UIArtifactExtractionAndCodeFenceExclusions(t *testing.T) {
 		if refs[i].relPath != w || refs[i].absPath != filepath.Join(workspace, filepath.FromSlash(w)) {
 			t.Fatalf("ref[%d] = %+v, want rel=%q", i, refs[i], w)
 		}
+	}
+}
+
+func TestA2UIArtifactBlockquoteBoundaries(t *testing.T) {
+	workspace := t.TempDir()
+	const link = "[Panel](./ui/dashboard.a2ui.jsonl)"
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		want   int
+	}{
+		{"lazy continuation", "> Example:\n", 0},
+		{"nested and indented continuation", "  > > Example:\r\nmore text\r\n   ", 0},
+		{"nonbreaking space", "> Example:\n\u00a0\n", 0},
+		{"non-interrupting ordered marker", "> Example:\n2. ", 0},
+		{"blank line", "> Example:\n[Sample](./quoted.a2ui.jsonl)\n \t\n", 1},
+		{"empty quote", "> Example:\n>\n", 1},
+		{"quoted heading", "> # Example\n", 1},
+		{"quoted fenced block", "> ~~~text\n> example\n> ~~~\n", 1},
+		{"quoted paragraph after fence", "> ~~~\n> code\n> ~~~\n> Example:\n", 0},
+		{"new heading", "> Example:\n## ", 1},
+		{"new list", "> Example:\n- ", 1},
+		{"new ordered list", "> Example:\n1. ", 1},
+		{"thematic break", "> Example:\n---\n", 1},
+		{"fenced block", "> Example:\n~~~\n[Sample](./code.a2ui.jsonl)\n~~~\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs := extractA2UIArtifactReferences(tc.prefix+link, workspace, "")
+			if len(refs) != tc.want || (tc.want == 1 && refs[0].relPath != "ui/dashboard.a2ui.jsonl") {
+				t.Fatalf("got %v, want %d dashboard references", refs, tc.want)
+			}
+		})
 	}
 }
 
@@ -483,6 +518,17 @@ func TestA2UIArtifactRejectsNonCompletedTurnsNonAssistantAndCodeExamples(t *test
 						"threadId": "thread-a2ui",
 						"turnId":   "turn-code",
 						"item":     a2uiAssistantItem(appServerRuntimeCodexID, "```md\n[Panel](./ui/dashboard.a2ui.jsonl)\n```"),
+					},
+				},
+			},
+			{
+				name: "lazy blockquote continuation",
+				payload: map[string]any{
+					"method": "item/completed",
+					"params": map[string]any{
+						"threadId": "thread-a2ui",
+						"turnId":   "turn-quote",
+						"item":     a2uiAssistantItem(appServerRuntimeCodexID, "> Example:\n[Panel](./ui/dashboard.a2ui.jsonl)"),
 					},
 				},
 			},
@@ -1444,5 +1490,48 @@ func TestA2UIArtifactItemsListFailClosedForUnseenAndEvictedTurns(t *testing.T) {
 	}
 	if blocks, finish := queryItems(t, 105, "turn-evicted", nil); len(blocks) != 0 || finish != nil {
 		t.Fatalf("evicted turn in thread/items/list must fail closed, got %+v", blocks)
+	}
+}
+
+func TestHTMLArtifactVisitHTMLHistorySkipsNonCompletedTurns(t *testing.T) {
+	result := map[string]any{
+		"data": []any{
+			map[string]any{
+				"id":     "turn-failed",
+				"status": "failed",
+				"items":  []any{map[string]any{"id": "item-failed", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-interrupted",
+				"status": "interrupted",
+				"items":  []any{map[string]any{"id": "item-interrupted", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-in-progress",
+				"status": "inProgress",
+				"items":  []any{map[string]any{"id": "item-in-progress", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":     "turn-completed",
+				"status": "completed",
+				"items":  []any{map[string]any{"id": "item-completed", "type": "agentMessage"}},
+			},
+			map[string]any{
+				"id":    "turn-no-status",
+				"items": []any{map[string]any{"id": "item-no-status", "type": "agentMessage"}},
+			},
+		},
+	}
+	var seen []string
+	visitHTMLHistory(result, appServerGatewayPendingHistoryRequest{
+		method:   "thread/turns/list",
+		threadID: "thread-fork",
+	}, func(turnID string, item map[string]any) {
+		id, _ := item["id"].(string)
+		seen = append(seen, turnID+":"+id)
+	})
+	want := []string{"turn-completed:item-completed", "turn-no-status:item-no-status"}
+	if len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] {
+		t.Fatalf("visitHTMLHistory must skip non-completed turns: got %v want %v", seen, want)
 	}
 }

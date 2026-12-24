@@ -1365,13 +1365,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Establishing a secure channel. Content appears as soon as your computer responds."
+            "value": "Sessions appear automatically once the secure connection is ready."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在建立安全通道，电脑响应后内容会自动出现。"
+            "value": "安全通道建立后，会话将自动显示。"
           }
         }
       }
@@ -11739,8 +11739,42 @@
         }
       }
     },
+    "ui.default_model_current_name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Currently using %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为 %@"
+          }
+        }
+      }
+    },
+    "ui.default_model_follow_runtime": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow %@ Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随 %@ 默认"
+          }
+        }
+      }
+    },
     "ui.default_model_follow_default": {
-      "comment": "Short summary label indicating a runtime inherits the host CLI default model.",
+      "comment": "Short summary label indicating a runtime follows its model catalog default.",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11752,24 +11786,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "跟随默认"
-          }
-        }
-      }
-    },
-    "ui.default_model_inherited_name": {
-      "comment": "Model name for the inherited default option, distinct from pinning the same model.",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ (follow default)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@（跟随默认）"
           }
         }
       }
@@ -11848,13 +11864,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose model and reasoning effort on the next screen. \"Follow Default\" uses the computer CLI's current setting."
+            "value": "Choose a model and reasoning effort for each agent. New conversations use the default model reported by this computer unless you pin a model."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "模型和推理强度在下一级选择；「跟随默认」使用电脑端 CLI 的当前设置。"
+            "value": "点按助手可选择模型和推理强度。新会话跟随这台电脑上各助手的默认模型，也可以固定使用某个型号。"
           }
         }
       }
@@ -39084,13 +39100,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reset to built-in default"
+            "value": "Reset Model and Reasoning Effort"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "恢复内置默认"
+            "value": "重置模型和推理强度"
           }
         }
       }

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -98,6 +99,12 @@ func extractA2UIArtifactReferences(content, workspaceRoot, configuredRoot string
 	return refs
 }
 
+// 标题和分隔线不接受段落续行。列表要打断段落，首项须非空，有序列表还须从 1 开始。
+var (
+	a2uiHeadingOrRule = regexp.MustCompile(`^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)`)
+	a2uiListStart     = regexp.MustCompile(`^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+[^ \t]`)
+)
+
 // extractA2UIProseParagraphs 过滤围栏代码块、缩进代码块、引用块和原生嵌入行，按段落聚合普通正文。
 func extractA2UIProseParagraphs(content string) []string {
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
@@ -115,6 +122,7 @@ func extractA2UIProseParagraphs(content string) []string {
 
 	var fenceChar byte
 	fenceLen := 0
+	inQuoteParagraph := false
 	for _, line := range lines {
 		if fenceLen > 0 {
 			if isClosingMarkdownFence(line, fenceChar, fenceLen) {
@@ -123,24 +131,39 @@ func extractA2UIProseParagraphs(content string) []string {
 			}
 			continue
 		}
+		// Markdown 空行只允许空格和制表符；不换行空格仍是正文。
+		markdown := strings.Trim(line, " \t")
+		if markdown == "" {
+			flush()
+			inQuoteParagraph = false
+			continue
+		}
 		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
 			flush()
 			continue
 		}
 		if char, length, ok := openingMarkdownFence(line); ok {
 			flush()
+			inQuoteParagraph = false
 			fenceChar = char
 			fenceLen = length
 			continue
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			flush()
-			continue
-		}
+		trimmed := strings.TrimSpace(markdown)
 		if strings.HasPrefix(trimmed, ">") {
 			flush()
+			body := strings.TrimPrefix(strings.TrimPrefix(markdown, ">"), " ")
+			// 引用中的围栏行（包括结束围栏）不会开启允许省略 > 的段落。
+			_, _, fence := openingMarkdownFence(body)
+			inQuoteParagraph = body != "" && !fence && !a2uiHeadingOrRule.MatchString(body)
 			continue
+		}
+		// 引用段落允许省略后续行的 >。直到空行或新的块开始，整段都不能签发工件。
+		if inQuoteParagraph {
+			if !a2uiHeadingOrRule.MatchString(line) && !a2uiListStart.MatchString(line) {
+				continue
+			}
+			inQuoteParagraph = false
 		}
 		if strings.HasPrefix(trimmed, "<mimi-visualization ") ||
 			strings.HasPrefix(strings.ToLower(trimmed), "<agent-embed") {

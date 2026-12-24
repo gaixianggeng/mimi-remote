@@ -8,6 +8,20 @@ struct ConversationTimelineCollectionRow {
     let makeContent: () -> AnyView
 }
 
+/// SwiftUI 传给时间线的 `safeAreaInsets.bottom` 仍包含键盘高度；键盘避让已经让视图底边停在
+/// 键盘上沿时，这段高度相对视图边界不可见，直接作为 `contentInset.bottom` 会把贴底内容顶出视口。
+enum ConversationTimelineCollectionInsets {
+    static func resolvedBottom(
+        requested: CGFloat,
+        viewFrameInWindow: CGRect,
+        windowBounds: CGRect
+    ) -> CGFloat {
+        guard requested > 0 else { return 0 }
+        let gapBelowView = max(0, windowBounds.maxY - viewFrameInWindow.maxY)
+        return max(0, requested - min(requested, gapBelowView))
+    }
+}
+
 /// 将外层 SwiftUI 环境显式桥接到 `UIHostingConfiguration` cell 中，保证所有环境对象与自定义键一致生效。
 struct ConversationTimelineEnvironmentBridge {
     let sessionStore: SessionStore
@@ -179,6 +193,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var isApplyingProgrammaticBatch = false
     private var panTrackingActive = false
     private weak var scrollController: ConversationTimelineScrollController?
+    private var requestedContentInsets: UIEdgeInsets = .zero
 
     private struct DeferredRowUpdate {
         let rows: [ConversationTimelineCollectionRow]
@@ -213,6 +228,9 @@ final class ConversationTimelineCollectionViewController: UIViewController,
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if let controller = scrollController {
+            applyContentInsetsIfNeeded(resolvedContentInsets(), scrollController: controller)
+        }
         let boundsSize = collectionView.bounds.size
         let insets = collectionView.adjustedContentInset
         let sizeChanged = abs(boundsSize.width - lastObservedBoundsSize.width) > 0.5
@@ -266,7 +284,8 @@ final class ConversationTimelineCollectionViewController: UIViewController,
 
         view.backgroundColor = canvasColor
         collectionView.keyboardDismissMode = keyboardDismissMode
-        applyContentInsetsIfNeeded(contentInsets, scrollController: scrollController)
+        requestedContentInsets = contentInsets
+        applyContentInsetsIfNeeded(resolvedContentInsets(), scrollController: scrollController)
         configureScrollEdges(
             allowsTopUnderlap: allowsTopUnderlap,
             hasTopUnderlapInset: contentInsets.top > 0.5,
@@ -688,6 +707,17 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             layout.collectionViewContentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
         )
         return min(maxY, max(minY, proposed))
+    }
+
+    private func resolvedContentInsets() -> UIEdgeInsets {
+        var insets = requestedContentInsets
+        guard insets.bottom > 0, let window = view.window else { return insets }
+        insets.bottom = ConversationTimelineCollectionInsets.resolvedBottom(
+            requested: insets.bottom,
+            viewFrameInWindow: view.convert(view.bounds, to: window),
+            windowBounds: window.bounds
+        )
+        return insets
     }
 
     private func applyContentInsetsIfNeeded(

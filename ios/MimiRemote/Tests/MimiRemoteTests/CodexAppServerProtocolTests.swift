@@ -1660,7 +1660,7 @@ final class CodexAppServerProtocolTests: XCTestCase {
         XCTAssertEqual(ModelReasoningGridCatalog.effortTitle(.ultra), "Ultra")
     }
 
-    func testPreferredCodexDefaultOverridesServerDefaultWithGPT6Medium() throws {
+    func testPreferredCodexDefaultFollowsCatalogAndKeepsMedium() throws {
         let options = [
             CodexAppServerModelOption(
                 id: "gpt-5.6-terra",
@@ -1686,7 +1686,7 @@ final class CodexAppServerProtocolTests: XCTestCase {
         )
         let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: options)
 
-        XCTAssertEqual(option.model, "gpt-6-astra")
+        XCTAssertEqual(option.model, "gpt-5.6-terra")
         XCTAssertEqual(
             ModelReasoningGridCatalog.preferredDefaultEffort(
                 runtimeProvider: "codex",

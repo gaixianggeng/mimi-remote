@@ -70,6 +70,7 @@ type htmlGrant struct {
 	owner      appServerGatewayAllowedThread
 	path       string
 	relPath    string
+	forkProof  *htmlForkGrantProof
 	descriptor htmlBlock
 	expires    time.Time
 	delivered  chan struct{}
@@ -308,12 +309,12 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(g.clientCtx, cancel)
 	defer stop()
-	if !r.grantCurrent(ctx, binding, g) {
+	if !r.grantCurrent(ctx, binding, g) || !r.forkProofCurrent(g) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	data, err := r.readArtifactFile(ctx, g)
-	if !r.grantCurrent(ctx, binding, g) {
+	if !r.forkProofCurrent(g) || !r.grantCurrent(ctx, binding, g) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -360,7 +361,11 @@ func (r *Router) readArtifactFile(ctx context.Context, g *htmlGrant) ([]byte, er
 
 func (r *Router) readVisualizationFile(ctx context.Context, g *htmlGrant) ([]byte, error) {
 	home, ok := htmlLocalHome(r.cfg)
-	if !ok || !validVisualizationPath(home, g.owner.id, g.path) {
+	threadID := g.owner.id
+	if g.forkProof != nil {
+		threadID = g.forkProof.parentThreadID
+	}
+	if !ok || !validVisualizationPath(home, threadID, g.path) {
 		return nil, errFilePathOutsideScope
 	}
 	return readVerifiedArtifactFile(ctx, home, g.path, htmlMaxSize)
@@ -419,18 +424,28 @@ func (r htmlContextReader) Read(b []byte) (int, error) {
 }
 
 func validVisualizationPath(home, threadID, path string) bool {
-	if threadID == "" || len(path) > 4096 || path != filepath.Clean(path) ||
-		!strings.EqualFold(filepath.Ext(path), ".html") || strings.ContainsAny(path, "\r\n\x00") {
+	if threadID == "" {
 		return false
+	}
+	got, ok := visualizationPathThreadID(home, path)
+	return ok && got == threadID
+}
+
+func visualizationPathThreadID(home, path string) (string, bool) {
+	if len(path) > 4096 || path != filepath.Clean(path) ||
+		!strings.EqualFold(filepath.Ext(path), ".html") || strings.ContainsAny(path, "\r\n\x00") {
+		return "", false
 	}
 	rel, err := filepath.Rel(filepath.Join(home, "visualizations"), path)
 	if err != nil || filepath.IsAbs(rel) {
-		return false
+		return "", false
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) != 5 || parts[3] != threadID {
-		return false
+	if len(parts) != 5 || parts[3] == "" {
+		return "", false
 	}
-	_, err = time.Parse("2006/01/02", strings.Join(parts[:3], "/"))
-	return err == nil
+	if _, err := time.Parse("2006/01/02", strings.Join(parts[:3], "/")); err != nil {
+		return "", false
+	}
+	return parts[3], true
 }

@@ -12,7 +12,17 @@ Mimi Remote 使用小写 `mi` 回环字标。两个波峰共用一个回环，�
 bash scripts/generate-app-icons.sh --from-formula
 ```
 
-脚本先根据系数核对两份 SVG，再用 [AppKit 渲染器](render.swift) 生成不带 Alpha 的 1024 × 1024 sRGB PNG。浅色版用于 iOS 默认外观、Mac、实况活动、网页及 Windows，深色版用于 iOS 深色外观。Mac 菜单栏和 Linux 托盘保留独立的单色状态图标。
+脚本先核对矢量母版，再用 [AppKit 渲染器](render.swift) 生成不带 Alpha 的 1024 × 1024 sRGB PNG。浅色版用于 iOS 默认外观、Mac、网页及 Windows 应用和安装图标，深色版用于 iOS 深色外观。
+
+`Mimi-MenuBar.svg` 去掉背景和品牌色，只保留回环轮廓，并把可见墨迹裁到 25 × 15 pt 的 5:3 画布。渲染器按 1x、2x、3x 导出带 Alpha 的 `MimiMenuBarIcon` 模板 PNG，由系统按菜单栏浅色或深色外观自动着色。
+
+iOS 连接页、锁屏实况活动和车载小组件共用同一轮廓的 `LiveActivityAppIcon` 透明模板，按 80 × 48 pt 导出 2x、3x。连接时，`ConnectionLoop` 沿下文七段中心线移动高亮，用模板裁出笔画和圆点。调整控制点或画布时同步核对动画轨迹。旧版 PNG 入口保留这些透明模板。
+
+Mac 安装窗口用 [Mimi-Installer.svg](Mimi-Installer.svg) 生成 660 × 400 的 Finder 背景。右下角字标与菜单栏共用回环轮廓，窗口里的应用和文件夹图标由 Finder 绘制。
+
+Linux 托盘的三份 symbolic SVG 使用 24×24 画布和 `#2e3436` 单色：正常显示回环，需要处理在右侧加感叹号，已停止在下方加暂停条。`mimi.png` 由同一回环按 250×150 渲染为透明回退与桌面入口位图，供 `linuxTrayPixmap` 裁入 32px 托盘画布。
+
+Windows 通知区域没有系统模板着色，`mimi-remote-tray-white.ico` 与 `mimi-remote-tray-black.ico` 把同一回环轮廓居中放入方形透明母版（宽度占画布 7/8），再导出 16–256 像素 ICO；深色任务栏用白字，浅色任务栏用黑字。应用窗口、安装入口和快捷方式仍使用全彩 `mimi-remote.ico`。
 
 无参数和成对传入 PNG 的旧入口只从位图派生 PNG。完整更新含 WebP 和 ICO 的图标组时使用上面的命令。
 
@@ -77,6 +87,6 @@ node draw.cjs --check
 node draw.cjs
 ```
 
-第一条命令只读校验，检查段间连接、边界、坐标变换和每条曲线上的 101 个取样点，并与同目录两份 SVG 逐字节比对。第二条根据 `mimi-b.json` 的系数重建两份 SVG。换用其他渲染器可能出现抗锯齿差异。
+第一条命令只读校验，检查段间连接、边界、坐标变换和每条曲线上的 101 个取样点，并与应用图标母版、菜单栏模板、Mac 安装背景和 Linux 托盘三份 symbolic SVG 逐字节比对。第二条根据 `mimi-b.json` 的系数重建这些 SVG。换用其他渲染器可能出现抗锯齿差异。
 
 转换没有采样拟合。对 $a+bu+cu^2+du^3$，等价三次贝塞尔控制值依次为 $a$、$a+b/3$、$a+(2b+c)/3$、$a+b+c+d$。x、y 分别换算后直接写入 SVG。

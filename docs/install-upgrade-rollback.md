@@ -299,6 +299,10 @@ agentd start
 
 Linux 桌面安装同时提供顶栏托盘、自启动入口和本机管理面板，使用方法与 GNOME/KDE/Waybar 支持边界见 [Linux 桌面托盘](linux-tray.md)。
 
+### Linux 可选的 Antigravity 适配器
+
+Linux Release 包不包含可选的 `mimi-agy-adapter`，普通安装和其他助手不受影响。已安装并登录 `agy` 的用户可按[Antigravity 适配器 Linux 说明](../bridges/agy-acp/README.md#linux)，用与主机版本一致的源码和固定 Bun 版本安装到当前用户的 `~/.local/bin`（无需 `sudo`），再显式启用通道、重启服务并在手机端选择 Antigravity。安装器不会覆盖已有文件、读取凭据或修改主机配置；停用与回滚步骤见同一文档。
+
 Linux Release 包同时包含 agentd、同版本的 Tailcat 辅助程序、托盘、user-systemd 模板和安装脚本，不使用 Homebrew。下面示例明确指定版本，校验 `checksums.txt` 后再安装，避免“latest”在无人确认时升级：
 
 ```bash

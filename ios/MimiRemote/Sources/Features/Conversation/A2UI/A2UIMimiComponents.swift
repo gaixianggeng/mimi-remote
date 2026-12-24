@@ -343,7 +343,7 @@ private struct A2UIMimiSliderView: View {
     }
 
     private var maxValue: Double {
-        max(minValue + 0.001, node.double(for: "max") ?? 100)
+        node.double(for: "max") ?? 100
     }
 
     private var stepIncrement: Double? {

@@ -12,6 +12,7 @@ struct A2UIFrozenReviewSnapshot: Identifiable, Equatable, Sendable {
     let scope: A2UICardScope
     let selection: SessionSelectionLease
     let destination: ConversationQuoteDestination
+    let runtimeID: UUID
     let contentVersion: String
     let editGeneration: UInt64
     let textSummary: String
@@ -30,6 +31,8 @@ enum A2UICardLoadState {
 final class A2UICardRuntime: ObservableObject, Identifiable {
     let scope: A2UICardScope
     nonisolated var id: A2UICardScope { scope }
+    /// 同一作用域被驱逐后重建时，旧预览即使内容和编辑代次相同也必须失效。
+    let runtimeID = UUID()
 
     @Published private(set) var document: A2UIValidatedDocument
     @Published private(set) var processor: MessageProcessor
@@ -205,7 +208,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
             textLines.append("\(field.label): \(formatted)")
 
             let encodedKey = Self.encodeJSONString(field.id)
-            let encodedValue = Self.encodeJSONFieldValue(value, kind: field.kind)
+            guard let encodedValue = Self.encodeJSONFieldValue(value, kind: field.kind) else { return nil }
             jsonEntries.append("  \(encodedKey): \(encodedValue)")
         }
 
@@ -288,7 +291,7 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         return encoded
     }
 
-    private static func encodeJSONFieldValue(_ value: A2UIFieldValue, kind: A2UIFieldControlKind) -> String {
+    private static func encodeJSONFieldValue(_ value: A2UIFieldValue, kind: A2UIFieldControlKind) -> String? {
         switch (value, kind) {
         case (.single(let item), _):
             return encodeJSONString(item)
@@ -299,7 +302,8 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         case (.multi(let items), _):
             return "[" + items.map(encodeJSONString).joined(separator: ", ") + "]"
         case (.number(let number), _):
-            return A2UIFieldValue.formatNumber(number)
+            guard let data = try? JSONEncoder().encode(number) else { return nil }
+            return String(decoding: data, as: UTF8.self)
         }
     }
 }
@@ -408,6 +412,7 @@ final class A2UIFormSessionStore: ObservableObject {
             scope: scope,
             selection: selection,
             destination: destination,
+            runtimeID: runtime.runtimeID,
             contentVersion: runtime.contentVersion,
             editGeneration: runtime.editGeneration,
             textSummary: summaries.text,
@@ -416,13 +421,14 @@ final class A2UIFormSessionStore: ObservableObject {
         )
     }
 
-    /// 确认前与预览打开期间持续复核：作用域、quoteDestination、contentVersion 与 editGeneration 必须全部匹配。
+    /// 预览和确认时检查卡片实例、内容、编辑代次与引用目标。
     func isSnapshotCurrent(
         _ snapshot: A2UIFrozenReviewSnapshot,
         sessionStore: SessionStore
     ) -> Bool {
         guard let runtime = runtime(for: snapshot.scope),
               !runtime.hasUnresolvedConflicts,
+              runtime.runtimeID == snapshot.runtimeID,
               runtime.contentVersion == snapshot.contentVersion,
               runtime.editGeneration == snapshot.editGeneration,
               sessionStore.quoteDestination(for: snapshot.selection) == snapshot.destination else {
