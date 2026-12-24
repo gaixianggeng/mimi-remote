@@ -5,6 +5,7 @@ struct MimiLoopMark: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     let width: CGFloat
+    var template = "LiveActivityAppIcon"
 
     static func ink(for scheme: ColorScheme) -> Color {
         switch scheme {
@@ -14,7 +15,7 @@ struct MimiLoopMark: View {
     }
 
     var body: some View {
-        Image("LiveActivityAppIcon")
+        Image(template)
             .renderingMode(.template)
             .resizable()
             .frame(width: width, height: width * 3 / 5)
