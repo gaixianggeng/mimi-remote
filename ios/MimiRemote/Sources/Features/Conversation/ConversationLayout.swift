@@ -3,6 +3,7 @@ import SwiftUI
 /// 未缩放的排版基准。字体按渲染路径交给 ThemeStore 或 MarkdownStyle 缩放一次。
 enum ConversationMetrics {
     static let bodySize: CGFloat = 18
+    static let phoneComposerSize: CGFloat = 16
     static let commentarySize: CGFloat = 16
     static let metadataSize: CGFloat = 14
 
@@ -12,6 +13,8 @@ enum ConversationMetrics {
     static let textLineSpacing: CGFloat = 6
     static let paragraphSpacing: CGFloat = 16
     static let turnSpacing: CGFloat = 24
+    // 尾部定位行不承载消息。露出一半时判定可见，保留 4pt 的贴底容差。
+    static let timelineTailSentinelHeight: CGFloat = 8
     static let bubbleHorizontalPadding: CGFloat = 16
     static let bubbleVerticalPadding: CGFloat = 12
 
@@ -24,6 +27,10 @@ enum ConversationMetrics {
 /// SwiftUI 与 TextKit 都按当前窗口的动态字体计算正文。App 内的字体偏好在最终渲染时应用一次。
 struct ConversationTypography: DynamicProperty {
     @ScaledMetric(relativeTo: .body) var bodySize = ConversationMetrics.bodySize
+
+    func composerSize(phone: Bool) -> CGFloat {
+        phone ? bodySize * ConversationMetrics.phoneComposerSize / ConversationMetrics.bodySize : bodySize
+    }
 
     func scale(preference: Double) -> Double {
         preference * Double(bodySize / ConversationMetrics.bodySize)

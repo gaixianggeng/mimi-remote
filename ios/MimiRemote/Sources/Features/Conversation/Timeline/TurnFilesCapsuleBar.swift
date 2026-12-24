@@ -31,15 +31,7 @@ struct FileReferenceCapsuleButton: View {
                     .truncationMode(.middle)
                     .frame(maxWidth: 168, alignment: .leading)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 34)
-            .background(tokens.surface, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(tokens.groupRule, lineWidth: 1)
-            }
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
+            .conversationActionCapsule()
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -52,21 +44,27 @@ struct FileReferenceCapsuleButton: View {
 struct TurnFilesCapsuleBar: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.conversationTimestampPlacement) private var timestampPlacement
     let summary: TurnFileChangesSummary
     let maxWidth: CGFloat
     let previewingPath: String?
     let previewError: String?
     let onOpenChangesSheet: () -> Void
     let onPreviewReference: (ConversationFileReference) -> Void
+    var process: ConversationProcessGroupRow? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         VStack(alignment: .leading, spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    changesCapsule(tokens: tokens)
-                    deliverableCapsules(tokens: tokens)
+            HStack(spacing: 8) {
+                controls(tokens: tokens)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                // 时间固定在可见区域右侧，文件较多时只有文件入口横向滚动。
+                if case .fileCaption(let text, let isFallback, let details) = timestampPlacement {
+                    MessageTimestampCaption(text: text, isFallback: isFallback, details: details)
+                        .fixedSize()
+                        .accessibilityIdentifier("conversation.lastReplyTime")
                 }
             }
             .frame(maxWidth: maxWidth, alignment: .leading)
@@ -80,6 +78,34 @@ struct TurnFilesCapsuleBar: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func controls(tokens: ThemeTokens) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                changesCapsule(tokens: tokens)
+                process
+                deliverableCapsules(tokens: tokens)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 0) {
+                // 能放下的单枚文件胶囊不进滚动容器，避免系统边缘虚化盖住图标。
+                ViewThatFits(in: .horizontal) {
+                    files(tokens: tokens).fixedSize(horizontal: true, vertical: false)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        files(tokens: tokens)
+                    }
+                }
+                process
+            }
+        }
+    }
+
+    private func files(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 8) {
+            changesCapsule(tokens: tokens)
+            deliverableCapsules(tokens: tokens)
+        }
     }
 
     private func changesCapsule(tokens: ThemeTokens) -> some View {
@@ -121,15 +147,7 @@ struct TurnFilesCapsuleBar: View {
                     .foregroundStyle(tokens.tertiaryText)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 34)
-            .background(tokens.surface, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(tokens.groupRule, lineWidth: 1)
-            }
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
+            .conversationActionCapsule()
         }
         .buttonStyle(.plain)
         .accessibilityLabel(changesAccessibilityLabel(countLabel: countLabel))
@@ -139,11 +157,14 @@ struct TurnFilesCapsuleBar: View {
     private func changeStatusDot(tokens: ThemeTokens) -> some View {
         ZStack {
             Circle()
-                .stroke(tokens.accent, lineWidth: 1.8)
-                .frame(width: 13, height: 13)
+                .strokeBorder(tokens.accent, lineWidth: 2)
+                .frame(width: 16, height: 16)
+            Circle()
+                .strokeBorder(tokens.accent, lineWidth: 1.8)
+                .frame(width: 9, height: 9)
             Circle()
                 .fill(tokens.accent)
-                .frame(width: 4.5, height: 4.5)
+                .frame(width: 3, height: 3)
         }
         .accessibilityHidden(true)
     }
@@ -176,15 +197,7 @@ struct TurnFilesCapsuleBar: View {
                         .foregroundStyle(tokens.tertiaryText)
                         .accessibilityHidden(true)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 34)
-                .background(tokens.surface, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(tokens.groupRule, lineWidth: 1)
-                }
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
+                .conversationActionCapsule()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.plural("ui.turn_files_artifacts_count", count: refs.count))

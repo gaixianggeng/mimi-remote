@@ -24,15 +24,22 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 15))
         XCTAssertTrue(send.isEnabled && send.isHittable)
         let status = app.staticTexts["desktopQueue.status"]
-        let model = app.staticTexts["desktopQueue.model"]
-        let permission = app.staticTexts["desktopQueue.access"]
+        let destination = app.descendants(matching: .any)["desktopQueue.computer"].firstMatch
+        XCTAssertTrue(destination.label.contains("发到"))
+        XCTAssertTrue(destination.label.contains("仅文字"))
+        let more = app.buttons["desktopQueue.more"]
+        let model = app.buttons["desktopQueue.model"]
+        let permission = app.buttons["desktopQueue.access"]
         XCTAssertTrue(model.waitForExistence(timeout: 4))
         XCTAssertTrue(model.label.contains("GPT-6 · Medium"))
         XCTAssertEqual(permission.label, "完全文件访问")
-        XCTAssertFalse(app.buttons["desktopQueue.model"].exists)
-        XCTAssertFalse(app.buttons["desktopQueue.access"].exists)
+        XCTAssertLessThanOrEqual(more.frame.maxX, model.frame.minX)
         XCTAssertLessThan(model.frame.maxX, permission.frame.minX)
-        XCTAssertEqual(permission.frame.midY, send.frame.midY, accuracy: 4)
+        XCTAssertLessThanOrEqual(permission.frame.maxX, send.frame.minX)
+        for control in [more, model, permission, send] {
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            XCTAssertEqual(control.frame.midY, send.frame.midY, accuracy: 4)
+        }
         XCTAssertFalse(app.buttons["desktopQueue.retry"].exists)
         XCTAssertFalse(app.staticTexts["暂时无法发送消息，请检查与电脑的连接后重试。"].exists)
         assertNoConflictActions()
@@ -46,10 +53,35 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
     }
 
+    func testDesktopSettingsShowReadOnlyDetailsAndPreserveDraft() {
+        app.launch()
+        let model = app.buttons["desktopQueue.model"]
+        let permission = app.buttons["desktopQueue.access"]
+        XCTAssertTrue(model.waitForExistence(timeout: 15))
+        for control in [model, permission] {
+            control.tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 4))
+            let details = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined()
+            XCTAssertTrue(details.contains("GPT-6 · Medium"))
+            XCTAssertTrue(details.contains("完全文件访问"))
+            XCTAssertTrue(details.contains("沿用当前会话设置"))
+            XCTAssertEqual(alert.buttons.count, 1)
+            alert.buttons["完成"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 4))
+        }
+        let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
+        XCTAssertEqual(input.value as? String, "Review the changes")
+    }
+
     func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
         app.launch()
+        let more = app.buttons["desktopQueue.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
         let fork = app.buttons["desktopQueue.fork"]
-        XCTAssertTrue(fork.waitForExistence(timeout: 15))
+        XCTAssertFalse(fork.exists)
+        more.tap()
+        XCTAssertTrue(fork.waitForExistence(timeout: 5))
         XCTAssertTrue(fork.isHittable)
         fork.tap()
         XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
@@ -61,13 +93,13 @@ final class DesktopQueueUITests: XCTestCase {
         sheet.lifetime = .keepAlways
         add(sheet)
         app.buttons["desktopHandoff.cancel"].tap()
-        XCTAssertTrue(fork.waitForExistence(timeout: 5))
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         XCTAssertEqual(input.value as? String, "Review the changes")
         XCTAssertFalse(app.buttons["desktopFork.confirm"].exists)
     }
 
-    func testQueuedRowHasTrailingForkAndCancelKeepsOriginalSubmission() throws {
+    func testQueuedRowOpensForkFromMoreAndCancelKeepsOriginalSubmission() throws {
         app.launchArguments.append("--debug-desktop-pending")
         app.launch()
         let pending = app.descendants(matching: .any)["desktopQueue.pending"].firstMatch
@@ -76,8 +108,10 @@ final class DesktopQueueUITests: XCTestCase {
         let fork = app.buttons["desktopQueue.fork"]
         XCTAssertTrue(pending.label.contains("什么进度"))
         XCTAssertLessThanOrEqual(pending.frame.maxX, more.frame.minX)
-        XCTAssertLessThanOrEqual(more.frame.maxX, fork.frame.minX)
+        XCTAssertFalse(fork.exists)
         XCTAssertFalse(app.buttons["queuedTurn.steer"].exists)
+        more.tap()
+        XCTAssertTrue(fork.waitForExistence(timeout: 5))
         fork.tap()
         let title = app.textFields["desktopFork.title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))

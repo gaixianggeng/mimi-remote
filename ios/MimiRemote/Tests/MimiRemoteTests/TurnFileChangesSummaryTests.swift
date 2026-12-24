@@ -2,6 +2,28 @@ import XCTest
 @testable import MimiRemote
 
 final class TurnFileChangesSummaryTests: XCTestCase {
+    func testOnlyCollapsedAdjacentChangesShareACellAndHistoryAnchor() {
+        let edit = ConversationMessage(turnID: "one", role: .system, kind: .fileChangeSummary, content: "Edit A")
+        let other = ConversationMessage(turnID: "one", role: .system, kind: .fileChangeSummary, content: "Edit B")
+        let group = ConversationProcessGroup(messages: [edit], lifecycle: .interrupted, isExpanded: false)
+        let expanded = ConversationProcessGroup(messages: [edit], lifecycle: .interrupted, isExpanded: true)
+        let changes = ConversationFileChanges(messageIDs: [edit.id])
+        let paired: [ConversationTimelineItem] = [.processGroup(group), .fileChanges(changes)]
+        func snapshot(_ rows: [ConversationTimelineItem]) -> ConversationTimelineSnapshot {
+            ConversationTimelineSnapshot(
+                scope: nil, rows: rows, rowIDs: rows.map(\.id), tail: nil, changes: [], revision: 1
+            )
+        }
+        XCTAssertEqual(ConversationTimelineItem.pairedChanges(after: 0, in: paired), changes)
+        XCTAssertEqual(snapshot(paired).renderedRowCount, 1)
+        XCTAssertEqual(paired[0].anchorMessageIDs, [edit.id])
+        XCTAssertEqual(snapshot([.processGroup(expanded), .activity(edit), .fileChanges(changes)]).renderedRowCount, 3)
+        XCTAssertEqual(snapshot([.processGroup(group), .message(other), .fileChanges(changes)]).renderedRowCount, 3)
+        let combined = ConversationFileChanges(messageIDs: [other.id, edit.id])
+        XCTAssertEqual(snapshot([.processGroup(group), .fileChanges(combined)]).renderedRowCount, 2)
+        XCTAssertEqual(snapshot([.fileChanges(changes)]).renderedRowCount, 1)
+    }
+
     func testFileChangePayloadExtractsKindLineCountsAndDiff() throws {
         let item: [String: CodexAppServerJSONValue] = [
             "type": .string("fileChange"),

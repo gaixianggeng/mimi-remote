@@ -24,7 +24,6 @@ struct ConversationView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     // 紧凑导航的 Shell 根部统一注入该值，push 出来的会话详情同样继承；宽屏侧栏布局为 false。
     @Environment(\.workbenchHasCompactTabBar) private var usesCompactNavigation
-    @Environment(\.workbenchUsesFloatingCapsuleHeader) private var usesFloatingCapsuleHeader
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     // 不同 iPadOS 侧栏形态下，detail 的 size 提案和 leading safe area 组合并不一致：
@@ -107,9 +106,8 @@ struct ConversationView: View {
                     ),
                     // 系统 soft edge 太弱，正文滚到标题后方仍能逐字辨读，紧凑导航再叠一层加深。
                     // 宽屏侧栏布局不叠：详情列顶部被提亮后会比相邻侧栏亮一档，界线压在分栏缝上。
-                    // iPhone 悬浮胶囊顶栏也不叠全宽雾带：由居中玻璃胶囊直接折射后方滚过的内容，
-                    // 两侧保持清澈以突出悬浮感。
-                    deepensTopScrollEdge: usesCompactNavigation && !usesFloatingCapsuleHeader,
+                    // 手机标题和两侧操作共享现有渐隐曲线。贴顶时强度为零，文字滑入时再加深。
+                    deepensTopScrollEdge: usesCompactNavigation,
                     hidesBottomScrollEdge: composerChromeUnderlay.hidesBottomScrollEdge,
                     localDraftRuntimeCheckState: draftRuntimeState,
                     onOpenDraftWorkspace: {
@@ -562,11 +560,16 @@ struct ConversationView: View {
                 // 只保留一条连续衰减。此前在 inset 上沿额外拼接 28pt 渐变，交界处会从
                 // 32% 背景色突然跳回透明，在深色代码块上形成一条明显的亮带。
                 // 字形虚化继续交给 Composer 自身的玻璃，避免叠加第二层采样。
+                // 键盘收起后，单行卡比展开卡更容易透出下方正文。按真实卡高
+                // 渐变，避免键盘动画、换行或动态字号改变时留下固定高度的色带。
+                let canvas = tokens.conversationCanvasBackground
                 LinearGradient(
-                    colors: [
-                        .clear,
-                        tokens.conversationCanvasBackground.opacity(0.04),
-                        tokens.conversationCanvasBackground.opacity(colorScheme == .light ? 0.10 : 0.12)
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: canvas.opacity(0.17), location: 0.23),
+                        .init(color: canvas.opacity(0.66), location: 0.50),
+                        .init(color: canvas.opacity(0.94), location: 0.82),
+                        .init(color: canvas, location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom

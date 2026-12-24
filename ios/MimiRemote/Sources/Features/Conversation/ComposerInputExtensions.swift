@@ -354,35 +354,26 @@ struct ComposerToolbarControlLabel: View {
 /// Menu/Popover。真正的复杂子树由 ComposerView 的独立非内联方法逐个构建。
 struct CompactComposerToolbarShell: View {
     let leadingControls: AnyView
-    let toolControls: AnyView
+    let permissionControl: AnyView
     let submitControl: AnyView
-    var spacing: CGFloat = 8
+    let stacksPermission: Bool
 
     var body: some View {
-        HStack(spacing: spacing) {
-            leadingControls
-            Spacer(minLength: 0)
-            toolControls
-            submitControl
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-/// 设置与语音各自保留 44pt 命中区和独立键帽；6pt 间隔表达同组关系，
-/// 不再用一整块胶囊把两个不同动作粘在一起。
-struct CompactComposerToolControlsShell: View {
-    let optionsControl: AnyView
-    let microphoneControl: AnyView?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            optionsControl
-            if let microphoneControl {
-                microphoneControl
+        VStack(alignment: .trailing, spacing: 4) {
+            if stacksPermission {
+                permissionControl
+            }
+            HStack(spacing: 0) {
+                leadingControls
+                Spacer(minLength: 6)
+                if !stacksPermission {
+                    permissionControl
+                        .layoutPriority(1)
+                }
+                submitControl.padding(.leading, 4)
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -395,7 +386,7 @@ struct CompactComposerLeadingControlsShell: View {
 
     var body: some View {
         // 窄屏只允许模型名让位，两端的操作保持完整命中区。
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             addControl
             modelControl
             if let deliveryControl {
@@ -456,8 +447,11 @@ enum PhoneComposerPresentation {
     /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
     static func trailingAction(
         canSubmitDraft: Bool,
-        isStopPrimaryAction: Bool
+        isStopPrimaryAction: Bool,
+        isVoiceActive: Bool = false
     ) -> PhoneComposerTrailingAction {
+        // 实时转写会在录音结束前产生可发送的草稿。保留结束录音按钮直到转写完成。
+        if isVoiceActive { return .voice }
         if isStopPrimaryAction {
             return .stop
         }
@@ -491,7 +485,7 @@ extension ComposerView {
             ?? sessionStore.selectedProject?.name
         return PhoneComposerPresentation.contextualPlaceholder(
             defaultPlaceholder: composerPlaceholderText,
-            targetName: targetName,
+            targetName: targetName ?? "Mimi Remote",
             usesContextualPrompt: phoneKeyboardVisible != nil && isDefaultInputMode
         )
     }
@@ -520,7 +514,8 @@ extension ComposerView {
     var phoneTrailingAction: PhoneComposerTrailingAction {
         PhoneComposerPresentation.trailingAction(
             canSubmitDraft: canSubmitDraft,
-            isStopPrimaryAction: primaryComposerAction == .stopCurrentReply
+            isStopPrimaryAction: primaryComposerAction == .stopCurrentReply,
+            isVoiceActive: isVoiceActive
         )
     }
 
@@ -558,40 +553,37 @@ extension ComposerView {
                 composerStatusHeaderBox()
                     .transition(.opacity)
             }
-            HStack(spacing: 2) {
+            HStack(alignment: .top, spacing: 2) {
                 if singleLine {
                     Color.clear.frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
                 }
                 // 编辑器始终留在同一位置，展开时只改变外壳和旁边的控件。
                 integratedPhoneEditorBox(tokens: tokens, singleLine: singleLine)
                 if singleLine {
+                    if showsCollapsedPermissionWarning {
+                        narrowPermissionControlBox(iconOnly: true)
+                            .layoutPriority(1)
+                    }
                     phoneTrailingActionBox()
+                        .frame(height: singleLinePhoneEditorHeight)
+                        .transition(.opacity)
+                } else {
+                    // 将次要入口放到编辑行，模型和权限共用下排的横向空间。
+                    phoneEditorAccessoriesBox()
                         .transition(.opacity)
                 }
             }
             if !singleLine {
-                compactPrimaryComposerToolbar(
-                    showsModelTitle: compactToolbarShowsModelTitle,
-                    includesAddContent: false,
-                    usesIntegratedPhoneLayout: true
-                )
-                .transition(.opacity)
+                expandedPhoneToolbar
+                    .transition(.opacity)
             }
         }
         // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
-        // 单行胶囊态给「+」叠加柔和圆形底衬，明确左侧触控锚点而不改变展开态工具栏一致性。
         .overlay(alignment: singleLine ? .leading : .bottomLeading) {
             addContentControlBox()
-                .background {
-                    Circle()
-                        .fill(colorScheme == .light ? Color.black.opacity(0.055) : Color.white.opacity(0.10))
-                        .frame(width: 34, height: 34)
-                        .opacity(singleLine ? 1 : 0)
-                        .allowsHitTesting(false)
-                }
         }
-        .padding(.horizontal, singleLine ? 6 : 8)
-        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : ConversationMetrics.composerSpacing)
+        .padding(.horizontal, singleLine ? 6 : 4)
+        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : 4)
         .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
         .tint(tokens.accent)
@@ -611,11 +603,12 @@ extension ComposerView {
             Button {
                 showsAddContentPanel.toggle()
             } label: {
-                composerToolbarControlLabel(
-                    title: nil,
-                    systemImage: "plus",
-                    accessibilityLabel: L10n.text("ui.add_content")
-                )
+                Image(systemName: "plus")
+                    .font(themeStore.uiFont(size: 18, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .composerCircle()
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.add_content"))
@@ -927,12 +920,7 @@ extension ComposerView {
                 .buttonStyle(.plain)
             }
             .font(themeStore.uiFont(.caption))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(themeStore.tokens(for: colorScheme).elevatedSurface, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(themeStore.tokens(for: colorScheme).border)
-            }
+            .composerCapsule(horizontalPadding: 9)
         }
     }
 
@@ -961,57 +949,16 @@ extension ComposerView {
     @ViewBuilder
     var voiceErrorMessage: some View {
         if let errorMessage = voiceInput.errorMessage {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                Text(errorMessage)
-                    .lineLimit(2)
-                    .layoutPriority(1)
-                    .foregroundStyle(.red)
-                Spacer(minLength: 0)
-                if retryableVoiceTranscription != nil {
-                    Button {
-                        retryVoiceTranscription()
-                    } label: {
-                        if isVoiceTranscribing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label(L10n.text("ui.try_transcribing_again"), systemImage: "arrow.clockwise")
-                        }
-                    }
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isVoiceTranscribing)
-                    .accessibilityLabel(L10n.text("ui.retry_speech_transcription"))
-                    .help(L10n.text("ui.resubmit_the_recording_you_just_made"))
-                }
-                if selectedVoiceInputProvider == .apple, retryableVoiceTranscription == nil {
-                    Button {
-                        voiceInputProviderRawValue = VoiceInputProvider.codex.rawValue
-                        clearVoiceTransientStatus()
-                    } label: {
-                        Label(L10n.text("ui.use_codex_voice_input"), systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .accessibilityIdentifier("composer.voice.useCodex")
-                }
-                Button {
+            ComposerVoiceErrorRow(
+                message: errorMessage,
+                isTranscribing: isVoiceTranscribing,
+                retry: retryableVoiceTranscription == nil ? nil : { retryVoiceTranscription() },
+                useCodex: selectedVoiceInputProvider == .apple ? {
+                    voiceInputProviderRawValue = VoiceInputProvider.codex.rawValue
                     clearVoiceTransientStatus()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .imageScale(.medium)
-                        .foregroundStyle(.red.opacity(0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.text("ui.turn_off_speech_transcription_error_prompts"))
-                .help(L10n.text("ui.close_prompt"))
-            }
-            .font(themeStore.uiFont(.caption))
-            .frame(maxWidth: .infinity, alignment: .leading)
+                } : nil,
+                dismiss: { clearVoiceTransientStatus() }
+            )
         }
     }
 
@@ -1210,7 +1157,6 @@ extension ComposerView {
         let symbol = composerState.voiceDraftNeedsReview ? "checkmark.circle.fill" : (isGoalMode ? "target" : isPlanMode ? "list.clipboard" : isGuidedFollowUp ? "text.bubble.fill" : standardSendSymbol)
         let enabled = canSubmitDraft
         let cornerRadius: CGFloat = showLabels ? 12 : 22
-        let surfaceInset: CGFloat = usesPhonePrimaryStyle ? 2 : 4
         let foreground: Color = enabled
             ? tokens.primaryActionForeground
             : (usesPhonePrimaryStyle ? tokens.composerInactiveActionForeground : tokens.tertiaryText)
@@ -1244,7 +1190,7 @@ extension ComposerView {
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(fill)
-                    .padding(surfaceInset)
+                    .padding(4)
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
@@ -1386,8 +1332,12 @@ extension ComposerView {
         ConversationMetrics.composerSpacing
     }
 
+    var composerInputSize: CGFloat {
+        typography.composerSize(phone: usesIntegratedPhoneComposer)
+    }
+
     var composerUIFont: UIFont {
-        let size = themeStore.scaledFontSize(typography.bodySize)
+        let size = themeStore.scaledFontSize(composerInputSize)
         let base = UIFont.systemFont(ofSize: size)
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {

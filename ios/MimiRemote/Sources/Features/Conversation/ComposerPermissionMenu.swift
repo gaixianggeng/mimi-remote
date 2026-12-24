@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 权限入口分别展示服务端报告的当前权限，以及本地将在下一轮发送的选择。
 struct ComposerPermissionMenu: View {
+    let runtimeProvider: String
     let permissionModes: [ComposerPermissionMode]
     let permissionProfiles: [CodexAppServerPermissionProfileSummary]
     let selectedMode: ComposerPermissionMode
@@ -12,24 +13,30 @@ struct ComposerPermissionMenu: View {
     let tint: Color
     var activePermissionTint: Color? = nil
     let reduceMotion: Bool
-    let usesPhoneStyle: Bool
+    var wrapsTitle = false
+    var iconOnly = false
     /// 窄档收进「选项」菜单时作为子菜单出现，入口用普通菜单行而不是工具栏胶囊（#835 D3）。
     var presentsAsSubmenu = false
-    /// iPhone 展开态输入栏直接外露纯图标权限按钮，省去进「选项」二级菜单的步骤。
-    var iconOnlyToolbar = false
     let onSelectMode: (ComposerPermissionMode) -> Void
     let onSelectProfile: (CodexAppServerPermissionProfileSummary) -> Void
 
     var body: some View {
         Menu {
-            Section(L10n.text("ui.permission_mode")) {
+            Section(statusTitle) {
                 ForEach(permissionModes) { mode in
+                    let detail = mode.menuDetail(for: runtimeProvider)
+                    let title = presentsAsSubmenu
+                        ? mode.submenuTitle(for: runtimeProvider)
+                        : mode.shortTitle(for: runtimeProvider)
                     Button {
                         onSelectMode(mode)
                     } label: {
-                        Label(mode.title, systemImage: modeIcon(mode))
+                        Label(title, systemImage: selection.mode == mode ? "checkmark" : mode.systemImage)
+                        Text(detail)
                     }
-                    .accessibilityHint(mode.detail)
+                    .accessibilityLabel(mode.title)
+                    .accessibilityHint(detail)
+                    .accessibilityAddTraits(selection.mode == mode ? .isSelected : [])
                 }
             }
             if !permissionProfiles.isEmpty {
@@ -38,59 +45,48 @@ struct ComposerPermissionMenu: View {
                         Button {
                             onSelectProfile(profile)
                         } label: {
-                            Label(profile.id, systemImage: profileIcon(profile))
+                            Label(profile.id, systemImage: selection.matchesProfile(profile.id) ? "checkmark" : "shield.lefthalf.filled")
+                            if let description = profile.description { Text(description) }
                         }
                         .accessibilityHint(profile.description ?? L10n.text("ui.use_named_permission_profile"))
+                        .accessibilityAddTraits(selection.matchesProfile(profile.id) ? .isSelected : [])
                     }
-                }
-            }
-            Section(L10n.text("ui.permission_status")) {
-                if let activeProfileID {
-                    Text(L10n.format("ui.session_permission_settings_value", displayName(for: activeProfileID)))
-                }
-                if preservesThreadPermissionSettings {
-                    Text(L10n.text("ui.follow_the_current_thread_permissions"))
-                } else {
-                    Text(L10n.format("ui.next_turn_permission_value", selectedPermissionName))
                 }
             }
         } label: {
             if presentsAsSubmenu {
-                Label(labelTitle, systemImage: labelSystemImage)
+                Label(
+                    selection == .inherited ? L10n.text("ui.permission_mode") : selection.capsuleTitle(for: runtimeProvider),
+                    systemImage: selection.capsuleSymbol
+                )
             } else {
                 toolbarLabel
             }
         }
+        .menuOrder(.fixed)
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.permission_mode"))
         .accessibilityValue(permissionAccessibilityValue)
         .accessibilityIdentifier(presentsAsSubmenu ? "" : "composer.permission")
     }
 
-    @ViewBuilder
     private var toolbarLabel: some View {
-        let base = ComposerToolbarControlLabel(
-            title: iconOnlyToolbar ? nil : labelTitle,
-            systemImage: labelSystemImage,
-            trailingSystemImage: nil,
-            isSelected: false,
-            tint: tint,
-            titleMaxWidth: nil,
-            accessibilityLabel: L10n.text("ui.permission_mode"),
-            usesPhoneStyle: usesPhoneStyle,
-            usesCondensedTitle: false
+        ComposerPermissionCapsule(
+            title: selection.capsuleTitle(for: runtimeProvider),
+            systemImage: selection.capsuleSymbol,
+            risk: selection.mode == .fullAccess,
+            wrapsTitle: wrapsTitle || selection.mode == .fullAccess,
+            iconOnly: iconOnly,
+            showsChevron: true
         )
-        if iconOnlyToolbar && hasDivergentActiveSessionPermission {
-            // 当前会话服务端权限与下回合本地选择不同，在图标右上角用当前权限色点提示差异。
-            base.overlay(alignment: .topTrailing) {
+        .overlay(alignment: .topTrailing) {
+            if hasDivergentActiveSessionPermission {
                 Circle()
                     .fill(activePermissionTint ?? tint)
                     .frame(width: 6, height: 6)
-                    .offset(x: -9, y: 10)
+                    .offset(x: -4, y: 5)
                     .accessibilityHidden(true)
             }
-        } else {
-            base
         }
     }
 
@@ -103,47 +99,64 @@ struct ComposerPermissionMenu: View {
         )
     }
 
-    private func modeIcon(_ mode: ComposerPermissionMode) -> String {
-        !preservesThreadPermissionSettings && selectedProfileID == nil && selectedMode == mode
-            ? "checkmark"
-            : mode.systemImage
+    private var statusTitle: String {
+        if preservesThreadPermissionSettings {
+            guard activeProfileID != nil else { return L10n.text("ui.follow_the_current_thread_permissions") }
+            return L10n.format("ui.composer_inherited_permission_value", selection.menuTitle)
+        }
+        if hasDivergentActiveSessionPermission { return permissionAccessibilityValue }
+        return L10n.format("ui.next_turn_permission_value", selection.menuTitle)
     }
 
-    private func profileIcon(_ profile: CodexAppServerPermissionProfileSummary) -> String {
-        !preservesThreadPermissionSettings && selectedProfileID == profile.id
-            ? "checkmark"
-            : "shield.lefthalf.filled"
-    }
-
-    private var selectedPermissionName: String {
-        selectedProfileID.map { displayName(for: $0) } ?? selectedMode.title
-    }
-
-    private var labelTitle: String {
-        switch ComposerPermissionMenuLabel.resolve(
+    private var selection: ComposerPermissionMenuLabel {
+        ComposerPermissionMenuLabel.resolve(
             preservesThreadSettings: preservesThreadPermissionSettings,
             selectedMode: selectedMode,
             selectedProfileID: selectedProfileID,
             activeProfileID: activeProfileID
-        ) {
-        case .inherited: L10n.text("ui.follow_the_current_thread_permissions")
-        case .sessionProfile(let id): displayName(for: id)
-        case .nextMode(let mode): L10n.format("ui.next_turn_permission_value", mode.title)
-        case .nextProfile(let id): L10n.format("ui.next_turn_permission_value", displayName(for: id))
+        )
+    }
+}
+
+extension ComposerPermissionMode {
+    // DeepSeek 的完全文件访问仍可能要求审批。未知运行时也不承诺免审批。
+    private func usesTurboLabel(for provider: String) -> Bool {
+        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider)
+        return self == .fullAccess && RuntimeFeatureSupport.appServerRuntimeProviders.contains(runtime)
+    }
+
+    func shortTitle(for provider: String) -> String {
+        switch self {
+        case .requestApproval: L10n.text("ui.composer_review_short")
+        case .acceptEdits: L10n.text("ui.composer_accept_edits_short")
+        case .readOnly: L10n.text("ui.composer_read_only_short")
+        case .autoApprove: L10n.text("ui.composer_auto_approve_short")
+        case .fullAccess:
+            usesTurboLabel(for: provider) ? L10n.text("ui.composer_turbo_short") : L10n.text("ui.composer_full_access_short")
         }
     }
 
-    private var labelSystemImage: String {
-        if preservesThreadPermissionSettings {
-            guard let activeProfileID else { return "lock.shield" }
-            return ComposerPermissionMode(builtInPermissionProfileID: activeProfileID)?.systemImage
-                ?? "shield.lefthalf.filled"
+    // iOS 的嵌套菜单不显示第二行；在「会话选项」里把关键区别放进标题。
+    func submenuTitle(for provider: String) -> String {
+        switch self {
+        case .requestApproval: L10n.text("ui.composer_review_option")
+        case .acceptEdits: L10n.text("ui.composer_accept_edits_option")
+        case .readOnly: L10n.text("ui.composer_read_only_option")
+        case .autoApprove: L10n.text("ui.composer_auto_approve_option")
+        case .fullAccess:
+            usesTurboLabel(for: provider) ? L10n.text("ui.composer_turbo_option") : L10n.text("ui.composer_full_access_option")
         }
-        return selectedProfileID == nil ? selectedMode.systemImage : "shield.lefthalf.filled"
     }
 
-    private func displayName(for profileID: String) -> String {
-        ComposerPermissionMode(builtInPermissionProfileID: profileID)?.title ?? profileID
+    func menuDetail(for provider: String) -> String {
+        switch self {
+        case .requestApproval: L10n.text("ui.composer_review_detail")
+        case .acceptEdits: L10n.text("ui.composer_accept_edits_detail")
+        case .readOnly: detail
+        case .autoApprove: L10n.text("ui.composer_auto_approve_detail")
+        case .fullAccess:
+            usesTurboLabel(for: provider) ? L10n.text("ui.composer_turbo_detail") : L10n.text("ui.composer_full_access_detail")
+        }
     }
 }
 
@@ -152,6 +165,39 @@ enum ComposerPermissionMenuLabel: Equatable {
     case sessionProfile(String)
     case nextMode(ComposerPermissionMode)
     case nextProfile(String)
+
+    var mode: ComposerPermissionMode? {
+        switch self {
+        case .inherited: nil
+        case .sessionProfile(let id), .nextProfile(let id): ComposerPermissionMode(builtInPermissionProfileID: id)
+        case .nextMode(let mode): mode
+        }
+    }
+
+    func capsuleTitle(for provider: String) -> String {
+        mode?.shortTitle(for: provider) ?? menuTitle
+    }
+
+    var menuTitle: String {
+        if let mode { return mode.title }
+        switch self {
+        case .inherited: return L10n.text("ui.composer_inherited_permissions_short")
+        case .sessionProfile(let id), .nextProfile(let id): return id
+        case .nextMode(let mode): return mode.title
+        }
+    }
+
+    var capsuleSymbol: String {
+        mode?.systemImage ?? "shield"
+    }
+
+    func matchesProfile(_ profileID: String) -> Bool {
+        switch self {
+        case .sessionProfile(let id), .nextProfile(let id):
+            mode == nil && id.caseInsensitiveCompare(profileID) == .orderedSame
+        default: false
+        }
+    }
 
     static func resolve(
         preservesThreadSettings: Bool,
@@ -197,6 +243,16 @@ extension ComposerView {
         )
     }
 
+    var showsCollapsedPermissionWarning: Bool {
+        guard showsInlineNarrowPermissionControl, !dynamicTypeSize.isAccessibilitySize else { return false }
+        return ComposerPermissionMenuLabel.resolve(
+            preservesThreadSettings: composerState.turnOptions.preservesThreadPermissionSettings,
+            selectedMode: composerState.permissionMode,
+            selectedProfileID: selectedPermissionProfileID,
+            activeProfileID: activePermissionProfile?.id
+        ).mode == .fullAccess
+    }
+
     var activePermissionTint: Color? {
         guard let activeProfileID = activePermissionProfile?.id else {
             return nil
@@ -206,11 +262,65 @@ extension ComposerView {
         }
         return themeStore.tokens(for: colorScheme).accent
     }
+}
+
+/// “发到电脑”和普通输入框的权限入口使用同一个外观。大字号允许独占一行，不截掉风险提示。
+struct ComposerPermissionCapsule: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = ConversationMetrics.metadataSize
+
+    let title: String
+    let systemImage: String
+    let risk: Bool
+    var wrapsTitle = false
+    var iconOnly = false
+    var showsChevron = false
+
+    var body: some View {
+        Group {
+            if iconOnly {
+                symbol.composerCircle()
+            } else {
+                label.composerCapsule(horizontalPadding: 9)
+            }
+        }
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
 
     @ViewBuilder
-    var narrowPermissionToolbarControl: some View {
-        if showsInlineNarrowPermissionControl {
-            makePermissionMenu(presentsAsSubmenu: false, iconOnlyToolbar: true)
+    private var label: some View {
+        if wrapsTitle {
+            fullLabel
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                fullLabel.lineLimit(1).fixedSize()
+                symbol
+            }
+        }
+    }
+
+    private var symbol: some View {
+        Image(systemName: systemImage)
+            .font(themeStore.uiFont(size: iconOnly ? 16 : 14, weight: .medium))
+            .foregroundStyle(risk ? Color(rgb: scheme == .dark ? 0xFFAA98 : 0xB73418) : Color.primary)
+            .accessibilityHidden(true)
+    }
+
+    private var fullLabel: some View {
+        HStack(spacing: 4) {
+            symbol
+            Text(title)
+                .font(themeStore.uiFont(size: labelSize, weight: .medium))
+            if showsChevron {
+                Image(systemName: "chevron.down")
+                    .font(themeStore.uiFont(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
         }
     }
 }
