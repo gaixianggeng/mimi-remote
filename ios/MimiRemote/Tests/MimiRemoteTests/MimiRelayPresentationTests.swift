@@ -110,6 +110,41 @@ final class MimiRelayPresentationTests: XCTestCase {
         }
     }
 
+    func testMembershipTicketFitsLongPlanAndAccessibilityText() throws {
+        let previous = AppLanguage.stored()
+        defer { AppLanguage.store(previous) }
+        AppLanguage.store(.english)
+        let suite = "RelayTicket.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let plan = ManagedConnectionEntitlement(
+            id: "preview", productID: ManagedConnectionProductID.monthly,
+            status: .trial, expiresAt: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertNotNil(UIImage(named: "MimiRelayTicketArtwork"))
+        func render(_ name: String, width: CGFloat, size: DynamicTypeSize) throws -> CGFloat {
+            let ticket = MimiRelayTicket(entitlement: plan)
+                .frame(width: width)
+                .environment(\.locale, AppLanguage.english.locale)
+                .environment(\.colorScheme, .dark)
+                .environment(\.dynamicTypeSize, size)
+                .environmentObject(theme)
+            let renderer = ImageRenderer(content: ticket)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.width, width, accuracy: 1)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            return image.size.height
+        }
+        let regular = try render("RelayTicket", width: 353, size: .large)
+        let large = try render("RelayTicketAccessibility", width: 280, size: .accessibility1)
+        XCTAssertGreaterThan(large, regular)
+    }
+
     func testNativeOfferAdaptsToCompactWidthAndAccessibilitySize() throws {
         let previous = AppLanguage.stored()
         defer { AppLanguage.store(previous) }

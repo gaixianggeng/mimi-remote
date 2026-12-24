@@ -71,6 +71,15 @@ assert_not_contains "$docs_output" "cargo test"
 assert_contains "$docs_output" "Go：没有直接 Go 产品路径"
 assert_contains "$docs_output" "iOS：没有直接 iOS 产品路径"
 
+# 旧设计图即使已删除，也要按路径进入静态检查。其他生成物仍需明确映射。
+for artwork_dir in artifacts/designs artifacts/social-preview output/imagegen; do
+  artwork_output="$(assert_plan artwork "$artwork_dir/example.png")"
+  assert_contains "$artwork_output" "判定：纯文档/静态内容"
+  assert_contains "$artwork_output" "bash ./scripts/check-docs-static.sh"
+  assert_not_contains "$artwork_output" "没有验证映射"
+done
+assert_contains "$(assert_plan unrelated_output output/imagegen/example.bin)" "没有验证映射"
+
 # 配置示例也必须进入静态门禁，不能被当作文档后以零检查成功退出。
 config_example_output="$(assert_plan config_example config.example.json)"
 assert_contains "$config_example_output" "PR Gate scope：go=false, ios=false, rust=false, macos=false, docs=true"
