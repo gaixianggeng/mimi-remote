@@ -228,6 +228,8 @@ func TestA2UIArtifactBlockquoteBoundaries(t *testing.T) {
 		{"blank line", "> Example:\n[Sample](./quoted.a2ui.jsonl)\n \t\n", 1},
 		{"empty quote", "> Example:\n>\n", 1},
 		{"quoted heading", "> # Example\n", 1},
+		{"quoted fenced block", "> ~~~text\n> example\n> ~~~\n", 1},
+		{"quoted paragraph after fence", "> ~~~\n> code\n> ~~~\n> Example:\n", 0},
 		{"new heading", "> Example:\n## ", 1},
 		{"new list", "> Example:\n- ", 1},
 		{"new ordered list", "> Example:\n1. ", 1},

@@ -152,8 +152,10 @@ func extractA2UIProseParagraphs(content string) []string {
 		trimmed := strings.TrimSpace(markdown)
 		if strings.HasPrefix(trimmed, ">") {
 			flush()
-			body := strings.TrimPrefix(markdown, ">")
-			inQuoteParagraph = body != "" && !a2uiHeadingOrRule.MatchString(strings.TrimPrefix(body, " "))
+			body := strings.TrimPrefix(strings.TrimPrefix(markdown, ">"), " ")
+			// 引用中的围栏行（包括结束围栏）不会开启允许省略 > 的段落。
+			_, _, fence := openingMarkdownFence(body)
+			inQuoteParagraph = body != "" && !fence && !a2uiHeadingOrRule.MatchString(body)
 			continue
 		}
 		// 引用段落允许省略后续行的 >。直到空行或新的块开始，整段都不能签发工件。
