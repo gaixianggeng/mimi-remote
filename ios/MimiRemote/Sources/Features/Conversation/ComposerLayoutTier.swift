@@ -64,7 +64,7 @@ extension ConversationLayout {
     static let narrowComposerModelTitleMinimumWidth: CGFloat = 340
     /// 窄档上下文圆环需要的最小宽度；更窄时收进「选项」。
     static let narrowComposerContextRingMinimumWidth: CGFloat = 350
-    /// iPhone 集成展开栏外露纯图标权限按钮所需的最小宽度；更窄或 iPad 窄分屏（带独立语音键）收进「选项」。
+    /// iPhone 集成展开栏外露权限胶囊所需的最小宽度；更窄或 iPad 窄分屏（带独立语音键）收进「选项」。
     static let narrowPhonePermissionButtonMinimumWidth: CGFloat = 350
 
     static func composerShowsModelTitle(tier: ComposerLayoutTier, availableWidth: CGFloat?) -> Bool {
@@ -89,7 +89,7 @@ extension ConversationLayout {
         return (availableWidth ?? 0) >= narrowComposerContextRingMinimumWidth
     }
 
-    /// iPhone 集成输入栏将语音与发送合为单个主按钮，标准宽度下留出足够空间外露 44pt 权限图标。
+    /// iPhone 集成输入栏将语音与发送合为单个主按钮，标准宽度下留出足够空间外露权限胶囊。
     static func composerShowsInlineNarrowPermissionControl(
         tier: ComposerLayoutTier,
         usesIntegratedPhoneComposer: Bool,

@@ -134,6 +134,16 @@ struct ConversationTimelineSnapshot {
         self.revision = revision
     }
 
+    /// 仅在历史补页的布局等待阶段计算。合并入口共享一个 cell，不能等待不存在的文件行。
+    var renderedRowCount: Int {
+        rows.indices.reduce(into: rows.count) { count, index in
+            if case .fileChanges = rows[index],
+               ConversationTimelineItem.pairedChanges(after: index - 1, in: rows) != nil {
+                count -= 1
+            }
+        }
+    }
+
     static let empty = ConversationTimelineSnapshot(
         scope: nil,
         rows: [],

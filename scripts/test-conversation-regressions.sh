@@ -83,6 +83,7 @@ echo "==> iOS conversation regressions"
 #   同时保留完成内容、游标确认和当前回合的反馈语义（#900）。
 # - NativePromptSuggestionTests：原生建议的轮次/连接隔离、草稿保护和显式接受。
 # - ComposerAutocompleteTests：输入框 `/` 命令与 `$` 技能补全的触发、替换范围和排序。
+# - ComposerCapsuleTests：模型缩写、权限风险、实时转写操作与小屏触控区域。
 # - ComposerMetadataBudgetTests：输入框组合类型的嵌套层数与值大小，防止真机打开会话时主线程栈溢出（#852）。
 # - ComposerTouchTargetSourceTests：44pt 按钮 label 必须声明 contentShape/background 或使用系统画底样式，防止图标字形缩水命中区。
 # - ClaudeSlashCommandCatalogTests：Claude 会话 `/` 菜单命令目录的解析、请求与按键缓存。
@@ -196,6 +197,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/CodexAppServerHistoryFeedbackTests \
   -only-testing:MimiRemoteTests/NativePromptSuggestionTests \
   -only-testing:MimiRemoteTests/ComposerAutocompleteTests \
+  -only-testing:MimiRemoteTests/ComposerCapsuleTests \
   -only-testing:MimiRemoteTests/ComposerMetadataBudgetTests \
   -only-testing:MimiRemoteTests/ComposerTouchTargetSourceTests \
   -only-testing:MimiRemoteTests/WorkbenchShellMetadataBudgetTests \

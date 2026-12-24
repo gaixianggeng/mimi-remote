@@ -377,6 +377,27 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.scrollView.contentOffset.y, 1_100, "不能修正用户手势中的位置")
     }
 
+    func testMeasuredReplyCaptionDoesNotRepeatAnAlreadyAppliedTailAdjustment() throws {
+        let rig = ScrollRig()
+        XCTAssertEqual(rig.controller.mode, .followingTail)
+        // 进入窗口前，最后一行已经完成自测量并贴底。稍后视口缩短仍须纠偏。
+        XCTAssertNil(rig.scrollView.window)
+        rig.report(offset: 1_220, height: 2_020)
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.scrollView.bounds.size.height = 760
+        rig.report(offset: 1_220, height: 2_020)
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_260, accuracy: 0.5)
+
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.commands.removeAll()
+        rig.scrollView.contentInset.top = 12
+        rig.report(offset: 1_260, height: 2_020)
+        rig.drain()
+        XCTAssertTrue(rig.commands.isEmpty, "原生列表已经贴底时不再执行一次定位")
+    }
+
     func testRepeatedNativeOffsetFeedbackDoesNotCreateNewTailCommands() {
         let rig = ScrollRig()
         let marker = rig.addMarker()

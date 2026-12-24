@@ -223,7 +223,20 @@ struct CompactBottomDockBar: View {
         }
     }
 
+    @ViewBuilder
     private var meButton: some View {
+        if !appStore.hasNoConfiguredHost, appStore.connectionProfiles.count > 1 {
+            openMeButton
+                .modifier(HostSwitchMenuModifier(
+                    placement: .compactDock,
+                    manageConnections: onOpenDevicesForReconnect
+                ))
+        } else {
+            openMeButton
+        }
+    }
+
+    private var openMeButton: some View {
         Button {
             dismissSearchKeyboard()
             onOpenMe()

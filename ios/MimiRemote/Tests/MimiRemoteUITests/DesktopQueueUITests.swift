@@ -24,18 +24,24 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 15))
         XCTAssertTrue(send.isEnabled && send.isHittable)
         let status = app.staticTexts["desktopQueue.status"]
-        let model = app.staticTexts["desktopQueue.model"]
-        let permission = app.staticTexts["desktopQueue.access"]
+        let destination = app.descendants(matching: .any)["desktopQueue.computer"].firstMatch
+        XCTAssertTrue(destination.label.contains("发到"))
+        XCTAssertTrue(destination.label.contains("仅文字"))
+        let model = app.buttons["desktopQueue.model"]
+        let permission = app.buttons["desktopQueue.access"]
         XCTAssertTrue(model.waitForExistence(timeout: 4))
         XCTAssertTrue(model.label.contains("GPT-6 · Medium"))
         XCTAssertEqual(permission.label, "完全文件访问")
-        XCTAssertFalse(app.buttons["desktopQueue.model"].exists)
-        XCTAssertFalse(app.buttons["desktopQueue.access"].exists)
         XCTAssertLessThan(model.frame.maxX, permission.frame.minX)
-        XCTAssertEqual(permission.frame.midY, send.frame.midY, accuracy: 4)
+        XCTAssertLessThanOrEqual(permission.frame.maxX, send.frame.minX)
+        for control in [model, permission, send] {
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            XCTAssertEqual(control.frame.midY, send.frame.midY, accuracy: 4)
+        }
         XCTAssertFalse(app.buttons["desktopQueue.retry"].exists)
         XCTAssertFalse(app.staticTexts["暂时无法发送消息，请检查与电脑的连接后重试。"].exists)
         assertNoConflictActions()
+        assertReadOnlyDesktopSettingsPreserveDraft(model: model, permission: permission)
 
         send.tap()
         let rejected = NSPredicate(format: "label CONTAINS %@", "未发送")
@@ -44,6 +50,23 @@ final class DesktopQueueUITests: XCTestCase {
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         XCTAssertEqual(input.value as? String, "Review the changes")
         XCTAssertTrue(send.isEnabled)
+    }
+
+    private func assertReadOnlyDesktopSettingsPreserveDraft(model: XCUIElement, permission: XCUIElement) {
+        for control in [model, permission] {
+            control.tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 4))
+            let details = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined()
+            XCTAssertTrue(details.contains("GPT-6 · Medium"))
+            XCTAssertTrue(details.contains("完全文件访问"))
+            XCTAssertTrue(details.contains("沿用电脑当前设置"))
+            XCTAssertEqual(alert.buttons.count, 1)
+            alert.buttons["完成"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 4))
+        }
+        let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
+        XCTAssertEqual(input.value as? String, "Review the changes")
     }
 
     func testForkShowsReasonAndSuggestedTitleAndCancelPreservesDraft() throws {
@@ -229,16 +252,24 @@ final class DesktopQueueUITests: XCTestCase {
 
     func testLandscapeKeyboardReturnsToBottomWithDraft() throws {
         app.launch()
-        XCUIDevice.shared.orientation = .landscapeLeft
-        expectation(for: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, evaluatedWith: nil)
-        waitForExpectations(timeout: 10)
         let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
         let send = app.buttons["desktopQueue.send"]
         let collapse = app.buttons["desktopQueue.collapse"]
         let expand = app.buttons["desktopQueue.expand"]
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(collapse.waitForExistence(timeout: 15))
+        // 等待应用窗口就绪再旋转。系统忽略首次请求时，从另一方向进入横屏。
+        for orientation in [UIDeviceOrientation.landscapeLeft, .landscapeRight] {
+            XCUIDevice.shared.orientation = orientation
+            let rotated = NSPredicate { _, _ in
+                let frame = self.app.frame
+                return frame.width > frame.height && send.isHittable && collapse.isHittable
+            }
+            let ready = XCTNSPredicateExpectation(predicate: rotated, object: app)
+            if XCTWaiter.wait(for: [ready], timeout: 5) == .completed { break }
+        }
         XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(send.isHittable && collapse.isHittable)
         let bottom = send.frame.maxY
         XCTAssertLessThan(app.frame.maxY - bottom, 72)
         input.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
