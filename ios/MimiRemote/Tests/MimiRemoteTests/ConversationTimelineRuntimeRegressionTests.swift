@@ -93,6 +93,10 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         var visited: Set<ObjectIdentifier> = []
         func search(_ object: NSObject) -> NSObject? {
             guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            // UICollectionView 可能把已删除的行留在复用池。仅跳过视觉和辅助功能均已隐藏的单元格。
+            if let cell = object as? UICollectionViewCell, cell.isHidden && cell.accessibilityElementsHidden {
+                return nil
+            }
             if object.accessibilityLabel == label { return object }
             for case let child as NSObject in object.accessibilityElements ?? [] {
                 if let match = search(child) { return match }
