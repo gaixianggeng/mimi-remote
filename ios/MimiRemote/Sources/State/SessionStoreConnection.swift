@@ -920,7 +920,10 @@ extension SessionStore {
             // 首屏刚完成后，底层事件订阅若短暂结束，会在约 1 秒内进入 reconnect。
             // thread/read 更新 metadata signature 后普通 loadHistory 会绕过短缓存，造成同一
             // 10-turn 大页立刻再传一次。缓存窗内依赖 replay/resume；真正较长断线仍补拉历史。
-            if !hadRecentAppliedFullAtPreflightStart || !hasLoadedFullHistorySnapshot(sessionID: sessionID) {
+            // 若 thread/read 期间旧连接才送达 A2UI 失效并清空已加载签名，仍须补拉历史重签卡片。
+            if !hadRecentAppliedFullAtPreflightStart
+                || historyLoadedSignatureBySessionID[sessionID] == nil
+                || !hasLoadedFullHistorySnapshot(sessionID: sessionID) {
                 await loadHistory(for: refreshed)
             }
             return refreshed
