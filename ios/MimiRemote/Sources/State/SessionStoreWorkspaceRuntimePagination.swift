@@ -95,6 +95,13 @@ enum SessionLibraryDirectorySettlement: Equatable {
 }
 
 enum DeferredSessionLibraryCommit {
+    case selectedProjectPoll(
+        workspace: AgentWorkspace,
+        result: SessionListFirstPageResult,
+        hostScope: HostScope,
+        generation: Int,
+        token: Int
+    )
     case directoryBatch(
         entries: [SessionLibraryDirectoryBatchEntry],
         hostScope: HostScope,
@@ -1021,14 +1028,32 @@ extension SessionStore {
         }
     }
 
-    private var isSessionLibraryScrolling: Bool {
-        isWorkspaceHorizontalScrollActive || !scrollingConversationOwners.isEmpty
+    func setSessionListScrollActive(_ active: Bool, owner: UUID) {
+        if active {
+            scrollingSessionListOwners.insert(owner)
+        } else if scrollingSessionListOwners.remove(owner) != nil {
+            flushDeferredSessionLibraryCommitsIfIdle()
+        }
+    }
+
+    private var isVerticalScrollActive: Bool {
+        !scrollingConversationOwners.isEmpty || !scrollingSessionListOwners.isEmpty
+    }
+
+    /// 横向翻页和详情滚动保留原有策略。仅列表纵滑时，首个可用页和主动刷新可越过等待，
+    /// 但须先按接收顺序消化旧结果，避免停稳后旧批次覆盖新内容。
+    private func shouldDeferLibraryCommit(allowDuringListScroll: Bool) -> Bool {
+        if isWorkspaceHorizontalScrollActive || !scrollingConversationOwners.isEmpty { return true }
+        guard !scrollingSessionListOwners.isEmpty else { return false }
+        guard allowDuringListScroll else { return true }
+        flushDeferredSessionLibraryCommits()
+        return false
     }
 
     /// 工作区停稳时，不能让仍在滚动的会话继续拖延原本已能处理的撤权。
     func flushDeferredSessionLibraryCommitsIfIdle() {
         guard !isWorkspaceHorizontalScrollActive else { return }
-        if !scrollingConversationOwners.isEmpty {
+        if isVerticalScrollActive {
             guard deferredSessionLibraryCommits.contains(where: { commit in
                 guard case let .controlledGlobal(_, _, revoked, settled, _, _) = commit else { return false }
                 return removesGlobalAccess(revoked: revoked, settled: settled)
@@ -1044,7 +1069,7 @@ extension SessionStore {
 
     func settlePreviousDiscoveryBeforeRefresh() {
         // 极长的连续滚动可能跨过下一轮刷新。先结算上一轮，再取本轮撤权基线。
-        guard !isWorkspaceHorizontalScrollActive, !scrollingConversationOwners.isEmpty,
+        guard !isWorkspaceHorizontalScrollActive, isVerticalScrollActive,
               deferredSessionLibraryCommits.contains(where: {
                   if case .controlledGlobal = $0 { return true }
                   return false
@@ -1060,6 +1085,19 @@ extension SessionStore {
         deferredSessionLibraryCommits.removeAll()
         for commit in pending {
             switch commit {
+            case let .selectedProjectPoll(workspace, result, scope, generation, token):
+                guard appStore.activeHostScope == scope, appStore.connectionGeneration == generation,
+                      selectedProjectID == workspace.id,
+                      isCurrentSessionPageRequest(projectID: workspace.id, token: token),
+                      sessionListRecovery?.projectID != workspace.id else { continue }
+                applyWorkspaceSessionFirstPage(
+                    workspace: workspace,
+                    page: result.page,
+                    runtimeProvider: result.runtimeProvider,
+                    consistency: .fastIndexed,
+                    requestedCursor: result.requestedCursor,
+                    requestLineage: result.requestLineage
+                )
             case let .directoryBatch(
                 entries,
                 hostScope,
@@ -1122,7 +1160,7 @@ extension SessionStore {
               appStore.connectionGeneration == generation else {
             return
         }
-        if isSessionLibraryScrolling {
+        if shouldDeferLibraryCommit(allowDuringListScroll: consistency == .authoritative || settlement == .firstUsablePage) {
             var queuedEntries = entries
             // 停稳前旧页仍可能失效。把已到的候选页按顺序放入同一批，停稳时逐页校验并一次发布。
             if settlement == .firstUsablePage,
@@ -1306,17 +1344,18 @@ extension SessionStore {
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
         hostScope: HostScope,
-        generation: Int
+        generation: Int,
+        authoritative: Bool = false
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
             return
         }
-        // 详情滚动只推迟后台列表刷新。撤权仍按原时序处理，先消费旧批次以免其事后回填。
+        // 纵向滚动只推迟后台列表刷新。撤权仍按原时序处理，先消费旧批次以免其事后回填。
         if !isWorkspaceHorizontalScrollActive,
            removesGlobalAccess(revoked: revokedSessionIDs, settled: settledControlledGlobalIDs) {
             flushDeferredSessionLibraryCommits()
-        } else if isSessionLibraryScrolling {
+        } else if shouldDeferLibraryCommit(allowDuringListScroll: authoritative || sessions.isEmpty) {
             let commit = DeferredSessionLibraryCommit.controlledGlobal(
                 discovered: discovered,
                 ids: ids,
