@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -376,6 +377,29 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
             membership: .empty,
             observations: [observation("session", .completion)]
         )))
+    }
+
+    func testScrollPhasesOnlyPublishWhenMembershipChanges() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = membership(active: ["row"], history: [])
+        _ = coordinator.observe(input(membership: initial))
+        var changes = 0
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        coordinator.setScrollPhase(.tracking, latestMembership: initial)
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        coordinator.setScrollPhase(.decelerating, latestMembership: initial)
+        coordinator.setScrollPhase(.idle, latestMembership: initial)
+        XCTAssertEqual(changes, 0)
+
+        let updated = membership(active: [], history: ["row"])
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        _ = coordinator.observe(input(membership: updated))
+        XCTAssertEqual(changes, 0)
+        coordinator.setScrollPhase(.idle, latestMembership: updated)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(coordinator.membership, updated)
     }
 
     func testScrollingFreezesAttentionMembershipAndAppliesPendingOnIdle() {

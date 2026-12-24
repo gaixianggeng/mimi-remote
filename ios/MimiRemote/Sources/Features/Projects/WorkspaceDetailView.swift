@@ -9,6 +9,7 @@ extension EnvironmentValues {
     /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
     @Entry var compactWorkspaceWidth: CGFloat? = nil
     @Entry var workspaceSessionRowsCovered = false
+    @Entry var workspaceSessionPageSelected = true
 
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
@@ -344,6 +345,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workspaceSessionRowsCovered) private var workspaceSessionRowsCovered
+    @Environment(\.workspaceSessionPageSelected) private var workspaceSessionPageSelected
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
     @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -436,6 +438,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(SessionListScrollModifier(
+            store: sessionStore,
+            isCompact: isCompactSingleCanvasEmbedded,
+            isVisible: workspaceSessionPageSelected && !workspaceSessionRowsCovered
+        ))
         .onGeometryChange(for: Bool?.self) { proxy in
             WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
         } action: { newPrefersTable in

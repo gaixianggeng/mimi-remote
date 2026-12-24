@@ -1424,7 +1424,8 @@ extension SessionStore {
                         revokedSessionIDs: [],
                         settledControlledGlobalIDs: nil,
                         hostScope: hostScope,
-                        generation: generation
+                        generation: generation,
+                        authoritative: authoritative
                     )
                 }
                 round += 1
@@ -1464,7 +1465,8 @@ extension SessionStore {
                 revokedSessionIDs: revokedSessionIDs,
                 settledControlledGlobalIDs: settledIDs,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                authoritative: authoritative
             )
         }
 
@@ -1676,8 +1678,8 @@ extension SessionStore {
                   appStore.isConfigured else {
                 continue
             }
-            if selectedProjectID != nil {
-                await refreshSelectedProjectSessions(showLoading: false)
+            if let selectedProjectID {
+                await refreshSessions(forProjectID: selectedProjectID, showLoading: false, isBackgroundPoll: true)
             }
             // 「会话」页允许没有当前工作区。另一端创建的 Harness 会话只能从全局目录
             // 被发现，因此全局兜底不能被 selectedProjectID 这项页面局部状态挡住。

@@ -65,6 +65,100 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         store.setConversationScrollActive(false, owner: first)
     }
 
+    func testVerticalSessionListsHoldBackgroundBatchesUntilLastScrollEnds() {
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        let workspace = AgentWorkspace(project: makeProject(id: "list"))
+        store.recentWorkspaces = [workspace]
+        let first = UUID()
+        let second = UUID()
+        func directory(_ id: String, _ settlement: SessionLibraryDirectorySettlement, manual: Bool = false) {
+            let row = makeBudgetSession(id, projectID: workspace.id, source: "codex")
+            let entry = SessionLibraryDirectoryBatchEntry(
+                workspace: workspace, runtimeProvider: "codex",
+                page: SessionsPage(sessions: [row]), requestedCursor: nil, requestLineage: nil
+            )
+            store.commitOrDeferSessionLibraryDirectoryBatch(
+                [entry], hostScope: app.activeHostScope, generation: app.connectionGeneration,
+                consistency: manual ? .authoritative : .fastIndexed,
+                restartsFromFirst: manual, settlement: settlement
+            )
+        }
+        store.setSessionListScrollActive(true, owner: first)
+        directory("visible", .firstUsablePage)
+        XCTAssertNotNil(store.sessionsByID["visible"])
+        store.setSessionListScrollActive(true, owner: second)
+        directory("background", .completedDirectoryPhase)
+        let found = makeBudgetSession("found", projectID: workspace.id, source: "codex")
+        store.commitOrDeferControlledGlobalSessions(
+            [SessionsPage(sessions: [found])], ids: [found.id], revokedSessionIDs: [],
+            settledControlledGlobalIDs: [found.id], hostScope: app.activeHostScope, generation: app.connectionGeneration
+        )
+        store.setSessionListScrollActive(false, owner: first)
+        store.setSessionListScrollActive(false, owner: first)
+        XCTAssertEqual(store.sessions.map(\.id), ["visible"])
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 2)
+        store.setSessionListScrollActive(false, owner: second)
+        XCTAssertEqual(Set(store.sessions.map(\.id)), ["visible", "background", "found"])
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+
+        store.setSessionListScrollActive(true, owner: first)
+        directory("manual", .completedDirectoryPhase, manual: true)
+        XCTAssertNotNil(store.sessionsByID["manual"])
+        directory("pending", .completedDirectoryPhase)
+        store.commitOrDeferControlledGlobalSessions(
+            [], ids: [], revokedSessionIDs: [found.id], settledControlledGlobalIDs: [],
+            hostScope: app.activeHostScope, generation: app.connectionGeneration
+        )
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        XCTAssertNil(store.sessionsByID[found.id])
+        store.setSessionListScrollActive(false, owner: first)
+        XCTAssertNil(store.sessionsByID[found.id])
+    }
+
+    func testVerticalScrollDefersOnlyPollAndRejectsItsResultAfterNewPageRequest() async {
+        let workspace = AgentWorkspace(project: makeProject(id: "poll"))
+        let existing = makeBudgetSession("existing", projectID: workspace.id, source: "codex")
+        let newRow = makeBudgetSession("new", projectID: workspace.id, source: "codex")
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [],
+            workspacePages: [workspace.id: SessionsPage(sessions: [newRow])]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+        store.setSelectedProjectID(workspace.id)
+        store.sessions = [existing]
+        let owner = UUID()
+        store.setSessionListScrollActive(true, owner: owner)
+        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, isBackgroundPoll: true)
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+        XCTAssertNil(store.sessionPageLoadingTokenByProjectID[workspace.id])
+        XCTAssertNil(store.sessionsByID[newRow.id])
+        let next = store.beginSessionPageRequest(projectID: workspace.id)
+        store.finishSessionPageRequest(projectID: workspace.id, token: next)
+        store.setSessionListScrollActive(false, owner: owner)
+        XCTAssertNil(store.sessionsByID[newRow.id], "停稳不能让旧轮询覆盖新请求")
+
+        store.setSessionListScrollActive(true, owner: owner)
+        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, isBackgroundPoll: true)
+        XCTAssertNil(store.sessionsByID[newRow.id])
+        store.setSessionListScrollActive(false, owner: owner)
+        XCTAssertNotNil(store.sessionsByID[newRow.id])
+        store.sessions = [existing]
+        store.setSessionListScrollActive(true, owner: owner)
+        await store.refreshSelectedProjectSessions(showLoading: false)
+        XCTAssertNotNil(store.sessionsByID[newRow.id], "下拉刷新的项目阶段不受后台轮询策略影响")
+
+        store.setErrorMessage("暂时离线", origin: .connectionProbe)
+        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, isBackgroundPoll: true)
+        XCTAssertNil(store.errorMessage, "连接恢复的成功结果需要立即清除旧错误")
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        store.setSessionListScrollActive(false, owner: owner)
+    }
+
     func testRepeatedSingleSessionMutationsOnlyCommitRealChanges() {
         let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
         let rows = (0..<100).map {
@@ -334,6 +428,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         store.recentWorkspaces = [workspace]
 
         store.setConversationScrollActive(true, owner: UUID())
+        store.setSessionListScrollActive(true, owner: UUID())
         store.setWorkspaceHorizontalScrollActive(true)
         await store.refreshSessionLibraryIndex()
         XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty)
@@ -347,6 +442,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
 
         XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
         XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        XCTAssertTrue(store.scrollingSessionListOwners.isEmpty)
         XCTAssertTrue(store.sessions.isEmpty, "切 Host 后旧延迟批次不得落地污染新 Host")
     }
 

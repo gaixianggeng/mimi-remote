@@ -26,7 +26,8 @@ extension SessionStore {
         activatesProject: Bool = true,
         foregroundLease: SessionSelectionLease? = nil,
         recoveryRuntime: String? = nil,
-        remainingListRecoveryRetries: Int = 0
+        remainingListRecoveryRetries: Int = 0,
+        isBackgroundPoll: Bool = false
     ) async {
         let canReportForeground: () -> Bool = {
             foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
@@ -62,6 +63,7 @@ extension SessionStore {
         }
         var requestToken: Int?
         let hostRequestStartedAt = sessionListNow()
+        let generation = appStore.connectionGeneration
         let hostScope = appStore.activeHostScope
         var runtime = recoveryRuntime
         do {
@@ -93,6 +95,16 @@ extension SessionStore {
             // refreshSessions 是可见页面的周期 Host API；成功即续期在线证据，
             // 即使会话 payload 未变化，也允许 Widget 在 TTL 中点做有界 heartbeat。
             recordCarStatusHostObservation(at: sessionListNow())
+            // 仅定时轮询可缓交。不要持有加载状态等手势结束，也不能让它覆盖后来的刷新或翻页。
+            if isBackgroundPoll, consistency == .fastIndexed, !scrollingSessionListOwners.isEmpty,
+               errorMessageOrigin != .connectionProbe, sessionListRecovery?.projectID != projectID, let requestToken,
+               sortedSessionsByProjectID[projectID]?.isEmpty == false {
+                deferredSessionLibraryCommits.append(.selectedProjectPoll(
+                    workspace: workspace, result: result, hostScope: hostScope,
+                    generation: generation, token: requestToken
+                ))
+                return
+            }
             // 只替换当前项目的会话，避免一次项目点击误删其他项目已经加载好的列表。
             guard applyWorkspaceSessionFirstPage(
                 workspace: workspace,
