@@ -172,10 +172,14 @@ final class WorkspaceTests: XCTestCase {
         }
         var iterator = opened.stream.makeAsyncIterator()
         _ = await iterator.next()
+        let originalRevision = presence.snapshotRevision
         await presence.refresh(ready: false) { throw URLError(.notConnectedToInternet) }
+        let acceptedRevision = presence.snapshotRevision
+        XCTAssertNotEqual(originalRevision, acceptedRevision)
         stream.continuation.yield(ClientSnapshot(clients: [], unidentifiedConnections: 0))
         await task.value
         XCTAssertEqual(presence.state, .offline)
+        XCTAssertEqual(presence.snapshotRevision, acceptedRevision)
     }
 
     func testSessionScopeCombinesSelectionsWithinHostAvailability() {

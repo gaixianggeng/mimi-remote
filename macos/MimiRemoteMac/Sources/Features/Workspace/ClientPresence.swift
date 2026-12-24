@@ -110,6 +110,8 @@ final class ClientPresence {
 
     private(set) var state = State.loading
     private(set) var sessionScopes: [ClientSessionScope] = []
+    // 主窗口轮询与菜单共用快照。仅已采纳的结果能让等候中的菜单继续读取会话。
+    private(set) var snapshotRevision = 0
     private var generation = 0
     private var demo: ClientSnapshot?
 
@@ -121,6 +123,9 @@ final class ClientPresence {
     func refresh(ready: Bool, fetch: @Sendable () async throws -> ClientSnapshot) async {
         generation &+= 1
         let current = generation
+        defer {
+            if current == generation && !Task.isCancelled { snapshotRevision &+= 1 }
+        }
         guard ready else {
             sessionScopes = []
             state = .offline
