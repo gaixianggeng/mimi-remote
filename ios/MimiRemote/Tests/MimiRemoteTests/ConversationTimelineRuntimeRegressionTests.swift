@@ -93,10 +93,6 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         var visited: Set<ObjectIdentifier> = []
         func search(_ object: NSObject) -> NSObject? {
             guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
-            // UICollectionView 可能把已删除的行留在复用池。仅跳过视觉和辅助功能均已隐藏的单元格。
-            if let cell = object as? UICollectionViewCell, cell.isHidden && cell.accessibilityElementsHidden {
-                return nil
-            }
             if object.accessibilityLabel == label { return object }
             for case let child as NSObject in object.accessibilityElements ?? [] {
                 if let match = search(child) { return match }
@@ -258,16 +254,25 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         fixture.client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
             messages: [fixture.message(index: 71, lineCount: 3)], itemIDs: [id + "-item-71"], continuation: nil
         ))
+        // 和插入时一样读取当前显示的行。删除后窗口仍可能持有复用池里的旧按钮。
+        func visibleRetryButton() -> NSObject? {
+            for row in list.visibleCells {
+                if let match = runtimeErrorCardElement(label, in: row.contentView) { return match }
+            }
+            return nil
+        }
         let deadline = ContinuousClock.now + .seconds(3)
         repeat {
             try await Task.sleep(for: .milliseconds(25))
-            root.layoutIfNeeded()
-            if fixture.sessionStore.historyItemEnrichmentBySessionID[id] == nil, retryIndex() == nil { break }
+            window.layoutIfNeeded()
+            if fixture.sessionStore.historyItemEnrichmentBySessionID[id] == nil,
+               retryIndex() == nil, visibleRetryButton() == nil { break }
         } while ContinuousClock.now < deadline
         XCTAssertNil(retryIndex())
         XCTAssertNil(fixture.sessionStore.historyItemEnrichmentBySessionID[id])
         XCTAssertNil(fixture.sessionStore.historyItemFailures[id])
-        XCTAssertNil(runtimeErrorCardElement(label, in: window))
+        XCTAssertFalse(list.visibleCells.isEmpty)
+        XCTAssertNil(visibleRetryButton())
         XCTAssertEqual(fixture.conversationStore.messages(for: id).count, 72)
         capture("Restored details")
     }
