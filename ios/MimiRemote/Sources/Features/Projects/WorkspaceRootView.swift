@@ -664,7 +664,8 @@ struct WorkspaceRootView: View {
         WorkspaceWaitingPageView(tokens: tokens, header: { workspaceStrip(tokens: tokens) }) {
             LoadingStateView(
                 title: L10n.text("ui.loading_workspace"),
-                message: L10n.text("ui.reading_the_workspace_list_from_this_mac")
+                message: L10n.text("ui.reading_the_workspace_list_from_this_mac"),
+                indicator: .connection
             )
         }
         .accessibilityIdentifier("workspace.loadingState")
