@@ -43,6 +43,7 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertFalse(app.buttons["desktopQueue.retry"].exists)
         XCTAssertFalse(app.staticTexts["暂时无法发送消息，请检查与电脑的连接后重试。"].exists)
         assertNoConflictActions()
+        assertReadOnlyDesktopSettingsPreserveDraft(model: model, permission: permission)
 
         send.tap()
         let rejected = NSPredicate(format: "label CONTAINS %@", "未发送")
@@ -53,11 +54,7 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
     }
 
-    func testDesktopSettingsShowReadOnlyDetailsAndPreserveDraft() {
-        app.launch()
-        let model = app.buttons["desktopQueue.model"]
-        let permission = app.buttons["desktopQueue.access"]
-        XCTAssertTrue(model.waitForExistence(timeout: 15))
+    private func assertReadOnlyDesktopSettingsPreserveDraft(model: XCUIElement, permission: XCUIElement) {
         for control in [model, permission] {
             control.tap()
             let alert = app.alerts.firstMatch
