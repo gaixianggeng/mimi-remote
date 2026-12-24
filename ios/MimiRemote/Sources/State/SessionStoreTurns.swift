@@ -918,6 +918,14 @@ extension SessionStore {
         }
 #endif
 
+        let releasedConflictLease = beginWriterConflictReconnectIfReleased(for: session)
+        var startedReleasedConflictReconnect = false
+        defer {
+            if let releasedConflictLease, !startedReleasedConflictReconnect,
+               writerConflictRetryLease == releasedConflictLease {
+                writerConflictRetryLease = nil
+            }
+        }
         if isNotificationOpen {
             // 推送与实时事件走不同链路。通知到达时本地签名可能还停在上一轮，
             // 必须为通知目标重新取首屏，不能依赖挂起前所选会话的前台恢复。
@@ -939,6 +947,7 @@ extension SessionStore {
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
             } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: refreshed) {
+                startedReleasedConflictReconnect = true
                 connectWebSocket(
                     refreshed,
                     replayBufferedEvents: !didRefreshHistory,
@@ -1034,6 +1043,7 @@ extension SessionStore {
                 || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()
             } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latestSession) {
+                startedReleasedConflictReconnect = true
                 connectWebSocket(latestSession, replayBufferedEvents: !didRefreshHistory, allowNonRunning: true)
             }
         }

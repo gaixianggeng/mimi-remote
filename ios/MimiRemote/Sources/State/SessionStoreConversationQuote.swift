@@ -60,7 +60,7 @@ extension SessionStore {
               !isProtocolReadOnlySession(session) else { return nil }
         if let lease = selectedWriterConflictLease {
             guard lease == desktopQueueLease, let state = desktopQueues[lease],
-                  state.available, state.delivery != .unsupported, state.pendingID == nil,
+                  state.available, !state.cannotEnqueue, !state.isSending,
                   !isNetworkUnavailable else { return nil }
             return .desktop(lease)
         }
