@@ -206,9 +206,11 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 
 actor CodexAppServerSessionRuntime {
     let htmlReader: CodexHTMLReader
+    let a2uiReader: A2UIArtifactReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
+    var allowsA2UIArtifact: Bool
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -275,6 +277,11 @@ actor CodexAppServerSessionRuntime {
     var receiptObserver: (@Sendable (SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
+    var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
+    var a2uiClock: @Sendable () -> Date = Date.init
+    var pendingA2UICapabilityRecycle = false
+    var beforeConnectCapabilitySync: (@Sendable () async -> Void)?
+    var unexpectedDisconnectObserver: (@Sendable () -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -359,8 +366,10 @@ actor CodexAppServerSessionRuntime {
         endpoint: String,
         token: String,
         runtimeProvider: String = "codex",
+        allowsA2UIArtifact: Bool = false,
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
         htmlReader: CodexHTMLReader = CodexHTMLReader(),
+        a2uiReader: A2UIArtifactReader = A2UIArtifactReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -376,8 +385,10 @@ actor CodexAppServerSessionRuntime {
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
+        self.allowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
         self.htmlReader = htmlReader
+        self.a2uiReader = a2uiReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds
@@ -3873,7 +3884,9 @@ actor CodexAppServerSessionRuntime {
         }
         // 主动淘汰不可用连接时也要结束上层订阅；否则被取消的 notification pump 不会再走
         // 异常结束 handler，SessionStore 仍可能把这条已失效连接看成 connected。
+        pendingA2UICapabilityRecycle = false
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
         await stale.disconnect()
     }
 

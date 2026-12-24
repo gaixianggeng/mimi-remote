@@ -922,6 +922,62 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         XCTAssertTrue(restoredWorkspace, "清空搜索词后应立即无损恢复原项目页会话列表")
     }
 
+    @MainActor
+    func testCompactAllBuildsOnlyVisibleRowsWhenEnteringLargeDateGroup() async throws {
+        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
+        var clockReads = 0
+        let (app, store, _) = makePairedStores(projectCount: 1, openedWorkspaces: true) {
+            clockReads += 1
+            return now
+        }
+        app.connectionStatus = .connected("Connected")
+        store.lastSessionLibraryIndexRefreshAt = now
+        store.settleInitialSessionLibrary(profileID: app.activeHostScope.profileID)
+        let projectID = try XCTUnwrap(store.recentWorkspaces.first?.id)
+        let historyCount = 240
+        store.sessions = (0..<(historyCount + 6)).map { index in
+            let date = now.addingTimeInterval(-Double(index * 60) - (index < 6 ? 0 : 86400))
+            return makeSession(
+                id: "sample-\(index)", projectID: projectID, title: "整理**项目**计划 \(index + 1)",
+                status: "history", source: "codex", resumeID: "sample-\(index)", updatedAt: date
+            )
+        }
+        let theme = ThemeStore(defaults: UserDefaults(suiteName: "CompactAllRows.\(UUID().uuidString)")!)
+        let root = SessionListView(isPhone: true, usesCompactNavigation: true)
+            .environment(\.compactSingleCanvasEmbedded, true)
+            .environmentObject(app)
+            .environmentObject(store)
+            .environmentObject(theme)
+        // 会话行取时间时才读取注入的时钟。容忍预取及多轮布局，不依赖精确的预取行数。
+        clockReads = 0
+        let phone = makePhoneWindow(rootView: root)
+        defer { phone.tearDown() }
+        let ready = await waitUntil(timeout: .seconds(4)) {
+            phone.layout()
+            return conversationTimelineScrollView(in: phone.host.view) != nil && clockReads > 6
+        }
+        XCTAssertTrue(ready)
+        let scroll = try XCTUnwrap(conversationTimelineScrollView(in: phone.host.view))
+        XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height * 5)
+        XCTAssertLessThan(clockReads, historyCount, "首屏露出昨天的前几行时不应构建整组")
+        let image = UIGraphicsImageRenderer(bounds: phone.host.view.bounds).image { _ in
+            phone.host.view.drawHierarchy(in: phone.host.view.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "compact-all-date-groups"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let beforeScroll = clockReads
+        scroll.setContentOffset(CGPoint(x: 0, y: scroll.bounds.height * 2), animated: false)
+        let loadedMore = await waitUntil(timeout: .seconds(3)) {
+            phone.layout()
+            return clockReads > beforeScroll
+        }
+        XCTAssertTrue(loadedMore, "滑出首屏时必须继续按需生成后续行")
+        XCTAssertLessThan(clockReads - beforeScroll, historyCount)
+    }
+
     // MARK: - Helpers
 
     @MainActor
@@ -929,7 +985,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
         projectCount: Int,
         openedWorkspaces: Bool,
         includeCrossProjectSession: Bool = false,
-        firstProjectStatus: SessionStatus = .completed
+        firstProjectStatus: SessionStatus = .completed,
+        sessionListNow: @escaping () -> Date = Date.init
     ) -> (AppStore, SessionStore, MockSessionStoreClient) {
         let suite = "CompactWorkspaceCanvasTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1012,7 +1069,8 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
             conversationStore: ConversationStore(),
             logStore: LogStore(),
             recentWorkspaceStore: recentStore,
-            clientFactory: { client }
+            clientFactory: { client },
+            sessionListNow: sessionListNow
         )
         sessionStore.reloadRecentWorkspaces()
         sessionStore.projects = projects

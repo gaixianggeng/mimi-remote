@@ -55,6 +55,7 @@ final class AppStore: ObservableObject {
     private let gatewayTransportFactory: (() -> CodexAppServerTransport)?
     private let hostSwitchPreparationTimeout: TimeInterval
     private let usesDefaultRouteProbe: Bool
+    let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
     private var runningPreflight: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
@@ -68,10 +69,18 @@ final class AppStore: ObservableObject {
     let memberIndex = MemberAttentionIndex()
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
-            if oldValue !== activeRuntimeBundle { memberIndex.clear() }
+            if oldValue !== activeRuntimeBundle {
+                memberIndex.clear()
+                needsCapabilityRefreshAfterDisconnect = false
+                inFlightCapabilityRefreshTask?.cancel()
+                inFlightCapabilityRefreshTask = nil
+                if oldValue != nil { a2uiArtifactObserver?(.clearedAll) }
+            }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
                 installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
+                installA2UIArtifactObserver(on: activeRuntimeBundle)
+                installCapabilityLifecycleHooks(on: activeRuntimeBundle)
             }
         }
     }
@@ -92,10 +101,20 @@ final class AppStore: ObservableObject {
             }
         }
     }
+    var a2uiArtifactObserver: ((A2UIArtifactEvent) -> Void)? {
+        didSet {
+            if let activeRuntimeBundle { installA2UIArtifactObserver(on: activeRuntimeBundle) }
+        }
+    }
     private var credentialSuspensionTask: Task<Void, Never>?
     private(set) var credentialLifecycleGeneration: UInt64 = 0
     // 仅由 AppStoreCapabilities extension 使用，用 generation 拒绝迟到的协商响应。
     var capabilityNegotiationGeneration: UInt64 = 0
+    var needsCapabilityRefreshAfterDisconnect = false
+    var inFlightCapabilityRefreshTask: Task<Void, Never>?
+    var versionProbeForCapabilities: ConnectionRouteVersionProbe? { routeVersionProbe }
+    var capabilityRefreshURLSession: URLSession { agentAPISession }
+    var shouldProbeCapabilitiesInBackground: Bool { usesDefaultRouteProbe || hasExplicitRouteVersionProbe }
 #if DEBUG
     @Published private var debugWorkbenchBypassEnabled = false
     let debugLaunchConfiguration = DebugLaunchConfiguration.current()
@@ -143,6 +162,7 @@ final class AppStore: ObservableObject {
             )
         }
         usesDefaultRouteProbe = routeProbe == nil
+        hasExplicitRouteVersionProbe = routeVersionProbe != nil
         self.routeVersionProbe = routeProbe == nil
             ? (routeVersionProbe ?? { endpoint, token, timeout in
                 try await Self.defaultConnectionRouteVersionProbe(
@@ -520,7 +540,16 @@ final class AppStore: ObservableObject {
         return MultiRuntimeSessionWebSocketClient(bundle: bundle)
     }
 
-    func replaceCapabilityNegotiation(_ negotiation: HostCapabilityNegotiation, preserving state: ActiveHostState) { activeHostState = state.replacingCapabilityNegotiation(with: negotiation) }
+    func replaceCapabilityNegotiation(
+        _ negotiation: HostCapabilityNegotiation,
+        preserving state: ActiveHostState,
+        syncRuntimes: Bool = true
+    ) {
+        activeHostState = state.replacingCapabilityNegotiation(with: negotiation)
+        if syncRuntimes {
+            activeRuntimeBundle?.setAllowsA2UIArtifact(allowsA2UIArtifact)
+        }
+    }
 
     func prepareConnectionSettings(
         endpoint: String,
@@ -1361,6 +1390,7 @@ final class AppStore: ObservableObject {
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
                 if let negotiation {
                     replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
+                    needsCapabilityRefreshAfterDisconnect = false
                 }
                 rememberVerifiedTailcatRoute()
                 connectionTermination = nil
@@ -1705,6 +1735,7 @@ final class AppStore: ObservableObject {
             let bundle = AppServerRuntimeBundle(
                 endpoint: activeEndpoint,
                 token: token,
+                allowsA2UIArtifact: version.capabilityNegotiation.decision(for: CodexHTMLAccess.a2uiCapability) == .enabled,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
                 transportFactory: gatewayTransportFactory
@@ -1819,38 +1850,6 @@ final class AppStore: ObservableObject {
                 }
                 attempt += 1
             }
-        }
-    }
-
-    private static func isRetryableTransportError(_ error: Error) -> Bool {
-        guard let urlError = error as? URLError else {
-            return false
-        }
-        switch urlError.code {
-        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-             .networkConnectionLost, .notConnectedToInternet, .internationalRoamingOff,
-             .callIsActive, .dataNotAllowed:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isRetryableGatewayInitializationError(_ error: Error) -> Bool {
-        if isCredentialInvalidatingError(error) {
-            return false
-        }
-        if isRetryableTransportError(error) {
-            return true
-        }
-        guard let connectionError = error as? CodexAppServerConnectionError else {
-            return false
-        }
-        switch connectionError {
-        case .disconnected, .notInitialized, .timeout, .transport, .outcomeUnknown, .decoding:
-            return true
-        case .duplicateRequestID, .appServer:
-            return false
         }
     }
 
@@ -1970,6 +1969,7 @@ final class AppStore: ObservableObject {
         let bundle = AppServerRuntimeBundle(
             endpoint: endpoint,
             token: token,
+            allowsA2UIArtifact: allowsA2UIArtifact,
             harnessFactory: nativeHarnessFactory,
             routes: runtimeRoutesForActiveHost()
         )

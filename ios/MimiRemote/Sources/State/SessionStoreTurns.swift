@@ -1758,6 +1758,7 @@ extension SessionStore {
         cancelAllTurnCompletionReconciliations()
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
+        clearAllA2UIArtifacts()
         isAppInBackground = true
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
@@ -1853,6 +1854,11 @@ extension SessionStore {
             return
         }
         resumeNativeHarnessHostEvents()
+        await refreshHostCapabilitiesIfApplicable()
+        guard !Task.isCancelled, !isAppInBackground,
+              connectionTermination == nil, !appStore.requiresRePairing else {
+            return
+        }
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量

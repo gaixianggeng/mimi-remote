@@ -164,9 +164,19 @@ extension AppStore {
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
-            guard let version, let profile else { return nil }
-            try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
-            return version.capabilityNegotiation
+            if let version, let profile {
+                try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
+                return version.capabilityNegotiation
+            }
+            // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
+            if identityProbe == nil,
+               let versionProbe,
+               let bestEffortVersion = try? await versionProbe(endpoint, token, min(identityTimeout, 2)),
+               (try? bestEffortVersion.requireCompatible()) != nil,
+               scope.canVerify(self) {
+                return bestEffortVersion.capabilityNegotiation
+            }
+            return nil
         }
     }
 

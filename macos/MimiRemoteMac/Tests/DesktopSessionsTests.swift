@@ -202,6 +202,50 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertFalse(store.isShowingDetail)
     }
 
+    private actor MenuSource: DesktopSessionSource {
+        private(set) var reads = 0
+
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            reads += 1
+            if reads == 1 { throw LocalGatewayError.invalidResponse }
+            return { _, _ in DesktopSessionListing(sessions: [], hasMore: false) }
+        }
+    }
+
+    func testMenuRefreshRetriesFailureAndBypassesRecentCache() async {
+        let host = HostStore.preview(.ready)
+        let source = MenuSource()
+        let sessions = SessionsStore(source: source)
+        host.workspace.sessions = sessions
+        await sessions.loadForDisplay(host, recentOnly: true)
+        guard case .failed = sessions.phase else { return XCTFail("首次读取应失败") }
+        sessions.invalidateDisplayCache()
+        await sessions.loadForDisplay(host, recentOnly: true)
+        XCTAssertEqual(sessions.phase, .loaded)
+        await sessions.loadForDisplay(host, recentOnly: true)
+        let cachedReads = await source.reads
+        XCTAssertEqual(cachedReads, 2)
+        sessions.invalidateDisplayCache()
+        await sessions.loadForDisplay(host, recentOnly: true)
+        let refreshedReads = await source.reads
+        XCTAssertEqual(refreshedReads, 3)
+    }
+
+    func testMenuDoesNotOfferSessionsFromAnotherService() async throws {
+        let host = HostStore.preview(.ready)
+        let sessions = SessionsStore(source: FakeSource(results: [
+            .codex: .success(listing(.codex, ids: ["sample"]))
+        ]))
+        host.workspace.sessions = sessions
+        await sessions.reload(endpoint: "http://previous.local:8787", runtimes: [.codex])
+        XCTAssertEqual(sessions.sessions.count, 1)
+        XCTAssertTrue(sessions.menuRecents(for: host).isEmpty)
+
+        let endpoint = try XCTUnwrap(SessionsStore.endpoint(for: host))
+        await sessions.reload(endpoint: endpoint, runtimes: [.codex])
+        XCTAssertEqual(sessions.menuRecents(for: host).map(\.threadID), ["sample"])
+    }
+
     func testFilteredRefreshKeepsLocationButHiddenAndRemovedSessionsCannotBeOpened() async throws {
         let store = SessionsStore(source: FakeSource(results: [
             .codex: .success(listing(.codex, ids: ["shared"])),
@@ -406,9 +450,13 @@ final class SessionsStoreTests: XCTestCase {
         ]))
         await failedClaudeStore.reload(endpoint: "http://127.0.0.1:8787", runtimes: [.codex, .claude])
         XCTAssertEqual(failedClaudeStore.visibleNotices, ["暂时读不到 Claude 会话：Claude Code runtime 未启用"])
-        failedClaudeStore.filter = .codex
+        let scope = SessionScope(host: [.codex, .claude], clients: [])
+        XCTAssertTrue(failedClaudeStore.hasOverviewNotice(for: scope))
+        failedClaudeStore.choose(.codex)
+        XCTAssertFalse(failedClaudeStore.hasOverviewNotice(for: scope))
         XCTAssertEqual(failedClaudeStore.visibleNotices, [])
-        failedClaudeStore.filter = .claude
+        failedClaudeStore.choose(.claude)
+        XCTAssertTrue(failedClaudeStore.hasOverviewNotice(for: scope))
         XCTAssertEqual(failedClaudeStore.emptyState, .runtimeFailed(.claude, "Claude Code runtime 未启用"))
         XCTAssertEqual(failedClaudeStore.visibleNotices, [])
     }

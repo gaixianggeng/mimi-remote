@@ -243,6 +243,7 @@ struct LocalDraftRuntimeCheckState: Equatable {
 /// 仅观察 `AppStore` 与连接闸门相关的状态变化，让不注入 `@EnvironmentObject AppStore` 的预览/快照同样安全运行。
 struct LocalDraftHostConnectionSnapshot: Equatable {
     let allowsCodexHTMLPreview: Bool
+    let allowsA2UIArtifact: Bool
     let hasNoConfiguredHost: Bool
     let connectionStatus: ConnectionStatus
     let connectionTermination: ConnectionTerminationStatus?
@@ -253,6 +254,7 @@ struct LocalDraftHostConnectionSnapshot: Equatable {
     @MainActor
     init(appStore: AppStore) {
         allowsCodexHTMLPreview = appStore.allowsCodexHTMLPreview
+        allowsA2UIArtifact = appStore.allowsA2UIArtifact
         hasNoConfiguredHost = appStore.hasNoConfiguredHost
         connectionStatus = appStore.connectionStatus
         connectionTermination = appStore.connectionTermination

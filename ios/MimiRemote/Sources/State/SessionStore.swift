@@ -371,6 +371,13 @@ final class SessionStore: ObservableObject {
     var unobservedQuote: HostSessionLease?
     let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
+    /// 服务端通过当前授权连接下发的无密级 A2UI 描述符（仅内存，切换主机/断线即清空）。
+    @Published var a2uiDescriptorsByItem: [A2UIArtifactItemKey: [A2UIArtifactDescriptor]] = [:]
+    var a2uiDescriptorOrderByRuntime: [String: [A2UIArtifactItemKey]] = [:]
+    @Published var a2uiRevocationVersion: UInt64 = 0
+    @Published var lastRevokedA2UITurn: A2UIRevokedTurnEvent?
+    var a2uiGrantRefreshVersion: UInt64 = 0
+    let a2uiGrantRefreshes = PassthroughSubject<A2UIGrantRefreshEvent, Never>()
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {
         guard scope != .none else {
@@ -391,6 +398,7 @@ final class SessionStore: ObservableObject {
     func clearFileUploadsForConnectionChange() {
         fileUploadStore.cancelAll()
         latestFileUploadCompletion = nil
+        clearAllA2UIArtifacts()
     }
 
     // Goal / Plan 选择同样需要跨横竖屏 View 重建，但不应持久化到下次启动。
@@ -405,6 +413,7 @@ final class SessionStore: ObservableObject {
     // 这样既能跨横竖屏导致的 ComposerView 重建恢复，又不会扩大敏感数据存储范围。
     var pendingUserInputFormStateCache = PendingUserInputFormState()
     let clientFactory: () throws -> any SessionStoreAPIClient
+    let usesInjectedSessionClients: Bool
     var fileImageCopies = FileImageCopyIndex()
     let workspaceHostClientFactory: () throws -> any WorkspaceHostAPIClient
     let webSocketFactory: () -> any SessionWebSocketClient
@@ -627,6 +636,8 @@ final class SessionStore: ObservableObject {
     var isWorkspaceHorizontalScrollActive = false
     /// 每个手机详情页独立登记，旧页退出不能提前结束新页的滚动。与工作区横滑共用延迟队列。
     var scrollingConversationOwners: Set<UUID> = []
+    /// 紧凑「全部」与各项目页可能同时存活。拖动起停无需通知整棵视图树。
+    var scrollingSessionListOwners: Set<UUID> = []
     /// 滚动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
     var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
@@ -876,6 +887,7 @@ final class SessionStore: ObservableObject {
         }
         // 审批和补充信息始终允许提醒；完成/失败属于高频日常事件，首版默认关闭。
         self.runtimeCompletionNotificationsEnabled = runtimeCompletionNotificationsEnabled
+        self.usesInjectedSessionClients = clientFactory != nil || webSocketFactory != nil
         self.clientFactory = clientFactory ?? { try appStore.makeSessionStoreAPIClient() }
         if let workspaceHostClientFactory {
             self.workspaceHostClientFactory = workspaceHostClientFactory

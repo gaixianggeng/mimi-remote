@@ -226,7 +226,8 @@ enum SessionListPresentation {
 
     /// 标题是否只是一串会话标识（UUID，可能带截断省略号）。
     static func isBareIdentifier(_ title: String) -> Bool {
-        title.range(
+        guard title.first?.isHexDigit == true, title.utf8.dropFirst(8).first == UInt8(ascii: "-") else { return false }
+        return title.range(
             of: #"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{1,12}){1,4}(…|\.\.\.)?$"#,
             options: .regularExpression
         ) != nil
@@ -387,10 +388,30 @@ enum SessionListPresentation {
         selectedWorkspaceID: String,
         usesWideIPadRow: Bool
     ) -> [SessionID: String] {
-        guard !usesWideIPadRow else { return [:] }
+        sessionLibraryTitles(
+            visibleSessions: visibleSessions,
+            workspaces: workspaces,
+            selectedWorkspaceID: selectedWorkspaceID,
+            usesWideIPadRow: usesWideIPadRow
+        ).subtitles
+    }
 
-        let uniqueSessions = stableUniqueSessions(visibleSessions)
-        let groupedByTitle = Dictionary(grouping: uniqueSessions) { titleDisplayText(for: $0) }
+    /// 窄屏消歧已经读过每个标题，行进入视口时直接复用同一份结果。宽屏仍按行取值。
+    static func sessionLibraryTitles(
+        visibleSessions: [AgentSession],
+        workspaces: [AgentWorkspace],
+        selectedWorkspaceID: String,
+        usesWideIPadRow: Bool
+    ) -> (titles: [SessionID: String], subtitles: [SessionID: String]) {
+        guard !usesWideIPadRow else { return ([:], [:]) }
+
+        var titles: [SessionID: String] = [:]
+        titles.reserveCapacity(visibleSessions.count)
+        let groupedByTitle = Dictionary(grouping: stableUniqueSessions(visibleSessions)) { session in
+            let title = titleDisplayText(for: session)
+            titles[session.id] = title
+            return title
+        }
         var subtitles: [SessionID: String] = [:]
 
         for group in groupedByTitle.values where group.count >= 2 {
@@ -442,7 +463,7 @@ enum SessionListPresentation {
             }
         }
 
-        return subtitles
+        return (titles, subtitles)
     }
 
     private static func disambiguatedProjectLabels(

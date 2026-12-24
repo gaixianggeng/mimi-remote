@@ -357,6 +357,8 @@ extension CodexAppServerMessage: Decodable {
 struct CodexAppServerRequestSpec: Hashable {
     let method: String
     let params: CodexAppServerJSONValue?
+    /// 仅关联本地分块下载与匹配的 WS 清单，不进入 JSON-RPC 参数。
+    var localTurnPageID: UUID?
 
     init(method: String, params: CodexAppServerJSONValue? = .object([:])) {
         self.method = method
