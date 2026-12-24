@@ -327,6 +327,38 @@ final class ConversationHistoryContinuityTests: XCTestCase {
         XCTAssertEqual(history.store.historySeenPreviousCursorsBySessionID[id], ["11", "deep"])
     }
 
+    func testWiderPageCrossingShortReconnectWindowKeepsEarlierTurnsInPlace() async throws {
+        for refresh in [false, true] {
+            let history = HistoryFixture(appStore: makeIsolatedAppStore())
+            history.sameTime = true
+            try await history.read(11...20, next: "11")
+            try await history.read(1...10, before: "11", next: "deep")
+            let originalIDs = history.messages.map(\.id)
+            try await history.read(31...35, next: "31", recovering: true)
+            try await history.waitUntil("缩页后的补页已发出") { history.client.requestedMessageCursors.count == 4 }
+            // 10 轮覆盖上一次只读到的 5 轮，并多带回 29、30。无论它是刷新还是补页，
+            // 这两轮都应排在旧窗口之后，不能因为时间戳相同而被插到第 1 轮前。
+            let window = refresh ? 29...38 : 39...48
+            try await history.read(window, next: String(window.lowerBound), recovering: true)
+            history.client.resolveHistoryRequest(at: 3, with: HistoryMessagesPage(messages: history.rows(99)))
+            let pages = refresh ? [19...28] : [29...38, 21...30, 11...20]
+            for (offset, page) in pages.enumerated() {
+                let index = 5 + offset
+                try await history.waitUntil("跨窗口补页") { history.client.requestedMessageCursors.count > index }
+                XCTAssertEqual(history.messages.prefix(originalIDs.count).map(\.id), originalIDs)
+                history.client.resolveHistoryRequest(at: index, with: HistoryMessagesPage(
+                    messages: page.flatMap { history.rows($0) },
+                    previousCursor: String(page.lowerBound), hasMoreBefore: true
+                ))
+            }
+            let id = history.session.id
+            try await history.waitUntil("恢复到原分页位置") { history.store.historyGapBoundaries[id] == nil }
+            history.assertTimeline(1...window.upperBound)
+            XCTAssertEqual(history.store.historyPreviousCursorBySessionID[id], "deep")
+            XCTAssertEqual(history.client.requestedMessageCursors.dropFirst(5), refresh ? ["29"] : ["39", "31", "21"])
+        }
+    }
+
     func testSummaryChoiceWithOldItemFailureKeepsEarlierPagesInEconomyMode() async throws {
         let history = HistoryFixture(appStore: makeIsolatedAppStore())
         try await history.read(11...20, next: "11", detail: 18)

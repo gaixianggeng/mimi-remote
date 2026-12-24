@@ -569,7 +569,7 @@ extension SessionStore {
                 sessionID: session.id,
                 authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
                 timelineMutationKind: .prepend,
-                pageAnchors: historyGapBoundaries[sessionID]?.last?.anchors
+                pageAnchors: historyPageAnchors(page, sessionID: sessionID, firstPage: false)
             )
             conversationStore.reconcileUncertainGuidedMessages(
                 sessionID: session.id,

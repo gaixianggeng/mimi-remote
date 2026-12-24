@@ -1064,7 +1064,7 @@ extension SessionStore {
             authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
             resumesStreamingItems: isRecovery && connectedSessionID != sessionID
                 && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil,
-            pageAnchors: firstPageAnchors(page, sessionID: sessionID)
+            pageAnchors: historyPageAnchors(page, sessionID: sessionID, firstPage: true)
         )
         conversationStore.reconcileUncertainGuidedMessages(
             sessionID: sessionID,

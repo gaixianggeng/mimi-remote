@@ -21,10 +21,6 @@ struct HistoryGap {
     let original: HistoryWindowMarkers
     let checkpoint: Checkpoint?
     var newerTurns: Set<TurnID>
-
-    var anchors: ConversationTimelineReducer.PageAnchors {
-        .init(olderTurns: original.turns, newerTurns: newerTurns)
-    }
 }
 
 extension HistoryMessagesPage {
@@ -53,14 +49,23 @@ extension SessionStore {
         return .full
     }
 
-    /// 只给确认向前滑动的独立首屏设置旧窗口下界。跨上下文和没有稳定轮次的旧端不自动追页。
-    func firstPageAnchors(
-        _ page: HistoryMessagesPage, sessionID: SessionID
+    /// 补页或刷新可能比上次缩小的首屏更宽。跨过该首屏时，新增的前缀仍在
+    /// 更早的窗口之后，必须沿未补完的缺口找到最近的、不与本页重叠的下界。
+    func historyPageAnchors(
+        _ page: HistoryMessagesPage, sessionID: SessionID, firstPage: Bool
     ) -> ConversationTimelineReducer.PageAnchors? {
-        guard !page.resetsPaginationContext, page.loadMode == .full, page.hasMoreBefore,
-              let previous = historyFirstPageMarkers[sessionID], !previous.turns.isEmpty,
-              !page.coveredTurns.isEmpty, previous.isDisjoint(with: page.historyMarkers) else { return nil }
-        return .init(olderTurns: previous.turns, newerTurns: [])
+        guard !page.resetsPaginationContext, page.loadMode == .full else { return nil }
+        let markers = page.historyMarkers
+        if firstPage {
+            guard page.hasMoreBefore, !markers.turns.isEmpty,
+                  let previous = historyFirstPageMarkers[sessionID], !previous.turns.isEmpty else { return nil }
+            if previous.isDisjoint(with: markers) {
+                return .init(olderTurns: previous.turns, newerTurns: [])
+            }
+        }
+        guard let gaps = historyGapBoundaries[sessionID], let current = gaps.last else { return nil }
+        let lower = gaps.last { $0.original.isDisjoint(with: markers) }
+        return .init(olderTurns: lower?.original.turns ?? [], newerTurns: firstPage ? [] : current.newerTurns)
     }
 
     func advanceHistoryGap(sessionID: SessionID, page: HistoryMessagesPage, firstPage: Bool) {
@@ -80,8 +85,8 @@ extension SessionStore {
                 return
             }
             historyGapBoundaries[sessionID]?.removeLast()
-        } else if !firstPage, !page.messages.isEmpty {
-            // 窗口内刷新保留补页位置，不能把锚点退回到最新首屏。
+        } else if !page.messages.isEmpty, !firstPage || !historySessionsWithAdditionalPages.contains(sessionID) {
+            // 刷新若沿用深层游标，锚点也保持不动。改用新首屏游标时两者必须一起更新。
             historyGapBoundaries[sessionID]?[gaps.count - 1].newerTurns = page.coveredTurns
         }
         resumeHistoryGapIfNeeded(sessionID: sessionID)
