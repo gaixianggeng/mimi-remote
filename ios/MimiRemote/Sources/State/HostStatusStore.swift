@@ -282,6 +282,11 @@ final class HostStatusStore: ObservableObject {
             profileID: profile.id,
             expectedRevision: refreshedProfile.revision
         )
+        appStore.applyVerifiedHostCapabilities(
+            version,
+            profileID: profile.id,
+            expectedInstallationID: actualID
+        )
         let date = now()
         statusesByProfileID[profile.id] = HostProbeStatus(
             state: .available,

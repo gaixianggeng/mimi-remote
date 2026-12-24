@@ -164,6 +164,7 @@ enum WebSocketMessageLimits {
 protocol CodexAppServerTransport: AnyObject {
     func connect(url: URL, token: String) async throws
     func connect(url: URL, token: String, htmlBinding: String?) async throws
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws
     func send(_ text: String) async throws
     func receive() async throws -> String?
     func close() async
@@ -172,6 +173,10 @@ protocol CodexAppServerTransport: AnyObject {
 extension CodexAppServerTransport {
     func connect(url: URL, token: String, htmlBinding: String?) async throws {
         try await connect(url: url, token: token)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws {
+        try await connect(url: url, token: token, htmlBinding: htmlBinding)
     }
 }
 
@@ -199,12 +204,17 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     }
 
     func connect(url: URL, token: String) async throws {
-        try await connect(url: url, token: token, htmlBinding: nil)
+        try await connect(url: url, token: token, htmlBinding: nil, artifactCapabilities: nil)
     }
 
     func connect(url: URL, token: String, htmlBinding: String?) async throws {
+        try await connect(url: url, token: token, htmlBinding: htmlBinding, artifactCapabilities: nil)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws {
         var request = Self.makeConnectRequest(url: url, token: token)
         request.setValue(htmlBinding, forHTTPHeaderField: CodexHTMLAccess.header)
+        request.setValue(artifactCapabilities, forHTTPHeaderField: CodexHTMLAccess.capabilitiesHeader)
         credentialFingerprint = connectionCredentialFingerprint(token)
         let nextTask = session.webSocketTask(with: request)
         WebSocketMessageLimits.apply(to: nextTask, maximumMessageSize: maximumMessageSize)
@@ -366,6 +376,8 @@ private final class ThreadListObservationBox {
 
 private struct PendingCodexAppServerResponse {
     let method: String
+    let threadID: String?
+    let localTurnPageID: UUID?
     let continuation: CheckedContinuation<CodexAppServerJSONValue?, Error>
     let timeoutTask: Task<Void, Never>
     let preservesCancellation: Bool
@@ -405,6 +417,16 @@ private enum CodexAppServerRequestIDAllocator {
 
 actor CodexAppServerConnection {
     private var htmlCatalog: CodexHTMLCatalog?
+    private struct ChunkedTurnPage {
+        let id: UUID
+        let sessionID: SessionID
+        var newerTurns: Set<TurnID> = []
+    }
+    private var chunkedTurnPages: [ChunkedTurnPage] = []
+    private var artifactReadOwner: UUID?
+    private var cancelActiveArtifactRead: (() -> Void)?
+    private var artifactReadWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var a2uiEventHandler: (@Sendable (A2UIArtifactEvent) -> Void)?
     private let transport: CodexAppServerTransport
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -417,6 +439,7 @@ actor CodexAppServerConnection {
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
     #if DEBUG
+    var queuedArtifactReadCountForTesting: Int { artifactReadWaiters.count }
     private var beforeBeginSendingHookForTesting: (@Sendable () async -> Void)?
     private var onThreadListSendHandledForTesting: (@Sendable () -> Void)?
     #endif
@@ -467,24 +490,134 @@ actor CodexAppServerConnection {
         return isConnected && isInitialized && !receiveTask.isCancelled
     }
 
+    /// 网关按连接限制并发数。HTML 与 A2UI 共用一个位置，轮到时再查授权，
+    /// 等待 HTTP 响应期间仍可接收新授权、撤销和其他 WebSocket 消息。
+    func withArtifactReadSlot<Value: Sendable>(
+        _ read: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            guard isReadyForRequests() else { throw CodexAppServerConnectionError.disconnected }
+            if artifactReadOwner == nil {
+                artifactReadOwner = id
+            } else {
+                try await withCheckedThrowingContinuation { continuation in
+                    artifactReadWaiters.append((id, continuation))
+                }
+            }
+            defer { finishArtifactRead(id) }
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+
+            let task = Task {
+                try Task.checkCancellation()
+                return try await read()
+            }
+            cancelActiveArtifactRead = { task.cancel() }
+            let result = await task.result
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+            return try result.get()
+        } onCancel: {
+            Task { await self.cancelArtifactRead(id) }
+        }
+    }
+
+    private func cancelArtifactRead(_ id: UUID) {
+        if id == artifactReadOwner {
+            // 请求真正退出后再交接，避免取消与下一次读取重叠。
+            cancelActiveArtifactRead?()
+        } else if let index = artifactReadWaiters.firstIndex(where: { $0.id == id }) {
+            artifactReadWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func finishArtifactRead(_ id: UUID) {
+        guard artifactReadOwner == id else { return }
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = artifactReadWaiters.first?.id
+        if artifactReadOwner != nil {
+            artifactReadWaiters.removeFirst().continuation.resume()
+        }
+    }
+
+    private func invalidateArtifactReads() {
+        chunkedTurnPages.removeAll()
+        cancelActiveArtifactRead?()
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = nil
+        for waiter in artifactReadWaiters {
+            waiter.continuation.resume(throwing: CodexAppServerConnectionError.disconnected)
+        }
+        artifactReadWaiters.removeAll()
+    }
+
     func htmlAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
         guard isReadyForRequests() else { return nil }
         return htmlCatalog?.access(sessionID: sessionID, item: item, blockID: blockID)
     }
 
+    func a2uiAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func a2uiAccessRecord(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLCatalog.A2UIAccessRecord? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    @discardableResult
+    func evictA2UIAccess(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        matchingArtifactID artifactID: String
+    ) -> Bool {
+        htmlCatalog?.evictA2UIAccess(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            matchingArtifactID: artifactID
+        ) ?? false
+    }
+
+    func setA2UIEventHandler(_ handler: (@Sendable (A2UIArtifactEvent) -> Void)?) {
+        a2uiEventHandler = handler
+    }
+
+    func clearA2UIGrants() {
+        chunkedTurnPages.removeAll()
+        guard let provider = htmlCatalog?.runtimeProvider else { return }
+        _ = htmlCatalog?.clearA2UI()
+        a2uiEventHandler?(.cleared(runtimeProvider: provider))
+    }
+
+    func negotiatedAllowsA2UI() -> Bool {
+        htmlCatalog?.allowsA2UI == true
+    }
+
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
     func connect(
         url: URL, token: String, initializeTimeout: TimeInterval? = nil,
-        preservesInitializeCancellation: Bool = false
+        preservesInitializeCancellation: Bool = false,
+        allowsA2UIArtifact: Bool = false
     ) async throws {
+        invalidateArtifactReads()
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
         isInitialized = false
         failAllPending(with: CodexAppServerConnectionError.disconnected)
-        htmlCatalog = CodexHTMLCatalog(gateway: url)
+        htmlCatalog = CodexHTMLCatalog(gateway: url, allowsA2UI: allowsA2UIArtifact)
         do {
-            try await transport.connect(url: url, token: token, htmlBinding: htmlCatalog?.binding)
+            try await transport.connect(
+                url: url,
+                token: token,
+                htmlBinding: htmlCatalog?.binding,
+                artifactCapabilities: htmlCatalog?.capabilitiesHeader
+            )
             // connect() 是 actor 的可重入点：候选切换可能在这里先执行 disconnect()。
             // 必须在恢复后检查原任务取消态，避免已关闭的 candidate 又继续 initialize。
             try Task.checkCancellation()
@@ -531,6 +664,8 @@ actor CodexAppServerConnection {
     }
 
     func disconnect() async {
+        invalidateArtifactReads()
+        let clearedProvider = htmlCatalog?.runtimeProvider
         htmlCatalog = nil
         receiveTask?.cancel()
         receiveTask = nil
@@ -539,6 +674,9 @@ actor CodexAppServerConnection {
         await transport.close()
         failAllPending(with: CodexAppServerConnectionError.disconnected)
         finishInboundStreams()
+        if let clearedProvider {
+            a2uiEventHandler?(.cleared(runtimeProvider: clearedProvider))
+        }
     }
 
     func send(
@@ -556,6 +694,7 @@ actor CodexAppServerConnection {
             request.request(id: nextRequestID()),
             allowBeforeInitialized: false,
             timeout: timeout,
+            localTurnPageID: request.localTurnPageID,
             confirmThreadPermissions: confirmThreadPermissions
         )
     }
@@ -611,6 +750,7 @@ actor CodexAppServerConnection {
         _ request: CodexAppServerRequest,
         allowBeforeInitialized: Bool,
         timeout: TimeInterval? = nil,
+        localTurnPageID: UUID? = nil,
         confirmThreadPermissions: Bool = false,
         preservesCancellation: Bool = false
     ) async throws -> CodexAppServerJSONValue? {
@@ -647,6 +787,8 @@ actor CodexAppServerConnection {
                 }
                 pendingResponses[request.id] = PendingCodexAppServerResponse(
                     method: request.method,
+                    threadID: request.params?["threadId"]?.stringValue,
+                    localTurnPageID: localTurnPageID,
                     continuation: continuation,
                     timeoutTask: timeoutTask,
                     preservesCancellation: preservesCancellation,
@@ -912,12 +1054,16 @@ actor CodexAppServerConnection {
             let frame = try decoder.decode(CodexInboundFrame.self, from: Data(text.utf8))
             switch frame.message {
             case .response(let response):
-                if !frame.blocks.isEmpty, let method = pendingResponses[response.id]?.method {
-                    htmlCatalog?.record(frame, method: method)
+                if let pending = pendingResponses[response.id] {
+                    revokeNonCompletedHistoryTurnsIfNeeded(response: response, pending: pending)
+                    if !frame.blocks.isEmpty {
+                        recordArtifactBlocks(frame, method: pending.method)
+                    }
                 }
                 resolve(response)
             case .notification(let notification):
-                if !frame.blocks.isEmpty { htmlCatalog?.record(frame) }
+                revokeA2UITurnIfNeeded(for: notification)
+                if !frame.blocks.isEmpty { recordArtifactBlocks(frame, method: nil) }
                 confirmAppliedThreadPermissions(notification)
                 notificationContinuation?.yield(notification)
             case .serverRequest(let request):
@@ -925,6 +1071,123 @@ actor CodexAppServerConnection {
             }
         } catch {
             failProtocolConnection(CodexAppServerConnectionError.decoding(error))
+        }
+    }
+
+    private func recordArtifactBlocks(_ frame: CodexInboundFrame, method: String?) {
+        guard let provider = htmlCatalog?.runtimeProvider,
+              let granted = htmlCatalog?.record(frame, method: method),
+              !granted.isEmpty else {
+            return
+        }
+        for descriptor in granted {
+            noteNewerTurn(sessionID: descriptor.sessionID, turnID: descriptor.item.turnID)
+        }
+        a2uiEventHandler?(.granted(runtimeProvider: provider, descriptors: granted))
+    }
+
+    /// 镜像网关的实时吊销：回合进入 failed/interrupted 或收到非重试 error 时立即作废该回合的 A2UI 授权。
+    private func revokeA2UITurnIfNeeded(for notification: CodexAppServerNotification) {
+        guard let provider = htmlCatalog?.runtimeProvider,
+              htmlCatalog?.allowsA2UI == true,
+              let params = notification.params?.objectValue else { return }
+        let threadID = params["threadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let turnID = (params["turn"]?["id"]?.stringValue ?? params["turnId"]?.stringValue)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !threadID.isEmpty, !turnID.isEmpty else { return }
+
+        switch notification.method {
+        case "turn/started":
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+        case "error":
+            guard params["willRetry"]?.boolValue != true else { return }
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+            _ = htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID)
+            a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
+        case "turn/completed":
+            let rawStatus = params["turn"]?["status"]?.stringValue ?? params["status"]?.stringValue
+            let status = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !status.isEmpty else { return }
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+            guard status != "completed" else { return }
+            _ = htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID)
+            a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
+        default:
+            break
+        }
+    }
+
+    private func revokeNonCompletedHistoryTurnsIfNeeded(
+        response: CodexAppServerResponse,
+        pending: PendingCodexAppServerResponse
+    ) {
+        guard response.error == nil,
+              let provider = htmlCatalog?.runtimeProvider,
+              htmlCatalog?.allowsA2UI == true,
+              let threadID = pending.threadID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !threadID.isEmpty,
+              let result = response.result else { return }
+        let turns: [CodexAppServerJSONValue]?
+        switch pending.method {
+        case "thread/turns/list":
+            // 分页响应没有 threadId，按匹配的请求限定撤销范围。
+            if let id = pending.localTurnPageID, result["mimiHistoryPage"] != nil {
+                // 清单是状态的时间边界；REST 下载结束时可能已收到新授权。
+                if chunkedTurnPages.count == 32 { chunkedTurnPages.removeFirst() }
+                chunkedTurnPages.append(ChunkedTurnPage(id: id, sessionID: threadID))
+                return
+            }
+            turns = result["data"]?.arrayValue
+        case "thread/read", "thread/resume":
+            if let id = result["thread"]?["id"]?.stringValue, !id.isEmpty, id != threadID { return }
+            turns = result["thread"]?["turns"]?.arrayValue
+        default:
+            return
+        }
+        guard let turns else { return }
+        for turn in turns {
+            applyHistoryTurn(turn, sessionID: threadID, provider: provider)
+        }
+    }
+
+    /// 分块页只用于撤销；不能从正文或重组结果中补造授权。清单按 WS 到达顺序登记，
+    /// 后到的页先下载完时，只覆盖同一会话、同一回合的更早清单。
+    func finishChunkedTurnPage(_ id: UUID, value: CodexAppServerJSONValue?) {
+        guard let index = chunkedTurnPages.firstIndex(where: { $0.id == id }) else { return }
+        let page = chunkedTurnPages.remove(at: index)
+        guard !Task.isCancelled, isReadyForRequests(), let provider = htmlCatalog?.runtimeProvider,
+              let object = value?.objectValue, let turns = object["data"]?.arrayValue, turns.count == 1,
+              (try? CodexAppServerSessionRuntime.validatedHistoryTurnsPage(object)) != nil else { return }
+        let turn = turns[0]
+        for scope in [object["threadId"], turn["threadId"]] {
+            if let scope, scope != .null, scope != .string(""), scope != .string(page.sessionID) { return }
+        }
+        applyHistoryTurn(turn, sessionID: page.sessionID, provider: provider, page: page, before: index)
+    }
+
+    private func applyHistoryTurn(
+        _ turn: CodexAppServerJSONValue, sessionID: SessionID, provider: String,
+        page: ChunkedTurnPage? = nil, before index: Int? = nil
+    ) {
+        guard let turnID = turn["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !turnID.isEmpty, page?.newerTurns.contains(turnID) != true,
+              let status = turn["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !status.isEmpty else { return }
+        noteNewerTurn(sessionID: sessionID, turnID: turnID, before: index)
+        guard status != "completed" else { return }
+        // 即使底层授权已因过期被驱逐，上层仍可能保留已加载的卡片或确认预览。
+        htmlCatalog?.revokeA2UITurn(sessionID: sessionID, turnID: turnID)
+        a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: sessionID, turnID: turnID))
+    }
+
+    private func noteNewerTurn(sessionID: SessionID, turnID: TurnID, before index: Int? = nil) {
+        for i in (0..<(index ?? chunkedTurnPages.count)).reversed() where chunkedTurnPages[i].sessionID == sessionID {
+            // 超出目录容量就放弃旧清单，不能遗忘较新的授权后再按旧状态撤销。
+            if turnID.utf8.count > 256 || chunkedTurnPages[i].newerTurns.count >= 256 {
+                chunkedTurnPages.remove(at: i)
+            } else {
+                chunkedTurnPages[i].newerTurns.insert(turnID)
+            }
         }
     }
 
@@ -1159,11 +1422,16 @@ actor CodexAppServerConnection {
     }
 
     private func markDisconnected(with error: Error) {
+        invalidateArtifactReads()
+        let clearedProvider = htmlCatalog?.runtimeProvider
         htmlCatalog = nil
         isConnected = false
         isInitialized = false
         failAllPending(with: error)
         finishInboundStreams()
+        if let clearedProvider {
+            a2uiEventHandler?(.cleared(runtimeProvider: clearedProvider))
+        }
     }
 
     private func finishInboundStreams() {

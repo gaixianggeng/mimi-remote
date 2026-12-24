@@ -4,6 +4,11 @@ import Foundation
 /// live on the same connection that received the corresponding item. Never persist these.
 struct CodexHTMLAccess: Equatable, Sendable {
     static let header = "X-Mimi-Artifact-Binding"
+    static let capabilitiesHeader = "X-Mimi-Artifact-Capabilities"
+    static let errorHeader = "X-Mimi-Artifact-Error"
+    static let fileNotFoundError = "file_not_found"
+    static let htmlCapability = "interactive_artifact_v1"
+    static let a2uiCapability = "a2ui_artifact_v1"
     let binding: String
     let artifactID: String
 }
@@ -16,6 +21,7 @@ struct CodexHTMLBlock: Decodable {
     let anchor: Int
     let artifactId: String
     let blockId: String
+    let relativePath: String?
 
     func matches(_ item: CodexAppServerJSONValue?) -> Bool {
         guard item?["type"]?.stringValue == "agentMessage", item?["id"]?.stringValue == itemId,
@@ -51,6 +57,84 @@ struct CodexHTMLBlock: Decodable {
         case .serverRequest: return false
         }
     }
+
+    func matchesA2UIItem(_ item: CodexAppServerJSONValue?) -> Bool {
+        guard item?["type"]?.stringValue == "agentMessage",
+              item?["id"]?.stringValue == itemId else {
+            return false
+        }
+        if let parent = item?["parentItemId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !parent.isEmpty {
+            return false
+        }
+        if let phase = item?["phase"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !phase.isEmpty, phase != "final_answer" {
+            return false
+        }
+        if let status = item?["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !status.isEmpty, status != "completed" {
+            return false
+        }
+        return true
+    }
+
+    /// 校验服务端下发的 A2UI 块与同一帧内主对话助手消息完全对应，拒绝评论、子代理与非完成历史回合。
+    func matchesA2UI(_ message: CodexAppServerMessage, method: String?) -> Bool {
+        switch message {
+        case .notification(let event):
+            guard event.method == "item/completed",
+                  event.params?["threadId"]?.stringValue == threadId,
+                  event.params?["turnId"]?.stringValue == turnId else {
+                return false
+            }
+            if let parent = event.params?["parentItemId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !parent.isEmpty {
+                return false
+            }
+            let rawTurnStatus = event.params?["turnStatus"]?.stringValue ?? event.params?["status"]?.stringValue
+            if let turnStatus = rawTurnStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !turnStatus.isEmpty, turnStatus != "completed" {
+                return false
+            }
+            return matchesA2UIItem(event.params?["item"])
+
+        case .response(let response):
+            guard response.error == nil, let result = response.result else { return false }
+            let turns: [CodexAppServerJSONValue]?
+            switch method {
+            case "thread/items/list":
+                return result["data"]?.arrayValue?.contains { entry in
+                    guard entry["turnId"]?.stringValue == turnId else { return false }
+                    if let parent = entry["parentItemId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !parent.isEmpty {
+                        return false
+                    }
+                    if let turnStatus = entry["turnStatus"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !turnStatus.isEmpty, turnStatus != "completed" {
+                        return false
+                    }
+                    return matchesA2UIItem(entry["item"])
+                } == true
+            case "thread/turns/list":
+                turns = result["data"]?.arrayValue
+            case "thread/read", "thread/resume":
+                guard result["thread"]?["id"]?.stringValue == threadId else { return false }
+                turns = result["thread"]?["turns"]?.arrayValue
+            default:
+                return false
+            }
+            return turns?.contains { turn in
+                guard turn["id"]?.stringValue == turnId,
+                      turn["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) == "completed" else {
+                    return false
+                }
+                return turn["items"]?.arrayValue?.contains { matchesA2UIItem($0) } == true
+            } == true
+
+        case .serverRequest:
+            return false
+        }
+    }
 }
 
 struct CodexInboundFrame: Decodable {
@@ -78,45 +162,161 @@ struct CodexInboundFrame: Decodable {
 }
 
 struct CodexHTMLCatalog {
+    /// 服务端 `htmlGrantTTL` 为 15 分钟；客户端提前 1 分钟视为临期，避免先打一发必然 404 的请求。
+    static let a2uiSoftFreshnessInterval: TimeInterval = 14 * 60
+
+    struct A2UIAccessRecord: Equatable, Sendable {
+        let access: CodexHTMLAccess
+        let grantedAt: Date
+
+        func isSoftExpired(now: Date = Date()) -> Bool {
+            now.timeIntervalSince(grantedAt) >= CodexHTMLCatalog.a2uiSoftFreshnessInterval
+        }
+    }
+
     private struct Key: Hashable {
         let sessionID: SessionID
         let item: HTMLArtifact.Item
         let blockID: String
     }
 
-    let binding: String
-    private var entries: [(Key, String)] = []
+    private struct A2UIEntry {
+        let artifactID: String
+        let descriptor: A2UIArtifactDescriptor
+        let grantedAt: Date
+    }
 
-    init?(gateway: URL) {
+    let binding: String
+    let runtimeProvider: String
+    let capabilitiesHeader: String?
+    let allowsA2UI: Bool
+    private var entries: [(Key, String)] = []
+    private var a2uiEntries: [(Key, A2UIEntry)] = []
+
+    init?(gateway: URL, allowsA2UI: Bool = false) {
         guard ["wss", "ws"].contains(gateway.scheme), gateway.path == "/api/app-server/ws",
-              let url = URLComponents(url: gateway, resolvingAgainstBaseURL: false),
-              !(url.queryItems ?? []).contains(where: { $0.name == "runtime" && $0.value != "codex" }) else {
+              let url = URLComponents(url: gateway, resolvingAgainstBaseURL: false) else {
             return nil
         }
+        let rawRuntime = (url.queryItems ?? []).first(where: { $0.name == "runtime" })?.value
+        let normalizedRuntime: String
+        if let rawRuntime, !rawRuntime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(rawRuntime)
+        } else {
+            normalizedRuntime = "codex"
+        }
+
+        // Codex 未协商 A2UI 时省略能力头以保持旧网关向后兼容；协商开启后同时声明 HTML 与 A2UI。
+        // Claude / Antigravity 仅在协商开启 A2UI 时建立绑定并只声明 `a2ui_artifact_v1`。
+        switch normalizedRuntime {
+        case "codex":
+            self.capabilitiesHeader = allowsA2UI
+                ? "\(CodexHTMLAccess.htmlCapability), \(CodexHTMLAccess.a2uiCapability)"
+                : nil
+            self.allowsA2UI = allowsA2UI
+        case "claude", "agy":
+            guard allowsA2UI else { return nil }
+            self.capabilitiesHeader = CodexHTMLAccess.a2uiCapability
+            self.allowsA2UI = true
+        default:
+            return nil
+        }
+
+        self.runtimeProvider = normalizedRuntime
         var generator = SystemRandomNumberGenerator()
         binding = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()
     }
 
-    mutating func record(_ frame: CodexInboundFrame, method: String? = nil) {
+    @discardableResult
+    mutating func record(_ frame: CodexInboundFrame, method: String? = nil, now: Date = Date()) -> [A2UIArtifactDescriptor] {
+        var grantedA2UI: [A2UIArtifactDescriptor] = []
         for block in frame.blocks {
-            guard block.kind == "html", (0..<12).contains(block.anchor),
+            guard (0..<12).contains(block.anchor),
                   [block.artifactId, block.blockId].allSatisfy({ id in
                       id.utf8.count == 32 && id.allSatisfy { $0.isASCII && $0.isHexDigit }
                   }),
                   [block.threadId, block.turnId, block.itemId].allSatisfy({ (1...256).contains($0.utf8.count) }),
-                  let item = HTMLArtifact.Item(turnID: block.turnId, itemID: block.itemId),
-                  block.matches(frame.message, method: method) else { continue }
-            let key = Key(sessionID: block.threadId, item: item, blockID: block.blockId)
-            entries.removeAll { $0.0 == key }
-            entries.append((key, block.artifactId))
-            if entries.count > 256 { entries.removeFirst() }
+                  let item = HTMLArtifact.Item(turnID: block.turnId, itemID: block.itemId) else { continue }
+
+            switch block.kind {
+            case "html":
+                guard runtimeProvider == "codex", block.matches(frame.message, method: method) else { continue }
+                let key = Key(sessionID: block.threadId, item: item, blockID: block.blockId)
+                entries.removeAll { $0.0 == key }
+                entries.append((key, block.artifactId))
+                if entries.count > 256 { entries.removeFirst() }
+
+            case "a2ui":
+                guard allowsA2UI,
+                      let relativePath = block.relativePath,
+                      A2UIArtifactPathValidator.isValidRelativePath(relativePath),
+                      block.matchesA2UI(frame.message, method: method) else { continue }
+                let key = Key(sessionID: block.threadId, item: item, blockID: block.blockId)
+                let descriptor = A2UIArtifactDescriptor(
+                    sessionID: block.threadId,
+                    item: item,
+                    blockID: block.blockId,
+                    anchor: block.anchor,
+                    relativePath: relativePath
+                )
+                a2uiEntries.removeAll { $0.0 == key }
+                a2uiEntries.append((key, A2UIEntry(artifactID: block.artifactId, descriptor: descriptor, grantedAt: now)))
+                if a2uiEntries.count > 256 { a2uiEntries.removeFirst() }
+                grantedA2UI.append(descriptor)
+
+            default:
+                continue
+            }
         }
+        return grantedA2UI
     }
 
     func access(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
         let key = Key(sessionID: sessionID, item: item, blockID: blockID)
         guard let id = entries.last(where: { $0.0 == key })?.1 else { return nil }
         return CodexHTMLAccess(binding: binding, artifactID: id)
+    }
+
+    func a2uiAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)?.access
+    }
+
+    func a2uiAccessRecord(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> A2UIAccessRecord? {
+        guard allowsA2UI else { return nil }
+        let key = Key(sessionID: sessionID, item: item, blockID: blockID)
+        guard let entry = a2uiEntries.last(where: { $0.0 == key })?.1 else { return nil }
+        return A2UIAccessRecord(
+            access: CodexHTMLAccess(binding: binding, artifactID: entry.artifactID),
+            grantedAt: entry.grantedAt
+        )
+    }
+
+    /// CAS 驱逐：仅当目录里仍是已确认失效的旧 `artifactID` 时才删除，绝不误删期间并发到达的新授权。
+    @discardableResult
+    mutating func evictA2UIAccess(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        matchingArtifactID artifactID: String
+    ) -> Bool {
+        let key = Key(sessionID: sessionID, item: item, blockID: blockID)
+        let before = a2uiEntries.count
+        a2uiEntries.removeAll { $0.0 == key && $0.1.artifactID == artifactID }
+        return a2uiEntries.count != before
+    }
+
+    @discardableResult
+    mutating func revokeA2UITurn(sessionID: SessionID, turnID: TurnID) -> Bool {
+        let before = a2uiEntries.count
+        a2uiEntries.removeAll { $0.0.sessionID == sessionID && $0.0.item.turnID == turnID }
+        return a2uiEntries.count != before
+    }
+
+    @discardableResult
+    mutating func clearA2UI() -> Bool {
+        guard !a2uiEntries.isEmpty else { return false }
+        a2uiEntries.removeAll()
+        return true
     }
 }
 
@@ -127,6 +327,14 @@ extension CodexAppServerSessionRuntime {
         try checkConnectionLifetime()
         guard runtimeProvider == "codex" else { throw HTMLPreviewFailure.unavailable }
         let active = try await ensureConnection()
+        return try await active.withArtifactReadSlot {
+            try await self.readHTMLVisualization(on: active, sessionID: sessionID, item: item, blockID: blockID)
+        }
+    }
+
+    private func readHTMLVisualization(
+        on active: CodexAppServerConnection, sessionID: SessionID, item: HTMLArtifact.Item, blockID: String
+    ) async throws -> HTMLPreviewDocument {
         var access = await active.htmlAccess(sessionID: sessionID, item: item, blockID: blockID)
         for attempt in 0...1 {
             try checkConnectionLifetime()
