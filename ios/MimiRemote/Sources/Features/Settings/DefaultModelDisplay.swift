@@ -36,10 +36,7 @@ enum DefaultModelDisplay {
         isRefreshing: Bool
     ) -> String {
         let candidates = DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
-        let pinnedOption: CodexAppServerModelOption? = {
-            guard !modelOptionID.isEmpty else { return nil }
-            return candidates.first(where: { $0.id == modelOptionID })
-        }()
+        let pinnedOption = DefaultModelPreferences.pinnedOption(id: modelOptionID, in: candidates)
 
         let modelTitle: String
         let effortOption: CodexAppServerModelOption?
@@ -52,6 +49,8 @@ enum DefaultModelDisplay {
             effortOption = defaultOption
         } else if isRefreshing {
             return L10n.text("ui.default_model_loading")
+        } else if runtime == .codex, !modelOptionID.isEmpty {
+            return L10n.text("ui.default_model_unconfirmed")
         } else {
             modelTitle = L10n.text("ui.default_model_follow_default")
             // Claude 离线兜底虽未确认具体版本，但仍可配置默认推理强度，汇总到单行摘要。
@@ -78,16 +77,32 @@ enum DefaultModelDisplay {
         allOptions: [CodexAppServerModelOption],
         isRefreshing: Bool
     ) -> String {
+        if runtime == .codex { return L10n.text("ui.default_model_follow_codex") }
         if resolvedDefaultOption(for: runtime, allOptions: allOptions) != nil {
             return inheritedTitle(for: runtime, allOptions: allOptions, isRefreshing: isRefreshing)
         }
         return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_follow_default")
     }
 
+    static func codexDefaultSubtitle(
+        allOptions: [CodexAppServerModelOption],
+        isRefreshing: Bool
+    ) -> String {
+        guard let option = resolvedDefaultOption(for: .codex, allOptions: allOptions) else {
+            return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
+        }
+        return L10n.format("ui.default_model_current_name", option.menuTitle)
+    }
+
     static func resolvedDefaultOption(
         for runtime: DefaultModelRuntime,
         allOptions: [CodexAppServerModelOption]
     ) -> CodexAppServerModelOption? {
+        // 内置目录只供离线选择和发送兜底，不能证明电脑当前的默认型号。
+        if runtime == .codex {
+            let catalog = CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions)
+            return CodexAppServerModelOption.catalogDefault(in: catalog)
+        }
         let candidates = DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
         guard let option = ModelReasoningGridCatalog.preferredDefaultOption(
             runtimeProvider: runtime.rawValue,
@@ -416,7 +431,11 @@ struct DefaultModelSettingsView: View {
             allOptions: allOptions
         )
         let storedID = DefaultModelPreferences.storedModelOptionID(for: runtime.rawValue)
-        guard storedID == nil || candidates.contains(where: { $0.id == storedID }) else {
+        if runtime == .codex,
+           CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions).isEmpty {
+            return
+        }
+        if let storedID, DefaultModelPreferences.pinnedOption(id: storedID, in: candidates) == nil {
             return
         }
         guard let storedEffort = DefaultModelPreferences.storedReasoningEffort(for: runtime.rawValue),
@@ -552,7 +571,7 @@ private struct DefaultModelRuntimeOverviewRow: View {
 }
 
 /// 二级模型与推理强度配置页：用户先选择该通道下的具体默认模型，下方推理强度随之联动切换。
-private struct DefaultRuntimeModelDetailView: View {
+struct DefaultRuntimeModelDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
@@ -601,7 +620,10 @@ private struct DefaultRuntimeModelDetailView: View {
                         allOptions: allOptions,
                         isRefreshing: effectiveIsRefreshing
                     ),
-                    subtitle: nil,
+                    subtitle: runtime == .codex ? DefaultModelDisplay.codexDefaultSubtitle(
+                        allOptions: allOptions,
+                        isRefreshing: effectiveIsRefreshing
+                    ) : nil,
                     tokens: tokens
                 )
                 .accessibilityIdentifier("settings.defaultModels.option.\(runtime.rawValue).default")
@@ -763,13 +785,13 @@ private struct DefaultRuntimeModelDetailView: View {
 
     private func resolvedOption(for optionID: String) -> CodexAppServerModelOption? {
         if !optionID.isEmpty,
-           let storedOption = modelOptions.first(where: { $0.id == optionID }) {
+           let storedOption = DefaultModelPreferences.pinnedOption(id: optionID, in: modelOptions) {
             return storedOption
         }
-        return DefaultModelPreferences.resolvedSelection(
-            for: runtime.rawValue,
-            allOptions: allOptions
-        )?.option
+        return ModelReasoningGridCatalog.preferredDefaultOption(
+            runtimeProvider: runtime.rawValue,
+            options: modelOptions
+        )
     }
 
     private var selectedModelOption: CodexAppServerModelOption? {
@@ -794,12 +816,13 @@ private struct DefaultRuntimeModelDetailView: View {
     private var modelSelectionBinding: Binding<String> {
         Binding(
             get: {
-                guard !modelOptionID.isEmpty,
-                      modelOptions.contains(where: { $0.id == modelOptionID })
-                else {
-                    return ""
+                if let pinned = DefaultModelPreferences.pinnedOption(id: modelOptionID, in: modelOptions) {
+                    return pinned.id
                 }
-                return modelOptionID
+                if runtime == .codex, DefaultModelDisplay.resolvedDefaultOption(for: .codex, allOptions: allOptions) == nil {
+                    return modelOptionID
+                }
+                return ""
             },
             set: { newValue in
                 let nextEfforts = efforts(for: newValue)

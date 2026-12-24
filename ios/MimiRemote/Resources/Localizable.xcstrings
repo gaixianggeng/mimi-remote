@@ -11739,8 +11739,42 @@
         }
       }
     },
+    "ui.default_model_current_name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Currently using %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前为 %@"
+          }
+        }
+      }
+    },
+    "ui.default_model_follow_codex": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow Codex Default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随 Codex 默认"
+          }
+        }
+      }
+    },
     "ui.default_model_follow_default": {
-      "comment": "Short summary label indicating a runtime inherits the host CLI default model.",
+      "comment": "Short summary label indicating a runtime follows its model catalog default.",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -11848,13 +11882,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose model and reasoning effort on the next screen. \"Follow Default\" uses the computer CLI's current setting."
+            "value": "Choose a model and reasoning effort for each assistant. Codex follows the default in this computer’s model list unless you select a specific model."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "模型和推理强度在下一级选择；「跟随默认」使用电脑端 CLI 的当前设置。"
+            "value": "点按助手可选择模型和推理强度。Codex 跟随这台电脑返回的默认模型，也可以固定使用某个型号。"
           }
         }
       }
@@ -39084,13 +39118,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reset to built-in default"
+            "value": "Reset Model and Reasoning Effort"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "恢复内置默认"
+            "value": "重置模型和推理强度"
           }
         }
       }

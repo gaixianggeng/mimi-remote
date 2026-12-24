@@ -659,28 +659,11 @@ enum ModelReasoningGridCatalog {
         runtimeProvider: String?,
         options: [CodexAppServerModelOption]
     ) -> CodexAppServerModelOption? {
-        let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
-        let runtimeOptions = options.filter {
-            !$0.hidden &&
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeProvider) == normalizedRuntime
-        }
-        let fallbackOptions: [CodexAppServerModelOption]
-        switch normalizedRuntime {
-        case "claude": fallbackOptions = CodexAppServerModelOption.builtInClaudeFallback
-        case "agy", "deepseek": fallbackOptions = []
-        default: fallbackOptions = CodexAppServerModelOption.builtInFallback
-        }
-        let candidates = runtimeOptions.isEmpty ? fallbackOptions : runtimeOptions
-
-        if normalizedRuntime == "codex", let astra = candidates.first(where: {
-            $0.model.caseInsensitiveCompare("gpt-6-astra") == .orderedSame
-        }) {
-            return astra
-        }
-
-        // Claude 的动态目录以运行时标记的默认项为准；目录不可用时
-        // built-in fallback 会用稳定 alias 提供默认项。
-        return candidates.first(where: \.isDefault) ?? candidates.first
+        let candidates = DefaultModelPreferences.options(
+            for: CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider),
+            allOptions: options
+        )
+        return CodexAppServerModelOption.catalogDefault(in: candidates)
     }
 
     static func preferredDefaultEffort(
@@ -714,8 +697,7 @@ enum ModelReasoningGridCatalog {
 
         // model == nil 表示沿用服务端默认模型；只在展示层解析真实模型，
         // 提交时仍保留 nil，避免把动态默认值固化进草稿。
-        let visibleOptions = options.filter { !$0.hidden }
-        return (visibleOptions.first(where: \.isDefault) ?? visibleOptions.first)?.model
+        return CodexAppServerModelOption.catalogDefault(in: options)?.model
     }
 
     static func layout(
@@ -968,6 +950,7 @@ enum ModelReasoningGridCatalog {
         to turnOptions: inout CodexAppServerTurnOptions
     ) {
         turnOptions.harnessComposerModelSource = nil
+        turnOptions.pendingCodexModelOptionID = nil
         turnOptions.runtimeProvider = option.runtimeProvider ?? fallbackRuntimeProvider
         turnOptions.model = preservesServerDefault ? nil : option.model
         turnOptions.modelProvider = preservesServerDefault ? nil : option.provider
@@ -1439,7 +1422,7 @@ private struct ModelReasoningPickerHeader: View {
     }
 
     private var defaultOption: CodexAppServerModelOption? {
-        options.first(where: \.isDefault) ?? options.first
+        CodexAppServerModelOption.catalogDefault(in: options)
     }
 
     private func selectServiceTier(_ tier: String?) {

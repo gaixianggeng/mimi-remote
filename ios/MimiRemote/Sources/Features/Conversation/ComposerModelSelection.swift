@@ -239,6 +239,7 @@ extension ComposerView {
         if composerState.turnOptions.harnessComposerModelSource == .session {
             return composerState.turnOptions.model
         }
+        if isUnconfirmedCodexDefault { return nil }
         return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
@@ -274,7 +275,7 @@ extension ComposerView {
 
     var selectedModelGridSelection: ModelReasoningGridSelection {
         let layout = modelReasoningGridLayout
-        if composerState.turnOptions.harnessComposerModelSource == .session {
+        if composerState.turnOptions.harnessComposerModelSource == .session || isUnconfirmedCodexDefault {
             return ModelReasoningGridSelection(
                 modelID: composerState.turnOptions.model ?? "",
                 effort: composerState.turnOptions.reasoningEffort,
@@ -292,7 +293,7 @@ extension ComposerView {
             layout: layout
         )
         return ModelReasoningGridSelection(
-            modelID: option?.model ?? "gpt-6-astra",
+            modelID: option?.model ?? "",
             effort: effort,
             provider: layout.kind == .deepSeek ? option?.provider : nil
         )
@@ -359,7 +360,7 @@ extension ComposerView {
             return
         }
         composerState.updateTurnOptions { options in
-            // Default Model 只借用服务端默认模型的强度菜单，协议层继续提交 model = nil。
+            // 草稿保留跟随意图，发送前由 SessionStore 根据最新目录补齐型号。
             ModelReasoningGridCatalog.applySelection(
                 option: option,
                 effort: effort,
@@ -391,7 +392,14 @@ extension ComposerView {
     }
 
     var isUsingBuiltInModelFallback: Bool {
-        sessionStore.appServerModelOptions.isEmpty
+        if composerRuntimeProvider == "codex" {
+            return CodexAppServerModelOption.visibleOptions(for: "codex", in: sessionStore.appServerModelOptions).isEmpty
+        }
+        return sessionStore.appServerModelOptions.isEmpty
+    }
+
+    private var isUnconfirmedCodexDefault: Bool {
+        composerState.turnOptions.model == nil && composerRuntimeProvider == "codex" && isUsingBuiltInModelFallback
     }
 
     var selectedModelSummaryTitle: String {
@@ -420,9 +428,11 @@ extension ComposerView {
 
     var defaultModelSummaryTitle: String {
         if composerState.turnOptions.harnessComposerModelSource == .session { return L10n.text("ui.default_model") }
-        guard let option = modelOptionsForMenu.first(where: \.isDefault)
-            ?? modelOptionsForMenu.first
-        else {
+        if isUnconfirmedCodexDefault {
+            return L10n.text(composerState.turnOptions.pendingCodexModelOptionID == nil
+                ? "ui.default_model_follow_codex" : "ui.default_model_unconfirmed")
+        }
+        guard let option = CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu) else {
             return L10n.text("ui.default_model")
         }
         return developerModeEnabled ? option.menuTitle : option.title
@@ -441,12 +451,17 @@ extension ComposerView {
     }
 
     func clampModelSelectionToSelectedSessionRuntime() {
-        composerState.updateTurnOptions { ComposerModelSelectionCompatibility.apply(to: &$0) }
+        composerState.updateTurnOptions {
+            ComposerModelSelectionCompatibility.apply(to: &$0)
+            DefaultModelPreferences.resolvePendingCodexPin(in: &$0, allOptions: sessionStore.appServerModelOptions)
+        }
         guard let runtimeProvider = selectedSessionRuntimeProviderForModelMenu else {
             return
         }
         let runtimeChanged =
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
+        // 冷启动和重连时，不用临时目录覆盖会话选择或裁掉尚未确认的推理档位。
+        if !runtimeChanged, runtimeProvider == "codex", isUsingBuiltInModelFallback { return }
         if !runtimeChanged, composerState.turnOptions.harnessComposerModelSource == .session {
             composerState.updateTurnOptions { $0.useHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection) }
             return
@@ -525,7 +540,7 @@ extension ComposerView {
         // 默认模型统一从本机设置读取；没有保存配置时使用当前目录默认项。
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
-            allOptions: modelOptionsForMenu,
+            allOptions: sessionStore.appServerModelOptions,
             session: sessionStore.selectedSession,
             to: &options
         )
@@ -551,6 +566,7 @@ extension ComposerView {
         _ options: inout CodexAppServerTurnOptions
     ) {
         guard options.harnessComposerModelSource != .session else { return }
+        if composerRuntimeProvider == "codex", isUsingBuiltInModelFallback { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,

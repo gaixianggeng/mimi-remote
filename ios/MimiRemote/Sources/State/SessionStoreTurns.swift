@@ -355,6 +355,7 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
                 resolved.options.model = nil
                 resolved.options.modelProvider = nil
+                resolved.options.pendingCodexModelOptionID = nil
             } else if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
@@ -384,9 +385,14 @@ extension SessionStore {
                 hostScope: submissionContext?.hostScope ?? appStore.activeHostScope
             )
         }
+        DefaultModelPreferences.resolvePendingCodexPin(in: &resolved.options, allOptions: appServerModelOptions)
+        resolved.options.pendingCodexModelOptionID = nil
         let allOptions = appServerModelOptions.isEmpty ? CodexAppServerModelOption.builtInFallback : appServerModelOptions
         let options = targetRuntimeProvider.map { runtimeProvider in
-            allOptions.filter { Self.normalizedRuntimeProvider($0.runtimeProvider) == runtimeProvider }
+            if runtimeProvider == "codex" {
+                return CodexAppServerModelOption.visibleOptions(for: runtimeProvider, in: allOptions)
+            }
+            return allOptions.filter { Self.normalizedRuntimeProvider($0.runtimeProvider) == runtimeProvider }
         } ?? allOptions
         let candidateOptions: [CodexAppServerModelOption]
         if options.isEmpty, targetRuntimeProvider == "claude" {
@@ -416,13 +422,15 @@ extension SessionStore {
             // 把不可识别 UUID/alias 直接送进 turn/start。
             resolved.options.model = matched.model
             resolved.options.modelProvider = matched.provider
-            resolveHarnessReasoningEffort(&resolved.options, model: matched)
+            validateReasoningEffort(&resolved.options, model: matched)
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
 
-        guard requestedHarnessProvider == nil,
-              let selected = candidateOptions.first(where: \.isDefault) ?? candidateOptions.first else {
+        let defaultOption = targetRuntimeProvider == "codex"
+            ? CodexAppServerModelOption.catalogDefault(in: candidateOptions)
+            : candidateOptions.first(where: \.isDefault) ?? candidateOptions.first
+        guard requestedHarnessProvider == nil, let selected = defaultOption else {
             // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
             if requestedHarnessProvider != nil { resolved.options.model = nil }
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
@@ -436,15 +444,26 @@ extension SessionStore {
         }
         resolved.options.model = selected.model
         resolved.options.modelProvider = selected.provider
-        resolveHarnessReasoningEffort(&resolved.options, model: selected)
+        validateReasoningEffort(&resolved.options, model: selected)
         resolved.options = resolved.options.sanitizedForRuntimePolicy()
         return resolved
     }
 
-    private func resolveHarnessReasoningEffort(
+    private func validateReasoningEffort(
         _ options: inout CodexAppServerTurnOptions,
         model: CodexAppServerModelOption
     ) {
+        if Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider) == "codex" {
+            // 补拉目录可能改变实际型号。仅修正该型号不支持的档位，保留合法的高级选择。
+            if let effort = options.reasoningEffort,
+               !ModelReasoningGridCatalog.supports(effort, option: model, kind: .codex) {
+                let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: [model])
+                options.reasoningEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
+                    option: model, current: effort, layout: layout
+                )
+            }
+            return
+        }
         guard RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider) else { return }
         // 跨模型切换不继承目录未声明的档位，避免把 Codex 的默认档位送到 Harness。
         if let effort = options.reasoningEffort,

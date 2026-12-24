@@ -11,6 +11,40 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         try SnapshotTestEnvironment.requireFixedSimulator()
     }
 
+    func testCodexDefaultAndPinnedModelOnCompactWidth() {
+        let fixture = makeFixture(profiles: [], connectionStatus: nil)
+        let current = CodexAppServerModelOption(
+            id: "gpt-6.3-astra", title: "GPT-6.3-Astra", runtimeProvider: "codex", isDefault: true
+        )
+        let previous = CodexAppServerModelOption(id: "gpt-6-astra", title: "GPT-6-Astra", runtimeProvider: "codex")
+        fixture.sessionStore.appServerModelOptions = [current, previous]
+        for (name, selection) in [("codex-follow", ""), ("codex-pin", previous.id)] {
+            fixture.defaults.set(selection, forKey: DefaultModelPreferences.codexModelOptionIDKey)
+            let view = NavigationStack {
+                DefaultRuntimeModelDetailView(
+                    runtime: .codex, isRefreshing: false, isCatalogUnavailable: false, onRefreshCatalog: {}
+                )
+            }
+            .defaultAppStorage(fixture.defaults)
+            .environmentObject(fixture.sessionStore)
+            .environmentObject(fixture.themeStore)
+            .environment(\.colorScheme, .light)
+            .frame(width: 393, height: 852)
+            let image = Snapshotting<AnyView, UIImage>.wait(
+                for: 0.5, on: .image(drawHierarchyInKeyWindow: true, layout: .fixed(width: 393, height: 852))
+            )
+            let rendered = expectation(description: name)
+            image.snapshot(AnyView(view)).run { snapshot in
+                let attachment = XCTAttachment(image: snapshot)
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                self.add(attachment)
+                rendered.fulfill()
+            }
+            wait(for: [rendered], timeout: 5)
+        }
+    }
+
     func testUnconfiguredConnectionSettingsOnCompactWidth() {
         assertConnectionSettings(
             profiles: [],

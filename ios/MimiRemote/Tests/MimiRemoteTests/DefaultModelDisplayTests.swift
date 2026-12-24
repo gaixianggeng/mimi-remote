@@ -27,21 +27,32 @@ final class DefaultModelDisplayTests: XCTestCase {
             XCTAssertEqual(DefaultModelDisplay.title(for: runtime, allOptions: catalog, isRefreshing: false), selection.option.menuTitle)
             var submitted = CodexAppServerTurnOptions.default
             DefaultModelPreferences.applyDefault(for: runtime.rawValue, allOptions: catalog, defaults: defaults, to: &submitted)
-            XCTAssertEqual(submitted.model, selection.option.model)
+            XCTAssertEqual(submitted.model, runtime == .codex ? nil : selection.option.model)
             XCTAssertNil(defaults.string(forKey: DefaultModelPreferences.modelOptionIDKey(for: runtime.rawValue)))
         }
     }
 
-    func testCodexDisplayUsesExistingRecommendationRatherThanServerDefault() {
-        let catalog = [
-            CodexAppServerModelOption(id: "gpt-custom", isDefault: true),
-            CodexAppServerModelOption(id: "gpt-6-astra", title: "Catalog Astra")
-        ]
-        XCTAssertEqual(DefaultModelDisplay.title(for: .codex, allOptions: catalog, isRefreshing: false), "Catalog Astra")
+    func testCodexDefaultUsesVisibleCatalogOrderAndSurvivesRollout() {
+        let old = CodexAppServerModelOption(id: "gpt-6-astra", title: "GPT-6-Astra")
+        let current = CodexAppServerModelOption(id: "gpt-6.3-astra", title: "GPT-6.3-Astra", isDefault: true)
+        let future = CodexAppServerModelOption(id: "future", title: "Future")
+        let hidden = CodexAppServerModelOption(id: "hidden", isDefault: true, hidden: true)
+        let other = CodexAppServerModelOption(id: "other", runtimeProvider: "claude", isDefault: true)
+        for (catalog, expected) in [
+            ([old, current], current), ([current, old], current), ([hidden, other, future, old], future)
+        ] {
+            XCTAssertEqual(DefaultModelDisplay.title(for: .codex, allOptions: catalog, isRefreshing: false), expected.menuTitle)
+            XCTAssertEqual(ModelReasoningGridCatalog.effectiveModelID(
+                selectedModelID: nil, options: catalog.filter { $0.runtimeProvider != "claude" }
+            ), expected.model)
+            XCTAssertEqual(DefaultModelDisplay.codexDefaultSubtitle(allOptions: catalog, isRefreshing: false),
+                           L10n.format("ui.default_model_current_name", expected.menuTitle))
+        }
+        XCTAssertNil(DefaultModelDisplay.resolvedDefaultOption(for: .codex, allOptions: [hidden, other]))
     }
 
-    func testUnknownAndLoadingDoNotInventClaudeOrHarnessModels() {
-        for runtime in [DefaultModelRuntime.claude, .deepseek] {
+    func testUnknownAndLoadingDoNotInventModels() {
+        for runtime in [DefaultModelRuntime.codex, .claude, .deepseek] {
             XCTAssertEqual(DefaultModelDisplay.title(for: runtime, allOptions: [], isRefreshing: false), L10n.text("ui.default_model_unconfirmed"))
             XCTAssertEqual(DefaultModelDisplay.title(for: runtime, allOptions: [], isRefreshing: true), L10n.text("ui.default_model_loading"))
         }
@@ -50,7 +61,8 @@ final class DefaultModelDisplayTests: XCTestCase {
             let unresolved = CodexAppServerModelOption(id: alias, runtimeProvider: "claude", isDefault: true)
             XCTAssertEqual(DefaultModelDisplay.title(for: .claude, allOptions: [unresolved], isRefreshing: false), L10n.text("ui.default_model_unconfirmed"))
         }
-        XCTAssertEqual(DefaultModelDisplay.title(for: .codex, allOptions: [], isRefreshing: false), ModelReasoningGridCatalog.preferredDefaultOption(runtimeProvider: "codex", options: [])?.menuTitle)
+        XCTAssertEqual(DefaultModelDisplay.codexDefaultSubtitle(allOptions: [], isRefreshing: false),
+                       L10n.text("ui.default_model_unconfirmed"))
     }
 
     func testOverviewSummaryFormatsConfirmedModelAndEffortInSingleLine() {
@@ -129,6 +141,12 @@ final class DefaultModelDisplayTests: XCTestCase {
         let followDefault = L10n.text("ui.default_model_follow_default")
         let unconfirmed = L10n.text("ui.default_model_unconfirmed")
 
+        let pending = DefaultModelDisplay.overviewSummary(
+            for: .codex, modelOptionID: "codex@pinned", reasoningEffortRawValue: "",
+            allOptions: [], isRefreshing: false
+        )
+        XCTAssertEqual(pending, unconfirmed)
+
         let claudeOfflineDefault = DefaultModelDisplay.overviewSummary(
             for: .claude,
             modelOptionID: "",
@@ -174,7 +192,7 @@ final class DefaultModelDisplayTests: XCTestCase {
         let option = CodexAppServerModelOption(id: "gpt-custom", title: "Custom GPT", isDefault: true)
         XCTAssertEqual(
             DefaultModelDisplay.detailDefaultRowTitle(for: .codex, allOptions: [option], isRefreshing: false),
-            DefaultModelDisplay.inheritedTitle(for: .codex, allOptions: [option], isRefreshing: false)
+            L10n.text("ui.default_model_follow_codex")
         )
         XCTAssertEqual(
             DefaultModelDisplay.detailDefaultRowTitle(

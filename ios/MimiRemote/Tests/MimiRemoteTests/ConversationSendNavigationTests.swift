@@ -275,6 +275,97 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(Set(store.appServerModelOptions.map(\.model)), ["codex-live", "claude-live"])
     }
 
+    func testCodexFirstTurnFollowsRefreshedCatalogAndKeepsExplicitPins() async throws {
+        let suite = "FirstTurnDefaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let old = CodexAppServerModelOption(
+            id: "gpt-6-astra", provider: "openai", runtimeProvider: "codex", supportedReasoningEfforts: ["medium"]
+        )
+        let current = CodexAppServerModelOption(
+            id: "gpt-6.3-astra", provider: "openai", runtimeProvider: "codex", isDefault: true,
+            supportedReasoningEfforts: ["high"], defaultReasoningEffort: "high"
+        )
+        let hidden = CodexAppServerModelOption(id: "hidden", runtimeProvider: "codex", isDefault: true, hidden: true)
+        let partial = [CodexAppServerModelOption(id: "opus", runtimeProvider: "claude", isDefault: true)]
+        let catalog = [hidden, old, current]
+        for (initial, pin, expected) in [
+            ([old], "", current), (partial, "", current), (partial, old.id, old),
+            (catalog, old.id, old), (catalog, current.id, current), (catalog, old.model, old)
+        ] {
+            defaults.set(pin, forKey: DefaultModelPreferences.codexModelOptionIDKey)
+            var options = CodexAppServerTurnOptions.default
+            DefaultModelPreferences.applyDefault(for: "codex", allOptions: initial, defaults: defaults, to: &options)
+            if pin.isEmpty {
+                XCTAssertNil(options.model)
+                XCTAssertNil(options.modelProvider)
+            }
+            let project = makeProject(id: "proj_codex_default")
+            let created = makeSession(id: "sess_codex_default", projectID: project.id, title: "Codex", status: "running", source: "codex")
+            let client = MockSessionStoreClient(
+                projects: [project], sessions: [], createSessionResponse: try makeCreateSessionResponse(session: created),
+                modelOptions: catalog
+            )
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+            )
+            await store.refreshAll(autoAttach: false)
+            let drafted = await store.createSession(projectID: project.id, prompt: "", resume: nil)
+            XCTAssertTrue(drafted)
+            let sent = await store.sendTurn(.init(prompt: "检查首条消息的模型", options: options.sanitizedForStandardComposer()))
+            XCTAssertTrue(sent)
+            let submitted = try XCTUnwrap(client.createPayloads.first?.turnOptions)
+            XCTAssertEqual(submitted.model, expected.model)
+            XCTAssertEqual(submitted.modelProvider, expected.provider)
+            XCTAssertEqual(submitted.reasoningEffort, expected == current ? .high : .medium)
+            XCTAssertNil(submitted.pendingCodexModelOptionID)
+            let request = try CodexAppServerRequestBuilder(allowlistedProjects: [project]).turnStart(
+                threadID: created.id, projectID: project.id, payload: .init(prompt: "检查首条消息的模型", options: submitted)
+            )
+            let params = try XCTUnwrap(request.params?.objectValue)
+            XCTAssertEqual(params["model"]?.stringValue, expected.model)
+            XCTAssertEqual(params["collaborationMode"]?.objectValue?["settings"]?.objectValue?["model"]?.stringValue, expected.model)
+            XCTAssertEqual(params["effort"]?.stringValue, submitted.reasoningEffort?.rawValue)
+            XCTAssertEqual(defaults.string(forKey: DefaultModelPreferences.codexModelOptionIDKey), pin)
+            store.clearConnectionData()
+        }
+    }
+
+    func testPendingCodexPinSurvivesDraftRestoreButYieldsToManualSelection() throws {
+        let suite = "PendingPin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pinned = CodexAppServerModelOption(id: "pinned", provider: "openai", runtimeProvider: "codex")
+        let current = CodexAppServerModelOption(id: "current", runtimeProvider: "codex", isDefault: true)
+        defaults.set(pinned.id, forKey: DefaultModelPreferences.codexModelOptionIDKey)
+        defaults.set("max", forKey: DefaultModelPreferences.codexReasoningEffortKey)
+        var draft = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "codex", allOptions: [], defaults: defaults, to: &draft)
+        XCTAssertNil(draft.model)
+        let decoded = try JSONDecoder().decode(CodexAppServerTurnOptions.self, from: JSONEncoder().encode(draft))
+        XCTAssertNil(decoded.pendingCodexModelOptionID)
+
+        let snapshot = ComposerModelSelectionSnapshot(options: draft)
+        var restored = CodexAppServerTurnOptions.default
+        snapshot.apply(to: &restored)
+        DefaultModelPreferences.resolvePendingCodexPin(in: &restored, allOptions: [current, pinned])
+        XCTAssertEqual(restored.model, pinned.model)
+        XCTAssertEqual(restored.modelProvider, pinned.provider)
+        XCTAssertEqual(restored.reasoningEffort, .max)
+        for follow in [false, true] {
+            snapshot.apply(to: &restored)
+            ModelReasoningGridCatalog.applySelection(
+                option: current, effort: .high, preservesServerDefault: follow,
+                fallbackRuntimeProvider: nil, to: &restored
+            )
+            DefaultModelPreferences.resolvePendingCodexPin(in: &restored, allOptions: [current, pinned])
+            XCTAssertEqual(restored.model, follow ? nil : current.model)
+            XCTAssertEqual(restored.reasoningEffort, .high)
+            XCTAssertNil(restored.pendingCodexModelOptionID)
+        }
+    }
+
     func testLocalCodexDraftDoesNotAdoptClaudeFromPartialModelCatalog() async throws {
         let project = makeProject(id: "proj_partial_models")
         let created = makeSession(id: "sess_partial_models", projectID: project.id, title: "Codex", status: "running", source: "codex")
