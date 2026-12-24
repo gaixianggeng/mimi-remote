@@ -906,6 +906,7 @@ extension SessionStore {
         historyHasMoreBeforeBySessionID = historyHasMoreBeforeBySessionID.filter { validSessionIDs.contains($0.key) }
         historySeenPreviousCursorsBySessionID = historySeenPreviousCursorsBySessionID.filter { validSessionIDs.contains($0.key) }
         historySessionsWithAdditionalPages.formIntersection(validSessionIDs)
+        economyHistorySessions.formIntersection(validSessionIDs)
         historyGapBoundaries = historyGapBoundaries.filter { validSessionIDs.contains($0.key) }
         historyFirstPageMarkers = historyFirstPageMarkers.filter { validSessionIDs.contains($0.key) }
         earlierHistoryFailures.formIntersection(validSessionIDs)

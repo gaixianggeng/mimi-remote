@@ -370,7 +370,10 @@ extension SessionStore {
             && (resumingTurnSessionID == sessionID || appLifecycleSuspendedSessionID == sessionID
                 || networkSuspendedSessionID == sessionID)
         applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: resumesSelection)
-        updateHistoryPageState(sessionID: sessionID, page: result.page, preserveExistingCursorOnEmptyPage: true)
+        updateHistoryPageState(
+            sessionID: sessionID, page: result.page, firstPageMode: job.loadMode,
+            preserveExistingCursorOnEmptyPage: true
+        )
         historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
         // thread/items/list。这时快照不完整，既不能标 .full 也不能清掉提示。
@@ -1060,7 +1063,8 @@ extension SessionStore {
             sessionID: sessionID,
             authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
             resumesStreamingItems: isRecovery && connectedSessionID != sessionID
-                && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil
+                && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil,
+            pageAnchors: firstPageAnchors(page, sessionID: sessionID)
         )
         conversationStore.reconcileUncertainGuidedMessages(
             sessionID: sessionID,
@@ -1134,36 +1138,44 @@ extension SessionStore {
         sessionID: SessionID,
         page: HistoryMessagesPage,
         requestedCursor: String? = nil,
+        firstPageMode: HistoryMessagesPage.LoadMode? = nil,
         preserveExistingCursorOnEmptyPage: Bool
     ) {
         recordHistorySnapshotSeq(page.snapshotSeq, sessionID: sessionID)
-        defer {
-            if let boundary = historyGapBoundaries[sessionID] {
-                if !page.historyMarkers.isDisjoint(with: boundary) || !canLoadEarlierHistory(sessionID: sessionID) {
-                    historyGapBoundaries.removeValue(forKey: sessionID)
-                } else {
-                    resumeHistoryGapIfNeeded(sessionID: sessionID)
-                }
-            }
-        }
+        defer { advanceHistoryGap(sessionID: sessionID, page: page, firstPage: requestedCursor == nil) }
         if requestedCursor == nil {
+            let wasEconomy = economyHistorySessions.contains(sessionID)
+            let economy = (firstPageMode ?? page.loadMode) == .economy
+            if economy {
+                economyHistorySessions.insert(sessionID)
+            } else {
+                economyHistorySessions.remove(sessionID)
+            }
             let markers = page.historyMarkers
-            let previous = historyFirstPageMarkers[sessionID] ?? []
-            let hasGap = page.hasMoreBefore && !previous.isEmpty && !markers.isEmpty
-                && previous.isDisjoint(with: markers)
-            if page.resetsPaginationContext || page.loadMode == .economy {
+            let previous = historyFirstPageMarkers[sessionID]
+            let hasGap = page.hasMoreBefore && !markers.isEmpty
+                && previous?.isEmpty == false && previous?.isDisjoint(with: markers) == true
+            if page.resetsPaginationContext || economy {
                 historyGapBoundaries.removeValue(forKey: sessionID)
-            } else if hasGap, historyGapBoundaries[sessionID] == nil,
-                      previous.contains(where: { $0.hasPrefix("turn:") }), !page.coveredTurns.isEmpty {
-                // 只有新旧快照都提供稳定轮次，才能自动追到交集。旧端的消息 ID 可能随刷新变化，
-                // 这时只恢复上翻入口，不能把一次刷新误判为需要自动下载整个会话。
-                historyGapBoundaries[sessionID] = previous
+            } else if hasGap, let previous, !previous.turns.isEmpty, !markers.turns.isEmpty {
+                if historyGapBoundaries[sessionID] == nil {
+                    historyGapBoundaries[sessionID] = HistoryGap(
+                        original: previous,
+                        // 缩略版读过的页还缺明细，切回完整模式时保留新链上的游标。
+                        checkpoint: wasEconomy ? nil : HistoryGap.Checkpoint(
+                            cursor: historyPreviousCursorBySessionID[sessionID],
+                            seenCursors: historySeenPreviousCursorsBySessionID[sessionID] ?? []
+                        ),
+                        newerTurns: markers.turns
+                    )
+                } else {
+                    historyGapBoundaries[sessionID]?.newerTurns = markers.turns
+                }
             }
             if !markers.isEmpty || page.resetsPaginationContext {
                 historyFirstPageMarkers[sessionID] = markers
             }
-            if hasGap || page.resetsPaginationContext || page.loadMode == .economy
-                || (historyLoadedQualityBySessionID[sessionID] == .summary && historyItemFailures[sessionID] == nil) {
+            if hasGap || page.resetsPaginationContext || economy || wasEconomy {
                 historySessionsWithAdditionalPages.remove(sessionID)
                 earlierHistoryFailures.remove(sessionID)
             }

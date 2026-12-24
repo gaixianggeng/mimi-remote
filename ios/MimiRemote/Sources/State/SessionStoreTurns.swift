@@ -551,8 +551,7 @@ extension SessionStore {
         }
         do {
             let client = try clientFactory()
-            let mode: HistoryMessagesPage.LoadMode = historyLoadedQualityBySessionID[session.id] == .summary
-                && historyItemFailures[session.id] == nil ? .economy : .full
+            let mode = historyPagingMode(sessionID: session.id)
             let page = try await readHistoryWindow(
                 client: client, sessionID: session.id, before: cursor,
                 limit: mode == .full ? fullHistoryPageLimit : economyHistoryPageLimit,
@@ -565,7 +564,8 @@ extension SessionStore {
                 page.messages,
                 sessionID: session.id,
                 authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
-                timelineMutationKind: .prepend
+                timelineMutationKind: .prepend,
+                pageAnchors: historyGapBoundaries[sessionID]?.anchors
             )
             conversationStore.reconcileUncertainGuidedMessages(
                 sessionID: session.id,
@@ -592,7 +592,7 @@ extension SessionStore {
                 _ = await loadHistory(
                     for: session,
                     quiet: selectedSessionID != session.id,
-                    loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full,
+                    loadMode: historyPagingMode(sessionID: session.id),
                     force: true,
                     reason: .authoritativeReopen,
                     allowPolicyRetry: false
@@ -603,7 +603,8 @@ extension SessionStore {
                 // 无效分页响应无法安全重试。保留已加载内容，但关闭入口，避免同一 cursor
                 // 被用户或自动流程反复请求。
                 closeHistoryPagination(sessionID: session.id)
-            } else if historyPolicyFailure(from: error) != nil || HistoryReadRetry.delay(error, attempt: 0) != nil {
+            } else if error is HistoryChunkFailure || historyPolicyFailure(from: error) != nil
+                || HistoryReadRetry.delay(error, attempt: 0) != nil {
                 earlierHistoryFailures.insert(sessionID)
                 return
             }

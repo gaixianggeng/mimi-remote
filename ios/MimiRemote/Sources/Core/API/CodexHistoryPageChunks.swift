@@ -25,23 +25,44 @@ enum HistoryReadRetry {
     }
 }
 
+/// 分块失败没有改变上游游标。只允许用户重新取清单，外层不能再自动重跑整页。
+enum HistoryChunkFailure: LocalizedError {
+    case invalidContent
+    case retriesExhausted(Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidContent: return AgentAPIError.invalidResponse.localizedDescription
+        case .retriesExhausted(let error): return error.localizedDescription
+        }
+    }
+}
+
 extension CodexAppServerSessionRuntime {
-    /// 仅在已经缩至一条的两种历史请求上协商分块。旧网关会过滤额外字段，仍按原协议响应。
+    /// 只有缩至一条时才协商分块。RPC 返回后先固定快照边界，不能等 REST 下载结束。
     func sendHistoryPage(
         _ request: CodexAppServerRequestSpec,
-        timeout: TimeInterval
-    ) async throws -> CodexAppServerJSONValue? {
-        guard var params = request.params?.objectValue, params["limit"]?.intValue == 1 else {
-            return try await sendRecoveringFromStaleInitialization(request, timeout: timeout)
+        timeout: TimeInterval,
+        firstPageSessionID: SessionID? = nil,
+        readChunk: ((String) async throws -> FileReadResponse)? = nil
+    ) async throws -> (value: CodexAppServerJSONValue?, boundary: HistoryReplayBoundary?) {
+        let negotiated = request.params?.objectValue?["limit"]?.intValue == 1
+        var spec = request
+        if negotiated, var params = request.params?.objectValue {
+            params["mimiHistoryChunks"] = .bool(true)
+            spec = CodexAppServerRequestSpec(method: request.method, params: .object(params))
         }
-        params["mimiHistoryChunks"] = .bool(true)
-        let spec = CodexAppServerRequestSpec(method: request.method, params: .object(params))
         let result = try await sendRecoveringFromStaleInitialization(spec, timeout: timeout)
-        guard let manifest = result?.objectValue?["mimiHistoryPage"] else { return result }
-        guard result?.objectValue?.count == 1 else { throw AgentAPIError.invalidResponse }
-        return try await Self.readHistoryChunks(manifest) { id in
-            try await self.readHistoryOutput(id: id)
+        let boundary = firstPageSessionID.map(makeHistoryReplayBoundary)
+        guard negotiated, let manifest = result?.objectValue?["mimiHistoryPage"] else {
+            return (result, boundary)
         }
+        guard result?.objectValue?.count == 1 else { throw HistoryChunkFailure.invalidContent }
+        let value = try await Self.readHistoryChunks(manifest) { id in
+            if let readChunk { return try await readChunk(id) }
+            return try await self.readHistoryOutput(id: id)
+        }
+        return (value, boundary)
     }
 
     /// 缓存允许相同字节块复用 ID。完整性和顺序由整页摘要验证，不能逐块解码 UTF-8。
@@ -55,7 +76,7 @@ extension CodexAppServerSessionRuntime {
               let digest = manifest["sha256"]?.stringValue, digest.utf8.count == 64,
               let ids = manifest["ids"]?.arrayValue,
               ids.count == (Int(size) + chunkSize - 1) / chunkSize else {
-            throw AgentAPIError.invalidResponse
+            throw HistoryChunkFailure.invalidContent
         }
         var data = Data()
         data.reserveCapacity(Int(size))
@@ -64,7 +85,7 @@ extension CodexAppServerSessionRuntime {
             guard let id = value.stringValue, id.utf8.count == 22,
                   id.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0)
                       || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else {
-                throw AgentAPIError.invalidResponse
+                throw HistoryChunkFailure.invalidContent
             }
             // 临时断网只重试当前块，避免中转到最后一块才断线时从头下载。
             var attempt = 0
@@ -73,8 +94,14 @@ extension CodexAppServerSessionRuntime {
                 do {
                     response = try await read(id)
                     break
+                } catch AgentAPIError.invalidResponse, AgentAPIError.decoding, AgentAPIError.server(404, _) {
+                    // REST 缓存过期或返回了损坏的块，不代表 turns/list 的游标失效。
+                    throw HistoryChunkFailure.invalidContent
                 } catch {
                     guard let delay = HistoryReadRetry.delay(error, attempt: attempt) else {
+                        if HistoryReadRetry.delay(error, attempt: 0) != nil {
+                            throw HistoryChunkFailure.retriesExhausted(error)
+                        }
                         throw error
                     }
                     attempt += 1
@@ -85,13 +112,17 @@ extension CodexAppServerSessionRuntime {
             guard response.path == "agentd-history-output://\(id)", response.size == Int64(expected),
                   response.contentBase64.utf8.count == ((expected + 2) / 3) * 4,
                   let chunk = Data(base64Encoded: response.contentBase64), chunk.count == expected else {
-                throw AgentAPIError.invalidResponse
+                throw HistoryChunkFailure.invalidContent
             }
             data.append(chunk)
         }
         try Task.checkCancellation()
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard actual == digest else { throw AgentAPIError.invalidResponse }
-        return try JSONDecoder().decode(CodexAppServerJSONValue.self, from: data)
+        guard actual == digest else { throw HistoryChunkFailure.invalidContent }
+        do {
+            return try JSONDecoder().decode(CodexAppServerJSONValue.self, from: data)
+        } catch {
+            throw HistoryChunkFailure.invalidContent
+        }
     }
 }

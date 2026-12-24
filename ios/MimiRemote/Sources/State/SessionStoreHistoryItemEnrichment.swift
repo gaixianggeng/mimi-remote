@@ -175,6 +175,7 @@ extension SessionStore {
     }
 
     func resumeHistoryItemEnrichmentIfNeeded(sessionID: SessionID) {
+        guard !economyHistorySessions.contains(sessionID) else { return }
         resumeHistoryGapIfNeeded(sessionID: sessionID)
         startHistoryItemEnrichment(sessionID: sessionID)
     }
@@ -223,6 +224,7 @@ extension SessionStore {
         earlierHistoryFailures = []
         historyFirstPageMarkers = [:]
         historyGapBoundaries = [:]
+        economyHistorySessions = []
     }
 
     private func runHistoryItemEnrichment(sessionID: SessionID, token: UUID) async {
@@ -410,7 +412,7 @@ extension SessionStore {
         publishHistoryItemPublication(publication, sessionID: sessionID)
         // 较早记录的一页缺失不改变首屏的回放基线和下一页的加载模式。
         let incomplete = historyItemFailures[sessionID]?.keys.contains { id in
-            state.firstPageTurns.contains(id) || historyFirstPageMarkers[sessionID]?.contains("turn:" + id) == true
+            state.firstPageTurns.contains(id) || historyFirstPageMarkers[sessionID]?.turns.contains(id) == true
         } ?? false
         guard incomplete else {
             if state.firstPageTurns.isEmpty && historyLoadedQualityBySessionID[sessionID] != .enriching { return }
@@ -461,7 +463,7 @@ extension SessionStore {
               state.queuedPageKeys.insert(failure.work.pageKey).inserted else { return }
         historyItemFailures[sessionID]?.removeValue(forKey: turnID)
         if historyItemFailures[sessionID]?.isEmpty == true { historyItemFailures.removeValue(forKey: sessionID) }
-        if historyFirstPageMarkers[sessionID]?.contains("turn:" + turnID) == true
+        if historyFirstPageMarkers[sessionID]?.turns.contains(turnID) == true
             || (historyFirstPageMarkers[sessionID] == nil && failure.work.continuation.isLatestTurn) {
             state.firstPageTurns.insert(turnID)
             historyLoadedQualityBySessionID[sessionID] = .enriching

@@ -26,18 +26,87 @@ final class ConversationHistoryContinuityTests: XCTestCase {
         XCTAssertEqual(result.objectValue?["nextCursor"]?.stringValue, "older")
         XCTAssertEqual(result.objectValue?["data"]?.stringValue?.hasSuffix("中文"), true)
         for corrupt in [false, true] {
+            var reads: [String] = []
             do {
                 _ = try await CodexAppServerSessionRuntime.readHistoryChunks(manifest) { id in
+                    reads.append(id)
                     if id == ids[1] && !corrupt { throw URLError(.networkConnectionLost) }
                     return chunk(id, invalid: id == ids[1])
                 }
                 XCTFail("缺块或内容不匹配不能发布半页")
-            } catch AgentAPIError.invalidResponse {
+            } catch HistoryChunkFailure.invalidContent {
                 XCTAssertTrue(corrupt)
-            } catch is URLError {
+                XCTAssertEqual(reads, ids)
+            } catch HistoryChunkFailure.retriesExhausted(let cause) {
                 XCTAssertFalse(corrupt)
+                XCTAssertEqual((cause as? URLError)?.code, .networkConnectionLost)
+                XCTAssertEqual(reads, [ids[0], ids[1], ids[1], ids[1]])
             }
         }
+    }
+
+    func testExpiredAndMalformedChunkResponsesDoNotInvalidateCursorOrMaskCredentialFailure() async throws {
+        let manifest: CodexAppServerJSONValue = .object([
+            "ids": .array([.string(String(repeating: "a", count: 22))]),
+            "byteCount": .int(1), "sha256": .string(String(repeating: "0", count: 64))
+        ])
+        for error in [AgentAPIError.invalidResponse, .server(status: 404, message: ""), .credentialsInvalid(status: 401)] {
+            do {
+                _ = try await CodexAppServerSessionRuntime.readHistoryChunks(manifest) { _ in throw error }
+                XCTFail("不能返回损坏或缺失的页面")
+            } catch HistoryChunkFailure.invalidContent {
+                XCTAssertFalse(error.invalidatesCredentials)
+            } catch let rejection as AgentAPIError {
+                XCTAssertTrue(error.invalidatesCredentials)
+                XCTAssertTrue(rejection.invalidatesCredentials)
+            }
+        }
+    }
+
+    func testChunkFailuresKeepOlderCursorForManualRetryWithoutRestartingPage() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        let id = history.session.id
+        try await history.read(21...30, next: "21")
+        try await history.read(11...20, before: "21", next: "11")
+        for error in [HistoryChunkFailure.invalidContent, .retriesExhausted(URLError(.networkConnectionLost))] {
+            let index = history.client.requestedMessageCursors.count
+            let load = Task { await history.store.loadEarlierHistoryForSelectedSession() }
+            try await history.waitUntil("等待按原游标请求") { history.client.requestedMessageCursors.count > index }
+            XCTAssertEqual(history.client.requestedMessageCursors[index], "11")
+            history.client.failHistoryRequest(at: index, with: error)
+            try await history.waitUntil("分块失败应停止自动重试") {
+                !history.store.isLoadingEarlierHistory(sessionID: id)
+            }
+            await load.value
+            XCTAssertEqual(history.client.requestedMessageCursors.count, index + 1)
+            XCTAssertTrue(history.store.earlierHistoryFailures.contains(id))
+            XCTAssertTrue(history.canLoadEarlier)
+            history.assertTimeline(11...30)
+            try await history.read(21...30, next: "21")
+            XCTAssertEqual(history.store.historyPreviousCursorBySessionID[id], "11")
+        }
+        try await history.read(1...10, before: "11")
+        history.assertTimeline(1...30)
+        XCTAssertFalse(history.store.earlierHistoryFailures.contains(id))
+        XCTAssertFalse(history.canLoadEarlier)
+    }
+
+    func testChunkRetryExhaustionDoesNotRestartItemList() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(1...3, detail: 2)
+        try await history.waitForItem(at: 0, turn: 2, cursor: nil)
+        history.client.resolveHistoryItemRequest(
+            at: 0, result: .failure(HistoryChunkFailure.retriesExhausted(URLError(.timedOut)))
+        )
+        try await history.waitUntil("停止自动请求，等待手动重试") { history.itemsFinished }
+        XCTAssertEqual(history.client.requestedItemContinuations.count, 1)
+        history.store.retryHistoryItem(sessionID: history.session.id, turnID: "t2")
+        try await history.waitForItem(at: 1, turn: 2, cursor: nil)
+        history.client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
+            messages: history.rows(2, includeDetail: true), itemIDs: ["q2", "tool2", "a2"], continuation: nil
+        ))
+        try await history.waitUntil("手动重试应补齐明细") { history.itemsFinished }
+        history.assertTimeline(1...3, detail: 2)
     }
 
     func testSummaryPagesShrinkAtSameCursorWithoutChangingLoadMode() async throws {
@@ -188,14 +257,86 @@ final class ConversationHistoryContinuityTests: XCTestCase {
             ))
         }
         try await history.waitUntil("交集页已提交") { !history.store.isLoadingEarlierHistory(sessionID: history.session.id) }
-        // 实现可在交集处接回已耗尽的旧窗口，也可继续沿新游标读到底。
-        if history.canLoadEarlier {
-            try await history.read(1...10, before: "10")
-        }
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "3", nil, "28", "19"])
+        XCTAssertNil(history.store.historyPreviousCursorBySessionID[history.session.id])
         history.assertTimeline(1...37)
         XCTAssertEqual(history.messages.prefix(originalIDs.count).map(\.id), originalIDs)
         XCTAssertFalse(history.canLoadEarlier)
         XCTAssertNil(history.store.selectedHistorySavingsNotice)
+    }
+
+    func testDisjointPagesKeepCursorOrderAtEqualTimestampsAndReconnectToDeepCursor() async throws {
+        for exhausted in [false, true] {
+            let history = HistoryFixture(appStore: makeIsolatedAppStore())
+            history.sameTime = true
+            try await history.read(11...20, next: "11")
+            try await history.read(1...10, before: "11", next: exhausted ? nil : "deep")
+            history.assertTimeline(1...20)
+            let originalIDs = history.messages.map(\.id)
+            try await history.read(31...40, next: "31", recovering: true)
+            for (index, range) in [(3, 21...30), (4, 11...20)] {
+                try await history.waitUntil("等待排他游标自动补页") {
+                    history.client.requestedMessageCursors.count > index
+                }
+                history.client.resolveHistoryRequest(at: index, with: HistoryMessagesPage(
+                    messages: range.flatMap { history.rows($0) },
+                    previousCursor: String(range.lowerBound), hasMoreBefore: true
+                ))
+            }
+            let id = history.session.id
+            try await history.waitUntil("等交集提交") { !history.store.isLoadingEarlierHistory(sessionID: id) }
+            history.assertTimeline(1...40)
+            XCTAssertEqual(history.messages.prefix(originalIDs.count).map(\.id), originalIDs)
+            XCTAssertEqual(history.client.requestedMessageCursors, [nil, "11", nil, "31", "21"])
+            XCTAssertNil(history.store.historyGapBoundaries[id])
+            XCTAssertEqual(history.canLoadEarlier, !exhausted)
+            XCTAssertEqual(history.store.historyPreviousCursorBySessionID[id], exhausted ? nil : "deep")
+            if !exhausted {
+                try await history.read(0...0, before: "deep")
+                history.assertTimeline(0...40)
+            }
+        }
+    }
+
+    func testSummaryChoiceWithOldItemFailureKeepsEarlierPagesInEconomyMode() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(11...20, next: "11", detail: 18)
+        try await history.waitForItem(at: 0, turn: 18, cursor: nil)
+        history.client.resolveHistoryItemRequest(at: 0, result: .failure(AgentAPIError.invalidResponse))
+        try await history.waitUntil("保留失败的明细") { history.itemsFinished }
+        XCTAssertNotNil(history.store.historyItemFailures[history.session.id]?["t18"])
+        try await history.read(11...20, next: "11", economy: true)
+        try await history.read(1...10, before: "11", economy: true)
+        XCTAssertEqual(history.client.requestedMessageLoadModes, [.full, .economy, .economy])
+        XCTAssertEqual(history.client.requestedItemContinuations.count, 1)
+        history.assertTimeline(1...20)
+        try await history.read(11...20, next: "full-11")
+        XCTAssertEqual(history.store.historyPreviousCursorBySessionID[history.session.id], "full-11")
+        try await history.read(1...10, before: "full-11")
+        XCTAssertEqual(history.client.requestedMessageLoadModes.suffix(2), [.full, .full])
+    }
+
+    func testNewPaginationContextDiscardsPreviousGapAndDeepCursor() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        try await history.read(11...20, next: "11")
+        try await history.read(1...10, before: "11", next: "deep")
+        let id = history.session.id
+        history.store.selectedSessionID = nil
+        history.store.updateHistoryPageState(
+            sessionID: id, page: HistoryMessagesPage(
+                messages: history.rows(40), previousCursor: "40", hasMoreBefore: true
+            ), preserveExistingCursorOnEmptyPage: false
+        )
+        XCTAssertNotNil(history.store.historyGapBoundaries[id])
+        history.store.updateHistoryPageState(
+            sessionID: id, page: HistoryMessagesPage(
+                messages: history.rows(20), previousCursor: "new", hasMoreBefore: true,
+                resetsPaginationContext: true
+            ), preserveExistingCursorOnEmptyPage: false
+        )
+        XCTAssertNil(history.store.historyGapBoundaries[id])
+        XCTAssertEqual(history.store.historyPreviousCursorBySessionID[id], "new")
+        XCTAssertEqual(history.store.historySeenPreviousCursorsBySessionID[id], ["new"])
     }
 
     func testEarlierTurnPageRetriesTemporaryDisconnectAtOriginalCursor() async throws {
@@ -262,6 +403,7 @@ private final class HistoryFixture {
         store.selectedSessionID = session.id
     }
 
+    var sameTime = false
     var messages: [ConversationMessage] { store.conversationStore.messages(for: session.id) }
     var canLoadEarlier: Bool { store.canLoadEarlierHistory(sessionID: session.id) }
     var itemsFinished: Bool { store.historyItemEnrichmentBySessionID[session.id] == nil }
@@ -272,7 +414,7 @@ private final class HistoryFixture {
             return CodexHistoryMessage(
                 id: "appserver:t\(number):\(item)", role: role,
                 kind: key == "tool" ? .commandSummary : .message, content: item,
-                createdAt: Date(timeIntervalSince1970: Double(number * 10 + offset)),
+                createdAt: Date(timeIntervalSince1970: sameTime ? 100 : Double(number * 10 + offset)),
                 turnID: "t\(number)", itemID: item, timelineOrdinal: includeDetail ? Int64(offset) : nil,
                 turnLifecycle: .completed
             )
@@ -288,7 +430,8 @@ private final class HistoryFixture {
         next: String? = nil,
         detail: Int? = nil,
         recovering: Bool = false,
-        disconnectOnce: Bool = false
+        disconnectOnce: Bool = false,
+        economy: Bool = false
     ) async throws {
         let continuation = detail.map { number in
             HistoryTurnItemsContinuation(
@@ -299,6 +442,7 @@ private final class HistoryFixture {
         }
         let page = HistoryMessagesPage(
             messages: turns.flatMap { rows($0) }, previousCursor: next, hasMoreBefore: next != nil,
+            loadMode: economy ? .economy : .full,
             itemContinuations: continuation.map { [$0] } ?? [],
             turnStates: turns.map { HistoryTurnState(id: "t\($0)", lifecycle: .completed) }
         )
@@ -308,6 +452,8 @@ private final class HistoryFixture {
             defer { finished = true }
             if cursor != nil {
                 await store.loadEarlierHistoryForSelectedSession()
+            } else if economy {
+                await store.loadSummaryHistoryForSelectedSession()
             } else if recovering {
                 let generation = store.beginRecoveryHistoryGeneration()
                 let loaded = await store.reconcileHistoryForRecovery(

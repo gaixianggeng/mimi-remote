@@ -1,11 +1,36 @@
 import Foundation
 
+struct HistoryWindowMarkers {
+    let messages: Set<MessageID>
+    let turns: Set<TurnID>
+
+    var isEmpty: Bool { messages.isEmpty && turns.isEmpty }
+
+    func isDisjoint(with other: Self) -> Bool {
+        turns.isDisjoint(with: other.turns) && messages.isDisjoint(with: other.messages)
+    }
+}
+
+/// 补页沿新游标往回读，旧窗口的分页进度只在确认接回同一上下文后复用。
+struct HistoryGap {
+    struct Checkpoint {
+        let cursor: String?
+        let seenCursors: Set<String>
+    }
+
+    let original: HistoryWindowMarkers
+    let checkpoint: Checkpoint?
+    var newerTurns: Set<TurnID>
+
+    var anchors: ConversationTimelineReducer.PageAnchors {
+        .init(olderTurns: original.turns, newerTurns: newerTurns)
+    }
+}
+
 extension HistoryMessagesPage {
-    /// 判断刷新后的首屏是否仍接得上原窗口。实时事件可能已经写入正文，不能用整个时间线判断。
-    var historyMarkers: Set<String> {
-        var keys = Set(messages.map { "message:" + $0.id })
-        keys.formUnion(coveredTurns.map { "turn:" + $0 })
-        return keys
+    /// 实时事件可能已经写入正文，不能用整个时间线判断新旧首屏是否相交。
+    var historyMarkers: HistoryWindowMarkers {
+        HistoryWindowMarkers(messages: Set(messages.map(\.id)), turns: coveredTurns)
     }
 
     var coveredTurns: Set<TurnID> {
@@ -19,6 +44,47 @@ extension HistoryMessagesPage {
 }
 
 extension SessionStore {
+    func historyPagingMode(sessionID: SessionID) -> HistoryMessagesPage.LoadMode {
+        if economyHistorySessions.contains(sessionID) { return .economy }
+        // 不支持明细的旧端只读摘要。单轮明细失败也会降为 summary，但完整读取仍可继续。
+        if historyLoadedQualityBySessionID[sessionID] == .summary, historyItemFailures[sessionID] == nil {
+            return .economy
+        }
+        return .full
+    }
+
+    /// 只给确认向前滑动的独立首屏设置旧窗口下界。跨上下文和没有稳定轮次的旧端不自动追页。
+    func firstPageAnchors(
+        _ page: HistoryMessagesPage, sessionID: SessionID
+    ) -> ConversationTimelineReducer.PageAnchors? {
+        guard !page.resetsPaginationContext, page.loadMode == .full, page.hasMoreBefore,
+              let previous = historyFirstPageMarkers[sessionID], !previous.turns.isEmpty,
+              !page.coveredTurns.isEmpty, previous.isDisjoint(with: page.historyMarkers) else { return nil }
+        return .init(olderTurns: previous.turns, newerTurns: [])
+    }
+
+    func advanceHistoryGap(sessionID: SessionID, page: HistoryMessagesPage, firstPage: Bool) {
+        guard let gap = historyGapBoundaries[sessionID] else { return }
+        guard canLoadEarlierHistory(sessionID: sessionID) else {
+            historyGapBoundaries.removeValue(forKey: sessionID)
+            return
+        }
+        if !gap.original.isDisjoint(with: page.historyMarkers) {
+            historyGapBoundaries.removeValue(forKey: sessionID)
+            if let checkpoint = gap.checkpoint {
+                historyPreviousCursorBySessionID[sessionID] = checkpoint.cursor
+                historyHasMoreBeforeBySessionID[sessionID] = checkpoint.cursor != nil
+                historySeenPreviousCursorsBySessionID[sessionID] = checkpoint.seenCursors
+            }
+            return
+        }
+        // 窗口内刷新保留补页位置，不能把锚点退回到最新首屏。
+        if !firstPage, !page.messages.isEmpty {
+            historyGapBoundaries[sessionID]?.newerTurns = page.coveredTurns
+        }
+        resumeHistoryGapIfNeeded(sessionID: sessionID)
+    }
+
     /// 离线新增超过一屏，最上面已经有旧正文。自动沿新游标回填两个窗口之间的缺口；
     /// 命中原窗口后即停。一次只调度一页，下一页由成功提交触发，切主机或换代立即失效。
     func resumeHistoryGapIfNeeded(sessionID: SessionID) {
