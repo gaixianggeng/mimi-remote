@@ -85,13 +85,15 @@ extension ComposerView {
                 Text(ComposerTurnSettingsPolicy.unavailableMenuNotice)
             }
         } label: {
-            composerToolbarControlLabel(
-                title: usesIntegratedPhoneComposer || !usesNarrowComposerLayout ? L10n.text("ui.model") : nil,
-                systemImage: usesNarrowComposerLayout && !usesIntegratedPhoneComposer ? "cpu" : nil,
-                trailingSystemImage: "lock.fill",
-                usesCondensedTitle: usesIntegratedPhoneComposer,
-                accessibilityLabel: L10n.text("ui.model")
-            )
+            ViewThatFits(in: .horizontal) {
+                Label(L10n.text("ui.model"), systemImage: "lock.fill")
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .fixedSize()
+                Image(systemName: "lock.fill")
+            }
+            .composerCapsule()
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.model"))
@@ -107,33 +109,24 @@ extension ComposerView {
 
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
-        let visibleTitle = usesCompactTitle ? compactModelPickerTitle : modelPickerTriggerTitle
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            if usesIntegratedPhoneComposer || (usesCompactTitle && showsTitle) {
-                compactModelLabel
-            } else {
-                composerToolbarControlLabel(
-                    // 分屏使用紧凑标题，完整名称通过 accessibilityValue 提供。
-                    title: showsTitle ? visibleTitle : nil,
-                    // 有名称时用展开箭头提示可选，只在名称放不下时退回图标。
-                    systemImage: showsTitle ? nil : "cpu",
-                    trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
-                        usesCompactMetrics: usesCompactComposerMetrics,
-                        isFastModeSelected: hasAcceleratedServiceTierSelected
-                    ) ? "bolt.fill" : (showsTitle && !usesCompactTitle ? "chevron.down" : nil),
-                    titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
-                        tier: composerTier,
-                        availableWidth: availableWidth,
-                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
-                        fontScale: themeStore.fontScale
-                    ),
-                    usesCondensedTitle: usesCompactTitle,
-                    fallbackTitle: showsTitle ? compactModelPickerTitle : nil,
-                    accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
+            if showsTitle || usesIntegratedPhoneComposer {
+                ComposerModelCapsule(
+                    title: selectedModelOption?.title ?? selectedModelSummaryTitle,
+                    effort: modelCapsuleEffort,
+                    showsFastIndicator: hasAcceleratedServiceTierSelected
                 )
+                .frame(maxWidth: usesCompactTitle ? nil : modelCapsuleWidth, alignment: .leading)
                 .contentTransition(.opacity)
+            } else {
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 17, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .composerCircle()
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -149,34 +142,22 @@ extension ComposerView {
         }
     }
 
-    /// 手机优先完整名称，窄分屏优先带推理档位的短名。两者都按实测空间退到短名或图标，
-    /// 保留同一个入口、完整的辅助功能值和独立的操作命中区。
-    private var compactModelLabel: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        let title = usesIntegratedPhoneComposer
-            ? (selectedModelOption?.title ?? selectedModelSummaryTitle)
-            : compactModelPickerTitle
-        let shortName = effectiveModelID.flatMap {
-            ModelReasoningGridCatalog.compactTriggerTitle(for: $0, layout: modelReasoningGridLayout)
-        } ?? selectedModelSummaryTitle
-        return HStack(spacing: 5) {
-            ViewThatFits(in: .horizontal) {
-                Text(title).fixedSize()
-                Text(shortName).fixedSize()
-                Image(systemName: "cpu")
-                    .font(themeStore.uiFont(size: 17, weight: .medium))
-            }
-            .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-            if hasAcceleratedServiceTierSelected {
-                Image(systemName: "bolt.fill")
-                    .foregroundStyle(tokens.accent)
-            }
-            Image(systemName: "chevron.down")
-        }
-        .font(themeStore.uiFont(size: 11, weight: .semibold))
-        .foregroundStyle(tokens.conversationSecondaryText)
-        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-        .contentShape(Rectangle())
+    private var modelCapsuleWidth: CGFloat {
+        ConversationLayout.composerModelTitleMaxWidth(
+            tier: composerTier,
+            availableWidth: availableWidth,
+            showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
+            fontScale: themeStore.fontScale
+        ) + 20
+    }
+
+    /// 和模型矩阵使用相同的档位来源。默认模型尚未确认时不推断一个推理档位。
+    private var modelCapsuleEffort: String? {
+        guard effectiveModelID != nil else { return nil }
+        let effort = developerModeEnabled && modelReasoningGridLayout.kind != .deepSeek
+            ? composerState.turnOptions.reasoningEffort
+            : selectedModelGridSelection.effort
+        return effort.map { ModelReasoningGridCatalog.effortTitle($0, kind: modelReasoningGridLayout.kind) }
     }
 
     /// 会话输入卡、待发送预览、模型九宫格和「+」面板请求同一套悬浮玻璃。
@@ -310,23 +291,6 @@ extension ComposerView {
                   ? composerState.turnOptions.reasoningEffort
                   : selectedModelGridSelection.effort,
               let title = ModelReasoningGridCatalog.triggerTitle(
-                  for: selectedModel,
-                  effort: selectedEffort,
-                  layout: modelReasoningGridLayout
-              )
-        else {
-            return selectedModelSummaryTitle
-        }
-        return title
-    }
-
-    var compactModelPickerTitle: String {
-        if modelReasoningGridLayout.kind == .deepSeek { return selectedModelSummaryTitle }
-        guard let selectedModel = effectiveModelID,
-              let selectedEffort = developerModeEnabled
-                  ? composerState.turnOptions.reasoningEffort
-                  : selectedModelGridSelection.effort,
-              let title = ModelReasoningGridCatalog.compactTriggerTitle(
                   for: selectedModel,
                   effort: selectedEffort,
                   layout: modelReasoningGridLayout
@@ -862,3 +826,73 @@ private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     }
 }
 #endif
+
+/// 普通会话和发到电脑共用。只收缩可见文字，按钮上的读屏值和模型矩阵始终保留完整设置。
+struct ComposerModelCapsule: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = ConversationMetrics.metadataSize
+
+    let title: String
+    var effort: String? = nil
+    var showsFastIndicator = false
+
+    static func compactName(_ title: String) -> String {
+        if title.lowercased().hasPrefix("gpt-"), title.count > 4 {
+            return String(title.dropFirst(4)).replacingOccurrences(of: "-", with: " ")
+        }
+        if title.hasPrefix("Claude "), title.count > 7 {
+            return String(title.dropFirst(7))
+        }
+        return title
+    }
+
+    var body: some View {
+        let short = Self.compactName(title)
+        let compactEffort = effort == "Extra High" ? "XH" : effort
+        let tokens = themeStore.tokens(for: colorScheme)
+        HStack(spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                modelName(title, strength: effort)
+                if short != title || compactEffort != effort {
+                    modelName(short, strength: compactEffort)
+                }
+                if effort != nil {
+                    modelName(short, strength: nil)
+                }
+                if labelSize <= 16 {
+                    Text(short)
+                        .font(themeStore.uiFont(size: 12, weight: .medium))
+                        .tracking(-0.3)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 16, weight: .medium))
+            }
+            if showsFastIndicator {
+                Image(systemName: "bolt.fill")
+                    .font(themeStore.uiFont(size: 11, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(tokens.conversationPrimaryText)
+        .composerCapsule()
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func modelName(_ name: String, strength: String?) -> some View {
+        HStack(spacing: 4) {
+            Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
+            if let strength {
+                Text(strength)
+                    .font(themeStore.uiFont(size: labelSize))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+            }
+        }
+        .lineLimit(1)
+        .fixedSize()
+    }
+}

@@ -178,7 +178,10 @@ struct ConversationTimelineView: View {
             let repeatsObservation = liveStatus?.readiness == .observing
                 && explicitSessionID == nil
                 && (sessionStore.selectedWriterConflictLease != nil || sessionStore.selectedSessionControlNotice != nil)
-            if repeatsObservation {
+            let syncInComposer = explicitSessionID == nil && phoneKeyboardVisible != nil
+                && liveStatus?.readiness == .observingComputerRunning
+                && sessionStore.showsDesktopSyncInComposer
+            if repeatsObservation || syncInComposer {
                 tailStatus = nil
             } else {
                 tailStatus = liveStatus.map { .live($0) }
@@ -220,7 +223,6 @@ struct ConversationTimelineView: View {
             tokens: tokens,
             snapshotRevision: timelineSnapshot.revision
         )
-        let tailSentinelHeight = max(1, systemMinimumRowContentHeight(insets: EdgeInsets()))
         let keyboardDismissMode: UIScrollView.KeyboardDismissMode =
             (phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil)
             ? .onDrag : .interactive
@@ -233,7 +235,7 @@ struct ConversationTimelineView: View {
                     listResetKey: timelineListIdentity.hashValue,
                     epoch: timelineListIdentity.presentationGeneration,
                     rows: collectionRows,
-                    tailSentinelHeight: tailSentinelHeight,
+                    tailSentinelHeight: ConversationMetrics.timelineTailSentinelHeight,
                     contentInsets: UIEdgeInsets(
                         top: allowsTopUnderlap ? proxy.safeAreaInsets.top : 0,
                         left: 0,
@@ -354,7 +356,7 @@ struct ConversationTimelineView: View {
         crossSessionOriginMessageID: UUID?,
         skills: [SkillCapability],
         timestampSeparator: String?,
-        repeatsTimestamp: Bool,
+        timestampPlacement: ConversationTimestampPlacement,
         tokens: ThemeTokens
     ) -> some View {
 #if DEBUG
@@ -392,7 +394,7 @@ struct ConversationTimelineView: View {
                 )
             }
         }
-        .environment(\.conversationRepeatedTimestamp, repeatsTimestamp)
+        .environment(\.conversationTimestampPlacement, timestampPlacement)
         .modifier(ConversationHistoryAnchorGeometryModifier(
             // List 只实例化视口附近的少量 cell。持续量这些真实行，才能在派生行 ID
             // 重建时仍按 raw message UUID 选中锚点。
@@ -497,38 +499,55 @@ struct ConversationTimelineView: View {
                 .equatable()
                 .padding(.leading, 12)
         case .processGroup(let group):
-            ConversationProcessGroupRow(
+            let paired = ConversationTimelineItem.pairedChanges(after: index, in: timelineItems)
+            let process = ConversationProcessGroupRow(
                 group: group, layout: layout,
                 showsDetailedTranscript: showsDetailedTranscript,
-                toggle: { toggleProcess(group) }
+                toggle: { toggleProcess(group) },
+                inline: paired != nil
             )
-            .equatable()
+            if let changes = paired {
+                fileActions(changes, at: index + 1, in: timelineItems, provider: provider, process: process)
+            } else {
+                process.equatable()
+            }
         case .fileChanges(let changes):
-            let workspacePath = sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir
-            let summary = turnFileChangesSummary(
-                for: changes,
-                at: index,
-                in: timelineItems,
-                provider: provider,
-                workspacePath: workspacePath
-            )
-            TurnFilesCapsuleBar(
-                summary: summary,
-                maxWidth: layout.assistantBubbleMaxWidth,
-                previewingPath: previewingTurnFilePath,
-                previewError: turnFilePreviewError,
-                onOpenChangesSheet: {
-                    if summary.modifiedFiles.isEmpty && summary.referencedFiles.isEmpty {
-                        showFileChanges(changes)
-                    } else {
-                        presentedTurnFiles = TurnFilesSheetContext(summary: summary, workspacePath: workspacePath)
-                    }
-                },
-                onPreviewReference: { reference in
-                    Task { await previewTurnFileReference(reference) }
-                }
-            )
+            fileActions(changes, at: index, in: timelineItems, provider: provider)
         }
+    }
+
+    private func fileActions(
+        _ changes: ConversationFileChanges,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
+        provider: ConversationTimelineProvider,
+        process: ConversationProcessGroupRow? = nil
+    ) -> some View {
+        let workspacePath = sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir
+        let summary = turnFileChangesSummary(
+            for: changes,
+            at: index,
+            in: timelineItems,
+            provider: provider,
+            workspacePath: workspacePath
+        )
+        return TurnFilesCapsuleBar(
+            summary: summary,
+            maxWidth: layout.assistantBubbleMaxWidth,
+            previewingPath: previewingTurnFilePath,
+            previewError: turnFilePreviewError,
+            onOpenChangesSheet: {
+                if summary.modifiedFiles.isEmpty && summary.referencedFiles.isEmpty {
+                    showFileChanges(changes)
+                } else {
+                    presentedTurnFiles = TurnFilesSheetContext(summary: summary, workspacePath: workspacePath)
+                }
+            },
+            onPreviewReference: { reference in
+                Task { await previewTurnFileReference(reference) }
+            },
+            process: process
+        )
     }
 
     private func isAssistantDocumentFollowedByFileChanges(
@@ -1211,15 +1230,21 @@ struct ConversationTimelineView: View {
                 }.frame(minHeight: 44))
             })
         }
+        let lastReplyIndex = ConversationTimestampSeparatorPolicy.lastReplyIndex(in: timelineItems)
         for index in timelineItems.indices {
             let item = timelineItems[index]
             if !missing.isEmpty, let turn = item.turnID { appendRetry(turn) }
+            if case .fileChanges = item,
+               ConversationTimelineItem.pairedChanges(after: index - 1, in: timelineItems) != nil {
+                continue
+            }
             let timestamp = timestampSeparators[item.id]
             let insets = layout.timelineRowInsets(
                 at: index, in: timelineItems, hasTimestamp: timestamp != nil
             )
-            let repeatsTimestamp = ConversationTimestampSeparatorPolicy.repeatsCaption(
-                at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+            let timestampPlacement = ConversationTimestampSeparatorPolicy.placement(
+                at: index, in: timelineItems, lastReplyIndex: lastReplyIndex,
+                hasSeparator: timestamp != nil, calendar: calendar
             )
             let minRowHeight = item.isActivityStep ? 0 : defaultMinListRowHeight
             let contentHash = rowContentHash(
@@ -1227,7 +1252,7 @@ struct ConversationTimelineView: View {
                 at: index,
                 in: timelineItems,
                 timestamp: timestamp,
-                repeatsTimestamp: repeatsTimestamp,
+                timestampPlacement: timestampPlacement,
                 insets: insets,
                 rowContext: rowContext,
                 snapshotRevision: snapshotRevision
@@ -1258,7 +1283,7 @@ struct ConversationTimelineView: View {
                             crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
                             skills: rowContext.skills,
                             timestampSeparator: timestamp,
-                            repeatsTimestamp: repeatsTimestamp,
+                            timestampPlacement: timestampPlacement,
                             tokens: tokens
                         )
                     )
@@ -1320,14 +1345,14 @@ struct ConversationTimelineView: View {
         at index: Int,
         in timelineItems: [ConversationTimelineItem],
         timestamp: String?,
-        repeatsTimestamp: Bool,
+        timestampPlacement: ConversationTimestampPlacement,
         insets: EdgeInsets,
         rowContext: ConversationTimelineFrozenRowContext,
         snapshotRevision: Int
     ) -> Int {
         var hasher = Hasher()
         hasher.combine(timestamp)
-        hasher.combine(repeatsTimestamp)
+        hasher.combine(timestampPlacement)
         hasher.combine(insets.top)
         hasher.combine(insets.leading)
         hasher.combine(insets.bottom)
@@ -1372,57 +1397,11 @@ struct ConversationTimelineView: View {
             hasher.combine(group.failedCount)
             hasher.combine(group.messages.count)
             hasher.combine(group.messages.last?.id)
+            if let changes = ConversationTimelineItem.pairedChanges(after: index, in: timelineItems) {
+                hashFileActions(changes, at: index + 1, in: timelineItems, into: &hasher)
+            }
         case .fileChanges(let changes):
-            hasher.combine(changes.id)
-            hasher.combine(changes.messageIDs)
-            hasher.combine(previewingTurnFilePath)
-            hasher.combine(turnFilePreviewError)
-            hasher.combine(sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir)
-            if index > 0,
-               case .message(let previous) = timelineItems[index - 1],
-               previous.role == .assistant,
-               previous.kind == .message,
-               previous.activityPayload == nil {
-                hasher.combine(previous.id)
-                hasher.combine(previous.revision)
-                hasher.combine(previous.sendStatus)
-                hasher.combine(previous.renderFingerprint)
-            }
-            let neededIDs = Set(changes.messageIDs)
-            var matched = 0
-            var cursor = index - 1
-            while cursor >= 0 && matched < neededIDs.count {
-                switch timelineItems[cursor] {
-                case .processGroup(let group):
-                    for msg in group.messages where neededIDs.contains(msg.id) {
-                        hasher.combine(msg.id)
-                        hasher.combine(msg.revision)
-                        hasher.combine(msg.activityPayload)
-                        matched += 1
-                    }
-                case .activity(let msg), .processMessage(let msg):
-                    if neededIDs.contains(msg.id) {
-                        hasher.combine(msg.id)
-                        hasher.combine(msg.revision)
-                        hasher.combine(msg.activityPayload)
-                        matched += 1
-                    }
-                case .message(let msg):
-                    if msg.role == .user {
-                        cursor = -1
-                        continue
-                    }
-                    if neededIDs.contains(msg.id) {
-                        hasher.combine(msg.id)
-                        hasher.combine(msg.revision)
-                        hasher.combine(msg.activityPayload)
-                        matched += 1
-                    }
-                case .fileChanges, .progress:
-                    break
-                }
-                cursor -= 1
-            }
+            hashFileActions(changes, at: index, in: timelineItems, into: &hasher)
         case .progress(let turnID):
             hasher.combine(turnID)
             if let scope = presentedSnapshot.scope,
@@ -1435,6 +1414,64 @@ struct ConversationTimelineView: View {
             }
         }
         return hasher.finalize()
+    }
+
+    private func hashFileActions(
+        _ changes: ConversationFileChanges,
+        at index: Int,
+        in timelineItems: [ConversationTimelineItem],
+        into hasher: inout Hasher
+    ) {
+        hasher.combine(changes.id)
+        hasher.combine(changes.messageIDs)
+        hasher.combine(previewingTurnFilePath)
+        hasher.combine(turnFilePreviewError)
+        hasher.combine(sessionStore.selectedProject?.path ?? sessionStore.selectedSession?.dir)
+        if index > 0,
+           case .message(let previous) = timelineItems[index - 1],
+           previous.role == .assistant,
+           previous.kind == .message,
+           previous.activityPayload == nil {
+            hasher.combine(previous.id)
+            hasher.combine(previous.revision)
+            hasher.combine(previous.sendStatus)
+            hasher.combine(previous.renderFingerprint)
+        }
+        let neededIDs = Set(changes.messageIDs)
+        var matched = 0
+        var cursor = index - 1
+        while cursor >= 0 && matched < neededIDs.count {
+            switch timelineItems[cursor] {
+            case .processGroup(let group):
+                for msg in group.messages where neededIDs.contains(msg.id) {
+                    hasher.combine(msg.id)
+                    hasher.combine(msg.revision)
+                    hasher.combine(msg.activityPayload)
+                    matched += 1
+                }
+            case .activity(let msg), .processMessage(let msg):
+                if neededIDs.contains(msg.id) {
+                    hasher.combine(msg.id)
+                    hasher.combine(msg.revision)
+                    hasher.combine(msg.activityPayload)
+                    matched += 1
+                }
+            case .message(let msg):
+                if msg.role == .user {
+                    cursor = -1
+                    continue
+                }
+                if neededIDs.contains(msg.id) {
+                    hasher.combine(msg.id)
+                    hasher.combine(msg.revision)
+                    hasher.combine(msg.activityPayload)
+                    matched += 1
+                }
+            case .fileChanges, .progress:
+                break
+            }
+            cursor -= 1
+        }
     }
 
     private func liveStatusContentHash(_ content: ConversationLiveStatusRow.Content) -> Int {

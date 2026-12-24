@@ -212,7 +212,7 @@ final class ConversationTimelineScrollController {
             } else if visibleTailChanged || snapshot.changes.containsHistoryChange || snapshot.changes.contains(.localSubmission) {
                 pending = .tail(animated: snapshot.changes.contains(.localSubmission), reason: .snapshot)
                 if snapshot.changes.containsHistoryChange, structureChanged, !snapshot.changes.contains(.localSubmission) {
-                    viewport.beginTailTransition(messageRowCount: snapshot.rows.count, canvas: canvas())
+                    viewport.beginTailTransition(messageRowCount: snapshot.renderedRowCount, canvas: canvas())
                 }
             }
         case .readingHistory:
@@ -237,7 +237,7 @@ final class ConversationTimelineScrollController {
                 // 原行短暂离屏时，定位命令不能排在媒体的延时任务之后。
                 pendingWork?.cancel()
                 pendingWork = nil
-                viewport.beginHistoryTransition(for: anchor, messageRowCount: snapshot.rows.count, canvas: canvas())
+                viewport.beginHistoryTransition(for: anchor, messageRowCount: snapshot.renderedRowCount, canvas: canvas())
             }
         }
         return true
@@ -678,6 +678,13 @@ final class ConversationTimelineScrollController {
         switch pending {
         case let .tail(shouldAnimate, source):
             guard mode != .readingHistory else { self.pending = nil; return }
+            // 列表挂到窗口前也会自测量并补偿偏移。若已贴底，跳过这次布局回写，
+            // 不消费首屏交接、主动定位或之后由视口尺寸变化触发的必要修正。
+            if source == .layout, mode == .followingTail, let position = nativeTailMetrics ?? viewport.metrics,
+               position.contentHeight > 0, abs(position.maximumOffsetY - position.contentOffsetY) < 0.5 {
+                self.pending = nil
+                return
+            }
             target = .tail
             animated = shouldAnimate
             reason = mode == .initialPositioning ? .initial : source

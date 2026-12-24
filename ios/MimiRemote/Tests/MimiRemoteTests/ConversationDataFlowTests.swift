@@ -2369,6 +2369,19 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertEqual(compactSubmitted.messages.first?.stableID, "input-submitted")
     }
 
+    func testTimelineRecognizesResolvedHistoryInEitherLanguageWithoutHidingPrompts() {
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            func input(_ key: String) -> ConversationMessage {
+                ConversationMessage(role: .system, kind: .userInput, content: L10n.text(key, language: language))
+            }
+            XCTAssertEqual(input("ui.additional_information_has_been_submitted").timelineUserInputOutcome, .submitted)
+            XCTAssertEqual(input("ui.boot_input_submitted").timelineUserInputOutcome, .submitted)
+            XCTAssertEqual(input("ui.additional_information_skipped").timelineUserInputOutcome, .skipped)
+            XCTAssertEqual(input("ui.boot_input_skipped").timelineUserInputOutcome, .skipped)
+            XCTAssertNil(input("ui.waiting_for_boot_input").timelineUserInputOutcome)
+        }
+    }
+
     func testTimelineBuilderKeepsInteractiveMessagesVisibleDuringActiveTurn() {
         let base = Date(timeIntervalSince1970: 2_200)
         let command = ConversationMessage(

@@ -3,11 +3,11 @@ import SwiftUI
 
 struct ConversationMessageContent: View {
     var typography = ConversationTypography()
-    @Environment(\.conversationRepeatedTimestamp) private var repeatsTimestamp
+    @Environment(\.conversationTimestampPlacement) private var timestampPlacement
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     private var showsTimestamp: Bool {
-        !repeatsTimestamp || voiceOverEnabled
+        timestampPlacement.showsInline(voiceOver: voiceOverEnabled)
     }
 
     @EnvironmentObject private var themeStore: ThemeStore

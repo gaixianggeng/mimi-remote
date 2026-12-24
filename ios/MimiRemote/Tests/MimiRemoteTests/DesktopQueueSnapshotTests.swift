@@ -6,6 +6,149 @@ import XCTest
 
 @MainActor
 final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
+    func testFullAccessPhoneComposerExpandsWithoutLosingThePermissionAction() async throws {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { throw MockError.unimplemented }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let session = makeSession(
+            id: "composer", projectID: "Mimi Remote", title: "会话布局", status: "history",
+            source: "codex", runtimeProvider: "codex"
+        )
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        store.activePermissionProfileBySessionID[session.id] = .init(id: ":danger-full-access")
+        store.appServerModelOptions = [
+            CodexAppServerModelOption(
+                id: "gpt-6.3-astra", title: "GPT-6.3-Astra", isDefault: true,
+                supportedReasoningEfforts: ["ultra"], defaultReasoningEffort: "ultra"
+            )
+        ]
+        var heights: [CGFloat] = []
+        for editing in [false, true] {
+            let image = try await render(width: 402, scheme: .light, padding: 8) {
+                ComposerView(availableWidth: 386)
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environment(\.horizontalSizeClass, .compact)
+                    .environment(\.phoneConversationKeyboardVisible, editing)
+            }
+            heights.append(image.size.height)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = editing ? "composer-open" : "composer-closed"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCTAssertEqual(store.activePermissionProfileBySessionID[session.id]?.id, ":danger-full-access")
+        XCTAssertGreaterThan(heights[1], heights[0])
+    }
+
+    func testVoiceRecoveryActionMovesBelowTheNoticeWhenSpaceIsLimited() async throws {
+        for width: CGFloat in [402, 320] {
+            let image = try await render(width: width, scheme: width == 402 ? .light : .dark, padding: 8) {
+                ComposerVoiceErrorRow(
+                    message: L10n.text("ui.apple_voice_input_stopped_please_try_again"),
+                    isTranscribing: false, retry: nil, useCodex: {}, dismiss: {}
+                )
+                .dynamicTypeSize(width == 402 ? .large : .xxxLarge)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "voice-recovery-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            let contentHeight = image.size.height - 16
+            if width == 402 {
+                XCTAssertEqual(contentHeight, ConversationMetrics.hitTarget, accuracy: 0.5)
+            } else {
+                XCTAssertGreaterThanOrEqual(contentHeight, ConversationMetrics.hitTarget * 2)
+            }
+        }
+    }
+
+    func testReplyTimeSharesFileRowAtPhoneWidths() async throws {
+        let edit = ConversationMessage(
+            role: .system, kind: .fileChangeSummary, content: "更新文件",
+            activityPayload: ConversationActivityPayload(
+                category: .editFile, displayTitle: "更新文件", filePaths: ["Guide.md", "Notes.md"],
+                fileChanges: [
+                    ConversationFileChangeEntry(path: "Guide.md", kind: .update, addedLines: 50, removedLines: 7, diff: ""),
+                    ConversationFileChangeEntry(path: "Notes.md", kind: .update, addedLines: 7, removedLines: 3, diff: "")
+                ]
+            )
+        )
+        let summary = TurnFileChangesSummary.build(
+            for: .init(messageIDs: [edit.id]), messagesByID: [edit.id: edit]
+        )
+        for (width, scheme) in [(402.0, ColorScheme.light), (320.0, ColorScheme.dark)] {
+            let image = try await render(width: width, scheme: scheme, padding: 20) {
+                TurnFilesCapsuleBar(
+                    summary: summary, maxWidth: width - 40, previewingPath: nil, previewError: nil,
+                    onOpenChangesSheet: {}, onPreviewReference: { _ in }
+                )
+                .environment(\.conversationTimestampPlacement, .fileCaption(
+                    text: "15:14", isFallback: false, details: "完成于 15:14"
+                ))
+            }
+            XCTAssertEqual(image.size.height, 40 + ConversationMetrics.hitTarget, accuracy: 1)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "reply-time-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    func testInterruptedTurnAboveDesktopQueueAtPhoneWidths() async throws {
+        let edit = ConversationMessage(
+            turnID: "fixture", role: .system, kind: .fileChangeSummary, content: "修改布局",
+            activityPayload: ConversationActivityPayload(
+                category: .editFile, displayTitle: "修改布局", filePaths: ["Layout.swift"],
+                fileChanges: [
+                    ConversationFileChangeEntry(
+                        path: "Layout.swift", kind: .update, addedLines: 9, removedLines: 6, diff: ""
+                    )
+                ]
+            )
+        )
+        let group = ConversationProcessGroup(messages: [edit], lifecycle: .interrupted, isExpanded: false)
+        let summary = TurnFileChangesSummary.build(
+            for: .init(messageIDs: [edit.id]), messagesByID: [edit.id: edit]
+        )
+        for (width, scheme) in [(402.0, ColorScheme.light), (320.0, ColorScheme.dark)] {
+            let layout = ConversationLayout(containerWidth: width, horizontalSizeClass: .compact)
+            let image = try await render(width: width, scheme: scheme, padding: 8) {
+                VStack(alignment: .leading, spacing: 12) {
+                    TurnFilesCapsuleBar(
+                        summary: summary, maxWidth: width - 40, previewingPath: nil, previewError: nil,
+                        onOpenChangesSheet: {}, onPreviewReference: { _ in },
+                        process: ConversationProcessGroupRow(
+                            group: group, layout: layout, showsDetailedTranscript: false, toggle: {}, inline: true
+                        )
+                    )
+                    ConversationImagePlaceholder(
+                        font: .footnote, foreground: .secondary, background: .primary.opacity(0.055)
+                    )
+                    .frame(height: ConversationImagePreview.thumbnailHeight)
+                }
+                .padding(.horizontal, 12)
+                DesktopQueueComposer(
+                    state: DesktopQueueState(
+                        available: true,
+                        settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .ultra)
+                    ),
+                    computerName: "Mac Studio", showsSync: true,
+                    onEdit: { _ in }, onSend: {}, onCheck: {}, present: { _ in }
+                )
+            }
+            XCTAssertEqual(image.size.width, width, accuracy: 0.5)
+            XCTAssertGreaterThan(image.size.height, ConversationImagePreview.thumbnailHeight + 3 * 44)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "interrupted-phone-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     func testDesktopSettingsOnLandscapePad() async throws {
         let image = try await render(width: 832, scheme: .dark) {
             DesktopQueueComposer(
@@ -13,6 +156,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     available: true,
                     settings: DesktopQueueSettings(model: "gpt-6", access: .fullAccess, reasoningEffort: .medium)
                 ),
+                computerName: "Mac Studio",
                 modelOptions: [CodexAppServerModelOption(id: "gpt-6", title: "GPT-6", runtimeProvider: "codex")],
                 onEdit: { _ in }, onSend: {}, onCheck: {},
                 present: { _ in }
@@ -33,6 +177,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let image = try await render(width: 390, scheme: .dark) {
             DesktopQueueComposer(
                 state: DesktopQueueState(available: true, settings: settings),
+                computerName: "Mac Studio",
+                showsSync: true,
                 onEdit: { _ in }, onSend: {}, onCheck: {},
                 present: { _ in }
             )
@@ -56,7 +202,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 showsActiveDeliveryStatus: showsStatus, showsCrossSessionOrigin: false,
                 skills: [], retry: { _ in }, stop: {}, previewFile: { URL(fileURLWithPath: $0) }
             )
-            .environment(\.conversationRepeatedTimestamp, true)
+            .environment(\.conversationTimestampPlacement, .repeated)
             DesktopQueueComposer(
                 state: queued, showsStatusInBubble: showsStatus,
                 onEdit: { _ in }, onSend: {}, onCheck: {},
@@ -73,6 +219,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     available: true, text: "检查提交，整理今天的进展并列出尚未完成的工作。",
                     settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .sandboxDisabled, reasoningEffort: .medium)
                 ),
+                computerName: "Studio Desktop Computer in Home Office",
                 onEdit: { _ in }, onSend: {}, onCheck: {},
                 present: { _ in }
             )
@@ -87,8 +234,11 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let image = try await render(width: 390, scheme: .light) {
             DesktopQueueComposer(
                 state: DesktopQueueState(
-                    available: true, text: text, settings: DesktopQueueSettings(model: "GPT-6", access: .fullAccess)
+                    available: true, text: text,
+                    settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .ultra)
                 ),
+                computerName: "Mac Studio",
+                showsSync: true,
                 onEdit: { _ in }, onSend: {}, onCheck: {},
                 present: { _ in }
             )

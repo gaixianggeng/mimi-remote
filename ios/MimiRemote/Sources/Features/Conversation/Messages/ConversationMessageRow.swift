@@ -92,7 +92,7 @@ struct UserMessageFooterPresentation: Equatable {
 struct MessageRow: View, Equatable {
     @ScaledMetric(relativeTo: .footnote) var captionSize: CGFloat = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .caption) private var timestampSize: CGFloat = 12
-    @Environment(\.conversationRepeatedTimestamp) private var repeatsTimestamp
+    @Environment(\.conversationTimestampPlacement) private var timestampPlacement
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -148,7 +148,7 @@ struct MessageRow: View, Equatable {
     private var userRow: some View {
         HStack(spacing: 0) {
             Spacer(minLength: layout.messageSideSpacer)
-            VStack(alignment: .trailing, spacing: 3) {
+            VStack(alignment: .trailing, spacing: 4) {
                 if showsCrossSessionOrigin {
                     crossSessionOriginBadge
                 }
@@ -161,6 +161,7 @@ struct MessageRow: View, Equatable {
                     previewFile: previewFile
                 )
                 userFooterCaption
+                    .padding(.trailing, 3)
             }
         }
     }
@@ -220,7 +221,7 @@ struct MessageRow: View, Equatable {
     }
 
     private var showsUserTimestamp: Bool {
-        !repeatsTimestamp || voiceOverEnabled
+        timestampPlacement.showsInline(voiceOver: voiceOverEnabled)
     }
 
     // 所有用户气泡（纯文本、图片、Skill/文件、提问答复）共用这一行贴右元信息，

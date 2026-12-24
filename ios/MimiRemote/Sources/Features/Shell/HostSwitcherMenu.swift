@@ -5,20 +5,14 @@ struct HostSwitcherMenu: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var hostStatusStore: HostStatusStore
     @EnvironmentObject private var themeStore: ThemeStore
-    @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
     @Environment(\.colorScheme) private var colorScheme
 
     let usesCondensedSidebarMetrics: Bool
     let manageConnections: () -> Void
 
-    @State private var switchFailure: HostSwitchFailure?
-
     var body: some View {
-        switcherMenu
-            // 原生 Menu 没有 onOpen；同步手势只启动独立的一次性探测，菜单展示绝不等待网络。
-            .simultaneousGesture(TapGesture().onEnded {
-                hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
-            })
+        switcherLabel
+            .modifier(HostSwitchMenuModifier(placement: .sidebar, manageConnections: manageConnections))
             .task(id: platformRefreshTrigger) {
                 guard Self.needsPlatformRefresh(appStore.connectionProfiles) else {
                     return
@@ -26,65 +20,6 @@ struct HostSwitcherMenu: View {
                 hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
             }
             .accessibilityIdentifier("hostSwitcher.sidebar.menu")
-            .alert(
-                switchFailure?.title ?? L10n.text("ui.switch_failed"),
-                isPresented: errorPresentation,
-                presenting: switchFailure
-            ) { failure in
-                Button(L10n.text("ui.retry")) {
-                    switchToProfile(failure.targetProfileID)
-                }
-                Button(L10n.text("ui.manage_connections")) {
-                    manageConnections()
-                }
-                Button(L10n.text("ui.got_it"), role: .cancel) {}
-            } message: { failure in
-                Text(failure.alertMessage)
-            }
-    }
-
-    private var switcherMenu: some View {
-        Menu {
-            ForEach(appStore.connectionProfiles) { profile in
-                Button {
-                    switchToProfile(profile.id)
-                } label: {
-                    Text(profile.displayName)
-                    Text(HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle)
-                    Image(systemName: menuSystemImage(for: profile))
-                }
-                // 一台电脑握手慢时仍可改选其他电脑（#801）；只禁用当前电脑和正在切过去的那台。
-                .disabled(
-                    profile.id == appStore.activeConnectionProfileID ||
-                        profile.id == sessionStore.connectionSwitchTargetProfileID
-                )
-            }
-
-            if !appStore.connectionProfiles.isEmpty {
-                Divider()
-            }
-
-            if sessionStore.isConnectionSwitchInProgress {
-                Button {
-                    sessionStore.cancelConnectionSwitch()
-                } label: {
-                    Label(L10n.text("ui.cancel_computer_switch"), systemImage: "xmark.circle")
-                }
-            }
-
-            Button {
-                hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
-            } label: {
-                Label(L10n.text("ui.check_host_status"), systemImage: "arrow.clockwise")
-            }
-            .disabled(sessionStore.isConnectionSwitchInProgress || sessionStore.isNetworkUnavailable)
-
-            Button(action: manageConnections) {
-                Label(L10n.text("ui.manage_connections"), systemImage: "gearshape")
-            }
-        } label: {
-            switcherLabel
-        }
     }
 
     @ViewBuilder
@@ -178,17 +113,6 @@ struct HostSwitcherMenu: View {
         return components.joined(separator: ", ")
     }
 
-    private var errorPresentation: Binding<Bool> {
-        Binding(
-            get: { switchFailure != nil },
-            set: { isPresented in
-                if !isPresented {
-                    switchFailure = nil
-                }
-            }
-        )
-    }
-
     private var currentConnectionColor: Color {
         if sessionStore.isNetworkUnavailable {
             return .orange
@@ -220,30 +144,120 @@ struct HostSwitcherMenu: View {
             return L10n.text("ui.connection_status")
         }
     }
+}
 
-    private func menuSystemImage(for profile: ConnectionProfile) -> String {
-        if profile.id == appStore.activeConnectionProfileID {
-            return "checkmark.circle.fill"
+/// 两个入口共享切换、取消与失败恢复，紧凑模式保留「我的」原生轻点行为。
+struct HostSwitchMenuModifier: ViewModifier {
+    enum Placement {
+        case sidebar
+        case compactDock
+    }
+
+    @EnvironmentObject private var appStore: AppStore
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var hostStatusStore: HostStatusStore
+    @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
+    @State private var switchFailure: HostSwitchFailure?
+
+    let placement: Placement
+    let manageConnections: () -> Void
+
+    func body(content: Content) -> some View {
+        control(content)
+            .alert(
+                switchFailure?.title ?? L10n.text("ui.switch_failed"),
+                isPresented: errorPresentation,
+                presenting: switchFailure
+            ) { failure in
+                Button(L10n.text("ui.retry")) {
+                    switchToProfile(failure.targetProfileID)
+                }
+                Button(L10n.text("ui.manage_connections")) {
+                    manageConnections()
+                }
+                Button(L10n.text("ui.got_it"), role: .cancel) {}
+            } message: { failure in
+                Text(failure.alertMessage)
+            }
+    }
+
+    @ViewBuilder
+    private func control(_ content: Content) -> some View {
+        // 原生菜单不等待网络；沿用已有的按需探测和缓存，轻点「我的」不触发探测。
+        switch placement {
+        case .sidebar:
+            Menu {
+                menuItems
+            } label: {
+                content
+            }
+            .simultaneousGesture(TapGesture().onEnded {
+                hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
+            })
+        case .compactDock:
+            content
+                .contentShape(.contextMenuPreview, Circle())
+                .contextMenu { menuItems }
+                .simultaneousGesture(LongPressGesture(minimumDuration: 0.3).onEnded { _ in
+                    hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
+                })
+                .accessibilityHint(L10n.text("ui.dock_switch_computer_hint"))
         }
-        if sessionStore.connectionSwitchTargetProfileID == profile.id {
-            return "clock"
+    }
+
+    @ViewBuilder
+    private var menuItems: some View {
+        ForEach(appStore.connectionProfiles) { profile in
+            let option = HostSwitchMenuOption(
+                isCurrent: profile.id == appStore.activeConnectionProfileID,
+                isSwitching: profile.id == sessionStore.connectionSwitchTargetProfileID,
+                networkUnavailable: sessionStore.isNetworkUnavailable,
+                probe: hostStatusStore.status(for: profile).state
+            )
+            Button {
+                switchToProfile(profile.id)
+            } label: {
+                Text(profile.displayName)
+                Text(option.subtitle(method: HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle))
+                Image(systemName: option.systemImage)
+            }
+            // 一台电脑握手慢时仍可改选其他电脑（#801）；只禁用当前电脑和正在切过去的那台。
+            .disabled(option.isDisabled)
         }
-        switch hostStatusStore.status(for: profile).state {
-        case .available:
-            return "circle.fill"
-        case .checking:
-            return "clock"
-        case .unavailable:
-            return "wifi.slash"
-        case .authenticationRequired:
-            return "key.slash"
-        case .identityMismatch:
-            return "exclamationmark.shield"
-        case .upgradeRequired:
-            return "arrow.up.circle"
-        case .unknown:
-            return "circle"
+
+        if !appStore.connectionProfiles.isEmpty {
+            Divider()
         }
+
+        if sessionStore.isConnectionSwitchInProgress {
+            Button {
+                sessionStore.cancelConnectionSwitch()
+            } label: {
+                Label(L10n.text("ui.cancel_computer_switch"), systemImage: "xmark.circle")
+            }
+        }
+
+        Button {
+            hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
+        } label: {
+            Label(L10n.text("ui.check_host_status"), systemImage: "arrow.clockwise")
+        }
+        .disabled(sessionStore.isConnectionSwitchInProgress || sessionStore.isNetworkUnavailable)
+
+        Button(action: manageConnections) {
+            Label(L10n.text("ui.manage_connections"), systemImage: "gearshape")
+        }
+    }
+
+    private var errorPresentation: Binding<Bool> {
+        Binding(
+            get: { switchFailure != nil },
+            set: { isPresented in
+                if !isPresented {
+                    switchFailure = nil
+                }
+            }
+        )
     }
 
     private func switchToProfile(_ profileID: String) {
@@ -283,6 +297,37 @@ struct HostSwitcherMenu: View {
                 )
             }
         }
+    }
+}
+
+struct HostSwitchMenuOption {
+    let isCurrent: Bool
+    let isSwitching: Bool
+    let networkUnavailable: Bool
+    let probe: HostProbeState
+
+    var isDisabled: Bool { isCurrent || isSwitching }
+
+    // 无网时不把上次探测到的「可用」当成当前可达，也不把未知展示成离线。
+    private var display: (icon: String, status: String?) {
+        if isCurrent { return ("checkmark.circle.fill", L10n.text("ui.current_label")) }
+        if isSwitching { return ("clock", L10n.text("ui.connecting")) }
+        if networkUnavailable { return ("wifi.slash", L10n.text("ui.offline")) }
+        switch probe {
+        case .available: return ("circle.fill", L10n.text("ui.available"))
+        case .checking: return ("clock", L10n.text("ui.under_inspection"))
+        case .unavailable: return ("wifi.slash", L10n.text("ui.connection_check_detail_unreachable"))
+        case .authenticationRequired: return ("key.slash", nil)
+        case .identityMismatch: return ("exclamationmark.shield", nil)
+        case .upgradeRequired: return ("arrow.up.circle", nil)
+        case .unknown: return ("circle", nil)
+        }
+    }
+
+    var systemImage: String { display.icon }
+
+    func subtitle(method: String) -> String {
+        [display.status, method].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

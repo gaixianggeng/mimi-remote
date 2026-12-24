@@ -523,7 +523,7 @@ extension ConversationDataFlowTests {
         host.view.frame = window.bounds
         host.view.layoutIfNeeded()
         let input = try XCTUnwrap(editor(in: host.view))
-        XCTAssertEqual(try XCTUnwrap(input.font).pointSize, 18, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(input.font).pointSize, 16, accuracy: 0.01)
         host.rootView = root(keyboard: true)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
@@ -541,7 +541,7 @@ extension ConversationDataFlowTests {
             host.view.layoutIfNeeded()
             let current = try XCTUnwrap(editor(in: host.view))
             XCTAssertTrue(current === input)
-            XCTAssertEqual(try XCTUnwrap(current.font).pointSize, 18 * CGFloat(scale), accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(current.font).pointSize, 16 * CGFloat(scale), accuracy: 0.01)
             XCTAssertEqual(current.text, draft)
             XCTAssertEqual(current.selectedRange, selection)
         }

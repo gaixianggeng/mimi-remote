@@ -3,6 +3,27 @@ import XCTest
 
 @MainActor
 final class DesktopQueueStoreTests: XCTestCase {
+    func testDesktopSyncOnlyMovesIntoAnAvailableIdleComposerDuringComputerWork() {
+        let (fixture, _) = prepareDesktopFixture(sourceStatus: "history")
+        let store = fixture.store
+        var source = fixture.source
+        source.writerHeldElsewhere = true
+        store.upsert(source)
+        XCTAssertFalse(store.showsDesktopSyncInComposer)
+
+        source.externalSyncState = ExternalSessionSyncState(activity: .busy)
+        store.upsert(source)
+        XCTAssertTrue(store.showsDesktopSyncInComposer)
+        store.desktopQueues[fixture.sourceLease]?.pendingID = "pending"
+        XCTAssertFalse(store.showsDesktopSyncInComposer)
+        store.desktopQueues[fixture.sourceLease] = DesktopQueueState(available: false)
+        XCTAssertFalse(store.showsDesktopSyncInComposer)
+        store.desktopQueues[fixture.sourceLease] = DesktopQueueState(available: true)
+        source.externalSyncState = ExternalSessionSyncState(activity: .waiting)
+        store.upsert(source)
+        XCTAssertFalse(store.showsDesktopSyncInComposer)
+    }
+
     func testDesktopKeyboardUsesOnlyTheDockedOverlapInsideItsWindow() {
         func inset(_ keyboard: CGRect) -> CGFloat {
             DesktopKeyboardInset.height(

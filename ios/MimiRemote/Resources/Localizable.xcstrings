@@ -2161,23 +2161,6 @@
         }
       }
     },
-    "ui.adjust_build_settings_and_sending_mode": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Adjust build settings and sending mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "调整生成设置和发送模式"
-          }
-        }
-      }
-    },
     "ui.adjust_speed_and_output": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -3829,13 +3812,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "On-device voice input stopped. Tap the microphone to try again."
+            "value": "Voice input stopped. Tap the mic to retry."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "设备端语音输入已停止，请点击麦克风重试。"
+            "value": "语音已停止，点麦克风重试"
           }
         }
       }
@@ -7858,6 +7841,344 @@
           }
         }
       }
+    },
+    "ui.composer_accept_edits_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow edits. Ask before commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许编辑，命令先询问"
+          }
+        }
+      }
+    },
+    "ui.composer_accept_edits_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edits · Ask on commands"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edits · 允许编辑"
+          }
+        }
+      }
+    },
+    "ui.composer_accept_edits_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edits"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edits"
+          }
+        }
+      }
+    },
+    "ui.composer_auto_approve_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask only for higher-risk actions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动审批，高风险需确认"
+          }
+        }
+      }
+    },
+    "ui.composer_auto_approve_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto · Review risks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto · 自动审批"
+          }
+        }
+      }
+    },
+    "ui.composer_auto_approve_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto"
+          }
+        }
+      }
+    },
+    "ui.composer_full_access_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All files. Approval may be required."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可访问所有文件，仍可能询问"
+          }
+        }
+      }
+    },
+    "ui.composer_full_access_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Access · May ask"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完全访问 · 或需审批"
+          }
+        }
+      }
+    },
+    "ui.composer_full_access_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Access"
+          }
+        }
+      }
+    },
+    "ui.composer_inherited_permission_value": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From this conversation · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沿用会话 · %@"
+          }
+        }
+      }
+    },
+    "ui.composer_read_only_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Only · 只读"
+          }
+        }
+      }
+    },
+    "ui.composer_read_only_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read Only"
+          }
+        }
+      }
+    },
+    "ui.composer_review_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask before sensitive actions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "敏感操作先征得你的同意"
+          }
+        }
+      }
+    },
+    "ui.composer_review_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review · Ask first"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review · 请求审批"
+          }
+        }
+      }
+    },
+    "ui.composer_review_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review"
+          }
+        }
+      }
+    },
+    "ui.composer_turbo_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All files. No command approvals."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可访问所有文件，免审批"
+          }
+        }
+      }
+    },
+    "ui.composer_turbo_option": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turbo · No approvals"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turbo · 免审批"
+          }
+        }
+      }
+    },
+    "ui.composer_turbo_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turbo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turbo"
+          }
+        }
+      }
+    },
+    "ui.composer_inherited_permissions_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inherited"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沿用会话"
+          }
+        }
+      }
+    },
+    "ui.composer_options_hint": {
+      "comment": "VoiceOver hint for the session options menu in the composer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose how to send this message."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择这条消息的发送方式"
+          }
+        }
+      }
+    },
+    "ui.composer_short_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入消息"
+          }
+        }
+      },
+      "comment": "Short placeholder when the full access warning shares the collapsed phone composer."
     },
     "ui.computer_platform": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
@@ -53712,7 +54033,7 @@
       }
     },
     "ui.use_codex_voice_input": {
-      "extractionState": "stale",
+      "comment": "Switch the voice input provider after an on-device transcription error.",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -61641,6 +61962,87 @@
           "stringUnit": {
             "state": "translated",
             "value": "A2UI P0 表单画廊"
+          }
+        }
+      }
+    },
+    "ui.dock_switch_computer_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch and hold to switch computers."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按可切换电脑。"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_destination": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发到 %@"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_message_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Type a message"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入要发送的消息"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_sync_progress": {
+      "comment": "Compact running status next to the destination in the desktop queue composer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running · Auto-syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "处理中 · 自动同步"
+          }
+        }
+      }
+    },
+    "ui.desktop_queue_text_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅文字"
           }
         }
       }
