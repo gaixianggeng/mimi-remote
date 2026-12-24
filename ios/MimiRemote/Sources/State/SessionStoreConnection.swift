@@ -1187,6 +1187,9 @@ extension SessionStore {
         }
         if case .turnCompleted(let metadata) = event {
             let id = metadata.sessionID ?? sessionID
+            if let turn = metadata.turnID, metadata.turnLifecycle == .completed {
+                saveNotificationReply(sessionID: id, completedTurn: turn)
+            }
             if id == selectedSessionID,
                statusMessage == L10n.text("ui.stopping_current_reply") {
                 setStatusMessage(nil)

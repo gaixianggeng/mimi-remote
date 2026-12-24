@@ -15,6 +15,9 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 		return
 	}
 	runtime := normalizeAppServerRuntimeID(p.runtimeID)
+	if frame.Method == "item/completed" {
+		p.captureNotificationAnswer(runtime, frame.Params)
+	}
 	if runtime == appServerRuntimeCodexID {
 		if p.router.codexNotifications != nil {
 			p.observeCodexProgress(frame)
@@ -52,6 +55,9 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 	delivery := p.router.push.PrepareMessage(message)
 	if delivery == nil {
 		return
+	}
+	if message.Event == pushbridge.EventTurnCompleted && !message.Intermediate {
+		p.completeNotificationAnswer(message, frame.Params)
 	}
 	p.router.push.Dispatch(delivery, pushDecideTimeout)
 }

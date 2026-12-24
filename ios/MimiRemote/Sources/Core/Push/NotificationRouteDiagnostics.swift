@@ -22,6 +22,7 @@ enum NotificationRouteDiagnostics {
         static let localResolve = "local_resolve"
         static let sourceClient = "source_client"
         static let routeLookup = "route_lookup"
+        static let reading = "notification_reading"
         static let projectResolve = "project_resolve"
         static let sessionOpen = "session_open"
         static let reconcile = "reconcile"

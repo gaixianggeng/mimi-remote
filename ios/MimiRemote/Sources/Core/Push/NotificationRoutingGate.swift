@@ -159,8 +159,10 @@ struct ForegroundResumeTracker: Equatable {
 final class NotificationNavigationOwnership {
     private var current: UUID?
     private var committed = false
+    var reading: NotificationReading?
 
     func accept(_ intent: UUID = UUID()) -> UUID {
+        reading = nil
         current = intent
         committed = false
         return intent
@@ -170,7 +172,10 @@ final class NotificationNavigationOwnership {
 
     func hasCommitted(_ intent: UUID) -> Bool { isCurrent(intent) && committed }
 
-    func userNavigated() { current = nil }
+    func userNavigated() {
+        current = nil
+        reading = nil
+    }
 
     /// 只有用户自己的导航能撤销通知：布局同步会用同样的事件重放当前 Tab 与 selection，
     /// 把它当成用户导航会让还在等 bootstrap、前台恢复或选路的通知被判为过期而静默丢弃。

@@ -132,6 +132,7 @@ type Router struct {
 	codexBrokerMu       sync.Mutex
 	codexBrokers        map[string]*codexGatewayBroker
 	codexNotifications  *codexNotificationObserver
+	resultPreviews      notificationResultCache
 	// push 是锁屏审批提醒（MIM-112）的安全层。nil 或未启用时所有入口都是空操作。
 	push *pushbridge.Manager
 	// claudeObservers 让 Claude bridge 会话在移动端离线后仍被观察；否则 agentd
@@ -465,6 +466,7 @@ func (r *Router) Shutdown() {
 		r.harnessTurnPush.shutdown()
 		r.shutdownCodexGateways()
 		r.codexNotifications.close()
+		r.resultPreviews.clear()
 		if r.push != nil {
 			// 等在途通知投递结束并落盘定位记录，之后才拆运行时与临时目录。
 			r.push.Close()

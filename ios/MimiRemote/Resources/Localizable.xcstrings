@@ -28657,6 +28657,18 @@
         }
       }
     },
+    "ui.notification_reply": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Reply from this notification" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "本次通知的回复" } }
+      }
+    },
+    "ui.notification_saved_reply": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Previously saved reply" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "上次保存的回复" } }
+      }
+    },
     "ui.notification_scheduling_failed_the_corresponding_session_cannot_be": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -28689,6 +28701,24 @@
             "value": "通知调度失败：%@"
           }
         }
+      }
+    },
+    "ui.notification_sync_failed": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Couldn’t sync the session." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未能同步会话" } }
+      }
+    },
+    "ui.notification_sync_history": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Syncing session history…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在同步完整会话…" } }
+      }
+    },
+    "ui.notification_sync_reply": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Fetching the reply from this notification…" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在获取本次通知的回复…" } }
       }
     },
     "ui.notifications": {
@@ -29377,12 +29407,12 @@
     },
     "ui.open_in_session": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "extractionState": "stale",
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "open in session"
+            "value": "Open in session"
           }
         },
         "zh-Hans": {

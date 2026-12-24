@@ -54,6 +54,15 @@ capability 只决定功能是否可用，不替代协议兼容判断。旧服务
 
 ## 实现
 
+### 结果通知的可选只读首屏
+
+`GET /api/push/actions/route` 沿用原有 v2 鉴权。仅查看完成通知的客户端显式带上
+`include_result=1`，响应可附带 [result_preview](../contracts/mimi-protocol/fixtures/notification-result.json)。
+只有原设备的连续订阅、当前票据、目录作用域和真实运行时线程授权均有效时才返回本轮 `turn_id`。
+电脑内存命中时同时提供 `item_id` 和不超过 32 KiB 的最终文字 `text`。不接受客户端指定轮次。
+这只是现有定位响应的可选字段，不改变全局版本、握手或写权限。缺少字段或版本不兼容时继续普通会话读取。
+不向 Provider、APNs、通知扩展或日志发送预览，不缓存 HTTP 响应。常规通知对账不请求正文。
+
 ### 可选的 HTML 预览
 
 `interactive_artifact_v1` 沿用 revision 2 的可选能力协商。已认证原生端为每次 Codex 网关连接

@@ -412,6 +412,7 @@ extension SessionStore {
             HostSwitchSignpost.event("conversation_history_first_page_ready")
             switch historyLoadedQualityBySessionID[sessionID] {
             case .some(.full):
+                saveNotificationReply(sessionID: sessionID)
                 HostSwitchSignpost.event("conversation_history_ready")
             case .some(.summary):
                 HostSwitchSignpost.event("conversation_history_summary_ready")

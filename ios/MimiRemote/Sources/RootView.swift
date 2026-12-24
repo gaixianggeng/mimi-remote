@@ -356,6 +356,7 @@ struct RootView: View {
                 return
             case .cancel:
                 coldLaunch.dismiss()
+                sessionStore.notificationNavigation.reading = nil
                 unlockDuringRecovery = false
                 sessionStore.cancelMimiRelay()
                 foregroundResumeTask?.cancel()
@@ -430,15 +431,19 @@ struct RootView: View {
             if let delivery = retryNotificationOpen, delivery.decision == nil,
                sessionStore.notificationNavigation.isCurrent(delivery.navigationIntent) {
                 Button(L10n.text("ui.push_retry_open")) {
-                    guard notificationResponseAdapter.approvalInbox.retryOpen(delivery) else { return }
-                    lastResumeFailureIntent = nil
-                    if !foregroundResume.isInFlight { beginForegroundRecovery() }
+                    retryOpening(delivery)
                 }
             }
             Button(L10n.text("ui.got_it"), role: .cancel) {}
         } message: {
             Text(notificationRouteAlertMessage ?? L10n.text("ui.please_try_again_later"))
         }
+    }
+
+    private func retryOpening(_ delivery: LockScreenApprovalDelivery) {
+        guard notificationResponseAdapter.approvalInbox.retryOpen(delivery) else { return }
+        lastResumeFailureIntent = nil
+        if !foregroundResume.isInFlight { beginForegroundRecovery() }
     }
 
     private var coldLaunchStage: ColdLaunch.Stage? {
@@ -563,7 +568,12 @@ struct RootView: View {
         let requestedRouteRevision = workbenchRouteRevision
         let requestedSnapshot = decodedSessionRestoreSnapshot
         // 通知直读能自行补齐缺少的项目元数据，不需要等普通首屏或上次会话的历史。
+        let scope = appStore.activeHostScope
         bootstrapPhase = .refreshingSessions
+        if lockScreenApprovalGate.isReady {
+            await notificationResponseAdapter.approvalInbox.prioritizeResultLookup()
+        }
+        guard !Task.isCancelled, appStore.activeHostScope == scope else { return }
         await sessionStore.bootstrap()
         await restoreStartupSelection(
             requestedRoute: requestedRoute,
@@ -619,7 +629,10 @@ struct RootView: View {
                 appStore: appStore,
                 scope: credentialScope
             ) {
-                await lockScreenApprovalStore.reconcileDeliveredNotifications()
+                // 已有点击时由前台维护任务稍后对账，不占用恢复凭据前的首个窗口。
+                if notificationResponseAdapter.pendingSessionOpenIntent == nil {
+                    await lockScreenApprovalStore.reconcileDeliveredNotifications()
+                }
             }
         } catch {
             return await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
@@ -672,7 +685,12 @@ struct RootView: View {
         guard !Task.isCancelled else { return .cancelled }
         let preparesRuntime = recoverTailcat && sessionStore.canPrepareTailcatForegroundRuntime
         let generation = foregroundResume.generation
-        let connectionReady = { foregroundResume.connectionReady(generation: generation) }
+        let connectionReady = {
+            foregroundResume.connectionReady(generation: generation)
+            if lockScreenApprovalGate.isReady {
+                await notificationResponseAdapter.approvalInbox.prioritizeResultLookup()
+            }
+        }
         if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
            sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
             // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
@@ -873,6 +891,7 @@ struct RootView: View {
             let destination = try await locateNotificationRoute(
                 notification, id: source.profileID, client: source.client, reference: reference
             )
+            let authorizedAt = Date()
             guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
             try Task.checkCancellation()
             guard try validateSource(notification, id: source.profileID) else {
@@ -888,6 +907,7 @@ struct RootView: View {
                   try validateSource(notification, id: source.profileID) else {
                 throw LockScreenApprovalRoutingError.sourceProfileUnavailable
             }
+            notificationResponseAdapter.approvalInbox.finishLookup(intent)
             if initialProfileID != source.profileID {
                 // Tailcat 可能在定位前就完成了切机。新主机的列表独立补齐，不占用通知直读。
                 let scope = appStore.activeHostScope
@@ -914,6 +934,9 @@ struct RootView: View {
                 sessionID: destination.threadID,
                 runtimeProvider: destination.runtime
             )
+            if appStore.authenticatedCredentialFingerprint == connectionCredentialFingerprint(source.client.token) {
+                sessionStore.beginNotificationReading(delivery, destination: destination, authorizedAt: authorizedAt)
+            }
             await handleNotificationRoute(route, navigationIntent: intent, reference: reference)
             return notificationDeliveryOutcome(intent)
         } catch {
@@ -989,7 +1012,8 @@ struct RootView: View {
             let destination = try await client.pushActionRoute(
                 actionID: notification.actionID,
                 deviceID: notification.deviceID,
-                ticket: try await lockScreenApprovalStore.verifiedRouteTicket(notification, id: id, client: client)
+                ticket: try await lockScreenApprovalStore.verifiedRouteTicket(notification, id: id, client: client),
+                includeResult: notification.event == .completed && lockScreenApprovalStore.isMultiSource(id)
             )
             guard destination.matches(notification, requireAuthorization: lockScreenApprovalStore.isMultiSource(id)) else {
                 throw AgentAPIError.server(status: 403, message: "")
@@ -1025,6 +1049,7 @@ struct RootView: View {
         let startedAt = Date()
         let outcome = await sessionStore.openSessionFromNotification(route, navigationIntent: navigationIntent)
         guard sessionStore.notificationNavigation.isCurrent(navigationIntent) else { return .superseded }
+        sessionStore.finishNotificationReading(navigationIntent, outcome: outcome)
         let elapsed = NotificationRouteDiagnostics.elapsedMilliseconds(since: startedAt)
         switch outcome {
         case .opened:
@@ -1061,6 +1086,7 @@ struct RootView: View {
                 correlation: reference,
                 elapsedMilliseconds: elapsed
             )
+            if activeReading?.phase == .retry { return outcome }
             if let delivery = notificationResponseAdapter.approvalInbox.pending,
                delivery.navigationIntent == navigationIntent, delivery.decision == nil {
                 retryNotificationOpen = delivery
@@ -1238,17 +1264,28 @@ struct RootView: View {
         }
     }
 
+    private var activeReading: NotificationReading? {
+        guard let reading = sessionStore.notificationNavigation.reading,
+              reading.scope == appStore.activeHostScope, !appStore.requiresRePairing,
+              sessionStore.connectionTermination == nil, appStore.connectionTermination == nil,
+              lockScreenApprovalStore.notificationsEnabled,
+              lockScreenApprovalStore.notificationProfileIDs.contains(reading.scope.profileID) else { return nil }
+        return reading
+    }
+
     private var notificationLoadingIntent: UUID? {
+        if let reading = activeReading, reading.reply != nil { return reading.delivery.navigationIntent }
         guard let intent = notificationResponseAdapter.pendingSessionOpenIntent,
               intent != lastResumeFailureIntent else { return nil }
-        // 选择已提交后还要等工作台切到详情；随后正文加载交给会话页自己的进度提示。
+        // 没有预览时沿用原先的工作台进度提示。
         if sessionStore.notificationNavigation.hasCommitted(intent),
-           workbenchRoute.detailSessionID == sessionStore.selectedSessionID { return nil }
+           workbenchRoute.detailSessionID == sessionStore.selectedSessionID, activeReading == nil { return nil }
         return intent
     }
 
     private var appShell: some View {
         let loadingIntent = notificationLoadingIntent
+        let reading = activeReading
         return UnifiedWorkbenchShell(
             showingInspector: $showingLogInspector,
             restorationRoute: workbenchRouteBinding
@@ -1259,36 +1296,29 @@ struct RootView: View {
         // 操作反馈和回复提醒都落在当前页导航栏与会话页状态卡片之下（#738）。
         .inAppNoticePlacementScope()
         // 保持工作台挂载，才能接收 lastSelectionCommit 并一次切到目标详情。
+        .disabled(loadingIntent != nil)
         .allowsHitTesting(loadingIntent == nil)
         .accessibilityHidden(loadingIntent != nil)
+        .onChange(of: reading?.id) { _, id in
+            if id == nil { sessionStore.notificationNavigation.reading = nil }
+        }
         .overlay {
             if let loadingIntent {
-                NotificationSessionLoadingView {
-                    notificationResponseAdapter.cancelSessionOpen(loadingIntent)
+                let delivery = reading?.delivery ?? notificationResponseAdapter.approvalInbox.pending
+                NotificationSessionReadingView(
+                    reading: scenePhase == .active ? reading : nil,
+                    reference: NotificationRouteDiagnostics.shortReference(delivery?.notification.actionID),
+                    close: {
+                        guard sessionStore.notificationNavigation.isCurrent(loadingIntent) else { return }
+                        sessionStore.notificationNavigation.reading = nil
+                        notificationResponseAdapter.cancelSessionOpen(loadingIntent)
+                    }
+                ) {
+                    if let delivery { retryOpening(delivery) }
                 }
+                .id(loadingIntent)
             }
         }
-    }
-}
-
-private struct NotificationSessionLoadingView: View {
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    let cancel: () -> Void
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        ZStack(alignment: .topLeading) {
-            tokens.background.ignoresSafeArea()
-            LoadingStateView(message: L10n.text("ui.loading_session_records"))
-            Button(L10n.text("ui.cancel"), role: .cancel, action: cancel)
-                .keyboardShortcut(.cancelAction)
-                .foregroundStyle(tokens.accentText)
-                .frame(minWidth: 44, minHeight: 44)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-        }
-        .accessibilityAction(.escape, cancel)
     }
 }
 

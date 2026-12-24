@@ -936,6 +936,11 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
+            if let reading = notificationNavigation.reading,
+               reading.threadID == session.id || reading.threadID == session.resumeID,
+               notificationNavigation.hasCommitted(reading.delivery.navigationIntent) {
+                notificationNavigation.reading?.historyLoaded = didRefreshHistory
+            }
             if isConnectingForCodexTakeover(refreshed) { return true }
             if refreshed.cwdMissing == true
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
@@ -1814,7 +1819,7 @@ extension SessionStore {
         failedTailcatPathGeneration: Int? = nil,
         preparesForegroundRuntime: Bool = false,
         resumesRemoteWork: Bool = true,
-        onConnectionReady: @MainActor () -> Void = {}
+        onConnectionReady: @MainActor () async -> Void = {}
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1864,7 +1869,9 @@ extension SessionStore {
             return
         }
         // 凭据、线路和主机能力已经就绪。旧会话历史和列表仍由本代恢复任务负责。
-        onConnectionReady()
+        await onConnectionReady()
+        guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == foregroundSelectionLease.hostScope,
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量
