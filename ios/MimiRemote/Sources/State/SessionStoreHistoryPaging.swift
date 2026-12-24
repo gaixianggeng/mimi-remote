@@ -64,23 +64,25 @@ extension SessionStore {
     }
 
     func advanceHistoryGap(sessionID: SessionID, page: HistoryMessagesPage, firstPage: Bool) {
-        guard let gap = historyGapBoundaries[sessionID] else { return }
+        guard let gaps = historyGapBoundaries[sessionID], let gap = gaps.last else { return }
         guard canLoadEarlierHistory(sessionID: sessionID) else {
             historyGapBoundaries.removeValue(forKey: sessionID)
             return
         }
         if !gap.original.isDisjoint(with: page.historyMarkers) {
-            historyGapBoundaries.removeValue(forKey: sessionID)
             if let checkpoint = gap.checkpoint {
                 historyPreviousCursorBySessionID[sessionID] = checkpoint.cursor
                 historyHasMoreBeforeBySessionID[sessionID] = checkpoint.cursor != nil
                 historySeenPreviousCursorsBySessionID[sessionID] = checkpoint.seenCursors
             }
-            return
-        }
-        // 窗口内刷新保留补页位置，不能把锚点退回到最新首屏。
-        if !firstPage, !page.messages.isEmpty {
-            historyGapBoundaries[sessionID]?.newerTurns = page.coveredTurns
+            guard gaps.count > 1, canLoadEarlierHistory(sessionID: sessionID) else {
+                historyGapBoundaries.removeValue(forKey: sessionID)
+                return
+            }
+            historyGapBoundaries[sessionID]?.removeLast()
+        } else if !firstPage, !page.messages.isEmpty {
+            // 窗口内刷新保留补页位置，不能把锚点退回到最新首屏。
+            historyGapBoundaries[sessionID]?[gaps.count - 1].newerTurns = page.coveredTurns
         }
         resumeHistoryGapIfNeeded(sessionID: sessionID)
     }

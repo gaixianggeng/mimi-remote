@@ -298,6 +298,35 @@ final class ConversationHistoryContinuityTests: XCTestCase {
         }
     }
 
+    func testSecondReconnectResumesInterruptedGapInCursorOrderAndIgnoresLateResponse() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore())
+        history.sameTime = true
+        try await history.read(11...20, next: "11")
+        try await history.read(1...10, before: "11", next: "deep")
+        let originalIDs = history.messages.map(\.id)
+        try await history.read(31...40, next: "31", recovering: true)
+        try await history.waitUntil("第一次重连已经开始补页") { history.client.requestedMessageCursors.count == 4 }
+        try await history.read(51...60, next: "51", recovering: true)
+        // 旧请求在新的首屏之后才返回，不得清掉新一代游标或插入错误内容。
+        history.client.resolveHistoryRequest(at: 3, with: HistoryMessagesPage(messages: history.rows(99)))
+        for (index, range) in [(5, 41...50), (6, 31...40), (7, 21...30), (8, 11...20)] {
+            try await history.waitUntil("先接回第二次重连的窗口，再继续第一次补页") {
+                history.client.requestedMessageCursors.count > index
+            }
+            history.client.resolveHistoryRequest(at: index, with: HistoryMessagesPage(
+                messages: range.flatMap { history.rows($0) },
+                previousCursor: String(range.lowerBound), hasMoreBefore: true
+            ))
+        }
+        let id = history.session.id
+        try await history.waitUntil("所有缺口都已补齐") { history.store.historyGapBoundaries[id] == nil }
+        history.assertTimeline(1...60)
+        XCTAssertEqual(history.messages.prefix(originalIDs.count).map(\.id), originalIDs)
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "11", nil, "31", nil, "51", "41", "31", "21"])
+        XCTAssertEqual(history.store.historyPreviousCursorBySessionID[id], "deep")
+        XCTAssertEqual(history.store.historySeenPreviousCursorsBySessionID[id], ["11", "deep"])
+    }
+
     func testSummaryChoiceWithOldItemFailureKeepsEarlierPagesInEconomyMode() async throws {
         let history = HistoryFixture(appStore: makeIsolatedAppStore())
         try await history.read(11...20, next: "11", detail: 18)

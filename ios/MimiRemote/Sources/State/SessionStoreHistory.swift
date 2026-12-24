@@ -1158,19 +1158,15 @@ extension SessionStore {
             if page.resetsPaginationContext || economy {
                 historyGapBoundaries.removeValue(forKey: sessionID)
             } else if hasGap, let previous, !previous.turns.isEmpty, !markers.turns.isEmpty {
-                if historyGapBoundaries[sessionID] == nil {
-                    historyGapBoundaries[sessionID] = HistoryGap(
-                        original: previous,
-                        // 缩略版读过的页还缺明细，切回完整模式时保留新链上的游标。
-                        checkpoint: wasEconomy ? nil : HistoryGap.Checkpoint(
-                            cursor: historyPreviousCursorBySessionID[sessionID],
-                            seenCursors: historySeenPreviousCursorsBySessionID[sessionID] ?? []
-                        ),
-                        newerTurns: markers.turns
-                    )
-                } else {
-                    historyGapBoundaries[sessionID]?.newerTurns = markers.turns
-                }
+                // 连续断线时先接回最近一次首屏，随后沿被打断的游标继续填上一个缺口。
+                // 缩略版读过的页还缺明细，切回完整模式时保留新链上的游标。
+                let checkpoint = wasEconomy ? nil : HistoryGap.Checkpoint(
+                    cursor: historyPreviousCursorBySessionID[sessionID],
+                    seenCursors: historySeenPreviousCursorsBySessionID[sessionID] ?? []
+                )
+                historyGapBoundaries[sessionID, default: []].append(HistoryGap(
+                    original: previous, checkpoint: checkpoint, newerTurns: markers.turns
+                ))
             }
             if !markers.isEmpty || page.resetsPaginationContext {
                 historyFirstPageMarkers[sessionID] = markers
