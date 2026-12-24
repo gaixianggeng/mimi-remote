@@ -1207,6 +1207,7 @@ extension SessionArchiveReconciliationTests {
             ]
         )
         XCTAssertTrue(compactSnap.projectLabels.isEmpty)
+        XCTAssertEqual(compactSnap.displayTitles, [sessionA.id: "修复构建", sessionB.id: "修复构建"])
 
         let wideSnap = cache.snapshot(
             sessionStore: store,
@@ -1218,6 +1219,7 @@ extension SessionArchiveReconciliationTests {
             now: baseDate,
             calendar: utcCalendar
         )
+        XCTAssertTrue(wideSnap.displayTitles.isEmpty, "宽列无需提前清洗整库标题")
         XCTAssertTrue(wideSnap.disambiguationSubtitles.isEmpty, "iPad 宽列已有摘要与项目右轨，不应叠加紧凑消歧副标题")
         XCTAssertEqual(wideSnap.projectLabels, [projectA.id: "mimi-remote", projectB.id: "poster-studio"])
     }
