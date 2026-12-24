@@ -111,6 +111,14 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(assistantBubble.waitForExistence(timeout: 10))
         XCTAssertFalse(unnegotiatedApp.descendants(matching: .any)["a2ui.card.0"].waitForExistence(timeout: 2))
         XCTAssertFalse(unnegotiatedApp.buttons["conversation.a2ui.expand.0"].exists)
+        let addButton = unnegotiatedApp.buttons["composer.addContent"].firstMatch
+        XCTAssertTrue(addButton.waitForExistence(timeout: 6))
+        addButton.tap()
+        let shortcuts = unnegotiatedApp.buttons["composer.addContent.shortcuts"].firstMatch
+        XCTAssertTrue(shortcuts.waitForExistence(timeout: 6))
+        shortcuts.tap()
+        XCTAssertTrue(unnegotiatedApp.staticTexts["Click to insert input box"].waitForExistence(timeout: 6))
+        XCTAssertFalse(unnegotiatedApp.buttons["composer.a2ui.prompt"].exists)
         unnegotiatedApp.terminate()
 
         // 404 file_not_found：展示独立缺失文件错误卡与重试按钮，原始正文保持可用。

@@ -376,7 +376,8 @@ final class SessionStore: ObservableObject {
     var a2uiDescriptorOrderByRuntime: [String: [A2UIArtifactItemKey]] = [:]
     @Published var a2uiRevocationVersion: UInt64 = 0
     @Published var lastRevokedA2UITurn: A2UIRevokedTurnEvent?
-    @Published var lastA2UIGrantRefresh: A2UIGrantRefreshEvent?
+    var a2uiGrantRefreshVersion: UInt64 = 0
+    let a2uiGrantRefreshes = PassthroughSubject<A2UIGrantRefreshEvent, Never>()
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {
         guard scope != .none else {

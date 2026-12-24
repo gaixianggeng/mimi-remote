@@ -376,6 +376,7 @@ private final class ThreadListObservationBox {
 
 private struct PendingCodexAppServerResponse {
     let method: String
+    let threadID: String?
     let continuation: CheckedContinuation<CodexAppServerJSONValue?, Error>
     let timeoutTask: Task<Void, Never>
     let preservesCancellation: Bool
@@ -707,6 +708,7 @@ actor CodexAppServerConnection {
                 }
                 pendingResponses[request.id] = PendingCodexAppServerResponse(
                     method: request.method,
+                    threadID: request.params?["threadId"]?.stringValue,
                     continuation: continuation,
                     timeoutTask: timeoutTask,
                     preservesCancellation: preservesCancellation,
@@ -972,10 +974,10 @@ actor CodexAppServerConnection {
             let frame = try decoder.decode(CodexInboundFrame.self, from: Data(text.utf8))
             switch frame.message {
             case .response(let response):
-                if let method = pendingResponses[response.id]?.method {
-                    revokeNonCompletedHistoryTurnsIfNeeded(response: response, method: method)
+                if let pending = pendingResponses[response.id] {
+                    revokeNonCompletedHistoryTurnsIfNeeded(response: response, pending: pending)
                     if !frame.blocks.isEmpty {
-                        recordArtifactBlocks(frame, method: method)
+                        recordArtifactBlocks(frame, method: pending.method)
                     }
                 }
                 resolve(response)
@@ -1027,28 +1029,36 @@ actor CodexAppServerConnection {
         }
     }
 
-    private func revokeNonCompletedHistoryTurnsIfNeeded(response: CodexAppServerResponse, method: String) {
+    private func revokeNonCompletedHistoryTurnsIfNeeded(
+        response: CodexAppServerResponse,
+        pending: PendingCodexAppServerResponse
+    ) {
         guard response.error == nil,
               let provider = htmlCatalog?.runtimeProvider,
               htmlCatalog?.allowsA2UI == true,
+              let threadID = pending.threadID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !threadID.isEmpty,
               let result = response.result else { return }
-        let threadID: String?
         let turns: [CodexAppServerJSONValue]?
-        switch method {
+        switch pending.method {
+        case "thread/turns/list":
+            // 分页响应没有 threadId，按匹配的请求限定撤销范围。
+            turns = result["data"]?.arrayValue
         case "thread/read", "thread/resume":
-            threadID = result["thread"]?["id"]?.stringValue
+            if let id = result["thread"]?["id"]?.stringValue, !id.isEmpty, id != threadID { return }
             turns = result["thread"]?["turns"]?.arrayValue
         default:
             return
         }
-        guard let threadID, !threadID.isEmpty, let turns else { return }
+        guard let turns else { return }
         for turn in turns {
-            guard let turnID = turn["id"]?.stringValue, !turnID.isEmpty,
+            guard let turnID = turn["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !turnID.isEmpty,
                   let status = turn["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !status.isEmpty, status != "completed" else { continue }
-            if htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID) == true {
-                a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
-            }
+            // 即使底层授权已因过期被驱逐，上层仍可能保留已加载的卡片或确认预览。
+            htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID)
+            a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
         }
     }
 

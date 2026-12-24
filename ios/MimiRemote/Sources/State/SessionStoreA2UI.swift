@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 某个回合的 A2UI 授权已被服务端或连接吊销的通知，供对话控制器立即取消在途请求并失效预览快照。
@@ -11,7 +12,6 @@ struct A2UIRevokedTurnEvent: Equatable {
 /// 即使 `A2UIArtifactDescriptor` 元数据未变，递增 `version` 也能唤醒曾因旧授权过期而停在 `.unauthorized` 的卡片。
 struct A2UIGrantRefreshEvent: Equatable {
     let version: UInt64
-    let itemKeys: Set<A2UIArtifactItemKey>
     let blockIDsByItemKey: [A2UIArtifactItemKey: Set<String>]
 }
 
@@ -128,11 +128,12 @@ extension SessionStore {
             for descriptor in descriptors {
                 blockIDsByItemKey[descriptor.itemKey, default: []].insert(descriptor.blockID)
             }
-            lastA2UIGrantRefresh = A2UIGrantRefreshEvent(
-                version: (lastA2UIGrantRefresh?.version ?? 0) &+ 1,
-                itemKeys: Set(blockIDsByItemKey.keys),
+            // 描述符提交后逐条通知，同帧重签不会互相覆盖，新订阅也不会重放旧授权。
+            a2uiGrantRefreshVersion &+= 1
+            a2uiGrantRefreshes.send(A2UIGrantRefreshEvent(
+                version: a2uiGrantRefreshVersion,
                 blockIDsByItemKey: blockIDsByItemKey
-            )
+            ))
 
         case .revokedTurn(let runtimeProvider, let sessionID, let turnID):
             let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
@@ -176,7 +177,6 @@ extension SessionStore {
         a2uiDescriptorsByItem = [:]
         a2uiDescriptorOrderByRuntime = [:]
         lastRevokedA2UITurn = nil
-        lastA2UIGrantRefresh = nil
         if hadEntries {
             a2uiRevocationVersion &+= 1
         }

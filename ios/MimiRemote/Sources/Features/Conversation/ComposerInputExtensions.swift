@@ -645,9 +645,8 @@ extension ComposerView {
                     for: composerRuntimeProvider
                 ),
                 showsCameraAction: showsCameraAttachmentAction,
-                showsInteractivePromptShortcut: RuntimeFeatureSupport.appServerRuntimeProviders.contains(
-                    composerRuntimeProvider
-                ),
+                showsInteractivePromptShortcut: sessionStore.appStore.allowsA2UIArtifact
+                    && RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
                 selectedSkillPaths: selectedSkillPaths,
                 onPickFile: {

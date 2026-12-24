@@ -1,4 +1,5 @@
 import BasicCatalog
+import Combine
 import CryptoKit
 import Foundation
 import XCTest
@@ -456,6 +457,76 @@ final class A2UIIntegrationTests: XCTestCase {
 
         let captured = eventsLock.withLock { events }
         XCTAssertTrue(captured.contains(.revokedTurn(runtimeProvider: "claude", sessionID: "session-rev", turnID: "turn-1")))
+        await connection.disconnect()
+    }
+
+    @MainActor
+    func testHistoryTurnRevocationsUseRequestScopeEvenAfterGrantEviction() async throws {
+        let (_, store, session) = Self.makeStores(
+            provider: "codex",
+            negotiated: true,
+            apiClient: A2UIStubSessionAPIClient()
+        )
+        let transport = A2UIScriptedTransport(
+            sessionID: session.id,
+            turnID: validItem.turnID,
+            itemID: validItem.itemID,
+            blockID: validBlockID,
+            artifactID: validArtifactID,
+            grantOnConnect: true,
+            historyResults: [
+                "thread/read": ["thread": [
+                    "id": session.id,
+                    "turns": [["id": validItem.turnID, "status": "failed"]]
+                ]],
+                "thread/turns/list": ["data": [
+                    ["id": " turn-1 ", "status": " interrupted "],
+                    ["id": "turn-2", "status": "inProgress"],
+                    ["id": "turn-3", "status": "completed"],
+                    ["id": "turn-4", "status": " "],
+                    ["id": "turn-5"]
+                ]],
+                "thread/resume": ["thread": ["turns": [["id": "turn-6", "status": "failed"]]]]
+            ]
+        )
+        let connection = CodexAppServerConnection(transport: transport)
+        let (events, continuation) = AsyncStream<A2UIArtifactEvent>.makeStream()
+        await connection.setA2UIEventHandler { event in continuation.yield(event) }
+        try await connection.connect(
+            url: URL(string: "wss://host.invalid/api/app-server/ws")!,
+            token: "tok",
+            allowsA2UIArtifact: true
+        )
+        let builder = CodexAppServerRequestBuilder(allowlistedProjects: [])
+        // 请求与响应的会话不匹配，不得撤销 session 上的卡片。
+        _ = try await connection.send(builder.threadRead(threadID: "other", includeTurns: true))
+        let evicted = await connection.evictA2UIAccess(
+            sessionID: session.id,
+            item: validItem,
+            blockID: validBlockID,
+            matchingArtifactID: validArtifactID
+        )
+        XCTAssertTrue(evicted)
+
+        _ = try await connection.send(builder.threadTurnsList(threadID: " \(session.id) ", itemsView: "summary"))
+        _ = try await connection.send(.init(
+            method: "thread/resume",
+            params: .object(["threadId": .string(session.id)])
+        ))
+        continuation.finish()
+        var revoked: [A2UIArtifactEvent] = []
+        for await event in events {
+            store.applyA2UIArtifactEvent(event)
+            if case .granted = event {
+                XCTAssertFalse(store.a2uiDescriptorsByItem.isEmpty)
+            } else if case .revokedTurn = event {
+                revoked.append(event)
+            }
+        }
+        XCTAssertEqual(revoked, ["turn-1", "turn-2", "turn-6"].map {
+            .revokedTurn(runtimeProvider: "codex", sessionID: session.id, turnID: $0)
+        })
+        XCTAssertTrue(store.a2uiDescriptorsByItem.isEmpty)
         await connection.disconnect()
     }
 
@@ -1334,7 +1405,7 @@ final class A2UIIntegrationTests: XCTestCase {
         sessionStore.applyA2UIArtifactEvent(
             .granted(runtimeProvider: "codex", descriptors: [dUnauthorized, dMissingFile])
         )
-        let firstGrantVersion = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh?.version)
+        let firstGrantVersion = sessionStore.a2uiGrantRefreshVersion
 
         let controller = A2UIConversationController()
         let scope = sessionStore.a2uiConversationScope
@@ -1354,23 +1425,24 @@ final class A2UIIntegrationTests: XCTestCase {
                 && controller.state(for: scopeMissing, in: scope) == .fetchFailed(.fileNotFound)
         }
 
-        // 相同 A2UIArtifactDescriptor 元数据再次 .granted（模拟 thread/turns/list 送达 artifactId_new）：
-        // 即使 a2uiDescriptorsByItem 值相等，lastA2UIGrantRefresh 仍必须递增，自动恢复 .unauthorized 卡片
-        // 且绝不触碰 .fileNotFound 卡片，同时 allowHistoryRefresh 保持 false（零额外 RPC）。
-        let descriptorsBefore = sessionStore.a2uiDescriptorsByItem
-        sessionStore.applyA2UIArtifactEvent(
-            .granted(runtimeProvider: "codex", descriptors: [dUnauthorized, dMissingFile])
-        )
-        XCTAssertEqual(sessionStore.a2uiDescriptorsByItem, descriptorsBefore)
-        let secondGrant = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh)
-        XCTAssertEqual(secondGrant.version, firstGrantVersion + 1)
-
+        // 在卡片报错后开始订阅，不得重放初次授权。相同描述符的两次重签在同一帧内分别送达。
+        var refreshes: [A2UIGrantRefreshEvent] = []
+        let subscription = sessionStore.a2uiGrantRefreshes.sink { refresh in
+            refreshes.append(refresh)
+            controller.recoverUnauthorizedCards(from: refresh, in: scope, sessionStore: sessionStore)
+        }
+        defer { subscription.cancel() }
+        XCTAssertTrue(refreshes.isEmpty)
         var recoveredBlocks: [(blockID: String, allowHistoryRefresh: Bool)] = []
         mockClient.nextReadHandler = { _, _, blockID, _, allowRefresh in
             recoveredBlocks.append((blockID, allowRefresh))
             return .loaded(data: payload, contentVersion: version)
         }
-        controller.recoverUnauthorizedCards(from: secondGrant, in: scope, sessionStore: sessionStore)
+        let descriptorsBefore = sessionStore.a2uiDescriptorsByItem
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dUnauthorized]))
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dMissingFile]))
+        XCTAssertEqual(sessionStore.a2uiDescriptorsByItem, descriptorsBefore)
+        XCTAssertEqual(refreshes.map(\.version), [firstGrantVersion + 1, firstGrantVersion + 2])
         try await Self.waitUntil { controller.state(for: scopeUnauthorized, in: scope) == .ready }
         XCTAssertEqual(recoveredBlocks.count, 1)
         XCTAssertEqual(recoveredBlocks.first?.blockID, dUnauthorized.blockID)
@@ -1388,13 +1460,16 @@ final class A2UIIntegrationTests: XCTestCase {
         sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dStillDenied]))
         let scopeDenied = controller.cardScope(for: dStillDenied, messageID: "m2", in: scope)
         mockClient.nextReadHandler = { _, _, _, _, _ in throw A2UIArtifactFetchFailure.unauthorized }
+        let readsBeforeOpen = mockClient.readA2UICount
         controller.open(dStillDenied, messageID: "m2", in: scope, sessionStore: sessionStore, automatic: false)
-        try await Self.waitUntil { controller.state(for: scopeDenied, in: scope) == .fetchFailed(.unauthorized) }
-
+        // 在首次读取仍在进行时送达的刷新不能提前触发第二次读取，或留到失败后重放。
         sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dStillDenied]))
-        let deniedGrant = try XCTUnwrap(sessionStore.lastA2UIGrantRefresh)
+        try await Self.waitUntil { controller.state(for: scopeDenied, in: scope) == .fetchFailed(.unauthorized) }
+        XCTAssertEqual(mockClient.readA2UICount, readsBeforeOpen + 1)
+
         let readsBeforeDeniedRecovery = mockClient.readA2UICount
-        controller.recoverUnauthorizedCards(from: deniedGrant, in: scope, sessionStore: sessionStore)
+        sessionStore.applyA2UIArtifactEvent(.granted(runtimeProvider: "codex", descriptors: [dStillDenied]))
+        let deniedGrant = try XCTUnwrap(refreshes.last)
         try await Self.waitUntil {
             mockClient.readA2UICount == readsBeforeDeniedRecovery + 1
                 && controller.state(for: scopeDenied, in: scope) == .fetchFailed(.unauthorized)
@@ -1659,6 +1734,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
     private let artifactID: String
     private let refreshArtifactID: String
     private let grantOnConnect: Bool
+    private let historyResults: [String: [String: Any]]
     private let lock = NSLock()
     private var inbound: [String] = []
     private var waiter: CheckedContinuation<String?, Error>?
@@ -1675,7 +1751,8 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         blockID: String,
         artifactID: String,
         refreshArtifactID: String? = nil,
-        grantOnConnect: Bool
+        grantOnConnect: Bool,
+        historyResults: [String: [String: Any]] = [:]
     ) {
         self.sessionID = sessionID
         self.turnID = turnID
@@ -1684,6 +1761,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
         self.artifactID = artifactID
         self.refreshArtifactID = refreshArtifactID ?? artifactID
         self.grantOnConnect = grantOnConnect
+        self.historyResults = historyResults
     }
 
     func injectLiveGrant(artifactID: String) {
@@ -1756,7 +1834,7 @@ private final class A2UIScriptedTransport: CodexAppServerTransport {
                 ]]]
             ]
         default:
-            response = ["id": id, "result": [:]]
+            response = ["id": id, "result": historyResults[method] ?? [:]]
         }
         let data = try JSONSerialization.data(withJSONObject: response)
         enqueue(String(decoding: data, as: UTF8.self))
