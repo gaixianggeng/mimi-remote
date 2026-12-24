@@ -165,6 +165,20 @@ struct ConversationView: View {
                                     recoveryButton(batch)
                                     composer
                                 }
+                            } else if let origin = sessionStore.selectedDesktopOrigin {
+                                VStack(spacing: 4) {
+                                    Button {
+                                        let selection = sessionStore.currentSelectionLease()
+                                        Task { await sessionStore.selectSession(origin, ifCurrent: selection) }
+                                    } label: {
+                                        Label(L10n.text("ui.desktop_return"), systemImage: "arrow.turn.up.left")
+                                            .font(.footnote.weight(.medium))
+                                            .frame(minHeight: ConversationMetrics.hitTarget)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .accessibilityIdentifier("desktopFork.return")
+                                    composer
+                                }
                             } else {
                                 composer
                             }

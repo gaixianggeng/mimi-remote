@@ -55,6 +55,9 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
         let title = app.textFields["desktopFork.title"]
         XCTAssertEqual(title.value as? String, "mimi · Desktop Queue")
+        let move = app.switches["desktopFork.includeDraft"].firstMatch
+        XCTAssertTrue(move.waitForExistence(timeout: 5))
+        move.tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "ChatGPT")).firstMatch.exists)
         let sheet = XCTAttachment(screenshot: app.screenshot())
         sheet.name = "DesktopFork"
@@ -75,7 +78,10 @@ final class DesktopQueueUITests: XCTestCase {
         let more = app.buttons["desktopQueue.more"]
         let fork = app.buttons["desktopQueue.fork"]
         XCTAssertTrue(pending.label.contains("什么进度"))
-        XCTAssertLessThanOrEqual(pending.frame.maxX, more.frame.minX)
+        XCTAssertTrue(app.staticTexts["desktopQueue.owner"].exists ||
+                      app.descendants(matching: .any)["desktopQueue.owner"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["desktopQueue.check"].exists)
+        XCTAssertLessThanOrEqual(more.frame.maxY, pending.frame.minY + 2)
         XCTAssertLessThanOrEqual(more.frame.maxX, fork.frame.minX)
         XCTAssertFalse(app.buttons["queuedTurn.steer"].exists)
         fork.tap()
@@ -95,12 +101,39 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertLessThan(hint.frame.maxY, app.buttons["desktopFork.confirm"].frame.minY)
         XCTAssertTrue((title.value as? String)?.contains("!") == true)
         app.buttons["desktopHandoff.cancel"].tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
         XCTAssertTrue(pending.waitForExistence(timeout: 5))
         XCTAssertTrue(pending.label.contains("什么进度"))
+        let input = app.descendants(matching: .any)["desktopQueue.input"].firstMatch
+        // 和横屏用例一样，点在占位文字上，等表单退出、编辑器获得焦点后再键入。
+        input.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.5)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        input.typeText("next")
+        XCTAssertTrue(app.buttons["desktopQueue.send"].isEnabled)
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        pending.tap()
+        XCTAssertTrue(app.staticTexts["本机提交记录"].waitForExistence(timeout: 5))
+        app.buttons["完成"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["本机提交记录"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue((input.value as? String)?.contains("next") == true)
         more.tap()
-        XCTAssertTrue(app.buttons["desktopQueue.handoff"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["desktopQueue.check"].exists)
+        // 系统菜单在部分 iOS 版本只导出 SF Symbol 名称，按用户实际看到的文字验收。
+        let preview = app.buttons["退出 Mac 上的 ChatGPT…"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["等待电脑释放"].exists)
         XCTAssertFalse(app.buttons["desktopHandoff.quit"].exists)
+        let menu = XCTAttachment(screenshot: app.screenshot())
+        menu.name = "DesktopControlOptions"
+        menu.lifetime = .keepAlways
+        add(menu)
+        preview.tap()
+        let cancel = app.buttons["desktopHandoff.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(pending.label.contains("什么进度"))
+        XCTAssertEqual(input.value as? String, "next")
     }
 
     func testRecoveryStartsSelectedAllowsQueueChoiceAndCanBePostponed() throws {

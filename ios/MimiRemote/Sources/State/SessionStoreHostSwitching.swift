@@ -144,6 +144,7 @@ extension SessionStore {
             restoreDesktopQueues(queues, from: appStore.activeHostScope)
         }
         if clearData {
+            desktopOrigins.removeAll()
             stopNativeHarnessHostEvents()
             stopNativeHarnessDirectory()
             cancelMimiRelay()
@@ -853,6 +854,7 @@ extension SessionStore {
         }
         if didChange || appStore.activeHostScope != previousHostScope {
             desktopRecovery = nil
+            desktopOrigins.removeAll()
             desktopHandoffInFlight = nil
             writerConflictRetryLease = nil
             desktopQueueVerifiedHostScopes.removeAll()

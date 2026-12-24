@@ -263,6 +263,8 @@ final class SessionStore: ObservableObject {
     @Published var desktopRecovery: DesktopRecoveryBatch?
     @Published var desktopHandoffInFlight: HostSessionLease?
     @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
+    @Published var desktopOrigins: [HostSessionLease: SessionID] = [:]
+    var desktopProgressCheckID: UUID?
     /// 仅在用户主动触发 writer 重试（`retrySelectedSessionWriterAccess`）期间非空，
     /// 避免被动打开或后台状态变化把已可用的电脑队列输入框盖成「正在连接…」。
     @Published var writerConflictRetryLease: HostSessionLease?
@@ -440,7 +442,7 @@ final class SessionStore: ObservableObject {
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
     var idleHistoryAlignmentTask: Task<Void, Never>?
     var idleHistoryAlignmentPending = false
-    var pendingCodexTakeover: (selection: SessionSelectionLease, turnID: TurnID?)?
+    @Published var pendingCodexTakeover: (selection: SessionSelectionLease, turnID: TurnID?)?
     var webSocketConnectionGeneration = 0 {
         didSet {
             pendingCodexTakeover = nil

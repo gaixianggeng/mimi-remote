@@ -1,6 +1,12 @@
 import Foundation
 
 struct DesktopQueueState: Equatable {
+    struct Receipt: Identifiable, Equatable {
+        let id: ClientMessageID
+        let text: String
+        var deadline: ContinuousClock.Instant?
+    }
+
     var available = false
     var text = ""
     var pendingText = ""
@@ -11,13 +17,43 @@ struct DesktopQueueState: Equatable {
     var waitDeadline: ContinuousClock.Instant?
     var settings: DesktopQueueSettings?
     var latestTurnID: TurnID?
+    // These are already accepted. Never turn them into drafts or dispatch them locally.
+    var earlierReceipts: [Receipt] = []
+    var interruptedTurnID: TurnID?
+    var checkInterruption = false
+    var rejectedDraft = false
+    var submissionUnsupported = false
+    var cannotEnqueue: Bool { submissionUnsupported || delivery == .unsupported }
+
+    var receipts: [Receipt] {
+        guard let pendingID else { return earlierReceipts }
+        return earlierReceipts + [Receipt(id: pendingID, text: pendingText, deadline: waitDeadline)]
+    }
 
     var readyForNextMessage: DesktopQueueState {
-        DesktopQueueState(available: true, settings: settings, latestTurnID: latestTurnID)
+        var next = DesktopQueueState(available: true, text: text, settings: settings, latestTurnID: latestTurnID)
+        next.interruptedTurnID = interruptedTurnID
+        next.rejectedDraft = rejectedDraft
+        next.checkInterruption = checkInterruption
+        next.submissionUnsupported = submissionUnsupported
+        next.earlierReceipts = earlierReceipts
+        next.restoreLastReceipt()
+        return next
+    }
+
+    mutating func restoreLastReceipt() {
+        guard pendingID == nil, let receipt = earlierReceipts.popLast() else { return }
+        pendingID = receipt.id
+        pendingText = receipt.text
+        delivery = .queued
+        isChecking = false
+        waitDeadline = receipt.deadline
+        queueWaitTimedOut = receipt.deadline.map { $0 <= .now } ?? false
     }
     var isSending: Bool { pendingID != nil && delivery == nil }
     var canSend: Bool {
-        available && pendingID == nil && delivery != .unsupported
+        available && interruptedTurnID == nil && (pendingID == nil || delivery == .queued)
+            && !cannotEnqueue
             && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
@@ -50,11 +86,12 @@ extension SessionStore {
         else { return false }
         let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
         // 明确确认不支持桌面队列（如 SSH、Windows 或旧版 Codex）时，保留重入时的 thread/resume 探测。
-        if desktopQueues[lease]?.delivery == .unsupported {
+        if desktopQueues[lease]?.cannotEnqueue == true {
             return false
         }
-        return session.writerHeldElsewhere == true
-            || (hasActiveWriterConflict(sessionID: session.id) && desktopQueues[lease]?.available == true)
+        // 离页时可能错过释放事件。列表明确显示未占用时走正常连接，连接成功后再清除旧冲突并带回草稿。
+        if let held = session.writerHeldElsewhere { return held }
+        return hasActiveWriterConflict(sessionID: session.id) && desktopQueues[lease]?.available == true
     }
 
     func activateDesktopHeldModeOnOpen(for session: AgentSession) {
@@ -103,7 +140,7 @@ extension SessionStore {
 
     private func migratePlainTextDraftIfNeeded(into state: inout DesktopQueueState, for sessionID: SessionID) {
         // 仅把纯文字普通草稿带入桌面队列；含附件的草稿原样保留在普通输入框，避免丢失附件。
-        guard state.pendingID == nil && state.text.isEmpty else { return }
+        guard !state.isSending && state.text.isEmpty else { return }
         let scope = ComposerDraftScopeKey.session(sessionID)
         let draft = composerDraft(for: scope)
         if draft.attachments.isEmpty && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -148,11 +185,11 @@ extension SessionStore {
 
     func prepareDesktopQueue(for lease: HostSessionLease) async {
         guard desktopQueueLease == lease else { return }
-        if let state = desktopQueues[lease], state.available && state.delivery != .unsupported { return }
+        if let state = desktopQueues[lease], state.available && !state.cannotEnqueue { return }
         do {
             guard let client = try clientFactory().desktopQueue(for: lease.sessionID) else {
                 desktopQueueVerifiedHostScopes.remove(lease.hostScope)
-                desktopQueues[lease, default: DesktopQueueState()].delivery = .unsupported
+                markDesktopQueueUnsupported(for: lease)
                 return
             }
             try await client.probeDesktopQueue(sessionID: lease.sessionID)
@@ -160,6 +197,7 @@ extension SessionStore {
             desktopQueueVerifiedHostScopes.insert(lease.hostScope)
             var state = desktopQueues[lease] ?? DesktopQueueState()
             state.available = true
+            state.submissionUnsupported = false
             if state.delivery == .unsupported { state.delivery = nil }
             migratePlainTextDraftIfNeeded(into: &state, for: lease.sessionID)
             desktopQueues[lease] = state
@@ -168,11 +206,18 @@ extension SessionStore {
             // 没有记录表示仍在探测，只有探测失败才显示恢复入口。
             if case CodexAppServerSessionRuntimeError.serverQueueUnavailable = error {
                 desktopQueueVerifiedHostScopes.remove(lease.hostScope)
-                desktopQueues[lease, default: DesktopQueueState()].delivery = .unsupported
+                markDesktopQueueUnsupported(for: lease)
             } else if desktopQueues[lease] == nil {
                 desktopQueues[lease] = DesktopQueueState()
             }
         }
+    }
+
+    private func markDesktopQueueUnsupported(for lease: HostSessionLease) {
+        var state = desktopQueues[lease] ?? DesktopQueueState()
+        if state.pendingID == nil { state.delivery = .unsupported }
+        state.submissionUnsupported = true
+        desktopQueues[lease] = state
     }
 
     func refreshDesktopSettings(for lease: HostSessionLease) async {
@@ -184,10 +229,41 @@ extension SessionStore {
         desktopQueues[lease]?.settings = settings
     }
 
+    // 外部进程还在运行时也可能上报 interrupted，此时没有 interruptedAt。
+    func refreshDesktopQueueInterruption(for lease: HostSessionLease) async {
+        guard desktopQueueLease == lease, let state = desktopQueues[lease], state.available,
+              !state.isSending, !isNetworkUnavailable, let source = selectedSession else { return }
+        let selection = currentSelectionLease()
+        let checkID = UUID()
+        desktopProgressCheckID = checkID
+        do {
+            let snapshot = try await desktopContinuationClient(for: lease.sessionID)
+                .desktopSnapshot(sessionID: lease.sessionID, includeInterrupted: true)
+            guard !Task.isCancelled, desktopProgressCheckID == checkID, isSelectionLeaseCurrent(selection),
+                  desktopQueueLease == lease, selectedSession?.dir == source.dir,
+                  desktopQueues[lease]?.pendingID == state.pendingID,
+                  desktopQueues[lease]?.latestTurnID == state.latestTurnID else { return }
+            if let snapshot {
+                guard snapshot.sessionID == lease.sessionID, snapshot.cwd == source.dir,
+                      state.latestTurnID == nil || state.latestTurnID == snapshot.turnID else { return }
+            }
+            let stopped = snapshot?.interruptedAt != nil && snapshot?.goal != .active && snapshot?.firstQueued != nil
+            let turnID = stopped ? snapshot?.turnID : nil
+            if desktopQueues[lease]?.interruptedTurnID != turnID {
+                desktopQueues[lease]?.interruptedTurnID = turnID
+            }
+        } catch {
+            // 旧主机可能不支持只读快照。保留最后的已知状态，不用等待时长代替。
+        }
+    }
+
     func updateDesktopText(_ text: String, for lease: HostSessionLease) {
-        guard desktopQueueLease == lease, var state = desktopQueues[lease], state.pendingID == nil else { return }
+        guard selectedWriterConflictLease == lease, var state = desktopQueues[lease], state.available,
+              desktopQueueLease == lease || isNetworkUnavailable,
+              !state.isSending, connectionTermination == nil, !appStore.requiresRePairing else { return }
         state.text = text
-        if state.delivery != .unsupported { state.delivery = nil }
+        state.rejectedDraft = false
+        if state.pendingID == nil && state.delivery != .unsupported { state.delivery = nil }
         desktopQueues[lease] = state
     }
 
@@ -195,6 +271,10 @@ extension SessionStore {
         guard desktopQueueLease == lease, var state = desktopQueues[lease], state.canSend else { return }
         let id = UUID().uuidString
         let submittedText = state.text
+        if let previous = state.pendingID {
+            state.earlierReceipts.append(.init(id: previous, text: state.pendingText, deadline: state.waitDeadline))
+        }
+        state.rejectedDraft = false
         state.pendingID = id
         state.pendingText = submittedText
         state.text = ""
@@ -236,6 +316,9 @@ extension SessionStore {
             state.text = state.pendingText
             state.pendingText = ""
             state.pendingID = nil
+            state.rejectedDraft = result == .rejected
+            state.submissionUnsupported = result == .unsupported
+            state.restoreLastReceipt()
         }
         desktopQueues[lease] = state
         if !hasActiveWriterConflict(sessionID: lease.sessionID) {
@@ -246,12 +329,16 @@ extension SessionStore {
     }
 
     func reconcileDesktopQueueHistory(for lease: HostSessionLease) {
-        guard let id = desktopQueues[lease]?.pendingID,
-              appStore.activeHostScope == lease.hostScope,
-              conversationStore.messages(for: lease.sessionID).contains(where: {
-                  $0.role == .user && $0.clientMessageID == id && $0.sendStatus == .confirmed
-              }) else { return }
-        desktopQueues[lease] = desktopQueues[lease]?.readyForNextMessage
+        guard var state = desktopQueues[lease], appStore.activeHostScope == lease.hostScope,
+              state.pendingID != nil || !state.earlierReceipts.isEmpty else { return }
+        let confirmed = Set(conversationStore.messages(for: lease.sessionID).compactMap {
+            $0.role == .user && $0.sendStatus == .confirmed ? $0.clientMessageID : nil
+        })
+        state.earlierReceipts.removeAll { confirmed.contains($0.id) }
+        if let id = state.pendingID, confirmed.contains(id) {
+            state = state.readyForNextMessage
+        }
+        if desktopQueues[lease] != state { desktopQueues[lease] = state }
     }
 
     // 仅观察选中的前台会话。桌面空闲时也可能要等下一轮队列扫描，期间不一定有状态推送。
@@ -259,6 +346,9 @@ extension SessionStore {
         for seconds in [1, 4, 6, 10, 20, 40] {
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard await checkDesktopQueue(for: lease, id: id) else { return }
+            if desktopQueues[lease]?.checkInterruption == true || desktopQueues[lease]?.interruptedTurnID != nil {
+                await refreshDesktopQueueInterruption(for: lease)
+            }
         }
     }
 
@@ -314,7 +404,7 @@ extension SessionStore {
         desktopQueues[lease] = desktopQueues[lease]?.readyForNextMessage
     }
 
-    // 桌面端手动中断回合后会自动暂停队列消费。等待超时后允许用户解除底部锁定继续输入。
+    // 仅关闭本机的等待提示，不删除电脑上的消息，也不推断本轮已经中断。
     func dismissStalledDesktopText(for lease: HostSessionLease, id: ClientMessageID) {
         guard desktopQueueLease == lease,
               let state = desktopQueues[lease],
@@ -342,6 +432,7 @@ extension SessionStore {
             }
             state.isChecking = false
             state.settings = nil
+            state.interruptedTurnID = nil
             desktopQueues[lease] = state
         }
     }
@@ -350,7 +441,7 @@ extension SessionStore {
         guard let state = desktopQueues[lease], !state.isSending else { return }
         desktopQueues.removeValue(forKey: lease)
         // 只带回明确未发出的文字，原草稿的附件和正文仍保留。
-        if state.pendingID == nil && !state.text.isEmpty && appStore.activeHostScope == lease.hostScope {
+        if !state.text.isEmpty && appStore.activeHostScope == lease.hostScope {
             appendComposerDraftText(state.text, to: .session(lease.sessionID))
         }
     }

@@ -269,6 +269,11 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         measurementCountForTesting += 1
         #endif
         let size = measureDocument(width: width, fillsWidth: fillsWidth)
+        // 收起/展开会话控制栏会触发多次试排。最后一次提案可能比屏幕宽，
+        // 而可见 frame 未变时 UIKit 不再触发 layoutSubviews 来恢复换行。
+        if fillsWidth, window != nil, bounds.width > 0, textContainer.size.width != bounds.width {
+            textContainer.size.width = bounds.width
+        }
         measurement = Measurement(width: width, fillsWidth: fillsWidth, containerSize: textContainer.size, size: size)
         return size
     }

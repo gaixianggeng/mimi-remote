@@ -32,6 +32,9 @@ struct DesktopContinuationSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var title = ""
     @State private var separateWorktree = false
+    @State private var includeDraft = true
+    @State private var noCompleteTurn = false
+    @State private var excerpt = ""
     @State private var activity: Activity?
     private var busy: Bool { activity != nil }
     @State private var problem: String?
@@ -68,19 +71,32 @@ struct DesktopContinuationSheet: View {
 
     private var detents: Set<PresentationDetent> {
         guard !dynamicType.isAccessibilitySize else { return [.large] }
-        return [.height(compactHeight ?? 510), .large]
+        if isFork && noCompleteTurn { return [.large] }
+        return [.height(compactHeight ?? 575), .large]
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if isFork {
+                    if isFork && noCompleteTurn {
+                        Text(L10n.text("ui.desktop_fork_title")).font(.title2.bold())
+                    } else if isFork {
                         DesktopForkContent(
                             title: $title, separateWorktree: $separateWorktree,
                             hasPending: store.desktopQueues[lease]?.pendingID != nil
                         )
                         .disabled(busy)
+                        if store.desktopQueues[lease]?.text.isEmpty == false ||
+                            !store.composerDraft(for: .session(lease.sessionID)).isEmpty {
+                            Toggle(L10n.text("ui.desktop_move_draft"), isOn: $includeDraft)
+                                .disabled(busy)
+                                .accessibilityIdentifier("desktopFork.includeDraft")
+                            if includeDraft, separateWorktree,
+                               !store.composerDraft(for: .session(lease.sessionID)).attachments.isEmpty {
+                                Text(L10n.text("ui.desktop_keep_attachments")).font(.footnote)
+                            }
+                        }
                     } else if let activity, activity != .resuming {
                         waiting(activity.title)
                     } else if let recovery {
@@ -99,6 +115,14 @@ struct DesktopContinuationSheet: View {
                         Text(problem).font(.callout).foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("desktopHandoff.problem")
+                    }
+                    if isFork && noCompleteTurn && !busy {
+                        if store.sessions.contains(where: \.isLocalDraft) {
+                            Text(L10n.text("ui.desktop_existing_draft")).font(.footnote)
+                        } else if !excerpt.isEmpty {
+                            Text(L10n.text("ui.desktop_excerpt_detail")).font(.footnote)
+                            Text(excerpt).font(.callout).textSelection(.enabled)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -209,13 +233,32 @@ struct DesktopContinuationSheet: View {
     @ViewBuilder
     private var actions: some View {
         if isFork {
-            actionButton(L10n.text("ui.desktop_fork_confirm"), identifier: "desktopFork.confirm") {
-                perform(.fork) {
-                    try await store.forkDesktopSession(lease, title: title, separateWorktree: separateWorktree)
-                    dismiss()
+            if noCompleteTurn {
+                if !excerpt.isEmpty, !store.sessions.contains(where: \.isLocalDraft) {
+                    actionButton(L10n.text("ui.desktop_side_chat"), identifier: "desktopFork.sideChat") {
+                        do {
+                            try store.openDesktopSideChat(lease, excerpt: excerpt)
+                            dismiss()
+                        } catch {
+                            problem = error.localizedDescription
+                        }
+                    }
                 }
+                Button(L10n.text("ui.desktop_back_to_fork")) {
+                    noCompleteTurn = false
+                    problem = nil
+                }
+            } else {
+                actionButton(L10n.text("ui.desktop_fork_confirm"), identifier: "desktopFork.confirm") {
+                    perform(.fork) {
+                        try await store.forkDesktopSession(
+                            lease, title: title, separateWorktree: separateWorktree, includeDraft: includeDraft
+                        )
+                        dismiss()
+                    }
+                }
+                .disabled(DesktopForkTitle.limited(title).isEmpty || !canRetryFork)
             }
-            .disabled(DesktopForkTitle.limited(title).isEmpty || !canRetryFork)
         } else if let recovery {
             if recovery.rows.contains(where: \.selectable) {
                 let selected = recovery.selection
@@ -334,6 +377,10 @@ struct DesktopContinuationSheet: View {
                     problem = error.localizedDescription
                     if !isFork, case .stale = error { plan = nil }
                     if case .uncertain = error { canRetryFork = false }
+                    if case .noCompleteTurn = error {
+                        noCompleteTurn = true
+                        excerpt = store.desktopSideChatExcerpt(for: lease) ?? ""
+                    }
                     if case .worktreeCreated = error { canRetryFork = false }
                 } else {
                     problem = UserFacingError(error).message

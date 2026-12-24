@@ -708,6 +708,160 @@ final class DesktopQueueStoreTests: XCTestCase {
         return (fixture, desktop)
     }
 
+    func testDesktopReceiptsAreIndependentOfTheNextDraftAndLateHistory() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("one", for: lease)
+        await store.sendDesktopText(for: lease)
+        let first = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        store.updateDesktopText("two", for: lease)
+        await store.sendDesktopText(for: lease)
+        let second = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(store.desktopQueues[lease]?.receipts.map(\.id), [first, second])
+        store.updateDesktopText("three", for: lease)
+        _ = store.conversationStore.updateSendStatus(clientMessageID: first, sessionID: lease.sessionID, status: .confirmed)
+        store.reconcileDesktopQueueHistory(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.receipts.map(\.id), [second])
+        desktop.checked = .started
+        await store.checkDesktopQueue(for: lease, id: second)
+        XCTAssertEqual(store.desktopQueues[lease]?.receipts, [])
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "three")
+        XCTAssertEqual(desktop.writes, ["one", "two"])
+    }
+
+    func testDesktopUncertainSubmissionBlocksOnlySendingAndPreservesPreviousReceipt() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("accepted", for: lease)
+        await store.sendDesktopText(for: lease)
+        let first = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        desktop.response = .rejected
+        store.updateDesktopText("refused", for: lease)
+        await store.sendDesktopText(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, first)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "refused")
+        XCTAssertTrue(store.desktopQueues[lease]?.rejectedDraft == true)
+        desktop.response = .unconfirmed
+        store.updateDesktopText("unknown", for: lease)
+        await store.sendDesktopText(for: lease)
+        let id = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        store.updateDesktopText("unsent", for: lease)
+        await store.sendDesktopText(for: lease)
+        XCTAssertEqual(desktop.writes, ["accepted", "refused", "unknown"])
+        store.dismissUnconfirmedDesktopText(for: lease, id: id)
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, first)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "unsent")
+        store.releaseDesktopQueue(for: lease)
+        XCTAssertEqual(store.composerDraft(for: .session(lease.sessionID)).text, "unsent")
+    }
+
+    func testUnsupportedFollowUpDoesNotLosePriorReceiptOrRetryTheDraft() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("queued", for: lease)
+        await store.sendDesktopText(for: lease)
+        let first = try XCTUnwrap(store.desktopQueues[lease]?.pendingID)
+        desktop.response = .unsupported
+        store.updateDesktopText("keep", for: lease)
+        await store.sendDesktopText(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.pendingID, first)
+        XCTAssertEqual(store.desktopQueues[lease]?.canSend, false)
+        desktop.checked = .started
+        await store.checkDesktopQueue(for: lease, id: first)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "keep")
+        XCTAssertEqual(store.desktopQueues[lease]?.canSend, false)
+        await store.prepareDesktopQueue(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.canSend, true)
+        XCTAssertEqual(desktop.writes, ["queued", "keep"])
+    }
+
+    func testDesktopInterruptionRequiresEndedTurnAndQueueAndNeverResumesByItself() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let id = lease.sessionID
+        store.updateDesktopText("draft", for: lease)
+        func snapshot(ended: Bool, queued: Bool, goal: ThreadGoalStatus? = nil) -> DesktopTurnSnapshot {
+            .init(sessionID: id, cwd: fixture.source.dir, turnID: "last", interruptedAt: ended ? Date() : nil,
+                  goal: goal, firstQueued: queued ? .init(id: "head", clientID: "q", preview: "text") : nil,
+                  supportsQueueStart: true)
+        }
+        for current in [snapshot(ended: false, queued: true), snapshot(ended: true, queued: false),
+                        snapshot(ended: true, queued: true, goal: .active)] {
+            desktop.snapshots[id] = current
+            await store.refreshDesktopQueueInterruption(for: lease)
+            XCTAssertNil(store.desktopQueues[lease]?.interruptedTurnID)
+        }
+        desktop.snapshots[id] = snapshot(ended: true, queued: true)
+        await store.refreshDesktopQueueInterruption(for: lease)
+        XCTAssertEqual(store.desktopQueues[lease]?.interruptedTurnID, "last")
+        await store.sendDesktopText(for: lease)
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertTrue(desktop.resumed.isEmpty)
+        XCTAssertTrue(desktop.handoff.isEmpty)
+        desktop.snapshots[id] = snapshot(ended: false, queued: false)
+        await store.refreshDesktopQueueInterruption(for: lease)
+        XCTAssertTrue(store.desktopQueues[lease]?.canSend == true)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "draft")
+    }
+
+    func testOfflineDesktopDraftCanBeEditedButCannotDispatch() async {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        store.networkReachabilityStatus = .unsatisfied
+        store.updateDesktopText("offline", for: fixture.sourceLease)
+        await store.sendDesktopText(for: fixture.sourceLease)
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertEqual(store.desktopQueues[fixture.sourceLease]?.text, "offline")
+    }
+
+    func testDesktopForkCanLeaveAnUnsentDraftWithTheOriginalQueue() async throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        desktop.response = .queued
+        store.updateDesktopText("accepted", for: lease)
+        await store.sendDesktopText(for: lease)
+        store.updateDesktopText("keep", for: lease)
+        try await store.forkDesktopSession(lease, title: "branch", separateWorktree: false, includeDraft: false)
+        XCTAssertEqual(store.selectedDesktopOrigin?.id, fixture.source.id)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "keep")
+        XCTAssertEqual(store.desktopQueues[lease]?.receipts.map(\.text), ["accepted"])
+        XCTAssertTrue(store.composerDraft(for: .session(fixture.forked.id)).isEmpty)
+        XCTAssertEqual(desktop.writes, ["accepted"])
+    }
+
+    func testDesktopSideChatCopiesOnlyReviewedTextIntoLocalDraft() throws {
+        let (fixture, desktop) = prepareDesktopFixture()
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        store.updateDesktopText("original", for: lease)
+        _ = store.conversationStore.mergeExternalLiveTurnSnapshot([
+            CodexHistoryMessage(role: "user", content: "confirmed", createdAt: Date(), turnID: "one")
+        ], sessionID: lease.sessionID)
+        store.conversationStore.appendLocalUser("pending", sessionID: lease.sessionID, clientMessageID: "pending",
+                                                sendStatus: .sent, userDelivery: .desktopQueued)
+        let excerpt = try XCTUnwrap(store.desktopSideChatExcerpt(for: lease))
+        XCTAssertTrue(excerpt.contains("confirmed"))
+        XCTAssertFalse(excerpt.contains("pending"))
+        try store.openDesktopSideChat(lease, excerpt: excerpt)
+        let draft = try XCTUnwrap(store.selectedSession)
+        XCTAssertTrue(draft.isLocalDraft)
+        XCTAssertEqual(store.selectedDesktopOrigin?.id, fixture.source.id)
+        XCTAssertEqual(store.composerDraft(for: .session(draft.id)).text, excerpt)
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "original")
+        XCTAssertTrue(fixture.client.createPayloads.isEmpty)
+        XCTAssertTrue(desktop.writes.isEmpty)
+        XCTAssertThrowsError(try store.openDesktopSideChat(lease, excerpt: excerpt))
+    }
+
     func testDesktopForkOnlyCopiesCompleteHistoryAndNeverReplaysAnAcceptedMessage() async throws {
         let (fixture, desktop) = prepareDesktopFixture()
         let store = fixture.store
@@ -1376,6 +1530,39 @@ final class DesktopQueueStoreTests: XCTestCase {
         XCTAssertTrue(store.composerDraft(for: secondDraftScope).isEmpty)
         await store.prepareDesktopQueue(for: secondLease)
         XCTAssertEqual(queue.probeCount, 1, "同主机已验证队列能力后不应对其他锁定会话重复探测")
+    }
+
+    func testReopenAfterListReportsDesktopReleaseRestoresNormalComposerAndDraft() async throws {
+        let fixture = makeFixture(sourceStatus: "history")
+        let store = fixture.store
+        let lease = fixture.sourceLease
+        let queue = TestDesktopQueue()
+        fixture.client.desktopQueueClient = queue
+        store.appStore.token = "fixture"
+        store.setActiveWriterConflict(true, sessionID: lease.sessionID)
+        await store.prepareDesktopQueue(for: lease)
+        store.updateDesktopText("尚未发送", for: lease)
+        store.returnToSessionList()
+
+        // 离页后可能错过释放事件。列表没有占用字段时保留原判断，明确释放后重新连接核实。
+        store.mergeSessionPage([fixture.source])
+        let unknown = try XCTUnwrap(store.sessionsByID[lease.sessionID])
+        XCTAssertTrue(store.shouldEnterDesktopHeldModeWithoutWriterAttach(unknown))
+        var released = fixture.source
+        released.writerHeldElsewhere = false
+        store.mergeSessionPage([released])
+        let opened = await store.selectSession(try XCTUnwrap(store.sessionsByID[lease.sessionID]))
+        XCTAssertTrue(opened)
+        let socket = try XCTUnwrap(store.webSocket as? MockWebSocketClient)
+        XCTAssertFalse(store.canControlSession(store.selectedSession))
+        XCTAssertEqual(store.desktopQueues[lease]?.text, "尚未发送")
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertNil(store.desktopQueueLease)
+        XCTAssertTrue(store.canControlSession(store.selectedSession))
+        XCTAssertEqual(store.composerDraft(for: .session(lease.sessionID)).text, "尚未发送")
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        XCTAssertTrue(queue.writes.isEmpty)
     }
 
     func testUnsupportedDesktopQueueStillReprobesOnReenterWithoutPassiveConnectingOverlay() async throws {

@@ -3,7 +3,7 @@ import SwiftUI
 extension DesktopQueueState {
     // 电脑可能还在回复上一轮。用本次提交的标识定位气泡，不能用最后一条回复推断是否已出队。
     func statusBubbleID(in messages: [ConversationMessage]) -> UUID? {
-        guard let pendingID, !queueWaitTimedOut else { return nil }
+        guard let pendingID, interruptedTurnID == nil, !queueWaitTimedOut else { return nil }
         return messages.last {
             $0.role == .user && $0.clientMessageID == pendingID && $0.userDelivery == .desktopQueued
                 && ($0.sendStatus == .sending || $0.sendStatus == .sent || $0.sendStatus == .uncertain)
@@ -12,10 +12,17 @@ extension DesktopQueueState {
 }
 
 struct DesktopQueueContainer: View {
-    @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var store: SessionStore
     let lease: HostSessionLease
     let present: (DesktopConversationSheet.Action) -> Void
+
+    private struct ProgressCheck: Hashable {
+        let turn: TurnID?
+        let interruption: Bool
+        let pending: ClientMessageID?
+        let timedOut: Bool
+        let online: Bool
+    }
 
     var body: some View {
         let eligibleLease = store.desktopQueueLease
@@ -23,36 +30,52 @@ struct DesktopQueueContainer: View {
         Group {
             if store.connectionTermination != nil || store.appStore.requiresRePairing {
                 notice(L10n.text("ui.need_to_re_pair"), canRetry: false)
-            } else if store.isNetworkUnavailable {
+            } else if store.isNetworkUnavailable && state?.available != true {
                 notice(L10n.text("ui.error_offline"), canRetry: false)
             } else if store.isRetryingSelectedWriterConflict || (eligibleLease == lease && state == nil) {
                 ProgressView(L10n.text("ui.connecting"))
                     .controlSize(.small)
                     .frame(minHeight: ConversationMetrics.hitTarget)
-            } else if eligibleLease == lease, let state, state.available {
+            } else if eligibleLease == lease || store.isNetworkUnavailable, let state, state.available {
                 DesktopQueueComposer(
                     state: state,
-                    showsStatusInBubble: state.statusBubbleID(in: conversationStore.messages(for: lease.sessionID)) != nil,
+                    offline: store.isNetworkUnavailable,
+                    running: store.selectedSession?.isRunning == true,
                     modelOptions: store.appServerModelOptions,
                     onEdit: { store.updateDesktopText($0, for: lease) },
                     onSend: { Task { await store.sendDesktopText(for: lease) } },
                     onCheck: {
-                        guard let id = state.pendingID else { return }
-                        Task { await store.checkDesktopQueue(for: lease, id: id) }
+                        Task {
+                            if let id = state.pendingID { await store.checkDesktopQueue(for: lease, id: id) }
+                            await store.refreshDesktopSettings(for: lease)
+                            await store.refreshDesktopQueueInterruption(for: lease)
+                        }
                     },
                     recovery: recoveryAction(for: state),
                     hasRecovery: store.desktopRecovery?.hasRemaining == true,
                     present: present
                 )
-                .task(id: state.latestTurnID) {
+                .task(id: ProgressCheck(
+                    turn: state.latestTurnID, interruption: state.checkInterruption,
+                    pending: state.delivery == .queued ? state.pendingID : nil,
+                    timedOut: state.queueWaitTimedOut, online: eligibleLease == lease
+                )) {
+                    guard eligibleLease == lease else { return }
+                    await store.refreshDesktopQueueInterruption(for: lease)
+                }
+                .task(id: ProgressCheck(
+                    turn: state.latestTurnID, interruption: false, pending: nil,
+                    timedOut: false, online: eligibleLease == lease
+                )) {
+                    guard eligibleLease == lease else { return }
                     await store.refreshDesktopSettings(for: lease)
                 }
-                .task(id: state.isSending ? nil : state.pendingID) {
-                    guard !state.isSending, let id = state.pendingID else { return }
+                .task(id: state.isSending || eligibleLease != lease ? nil : state.pendingID) {
+                    guard eligibleLease == lease, !state.isSending, let id = state.pendingID else { return }
                     await store.watchDesktopQueue(for: lease, id: id)
                 }
-                .task(id: state.delivery == .queued ? state.pendingID : nil) {
-                    guard state.delivery == .queued, let id = state.pendingID else { return }
+                .task(id: state.delivery == .queued && eligibleLease == lease ? state.pendingID : nil) {
+                    guard eligibleLease == lease, state.delivery == .queued, let id = state.pendingID else { return }
                     await store.waitForDesktopQueueDeadline(for: lease, id: id)
                 }
             } else {
@@ -84,7 +107,7 @@ struct DesktopQueueContainer: View {
     }
 
     private func recoveryAction(for state: DesktopQueueState) -> (title: String, action: () -> Void)? {
-        if state.delivery == .unsupported { return (L10n.text("ui.retry"), retry) }
+        if state.cannotEnqueue && state.pendingID == nil { return (L10n.text("ui.retry"), retry) }
         guard let id = state.pendingID else { return nil }
         if state.delivery == .unconfirmed {
             return (L10n.text("ui.desktop_queue_dismiss"), {
@@ -109,12 +132,14 @@ struct DesktopQueueComposer: View {
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var focused: Bool
+    @State private var reviewingQueue = false
     @State private var collapsed = false
     @State private var keyboardInset: CGFloat = 0
     private var typography = ConversationTypography()
 
     let state: DesktopQueueState
-    let showsStatusInBubble: Bool
+    let offline: Bool
+    let running: Bool
     let modelOptions: [CodexAppServerModelOption]
     let onEdit: (String) -> Void
     let onSend: () -> Void
@@ -125,7 +150,8 @@ struct DesktopQueueComposer: View {
 
     init(
         state: DesktopQueueState,
-        showsStatusInBubble: Bool = false,
+        offline: Bool = false,
+        running: Bool = true,
         modelOptions: [CodexAppServerModelOption] = [],
         onEdit: @escaping (String) -> Void,
         onSend: @escaping () -> Void,
@@ -135,7 +161,8 @@ struct DesktopQueueComposer: View {
         present: @escaping (DesktopConversationSheet.Action) -> Void
     ) {
         self.state = state
-        self.showsStatusInBubble = showsStatusInBubble
+        self.offline = offline
+        self.running = running
         self.modelOptions = modelOptions
         self.onEdit = onEdit
         self.onSend = onSend
@@ -223,29 +250,46 @@ struct DesktopQueueComposer: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let pending = state.pendingID != nil
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
         VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
-            if pending {
-                pendingRow(tokens: tokens)
-            } else if state.delivery != nil {
-                embeddedStatusRow(tokens: tokens)
+            ownerRow(tokens: tokens)
+            if !state.receipts.isEmpty {
+                receiptRow(tokens: tokens)
             }
-
-            if let recovery {
-                recoveryRow(title: recovery.title, action: recovery.action, tokens: tokens)
-                    .transition(.opacity)
+            if !offline {
+                if state.interruptedTurnID != nil {
+                    pausedRow(tokens: tokens)
+                }
+                if state.submissionUnsupported && state.delivery != .unsupported {
+                    Text(L10n.text("ui.desktop_queue_unsupported"))
+                        .font(.footnote)
+                        .padding(.horizontal, 10)
+                } else if state.rejectedDraft && state.pendingID != nil {
+                    Text(L10n.text("ui.desktop_queue_rejected"))
+                        .font(.footnote)
+                        .foregroundStyle(tokens.warning)
+                        .padding(.horizontal, 10)
+                        .accessibilityIdentifier("desktopQueue.status")
+                }
+                if state.delivery != nil && (state.pendingID == nil || isWarningStatus) {
+                    embeddedStatusRow(tokens: tokens)
+                }
+                if let recovery {
+                    recoveryRow(title: recovery.title, action: recovery.action, tokens: tokens)
+                        .transition(.opacity)
+                }
             }
-
-            if collapsed && !pending {
+            if collapsed {
                 collapsedInput(tokens: tokens)
-            } else if !pending {
+            } else {
                 inputRow(tokens: tokens)
                 HStack(spacing: 4) {
-                    DesktopQueueSettingsBar(settings: state.settings, modelOptions: modelOptions, tokens: tokens)
+                    DesktopQueueSettingsBar(
+                        settings: state.settings, modelOptions: modelOptions, tokens: tokens,
+                        showStopHint: running && !offline && state.interruptedTurnID == nil
+                    )
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    desktopActions(tokens: tokens)
                     if !usesPhoneChrome {
                         sendButton(tokens: tokens)
                     }
@@ -279,7 +323,10 @@ struct DesktopQueueComposer: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.bottom, focused && !usesPhoneChrome && !collapsed && !pending ? keyboardInset : 0)
+        .padding(.bottom, focused && !usesPhoneChrome && !collapsed ? keyboardInset : 0)
+        .sheet(isPresented: $reviewingQueue) {
+            receiptList
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { focused = false }
         }
@@ -343,90 +390,170 @@ struct DesktopQueueComposer: View {
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityIdentifier("desktopQueue.recover")
             Spacer(minLength: 0)
-            if state.pendingID != nil { desktopActions(tokens: tokens) }
         }
         .padding(.leading, 10)
     }
 
-    private func pendingRow(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 4) {
-            if state.delivery == .queued, !isWarningStatus, !state.pendingText.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "text.append")
-                        .font(themeStore.uiFont(.subheadline))
-                        .foregroundStyle(tokens.conversationSecondaryText)
-                    Text(state.pendingText)
-                        .font(themeStore.uiFont(.subheadline))
-                        .foregroundStyle(tokens.conversationPrimaryText)
-                        .lineLimit(1)
+    private func ownerRow(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 6) {
+            Label(
+                offline ? L10n.text("ui.desktop_offline") : L10n.text("ui.desktop_controller"),
+                systemImage: offline ? "wifi.slash" : "laptopcomputer"
+            )
+            .foregroundStyle(offline ? tokens.warning : tokens.conversationPrimaryText)
+            .accessibilityIdentifier("desktopQueue.owner")
+            Spacer(minLength: 0)
+            if !offline {
+                Menu {
+                    if running {
+                        Text(L10n.text("ui.desktop_controls_detail"))
+                    }
+                    Button(L10n.text("ui.desktop_fork_title"), systemImage: "arrow.triangle.branch") {
+                        dismissInput()
+                        present(.fork)
+                    }
+                    if hasRecovery {
+                        Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
+                            dismissInput()
+                            present(.recovery)
+                        }
+                        .accessibilityIdentifier("desktopQueue.recovery")
+                    }
+                    Section {
+                        Button(L10n.text("ui.desktop_quit_preview"), systemImage: "power") {
+                            dismissInput()
+                            present(.handoff)
+                        }
+                        .accessibilityIdentifier("desktopQueue.handoff")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L10n.text("ui.desktop_options"))
+                        Image(systemName: "chevron.down").imageScale(.small)
+                    }
+                    .frame(minHeight: ConversationMetrics.hitTarget)
+                    .contentShape(Rectangle())
                 }
-                .padding(.leading, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(status) · \(state.pendingText)")
-                .accessibilityIdentifier("desktopQueue.pending")
-            } else if showsStatusInBubble && state.isSending {
-                Text(state.pendingText)
-                    .lineLimit(1)
-                    .padding(.leading, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                embeddedStatusRow(tokens: tokens)
-            }
-            if state.isSending {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(tokens.conversationSecondaryText)
-                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-            } else if recovery == nil {
-                desktopActions(tokens: tokens)
+                .accessibilityIdentifier("desktopQueue.more")
+                .disabled(state.isSending)
+                Button {
+                    dismissInput()
+                    present(.fork)
+                } label: {
+                    Label(L10n.text("ui.desktop_branch"), systemImage: "arrow.triangle.branch")
+                        .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                .accessibilityLabel(L10n.text("ui.desktop_fork_title"))
+                .accessibilityIdentifier("desktopQueue.fork")
+                .disabled(state.isSending)
             }
         }
+        .font(themeStore.uiFont(.footnote, weight: .semibold))
+        .padding(.leading, 10)
+        .frame(minHeight: ConversationMetrics.hitTarget)
     }
 
-    private func desktopActions(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 0) {
-            Menu {
-                if state.pendingID != nil {
-                    Button(L10n.text("ui.desktop_queue_check"), systemImage: "arrow.clockwise", action: onCheck)
-                        .disabled(state.isChecking)
-                        .accessibilityIdentifier("desktopQueue.check")
+    private func pausedRow(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 8) {
+            Label(L10n.text("ui.desktop_queue_paused"), systemImage: "pause.circle")
+                .font(.footnote)
+                .foregroundStyle(tokens.conversationPrimaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("desktopQueue.paused")
+            Spacer(minLength: 0)
+            if state.pendingID == nil { checkButton }
+        }
+        .padding(.leading, 10)
+    }
+
+    private var checkButton: some View {
+        Button(action: onCheck) {
+            Group {
+                if state.isChecking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
                 }
-                if hasRecovery {
-                    Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
-                        dismissInput()
-                        present(.recovery)
-                    }
-                    .accessibilityIdentifier("desktopQueue.recovery")
-                }
-                Button(L10n.text("ui.desktop_handoff_title"), systemImage: "laptopcomputer.and.iphone") {
-                    dismissInput()
-                    present(.handoff)
-                }
-                .accessibilityIdentifier("desktopQueue.handoff")
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(themeStore.uiFont(size: 16, weight: .semibold))
-                    .foregroundStyle(tokens.conversationSecondaryText)
-                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                    .contentShape(Rectangle())
             }
-            .accessibilityLabel(L10n.text("ui.more_actions"))
-            .accessibilityIdentifier("desktopQueue.more")
+            .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L10n.text("ui.desktop_queue_check"))
+        .accessibilityIdentifier("desktopQueue.check")
+        .disabled(state.isChecking || offline || state.isSending)
+    }
+
+    private func receiptRow(tokens: ThemeTokens) -> some View {
+        HStack(spacing: 0) {
             Button {
                 dismissInput()
-                present(.fork)
+                reviewingQueue = true
             } label: {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(themeStore.uiFont(size: 18, weight: .medium))
-                    .foregroundStyle(tokens.accentText)
-                    .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                    .contentShape(Rectangle())
+                HStack(spacing: 8) {
+                    Image(systemName: state.isSending ? "paperplane" : "text.append")
+                    Text(receiptCount)
+                        .fontWeight(.medium)
+                        .fixedSize()
+                    Text(state.receipts.last?.text ?? "")
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").imageScale(.small)
+                }
+                .font(.footnote)
+                .padding(.leading, 10)
+                .padding(.trailing, offline ? 12 : 0)
+                .frame(minHeight: ConversationMetrics.hitTarget)
+                .foregroundStyle(tokens.conversationPrimaryText)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .accessibilityLabel(L10n.text("ui.desktop_fork_title"))
-            .accessibilityIdentifier("desktopQueue.fork")
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(receiptCount) · \(state.pendingText)")
+            .accessibilityIdentifier("desktopQueue.pending")
+            if state.isSending {
+                ProgressView().controlSize(.small)
+                    .frame(width: ConversationMetrics.hitTarget)
+            } else if !offline {
+                checkButton
+            }
         }
+        .background(tokens.conversationSecondaryText.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var receiptCount: String {
+        if state.isSending { return L10n.text("ui.desktop_queue_sending") }
+        if state.delivery == .unconfirmed || offline {
+            return L10n.format("ui.desktop_waiting_receipts", state.receipts.count)
+        }
+        return L10n.format("ui.desktop_receipts_count", state.receipts.count)
+    }
+
+    private var receiptList: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(state.receipts) { receipt in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(receipt.text).textSelection(.enabled)
+                            Text(receipt.id == state.pendingID ? status : L10n.text("ui.desktop_queue_pending"))
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: {
+                    Text(L10n.text("ui.desktop_receipts_detail"))
+                }
+            }
+            .navigationTitle(L10n.text("ui.desktop_receipts"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("ui.done")) { reviewingQueue = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private func inputRow(tokens: ThemeTokens) -> some View {
@@ -434,7 +561,8 @@ struct DesktopQueueComposer: View {
             TextField(
                 "",
                 text: Binding(get: { state.text }, set: onEdit),
-                prompt: Text(L10n.text("ui.desktop_queue_placeholder"))
+                prompt: Text(offline || state.interruptedTurnID != nil || state.delivery == .unconfirmed
+                    ? L10n.text("ui.desktop_text_review") : L10n.text("ui.desktop_queue_placeholder"))
                     .foregroundStyle(tokens.conversationTertiaryText),
                 axis: .vertical
             )
@@ -444,6 +572,7 @@ struct DesktopQueueComposer: View {
             .lineLimit(1...5)
             .padding(.leading, 10)
             .frame(minHeight: ConversationMetrics.hitTarget, alignment: .center)
+            .disabled(state.isSending)
             .accessibilityIdentifier("desktopQueue.input")
             if usesPhoneChrome {
                 sendButton(tokens: tokens)
@@ -498,7 +627,9 @@ struct DesktopQueueComposer: View {
     }
 
     private func sendButton(tokens: ThemeTokens) -> some View {
-        let enabled = state.canSend
+        let enabled = state.canSend && !offline
+        let title = running || state.pendingID != nil
+            ? L10n.text("ui.desktop_queue_send") : L10n.text("ui.desktop_send_idle")
         let foreground = enabled ? tokens.primaryActionForeground : tokens.composerInactiveActionForeground
         let fill = enabled ? tokens.primaryAction : tokens.composerInactiveActionSurface
 
@@ -509,21 +640,20 @@ struct DesktopQueueComposer: View {
                 onSend()
             }
         } label: {
-            Image(systemName: "arrow.up")
-                .font(themeStore.uiFont(size: 17, weight: .semibold))
+            Text(title)
+                .font(themeStore.uiFont(.footnote, weight: .semibold))
+                .lineLimit(2)
                 .foregroundStyle(foreground)
-                .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                .background {
-                    Circle()
-                        .fill(fill)
-                        .padding(2)
-                }
-                .contentShape(Circle())
+                .padding(.horizontal, 14)
+                .frame(minHeight: ConversationMetrics.hitTarget)
+                .background(Capsule().fill(fill).padding(.vertical, 3))
+                .contentShape(Capsule())
+                .layoutPriority(1)
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .keyboardShortcut(.return, modifiers: .command)
         .animation(stateMotion, value: enabled)
-        .accessibilityLabel(L10n.text("ui.desktop_queue_send"))
+        .accessibilityLabel(title)
         .accessibilityIdentifier("desktopQueue.send")
         .disabled(!enabled)
     }
@@ -537,6 +667,7 @@ private struct DesktopQueueSettingsBar: View {
     let settings: DesktopQueueSettings?
     let modelOptions: [CodexAppServerModelOption]
     let tokens: ThemeTokens
+    let showStopHint: Bool
 
     private static let computerIcon = "laptopcomputer"
 
@@ -562,7 +693,7 @@ private struct DesktopQueueSettingsBar: View {
                 padSettings
             }
         } else {
-            computerLabel(L10n.text("ui.desktop_queue_hint"))
+            computerLabel(showStopHint ? L10n.text("ui.desktop_controls_detail") : L10n.text("ui.desktop_queue_hint"))
         }
     }
 
@@ -597,7 +728,7 @@ private struct DesktopQueueSettingsBar: View {
                 modelLabel(compact: false)
                 permissionLabel
                 Spacer(minLength: 12)
-                computerLabel(L10n.text("ui.desktop_queue_on_computer"))
+                computerLabel(showStopHint ? L10n.text("ui.desktop_controls_detail") : L10n.text("ui.desktop_queue_on_computer"))
             }
             HStack(spacing: 0) {
                 modelLabel(compact: true)

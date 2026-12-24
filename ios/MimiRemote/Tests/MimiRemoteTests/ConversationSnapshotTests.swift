@@ -1196,6 +1196,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         store.sessionsByID[session.id] = session
         store.selectedSessionID = session.id
         store.sessionControlStateByID[session.id] = .takenOver
+        // 固定已知模型，避免没有目录的默认文案影响对输入栏和用量布局的验证。
+        store.appServerModelOptions = [
+            CodexAppServerModelOption(
+                id: "gpt-6-astra", title: "GPT-6 Astra", isDefault: true,
+                supportedReasoningEfforts: ["medium"], defaultReasoningEffort: "medium"
+            )
+        ]
         for (label, collapsed, details) in [("editing", false, false), ("collapsed", true, false), ("details", true, true)] {
             let view = ZStack(alignment: .bottom) {
                 theme.tokens(for: .dark).conversationCanvasBackground

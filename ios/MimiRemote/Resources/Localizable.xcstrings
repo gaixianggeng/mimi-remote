@@ -10040,6 +10040,70 @@
         }
       }
     },
+    "ui.control_connecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taking over…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接管中…"
+          }
+        }
+      }
+    },
+    "ui.control_guide": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guide reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引导本轮"
+          }
+        }
+      }
+    },
+    "ui.control_here": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device has control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机可控制"
+          }
+        }
+      }
+    },
+    "ui.control_stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止本轮"
+          }
+        }
+      }
+    },
     "ui.convenient_for_quick_access_from_the_session_sidebar": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "extractionState": "stale",
@@ -12236,6 +12300,38 @@
         }
       }
     },
+    "ui.desktop_back_to_fork": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to fork options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回分支设置"
+          }
+        }
+      }
+    },
+    "ui.desktop_branch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fork"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分支"
+          }
+        }
+      }
+    },
     "ui.desktop_continue_busy": {
       "localizations": {
         "en": {
@@ -12316,6 +12412,38 @@
         }
       }
     },
+    "ui.desktop_controller": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer in control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑控制中"
+          }
+        }
+      }
+    },
+    "ui.desktop_controls_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only your computer can stop this reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止本轮请在电脑上操作"
+          }
+        }
+      }
+    },
     "ui.desktop_example_changes": {
       "localizations": {
         "en": {
@@ -12380,6 +12508,86 @@
         }
       }
     },
+    "ui.desktop_excerpt_agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These messages will be copied into an editable draft in the original workspace. Nothing is sent automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只把以下文字复制到原工作区的新草稿中。可以编辑，不会自动发送。"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent conversation for context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近对话摘录，供参考"
+          }
+        }
+      }
+    },
+    "ui.desktop_excerpt_user": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Me"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我"
+          }
+        }
+      }
+    },
+    "ui.desktop_existing_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish your existing draft before starting a side chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有一份新会话草稿，请先处理它再开侧聊。"
+          }
+        }
+      }
+    },
     "ui.desktop_fork_boundary": {
       "localizations": {
         "en": {
@@ -12401,13 +12609,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create session"
+            "value": "Create branch"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "确认新开会话"
+            "value": "创建分支"
           }
         }
       }
@@ -12449,13 +12657,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The original keeps running. Later replies won’t sync."
+            "value": "The original chat stays as it is. Later replies won’t sync."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原会话继续运行，后续回复不会同步。"
+            "value": "原会话不受影响，后续回复不会同步。"
           }
         }
       }
@@ -12465,13 +12673,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The original keeps running with its queue. Later replies won’t sync."
+            "value": "Queued messages stay in the original chat. Later replies won’t sync."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原会话继续运行，排队消息留在原处。后续回复不同步。"
+            "value": "排队消息留在原处，后续回复不会同步。"
           }
         }
       }
@@ -12513,13 +12721,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Continue in Mimi"
+            "value": "Fork from the last completed reply"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 Mimi 中继续"
+            "value": "从上次完整回复分支"
           }
         }
       }
@@ -12545,13 +12753,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "ChatGPT desktop currently limits Mimi to queuing messages. Start a new session to steer or stop tasks from your phone."
+            "value": "Your computer controls the original chat. Fork to guide or stop replies on this device. Quitting ChatGPT is not required."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "受 ChatGPT 桌面端限制，消息只能排队。\n新开会话后，可在手机上引导或停止任务。"
+            "value": "电脑继续控制原会话。无需退出 ChatGPT，你可以在本机引导或停止分支里的回复。"
           }
         }
       }
@@ -12972,6 +13180,22 @@
         }
       }
     },
+    "ui.desktop_keep_attachments": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Drafts with attachments stay in the original workspace."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含附件的草稿会保留在原工作区。"
+          }
+        }
+      }
+    },
     "ui.desktop_legacy_continue": {
       "localizations": {
         "en": {
@@ -13000,6 +13224,54 @@
           "stringUnit": {
             "state": "translated",
             "value": " · 副本"
+          }
+        }
+      }
+    },
+    "ui.desktop_move_draft": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move unsent draft to branch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将未发送的草稿移到分支"
+          }
+        }
+      }
+    },
+    "ui.desktop_offline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline · Progress unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接中断，进度待核对"
+          }
+        }
+      }
+    },
+    "ui.desktop_options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Control options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回选项"
           }
         }
       }
@@ -13073,13 +13345,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Codex on your computer will use its current settings."
+            "value": "Use computer settings"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在电脑上执行，沿用当前会话设置"
+            "value": "沿用电脑当前设置"
           }
         }
       }
@@ -13148,6 +13420,22 @@
         }
       }
     },
+    "ui.desktop_queue_paused": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last reply interrupted. The queue may be paused. Check your computer before continuing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上轮已中断，队列可能暂停。请在电脑上恢复后再核对。"
+          }
+        }
+      }
+    },
     "ui.desktop_queue_pending": {
       "localizations": {
         "en": {
@@ -13169,13 +13457,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Send to computer (text only)"
+            "value": "Text only"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发到电脑（仅支持文字）"
+            "value": "只发送文字"
           }
         }
       }
@@ -13217,13 +13505,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Send to this conversation"
+            "value": "Queue next"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发送到原会话"
+            "value": "排到下一轮"
           }
         }
       }
@@ -13249,13 +13537,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Still queued. Codex on your computer may be paused."
+            "value": "Still waiting. Check progress on your computer."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仍在等待电脑执行，电脑端可能已暂停任务"
+            "value": "仍在等待电脑处理，可在电脑上核对进度。"
           }
         }
       }
@@ -13297,13 +13585,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Computer may be paused. Unlock to send another message."
+            "value": "Hide status without cancelling"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "电脑可能已暂停，解除等待继续输入"
+            "value": "隐藏等待提示，不撤回消息"
           }
         }
       }
@@ -13336,6 +13624,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区可写"
+          }
+        }
+      }
+    },
+    "ui.desktop_quit_preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review quitting ChatGPT on Mac…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 Mac 上的 ChatGPT…"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submitted from this device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机提交记录"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts_count": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ queued"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已排队 %@ 条"
+          }
+        }
+      }
+    },
+    "ui.desktop_receipts_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only submissions from this device awaiting confirmation or execution are shown. Closing this view won’t cancel them."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里只显示本机提交、仍待确认或执行的消息。关闭此页不会撤回消息。"
           }
         }
       }
@@ -13836,6 +14188,54 @@
         }
       }
     },
+    "ui.desktop_return": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to original chat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回原会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_send_idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send to Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发到电脑"
+          }
+        }
+      }
+    },
+    "ui.desktop_side_chat": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start side chat with excerpt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "带最近对话开侧聊"
+          }
+        }
+      }
+    },
     "ui.desktop_steer": {
       "localizations": {
         "en": {
@@ -13928,6 +14328,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择会话"
+          }
+        }
+      }
+    },
+    "ui.desktop_text_review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep typing a draft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可继续写草稿"
+          }
+        }
+      }
+    },
+    "ui.desktop_waiting_receipts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ pending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待核对 %@ 条"
           }
         }
       }

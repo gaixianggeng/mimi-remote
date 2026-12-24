@@ -5,6 +5,23 @@ import XCTest
 
 @MainActor
 final class MessageTextSelectionTests: XCTestCase {
+    func testWiderComposerLayoutProbePreservesVisibleReplyWrapping() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let view = MessageTextView()
+        let content = String(repeating: "检查控制栏变化时的回复换行。", count: 4)
+        view.apply(content: .provisionalStreamingParagraph(content), style: style)
+        let visible = view.measuredSize(width: 284, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: visible)
+        window.addSubview(view)
+        view.layoutIfNeeded()
+        let wider = view.measuredSize(width: 820, fillsWidth: true)
+        XCTAssertLessThan(wider.height, visible.height)
+        XCTAssertEqual(view.textContainer.size.width, view.bounds.width)
+        view.layoutManager.ensureLayout(for: view.textContainer)
+        XCTAssertEqual(ceil(view.layoutManager.usedRect(for: view.textContainer).height), visible.height)
+    }
+
     func testLongHistoryAnswerKeepsCompleteTextAndReportsRenderingCost() {
         for repetitions in [40, 320] {
             let content = String(repeating: "## 一段较长的回复\n\n这里保留完整的说明、**重点**和[链接](https://example.com)，用于检查长回答的首次解析与布局。\n\n- 第一个步骤\n- 第二个步骤\n\n```swift\nlet message = \"完整内容 🌿\"\n```\n\n", count: repetitions) + "最终答案结束标记"
