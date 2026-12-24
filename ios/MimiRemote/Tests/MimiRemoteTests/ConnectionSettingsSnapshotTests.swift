@@ -11,6 +11,51 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         try SnapshotTestEnvironment.requireFixedSimulator()
     }
 
+    func testAssistantDefaultsAndPinnedModelOnCompactWidth() {
+        let fixture = makeFixture(profiles: [], connectionStatus: nil)
+        let current = CodexAppServerModelOption(
+            id: "gpt-6.3-astra", title: "GPT-6.3-Astra", runtimeProvider: "codex", isDefault: true
+        )
+        let previous = CodexAppServerModelOption(id: "gpt-6-astra", title: "GPT-6-Astra", runtimeProvider: "codex")
+        fixture.sessionStore.appServerModelOptions = [
+            current, previous,
+            .init(id: "opus", title: "Claude Opus 5", runtimeProvider: "claude", isDefault: true,
+                  supportedReasoningEfforts: ["medium", "high", "xhigh"]),
+            .init(id: "gemini", title: "Gemini Carbon", runtimeProvider: "agy", isDefault: true,
+                  supportedReasoningEfforts: ["low", "medium", "high"]),
+            .init(id: "shared", title: "DeepSeek Chat", provider: "A", runtimeProvider: "deepseek"),
+            .init(id: "shared", title: "DeepSeek Chat", provider: "B", runtimeProvider: "deepseek",
+                  isDefault: true, supportedReasoningEfforts: ["high"])
+        ]
+        let cases = DefaultModelRuntime.allCases.map { ($0, "") } + [(.codex, previous.id)]
+        for (runtime, pin) in cases {
+            let name = runtime.rawValue + "-model-" + (pin.isEmpty ? "follow" : "pin")
+            fixture.defaults.set(pin, forKey: DefaultModelPreferences.modelOptionIDKey(for: runtime.rawValue))
+            let view = NavigationStack {
+                DefaultRuntimeModelDetailView(
+                    runtime: runtime, isRefreshing: false, isCatalogUnavailable: false, onRefreshCatalog: {}
+                )
+            }
+            .defaultAppStorage(fixture.defaults)
+            .environmentObject(fixture.sessionStore)
+            .environmentObject(fixture.themeStore)
+            .environment(\.colorScheme, .light)
+            .frame(width: 393, height: 852)
+            let image = Snapshotting<AnyView, UIImage>.wait(
+                for: 0.5, on: .image(drawHierarchyInKeyWindow: true, layout: .fixed(width: 393, height: 852))
+            )
+            let rendered = expectation(description: name)
+            image.snapshot(AnyView(view)).run { snapshot in
+                let attachment = XCTAttachment(image: snapshot)
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                self.add(attachment)
+                rendered.fulfill()
+            }
+            wait(for: [rendered], timeout: 5)
+        }
+    }
+
     func testUnconfiguredConnectionSettingsOnCompactWidth() {
         assertConnectionSettings(
             profiles: [],

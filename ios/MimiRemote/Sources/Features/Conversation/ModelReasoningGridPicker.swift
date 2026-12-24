@@ -659,28 +659,11 @@ enum ModelReasoningGridCatalog {
         runtimeProvider: String?,
         options: [CodexAppServerModelOption]
     ) -> CodexAppServerModelOption? {
-        let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
-        let runtimeOptions = options.filter {
-            !$0.hidden &&
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeProvider) == normalizedRuntime
-        }
-        let fallbackOptions: [CodexAppServerModelOption]
-        switch normalizedRuntime {
-        case "claude": fallbackOptions = CodexAppServerModelOption.builtInClaudeFallback
-        case "agy", "deepseek": fallbackOptions = []
-        default: fallbackOptions = CodexAppServerModelOption.builtInFallback
-        }
-        let candidates = runtimeOptions.isEmpty ? fallbackOptions : runtimeOptions
-
-        if normalizedRuntime == "codex", let astra = candidates.first(where: {
-            $0.model.caseInsensitiveCompare("gpt-6-astra") == .orderedSame
-        }) {
-            return astra
-        }
-
-        // Claude 的动态目录以运行时标记的默认项为准；目录不可用时
-        // built-in fallback 会用稳定 alias 提供默认项。
-        return candidates.first(where: \.isDefault) ?? candidates.first
+        let candidates = DefaultModelPreferences.options(
+            for: CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider),
+            allOptions: options
+        )
+        return CodexAppServerModelOption.catalogDefault(in: candidates)
     }
 
     static func preferredDefaultEffort(
@@ -688,18 +671,15 @@ enum ModelReasoningGridCatalog {
         option: CodexAppServerModelOption?,
         layout: ModelReasoningGridLayout
     ) -> CodexAppServerReasoningEffort? {
-        let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
-        let preferred: CodexAppServerReasoningEffort? = switch normalizedRuntime {
+        normalizedVisibleEffort(option: option, current: preferredEffort(for: runtimeProvider), layout: layout)
+    }
+
+    private static func preferredEffort(for runtimeProvider: String?) -> CodexAppServerReasoningEffort? {
+        switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) {
         case "claude": .high
-        case "agy": .medium
         case "deepseek": nil
         default: .medium
         }
-        return normalizedVisibleEffort(
-            option: option,
-            current: preferred,
-            layout: layout
-        )
     }
 
     static func effectiveModelID(
@@ -714,8 +694,7 @@ enum ModelReasoningGridCatalog {
 
         // model == nil 表示沿用服务端默认模型；只在展示层解析真实模型，
         // 提交时仍保留 nil，避免把动态默认值固化进草稿。
-        let visibleOptions = options.filter { !$0.hidden }
-        return (visibleOptions.first(where: \.isDefault) ?? visibleOptions.first)?.model
+        return CodexAppServerModelOption.catalogDefault(in: options)?.model
     }
 
     static func layout(
@@ -927,6 +906,10 @@ enum ModelReasoningGridCatalog {
         layout: ModelReasoningGridLayout
     ) -> [CodexAppServerReasoningEffort] {
         guard let option else { return [] }
+        if layout.kind == .antigravity || layout.kind == .deepSeek {
+            // 目录默认项可能在前三行之外；独有档位不能被网格列裁掉。
+            return standardEfforts(for: layout.kind, options: [option])
+        }
         return layout.efforts(for: option).filter { supports($0, option: option, kind: layout.kind) }
     }
 
@@ -941,13 +924,17 @@ enum ModelReasoningGridCatalog {
     static func normalizedVisibleEffort(
         option: CodexAppServerModelOption?,
         current: CodexAppServerReasoningEffort?,
-        layout: ModelReasoningGridLayout
+        layout: ModelReasoningGridLayout,
+        followsDefault: Bool = false
     ) -> CodexAppServerReasoningEffort? {
         let visible = visibleEfforts(for: option, layout: layout)
         guard !visible.isEmpty else { return nil }
 
         if let current, visible.contains(current) {
             return current
+        }
+        if followsDefault, let preferred = preferredEffort(for: option?.runtimeProvider), visible.contains(preferred) {
+            return preferred
         }
         if let defaultEffort = option?.defaultReasoningEffort
             .flatMap(CodexAppServerReasoningEffort.init(rawValue:)),
@@ -967,7 +954,9 @@ enum ModelReasoningGridCatalog {
         fallbackRuntimeProvider: String?,
         to turnOptions: inout CodexAppServerTurnOptions
     ) {
-        turnOptions.harnessComposerModelSource = nil
+        turnOptions.harnessComposerModelSource = preservesServerDefault && RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider)
+            ? .draftDefault : nil
+        turnOptions.pendingModelOptionID = nil
         turnOptions.runtimeProvider = option.runtimeProvider ?? fallbackRuntimeProvider
         turnOptions.model = preservesServerDefault ? nil : option.model
         turnOptions.modelProvider = preservesServerDefault ? nil : option.provider
@@ -1439,7 +1428,7 @@ private struct ModelReasoningPickerHeader: View {
     }
 
     private var defaultOption: CodexAppServerModelOption? {
-        options.first(where: \.isDefault) ?? options.first
+        CodexAppServerModelOption.catalogDefault(in: options)
     }
 
     private func selectServiceTier(_ tier: String?) {
