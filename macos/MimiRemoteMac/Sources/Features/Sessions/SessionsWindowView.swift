@@ -136,7 +136,7 @@ struct SessionsWindowView: View {
             HStack(spacing: 10) {
                 if choices.count > 1 {
                     ViewThatFits(in: .horizontal) {
-                        runtimePicker(choices).pickerStyle(.segmented).fixedSize()
+                        runtimePicker(choices).pickerStyle(.segmented).tint(Color.mimiControlAccent).fixedSize()
                         runtimePicker(choices).pickerStyle(.menu)
                     }
                 } else if let runtime = choices.first {
@@ -169,14 +169,16 @@ struct SessionsWindowView: View {
                             }
                         ))
                         .toggleStyle(.switch)
+                        .tint(Color.mimiControlAccent)
                         .controlSize(.small)
                         .help("跟随 App 的当前筛选。多端选择不同时显示全部，手动筛选只影响本机。")
                     }
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 13)
+        .background(.bar)
         .overlay(alignment: .bottom) { Divider() }
     }
 
@@ -337,9 +339,13 @@ struct SessionsWindowView: View {
                 set: { store.select($0) }
             )) {
                 ForEach(store.visibleSections) { section in
-                    Section(section.title) {
+                    Section {
                         ForEach(section.sessions) { session in
-                            SessionRow(session: session) {
+                            SessionRow(
+                                session: session,
+                                selected: store.isShowingDetail && store.selectedID == session.id,
+                                opening: store.workingSessionID == session.id
+                            ) {
                                 openControl(for: session)
                             }
                             .tag(session.id)
@@ -352,6 +358,12 @@ struct SessionsWindowView: View {
                                 if atTop { store.scrollAnchor = session.id }
                             }
                         }
+                    } header: {
+                        HStack(spacing: 7) {
+                            Text(section.title).font(.headline).foregroundStyle(.primary)
+                            Text("\(section.sessions.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
                     }
                 }
                 if store.filteredHasMore && !store.isRefreshing {
@@ -362,6 +374,7 @@ struct SessionsWindowView: View {
                 }
             }
             .listStyle(.inset)
+            .tint(Color.mimiControlAccent)
             .coordinateSpace(name: "sessions.viewport")
             .focused($listFocused)
             .accessibilityIdentifier("sessions.list")
@@ -376,7 +389,7 @@ struct SessionsWindowView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if store.filter.includes(.claude), store.sessions.contains(where: { $0.runtime == .claude }) {
-                    Text("Claude 桌面版和终端不会同步已打开的会话。换到另一处继续前，请先关闭原窗口。")
+                    Label("Claude 桌面版与终端不会同步会话，切换前请先关闭原窗口。", systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -390,101 +403,80 @@ struct SessionsWindowView: View {
 
     private func sessionDetail(_ session: DesktopSession, compact: Bool) -> some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 if compact {
                     Button { hideDetail() } label: {
                         Label("返回会话列表", systemImage: "chevron.backward")
                     }
                     .keyboardShortcut(.cancelAction)
-                } else {
-                    Text("会话详情").font(.headline)
+                    Spacer()
+                }
+                RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 22)
+                Text(session.runtime.title).font(.headline)
+                if !compact {
                     Spacer()
                     Button { hideDetail() } label: {
-                        Label("收起会话详情", systemImage: "xmark")
-                            .labelStyle(.iconOnly)
+                        Label("收起会话详情", systemImage: "xmark.circle.fill")
+                            .labelStyle(.iconOnly).font(.title3).foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                     .keyboardShortcut(searchFocused ? nil : .cancelAction)
                     .help("收起会话详情（Esc）")
                 }
-                if compact { Spacer() }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            Divider()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack {
-                        RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 20)
-                        Text(session.runtime.title).font(.headline)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 7) {
                         Text(session.title)
-                            .font(.title3.weight(.semibold))
+                            .font(.workspaceHeading)
                             .textSelection(.enabled)
-                        if !session.projectName.isEmpty {
-                            Label(session.projectName, systemImage: "folder")
-                        }
                         if let date = session.updatedAt {
                             Text("更新于 \(date.formatted(date: .abbreviated, time: .shortened))")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
                         ForEach(SessionRowBadge.badges(for: session), id: \.self) { badge in
-                            Text(badge.title)
-                                .foregroundStyle(badge.isWarning ? Color.orange : Color.secondary)
+                            Text(badge.title).font(.callout).foregroundStyle(badge.color)
                         }
                     }
+                    handoffActions(for: session)
                     Divider()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("继续会话").font(.headline)
-                        if !session.runtime.supportsTerminalHandoff {
-                            Text("\(session.runtime.title) 目前支持在 Mac 查看会话信息。请在原 App 中继续对话。")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        } else if store.isDemo {
-                            Text("演示模式下不会打开本机应用。")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        ForEach(candidates(for: session), id: \.self) { target in
-                            handoffButton(target, for: session)
-                        }
-                        if session.runtime == .codex, !codexDesktopSharedSeen {
-                            Button("连接 Codex 桌面版…") { host.workspace.sheet = .codexSetup }
-                                .disabled(store.isDemo)
-                        }
-                        if store.workingSessionID == session.id {
-                            ProgressView("正在打开…").controlSize(.small)
+                    if !session.cwd.isEmpty || !session.projectName.isEmpty {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Label(session.projectName.isEmpty ? "项目目录" : session.projectName, systemImage: "folder")
+                                .font(.headline)
+                            if !session.cwd.isEmpty {
+                                Text(session.cwd)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                Button("在访达中显示") { revealProject(session) }
+                                    .buttonStyle(.borderless)
+                                    .disabled(store.isDemo)
+                            }
                         }
                     }
-                    Divider()
-                    if !session.cwd.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("项目目录").font(.headline)
-                            Text(session.cwd)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                            Button("在访达中显示项目") { revealProject(session) }
-                                .disabled(store.isDemo)
-                        }
-                    }
-                    Button {
-                        copySessionID(session)
-                    } label: {
+                    Button { copySessionID(session) } label: {
                         if copiedID == session.id {
                             Label("已复制会话 ID", systemImage: "checkmark")
                         } else {
                             Label("复制会话 ID", systemImage: "doc.on.doc")
                         }
                     }
+                    .buttonStyle(.borderless)
                     .disabled(store.isDemo)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(18)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
             }
             .id(session.id)
         }
+        .tint(Color.mimiControlAccent)
+        .background(.background.secondary)
         .task(id: copiedID) {
             guard copiedID != nil else { return }
             try? await Task.sleep(for: .seconds(2))
@@ -492,29 +484,46 @@ struct SessionsWindowView: View {
         }
     }
 
-    private func handoffButton(_ target: SessionOpenTarget, for session: DesktopSession) -> some View {
-        let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
-        let title = target == .codexDesktop ? "在 Codex 桌面版打开" : "在\(target.title)继续"
-        let primary = reason == nil && target == preferredTarget(for: session)
-        return VStack(alignment: .leading, spacing: 4) {
-            let button = Button {
-                open(session, with: target, remember: true)
-            } label: {
-                Label(title, systemImage: target == .codexDesktop ? "macwindow" : "terminal")
-                    .frame(maxWidth: .infinity)
-            }
-            .disabled(store.isDemo || reason != nil || store.workingSessionID != nil)
-            if primary {
-                button.buttonStyle(.borderedProminent)
+    private func handoffActions(for session: DesktopSession) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let target = preferredTarget(for: session) {
+                let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
+                HStack(spacing: 6) {
+                    Button { open(session, with: target, remember: true) } label: {
+                        Label("使用 \(target.title) 打开", systemImage: target == .codexDesktop ? "macwindow" : "terminal")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(reason != nil)
+                    if candidates(for: session).count > 1 {
+                        Menu("其他打开方式", systemImage: "chevron.down") {
+                            targetMenu(for: session)
+                        }
+                        .menuStyle(.button)
+                        .menuIndicator(.hidden)
+                        .labelStyle(.iconOnly)
+                        .help("选择打开方式，并记住这次选择")
+                    }
+                }
+                .controlSize(.large)
+                .disabled(store.isDemo || store.workingSessionID != nil)
+                if store.workingSessionID == session.id {
+                    ProgressView("正在打开…").controlSize(.small)
+                } else if let reason {
+                    Text(reason)
+                } else if store.isDemo {
+                    Text("演示模式下不会打开本机应用。").foregroundStyle(.secondary)
+                }
+                if session.runtime == .codex, !codexDesktopSharedSeen {
+                    Button("连接 Codex 桌面版…") { host.workspace.sheet = .codexSetup }
+                        .buttonStyle(.borderless)
+                        .disabled(store.isDemo)
+                }
             } else {
-                button.buttonStyle(.bordered)
-            }
-            if let reason {
-                Text(reason)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Text("\(session.runtime.title) 目前支持在 Mac 查看会话信息。请在原 App 中继续对话。")
             }
         }
+        .font(.callout)
     }
 
     private func copySessionID(_ session: DesktopSession) {
@@ -640,7 +649,7 @@ struct SessionsWindowView: View {
     }
 
     @ViewBuilder
-    private func sessionMenu(for session: DesktopSession) -> some View {
+    private func targetMenu(for session: DesktopSession) -> some View {
         ForEach(candidates(for: session), id: \.self) { target in
             let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
             Button {
@@ -654,6 +663,11 @@ struct SessionsWindowView: View {
             }
             .disabled(store.isDemo || reason != nil || store.workingSessionID != nil)
         }
+    }
+
+    @ViewBuilder
+    private func sessionMenu(for session: DesktopSession) -> some View {
+        targetMenu(for: session)
         if session.runtime == .codex, !codexDesktopSharedSeen {
             Button("让 Codex 桌面版和手机同时使用…") { host.workspace.sheet = .codexSetup }
                 .disabled(store.isDemo)
@@ -759,40 +773,72 @@ struct RuntimeDisabledPresentation: Equatable {
 
 private struct SessionRow<Actions: View>: View {
     let session: DesktopSession
+    let selected: Bool
+    let opening: Bool
     @ViewBuilder let actions: () -> Actions
+    @State private var hovering = false
+    @Environment(\.backgroundProminence) private var prominence
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
+        let badges = SessionRowBadge.badges(for: session)
+        let time = SessionRowBadge.timeText(for: session.updatedAt)
         HStack(spacing: 12) {
-            RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 22)
-                .accessibilityLabel(session.runtime.title)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(session.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                let badges = SessionRowBadge.badges(for: session)
-                if !badges.isEmpty {
-                    Text(badges.map(\.title).joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 24)
+                .frame(width: 28, height: 28)
+                .background {
+                    if prominence == .increased {
+                        RoundedRectangle(cornerRadius: 7).fill(.background)
+                    }
                 }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(session.title)
+                        .font(.workspaceRow)
+                        .lineLimit(1)
+                        .help(session.title)
+                        .accessibilityLabel("\(session.runtime.title)，\(session.title)")
+                    Spacer(minLength: 4)
+                    Text(time).font(.callout.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                }
+                HStack(spacing: 8) {
+                    Text(session.projectName.isEmpty ? session.runtime.title : session.projectName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                    ForEach(badges, id: \.self) { badge in
+                        Group {
+                            if selected {
+                                Text(badge.title).fontWeight(.medium)
+                            } else {
+                                Text(badge.title).foregroundStyle(badge.color)
+                            }
+                        }
+                        .layoutPriority(1)
+                    }
+                    Spacer(minLength: 0)
+                    if selected || hovering || voiceOver || opening {
+                        actions().fixedSize()
+                    }
+                }
+                .frame(minHeight: 20)
+                .font(.callout)
             }
-            Spacer(minLength: 0)
-            actions()
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
+        .frame(minHeight: 56)
+        .overlay(alignment: .leading) {
+            if selected && prominence != .increased {
+                Capsule().fill(Color.mimiControlAccent)
+                    .frame(width: 3, height: 26)
+                    .offset(x: -7)
+                    .accessibilityHidden(true)
+            }
+        }
         .contentShape(Rectangle())
-        // 行内有按钮，不能合并成一个无障碍元素，否则按钮读不到也点不到。
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sessions.row.\(session.id)")
-    }
-
-    private var subtitle: String {
-        let time = SessionRowBadge.timeText(for: session.updatedAt)
-        return [session.projectName, time].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -812,6 +858,15 @@ enum SessionRowBadge: Hashable {
         case .holder(.agyDesktop): "Antigravity 桌面版已打开"
         case .holder(.claudeDesktop): "Claude 桌面版已打开"
         case .holder(.claudeTerminal): "终端里已打开"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .activity(.running): .mimiControlAccent
+        case .activity(.failed): .red
+        case .activity(.waitingForApproval), .activity(.waitingForInput): .orange
+        default: .secondary
         }
     }
 

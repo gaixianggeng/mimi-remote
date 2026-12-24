@@ -72,20 +72,22 @@ final class HistoryPolicyClassificationTests: XCTestCase {
         }
     }
 
-    func testIncompleteItemPagesOnlyReportLargeContentForExhaustedSizeFailures() async {
+    func testIncompleteItemPagesOfferLocalRetryOnlyForTheFailedTurn() async {
         let busy = historyPolicyError(reason: "history_request_in_flight", retryAfterMs: 1, method: "thread/items/list")
         let oversized = historyPolicyError(reason: "history_response_too_large", method: "thread/items/list")
-        let cases: [(Error, [Int], String)] = [
-            (busy, [50, 50, 50, 50], L10n.text("ui.currently_showing_abbreviated_history")),
-            (URLError(.networkConnectionLost), [50], L10n.text("ui.currently_showing_abbreviated_history")),
-            (oversized, [50, 20, 10, 1], CodexAppServerSessionRuntime.economyHistoryNotice)
+        let cases: [(Error, [Int], Bool)] = [
+            (busy, [50, 50, 50, 50], false),
+            (URLError(.networkConnectionLost), [50, 50, 50], false),
+            (oversized, [50, 20, 10, 1], true)
         ]
-        for (error, limits, message) in cases {
+        for (error, limits, isOversized) in cases {
             let (store, requests) = await loadItemPages(failingWith: Array(repeating: error, count: limits.count))
             XCTAssertEqual(requests.map(\.pageLimit), limits)
             XCTAssertEqual(store.historyLoadedQualityBySessionID["history"], .summary)
-            XCTAssertEqual(store.selectedHistorySavingsNotice?.kind, .summaryLoaded)
-            XCTAssertEqual(store.selectedHistorySavingsNotice?.message, message)
+            XCTAssertNil(store.selectedHistorySavingsNotice)
+            let failure = store.historyItemFailures["history"]?["turn"]
+            XCTAssertEqual(failure?.oversized, isOversized)
+            XCTAssertEqual(failure?.work.continuation.cursor, "next")
             XCTAssertEqual(store.conversationStore.messages(for: "history").map(\.content), ["首屏摘要"])
         }
     }

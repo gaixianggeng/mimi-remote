@@ -206,9 +206,11 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 
 actor CodexAppServerSessionRuntime {
     let htmlReader: CodexHTMLReader
+    let a2uiReader: A2UIArtifactReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
+    var allowsA2UIArtifact: Bool
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -274,6 +276,11 @@ actor CodexAppServerSessionRuntime {
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
+    var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
+    var a2uiClock: @Sendable () -> Date = Date.init
+    var pendingA2UICapabilityRecycle = false
+    var beforeConnectCapabilitySync: (@Sendable () async -> Void)?
+    var unexpectedDisconnectObserver: (@Sendable () -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -358,8 +365,10 @@ actor CodexAppServerSessionRuntime {
         endpoint: String,
         token: String,
         runtimeProvider: String = "codex",
+        allowsA2UIArtifact: Bool = false,
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
         htmlReader: CodexHTMLReader = CodexHTMLReader(),
+        a2uiReader: A2UIArtifactReader = A2UIArtifactReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -375,8 +384,10 @@ actor CodexAppServerSessionRuntime {
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
+        self.allowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
         self.htmlReader = htmlReader
+        self.a2uiReader = a2uiReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds
@@ -1501,7 +1512,8 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         canHydrateTurnItems: Bool,
         canRefreshThreadMetadata: Bool? = nil,
-        recoveringInterruptedTurnID: TurnID?
+        recoveringInterruptedTurnID: TurnID?,
+        readChunk: ((String) async throws -> FileReadResponse)? = nil
     ) async throws -> HistoryMessagesPage {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
         let cursor = Self.decodeThreadTurnsCursor(before)
@@ -1522,8 +1534,9 @@ actor CodexAppServerSessionRuntime {
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
         let result: CodexAppServerJSONValue?
+        let boundary: HistoryReplayBoundary?
         do {
-            result = try await sendRecoveringFromStaleInitialization(
+            (result, boundary) = try await sendHistoryPage(
                 builder.threadTurnsList(
                     threadID: sessionID,
                     cursor: cursor,
@@ -1531,7 +1544,9 @@ actor CodexAppServerSessionRuntime {
                     sortDirection: "desc",
                     itemsView: "summary"
                 ),
-                timeout: longRunningRequestTimeout
+                timeout: longRunningRequestTimeout,
+                firstPageSessionID: cursor == nil ? sessionID : nil,
+                readChunk: readChunk
             )
         } catch {
             // CLI 0.167 在首条用户消息之前尚未落盘。这个明确的空历史结果不能阻塞首轮发送；
@@ -1543,6 +1558,7 @@ actor CodexAppServerSessionRuntime {
                 throw error
             }
             result = .object(["data": .array([]), "nextCursor": .null])
+            boundary = makeHistoryReplayBoundary(sessionID: sessionID)
         }
         guard let object = result?.objectValue else {
             throw AgentAPIError.invalidResponse
@@ -1685,14 +1701,16 @@ actor CodexAppServerSessionRuntime {
                 )
             }
         )
-        if cursor == nil {
-            page.replayBoundary = HistoryReplayBoundary(
-                runtimeID: historyReplayRuntimeID,
-                sessionID: sessionID,
-                generation: advanceBufferedEventGeneration(sessionID: sessionID)
-            )
-        }
+        page.replayBoundary = boundary
         return page
+    }
+
+    func makeHistoryReplayBoundary(sessionID: SessionID) -> HistoryReplayBoundary {
+        HistoryReplayBoundary(
+            runtimeID: historyReplayRuntimeID,
+            sessionID: sessionID,
+            generation: advanceBufferedEventGeneration(sessionID: sessionID)
+        )
     }
 
     func historyTurnItemsPage(
@@ -1704,7 +1722,7 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable("thread/items/list")
         }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
-        let result = try await sendRecoveringFromStaleInitialization(
+        let (result, _) = try await sendHistoryPage(
             builder.threadItemsList(
                 threadID: sessionID,
                 turnID: continuation.turnID,
@@ -3865,7 +3883,9 @@ actor CodexAppServerSessionRuntime {
         }
         // 主动淘汰不可用连接时也要结束上层订阅；否则被取消的 notification pump 不会再走
         // 异常结束 handler，SessionStore 仍可能把这条已失效连接看成 connected。
+        pendingA2UICapabilityRecycle = false
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
         await stale.disconnect()
     }
 

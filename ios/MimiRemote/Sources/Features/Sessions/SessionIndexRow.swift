@@ -613,6 +613,8 @@ struct SessionIndexRow: View {
     var searchSnippet: String? = nil
     /// 会话库 iPad 宽列跨项目时才传入右轨标签；不改变工作区中的单项目行。
     var projectIdentity: String? = nil
+    /// 紧凑「全部」复用同名消歧时算出的标题。单项目和宽列按需计算。
+    var preparedTitle: String? = nil
     /// 紧凑会话行仅在同屏同名冲突时传入的轻量消歧副标题；不与搜索命中和 iPad 项目右轨冲突。
     var disambiguationSubtitle: String? = nil
     /// 详细行可选的 Git 分支；为 nil 时身份槽按调用方指定的规则回退。
@@ -750,6 +752,7 @@ struct SessionIndexRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
+        let title = preparedTitle ?? SessionListPresentation.titleDisplayText(for: session)
         let titleAlignment = (leadingSlot == .runtimeIcon || leadingSlot == .geometricGlyph)
             ? VerticalAlignment(TitleCenter.self)
             : .center
@@ -757,12 +760,12 @@ struct SessionIndexRow: View {
             leadingGutter(tokens: tokens)
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
-                titleBlock(tokens: tokens)
+                titleBlock(title, tokens: tokens)
                 if let memberSlot { MemberActivityLabel(slot: memberSlot) }
                 if isSessionLibrary {
-                    sessionLibraryPreviewLine(librarySupportingText, tokens: tokens)
+                    sessionLibraryPreviewLine(librarySupportingText(title: title), tokens: tokens)
                 } else {
-                    standardMetadataLine(tokens: tokens)
+                    standardMetadataLine(title: title, tokens: tokens)
                 }
 
                 if !isSessionLibrary, let searchSnippet, !searchSnippet.isEmpty {
@@ -892,10 +895,18 @@ struct SessionIndexRow: View {
         }
     }
 
+    private struct RowTitle {
+        let text: String
+        let metadata: TitleMetadata
+        let timestamp: String
+    }
+
     @ViewBuilder
-    private func titleBlock(tokens: ThemeTokens) -> some View {
+    private func titleBlock(_ text: String, tokens: ThemeTokens) -> some View {
         let hasBadge = session.cwdMissing == true
         let metadata = titleMetadata
+        // ViewThatFits 的两套排版共用一次格式化，运行中等无时间的行无需读取时钟。
+        let title = RowTitle(text: text, metadata: metadata, timestamp: metadata == .timestamp ? timestampText : "")
         let keepsStatusPillInline = usesCompactStatusPill && metadata == .statusText
         let canMoveMetadata = isSessionLibrary && (
             (!keepsStatusPillInline && metadata == .statusText)
@@ -908,12 +919,12 @@ struct SessionIndexRow: View {
         if hasBadge || canMoveMetadata {
             // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
             ViewThatFits(in: .horizontal) {
-                titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: hasBadge)
+                titleLine(title, tokens: tokens, showsCwdMissingBadge: hasBadge)
                 VStack(alignment: .leading, spacing: density.contentSpacing) {
-                    titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
+                    titleLine(title, tokens: tokens, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
                     if canMoveMetadata {
                         HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            trailingMetadata(tokens: tokens, metadata: metadata)
+                            trailingMetadata(title, tokens: tokens)
                         }
                     }
                     if hasBadge {
@@ -922,16 +933,17 @@ struct SessionIndexRow: View {
                 }
             }
         } else {
-            titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false)
+            titleLine(title, tokens: tokens, showsCwdMissingBadge: false)
         }
     }
 
     private func titleLine(
+        _ title: RowTitle,
         tokens: ThemeTokens,
-        metadata: TitleMetadata,
         showsCwdMissingBadge: Bool,
         showsMetadata: Bool = true
     ) -> some View {
+        let metadata = title.metadata
         let centersTrailingControls = metadata == .computerIcon || (usesCompactStatusPill && metadata == .statusText)
         let alignment: VerticalAlignment = centersTrailingControls
             ? VerticalAlignment(TitleCenter.self)
@@ -949,7 +961,7 @@ struct SessionIndexRow: View {
                 SessionPinnedBadge(compact: true)
             }
 
-            Text(visibleTitle)
+            Text(title.text)
                 .font(themeStore.uiFont(size: titlePointSize, weight: titleWeight))
                 .foregroundStyle(titleColor)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
@@ -985,7 +997,7 @@ struct SessionIndexRow: View {
             }
 
             if showsMetadata {
-                trailingMetadata(tokens: tokens, metadata: metadata)
+                trailingMetadata(title, tokens: tokens)
             }
             // 即使置顶、提醒等标记换行，电脑图标也始终留在标题首行末尾。
             if metadata == .computerIcon {
@@ -1000,15 +1012,15 @@ struct SessionIndexRow: View {
     }
 
     @ViewBuilder
-    private func trailingMetadata(tokens: ThemeTokens, metadata: TitleMetadata) -> some View {
+    private func trailingMetadata(_ title: RowTitle, tokens: ThemeTokens) -> some View {
         if isSessionLibrary {
             stableStateIcons(tokens: tokens)
         }
-        switch metadata {
+        switch title.metadata {
         case .statusText:
             animatedStatusLabel(tokens: tokens)
         case .timestamp:
-            timestamp(tokens: tokens)
+            timestamp(title.timestamp, tokens: tokens)
         case .computerIcon:
             EmptyView()
         }
@@ -1082,9 +1094,9 @@ struct SessionIndexRow: View {
             .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
     }
 
-    private var librarySupportingText: String {
+    private func librarySupportingText(title: String) -> String {
         let ordinaryPreview = showsSessionPreview
-            ? SessionListPresentation.distinctPreviewDisplayText(for: session)
+            ? SessionListPresentation.distinctPreviewDisplayText(title: title, preview: session.preview)
             : ""
         return Self.librarySupportingText(
             searchSnippet: searchSnippet,
@@ -1102,9 +1114,9 @@ struct SessionIndexRow: View {
         return preview.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func standardMetadataLine(tokens: ThemeTokens) -> some View {
+    private func standardMetadataLine(title: String, tokens: ThemeTokens) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            let preview = SessionListPresentation.distinctPreviewDisplayText(for: session)
+            let preview = SessionListPresentation.distinctPreviewDisplayText(title: title, preview: session.preview)
             if !preview.isEmpty {
                 Text(preview)
                     .font(themeStore.uiFont(size: previewPointSize))
@@ -1438,7 +1450,7 @@ struct SessionIndexRow: View {
     }
 
     @ViewBuilder
-    private func timestamp(tokens: ThemeTokens) -> some View {
+    private func timestamp(_ timestampText: String, tokens: ThemeTokens) -> some View {
         if !timestampText.isEmpty {
             Text(timestampText)
                 .font(themeStore.uiFont(size: timestampPointSize))
@@ -1447,10 +1459,6 @@ struct SessionIndexRow: View {
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: dynamicTypeSize.isAccessibilitySize)
         }
-    }
-
-    private var visibleTitle: String {
-        SessionListPresentation.titleDisplayText(for: session)
     }
 
     /// 会话 tab 与工作区共用的布局（有无来源标记都算）。
@@ -1495,8 +1503,7 @@ struct SessionIndexRow: View {
             for: session.recencyAt ?? session.updatedAt ?? session.createdAt,
             now: currentDate(),
             calendar: resolvedCalendar,
-            locale: resolvedLocale,
-            timeZone: resolvedTimeZone
+            locale: locale ?? environmentLocale
         )
     }
 
@@ -1508,13 +1515,5 @@ struct SessionIndexRow: View {
             value.timeZone = environmentTimeZone
         }
         return value
-    }
-
-    private var resolvedLocale: Locale {
-        locale ?? environmentLocale
-    }
-
-    private var resolvedTimeZone: TimeZone {
-        timeZone ?? resolvedCalendar.timeZone
     }
 }

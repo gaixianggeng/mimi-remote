@@ -157,7 +157,11 @@ extension SessionStore {
                 sessionID: session.id,
                 limit: limit,
                 loadMode: loadMode,
-                cachePolicy: cachePolicy
+                cachePolicy: cachePolicy,
+                // 活跃轮在首屏之后才订阅实时事件。该场景和专用的恢复/补读任务有自己的回放或退避，
+                // 不能因为历史的额外等待而推迟订阅。
+                retryTransport: !session.isRunning && recoveryGeneration == nil
+                    && reason != .missingAssistantReply && reason != .writerRetry
             )
         }
         let job = HistoryLoadJob(
@@ -354,6 +358,9 @@ extension SessionStore {
         if !conversationStore.hasLoadedHistory(sessionID: sessionID) {
             // ConversationStore 会独立按 LRU 淘汰正文。正文不存在时，SessionStore 中残留的
             // 深层 cursor 或 exhausted 状态已经失去对应时间线，必须让新首屏重建分页基线。
+            cancelHistoryItemEnrichment(sessionID: sessionID)
+            historyFirstPageMarkers.removeValue(forKey: sessionID)
+            historyGapBoundaries.removeValue(forKey: sessionID)
             historySessionsWithAdditionalPages.remove(sessionID)
             historyPreviousCursorBySessionID.removeValue(forKey: sessionID)
             historyHasMoreBeforeBySessionID.removeValue(forKey: sessionID)
@@ -363,7 +370,10 @@ extension SessionStore {
             && (resumingTurnSessionID == sessionID || appLifecycleSuspendedSessionID == sessionID
                 || networkSuspendedSessionID == sessionID)
         applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: resumesSelection)
-        updateHistoryPageState(sessionID: sessionID, page: result.page, preserveExistingCursorOnEmptyPage: true)
+        updateHistoryPageState(
+            sessionID: sessionID, page: result.page, firstPageMode: job.loadMode,
+            preserveExistingCursorOnEmptyPage: true
+        )
         historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
         // thread/items/list。这时快照不完整，既不能标 .full 也不能清掉提示。
@@ -471,6 +481,13 @@ extension SessionStore {
                 // 退避后仍繁忙：已有正文时保持现状，由下一次刷新兜底；首次打开给出可重试的
                 // 完整历史失败提示。两种情况都不降级缩略，也不显示体量类文案。
                 if !effectiveQuiet, !conversationStore.hasLoadedHistory(sessionID: sessionID) {
+                    setHistoryLoadNotice(sessionID: sessionID, kind: .fullFailed)
+                }
+                return false
+            case .full where policyFailure.reason == "history_response_too_large"
+                && policyFailure.method == "thread/turns/list" && policyFailure.itemsView == "summary":
+                // 真实摘要页已经缩到一轮。旧网关无法分块时保留现有正文和明确的重试入口。
+                if !effectiveQuiet {
                     setHistoryLoadNotice(sessionID: sessionID, kind: .fullFailed)
                 }
                 return false
@@ -979,7 +996,8 @@ extension SessionStore {
         sessionID: SessionID,
         limit: Int,
         loadMode: HistoryMessagesPage.LoadMode,
-        cachePolicy: HistoryFirstPageCachePolicy
+        cachePolicy: HistoryFirstPageCachePolicy,
+        retryTransport: Bool = true
     ) async throws -> HistoryFirstPageResult {
         let hostScope = appStore.activeHostScope
         let key = HistoryFirstPageRequestKey(
@@ -1010,12 +1028,13 @@ extension SessionStore {
         let token = beginHistoryPageRequest(sessionID: sessionID)
         let client = try clientFactory()
         let task = Task {
-            try await client.messagesPage(
-                sessionID: sessionID,
-                before: nil,
-                limit: limit,
-                loadMode: loadMode
-            )
+            try await readHistoryWindow(
+                client: client, sessionID: sessionID, before: nil, limit: limit, mode: loadMode,
+                retryTransport: retryTransport
+            ) {
+                self.appStore.activeHostScope == hostScope
+                    && self.isCurrentHistoryPageRequest(sessionID: sessionID, token: token)
+            }
         }
         historyFirstPageInFlightByKey[key] = HistoryFirstPageInFlight(token: token, task: task)
         do {
@@ -1044,7 +1063,8 @@ extension SessionStore {
             sessionID: sessionID,
             authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
             resumesStreamingItems: isRecovery && connectedSessionID != sessionID
-                && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil
+                && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil,
+            pageAnchors: historyPageAnchors(page, sessionID: sessionID, firstPage: true)
         )
         conversationStore.reconcileUncertainGuidedMessages(
             sessionID: sessionID,
@@ -1118,10 +1138,43 @@ extension SessionStore {
         sessionID: SessionID,
         page: HistoryMessagesPage,
         requestedCursor: String? = nil,
+        firstPageMode: HistoryMessagesPage.LoadMode? = nil,
         preserveExistingCursorOnEmptyPage: Bool
     ) {
         recordHistorySnapshotSeq(page.snapshotSeq, sessionID: sessionID)
+        defer { advanceHistoryGap(sessionID: sessionID, page: page, firstPage: requestedCursor == nil) }
         if requestedCursor == nil {
+            let wasEconomy = economyHistorySessions.contains(sessionID)
+            let economy = (firstPageMode ?? page.loadMode) == .economy
+            if economy {
+                economyHistorySessions.insert(sessionID)
+            } else {
+                economyHistorySessions.remove(sessionID)
+            }
+            let markers = page.historyMarkers
+            let previous = historyFirstPageMarkers[sessionID]
+            let hasGap = page.hasMoreBefore && !markers.isEmpty
+                && previous?.isEmpty == false && previous?.isDisjoint(with: markers) == true
+            if page.resetsPaginationContext || economy {
+                historyGapBoundaries.removeValue(forKey: sessionID)
+            } else if hasGap, let previous, !previous.turns.isEmpty, !markers.turns.isEmpty {
+                // 连续断线时先接回最近一次首屏，随后沿被打断的游标继续填上一个缺口。
+                // 缩略版读过的页还缺明细，切回完整模式时保留新链上的游标。
+                let checkpoint = wasEconomy ? nil : HistoryGap.Checkpoint(
+                    cursor: historyPreviousCursorBySessionID[sessionID],
+                    seenCursors: historySeenPreviousCursorsBySessionID[sessionID] ?? []
+                )
+                historyGapBoundaries[sessionID, default: []].append(HistoryGap(
+                    original: previous, checkpoint: checkpoint, newerTurns: markers.turns
+                ))
+            }
+            if !markers.isEmpty || page.resetsPaginationContext {
+                historyFirstPageMarkers[sessionID] = markers
+            }
+            if hasGap || page.resetsPaginationContext || economy || wasEconomy {
+                historySessionsWithAdditionalPages.remove(sessionID)
+                earlierHistoryFailures.remove(sessionID)
+            }
             if historySessionsWithAdditionalPages.contains(sessionID),
                historyHasMoreBeforeBySessionID[sessionID] != nil,
                !page.resetsPaginationContext {
@@ -1168,6 +1221,7 @@ extension SessionStore {
     }
 
     func closeHistoryPagination(sessionID: SessionID) {
+        historyGapBoundaries.removeValue(forKey: sessionID)
         historyPreviousCursorBySessionID.removeValue(forKey: sessionID)
         historyHasMoreBeforeBySessionID[sessionID] = false
         historySeenPreviousCursorsBySessionID.removeValue(forKey: sessionID)

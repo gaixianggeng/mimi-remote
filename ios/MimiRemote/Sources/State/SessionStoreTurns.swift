@@ -555,19 +555,21 @@ extension SessionStore {
         }
         do {
             let client = try clientFactory()
-            let page = try await client.messagesPage(
-                sessionID: session.id,
-                before: cursor,
-                limit: historyLoadedQualityBySessionID[session.id] == .summary ? economyHistoryPageLimit : fullHistoryPageLimit,
-                loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full
+            let mode = historyPagingMode(sessionID: session.id)
+            let page = try await readHistoryWindow(
+                client: client, sessionID: session.id, before: cursor,
+                limit: mode == .full ? fullHistoryPageLimit : economyHistoryPageLimit,
+                mode: mode, isCurrent: isCurrentContext
             )
             guard !Task.isCancelled, isCurrentContext() else { return }
+            earlierHistoryFailures.remove(sessionID)
             ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
             conversationStore.setHistory(
                 page.messages,
                 sessionID: session.id,
                 authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
-                timelineMutationKind: .prepend
+                timelineMutationKind: .prepend,
+                pageAnchors: historyPageAnchors(page, sessionID: sessionID, firstPage: false)
             )
             conversationStore.reconcileUncertainGuidedMessages(
                 sessionID: session.id,
@@ -594,7 +596,7 @@ extension SessionStore {
                 _ = await loadHistory(
                     for: session,
                     quiet: selectedSessionID != session.id,
-                    loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full,
+                    loadMode: historyPagingMode(sessionID: session.id),
                     force: true,
                     reason: .authoritativeReopen,
                     allowPolicyRetry: false
@@ -605,6 +607,10 @@ extension SessionStore {
                 // 无效分页响应无法安全重试。保留已加载内容，但关闭入口，避免同一 cursor
                 // 被用户或自动流程反复请求。
                 closeHistoryPagination(sessionID: session.id)
+            } else if error is HistoryChunkFailure || historyPolicyFailure(from: error) != nil
+                || HistoryReadRetry.delay(error, attempt: 0) != nil {
+                earlierHistoryFailures.insert(sessionID)
+                return
             }
             setErrorMessage(for: error, sessionID: session.id)
         }
@@ -631,7 +637,9 @@ extension SessionStore {
         if let previousSession {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
-        writerConflictRetryLease = nil
+        if writerConflictRetryLease != nil {
+            writerConflictRetryLease = nil
+        }
         if let previousSession, previousSession.isLocalDraft {
             discardLocalDraft(previousSession)
         }
@@ -1751,6 +1759,7 @@ extension SessionStore {
         cancelAllTurnCompletionReconciliations()
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
+        clearAllA2UIArtifacts()
         isAppInBackground = true
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
@@ -1846,6 +1855,11 @@ extension SessionStore {
             return
         }
         resumeNativeHarnessHostEvents()
+        await refreshHostCapabilitiesIfApplicable()
+        guard !Task.isCancelled, !isAppInBackground,
+              connectionTermination == nil, !appStore.requiresRePairing else {
+            return
+        }
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量

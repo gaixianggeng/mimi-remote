@@ -20,42 +20,10 @@ enum WorkspacePage: Int, CaseIterable, Identifiable {
         switch self {
         case .overview: "square.grid.2x2"
         case .sessions: "text.bubble"
-        case .connections: "network"
-        case .assistants: "sparkles.rectangle.stack"
+        case .connections: "link"
+        case .assistants: "cube"
         case .diagnostics: "waveform.path.ecg.rectangle"
         }
-    }
-}
-
-/// SF Symbols 的画布比例各不相同。以网格为基准，给横向符号多一点宽度。
-struct WorkspaceLabel: View {
-    let page: WorkspacePage
-    let selected: Bool
-
-    private var size: CGFloat {
-        switch page {
-        case .overview, .connections: 16
-        case .sessions, .assistants: 17
-        case .diagnostics: 18
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: page.symbol)
-                .symbolRenderingMode(.monochrome)
-                .resizable()
-                .scaledToFit()
-                .fontWeight(.medium)
-                .frame(width: size, height: size)
-                .frame(width: 20, height: 20)
-                .foregroundStyle(selected ? Color.mimiPrimary : Color.primary.opacity(0.72))
-                .accessibilityHidden(true)
-            Text(page.title)
-                .fontWeight(selected ? .semibold : .regular)
-            Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
     }
 }
 
@@ -91,6 +59,40 @@ final class WorkspaceState {
     var returnTransport: OnboardingTransport?
     var isDemo = false
     var hidesSidebar = false
+    // 用户选取的图片仅留在本次应用进程，不保存原文件、路径或访问书签。
+    private(set) var localCover: NSImage?
+    @ObservationIgnored private var pendingCover: UUID?
+
+    // 概览和设置共享选择。异步解码完成时，只有最新一次选择可以生效。
+    func beginCoverImport() -> UUID {
+        let request = UUID()
+        pendingCover = request
+        return request
+    }
+
+    func finishCoverImport(_ request: UUID, image: NSImage?) -> Bool {
+        guard pendingCover == request else { return false }
+        pendingCover = nil
+        if let image { localCover = image }
+        return true
+    }
+
+    func useBuiltInCover() {
+        pendingCover = nil
+        localCover = nil
+    }
+
+    func showClients() {
+        guard sheet == nil else { return }
+        networks.isPresented = false
+        navigate(.connections)
+    }
+
+    func showSession(_ session: DesktopSession) {
+        guard sheet == nil else { return }
+        sessions.focus(session)
+        navigate(.sessions)
+    }
 
     func navigate(_ destination: WorkspacePage) {
         guard sheet == nil else { return }

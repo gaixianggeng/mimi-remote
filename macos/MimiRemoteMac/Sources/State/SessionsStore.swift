@@ -95,10 +95,46 @@ final class SessionsStore {
     }
 
     /// 概览与会话页使用同一助手范围，忽略会话页的搜索词。
-    func recent(for scope: SessionScope) -> [DesktopSession] {
-        let runtime = followsApp ? scope.preferred : filter.singleRuntime
-        let matching = sessions.filter { scope.available.contains($0.runtime) && (runtime == nil || $0.runtime == runtime) }
-        return Array(matching.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }.prefix(3))
+    private func overviewRuntimes(for scope: SessionScope) -> [SessionRuntime] {
+        let choice = followsApp ? RuntimeFilter(scope.preferred) : filter
+        return scope.available.filter(choice.includes)
+    }
+
+    func hasOverviewNotice(for scope: SessionScope) -> Bool {
+        overviewRuntimes(for: scope).contains { runtimeFailures[$0] != nil || warnings[$0] != nil }
+    }
+
+    func hasRecent(for scope: SessionScope) -> Bool {
+        let runtimes = overviewRuntimes(for: scope)
+        return phase == .loaded && sessions.contains { runtimes.contains($0.runtime) }
+    }
+
+    func recent(for scope: SessionScope, limit: Int = 3) -> [DesktopSession] {
+        let runtimes = overviewRuntimes(for: scope)
+        let matching = sessions.filter { runtimes.contains($0.runtime) }
+        return Array(matching.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }.prefix(max(0, limit)))
+    }
+
+    /// 仅在当前服务的快照有效时允许从菜单进入详情，切换服务时不展示上一次的标题。
+    func menuRecents(for host: HostStore) -> [DesktopSession] {
+        guard !host.requiresSetup, host.lifecycle == .ready, host.status?.serviceOK == true,
+              case .online = host.workspace.presence.state, phase == .loaded,
+              let endpoint = Self.endpoint(for: host), isDemo || lastEndpoint == endpoint else { return [] }
+        return recent(for: host.sessionScope, limit: 5)
+    }
+
+    /// 菜单可以在主窗口关闭时独立使用，打开前按最新的客户端选择同步筛选。
+    func openFromMenu(_ session: DesktopSession, on host: HostStore) -> Bool {
+        guard host.workspace.sheet == nil,
+              menuRecents(for: host).contains(where: { $0.id == session.id }) else { return false }
+        reconcileScope(host.sessionScope)
+        host.workspace.showSession(session)
+        return true
+    }
+
+    /// 手动刷新菜单时仅使列表缓存过期，避免触发“重新检查代理”。
+    func invalidateDisplayCache() {
+        lastLoaded = nil
     }
 
     func choose(_ choice: RuntimeFilter) {

@@ -1,22 +1,6 @@
 import AppKit
 import SwiftUI
 
-enum MenuBarLayout {
-    static let contentInset: CGFloat = 12
-    // 底部操作已经使用统一行高；收紧窗口底边留白，避免最后一行显得虚高。
-    static let bottomInset: CGFloat = 6
-    // 状态信息、运行时和操作区共用同一列网格，避免不同区块的图标与文字左右漂移。
-    static let sectionInset: CGFloat = 3
-    static let symbolColumnWidth: CGFloat = 16
-    static let symbolTextSpacing: CGFloat = 8
-    // 品牌标记是实心图形，比同列的 SF Symbol 线条更重；略收一点才和它们一样压秤。
-    static let brandMarkSize: CGFloat = 15
-    static let textColumnLeading = sectionInset + symbolColumnWidth + symbolTextSpacing
-    // 模块、导航和底部操作共用固定高度，形成稳定节奏并保留完整点击区域。
-    static let rowHeight: CGFloat = 42
-    static let actionDividerOpacity: Double = 0.28
-}
-
 enum MenuBarPresentation {
     static func showsUnconfiguredGuideCard(
         lifecycle: HostLifecycleState,
@@ -54,6 +38,33 @@ enum MenuBarPresentation {
         }
         return DiagnosticLogSanitizer.serviceMessage(trimmed)
     }
+
+    static func connectionTitle(_ state: ClientPresence.State) -> String {
+        switch state {
+        case .loading: "正在检查连接…"
+        case .offline: "服务未就绪"
+        case .unavailable: "连接状态未知"
+        case .online(let snapshot):
+            if snapshot.unidentifiedConnections > 0 {
+                snapshot.summary
+            } else {
+                snapshot.clients.isEmpty ? "暂无设备连接" : "已连接 \(snapshot.clients.count) 台设备"
+            }
+        }
+    }
+
+    @MainActor
+    static func statusDetail(_ store: HostStore) -> String {
+        switch store.lifecycle {
+        case .loading: "正在读取服务状态…"
+        case .notConfigured: "请先完成首次设置"
+        case .migrationRequired: "可保留配置和配对"
+        case .starting: store.startingDetail ?? "正在恢复设备连接…"
+        case .ready: connectionTitle(store.workspace.presence.state)
+        case .degraded, .failed: "打开概览查看修复建议"
+        case .stopped: "可在概览启动服务"
+        }
+    }
 }
 
 struct MenuBarContentView: View {
@@ -62,54 +73,311 @@ struct MenuBarContentView: View {
     let delegate: WorkspaceDelegate
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var refreshing = false
+    @State private var connectionRead: (request: ConnectionRequest, previousSnapshot: Int)?
+    @State private var loadingSessions = false
+    @State private var connectionRevision = 0
+
+    private var workspace: WorkspaceState { store.workspace }
+    private var sessions: SessionsStore { workspace.sessions }
+    private var canNavigate: Bool { !store.requiresSetup && workspace.sheet == nil }
+    private var ready: Bool { !store.requiresSetup && store.lifecycle == .ready }
+
+    private var endpoint: String? {
+        guard ready, store.status?.serviceOK == true else { return nil }
+        return SessionsStore.endpoint(for: store)
+    }
+
+    private struct ConnectionRequest: Equatable {
+        let ready: Bool
+        let endpoint: String?
+        let revision: Int
+    }
+
+    private struct RecentRequest: Equatable {
+        let endpoint: String
+        let available: [SessionRuntime]
+        let revision: Int
+    }
+
+    private var connectionRequest: ConnectionRequest {
+        ConnectionRequest(ready: ready, endpoint: endpoint, revision: connectionRevision)
+    }
+
+    private var recentRequest: RecentRequest? {
+        guard let endpoint, !checkingConnections, !workspace.isDemo,
+              case .online = workspace.presence.state,
+              loadingSessions || !sessions.isRefreshing else { return nil }
+        return RecentRequest(endpoint: endpoint, available: store.sessionScope.available, revision: connectionRevision)
+    }
 
     var body: some View {
-        let height = min(332, (NSScreen.main?.visibleFrame.height ?? 600) - 32)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                MenuStatusHeader(
-                    lifecycle: store.lifecycle, startingDetail: store.startingDetail,
-                    isRefreshing: store.isRefreshingStatus || store.isBusy,
-                    refresh: { Task { await store.refreshWorkspaceStatus() } }
-                )
-                .padding(.horizontal, 4)
-                .padding(.vertical, 8)
-                Divider().padding(.vertical, 6)
-                MenuActionRow(title: store.requiresSetup ? "回到设置向导" : "打开主窗口",
-                              systemImage: "macwindow", showsDisclosure: false, trailingText: "⌘0") {
-                    show(.dashboard)
+        VStack(spacing: 10) {
+            header
+            if ready {
+                recentSessions
+            } else if !store.requiresSetup {
+                Button("查看会话", systemImage: WorkspacePage.sessions.symbol) { show(.sessions) }
+                    .disabled(!canNavigate)
+                    .keyboardShortcut("2")
+                    .buttonStyle(.link)
+            }
+            actions
+        }
+        .padding(12)
+        .frame(width: 278)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.regularMaterial)
+        .background(MenuBarWindowPositionGuard())
+        .task(id: connectionRequest) { await readConnections() }
+        .onChange(of: workspace.presence.state) { _, state in
+            // 主窗口切页可能会结束轮询，此时仍打开的菜单需要自己的快照。
+            if state == .loading && ready { connectionRevision &+= 1 }
+        }
+        // 主窗口仍在读取时不抢占它。旧任务完成或被取消后，重新检查共享缓存。
+        .task(id: recentRequest) {
+            guard recentRequest != nil, !Task.isCancelled else { return }
+            loadingSessions = true
+            defer { loadingSessions = false }
+            await sessions.loadForDisplay(store, recentOnly: true)
+        }
+        .onDisappear { connectionRead = nil }
+    }
+
+    private var header: some View {
+        HStack(spacing: 7) {
+            Button {
+                if ready {
+                    workspace.showClients()
+                } else {
+                    workspace.navigate(.overview)
                 }
-                MenuActionRow(title: "查看会话", systemImage: WorkspacePage.sessions.symbol,
-                              isEnabled: !store.requiresSetup, showsDisclosure: false, trailingText: "⌘2") {
-                    show(.sessions)
-                }
-                MenuActionRow(title: "配对设备…", systemImage: "qrcode",
-                              isEnabled: !store.requiresSetup, showsDisclosure: false, trailingText: "⇧⌘P") {
-                    show(.pairing)
-                }
-                Divider().padding(.vertical, 6)
-                MenuActionRow(title: "设置…", systemImage: "gearshape", showsDisclosure: false,
-                              trailingText: updates.showsUpdateNotice ? "有新版本" : "⌘,") {
-                    dismiss()
-                    if updates.showsUpdateNotice { store.workspace.settings = .updates }
-                    DispatchQueue.main.async {
-                        openSettings()
-                        NSApp.activate(ignoringOtherApps: true)
+                show(.dashboard)
+            } label: {
+                HStack(spacing: 9) {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable().frame(width: 34, height: 34)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            if ready {
+                                Circle().fill(Color.mimiSuccess).frame(width: 7, height: 7)
+                            }
+                            Text(ready ? "服务运行中" : store.lifecycle.title)
+                                .font(.headline)
+                        }
+                        statusDetail
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    Spacer(minLength: 0)
                 }
-                MenuActionRow(title: "退出并停止服务…", systemImage: "power", isEnabled: !store.isBusy,
-                              role: .destructive, showsDisclosure: false,
-                              isWorking: store.isStoppingForQuit, trailingText: "⌘Q") {
-                    dismiss()
-                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(workspace.sheet != nil)
+            .help(ready ? "\(store.workspaceNetworkSummary) · 查看连接" : "打开主窗口")
+            .accessibilityHint(ready ? "查看连接" : "打开主窗口")
+            Button {
+                Task {
+                    refreshing = true
+                    defer { refreshing = false }
+                    await store.refreshWorkspaceStatus()
+                    sessions.invalidateDisplayCache()
+                    connectionRevision &+= 1
+                }
+            } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+                    .symbolEffect(.rotate, isActive: refreshing || store.isRefreshingStatus)
+            }
+            .disabled(refreshing || store.isRefreshingStatus || store.isBusy || store.requiresSetup)
+            .help("刷新服务和最近会话 (⌘R)")
+            .keyboardShortcut("r")
+            Button(action: settings) {
+                Label("设置…", systemImage: "gearshape")
+            }
+            .overlay(alignment: .topTrailing) {
+                if updates.showsUpdateNotice {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption2)
+                        .symbolRenderingMode(.palette)
+                        .offset(x: 1, y: -1)
+                        .foregroundStyle(.white, .blue)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, MenuBarLayout.contentInset)
-            .padding(.vertical, 8)
+            .accessibilityLabel(updates.showsUpdateNotice ? "设置，有新版本" : "设置")
+            .help(updates.showsUpdateNotice ? "有新版本，查看更新" : "设置 (⌘,)")
+            .keyboardShortcut(",")
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 314, height: height)
-        .background(MenuBarWindowPositionGuard())
+        .labelStyle(.iconOnly)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .modifier(MenuControlStyle())
+    }
+
+    @ViewBuilder private var statusDetail: some View {
+        let detail = MenuBarPresentation.statusDetail(store)
+        if ready && checkingConnections {
+            Text("正在检查连接…")
+        } else if ready, case .online = workspace.presence.state {
+            ViewThatFits(in: .horizontal) {
+                Text("\(store.workspaceNetworkSummary) · \(detail)").fixedSize()
+                Text(detail)
+            }
+        } else {
+            Text(detail)
+        }
+    }
+
+    private var recentSessions: some View {
+        let rows = checkingConnections ? [] : sessions.menuRecents(for: store)
+        return VStack(spacing: 1) {
+            HStack {
+                Text("最近会话").fontWeight(.medium).foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    sessions.browseCurrentFilter()
+                    show(.sessions)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("查看全部")
+                        Image(systemName: "chevron.right").imageScale(.small)
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.mimiPrimary)
+                .help("查看会话 (⌘2)")
+                .keyboardShortcut("2")
+            }
+            .font(.caption)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            if !rows.isEmpty && (sessions.refreshNotice != nil || sessions.hasOverviewNotice(for: store.sessionScope)) {
+                Text(sessions.refreshNotice == nil ? "部分会话暂时无法读取" : "正在显示上次读取的会话")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if rows.isEmpty {
+                Text(emptyText)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 10)
+            }
+            ForEach(Array(rows.enumerated()), id: \.element.id) { offset, session in
+                sessionRow(session, number: offset + 1)
+            }
+        }
+        .disabled(!canNavigate)
+        .padding(5)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 13))
+    }
+
+    private var checkingConnections: Bool {
+        guard !workspace.isDemo else { return false }
+        guard let connectionRead, connectionRead.request == connectionRequest else { return true }
+        return workspace.presence.state == .loading || workspace.presence.snapshotRevision == connectionRead.previousSnapshot
+    }
+
+    private var emptyText: String {
+        guard endpoint != nil else { return "暂时无法读取会话" }
+        if checkingConnections { return "正在读取会话…" }
+        guard case .online = workspace.presence.state else { return "暂时无法读取会话" }
+        if store.sessionScope.available.isEmpty {
+            return store.sessionScope.hostEnabled.isEmpty ? "没有已启用的代理" : "当前范围内没有可用代理"
+        }
+        if sessions.isRefreshing { return sessions.progressTitle }
+        switch sessions.phase {
+        case .idle, .loading: return "正在读取会话…"
+        case .failed: return "暂时无法读取会话"
+        case .loaded:
+            return sessions.hasOverviewNotice(for: store.sessionScope) ? "部分会话暂时无法读取" : "暂无最近会话"
+        }
+    }
+
+    private func sessionRow(_ session: DesktopSession, number: Int) -> some View {
+        let badge = SessionRowBadge.activity(session.activity)
+        return Button {
+            guard !checkingConnections, sessions.openFromMenu(session, on: store) else { return }
+            show(.dashboard)
+        } label: {
+            HStack(spacing: 8) {
+                RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 15)
+                Text(session.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                if session.activity != .idle {
+                    Text(badge.title)
+                        .foregroundStyle(session.activity == .running ? Color.mimiPrimary : badge.color)
+                        .font(.caption).fixedSize()
+                }
+                Text("\(number)").monospacedDigit().foregroundStyle(.secondary).font(.callout)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceRowStyle())
+        .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: [])
+        .help("\(session.runtime.title) · \(session.title)")
+        .accessibilityLabel("\(session.runtime.title)，\(session.title) \(badge.title)")
+    }
+
+    private var actions: some View {
+        HStack(spacing: 7) {
+            Button {
+                show(.dashboard)
+            } label: {
+                Label(store.requiresSetup ? "设置向导" : "主窗口", systemImage: "macwindow")
+                    .frame(maxWidth: .infinity)
+            }
+            .modifier(MenuControlStyle(prominent: true))
+            .tint(Color.mimiControlAccent.mix(with: .black, by: colorScheme == .dark ? 0.30 : 0))
+            .help(store.requiresSetup ? "回到设置向导 (⌘0)" : "打开主窗口 (⌘0)")
+            .keyboardShortcut("0")
+            Button {
+                show(.pairing)
+            } label: {
+                Label("配对设备", systemImage: "qrcode").frame(maxWidth: .infinity)
+            }
+            .disabled(!canNavigate || store.isBusy)
+            .help("配对设备 (⇧⌘P)")
+            .keyboardShortcut("p", modifiers: [.shift, .command])
+            Button(role: .destructive) {
+                dismiss()
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            } label: {
+                Label("退出并停止服务…", systemImage: "power")
+            }
+            .buttonBorderShape(.circle)
+            .labelStyle(.iconOnly)
+            .disabled(store.isBusy || store.isStoppingForQuit)
+            .help(store.isStoppingForQuit ? "正在停止服务…" : "退出并停止服务… (⌘Q)")
+            .keyboardShortcut("q")
+            .accessibilityLabel(store.isStoppingForQuit ? "正在停止服务" : "退出并停止服务…")
+        }
+        .controlSize(.large)
+        .labelStyle(.titleAndIcon)
+        .lineLimit(1)
+        .modifier(MenuControlStyle())
+    }
+
+    private func readConnections() async {
+        guard ready, !workspace.isDemo, !Task.isCancelled else { return }
+        // 主窗口隐藏时不再轮询。展开面板只取一次连接快照，再按客户端的代理范围读取会话。
+        connectionRead = (connectionRequest, workspace.presence.snapshotRevision)
+        await workspace.presence.refresh(ready: store.status?.serviceOK == true, fetch: store.agent.connectedClients)
+    }
+
+    private func settings() {
+        dismiss()
+        if updates.showsUpdateNotice { workspace.settings = .updates }
+        DispatchQueue.main.async {
+            openSettings()
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func show(_ window: AppWindow) {
@@ -118,203 +386,21 @@ struct MenuBarContentView: View {
     }
 }
 
-private struct MenuStatusHeader: View {
-    let lifecycle: HostLifecycleState
-    var startingDetail: String? = nil
-    let isRefreshing: Bool
-    let refresh: () -> Void
+private struct MenuControlStyle: ViewModifier {
+    var prominent = false
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(statusColor.opacity(0.14))
-
-                if lifecycle == .loading || lifecycle == .starting {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(statusColor)
-                } else {
-                    Image(systemName: lifecycle.symbolName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(statusColor)
-                }
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            if prominent {
+                content.buttonStyle(.glassProminent)
+            } else {
+                content.buttonStyle(.glass)
             }
-            .frame(width: 32, height: 32)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.headline.weight(.semibold))
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 4)
-
-            Button(action: refresh) {
-                if isRefreshing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 16, height: 16)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 16, height: 16)
-                }
-            }
-            .buttonStyle(MenuIconButtonStyle())
-            .disabled(isRefreshing)
-            .help("刷新服务状态")
-            .accessibilityLabel("刷新服务状态")
+        } else if prominent {
+            content.buttonStyle(.borderedProminent)
+        } else {
+            content.buttonStyle(.bordered)
         }
-        .accessibilityElement(children: .contain)
-    }
-
-    private var title: String {
-        switch lifecycle {
-        case .loading: "正在检查 Mac 服务"
-        case .notConfigured: "完成 Mac 端设置"
-        case .migrationRequired: "Homebrew 服务正在运行"
-        case .starting: "正在启动 Mimi Remote"
-        case .ready: "Mac 服务运行中"
-        case .degraded: "服务需要处理"
-        case .stopped: "服务已停止"
-        case .failed: "服务启动失败"
-        }
-    }
-
-    private var subtitle: String {
-        switch lifecycle {
-        case .loading: "正在读取服务和连接状态。"
-        case .notConfigured: "选择代码目录后即可配对移动设备。"
-        case .migrationRequired: "可安全迁移，现有配置和配对都会保留。"
-        case .starting: startingDetail ?? "移动设备连接会在服务就绪后自动恢复。"
-        case .ready: "关闭主窗口后，服务继续运行。"
-        case .degraded, .failed: "打开概览查看原因与修复建议。"
-        case .stopped: "前往概览重新启动服务。"
-        }
-    }
-
-    private var statusColor: Color {
-        switch lifecycle {
-        case .ready: .mimiPrimary
-        case .loading, .starting: .blue
-        case .notConfigured, .migrationRequired, .degraded: .orange
-        case .stopped: .secondary
-        case .failed: .red
-        }
-    }
-}
-
-private struct MenuActionRow: View {
-    let title: String
-    let systemImage: String
-    var isEnabled = true
-    var role: ButtonRole?
-    var showsDisclosure = true
-    var isWorking = false
-    var trailingText: String?
-    var accessibilityLabel: String?
-    let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(role: role, action: action) {
-            HStack(spacing: MenuBarLayout.symbolTextSpacing) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(symbolColor)
-                    .frame(width: MenuBarLayout.symbolColumnWidth)
-                Text(title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(labelColor)
-                Spacer(minLength: 0)
-                if let trailingText {
-                    Text(trailingText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if isWorking {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if showsDisclosure {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, MenuBarLayout.sectionInset)
-            .frame(
-                maxWidth: .infinity,
-                minHeight: MenuBarLayout.rowHeight,
-                maxHeight: MenuBarLayout.rowHeight,
-                alignment: .leading
-            )
-            .background(
-                hoverBackgroundColor,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MenuPressButtonStyle())
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
-        .accessibilityLabel(accessibilityLabel ?? title)
-        .onHover { hovering in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                isHovered = hovering
-            }
-        }
-    }
-
-    private var labelColor: Color {
-        // 危险语义由电源图标与确认弹窗承接，文字保持普通层级，避免整行高饱和。
-        .primary
-    }
-
-    private var symbolColor: Color {
-        // 保留危险操作语义，但减少高饱和红色在菜单底部形成“主按钮”的错觉。
-        role == .destructive ? Color(nsColor: .systemRed).opacity(0.62) : .secondary
-    }
-
-    private var hoverBackgroundColor: Color {
-        guard isHovered else { return .clear }
-        if role == .destructive {
-            return Color(nsColor: .systemRed).opacity(0.03)
-        }
-        return Color.primary.opacity(0.055)
-    }
-}
-
-private struct MenuPressButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1),
-                value: configuration.isPressed
-            )
-    }
-}
-
-private struct MenuIconButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(7)
-            .background(Color.primary.opacity(configuration.isPressed ? 0.12 : 0.055), in: Circle())
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
-            .animation(
-                reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1),
-                value: configuration.isPressed
-            )
     }
 }
 

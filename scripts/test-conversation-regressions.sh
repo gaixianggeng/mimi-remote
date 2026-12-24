@@ -74,8 +74,8 @@ fi
 
 echo "==> iOS conversation regressions"
 # 这些测试组覆盖 Mimi Remote 对话请求链路和发布安全边界：
-# - A2UISDKSmokeTests、A2UIFormValidatorTests、A2UIFormStateAndReviewTests：官方 Google A2UI Swift SDK 严格模式解析、
-#   P0.2 6 控件白名单校验、多卡隔离、三路语义合并与冻结快照草稿追加。
+# - A2UISDKSmokeTests、A2UIFormValidatorTests、A2UIFormStateAndReviewTests、A2UIIntegrationTests：官方 Google A2UI Swift SDK 严格模式解析、
+#   P0.2 6 控件白名单校验、多卡隔离、三路语义合并、冻结快照草稿追加与 P0.3 网关授权端到端集成。
 # - AgentAPIClientRequestTests：全部 REST 调用的路径、方法、鉴权、JSON 字段和超时契约。
 # - CameraAttachmentTests：相机可用性、权限恢复和现有图片压缩上限。
 # - CodexAppServerProtocolTests：JSON-RPC payload、collaborationMode、目标/steer 协议。
@@ -187,6 +187,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/A2UISDKSmokeTests \
   -only-testing:MimiRemoteTests/A2UIFormValidatorTests \
   -only-testing:MimiRemoteTests/A2UIFormStateAndReviewTests \
+  -only-testing:MimiRemoteTests/A2UIIntegrationTests \
   -only-testing:MimiRemoteTests/SessionLibraryScopeTests \
   -only-testing:MimiRemoteTests/AgentAPIClientRequestTests \
   -only-testing:MimiRemoteTests/CameraAttachmentTests \
@@ -223,6 +224,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/HarnessHostEventObserverTests \
   -only-testing:MimiRemoteTests/HarnessHistoryPageTests \
   -only-testing:MimiRemoteTests/HarnessMemberReaderTests \
+  -only-testing:MimiRemoteTests/ConversationHistoryContinuityTests \
   -only-testing:MimiRemoteTests/HistoryPolicyClassificationTests \
   -only-testing:MimiRemoteTests/ClaudeTakeoverTests \
   -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \

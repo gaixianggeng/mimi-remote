@@ -23,6 +23,7 @@ struct SessionListCalendarDayBucket: Hashable {
 struct SessionListProjectionSnapshot {
     let visibleSessions: [AgentSession]
     let projectLabels: [String: String]
+    let displayTitles: [SessionID: String]
     let disambiguationSubtitles: [SessionID: String]
     let familyPartition: SessionListFamilyPartition
     let displayedMembership: SessionListMembership
@@ -179,7 +180,7 @@ final class SessionListProjectionCache {
             selectedWorkspaceID: selectedWorkspaceID,
             usesWideIPadRow: usesWideIPadRow
         )
-        let disambiguationSubtitles = SessionListPresentation.sessionLibraryDisambiguationSubtitles(
+        let rowTitles = SessionListPresentation.sessionLibraryTitles(
             visibleSessions: visibleSessions,
             workspaces: sessionStore.recentWorkspaces,
             selectedWorkspaceID: selectedWorkspaceID,
@@ -244,7 +245,8 @@ final class SessionListProjectionCache {
         let snapshot = SessionListProjectionSnapshot(
             visibleSessions: visibleSessions,
             projectLabels: projectLabels,
-            disambiguationSubtitles: disambiguationSubtitles,
+            displayTitles: rowTitles.titles,
+            disambiguationSubtitles: rowTitles.subtitles,
             familyPartition: familyPartition,
             displayedMembership: membership,
             nextAttentionExpiry: nextAttentionExpiry,

@@ -35,6 +35,7 @@ struct ConversationView: View {
     @State private var measuredTopStatusHeight: CGFloat = 0
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var htmlPreviews = ConversationHTMLPreviews()
+    @StateObject private var a2uiController = A2UIConversationController()
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
     @State private var draftRuntimeRetryCount = 0
     @State private var draftRuntimeCheck: (request: NewSessionRuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
@@ -128,6 +129,11 @@ struct ConversationView: View {
                 .environment(\.conversationHTMLContext, ConversationHTMLContext(
                     scope: sessionStore.htmlPreviewScope,
                     previews: htmlPreviews
+                ))
+                .environment(\.conversationA2UIContext, ConversationA2UIContext(
+                    scope: sessionStore.a2uiConversationScope,
+                    descriptorsByItem: sessionStore.a2uiDescriptorsByItem,
+                    controller: a2uiController
                 ))
             }
             // 测量层必须先占满 NavigationStack 实际分配的详情列，再把结果回写给
@@ -230,8 +236,25 @@ struct ConversationView: View {
                 await sessionStore.warmSelectedClaudeAuthentication()
             }
             .onChange(of: sessionStore.htmlPreviewScope) { _, _ in htmlPreviews.reset() }
+            .onChange(of: sessionStore.a2uiConversationScope) { _, next in a2uiController.reset(for: next) }
+            .onChange(of: sessionStore.a2uiRevocationVersion) { _, _ in
+                a2uiController.pruneUnauthorized(using: sessionStore)
+            }
+            .onReceive(sessionStore.a2uiGrantRefreshes) { refresh in
+                a2uiController.recoverUnauthorizedCards(
+                    from: refresh,
+                    in: sessionStore.a2uiConversationScope,
+                    sessionStore: sessionStore
+                )
+            }
+            .onChange(of: sessionStore.lastRevokedA2UITurn) { _, event in
+                if let event {
+                    a2uiController.revokeTurn(sessionID: event.sessionID, turnID: event.turnID)
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                 htmlPreviews.releaseThumbnails()
+                a2uiController.releaseMemory()
             }
             .fullScreenCover(item: $htmlPreviews.presented) { request in
                 if let player = htmlPreviews.player, player.request.id == request.id {
