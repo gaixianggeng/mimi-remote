@@ -113,7 +113,8 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
     @MainActor
     private static func isPolicyOrIdentityFailureMessage(_ raw: String) -> Bool {
         if UserFacingError.isConnectionPolicyRejection(raw)
-            || SessionStore.isDeterministicGatewayPolicyFailure(raw) {
+            || SessionStore.isDeterministicGatewayPolicyFailure(raw)
+            || isProtocolIncompatibilityMessage(raw) {
             return true
         }
         if raw == ConnectionProfileError.installationIdentityRequired.errorDescription {
@@ -130,6 +131,29 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
             }
         }
         return false
+    }
+
+    @MainActor
+    private static func isProtocolIncompatibilityMessage(_ raw: String) -> Bool {
+        if raw.range(of: #"\bhttp\s*426\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        let templateKeys = [
+            "ui.agentd_protocol_metadata_invalid_values",
+            "ui.agentd_protocol_server_too_old_values",
+            "ui.agentd_protocol_client_too_old_values",
+            "ui.agentd_websocket_protocol_incompatible_values",
+        ]
+        return templateKeys.contains { key in
+            [AppLanguage.english, .simplifiedChinese].contains { language in
+                let template = L10n.text(key, language: language)
+                guard let placeholder = template.range(of: "%@") else {
+                    return raw == template
+                }
+                let prefix = String(template[..<placeholder.lowerBound])
+                return !prefix.isEmpty && raw.contains(prefix)
+            }
+        }
     }
 
     @MainActor
@@ -177,7 +201,7 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
 ///   在退后台、切主机、离线、手动重试、已连接或鉴权/策略终态时立即取消。
 @MainActor
 final class SessionConnectionAutoRecovery: ObservableObject {
-    static let defaultBackoffDelays: [Duration] = [
+    nonisolated static let defaultBackoffDelays: [Duration] = [
         .seconds(5),
         .seconds(15),
         .seconds(30),
@@ -488,6 +512,10 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             || (appStore.connectionStatus.isConnected && !sessionStore.isMissingTailcatEndpoint)
         guard isConnected else { return false }
 
+        // 预检已确认当前主机恢复连通；先清掉恢复前遗留的旧错误，避免无 selectedProjectID 或
+        // 静默刷新走 refreshWorkspaceCatalog 时把陈旧错误留在列表状态里。后续刷新若产生新错误会重新写入。
+        sessionStore.setErrorMessage(nil)
+
         let hasVisibleSessions = !sessionStore.sessions.isEmpty
         let needsWorkspaceCatalog = sessionStore.loadedWorkspaceCatalogScope != scope
 
@@ -562,9 +590,10 @@ struct SessionConnectionAutoRecoveryLifecycle: ViewModifier {
     @State private var wasBackgrounded = false
 
     func body(content: Content) -> some View {
-        content
+        let input = currentInput()
+        return content
             .onAppear {
-                reconcile()
+                reconcile(input)
             }
             .onChange(of: scenePhase) { previous, phase in
                 if phase == .background {
@@ -574,34 +603,29 @@ struct SessionConnectionAutoRecoveryLifecycle: ViewModifier {
                     wasBackgrounded = false
                     coordinator.resetEpisode()
                 }
-                reconcile()
+                reconcile(currentInput())
             }
             .onChange(of: sessionStore.isNetworkUnavailable) { wasOffline, isOffline in
                 if wasOffline && !isOffline {
                     coordinator.resetEpisode()
                 }
-                reconcile()
+                reconcile(currentInput())
             }
             .onChange(of: sessionStore.networkPathGeneration) { _, _ in
                 if !sessionStore.isNetworkUnavailable {
                     coordinator.resetEpisode()
                 }
-                reconcile()
+                reconcile(currentInput())
             }
-            .onChange(of: appStore.connectionStatus) { _, _ in reconcile() }
-            .onChange(of: appStore.connectionStatusRevision) { _, _ in reconcile() }
-            .onChange(of: appStore.activeHostScope) { _, _ in reconcile() }
-            .onChange(of: appStore.hasNoConfiguredHost) { _, _ in reconcile() }
-            .onChange(of: appStore.connectionTermination) { _, _ in reconcile() }
-            .onChange(of: appStore.isTailcatExperimentModeEnabled) { _, _ in reconcile() }
-            .onChange(of: appStore.tailcatExperimentEndpoint) { _, _ in reconcile() }
-            .onChange(of: sessionStore.isConnectionWarmUpActive) { _, _ in reconcile() }
-            .onChange(of: sessionStore.isConnectionSwitchInProgress) { _, _ in reconcile() }
-            .onChange(of: sessionStore.connectionTermination) { _, _ in reconcile() }
-            .onChange(of: sessionStore.errorPresentation) { _, _ in reconcile() }
-            .onChange(of: tailcatExperimentController.state) { _, _ in reconcile() }
-            .onChange(of: tailcatExperimentController.activeSessionFailure) { _, _ in reconcile() }
-            .onChange(of: coordinator.isManualRetryInFlight) { _, _ in reconcile() }
+            .onChange(of: input) { _, nextInput in
+                reconcile(nextInput)
+            }
+            .onChange(of: appStore.connectionStatusRevision) { _, _ in
+                reconcile(currentInput())
+            }
+            .onChange(of: coordinator.isManualRetryInFlight) { _, _ in
+                reconcile(currentInput())
+            }
     }
 
     private func currentInput() -> SessionConnectionAutoRecoveryInput {
@@ -613,8 +637,7 @@ struct SessionConnectionAutoRecoveryLifecycle: ViewModifier {
         )
     }
 
-    private func reconcile() {
-        let input = currentInput()
+    private func reconcile(_ input: SessionConnectionAutoRecoveryInput) {
         coordinator.reconcile(
             input: input,
             currentInput: { currentInput() },

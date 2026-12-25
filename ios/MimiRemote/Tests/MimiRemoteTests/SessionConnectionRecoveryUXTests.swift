@@ -821,6 +821,234 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             latestTailcatFailure: nil
         )
         XCTAssertTrue(identityMismatch.isPolicy)
+
+        // 协议不兼容（ProtocolCompatibilityError 与 HTTP 426）是确定性版本不匹配，绝不自动重试。
+        let incompatibleMessages: [String] = [
+            ProtocolCompatibilityError.serverTooOld(serverRevision: 1, minimumServerRevision: 2).localizedDescription,
+            ProtocolCompatibilityError.clientTooOld(clientRevision: 2, minimumClientRevision: 3, serverRevision: 3).localizedDescription,
+            ProtocolCompatibilityError.invalidServerMetadata(protocolRevision: 0, minimumClientRevision: 2).localizedDescription,
+            AgentAPIError.server(
+                status: 426,
+                message: L10n.format("ui.agentd_websocket_protocol_incompatible_values", "3", "3", 2)
+            ).localizedDescription,
+            "HTTP 426 Upgrade Required",
+        ]
+        for message in incompatibleMessages {
+            let classified = SessionConnectionAutoRecoveryInput.classifyNonRecoverableFailure(
+                connectionStatus: .failed(message),
+                lastError: nil,
+                appTermination: nil,
+                sessionTermination: nil,
+                requiresRePairing: false,
+                sessionErrorCategory: nil,
+                latestTailcatFailure: nil
+            )
+            XCTAssertTrue(classified.isPolicy, "协议不兼容必须阻断自动恢复：\(message)")
+            XCTAssertNil(
+                SessionListFailureDiagnosisResolver.resolve(
+                    rawMessage: message,
+                    route: .managedTailcat,
+                    activeTermination: nil,
+                    requiresRePairing: false,
+                    tailcatExperimentEnabled: true,
+                    hasActiveMimiEntitlement: true,
+                    latestTailcatFailure: nil,
+                    networkEnvironment: nil
+                ),
+                "协议不兼容不应套用三段网络诊断：\(message)"
+            )
+            let banner = SessionListReconnectBannerState.resolve(
+                presentationState: .content,
+                hasNoConfiguredHost: false,
+                isEstablishingConnection: false,
+                connectionStatus: .failed(message),
+                isMissingTailcatEndpoint: false,
+                isNetworkUnavailable: false,
+                appTermination: nil,
+                sessionTermination: nil,
+                requiresRePairing: false,
+                sessionErrorCategory: nil,
+                latestTailcatFailure: nil,
+                networkEnvironment: nil
+            )
+            XCTAssertEqual(banner?.kind, .policyRejected)
+            XCTAssertEqual(banner?.allowsRetry, false)
+        }
+    }
+
+    func testLifecycleModifierSchedulesAutoRecoveryOnceForegroundCredentialsAndBackgroundStateSettle() async throws {
+        let suiteName = "AutoRecoveryLifecycleUnlock.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-unlock",
+            displayName: "Unlock Mac",
+            endpoint: "http://100.64.0.12:8787",
+            lastSuccessfulAt: nil,
+            connectionRoute: .lan
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("unlock-token", profileID: profile.id)
+
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in }
+        )
+        appStore.connectionStatus = .failed("request timed out")
+        appStore.suspendCredentialsForBackground()
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+        XCTAssertFalse(appStore.isConfigured)
+
+        let controller = TailcatExperimentController(
+            appStore: appStore,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: TailcatExperimentRuntimeStub(startResults: []),
+            bridge: TailcatExperimentBridgeAdapter(
+                isAvailable: true,
+                generatePrivateKey: { "k" },
+                publicKey: { _ in "p" }
+            )
+        )
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            tailcatExperimentController: controller,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+        sessionStore.isAppInBackground = true
+
+        let sleepGate = CancellableSleepGate()
+        let coordinator = SessionConnectionAutoRecovery(
+            backoffDelays: [.seconds(5)],
+            sleep: { _ in try await sleepGate.sleep() }
+        )
+
+        let host = UIHostingController(
+            rootView: Color.clear
+                .modifier(SessionConnectionAutoRecoveryLifecycle(coordinator: coordinator))
+                .environmentObject(appStore)
+                .environmentObject(sessionStore)
+                .environmentObject(controller)
+                .environment(\.scenePhase, .active)
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 320))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            coordinator.cancelScheduledTask()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // 刚回到 .active 时凭据仍挂起且 sessionStore 仍在后台态，此时不能调度。
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(coordinator.isScheduled)
+
+        // 模拟 RootView 完成凭据恢复并解除后台态，但连接仍处于 .failed；
+        // Lifecycle 的 input 观察必须立即捕获这批状态切换并调度自动恢复。
+        try await appStore.restoreCredentialsForForeground(
+            expectedLifecycleGeneration: appStore.credentialLifecycleGeneration
+        )
+        sessionStore.isAppInBackground = false
+
+        await waitUntilCondition {
+            coordinator.isScheduled
+        }
+        XCTAssertTrue(coordinator.isScheduled, "凭据解锁并退出后台态后必须自动开始调度恢复")
+    }
+
+    func testSuccessfulManualAndSilentRecoveryClearsStaleSessionStoreErrorMessage() async throws {
+        // 1) 手动重试：selectedProjectID == nil 且 loadedWorkspaceCatalogScope 已匹配（全部会话 / 宽屏空选择路径）
+        do {
+            let suiteName = "StaleErrorManual.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let appStore = AppStore(
+                defaults: defaults,
+                tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false,
+                routeProbe: { _, _, _ in }
+            )
+            appStore.endpoint = "http://100.64.0.10:8787"
+            appStore.token = "valid-token"
+            appStore.connectionStatus = .failed("request timed out")
+
+            let sessionStore = SessionStore(
+                appStore: appStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+                clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+            )
+            sessionStore.loadedWorkspaceCatalogScope = appStore.activeHostScope
+            sessionStore.selectedProjectID = nil
+            sessionStore.setErrorMessage("请求超时。")
+            XCTAssertNotNil(sessionStore.errorMessage)
+
+            let coordinator = SessionConnectionAutoRecovery()
+            let recovered = await coordinator.performManualRetry(
+                appStore: appStore,
+                sessionStore: sessionStore,
+                tailcatController: nil
+            )
+
+            XCTAssertTrue(recovered)
+            XCTAssertTrue(appStore.connectionStatus.isConnected)
+            XCTAssertNil(sessionStore.errorMessage, "手动恢复成功后不得残留恢复前的陈旧 errorMessage")
+        }
+
+        // 2) 静默自动恢复：有可见会话 + needsWorkspaceCatalog == true（走 refreshWorkspaceCatalog 分支）
+        do {
+            let suiteName = "StaleErrorSilent.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let project = AgentProject(id: "proj-stale", name: "demo", path: "/Users/demo/demo")
+            let cached = makeSession(id: "sess-stale", project: project)
+            let appStore = AppStore(
+                defaults: defaults,
+                tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false,
+                routeProbe: { _, _, _ in }
+            )
+            appStore.endpoint = "http://100.64.0.10:8787"
+            appStore.token = "valid-token"
+            appStore.connectionStatus = .failed("request timed out")
+
+            let sessionStore = SessionStore(
+                appStore: appStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                recentWorkspaceStore: makeRecentWorkspaceStore(workspaces: [AgentWorkspace(project: project)], endpoint: appStore.endpoint),
+                clientFactory: { MockSessionStoreClient(projects: [project], sessions: [cached]) }
+            )
+            sessionStore.sessions = [cached]
+            sessionStore.selectedProjectID = nil
+            sessionStore.loadedWorkspaceCatalogScope = nil
+            sessionStore.setErrorMessage("请求超时。")
+            XCTAssertNotNil(sessionStore.errorMessage)
+
+            let recovered = await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                mode: .automatic,
+                appStore: appStore,
+                sessionStore: sessionStore,
+                tailcatController: nil
+            )
+
+            XCTAssertTrue(recovered)
+            XCTAssertTrue(appStore.connectionStatus.isConnected)
+            XCTAssertNil(sessionStore.errorMessage, "静默自动恢复成功后不得残留恢复前的陈旧 errorMessage")
+        }
     }
 
     func testSilentAutomaticRecoveryDoesNotTriggerFullPageWarmUpOrLoadingWhenSessionsVisible() async throws {
