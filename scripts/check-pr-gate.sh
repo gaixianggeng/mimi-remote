@@ -92,6 +92,8 @@ assert_scope go_testdata_only true false false false false internal/appserver/te
 snapshot_readme=internal/httpapi/testdata/codex-protocol/README.md
 assert_scope codex_snapshot_docs false false false false true "$snapshot_readme"
 assert_scope agent_rules_docs false false false false true AGENTS.md scripts/check-agent-rules.sh scripts/test-check-agent-rules.sh
+assert_scope agent_skills_docs false false false false true .agents/skills/verify/SKILL.md .agents/skills/verify/references/go-agentd.md
+assert_scope agent_skills_non_md false false false false false .agents/skills/verify/scripts/helper.sh
 assert_scope codex_snapshot_docs_with_go true false false false true \
   "$snapshot_readme" internal/doctor/file_access_test.go
 assert_scope windows_go_only true false false false false internal/config/path_case_windows.go
