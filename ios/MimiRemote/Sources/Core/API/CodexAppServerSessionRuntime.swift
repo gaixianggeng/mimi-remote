@@ -234,6 +234,8 @@ actor CodexAppServerSessionRuntime {
     var threadReauthorizationTasks: [String: Task<Set<SessionID>, Never>] = [:]
     /// bundle 注入的「会话归哪个 Runtime」查询；为空或查不到时按原逻辑重新授权（#784）。
     var threadRuntimeOwnerLookup: (@Sendable (SessionID) -> String?)?
+    /// bundle 注入的「会话已知工作目录」查询；跨回后台 bundle 重建后避免重授权退化为全局扫描（#1687）。
+    var threadCWDLookup: (@Sendable (SessionID) -> String?)?
     // app-server 只向「在当前 gateway 连接上 resume/start 过」的 thread 推送 turn 事件；记录本连接已
     // 经绑定的 thread，断线重连后这个集合随新连接清空，确保再次发送时会先补一次 thread/resume。
     var threadsResumedOnConnection: Set<SessionID> = []
@@ -379,7 +381,9 @@ actor CodexAppServerSessionRuntime {
             CodexAppServerProtocolDiagnostics.recordDeprecation($0)
         },
         initialConfig: CodexAppServerConfigResponse? = nil,
-        configProvider: (() async throws -> CodexAppServerConfigResponse)? = nil
+        configProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
+        threadRuntimeOwnerLookup: (@Sendable (SessionID) -> String?)? = nil,
+        threadCWDLookup: (@Sendable (SessionID) -> String?)? = nil
     ) {
         let normalizedEndpoint = AgentAPIClient.normalizedEndpoint(endpoint)
         self.endpoint = normalizedEndpoint
@@ -399,6 +403,8 @@ actor CodexAppServerSessionRuntime {
         self.configProvider = configProvider ?? {
             try await AgentAPIClient(endpoint: normalizedEndpoint, token: token).appServerConfig()
         }
+        self.threadRuntimeOwnerLookup = threadRuntimeOwnerLookup
+        self.threadCWDLookup = threadCWDLookup
     }
 
     deinit {
