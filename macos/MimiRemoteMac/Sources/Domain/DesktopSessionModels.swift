@@ -180,9 +180,10 @@ enum DesktopSessionParser {
 
     static func session(from thread: [String: Any], runtime: SessionRuntime) -> DesktopSession? {
         guard let id = nonEmpty(thread["id"] as? String), !isSubagent(thread) else { return nil }
-        let missingDirectory = runtime == .agy && thread["cwdMissing"] as? Bool == true
-        let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let annotation = thread["mimiRemote"] as? [String: Any]
+        let missingDirectory = runtime == .agy
+            && (thread["cwdMissing"] as? Bool == true || annotation?["cwdMissing"] as? Bool == true)
+        let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let projectName = nonEmpty(annotation?["projectName"] as? String)
             ?? (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
         return DesktopSession(

@@ -618,8 +618,9 @@ struct SessionsWindowView: View {
             Task { await openInCodexDesktop(session) }
         case .terminal(let app):
             let command = host.agent.terminalHandoffCommand
+            let endpoint = SessionsStore.endpoint(for: host)
             Task {
-                await store.continueInTerminal(session, command: command) {
+                await store.continueInTerminal(session, endpoint: endpoint, command: command) {
                     try await TerminalLauncher.launch($0, in: app, title: session.title)
                 }
             }

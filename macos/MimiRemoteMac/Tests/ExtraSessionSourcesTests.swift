@@ -267,6 +267,102 @@ final class ExtraSessionSourcesTests: XCTestCase {
             .terminal(.herdr)
         )
     }
+
+    func testReadLiveSessionAuthorizesViaListThenCallsThreadReadWithoutTurns() async throws {
+        var calls: [(String, [String: Any])] = []
+        let live = try await LocalGatewayClient.readLiveSession(
+            runtime: .agy,
+            threadID: "t-live",
+            cwd: "/Demo/Atlas"
+        ) { method, params in
+            calls.append((method, params))
+            if method == "thread/list" {
+                XCTAssertEqual(params["cwd"] as? String, "/Demo/Atlas")
+                return [
+                    "data": [["id": "t-live", "cwd": "/Demo/Atlas", "source": "cli"]],
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                ]
+            }
+            XCTAssertEqual(method, "thread/read")
+            XCTAssertEqual(params["threadId"] as? String, "t-live")
+            XCTAssertEqual(params["includeTurns"] as? Bool, false)
+            return [
+                "thread": [
+                    "id": "t-live",
+                    "name": "最新标题",
+                    "cwd": "/Demo/Atlas",
+                    "source": "cli",
+                    "status": ["type": "active", "activeFlags": []],
+                    "claudeOwner": ["entrypoint": "desktop"],
+                ]
+            ]
+        }
+        XCTAssertEqual(calls.map(\.0), ["thread/list", "thread/read"])
+        XCTAssertEqual(live.threadID, "t-live")
+        XCTAssertEqual(live.source, .cli)
+        XCTAssertEqual(live.activity, .running)
+        XCTAssertEqual(live.holder, .agyDesktop)
+    }
+
+    func testReadLiveSessionFallsBackToGlobalListWhenScopedCWDIsRejectedAndRejectsMissingOrTimeout() async throws {
+        var listCWDs: [String?] = []
+        let liveMissing = try await LocalGatewayClient.readLiveSession(
+            runtime: .agy,
+            threadID: "t-deleted-dir",
+            cwd: "/Demo/Deleted"
+        ) { method, params in
+            if method == "thread/list" {
+                let cwd = params["cwd"] as? String
+                listCWDs.append(cwd)
+                if cwd != nil {
+                    throw LocalGatewayError.requestRejected(code: -32080, reason: nil, message: "cwd 不在授权工作区内")
+                }
+                return [
+                    "data": [["id": "t-deleted-dir", "cwd": "/Demo/Deleted", "cwdMissing": true, "source": "cli"]],
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                ]
+            }
+            return [
+                "thread": [
+                    "id": "t-deleted-dir",
+                    "cwd": "/Demo/Deleted",
+                    "source": "cli",
+                    "mimiRemote": ["cwdMissing": true],
+                ]
+            ]
+        }
+        XCTAssertEqual(listCWDs, ["/Demo/Deleted", nil])
+        XCTAssertTrue(liveMissing.cwdMissing)
+        XCTAssertEqual(liveMissing.cwd, "")
+
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-timeout", cwd: "/Demo/Atlas") { method, _ in
+                if method == "thread/list" {
+                    return [
+                        "data": [["id": "t-timeout", "cwd": "/Demo/Atlas", "source": "cli"]],
+                        "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                    ]
+                }
+                throw LocalGatewayError.timedOut
+            }
+            XCTFail("thread/read 超时必须抛出错误")
+        } catch let error as LocalGatewayError {
+            XCTAssertEqual(error, .timedOut)
+        }
+
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-gone", cwd: "/Demo/Atlas") { method, _ in
+                XCTAssertEqual(method, "thread/list", "未授权时不得调用 thread/read")
+                return [
+                    "data": [],
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                ]
+            }
+            XCTFail("找不到会话时必须失败")
+        } catch let error as LocalGatewayError {
+            guard case .runtimeUnavailable = error else { return XCTFail("预期 runtimeUnavailable，实际 \(error)") }
+        }
+    }
 }
 
 /// 只在测试的临时 URLSession 拦截请求，不接触本机正在运行的后台服务。
