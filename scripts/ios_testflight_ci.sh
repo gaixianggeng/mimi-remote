@@ -83,7 +83,171 @@ run_asc_build_number_shadow() {
   echo "ios-testflight-ci: warning: asc shadow mismatch during $phase: ruby=$expected_build asc=$shadow_suggested; keep Ruby preflight result" >&2
 }
 
-for command in git ruby bash go xcodebuild xcrun plutil find file sw_vers awk sort codesign; do
+toolchain_swift_lib_root() {
+  local swiftc_path
+  swiftc_path="$(xcrun --find swiftc)"
+  [[ -n "$swiftc_path" && -x "$swiftc_path" ]] \
+    || fail "unable to resolve active Xcode toolchain swiftc"
+  printf '%s/lib\n' "$(dirname "$(dirname "$swiftc_path")")"
+}
+
+macho_arch_uuids() {
+  xcrun dwarfdump --uuid "$1" \
+    | awk '$1 == "UUID:" && $2 ~ /^[0-9A-Fa-f-]+$/ && $3 ~ /^\([A-Za-z0-9_]+\)$/ {
+        arch = $3
+        gsub(/^\(|\)$/, "", arch)
+        print arch " " toupper($2)
+      }' \
+    | sort -u
+}
+
+macho_arch_build_fingerprint() {
+  local binary="$1"
+  local arch="$2"
+  xcrun vtool -arch "$arch" -show-build "$binary" \
+    | awk '
+        $1 == "cmd" { cmd = $2; platform = "" }
+        $1 == "platform" { platform = $2 }
+        $1 == "sdk" { print (cmd ? cmd : "UNKNOWN") " " (platform ? platform : "NONE") " " $2 }
+      ' \
+    | sort -u
+}
+
+# Xcode 随附的 Swift 向后兼容运行库（例如 Swift 6.2 的 libswiftCompatibilitySpan.dylib）
+# 由 Apple 预编译打包在工具链内，其 LC_BUILD_VERSION SDK 可能滞后于同版 Xcode 的最新
+# iOS SDK（如 Xcode 27.3 / SDK 27.3 内置的该库为 sdk 27.0）。
+# 这里不放宽普通框架或业务二进制校验，仅在同时满足以下条件时放行：
+# 1. 归档内文件不是符号链接，且路径严格位于主 App 或其 PlugIns 扩展的 Frameworks/libswift*.dylib；
+# 2. 能在当前已校验 Xcode 工具链的 usr/lib/swift{,-*}/iphoneos/ 找到同名原文件；
+# 3. 归档内每个架构切片都具备 LC_UUID，且每个切片的 (arch, LC_UUID) 与
+#    (cmd, platform, sdk) 都与该工具链原文件精确一致（仅允许 iOS 平台切片）。
+verify_xcode_swift_runtime_dylib() {
+  local candidate="$1"
+  local relative_binary="$2"
+  local toolchain_lib_root="$3"
+  local dylib_name
+  local candidate_archs
+  local candidate_uuids
+  local uuid_archs
+  local toolchain_dir
+  local toolchain_dylib
+  local toolchain_uuids
+  local arch
+  local uuid
+  local candidate_fp
+  local toolchain_fp
+  local fp_line
+  local slice_count
+  local matched
+
+  [[ ! -L "$candidate" ]] || return 1
+  if [[ ! "$relative_binary" =~ ^Products/Applications/MimiRemote\.app/(PlugIns/[^/]+\.appex/)?Frameworks/libswift[A-Za-z0-9_]+\.dylib$ ]]; then
+    return 1
+  fi
+  dylib_name="$(basename "$relative_binary")"
+
+  candidate_archs="$(xcrun lipo -archs "$candidate" | tr ' ' '\n' | awk 'NF' | sort -u)"
+  [[ -n "$candidate_archs" ]] || return 1
+  candidate_uuids="$(macho_arch_uuids "$candidate")"
+  [[ -n "$candidate_uuids" ]] || return 1
+  uuid_archs="$(printf '%s\n' "$candidate_uuids" | awk '{ print $1 }' | sort)"
+  [[ "$candidate_archs" == "$uuid_archs" ]] || return 1
+
+  for toolchain_dir in "$toolchain_lib_root"/swift/iphoneos "$toolchain_lib_root"/swift-*/iphoneos; do
+    [[ -d "$toolchain_dir" ]] || continue
+    toolchain_dylib="$toolchain_dir/$dylib_name"
+    [[ -f "$toolchain_dylib" ]] || continue
+
+    toolchain_uuids="$(macho_arch_uuids "$toolchain_dylib")"
+    [[ -n "$toolchain_uuids" ]] || continue
+
+    slice_count=0
+    matched=1
+    while IFS=' ' read -r arch uuid; do
+      [[ -n "$arch" && -n "$uuid" ]] || continue
+      slice_count=$((slice_count + 1))
+      if ! printf '%s\n' "$toolchain_uuids" | grep -Fqx -- "$arch $uuid"; then
+        matched=0
+        break
+      fi
+      candidate_fp="$(macho_arch_build_fingerprint "$candidate" "$arch")"
+      toolchain_fp="$(macho_arch_build_fingerprint "$toolchain_dylib" "$arch")"
+      if [[ -z "$candidate_fp" || "$candidate_fp" != "$toolchain_fp" ]]; then
+        matched=0
+        break
+      fi
+      while IFS= read -r fp_line; do
+        case "$fp_line" in
+          "LC_BUILD_VERSION IOS "*|"LC_VERSION_MIN_IPHONEOS NONE "*) ;;
+          *)
+            matched=0
+            break
+            ;;
+        esac
+      done <<< "$candidate_fp"
+      [[ "$matched" == "1" ]] || break
+    done <<< "$candidate_uuids"
+
+    if [[ "$matched" == "1" ]] && (( slice_count > 0 )); then
+      printf '%s\n' "${toolchain_dylib#"$toolchain_lib_root/"}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+audit_archive_macho_binaries() {
+  local archive="$1"
+  local sdk_version="$2"
+  local toolchain_lib_root="${3:-}"
+  local macho_count=0
+  local candidate
+  local file_type
+  local relative_binary
+  local macho_sdks
+  local macho_sdk
+  local mismatched_sdk
+  local matched_toolchain_rel
+
+  while IFS= read -r -d '' candidate; do
+    file_type="$(file -b "$candidate")"
+    [[ "$file_type" == *"Mach-O"* ]] || continue
+    macho_count=$((macho_count + 1))
+    relative_binary="${candidate#"$archive/"}"
+    macho_sdks="$(
+      xcrun vtool -show-build "$candidate" \
+        | awk '$1 == "sdk" { print $2 }' \
+        | sort -u
+    )"
+    [[ -n "$macho_sdks" ]] || fail "$relative_binary has no LC_BUILD_VERSION SDK"
+    mismatched_sdk=""
+    while IFS= read -r macho_sdk; do
+      if [[ "$macho_sdk" != "$sdk_version" ]]; then
+        mismatched_sdk="$macho_sdk"
+        break
+      fi
+    done <<< "$macho_sdks"
+    if [[ -n "$mismatched_sdk" ]]; then
+      if [[ -z "$toolchain_lib_root" ]]; then
+        toolchain_lib_root="$(toolchain_swift_lib_root)"
+      fi
+      if matched_toolchain_rel="$(verify_xcode_swift_runtime_dylib "$candidate" "$relative_binary" "$toolchain_lib_root")"; then
+        echo "ios-testflight-ci: audited Mach-O $relative_binary sdk=$macho_sdks (verified Xcode Swift runtime: $matched_toolchain_rel)"
+        continue
+      fi
+      fail "$relative_binary SDK mismatch: expected=$sdk_version actual=$mismatched_sdk"
+    fi
+    echo "ios-testflight-ci: audited Mach-O $relative_binary sdk=$macho_sdks"
+  done < <(find "$archive/Products/Applications" -type f -perm -111 -print0)
+  (( macho_count > 0 )) || fail "no Mach-O binaries found in archive"
+}
+
+if [[ "${IOS_TESTFLIGHT_CI_LIB_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+for command in git ruby bash go xcodebuild xcrun plutil find file sw_vers awk sort grep tr codesign; do
   command -v "$command" >/dev/null 2>&1 || fail "missing command: $command"
 done
 for key in RUNNER_TEMP DEVELOPMENT_TEAM APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID APP_STORE_CONNECT_API_KEY_PATH IOS_SIGNING_KEYCHAIN_PATH IOS_CODE_SIGN_IDENTITY IOS_PROVISIONING_PROFILE_SPECIFIER IOS_WIDGET_PROVISIONING_PROFILE_SPECIFIER IOS_NOTIFICATION_PROVISIONING_PROFILE_SPECIFIER; do
@@ -277,25 +441,7 @@ while IFS= read -r -d '' plist; do
 done < <(find "$archive/Products/Applications" -name Info.plist -type f -print0)
 (( bundle_count > 0 )) || fail "no bundle toolchain metadata found in archive"
 
-macho_count=0
-while IFS= read -r -d '' candidate; do
-  file_type="$(file -b "$candidate")"
-  [[ "$file_type" == *"Mach-O"* ]] || continue
-  macho_count=$((macho_count + 1))
-  relative_binary="${candidate#"$archive/"}"
-  macho_sdks="$(
-    xcrun vtool -show-build "$candidate" \
-      | awk '$1 == "sdk" { print $2 }' \
-      | sort -u
-  )"
-  [[ -n "$macho_sdks" ]] || fail "$relative_binary has no LC_BUILD_VERSION SDK"
-  while IFS= read -r macho_sdk; do
-    [[ "$macho_sdk" == "$sdk_version" ]] \
-      || fail "$relative_binary SDK mismatch: expected=$sdk_version actual=$macho_sdk"
-  done <<< "$macho_sdks"
-  echo "ios-testflight-ci: audited Mach-O $relative_binary sdk=$macho_sdks"
-done < <(find "$archive/Products/Applications" -type f -perm -111 -print0)
-(( macho_count > 0 )) || fail "no Mach-O binaries found in archive"
+audit_archive_macho_binaries "$archive" "$sdk_version"
 
 xcodebuild -exportArchive \
   -archivePath "$archive" \
