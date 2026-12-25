@@ -141,7 +141,10 @@ func TestHandoffCommandRejectsUnsafeInput(t *testing.T) {
 		{"--runtime", "codex", "--thread", "0190aaaa-bbbb", "--cwd", file},
 		{"--runtime", "codex", "--thread", "0190aaaa-bbbb", "--cwd", filepath.Join(dir, "missing")},
 		{"--runtime", "agy", "--thread", "abc; rm -rf ~", "--cwd", dir},
+		{"--runtime", "agy", "--thread", "", "--cwd", dir},
+		{"--runtime", "agy", "--thread", "short", "--cwd", dir},
 		{"--runtime", "agy", "--thread", "0190aaaa-bbbb", "--cwd", "relative/path"},
+		{"--runtime", "agy", "--thread", "0190aaaa-bbbb", "--cwd", file},
 		{"--runtime", "agy", "--thread", "0190aaaa-bbbb", "--cwd", filepath.Join(dir, "missing")},
 		{"--runtime", "deepseek", "--thread", "0190aaaa-bbbb", "--cwd", dir},
 	}
@@ -247,5 +250,43 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 	}
 	if _, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir); err == nil || !strings.Contains(err.Error(), minimumAgyHandoffVersion) {
 		t.Fatalf("expected incompatible version error mentioning %s, got %v", minimumAgyHandoffVersion, err)
+	}
+}
+
+func TestHandoffCommandAgyReportsMissingOrUnknownVersionCliAndExpandsHome(t *testing.T) {
+	cfg := config.Config{}
+	cfg.Agy.Env = map[string]string{"HOME": "~/agy-home"}
+	stubHandoffResolvers(t, cfg)
+	dir := t.TempDir()
+	threadID := "11111111-2222-4333-8444-555555555555"
+
+	handoffResolveRuntime = func(_ context.Context, _ setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		return setup.RuntimeCandidate{}, errors.New("agy not found")
+	}
+	if _, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir); err == nil || !strings.Contains(err.Error(), "找不到可用的 Antigravity CLI") {
+		t.Fatalf("expected missing CLI error, got %v", err)
+	}
+
+	// 不兼容且解析结果没有版本号时，仍要提示最低需要 1.5.16。
+	handoffResolveRuntime = func(_ context.Context, _ setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		return setup.RuntimeCandidate{Path: "/custom/agy"}, setup.ErrRuntimeIncompatible
+	}
+	if _, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir); err == nil || !strings.Contains(err.Error(), "版本过旧") || !strings.Contains(err.Error(), minimumAgyHandoffVersion) {
+		t.Fatalf("expected generic old-version error mentioning %s, got %v", minimumAgyHandoffVersion, err)
+	}
+
+	handoffResolveRuntime = func(_ context.Context, _ setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		return setup.RuntimeCandidate{Path: "/custom/agy", Version: "1.6.4"}, nil
+	}
+	command, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	if len(command.Env) != 1 || command.Env["HOME"] != filepath.Join(home, "agy-home") {
+		t.Fatalf("env = %v, want expanded HOME only", command.Env)
 	}
 }

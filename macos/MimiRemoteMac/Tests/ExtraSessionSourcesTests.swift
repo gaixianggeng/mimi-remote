@@ -371,9 +371,15 @@ final class ExtraSessionSourcesTests: XCTestCase {
             (["type": "notLoaded"], .idle),
             (["type": "idle"], .idle),
             (["type": "systemError"], .failed),
+            (["type": "active"], .running),
             (["type": "active", "activeFlags": [String]()], .running),
             (["type": "active", "activeFlags": ["waitingOnApproval"]], .waitingForApproval),
+            (["type": "active", "activeFlags": ["waitingOnUserInput"]], .waitingForInput),
+            (["type": "active", "activeFlags": ["waitingOnUserInput", "waitingOnApproval"]], .waitingForApproval),
             ("notLoaded", .idle),
+            ("idle", .idle),
+            ("systemError", .failed),
+            ("active", .running),
         ]
         for (rawStatus, expectedActivity) in validCases {
             let live = try await LocalGatewayClient.readLiveSession(
@@ -409,6 +415,8 @@ final class ExtraSessionSourcesTests: XCTestCase {
             ["type": "unknownType"],
             "busy",
             ["type": "active", "activeFlags": "not-an-array"],
+            ["type": "active", "activeFlags": [123]],
+            ["type": "active", "activeFlags": NSNull()],
         ]
         for rawStatus in invalidStatuses {
             do {
@@ -438,6 +446,139 @@ final class ExtraSessionSourcesTests: XCTestCase {
                 XCTAssertEqual(error, .invalidResponse)
             }
         }
+    }
+
+    func testReadLiveSessionRetriesBusyPageAndPaginatesBeforeThreadRead() async throws {
+        var listCursors: [String?] = []
+        var readCount = 0
+        let live = try await LocalGatewayClient.readLiveSession(
+            runtime: .agy,
+            threadID: "t-later",
+            cwd: "/Demo/Atlas"
+        ) { method, params in
+            if method == "thread/list" {
+                listCursors.append(params["cursor"] as? String)
+                switch listCursors.count {
+                case 1:
+                    // 同一页仍在确认归属：网关随 same_page_retry 下发重取游标，下一次按该游标重取。
+                    return [
+                        "data": [["id": "t-other", "cwd": "/Demo/Atlas", "source": "cli"]],
+                        "nextCursor": "retry-1",
+                        "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "same_page_retry"],
+                    ]
+                case 2:
+                    return [
+                        "data": [["id": "t-other", "cwd": "/Demo/Atlas", "source": "cli"]],
+                        "nextCursor": "p2",
+                        "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                    ]
+                case 3:
+                    return [
+                        "data": [[
+                            "id": "t-later", "cwd": "/Demo/Atlas", "source": "cli",
+                            "status": ["type": "active", "activeFlags": ["waitingOnUserInput"]],
+                        ]],
+                        "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                    ]
+                default:
+                    XCTFail("不应继续请求 thread/list 第 \(listCursors.count) 页")
+                    return [:]
+                }
+            }
+            readCount += 1
+            XCTAssertEqual(method, "thread/read")
+            XCTAssertEqual(params["threadId"] as? String, "t-later")
+            XCTAssertEqual(params["includeTurns"] as? Bool, false)
+            return [
+                "thread": [
+                    "id": "t-later",
+                    "cwd": "/Demo/Atlas",
+                    "source": ["custom": "other"],
+                    "status": ["type": "active", "activeFlags": ["waitingOnUserInput"]],
+                ]
+            ]
+        }
+        XCTAssertEqual(listCursors, [nil, "retry-1", "p2"])
+        XCTAssertEqual(readCount, 1)
+        XCTAssertEqual(live.threadID, "t-later")
+        XCTAssertEqual(live.source, .other)
+        XCTAssertEqual(live.activity, .waitingForInput)
+    }
+
+    func testReadLiveSessionRejectsMalformedListAndThreadReadWithoutFallbackOnTimeout() async throws {
+        // 作用域列表的 data 不是数组：fail-closed，不把这个异常当作目录被拒绝回退全局列表。
+        var malformedCalls = 0
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-bad-list", cwd: "/Demo/Atlas") { _, _ in
+                malformedCalls += 1
+                return ["data": "not-an-array"]
+            }
+            XCTFail("畸形列表响应必须失败")
+        } catch let error as LocalGatewayError {
+            XCTAssertEqual(error, .invalidResponse)
+        }
+        XCTAssertEqual(malformedCalls, 1)
+
+        // 作用域列表超时不是策略拒绝，必须直接返回超时，不能改打全局列表。
+        var timeoutCalls = 0
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-timeout", cwd: "/Demo/Atlas") { _, _ in
+                timeoutCalls += 1
+                throw LocalGatewayError.timedOut
+            }
+            XCTFail("超时必须失败")
+        } catch let error as LocalGatewayError {
+            XCTAssertEqual(error, .timedOut)
+        }
+        XCTAssertEqual(timeoutCalls, 1)
+
+        // thread/read 返回的 thread 缺失、ID 不匹配或仍是畸形状态，都返回 invalidResponse。
+        let badThreads: [[String: Any]] = [
+            [:],
+            ["thread": ["id": "t-other-id", "cwd": "/Demo/Atlas", "source": "cli", "status": ["type": "idle"]]],
+            ["thread": ["id": "t-read", "cwd": "/Demo/Atlas", "source": "cli"]],
+        ]
+        for badThread in badThreads {
+            var methods: [String] = []
+            do {
+                _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-read", cwd: "/Demo/Atlas") { method, _ in
+                    methods.append(method)
+                    if method == "thread/list" {
+                        return [
+                            "data": [["id": "t-read", "cwd": "/Demo/Atlas", "source": "cli"]],
+                            "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                        ]
+                    }
+                    return badThread
+                }
+                XCTFail("异常 thread/read 响应 \(badThread) 必须失败")
+            } catch let error as LocalGatewayError {
+                XCTAssertEqual(error, .invalidResponse)
+            }
+            XCTAssertEqual(methods, ["thread/list", "thread/read"])
+        }
+
+        // 全局列表持续 same_page_retry 时只重取一次，找不到会话即停止且不调用 thread/read。
+        var fallbackCalls = 0
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "t-missing", cwd: "/Demo/Atlas") { method, params in
+                XCTAssertEqual(method, "thread/list")
+                fallbackCalls += 1
+                if params["cwd"] != nil {
+                    // 模拟目录刚被删除：作用域列表被策略拒绝，回退全局列表。
+                    throw LocalGatewayError.requestRejected(code: -32080, reason: "cwd_not_allowed", message: "cwd 不在授权工作区")
+                }
+                return [
+                    "data": [],
+                    "nextCursor": "g2",
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "same_page_retry"],
+                ]
+            }
+            XCTFail("持续确认归属且找不到会话时必须失败")
+        } catch let error as LocalGatewayError {
+            guard case .runtimeUnavailable = error else { return XCTFail("预期 runtimeUnavailable，实际 \(error)") }
+        }
+        XCTAssertEqual(fallbackCalls, 3, "作用域被拒一次 + 全局 same_page_retry 重取一次")
     }
 }
 
