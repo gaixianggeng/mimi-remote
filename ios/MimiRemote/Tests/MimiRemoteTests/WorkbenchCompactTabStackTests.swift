@@ -584,11 +584,15 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 34), 106)
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
-            -13
+            4
         )
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 20, isSearchFocused: false),
-            1
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 44, isSearchFocused: false),
+            0
         )
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 0, isSearchFocused: false),

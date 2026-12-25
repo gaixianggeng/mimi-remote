@@ -1016,6 +1016,33 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertFalse(increasedContrast.groupsLiquidGlass)
     }
 
+    func testComposerBackdropExtendsIntoBottomSafeAreaOnlyWithoutKeyboard() {
+        XCTAssertTrue(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: false
+            )
+        )
+        XCTAssertTrue(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: nil
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: true
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: false,
+                phoneKeyboardVisible: false
+            )
+        )
+    }
+
     func testTranslucentComposerBackdropRequiresSystemSoftScrollEdge() {
         // 半透明底衬只覆盖仍铺底板的路径。宽档玻璃卡不铺这块底板，见
         // testWideComposerGlassDoesNotSitOnSolidPlate。没有 soft edge 的 iOS 18–25 必须退回实色。

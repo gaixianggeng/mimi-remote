@@ -411,7 +411,7 @@ enum PhoneComposerPresentation {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
     }
 
-    /// 右滑返回时输入框和列表搜索框同时可见；只有收起键盘后才能借用底部安全区。
+    /// 右滑返回时输入框与列表搜索栏保持同一底边高度；键盘弹出时仅保留紧凑底距。
     static func dockBottomPadding(
         bottomSafeAreaInset: CGFloat,
         isKeyboardVisible: Bool

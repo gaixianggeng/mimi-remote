@@ -282,15 +282,170 @@ extension ConversationDataFlowTests {
 
     func testPhoneComposerAlignsWithSearchBarUntilKeyboardAppears() {
         XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), CompactBottomDockMetrics.controlSize)
-        for (inset, margin): (CGFloat, CGFloat) in [(0, 8), (20, 21), (34, 21), (65, 73)] {
+        for (inset, margin): (CGFloat, CGFloat) in [(0, 8), (20, 28), (34, 38), (44, 44), (65, 73)] {
             let padding = PhoneComposerPresentation.dockBottomPadding(
                 bottomSafeAreaInset: inset, isKeyboardVisible: false
             )
+            XCTAssertGreaterThanOrEqual(padding, 0)
             XCTAssertEqual(inset + padding, margin)
         }
         XCTAssertEqual(
             PhoneComposerPresentation.dockBottomPadding(bottomSafeAreaInset: 320, isKeyboardVisible: true),
             6
+        )
+    }
+
+    func testPhoneConversationComposerBottomMarginAndBackdropCoverSafeArea() async throws {
+        let suite = "PhoneComposerBottomMargin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("dark", forKey: "appearance.theme.mode")
+        let theme = ThemeStore(defaults: defaults)
+        let appStore = makeIsolatedAppStore()
+        let conversationStore = ConversationStore()
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore()
+        )
+        let project = AgentProject(id: "p-margin", name: "MarginProject", path: "/tmp/margin")
+        let session = AgentSession(
+            id: "s-margin",
+            projectID: project.id,
+            project: project.name,
+            dir: project.path,
+            title: "Margin Check",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-margin",
+            createdAt: Date(timeIntervalSince1970: 1_785_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_785_000_000),
+            canAcceptDirectInput: true
+        )
+        sessionStore.projects = [project]
+        sessionStore.sidebarProjects = [project]
+        sessionStore.sessions = [session]
+        sessionStore.selectedProjectID = project.id
+        sessionStore.selectedSessionID = session.id
+
+        for idx in 1...10 {
+            conversationStore.appendUser("用户消息 \(idx)：检查底部安全区留白与底衬遮盖效果。", sessionID: session.id)
+            conversationStore.applyAssistantDelta(
+                AgentDelta(
+                    text: "回复 \(idx)：这是一段较长的正文内容，用来确保列表充满屏幕并滚到输入栏后方，验证输入栏下方安全区不会透出未淡出的亮色文字。",
+                    role: .assistant,
+                    kind: .message
+                ),
+                metadata: AgentEventMetadata(
+                    seq: Int64(idx),
+                    sessionID: session.id,
+                    turnID: "turn-\(idx)",
+                    itemID: "reply-\(idx)",
+                    messageID: nil,
+                    clientMessageID: nil,
+                    revision: 1,
+                    createdAt: Date(timeIntervalSince1970: 1_785_000_000 + Double(idx * 60))
+                ),
+                fallbackSessionID: session.id
+            )
+        }
+
+        let root = ConversationView()
+            .environmentObject(sessionStore)
+            .environmentObject(conversationStore)
+            .environmentObject(theme)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .environment(\.phoneConversationDetailIsActive, true)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.colorScheme, .dark)
+            .defaultAppStorage(defaults)
+
+        let host = UIHostingController(rootView: root)
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.overrideUserInterfaceStyle = .dark
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findEditor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let found = findEditor(in: child) { return found }
+            }
+            return nil
+        }
+
+        let input = try XCTUnwrap(findEditor(in: host.view))
+        let inputFrameInWindow = input.convert(input.bounds, to: window)
+        // 单行输入胶囊垂直内边距 2pt：底边距屏底应落在 38pt（34pt 安全区 + 4pt 留白），而非旧的 21pt。
+        let composerBottomEdge = inputFrameInWindow.maxY + PhoneComposerPresentation.verticalInset
+        let distanceFromScreenBottom = window.bounds.maxY - composerBottomEdge
+        XCTAssertEqual(distanceFromScreenBottom, 38, accuracy: 2.5)
+
+        // 把列表略微向上滚一点，让正文滑入输入栏与底部安全区后方，验证底部安全区不透出正文像素。
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView, !(scroll is UITextView), scroll.contentSize.height > scroll.bounds.height {
+                return scroll
+            }
+            for child in view.subviews {
+                if let found = findScrollView(in: child) { return found }
+            }
+            return nil
+        }
+        if let scrollView = findScrollView(in: host.view) {
+            let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+            scrollView.contentOffset.y = max(0, maxOffsetY - 120)
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let scale = image.scale
+        let width = cgImage.width
+        let height = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // 采样底部安全区（距离底边 4pt..30pt）内所有像素：应均匀为深色画布色，不应出现高亮度正文文字。
+        let yStart = Int((window.bounds.maxY - 30) * scale)
+        let yEnd = Int((window.bounds.maxY - 4) * scale)
+        var maxLuminance = 0
+        for y in max(0, yStart)..<min(height, yEnd) {
+            for x in Int(24 * scale)..<Int((window.bounds.width - 24) * scale) {
+                let offset = (y * width + x) * 4
+                let lum = (Int(rgba[offset]) + Int(rgba[offset + 1]) + Int(rgba[offset + 2])) / 3
+                if lum > maxLuminance { maxLuminance = lum }
+            }
+        }
+        XCTAssertLessThan(
+            maxLuminance,
+            45,
+            "底部安全区不应在输入栏下方露出未淡出的亮色正文（实测最大亮度 \(maxLuminance)）"
         )
     }
 
