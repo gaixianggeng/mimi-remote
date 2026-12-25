@@ -143,7 +143,7 @@ run_ios_execution() {
   MIMI_DEVELOPMENT_CACHE_ROOT="$test_root/ios-execution-cache" \
   bash ./scripts/verify-change.sh --paths-file "$ios_execution_paths"
 }
-ios_execution_output="$(run_ios_execution)"
+ios_execution_output="$(run_ios_execution)" || fail "首次 iOS quick 执行失败：$ios_execution_output"
 assert_contains "$ios_execution_output" "iOS quick 只编译 App，不编译或运行 XCTest"
 assert_contains "$(<"$ios_execution_xcodebuild_log")" \
   "-destination platform=iOS Simulator,id=M5-27-UDID"
@@ -158,7 +158,7 @@ assert_not_contains "$ios_execution_output" "复用构建证据"
 # 证据依赖 plutil 解析 project.pbxproj；没有可用解析器的主机（例如 Linux 上的
 # Repository safety）必须 fail-closed：照常构建并说明原因，而不是复用或失败。
 ios_execution_builds="$(awk 'END { print NR }' "$ios_execution_xcodebuild_log")"
-ios_execution_output="$(run_ios_execution)"
+ios_execution_output="$(run_ios_execution)" || fail "第二次 iOS quick 执行失败：$ios_execution_output"
 ios_execution_summary="$(printf '%s\n' "$ios_execution_output" | sed -n 's/^结果汇总：//p')"
 if plutil -convert json -o - "$ROOT_DIR/ios/MimiRemote/MimiRemote.xcodeproj/project.pbxproj" \
   >/dev/null 2>&1; then
@@ -230,9 +230,19 @@ assert_contains "$rust_shared_output" "-p alleycat-claude-bridge"
 
 claude_sdk_output="$(assert_plan claude_sdk bridges/claude-sdk/src/main.ts)"
 assert_contains "$claude_sdk_output" "bash ./scripts/check-claude-sdk-adapter.sh"
+assert_not_contains "$claude_sdk_output" "check-agy-acp-adapter.sh"
 assert_contains "$claude_sdk_output" "PR Gate scope：go=false, ios=false, rust=true, macos=false, docs=false"
 assert_not_contains "$claude_sdk_output" "cargo test"
 assert_not_contains "$claude_sdk_output" "没有验证映射"
+
+agy_acp_output="$(assert_plan agy_acp bridges/agy-acp/src/main.ts)"
+assert_contains "$agy_acp_output" "bash ./scripts/check-agy-acp-adapter.sh"
+assert_not_contains "$agy_acp_output" "--adapter-only"
+assert_not_contains "$agy_acp_output" "check-claude-sdk-adapter.sh"
+
+shared_kit_output="$(assert_plan shared_kit bridges/appserver-kit/test/lines.test.ts)"
+assert_contains "$shared_kit_output" "bash ./scripts/check-claude-sdk-adapter.sh"
+assert_contains "$shared_kit_output" "bash ./scripts/check-agy-acp-adapter.sh --adapter-only"
 
 ios_full_output="$(assert_full_plan ios_full ios/MimiRemote/Sources/Features/Conversation/ConversationView.swift)"
 assert_contains "$ios_full_output" "test-conversation-regressions.sh"
@@ -309,10 +319,15 @@ assert_contains "$gui_handoff_control_output" "test-ios-device-gui-handoff-macos
 asc_control_output="$(assert_plan asc_control scripts/ios_asc_cli.sh)"
 assert_contains "$asc_control_output" "test-ios-asc-cli.sh"
 
+size_control_output="$(assert_plan size_control scripts/check-source-size.sh internal/auth/auth_test.go)"
+assert_contains "$size_control_output" "bash ./scripts/test-check-source-size.sh"
+assert_not_contains "$size_control_output" "bash ./scripts/check-source-size.sh"
+
 critical_control_output="$(assert_plan critical_control scripts/test-conversation-regressions.sh)"
 assert_contains "$critical_control_output" "check-critical-regressions.sh"
 assert_contains "$critical_control_output" "python3 ./scripts/test-conversation-results.py"
-assert_contains "$critical_control_output" "check-ios-test-selectors.sh"
+assert_contains "$critical_control_output" "test-ios-test-inventory.sh"
+assert_not_contains "$critical_control_output" "check-ios-test-selectors.sh"
 assert_not_contains "$critical_control_output" "ios-dev.sh build-for-testing"
 
 result_policy_output="$(assert_plan result_policy scripts/test-conversation-results.py)"
@@ -339,8 +354,15 @@ assert_contains "$contract_output" "自动高风险信号：检测到 Go/iOS 共
 assert_not_contains "$contract_output" "ios-dev.sh build-for-testing"
 assert_not_contains "$contract_output" "go test ./... -count=1"
 
+contract_http_output="$(assert_plan contract_http contracts/mimi-protocol/contract.json internal/httpapi/protocol_contract_test.go)"
+assert_contains "$contract_http_output" "go test ./internal/httpapi -count=1"
 contract_full_output="$(assert_full_plan contract_full contracts/mimi-protocol/contract.json)"
 assert_contains "$contract_full_output" "go test ./... -count=1"
+for plan in "$contract_http_output" "$contract_full_output"; do
+  assert_contains "$plan" "go run ./internal/protocolcontract/cmd/generate --check"
+  assert_contains "$plan" "-count=1 -run=. -skip= -list="
+  assert_not_contains "$plan" "check-mimi-protocol-contract.sh"
+done
 
 release_output="$(assert_plan release_control .github/workflows/release.yml)"
 assert_contains "$release_output" "判定：CI/脚本/发布控制面"

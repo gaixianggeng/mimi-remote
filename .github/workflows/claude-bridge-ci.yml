@@ -80,10 +80,10 @@ jobs:
           restore-keys: |
             bun-sdk-adapters-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Typecheck and test SDK adapter
+      - name: Typecheck and test both adapters and the shared kit
         run: |
           bash ./scripts/check-claude-sdk-adapter.sh
-          bash ./scripts/check-agy-acp-adapter.sh
+          bash ./scripts/check-agy-acp-adapter.sh --adapter-only
 
       - name: Cross-compile packaged adapter targets
         # 与 Mac App、Windows 安装包里的目标一致（#660），先在这里确认都能编出来。

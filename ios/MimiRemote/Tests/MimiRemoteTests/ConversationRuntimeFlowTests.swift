@@ -197,10 +197,11 @@ extension ConversationDataFlowTests {
         await store.refreshAll(autoAttach: false)
         store.selectedSessionID = running.id
         await store.refreshCurrentContext()
-        try await Task.sleep(nanoseconds: 1_100_000_000)
+        let log = try await waitForLogFlush(in: logStore, sessionID: running.id)
 
         XCTAssertEqual(client.requestedSessionIDs, [running.id])
-        XCTAssertTrue(logStore.log(for: running.id).contains("从 Mac 回来的回复"))
+        XCTAssertEqual(logStore.lastSeq(for: running.id), 12)
+        XCTAssertTrue(log.contains("从 Mac 回来的回复"))
         XCTAssertTrue(conversationStore.messages(for: running.id).isEmpty)
     }
 
@@ -245,15 +246,28 @@ extension ConversationDataFlowTests {
             }
             """.utf8)
         )
-        sockets[0].emitEvent(.messageCompleted(
+        try XCTUnwrap(sockets.first).emitEvent(.messageCompleted(
             assistant,
             AgentEventMetadata(seq: 2, sessionID: running.id, turnID: nil, itemID: nil, messageID: "rollout:200", clientMessageID: nil, revision: 1, createdAt: nil)
         ))
-        try await Task.sleep(nanoseconds: 1_100_000_000)
+        let messages = try await waitForConversationMessages(in: conversationStore, sessionID: running.id) { messages in
+            messages.contains { $0.role == .assistant && $0.content == "结构化助手回复" }
+        }
+        XCTAssertEqual(messages.filter { $0.role == .assistant }.map(\.content), ["结构化助手回复"])
 
-        let messages = conversationStore.messages(for: running.id)
-        XCTAssertTrue(logStore.log(for: running.id).isEmpty)
-        XCTAssertTrue(messages.contains { $0.role == .assistant && $0.content == "结构化助手回复" })
+        // 用同一会话的标记等到日志缓冲真正提交，避免在错误写入还未显示时误判为空。
+        XCTAssertNil(logStore.lastSeq(for: running.id))
+        logStore.append("flush-marker", sessionID: running.id)
+        let log = try await waitForLogFlush(in: logStore, sessionID: running.id)
+        XCTAssertEqual(log, "flush-marker")
+    }
+
+    private func waitForLogFlush(in store: LogStore, sessionID: SessionID) async throws -> String {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.log(for: sessionID).isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return store.log(for: sessionID)
     }
 
     func testRefreshCurrentContextRequestsRunningDetailAfterLocalLogSeq() async throws {

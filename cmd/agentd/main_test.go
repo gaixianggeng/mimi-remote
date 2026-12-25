@@ -128,67 +128,41 @@ func TestLoadInstallationIDForServeIsStableAndFailsClosed(t *testing.T) {
 	}
 }
 
-func TestRestartNoPairDoesNotPrintLongLivedCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "restart", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("restart --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在重启 Mimi Remote 助手") {
-		t.Fatalf("安全重启仍应输出进度：%q", stdout)
-	}
-	for _, forbidden := range []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("restart --no-pair 泄漏长期凭据或二维码 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
-	}
-}
-
-func TestStartNoPairDoesNotPrintLongLivedCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "start", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("start --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在启动 Mimi Remote 后台服务") {
-		t.Fatalf("安全启动仍应输出进度：%q", stdout)
-	}
-	for _, forbidden := range []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("start --no-pair 泄漏长期凭据或二维码 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
-	}
-}
-
-func TestUpNoPairDoesNotPrintConnectionCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "up", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("up --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在准备 Mimi Remote 助手") || !strings.Contains(stdout, "常用命令") {
-		t.Fatalf("安全启动仍应输出进度和后续命令：%q", stdout)
-	}
-	for _, forbidden := range []string{
-		fixture.token,
-		"127.0.0.1:8787",
-		"Token：",
-		"访问码：",
-		"mimiremote://",
-		serveConnectionQRHeading,
+func TestNoPairDoesNotPrintConnectionCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		command   string
+		want      []string
+		forbidden []string
+	}{
+		{command: "restart", want: []string{"正在重启 Mimi Remote 助手"}},
+		{command: "start", want: []string{"正在启动 Mimi Remote 后台服务"}},
+		{
+			command:   "up",
+			want:      []string{"正在准备 Mimi Remote 助手", "常用命令"},
+			forbidden: []string{"127.0.0.1:8787", "mimiremote://"},
+		},
 	} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("up --no-pair 泄漏连接信息 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
+		t.Run(tc.command, func(t *testing.T) {
+			fixture := prepareMainLegacyConfigFixture(t)
+			prepareBrewSideEffectProbe(t)
+			stdout, stderr, err := captureMainCommandOutput(t, func() error {
+				return run([]string{"agentd", tc.command, "--wait", "0", "--no-pair"})
+			})
+			if err != nil {
+				t.Fatalf("%s --no-pair 失败：%v stderr=%s", tc.command, err, stderr)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("输出缺少 %q：%q", want, stdout)
+				}
+			}
+			credentials := []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading}
+			for _, forbidden := range append(credentials, tc.forbidden...) {
+				if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
+					t.Errorf("%s --no-pair 泄漏连接信息 %q", tc.command, forbidden)
+				}
+			}
+		})
 	}
 }
 
@@ -1106,17 +1080,21 @@ func TestAgentStatusTextSeparatesProcessAndCodexAndRedactsToken(t *testing.T) {
 	}
 }
 
-func TestStatusRuntimeEnrichmentRequiresJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--runtime"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("status --runtime 必须拒绝无 JSON 的调用：%v", err)
-	}
-}
-
-func TestStatusRuntimeRefreshRequiresRuntimeJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--json", "--runtime-refresh"})
-	if err == nil || !strings.Contains(err.Error(), "--runtime --json") {
-		t.Fatalf("status --runtime-refresh 必须要求 --runtime --json：%v", err)
+func TestStatusRejectsMissingRequiredFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--runtime"}, "--json"},
+		{[]string{"--json", "--runtime-refresh"}, "--runtime --json"},
+		{[]string{"--network-policy"}, "--json"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			err := runStatus(append([]string{"status"}, tc.args...))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("status %v 必须要求 %s：%v", tc.args, tc.want, err)
+			}
+		})
 	}
 }
 
@@ -1140,13 +1118,6 @@ func TestAttachRuntimeStatusPropagatesOnlyForcedRefreshFailure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(status["runtime_status"], payload) {
 		t.Fatalf("successful runtime status was not attached: %v", status)
-	}
-}
-
-func TestStatusNetworkPolicyInspectionRequiresJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--network-policy"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("status --network-policy 必须拒绝无 JSON 的调用：%v", err)
 	}
 }
 
