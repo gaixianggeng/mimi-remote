@@ -1203,14 +1203,99 @@ enum SnapshotTestEnvironment {
     }
 }
 
+extension Snapshotting where Format == UIImage {
+    /// 先按原精度比整图，再对同一次渲染的关键区域分别比图。不能让大片空白抵消小图标或文字的差异。
+    func checkingRegions(_ regions: [CGRect]) -> Self {
+        guard !regions.isEmpty else { return self }
+        let compare = diffing.diffV2
+        var strategy = self
+        strategy.diffing.diffV2 = { reference, actual in
+            if let failure = compare(reference, actual) { return failure }
+            for region in regions {
+                func crop(_ image: UIImage) -> UIImage? {
+                    guard CGRect(origin: .zero, size: image.size).contains(region),
+                          let part = image.cgImage?.cropping(to: region.applying(
+                            CGAffineTransform(scaleX: image.scale, y: image.scale)
+                          ).integral) else { return nil }
+                    return UIImage(cgImage: part, scale: image.scale, orientation: .up)
+                }
+                guard let expected = crop(reference), let observed = crop(actual) else {
+                    return ("无法从快照中截取关键区域 \(region)", [])
+                }
+                if let (message, attachments) = compare(expected, observed) {
+                    return ("快照关键区域 \(region) 不符：\(message)", attachments)
+                }
+            }
+            return nil
+        }
+        return strategy
+    }
+}
+
 @MainActor
-class SimplifiedChineseSnapshotTestCase: XCTestCase {
+class SimplifiedChineseSnapshotTestCase: XCTestCase, HostedAccessibilityQuerying {
     private var hadStoredAppLanguage = false
     private var previousAppLanguageRawValue: String?
     private var didOverrideAppLanguage = false
     private var previousTimeZone: (defaultZone: TimeZone, processOverride: String?)?
 
     private var snapshotHostWindow: UIWindow?
+
+    /// 只挂载一次。实际控件完整可见且连续两次布局位置相同后，用同一帧做几何断言和比图。
+    func renderVisibleSnapshot(
+        of view: some View, size: CGSize, scheme: ColorScheme, sizeClass: UserInterfaceSizeClass,
+        increasedContrast: Bool = false, visible: [String], ready: (UIView, [CGRect]) -> Bool,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> (image: UIImage, frames: [CGRect], navigationBottom: CGFloat?) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previous = scene.keyWindow
+        let host = UIHostingController(rootView: view.environment(\.accessibilityEnabled, true))
+        host.safeAreaRegions = []
+        host.traitOverrides.accessibilityContrast = increasedContrast ? .high : .normal
+        host.traitOverrides.horizontalSizeClass = sizeClass == .regular ? .regular : .compact
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        let bounds = CGRect(origin: .zero, size: size)
+        window.frame = bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        let targets = Set(visible)
+        let deadline = ContinuousClock.now + .seconds(4)
+        var lastFrames: [CGRect]?
+        var stableFrames: [CGRect]?
+        var frames: [CGRect] = []
+        while true {
+            window.frame = bounds
+            host.view.frame = bounds
+            window.layoutIfNeeded()
+            let elements = findAccessibilityElements(identifiers: targets, in: window)
+            frames = visible.map { id -> CGRect in
+                guard let element = elements[id] else { return .zero }
+                return window.convert(element.accessibilityFrame, from: window.screen.coordinateSpace)
+            }
+            let settled = frames.allSatisfy { !$0.isEmpty && bounds.contains($0) } && ready(host.view, frames)
+            if settled, frames == lastFrames {
+                stableFrames = frames
+                break
+            }
+            if ContinuousClock.now >= deadline { break }
+            lastFrames = settled ? frames : nil
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            XCTAssertTrue(host.view.drawHierarchy(in: bounds, afterScreenUpdates: true), file: file, line: line)
+        }
+        if stableFrames == nil { add(XCTAttachment(image: image)) }
+        let layout = try XCTUnwrap(stableFrames, "控件布局未就绪：\(Array(zip(visible, frames)))", file: file, line: line)
+        return (image, layout, InAppNoticePlacement.topNavigationBarsBottom(in: window))
+    }
 
     override func setUp() async throws {
         try await super.setUp()
@@ -1286,6 +1371,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     scheme: ColorScheme = .light,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
+    checking regions: [CGRect] = [],
     warmUpRenderer: Bool = false,
     file: StaticString = #filePath,
     testName: String = #function,
@@ -1320,33 +1406,35 @@ func assertStabilizedConversationSnapshot<Content: View>(
     host.view.frame = window.bounds
     host.view.setNeedsLayout()
     host.view.layoutIfNeeded()
-    let presentationDeadline = Date().addingTimeInterval(8)
-    while conversationTimelineIsStabilizing(in: host.view),
-          Date() < presentationDeadline {
+    // 等首屏遮罩消失，并让原生文字和滚动位置连续两个显示周期保持稳定。
+    let deadline = ContinuousClock.now + .seconds(8)
+    var previousBounds: CGRect?
+    repeat {
+        try await Task.sleep(for: .milliseconds(16))
         host.view.layoutIfNeeded()
-        try await Task.sleep(nanoseconds: 16_000_000)
-    }
-    XCTAssertFalse(
-        conversationTimelineIsStabilizing(in: host.view),
-        "会话快照必须等时间线完成首屏定位后再截图"
-    )
-
-    // 会话快照验证稳定后的内容与样式。先把真实 List 放进窗口并完成首屏定位，
-    // 避免离屏 SwiftUI 快照只截到稳定遮罩。
-    // 先让原生文字完成显示周期，再截取已定位的窗口，避免重挂视图触发屏外裁剪。
-    try await Task.sleep(nanoseconds: 100_000_000)
-    host.view.layoutIfNeeded()
+        let bounds = conversationTimelineScrollView(in: host.view)?.bounds ?? host.view.bounds
+        if conversationTimelineIsStabilizing(in: host.view) {
+            previousBounds = nil
+        } else if previousBounds == bounds {
+            break
+        } else {
+            previousBounds = bounds
+        }
+        guard ContinuousClock.now < deadline else {
+            return XCTFail("会话快照必须等时间线完成首屏定位后再截图", file: file, line: line)
+        }
+    } while true
     let renderer = UIGraphicsImageRenderer(size: size)
     func drawSnapshot() -> UIImage {
         renderer.image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true), file: file, line: line)
         }
     }
     if warmUpRenderer { _ = drawSnapshot() }
     let image = drawSnapshot()
     assertSnapshot(
         of: image,
-        as: .image(precision: precision),
+        as: .image(precision: precision).checkingRegions(regions),
         named: named,
         file: file,
         testName: testName,
@@ -1358,23 +1446,24 @@ func assertStabilizedConversationSnapshot<Content: View>(
 func waitForConversationTimelineAtBottom(
     in rootView: UIView,
     tolerance: CGFloat = 4,
-    timeout: TimeInterval = 5
+    timeout: TimeInterval = 5,
+    file: StaticString = #filePath, line: UInt = #line,
+    ready: (UIScrollView) -> Bool = { _ in true }
 ) async throws -> UIScrollView {
-    let deadline = Date().addingTimeInterval(timeout)
-    var latestScrollView: UIScrollView?
+    let deadline = ContinuousClock.now + .seconds(timeout)
+    var settled: UIScrollView?
 
     repeat {
         rootView.layoutIfNeeded()
-        if let scrollView = conversationTimelineScrollView(in: rootView) {
-            latestScrollView = scrollView
-            if distanceFromBottom(scrollView) <= tolerance,
-               isViewEffectivelyVisible(scrollView, within: rootView),
-               !conversationTimelineIsStabilizing(in: rootView) {
-                return scrollView
-            }
+        if let scrollView = conversationTimelineScrollView(in: rootView),
+           distanceFromBottom(scrollView) <= tolerance,
+           isViewEffectivelyVisible(scrollView, within: rootView),
+           !conversationTimelineIsStabilizing(in: rootView), ready(scrollView) {
+            settled = scrollView
+            break
         }
-        try await Task.sleep(nanoseconds: 50_000_000)
-    } while Date() < deadline
+        try await Task.sleep(for: .milliseconds(50))
+    } while ContinuousClock.now < deadline
 
-    return try XCTUnwrap(latestScrollView)
+    return try XCTUnwrap(settled, "未等到时间线更新、可见且距底部不超过 \(tolerance)pt", file: file, line: line)
 }

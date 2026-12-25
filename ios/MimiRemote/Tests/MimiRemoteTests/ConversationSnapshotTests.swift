@@ -7,7 +7,7 @@ import SnapshotTesting
 @MainActor
 final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     private let snapshotMessageDate = Date(timeIntervalSince1970: 1_782_879_660)
-    private static let snapshotDefaultModelOptions = [
+    private nonisolated static let snapshotDefaultModelOptions = [
         CodexAppServerModelOption(
             id: "gpt-6-astra", title: "GPT-6 Astra", isDefault: true,
             supportedReasoningEfforts: ["medium"], defaultReasoningEffort: "medium"
@@ -87,6 +87,40 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    /// 仅设置 selectedSessionID 不会建立会话索引，输入框、标题和时间线会各自回退到无会话状态。
+    private func selectedConversationStore(
+        appStore: AppStore, conversation: ConversationStore, id: String, title: String,
+        activeTurnID: String? = nil, goal: ThreadGoal? = nil
+    ) -> SessionStore {
+        let project = AgentProject(id: "mimi", name: "Mimi Remote", path: "/demo/mimi")
+        let session = makeSnapshotSession(
+            id: id, project: project, title: title, status: activeTurnID == nil ? "completed" : "running",
+            preview: "", activeTurnID: activeTurnID, goal: goal
+        )
+        let store = makeComposerStore(appStore: appStore, conversation: conversation, project: project, session: session)
+        XCTAssertEqual(store.selectedSession?.id, id)
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        return store
+    }
+
+    // 输入框出现时会异步刷新模型。首帧和接口必须给出同一份目录，否则按钮会随机退回「跟随默认」。
+    private func makeComposerStore(
+        appStore: AppStore, conversation: ConversationStore, project: AgentProject,
+        session: AgentSession? = nil, models: [CodexAppServerModelOption] = snapshotDefaultModelOptions
+    ) -> SessionStore {
+        let sessions = session.map { [$0] } ?? []
+        let client = MockSessionStoreClient(projects: [project], sessions: sessions, modelOptions: models)
+        let store = SessionStore(
+            appStore: appStore, conversationStore: conversation, logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.sessions = sessions
+        store.selectedSessionID = session?.id
+        store.appServerModelOptions = models
+        return store
+    }
+
     // 固定尺寸 + 固定内容，专门锁住气泡对齐这类纯视觉回归（user 贴右、assistant/system 贴左）。
     // 默认保持浅色基线；需要验证深色配色时显式传入 colorScheme，避免依赖 Simulator 当前外观。
     // 首次运行会自动录制参考图到 __Snapshots__/，之后逐像素对比。
@@ -126,12 +160,9 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             createdAt: snapshotMessageDate
         )
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "检查消息对齐"
         )
-        sessionStore.selectedSessionID = sessionID
 
         return ConversationView()
             .hidingTopScrollEdgeForSnapshot()
@@ -145,8 +176,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     private func makeEmptyConversation(
         workspacePath: String,
         colorScheme: ColorScheme,
-        width: CGFloat,
-        height: CGFloat
+        size: CGSize,
+        keyboardVisible: Bool?
     ) -> some View {
         let project = AgentProject(
             id: "snapshot-empty-workspace",
@@ -156,26 +187,18 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let appStore = makeSnapshotAppStore()
         let conversationStore = makeSnapshotConversationStore(appStore: appStore)
         let themeStore = makeThemeStore()
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
-        )
-        sessionStore.projects = [project]
+        let sessionStore = makeComposerStore(appStore: appStore, conversation: conversationStore, project: project)
         sessionStore.sidebarProjects = [project]
-        sessionStore.selectedProjectID = project.id
+        XCTAssertEqual(sessionStore.selectedProject?.path, workspacePath)
+        XCTAssertNil(sessionStore.selectedSessionID)
 
-        return ConversationView()
-            .hidingTopScrollEdgeForSnapshot()
-            .environmentObject(sessionStore)
-            .environmentObject(conversationStore)
-            .environmentObject(themeStore)
-            .environment(\.colorScheme, colorScheme)
-            .environment(\.horizontalSizeClass, width < 560 ? .compact : .regular)
-            .frame(width: width, height: height)
+        return WorkspaceView(onOpenWorkspaces: {})
+            .snapshotConversationDetail(
+                size: size, store: sessionStore, theme: themeStore, keyboardVisible: keyboardVisible, scheme: colorScheme
+            )
     }
 
-    private func makeRichMarkdownConversation(size: CGSize = CGSize(width: 1024, height: 1100)) -> some View {
+    private func makeRichMarkdownConversation(size: CGSize, keyboardVisible: Bool?) -> some View {
         let sessionID = "snapshot_markdown_session"
         let appStore = makeSnapshotAppStore()
         let conversationStore = makeSnapshotConversationStore(appStore: appStore)
@@ -202,38 +225,19 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         ```
         """
 
-        conversationStore.applyAssistantDelta(
-            AgentDelta(text: markdown, role: .assistant, kind: .message),
-            metadata: AgentEventMetadata(
-                seq: 1,
-                sessionID: sessionID,
-                turnID: "turn_markdown",
-                itemID: "item_markdown",
-                messageID: nil,
-                clientMessageID: nil,
-                revision: 1,
-                createdAt: snapshotMessageDate
-            ),
-            fallbackSessionID: sessionID
-        )
+        // 展示已完成的富文本，不能只投递第一段仍处于 sending 状态的流式增量。
+        conversationStore.setHistory([
+            CodexHistoryMessage(
+                role: "assistant", content: markdown, createdAt: snapshotMessageDate,
+                turnID: "turn_markdown", itemID: "item_markdown", sendStatus: .confirmed, turnLifecycle: .completed
+            )
+        ], sessionID: sessionID)
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "Markdown 排版验收"
         )
-        sessionStore.selectedSessionID = sessionID
-
-        return NavigationStack {
-            ConversationView()
-                .navigationTitle("Mimi")
-                .navigationBarTitleDisplayMode(.inline)
-        }
-            .environmentObject(sessionStore)
-            .environmentObject(conversationStore)
-            .environmentObject(themeStore)
-            .environment(\.colorScheme, .light)
-            .frame(width: size.width, height: size.height)
+        return WorkspaceView(onOpenWorkspaces: {})
+            .snapshotConversationDetail(size: size, store: sessionStore, theme: themeStore, keyboardVisible: keyboardVisible)
     }
 
     private func makeCrossSessionContinuationConversation() -> some View {
@@ -277,12 +281,9 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             fallbackSessionID: sessionID
         )
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "继续修复会话历史"
         )
-        sessionStore.selectedSessionID = sessionID
 
         return ConversationView()
             .hidingTopScrollEdgeForSnapshot()
@@ -293,7 +294,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .frame(width: 1024, height: 768)
     }
 
-    private func makeMixedActivityConversation() async -> some View {
+    private func makeMixedActivityConversation() async throws -> some View {
         let sessionID = "snapshot_mixed_activity"
         let turnID = "turn_mixed_activity"
         let appStore = makeSnapshotAppStore()
@@ -301,19 +302,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let themeStore = makeThemeStore()
         let landscapeImage = snapshotImageDataURL(size: CGSize(width: 420, height: 210), accent: .systemPurple)
         let portraitImage = snapshotImageDataURL(size: CGSize(width: 240, height: 360), accent: .systemOrange)
-        // 生产视图仍通过 `.task(id:)` 异步解码；快照先填充同一缓存，确保捕获的是稳定完成态。
-        _ = await DataURLImageDecoder.image(
-            from: landscapeImage,
-            cacheKey: ConversationImageSource.markdown(landscapeImage).id,
-            profileID: appStore.notificationRoutingProfileID,
-            maxPixelSize: ConversationImagePreview.thumbnailPixels
-        )
-        _ = await DataURLImageDecoder.image(
-            from: portraitImage,
-            cacheKey: ConversationImageSource.markdown(portraitImage).id,
-            profileID: appStore.notificationRoutingProfileID,
-            maxPixelSize: ConversationImagePreview.thumbnailPixels
-        )
+        let path = "ios/MimiRemote/Sources/Features/Conversation/ConversationView.swift"
         let history = [
             CodexHistoryMessage(
                 id: "mixed-user",
@@ -399,7 +388,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     category: .editFile,
                     displayTitle: "修改 ConversationView.swift",
                     status: "completed",
-                    filePaths: ["ios/MimiRemote/Sources/Features/Conversation/ConversationView.swift"]
+                    filePaths: [path],
+                    fileChanges: [ConversationFileChangeEntry(path: path, addedLines: 8, removedLines: 3)]
                 ),
                 createdAt: snapshotMessageDate.addingTimeInterval(5),
                 turnID: turnID,
@@ -425,12 +415,25 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         ]
         conversationStore.setHistory(history, sessionID: sessionID)
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "核对截图和过程时间线"
         )
-        sessionStore.selectedSessionID = sessionID
+        // 预热用户气泡实际读取的投影和缓存；附件被历史投影丢弃或解码失败都不能录成占位图。
+        let input = try XCTUnwrap(conversationStore.messages(for: sessionID).first?.turnPayload?.input)
+        let sources = input.compactMap(ConversationImageSource.input)
+        XCTAssertEqual(sources.count, 2)
+        for (index, source) in sources.enumerated() {
+            guard case .dataURL(let url, _) = source else {
+                XCTFail("第 \(index + 1) 张截图没有保留内嵌图片来源")
+                continue
+            }
+            let decoded = await DataURLImageDecoder.image(
+                from: url, cacheKey: source.id, profileID: sessionStore.mediaProfileScope,
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
+            )
+            let image = try XCTUnwrap(decoded)
+            XCTAssertEqual(image.size.width / image.size.height, index == 0 ? 2 : 2.0 / 3.0, accuracy: 0.01)
+        }
 
         return ConversationView()
             .hidingTopScrollEdgeForSnapshot()
@@ -455,6 +458,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             : snapshotImageDataURL(size: imageSize, accent: accent)
         let imageSource = ConversationImageSource.markdown(imageURL)
         // 生产视图会异步解码图片；快照预热对应来源的缓存，确保只比较完成态布局。
+        let preview: UIImage?
         if usesRemoteURL {
             RemoteURLImageLoader.storeImageForTesting(
                 snapshotImage(size: imageSize, accent: accent),
@@ -462,14 +466,19 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 profileID: appStore.notificationRoutingProfileID,
                 maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
+            preview = RemoteURLImageLoader.cachedImage(
+                cacheKey: imageSource.id, profileID: appStore.notificationRoutingProfileID,
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
+            )
         } else {
-            _ = await DataURLImageDecoder.image(
+            preview = await DataURLImageDecoder.image(
                 from: imageURL,
                 cacheKey: imageSource.id,
                 profileID: appStore.notificationRoutingProfileID,
                 maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         }
+        XCTAssertNotNil(preview, "单图基线不能录成加载占位")
 
         let sessionStore = SessionStore(
             appStore: appStore,
@@ -509,6 +518,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environmentObject(sessionStore)
         .environmentObject(conversationStore)
         .environmentObject(themeStore)
+        .environment(\.horizontalSizeClass, horizontalSizeClass)
+        .environment(\.phoneConversationKeyboardVisible, horizontalSizeClass == .compact ? false : nil)
         .environment(\.colorScheme, .light)
         .background(themeStore.tokens(for: .light).background)
         .frame(width: containerWidth, height: 390)
@@ -541,12 +552,9 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
         ], sessionID: sessionID)
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "核对图片占位"
         )
-        sessionStore.selectedSessionID = sessionID
 
         return ConversationView()
             .hidingTopScrollEdgeForSnapshot()
@@ -668,20 +676,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
         ], sessionID: sessionID)
 
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "继续排查原文查看失败", activeTurnID: turnID
         )
-        sessionStore.selectedSessionID = sessionID
-
-        return ConversationView()
-            .hidingTopScrollEdgeForSnapshot()
-            .environmentObject(sessionStore)
-            .environmentObject(conversationStore)
-            .environmentObject(themeStore)
-            .environment(\.colorScheme, .light)
-            .frame(width: 430, height: 900)
+        return WorkspaceView(onOpenWorkspaces: {})
+            .snapshotConversationDetail(
+                size: CGSize(width: 430, height: 900), store: sessionStore, theme: themeStore, keyboardVisible: false
+            )
     }
 
     // 固定 M5 上的窄宽度仍可能走非手机输入框；与实际详情宿主一样注入键盘状态。
@@ -707,7 +708,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         for (width, type) in cases {
             try await assertConversationWithComposer(
                 size: CGSize(width: width, height: 980), keyboardVisible: nil,
-                named: "mini-\(width)", floating: true, type: type
+                named: "mini-\(width)", usesMiniDefaults: true, type: type
             )
         }
     }
@@ -715,7 +716,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testDraftAndDeliveryChromeAcrossAppearances() async throws {
         try await assertConversationWithComposer(
             size: CGSize(width: 744, height: 980), keyboardVisible: nil,
-            named: "mini-dark", floating: true, scheme: .dark
+            named: "mini-dark", usesMiniDefaults: true, scheme: .dark
         )
         try await assertConversationWithComposer(
             size: CGSize(width: 320, height: 640), keyboardVisible: true,
@@ -724,16 +725,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     private func assertConversationWithComposer(
-        size: CGSize, keyboardVisible: Bool?, named: String, floating: Bool = false,
+        size: CGSize, keyboardVisible: Bool?, named: String, usesMiniDefaults: Bool = false,
         type: DynamicTypeSize = .large, scheme: ColorScheme = .light, testName: String = #function
     ) async throws {
         let appStore = makeSnapshotAppStore()
         let conversation = makeSnapshotConversationStore(appStore: appStore)
-        let session = SessionStore(appStore: appStore, conversationStore: conversation, logStore: LogStore())
         let id = "mobile-review"
-        session.selectedSessionID = id
-        // 固定已知模型，避免缺少目录时显示「跟随默认」干扰对输入栏和草稿布局的验证。
-        session.appServerModelOptions = Self.snapshotDefaultModelOptions
+        let session = selectedConversationStore(
+            appStore: appStore, conversation: conversation, id: id,
+            title: usesMiniDefaults ? "检查会话草稿恢复和分屏输入时的阅读位置" : "检查会话草稿"
+        )
         conversation.appendUser("帮我检查这次改动，还有什么需要注意？", sessionID: id, createdAt: snapshotMessageDate)
         conversation.applyAssistantDelta(
             AgentDelta(
@@ -761,21 +762,14 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
         }
         let theme = makeThemeStore()
-        if floating {
+        if usesMiniDefaults {
             theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1133))
         }
-        let view = NavigationStack {
-            ConversationView()
-                .snapshotDetailHeader(width: size.width, theme: theme, floating: floating, scheme: scheme)
-        }
-            .environmentObject(session)
-            .environmentObject(conversation)
-            .environmentObject(theme)
-            .environment(\.phoneConversationKeyboardVisible, keyboardVisible)
+        let view = WorkspaceView(onOpenWorkspaces: {})
+            .snapshotConversationDetail(
+                size: size, store: session, theme: theme, keyboardVisible: keyboardVisible, scheme: scheme
+            )
             .environment(\.dynamicTypeSize, type)
-            .environment(\.horizontalSizeClass, size.width < 600 ? .compact : .regular)
-            .environment(\.colorScheme, scheme)
-            .frame(width: size.width, height: size.height)
 
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, scheme: scheme, named: named,
@@ -784,23 +778,20 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testNarrowPhoneComposerWithRunningTaskInEnglish() async throws {
-        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        AppLanguage.store(.english)
         let size = CGSize(width: 320, height: 540)
         try await assertNarrowPhoneStatus(size: size, expanded: false)
     }
 
     func testNarrowPhoneComposerExpandedDetailsInEnglish() async throws {
-        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        AppLanguage.store(.english)
         try await assertNarrowPhoneStatus(size: CGSize(width: 320, height: 410), expanded: true)
     }
 
     private func assertNarrowPhoneStatus(size: CGSize, expanded: Bool, testName: String = #function) async throws {
-        let content = await makeComposerStatusTrayCrowdedView(
-            width: size.width, height: size.height, goalExpanded: expanded, showsNavigation: true
+        let view = makeComposerStatusTrayCrowdedView(
+            width: size.width, height: size.height, goalExpanded: expanded, keyboardVisible: true
         )
-        let view = content
-            .environment(\.phoneConversationKeyboardVisible, true)
-            .environment(\.horizontalSizeClass, .compact)
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, warmUpRenderer: true, testName: testName
         )
@@ -821,62 +812,52 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testEmptyConversationShowsCurrentDirectoryAcrossAppearances() async throws {
-        assertSnapshot(
+        let phone = CGSize(width: 390, height: 700)
+        try await assertStabilizedConversationSnapshot(
             of: makeEmptyConversation(
                 workspacePath: "/Users/demo/Projects/Clients/2026/Mimi Remote/codex-ipad-agent",
-                colorScheme: .light,
-                width: 390,
-                height: 700
+                colorScheme: .light, size: phone, keyboardVisible: false
             ),
-            as: .image(
-                precision: 0.98,
-                layout: .fixed(width: 390, height: 700),
-                traits: UITraitCollection(displayScale: 2)
-            ),
-            named: "iphone-long-path-light"
+            size: phone, precision: 0.995, named: "iphone-long-path-light"
         )
 
+        let tablet = CGSize(width: 1024, height: 768)
         try await assertStabilizedConversationSnapshot(
             of: makeEmptyConversation(
                 workspacePath: "/Users/demo/code/codex-ipad-agent",
-                colorScheme: .dark,
-                width: 1024,
-                height: 768
+                colorScheme: .dark, size: tablet, keyboardVisible: nil
             ),
-            size: CGSize(width: 1024, height: 768),
+            size: tablet, precision: 0.995,
             scheme: .dark, named: "ipad-dark",
             warmUpRenderer: true
         )
     }
 
     func testRichMarkdownConversationRendering() async throws {
+        let size = CGSize(width: 1024, height: 1100)
         try await assertStabilizedConversationSnapshot(
-            of: makeRichMarkdownConversation(),
-            size: CGSize(width: 1024, height: 1100)
+            of: makeRichMarkdownConversation(size: size, keyboardVisible: nil), size: size, precision: 0.995
         )
     }
 
     func testRichMarkdownInPhoneConversation() async throws {
         let size = CGSize(width: 375, height: 896)
-        let view = makeRichMarkdownConversation(size: size)
-            .environment(\.phoneConversationKeyboardVisible, false)
-            .environment(\.horizontalSizeClass, .compact)
-        try await assertStabilizedConversationSnapshot(of: view, size: size, warmUpRenderer: true)
+        let view = makeRichMarkdownConversation(size: size, keyboardVisible: false)
+        try await assertStabilizedConversationSnapshot(of: view, size: size, precision: 0.995, warmUpRenderer: true)
     }
 
     func testCrossSessionContinuationHidesInternalAddresses() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeCrossSessionContinuationConversation(),
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 768), scheme: .dark
         )
     }
 
     func testMixedActivityAndImageConversationRendering() async throws {
-        let view = await makeMixedActivityConversation()
-
-        try await assertStabilizedConversationSnapshot(
-            of: view,
-            size: CGSize(width: 1024, height: 900)
+        let view = try await makeMixedActivityConversation()
+        try await assertExpandedProcessSnapshot(
+            of: view, size: CGSize(width: 1024, height: 900), scheme: .light, named: "expanded",
+            activityCount: 5, expectsLiveStatus: false
         )
     }
 
@@ -944,7 +925,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testCommentaryAndTrailingActivitiesRendering() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeCommentaryAndTrailingProcessConversation(),
-            size: CGSize(width: 430, height: 900)
+            size: CGSize(width: 430, height: 900), precision: 0.995
         )
     }
 
@@ -957,37 +938,28 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             conversationStore: conversationStore,
             logStore: LogStore()
         )
-        // 未选中会话 → 空状态占位。
-        let view = ConversationView()
-            .environmentObject(sessionStore)
-            .environmentObject(conversationStore)
-            .environmentObject(themeStore)
-            .environment(\.colorScheme, .light)
-            .frame(width: 1024, height: 768)
+        // 既没有项目也没有会话时，宿主应显示工作区入口，而非带输入框的新会话。
+        XCTAssertNil(sessionStore.selectedProjectID)
+        XCTAssertNil(sessionStore.selectedSessionID)
+        let size = CGSize(width: 1024, height: 768)
+        let view = WorkspaceView(onOpenWorkspaces: {})
+            .snapshotConversationDetail(size: size, store: sessionStore, theme: themeStore, keyboardVisible: nil)
 
         assertSnapshot(
             of: view,
-            as: .wait(
-                for: 0.8,
-                on: .image(
-                    precision: 0.98,
-                    layout: .fixed(width: 1024, height: 768)
-                )
-            )
+            as: .image(precision: 0.995, layout: .fixed(width: size.width, height: size.height))
         )
     }
 
-    func testConversationDetailHistoryLoadingShowsTextWithoutOrbit() {
+    func testConversationDetailHistoryLoadingShowsTextWithoutOrbit() async throws {
         let sessionID = "snapshot_detail_history_loading"
         let appStore = makeSnapshotAppStore()
         let conversationStore = makeSnapshotConversationStore(appStore: appStore)
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore()
+        let sessionStore = selectedConversationStore(
+            appStore: appStore, conversation: conversationStore, id: sessionID, title: "读取历史记录"
         )
-        sessionStore.selectedSessionID = sessionID
         sessionStore.showHistoryLoading(sessionID: sessionID)
+        XCTAssertTrue(sessionStore.isShowingHistoryLoading(sessionID: sessionStore.selectedSessionID))
 
         let view = ConversationTimelineView(
             layout: ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
@@ -995,12 +967,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environmentObject(sessionStore)
         .environmentObject(conversationStore)
         .environmentObject(makeThemeStore())
+        .environment(\.phoneConversationKeyboardVisible, false)
+        .environment(\.horizontalSizeClass, .compact)
         .environment(\.colorScheme, .light)
         .frame(width: 390, height: 640)
 
-        assertSnapshot(
-            of: view,
-            as: .wait(for: 0.8, on: .image(precision: 0.98, layout: .fixed(width: 390, height: 640)))
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: CGSize(width: 390, height: 640), precision: 0.999
         )
     }
 
@@ -1102,7 +1075,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerStatusTrayCrowdedState() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(width: 1024, height: 768)
+        let view = makeComposerStatusTrayCrowdedView(width: 1024, height: 768)
 
         // 1024pt 的首帧偶尔出现合成色差。同一窗口内的第二次绘制与原基准一致。
         try await assertStabilizedConversationSnapshot(
@@ -1113,7 +1086,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerStatusTrayIPadMiniPortraitWidth() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(
+        let view = makeComposerStatusTrayCrowdedView(
             width: 744,
             height: 1133,
             usesCompactIPadDefault: true
@@ -1126,7 +1099,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerSurfaceIPadMiniIncreasedContrast() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(
+        let view = makeComposerStatusTrayCrowdedView(
             width: 744,
             height: 1133,
             usesCompactIPadDefault: true
@@ -1145,10 +1118,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 不允许被 safe area 提案算术把宽度算小而退化成紧凑布局。
         // NavigationSplitView 在快照宿主中的列宽提案与真机不一致，无法直接包装；
         // 这里固定为真实 detail 列宽，真机横屏行为仍需设备验收。
-        let view = await makeComposerStatusTrayCrowdedView(
+        let view = makeComposerStatusTrayCrowdedView(
             width: 832,
             height: 744,
-            usesCompactIPadDefault: true
+            usesCompactIPadDefault: true,
+            workbenchWidth: 1133
         )
 
         try await assertStabilizedConversationSnapshot(
@@ -1158,11 +1132,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerStatusTrayIPadMiniSplitViewWidth() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(
+        let view = makeComposerStatusTrayCrowdedView(
             width: 375,
             height: 744,
             usesCompactIPadDefault: true,
-            showsNavigation: true
+            keyboardVisible: nil
         )
 
         try await assertStabilizedConversationSnapshot(
@@ -1172,7 +1146,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerStatusTrayCrowdedCompactWidth() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(width: 420, height: 768)
+        let view = makeComposerStatusTrayCrowdedView(width: 420, height: 768, keyboardVisible: false)
 
         try await assertStabilizedConversationSnapshot(
             of: view,
@@ -1181,7 +1155,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testComposerStatusTrayExtremelyNarrowCompactWidth() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(width: 320, height: 700)
+        let view = makeComposerStatusTrayCrowdedView(width: 320, height: 700, keyboardVisible: false)
 
         try await assertStabilizedConversationSnapshot(
             of: view,
@@ -1191,21 +1165,19 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     func testMiniUsageAndInputShareOneSurface() async throws {
         let appStore = makeSnapshotAppStore()
-        let store = SessionStore(
-            appStore: appStore, conversationStore: makeSnapshotConversationStore(appStore: appStore), logStore: LogStore()
-        )
         let theme = makeThemeStore()
         theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
+        let project = AgentProject(id: "design", name: "Design", path: "/demo")
         let session = makeSnapshotSession(
-            id: "usage", project: AgentProject(id: "design", name: "Design", path: "/demo"),
+            id: "usage", project: project,
             title: "输入区", status: SessionStatus.completed.rawValue, preview: "",
             rateLimit: RateLimitSummary(limitName: "Codex", primaryUsedPercent: 87, primaryResetsAt: 1_782_883_260)
         )
-        store.sessionsByID[session.id] = session
-        store.selectedSessionID = session.id
+        let store = makeComposerStore(
+            appStore: appStore, conversation: makeSnapshotConversationStore(appStore: appStore),
+            project: project, session: session
+        )
         store.sessionControlStateByID[session.id] = .takenOver
-        // 固定已知模型，避免没有目录的默认文案影响对输入栏和用量布局的验证。
-        store.appServerModelOptions = Self.snapshotDefaultModelOptions
         for (label, collapsed, details) in [("editing", false, false), ("collapsed", true, false), ("details", true, true)] {
             let view = ZStack(alignment: .bottom) {
                 theme.tokens(for: .dark).conversationCanvasBackground
@@ -1225,8 +1197,9 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     func testComposerStatusTrayCollapsedBlockedObserveDark() async throws {
         let themeStore = makeThemeStore()
+        let id = "collapsed-blocked"
         let goal = ThreadGoal(
-            threadID: "thread-collapsed-blocked",
+            threadID: "thread-\(id)",
             objective: "等待用户补充权限后继续执行。",
             status: .blocked,
             tokenBudget: 2_000_000,
@@ -1235,45 +1208,37 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             createdAt: snapshotMessageDate,
             updatedAt: snapshotMessageDate
         )
-        let tray = ComposerStatusTray(
-            sessionControlNotice: "当前由 Mac 端控制，仅观察。",
-            quotaNotice: nil,
-            usage: nil,
-            goal: goal,
-            placement: .standalone,
-            isGoalExpanded: false,
-            isGoalUpdating: false,
-            // 受阻时即使在收起态也要保留可操作的错误提示。
-            goalErrorMessage: "缺少所需权限，等待用户处理后重试。",
-            isRefreshDisabled: false,
-            allowsTakeOver: true,
-            onTakeOver: {},
-            onRefreshUsage: {},
-            onEditGoal: {},
-            onTogglePauseGoal: {},
-            onCompleteGoal: {},
-            onClearGoal: {},
-            onToggleGoalExpanded: {}
+        let appStore = makeSnapshotAppStore()
+        let store = selectedConversationStore(
+            appStore: appStore, conversation: makeSnapshotConversationStore(appStore: appStore),
+            id: id, title: "等待授权", activeTurnID: "turn-blocked", goal: goal
         )
+        store.sessionControlStateByID[id] = .observing
+        store.threadGoalErrorsBySessionID[id] = "缺少所需权限，等待用户处理后重试。"
+        XCTAssertNotNil(store.selectedSessionControlNotice)
+        XCTAssertNotNil(store.threadGoalErrorMessage)
 
-        let view = VStack {
-            Spacer()
-            tray
-                .padding(16)
+        let layout = ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
+        let view = ZStack(alignment: .bottom) {
+            themeStore.tokens(for: .dark).conversationCanvasBackground
+            ComposerView(availableWidth: layout.composerAvailableWidth, initialGoalStatusExpanded: false)
+                .padding(.horizontal, layout.composerHorizontalInset)
+                .padding(.bottom, 8)
         }
+        .environmentObject(store)
         .environmentObject(themeStore)
+        .environment(\.phoneConversationKeyboardVisible, false)
+        .environment(\.horizontalSizeClass, .compact)
         .environment(\.colorScheme, .dark)
         .environment(\.locale, Locale(identifier: "zh-Hans"))
-        .background(themeStore.tokens(for: .dark).background)
-        .frame(width: 390, height: 110)
 
         try await assertStabilizedConversationSnapshot(
-            of: view, size: CGSize(width: 390, height: 110), scheme: .dark
+            of: view, size: CGSize(width: 390, height: 260), precision: 0.995, scheme: .dark
         )
     }
 
     func testComposerStatusTrayExpandedCrowdedState() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(width: 420, height: 768, goalExpanded: true)
+        let view = makeComposerStatusTrayCrowdedView(width: 420, height: 768, goalExpanded: true, keyboardVisible: false)
 
         try await assertStabilizedConversationSnapshot(
             of: view,
@@ -1284,7 +1249,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     func testComposerStatusTrayExpandedWideState() async throws {
         // iPad 宽屏展开态必须继续和输入卡共用整条 composer 轨道，防止状态栏退回旧的 680pt 上限。
-        let view = await makeComposerStatusTrayCrowdedView(width: 1024, height: 768, goalExpanded: true)
+        let view = makeComposerStatusTrayCrowdedView(width: 1024, height: 768, goalExpanded: true)
 
         try await assertStabilizedConversationSnapshot(
             of: view,
@@ -1293,7 +1258,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testCompletedGoalStatusTrayRemainsVisibleAfterTurnFinishes() async throws {
-        let view = await makeComposerStatusTrayCrowdedView(
+        let view = makeComposerStatusTrayCrowdedView(
             width: 744,
             height: 768,
             usesCompactIPadDefault: true,
@@ -1309,8 +1274,9 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     func testExpandedGoalTrayDarkMaterialSeparatesBackdropContent() async throws {
         let themeStore = makeThemeStore()
+        let id = "dark-material"
         let goal = ThreadGoal(
-            threadID: "thread-dark-material",
+            threadID: "thread-\(id)",
             objective: "更新 Apple Design skill，并验证目标浮层不会和后方卡片内容发生视觉冲突。",
             status: .active,
             tokenBudget: 2_000_000,
@@ -1319,25 +1285,12 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             createdAt: snapshotMessageDate,
             updatedAt: snapshotMessageDate
         )
-        let tray = ComposerStatusTray(
-            sessionControlNotice: nil,
-            quotaNotice: nil,
-            usage: nil,
-            goal: goal,
-            placement: .standalone,
-            isGoalExpanded: true,
-            isGoalUpdating: false,
-            goalErrorMessage: nil,
-            isRefreshDisabled: false,
-            allowsTakeOver: true,
-            onTakeOver: {},
-            onRefreshUsage: {},
-            onEditGoal: {},
-            onTogglePauseGoal: {},
-            onCompleteGoal: {},
-            onClearGoal: {},
-            onToggleGoalExpanded: {}
+        let appStore = makeSnapshotAppStore()
+        let store = selectedConversationStore(
+            appStore: appStore, conversation: makeSnapshotConversationStore(appStore: appStore),
+            id: id, title: "更新设计规范", goal: goal
         )
+        let layout = ConversationLayout(containerWidth: 760, horizontalSizeClass: .regular)
 
         let view = ZStack(alignment: .bottom) {
             Color(red: 0.063, green: 0.067, blue: 0.078)
@@ -1358,17 +1311,20 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
             .padding(28)
 
-            tray
-                .padding(20)
+            ComposerView(availableWidth: layout.composerAvailableWidth, initialGoalStatusExpanded: true)
+                .padding(.horizontal, layout.composerHorizontalInset)
+                .padding(.bottom, layout.composerBottomPadding)
         }
+        .environmentObject(store)
         .environmentObject(themeStore)
+        .environment(\.horizontalSizeClass, .regular)
         .environment(\.colorScheme, .dark)
         .environment(\.locale, Locale(identifier: "zh-Hans"))
         .frame(width: 760, height: 360)
 
         // SwiftUI 离屏绘制会跳过材质模糊，必须把文字和托盘放进同一个可见窗口。
         try await assertStabilizedConversationSnapshot(
-            of: view, size: CGSize(width: 760, height: 360), scheme: .dark, warmUpRenderer: true
+            of: view, size: CGSize(width: 760, height: 360), precision: 0.995, scheme: .dark, warmUpRenderer: true
         )
     }
 
@@ -1377,16 +1333,19 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         height: CGFloat,
         goalExpanded: Bool = false,
         usesCompactIPadDefault: Bool = false,
-        showsNavigation: Bool = false,
+        keyboardVisible: Bool? = nil,
+        workbenchWidth: CGFloat? = nil,
         goalStatus: ThreadGoalStatus = .active,
         sessionStatus: String = "running"
-    ) async -> some View {
+    ) -> some View {
         let project = AgentProject(id: "tray-project", name: "tray-project", path: "/Users/me/code/tray-project")
         let sessionID = "crowded"
         let threadID = "thread-\(sessionID)"
+        let english = AppLanguage.stored() == .english
         let goal = ThreadGoal(
             threadID: threadID,
-            objective: "你是 Mimi Remote 的多 Agent 产品研发团队主控，需要把目标、接管和额度状态压缩到输入框上方。",
+            objective: english ? "Keep takeover, quota and goal details above the composer."
+                : "你是 Mimi Remote 的多 Agent 产品研发团队主控，需要把目标、接管和额度状态压缩到输入框上方。",
             status: goalStatus,
             tokenBudget: 12_000_000,
             tokensUsed: 10_200_000,
@@ -1397,7 +1356,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let session = makeSnapshotSession(
             id: sessionID,
             project: project,
-            title: "Composer 状态托盘",
+            title: english ? "Composer status" : "Composer 状态托盘",
             status: sessionStatus,
             preview: "验证接管、额度和目标同时出现时的底部 composer 布局。",
             activeTurnID: SessionStore.isRunningStatus(sessionStatus) ? "turn-crowded" : nil,
@@ -1406,24 +1365,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
         let appStore = makeSnapshotAppStore()
         let conversationStore = makeSnapshotConversationStore(appStore: appStore)
-        conversationStore.applyAssistantDelta(
-            AgentDelta(
-                text: "这条消息用于把 composer 推到真实会话底部；状态托盘应该保持紧凑，不要把输入框挤出首屏。",
-                role: .assistant,
-                kind: .message
-            ),
-            metadata: AgentEventMetadata(
-                seq: 1,
-                sessionID: sessionID,
-                turnID: "turn-crowded",
-                itemID: "item-crowded",
-                messageID: nil,
-                clientMessageID: nil,
-                revision: 1,
-                createdAt: snapshotMessageDate
-            ),
-            fallbackSessionID: sessionID
-        )
+        conversationStore.setHistory([
+            CodexHistoryMessage(
+                role: "assistant",
+                content: english ? "Checking the composer layout."
+                    : "这条消息用于把 composer 推到真实会话底部；状态托盘应该保持紧凑，不要把输入框挤出首屏。",
+                createdAt: snapshotMessageDate, turnID: "turn-crowded", itemID: "item-crowded",
+                sendStatus: session.isRunning ? .sending : .confirmed,
+                turnLifecycle: session.isRunning ? .inProgress : .completed
+            )
+        ], sessionID: sessionID)
         let themeStore = makeThemeStore()
         if usesCompactIPadDefault {
             themeStore.applyDeviceDefaultFontScale(
@@ -1431,21 +1382,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 screenSize: CGSize(width: 744, height: 1_133)
             )
         }
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore(),
-            recentWorkspaceStore: makeRecentWorkspaceStore(
-                workspaces: [AgentWorkspace(project: project, lastOpenedAt: Date(timeIntervalSince1970: 10))],
-                endpoint: appStore.endpoint
-            ),
-            clientFactory: {
-                SnapshotSessionAPIClient(projects: [project], sessions: [session])
-            }
-        )
-        // 固定一个明确支持 xhigh 的默认模型，避免异步 model/list 刷新后把推理强度
-        // 归一化掉，导致快照取决于首帧与 `.task` 谁先完成。
-        sessionStore.appServerModelOptions = [
+        let models = [
             CodexAppServerModelOption(
                 id: "gpt-5.5",
                 title: "GPT-5.5",
@@ -1454,41 +1391,30 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 defaultReasoningEffort: "xhigh"
             )
         ]
-        await sessionStore.refreshAll(autoAttach: false)
-        await sessionStore.toggleProjectExpansion(project)
-        sessionStore.selectedSessionID = sessionID
+        let sessionStore = makeComposerStore(
+            appStore: appStore, conversation: conversationStore, project: project, session: session, models: models
+        )
+        sessionStore.sessionControlStateByID[sessionID] = session.isRunning ? .observing : .takenOver
+        XCTAssertEqual(sessionStore.selectedThreadGoal?.status, goalStatus)
+        XCTAssertEqual(sessionStore.selectedCodexUsageDisplay?.isNearLimit, true)
+        XCTAssertNil(sessionStore.selectedQuotaNotice)
+        XCTAssertEqual(sessionStore.selectedSessionControlNotice != nil, session.isRunning)
 
         let composerDefaultsSuite = "ConversationSnapshotTests.Composer.\(UUID().uuidString)"
         let composerDefaults = UserDefaults(suiteName: composerDefaultsSuite)!
-        composerDefaults.removePersistentDomain(forName: composerDefaultsSuite)
+        addTeardownBlock { composerDefaults.removePersistentDomain(forName: composerDefaultsSuite) }
         composerDefaults.set(true, forKey: "composer.shortcuts.expanded")
 
-        let detail = ConversationView(initialGoalStatusExpanded: goalExpanded)
-        return Group {
-            if showsNavigation {
-                NavigationStack {
-                    detail.navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
-                }
-            } else {
-                detail.hidingTopScrollEdgeForSnapshot()
-            }
-        }
-            .environmentObject(sessionStore)
-            .environmentObject(conversationStore)
-            .environmentObject(themeStore)
-            // 快照固定为浅色，避免运行测试前手动切过模拟器外观就整组误报。
-            .environment(\.colorScheme, .light)
-            // 同时固定语言，避免开发机或 Simulator 语言变化把纯视觉回归误录成文案变更。
-            .environment(\.locale, Locale(identifier: "zh-Hans"))
+        return ConversationView(initialGoalStatusExpanded: goalExpanded)
+            .snapshotConversationDetail(
+                size: CGSize(width: width, height: height), store: sessionStore, theme: themeStore,
+                keyboardVisible: keyboardVisible, workbenchWidth: workbenchWidth
+            )
             .defaultAppStorage(composerDefaults)
-            .frame(width: width, height: height)
     }
 
-    func testProjectSessionDashboard() async {
+    func testProjectSessionDashboard() async throws {
         let project = AgentProject(id: "mimi-remote", name: "mimi-remote", path: "/Users/me/code/mimi-remote")
-        let themeStore = makeThemeStore()
-        let appStore = makeSnapshotAppStore()
-        appStore.token = "snapshot-token"
         let sessions = [
             makeSnapshotSession(
                 id: "running",
@@ -1524,36 +1450,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 preview: "记录 Tailscale、Token 和 app-server 本机监听。"
             )
         ]
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: ConversationStore(),
-            logStore: LogStore(),
-            recentWorkspaceStore: makeRecentWorkspaceStore(
-                workspaces: [AgentWorkspace(project: project, lastOpenedAt: Date(timeIntervalSince1970: 10))],
-                endpoint: appStore.endpoint
-            ),
-            clientFactory: {
-                SnapshotSessionAPIClient(projects: [project], sessions: sessions)
-            }
-        )
-        await sessionStore.refreshAll(autoAttach: false)
-        await sessionStore.toggleProjectExpansion(project)
-
-        let view = NavigationStack {
-            ProjectSidebarView(showsSessions: true)
-                .toolbar(.hidden, for: .navigationBar)
-        }
-        .environmentObject(sessionStore)
-        .environmentObject(themeStore)
-        .environment(\.colorScheme, .light)
-        // 固定尺寸在不同 iOS Runtime 下可能推导出不同 size class；
-        // 这里明确验证 iPad regular 侧栏，避免系统推导差异改变头部结构。
-        .environment(\.horizontalSizeClass, .regular)
-        .frame(width: 420, height: 768)
-
-        assertSnapshot(
-            of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 420, height: 768))
+        let (store, defaults) = try await makeWorkbenchStores(projects: [project], sessions: sessions, now: snapshotMessageDate)
+        defaults.set(true, forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
+        try await assertWorkbenchSnapshot(
+            sessionStore: store, defaults: defaults, route: .workspaces, workspaceID: project.id,
+            width: 1_194, height: 834, idiom: .pad, sizeClass: .regular,
+            visible: ["sidebar.workspace.\(project.id)", "sidebar.session.approval", "sidebar.session.running",
+                      "sessions.row.history", "sessions.row.done"]
         )
     }
 
@@ -1700,67 +1603,24 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
-    func testNarrowPhoneSearchKeepsClearAndFilterActions() {
-        let view = makeSessionLibrarySnapshot(
-            width: 320, height: 500, colorScheme: .light, prefersTable: false,
-            hasBottomTabBar: true, bottomContentMargin: 84, dynamicTypeSize: .large, query: "检查"
+    func testNarrowPhoneSearchKeepsClearAndFilterActions() async throws {
+        try await assertSessionLibrarySnapshot(width: 320, height: 500, idiom: .phone, query: "检查")
+    }
+
+    func testSessionLibraryDensityAndAccessibilityLayouts() async throws {
+        try await assertSessionLibrarySnapshot(width: 320, height: 640, idiom: .phone, named: "iphone-320-light")
+        try await assertSessionLibrarySnapshot(width: 390, height: 844, idiom: .phone, named: "iphone-390-light")
+        try await assertSessionLibrarySnapshot(width: 744, height: 980, named: "ipad-mini-744-light")
+        try await assertSessionLibrarySnapshot(
+            width: 1_366, height: 900, scheme: .dark, increasedContrast: true, named: "ipad-pro-1366-dark-contrast"
         )
-        assertSnapshot(
-            of: view,
-            as: .wait(for: 0.3, on: .image(precision: 0.98, layout: .fixed(width: 320, height: 500)))
+        try await assertSessionLibrarySnapshot(width: 375, height: 812, named: "split-375-light")
+        try await assertSessionLibrarySnapshot(
+            width: 1_366, height: 900, dynamicTypeSize: .accessibility3, named: "ipad-pro-1366-ax3"
         )
     }
 
-    func testSessionLibraryDensityAndAccessibilityLayouts() {
-        let scenarios: [(
-            name: String,
-            width: CGFloat,
-            height: CGFloat,
-            colorScheme: ColorScheme,
-            prefersTable: Bool,
-            bottomContentMargin: CGFloat,
-            dynamicTypeSize: DynamicTypeSize,
-            increasedContrast: Bool
-        )] = [
-            ("iphone-320-light", 320, 640, .light, false, 84, .large, false),
-            ("iphone-390-light", 390, 844, .light, false, 84, .large, false),
-            ("ipad-mini-744-light", 744, 980, .light, true, 84, .large, false),
-            ("ipad-pro-1366-dark-contrast", 1_366, 900, .dark, true, 16, .large, true),
-            ("split-375-light", 375, 812, .light, false, 84, .large, false),
-            ("ipad-pro-1366-ax3", 1_366, 900, .light, true, 16, .accessibility3, false),
-        ]
-
-        for scenario in scenarios {
-            let view = makeSessionLibrarySnapshot(
-                width: scenario.width,
-                height: scenario.height,
-                colorScheme: scenario.colorScheme,
-                prefersTable: scenario.prefersTable,
-                hasBottomTabBar: scenario.name.hasPrefix("iphone-"),
-                bottomContentMargin: scenario.bottomContentMargin,
-                dynamicTypeSize: scenario.dynamicTypeSize
-            )
-
-            assertSnapshot(
-                of: view,
-                as: .wait(
-                    for: 0.3,
-                    on: .image(
-                        precision: 0.98,
-                        layout: .fixed(width: scenario.width, height: scenario.height),
-                        traits: UITraitCollection(
-                            accessibilityContrast: scenario.increasedContrast ? .high : .normal
-                        )
-                    )
-                ),
-                named: scenario.name
-            )
-        }
-    }
-
-    func testUnifiedWorkbenchSidebarNavigationChrome() {
-        let themeStore = makeThemeStore()
-        let tokens = themeStore.tokens(for: .light)
+    func testUnifiedWorkbenchSidebarNavigationChrome() async throws {
         let project = AgentProject(
             id: "sidebar-monitor-project",
             name: "codex-ipad-agent",
@@ -1780,7 +1640,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             status: SessionStatus.running.rawValue,
             preview: "",
             activeTurnID: "sidebar-turn",
-            updatedAt: Date().addingTimeInterval(-12 * 60)
+            updatedAt: snapshotMessageDate.addingTimeInterval(-12 * 60)
         )
         let completed = makeSnapshotSession(
             id: "sidebar-completed",
@@ -1788,100 +1648,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             title: "整理最新设计补充",
             status: SessionStatus.completed.rawValue,
             preview: "",
-            recencyAt: Date().addingTimeInterval(-3 * 60)
+            recencyAt: snapshotMessageDate.addingTimeInterval(-3 * 60)
         )
-        let completedObservedAt = Date().addingTimeInterval(-3 * 60)
-
-        let view = VStack(spacing: 0) {
-            List {
-                Section {
-                    WorkbenchSidebarDestinationButton(
-                        title: "会话",
-                        icon: .sessions,
-                        isSelected: true,
-                        tokens: tokens,
-                        accessibilityIdentifier: "sidebar.sessions",
-                        action: {}
-                    )
-                    WorkbenchSidebarDestinationButton(
-                        title: "工作区",
-                        icon: .workspaces,
-                        isSelected: false,
-                        tokens: tokens,
-                        accessibilityIdentifier: "sidebar.workspaces",
-                        action: {}
-                    )
-                }
-
-                Section("需要你 1") {
-                    SessionSidebarMonitorRow(
-                        session: needYou,
-                        kind: .needYou,
-                        isSelected: false,
-                        isRecentlyCompleted: false,
-                        completionObservedAt: nil,
-                        projectIcon: .emoji("🐱"),
-                        runtimeActivitySnapshot: nil
-                    )
-                    .listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8))
-                    .listRowBackground(Color.clear)
-                }
-
-                Section("进行中 1") {
-                    SessionSidebarMonitorRow(
-                        session: running,
-                        kind: .running,
-                        isSelected: true,
-                        isRecentlyCompleted: false,
-                        completionObservedAt: nil,
-                        projectIcon: .emoji("🐱"),
-                        runtimeActivitySnapshot: RuntimeActivitySnapshot(
-                            turnStartedAt: Date().addingTimeInterval(-12 * 60),
-                            lastActivityAt: Date()
-                        )
-                    )
-                    .listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8))
-                    .listRowBackground(Color.clear)
-                }
-
-                Section("刚完成 1") {
-                    SessionSidebarMonitorRow(
-                        session: completed,
-                        kind: .justCompleted,
-                        isSelected: false,
-                        isRecentlyCompleted: true,
-                        completionObservedAt: completedObservedAt,
-                        projectIcon: .emoji("🐱"),
-                        runtimeActivitySnapshot: nil
-                    )
-                    .listRowInsets(.init(top: 0, leading: 8, bottom: 0, trailing: 8))
-                    .listRowBackground(Color.clear)
-                }
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.leading, 0, for: .scrollContent)
-            .environment(\.defaultMinListRowHeight, 40)
-            .frame(maxHeight: .infinity)
-
-            // 直接渲染生产组件，避免 NavigationSplitView 在测试宿主中自动折叠侧栏。
-            WorkbenchSidebarFooter(tokens: tokens, onOpenSettings: {}, onNewSession: {})
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environmentObject(themeStore)
-        .environment(\.colorScheme, .light)
-        .background(tokens.sidebarBackground)
-        .frame(width: 340, height: 768)
-
-        assertSnapshot(
-            of: view,
-            as: .wait(
-                for: 0.8,
-                on: .image(
-                    precision: 0.98,
-                    layout: .fixed(width: 340, height: 768)
-                )
-            )
+        let (store, defaults) = try await makeWorkbenchStores(
+            projects: [project], sessions: [needYou, running, completed], now: snapshotMessageDate
+        )
+        try await assertWorkbenchSnapshot(
+            sessionStore: store, defaults: defaults, route: .sessions,
+            width: 1_024, height: 1_366, idiom: .pad, sizeClass: .regular,
+            visible: ["sidebar.sessions", "sidebar.session.sidebar-needs-you", "sidebar.session.sidebar-running",
+                      "sidebar.session.sidebar-completed", "sidebar.devices"]
         )
     }
 
@@ -1920,31 +1696,20 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     private func makeThemeStore() -> ThemeStore {
         let suiteName = "ConversationSnapshotTests.Theme.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         return ThemeStore(defaults: defaults)
     }
 
-    /// 用真实 SessionListView 锁住扁平日期列表、项目锚点、三档密度与辅助功能回退。
-    private func makeSessionLibrarySnapshot(
-        width: CGFloat,
-        height: CGFloat,
-        colorScheme: ColorScheme,
-        prefersTable: Bool,
-        hasBottomTabBar: Bool,
-        bottomContentMargin: CGFloat,
-        dynamicTypeSize: DynamicTypeSize,
-        query: String = ""
-    ) -> some View {
-        let appStore = makeSnapshotAppStore()
-        appStore.token = "snapshot-token"
-        let conversationStore = makeSnapshotConversationStore(appStore: appStore)
-        let themeStore = makeThemeStore()
-        let appearanceDefaults = UserDefaults(
-            suiteName: "ConversationSnapshotTests.WorkspaceAppearance.\(UUID().uuidString)"
-        )!
-        let workspaceAppearanceStore = WorkspaceAppearanceStore(defaults: appearanceDefaults)
+    /// 用真实工作台锁住日期分组、置顶、未读标记、两档密度与辅助功能回退。
+    private func assertSessionLibrarySnapshot(
+        width: CGFloat, height: CGFloat, idiom: UIUserInterfaceIdiom = .pad,
+        scheme: ColorScheme = .light, dynamicTypeSize: DynamicTypeSize = .large,
+        increasedContrast: Bool = false, query: String = "", named name: String? = nil,
+        testName: String = #function, line: UInt = #line
+    ) async throws {
+        // 宽侧栏按真实时钟判断 12 小时内的失败会话；列表按注入时钟分组。两边都要稳定地越过边界。
         let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: snapshotMessageDate)
         func localDate(dayOffset: Int, hour: Int, minute: Int) -> Date {
             let day = calendar.date(byAdding: .day, value: dayOffset, to: today) ?? today
             return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
@@ -1952,14 +1717,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 固定当天 22:00：与 08:42 失败样例相隔超过 12h，避免测试因运行时间落入「待你处理」窗口而漂移，
         // 同时保持所有今日样例稳定归属「今天」日期分桶。
         let snapshotNow = localDate(dayOffset: 0, hour: 22, minute: 0)
-        let sessionStore = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore(),
-            sessionListNow: { snapshotNow }
-        )
-        sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
-        sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
         let project = AgentProject(
             id: "session-list-project",
             name: "codex-ipad-agent",
@@ -1969,21 +1726,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             id: "session-list-second-project",
             name: "poster-studio",
             path: "/Users/me/code/xhs-poster-studio"
-        )
-
-        workspaceAppearanceStore.setCustomEmoji(
-            "🐱",
-            profileID: appStore.activeHostScope.profileID,
-            projectID: project.id
-        )
-        workspaceAppearanceStore.setCustomEmoji(
-            "🎨",
-            profileID: appStore.activeHostScope.profileID,
-            projectID: secondProject.id
-        )
-        workspaceAppearanceStore.setStyle(
-            .emoji,
-            profileID: appStore.activeHostScope.profileID
         )
 
         let active = makeSnapshotSession(
@@ -2079,36 +1821,28 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             ),
         ]
 
-        sessionStore.projects = [project, secondProject]
-        sessionStore.recentWorkspaces = [
-            AgentWorkspace(project: project, lastOpenedAt: snapshotMessageDate),
-            AgentWorkspace(project: secondProject, lastOpenedAt: snapshotMessageDate)
-        ]
-        sessionStore.sidebarProjects = [project, secondProject]
-        sessionStore.sessions = [active, pinned] + historyRows
-        sessionStore.pinnedSessionIDs = [pinned.id]
-        // 主列表继续验证 Mimi 本地未读；浮动侧栏的“刚完成”使用独立的完成观察时间。
-        sessionStore.setUnreadHistorySessionIDs([historyRows[1].id, historyRows[5].id])
-        sessionStore.selectedSessionID = historyRows[0].id
-        sessionStore.sessionSearchQuery = query
-
-        return NavigationStack {
-            SessionListView(
-                isPhone: hasBottomTabBar,
-                prefersTableDensity: prefersTable,
-                // 与生产布局一致：iPhone / iPad mini 竖屏使用紧凑导航，宽屏才显示完整搜索框。
-                usesCompactNavigation: width < WorkbenchSidebarSurfaceMetrics.minimumContainerWidth,
-                bottomContentMargin: bottomContentMargin
-            )
+        let (store, defaults) = try await makeWorkbenchStores(
+            projects: [project, secondProject], sessions: [active, pinned] + historyRows, now: snapshotNow
+        )
+        store.pinnedSessionIDs = [pinned.id]
+        store.setUnreadHistorySessionIDs([historyRows[1].id, historyRows[5].id])
+        store.sessionSearchQuery = query
+        let wide = width >= WorkbenchSidebarSurfaceMetrics.minimumContainerWidth
+        var visible = ["sessions.row.\(pinned.id)", wide ? "sidebar.sessions" : "compact.dock.search"]
+        if !query.isEmpty {
+            visible += ["compact.dock.searchClear", "compact.dock.filter"]
+        } else {
+            visible.append("sessions.row.\(historyRows[1].id)")
+            if !dynamicTypeSize.isAccessibilitySize && width > 320 {
+                visible.append("sessions.row.\(historyRows[5].id)")
+            }
         }
-        .environmentObject(appStore)
-        .environmentObject(sessionStore)
-        .environmentObject(themeStore)
-        .environmentObject(workspaceAppearanceStore)
-        .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
-        .environment(\.colorScheme, colorScheme)
-        .environment(\.dynamicTypeSize, dynamicTypeSize)
-        .frame(width: width, height: height)
+        try await assertWorkbenchSnapshot(
+            sessionStore: store, defaults: defaults, route: .sessions,
+            width: width, height: height, idiom: idiom, sizeClass: width >= 700 ? .regular : .compact,
+            scheme: scheme, dynamicTypeSize: dynamicTypeSize, increasedContrast: increasedContrast,
+            visible: visible, named: name, testName: testName, line: line
+        )
     }
 
     private func snapshotImageDataURL(size: CGSize, accent: UIColor) -> String {
@@ -2135,7 +1869,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     private func makeSnapshotAppStore() -> AppStore {
         let suiteName = "ConversationSnapshotTests.AppStore.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         return AppStore(defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()))
     }
 
@@ -2144,15 +1878,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 快照在 SessionStore 初始化前预置数据，必须明确写入同一个 HostScope；
         // 否则 Profile 隔离会正确地隐藏空命名空间中的旧测试数据。
         store.activate(profileID: appStore.activeHostScope.profileID)
-        return store
-    }
-
-    private func makeRecentWorkspaceStore(workspaces: [AgentWorkspace], endpoint: String) -> RecentWorkspaceStore {
-        let suiteName = "ConversationSnapshotTests.RecentWorkspaces.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        let store = RecentWorkspaceStore(defaults: defaults)
-        store.save(workspaces, endpoint: endpoint)
         return store
     }
 
@@ -2338,18 +2063,19 @@ final class PendingUserInputSheetSnapshotTests: SimplifiedChineseSnapshotTestCas
     }
 
     func testLongMultiSelectFormKeepsBottomActionsVisibleOnIPhone() async throws {
-        let options = (1...6).map { index in
+        // 分步表单一次只渲染一题，必须让单题本身超过可用高度。
+        let options = (1...16).map { index in
             AgentUserInputOption(
                 label: "选项 \(index)",
                 description: "这是用于验证小屏长表单滚动与文字换行的说明。"
             )
         }
-        let questions = (1...5).map { index in
+        let questions = (1...2).map { index in
             AgentUserInputQuestion(
                 id: "question-\(index)",
                 header: "问题 \(index)",
-                question: "请选择这一组里所有需要继续执行的优化项。",
-                isOther: index == 5,
+                question: index == 1 ? "请选择这一组里所有需要继续执行的优化项。" : "请勾选需要复查的项目，或补充其他要求。",
+                isOther: index == 2,
                 isSecret: false,
                 options: options,
                 multiSelect: true
@@ -2365,17 +2091,34 @@ final class PendingUserInputSheetSnapshotTests: SimplifiedChineseSnapshotTestCas
         let suiteName = "PendingUserInputSheetSnapshotTests.Theme.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let themeStore = ThemeStore(defaults: defaults)
+        var draft = PendingUserInputDraft()
+        draft.toggleOption(options[0].label, for: questions[0])
+        draft.toggleOption(options[2].label, for: questions[0])
+        draft.toggleOption(options[13].label, for: questions[1])
+        draft.toggleOption(options[15].label, for: questions[1])
+        draft.setFreeformAnswer("请一并检查分屏。", for: questions[1])
+        var submitted: [String: [String]]?
         let view = PendingUserInputSheet(
             presentation: PendingUserInputPresentation(
                 request: request,
-                runtimePresentation: SessionRuntimePresentation(runtimeProvider: "claude", source: "codex")
+                runtimePresentation: SessionRuntimePresentation(runtimeProvider: "claude", source: "claude")
             ),
             isSubmitting: false,
-            draft: .constant(PendingUserInputDraft()),
-            onSubmit: { _ in true }
+            draft: .constant(draft),
+            onSubmit: { answers in
+                submitted = answers
+                return true
+            }
         )
         .environmentObject(themeStore)
+        .environment(\.accessibilityEnabled, true)
+        .environment(\._accessibilityReduceMotion, true)
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
 
         // 让 UIKit 按实际模态展示解析取消按钮和导航栏配色。
         let size = CGSize(width: 390, height: 844)
@@ -2397,74 +2140,87 @@ final class PendingUserInputSheetSnapshotTests: SimplifiedChineseSnapshotTestCas
             previousKeyWindow?.makeKey()
             UIView.setAnimationsEnabled(animationsWereEnabled)
         }
-        // 等实际呈现并完成布局，避免在 CI 上按固定时间截到不同阶段。
-        var previousFrame: CGRect?
-        var stableFrames = 0
-        for _ in 0..<60 {
-            window.layoutIfNeeded()
-            if let sheet = window.rootViewController?.presentedViewController,
-               sheet.view.window === window,
-               !sheet.isBeingPresented,
-               sheet.transitionCoordinator == nil {
-                let frame = sheet.view.convert(sheet.view.bounds, to: window)
-                stableFrames = frame == previousFrame ? stableFrames + 1 : 0
-                if stableFrames == 3 { break }
-                previousFrame = frame
-            } else {
-                previousFrame = nil
-                stableFrames = 0
+        // 滚动后导航栏材质也要等到实际显示的内容跟上，不能在设置偏移量的同一帧截图。
+        func waitForSheetLayout(atBottomOf scroll: UIScrollView? = nil) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            var previousFrame: CGRect?
+            var stableFrames = 0
+            repeat {
+                window.layoutIfNeeded()
+                let settled = scroll.map {
+                    distanceFromBottom($0) <= 1 && $0.layer.presentation()?.bounds == $0.bounds
+                } ?? true
+                if let sheet = window.rootViewController?.presentedViewController,
+                   sheet.view.window === window, !sheet.isBeingPresented,
+                   sheet.transitionCoordinator == nil, settled {
+                    let frame = sheet.view.convert(sheet.view.bounds, to: window)
+                    stableFrames = frame == previousFrame ? stableFrames + 1 : 0
+                    if stableFrames == 3 { return }
+                    previousFrame = frame
+                } else {
+                    previousFrame = nil
+                    stableFrames = 0
+                }
+                try await Task.sleep(for: .milliseconds(16))
+            } while ContinuousClock.now < deadline
+            XCTFail("问答弹窗应完成呈现和滚动并稳定布局后再截图")
+        }
+        try await waitForSheetLayout()
+        let sheet = try XCTUnwrap(window.rootViewController?.presentedViewController?.view)
+        let testName = #function
+        func capture(_ name: String?) {
+            let image = UIGraphicsImageRenderer(size: size).image { _ in
+                XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
             }
-            try await Task.sleep(for: .milliseconds(16))
+            assertSnapshot(of: image, as: .image(precision: 0.995), named: name, testName: testName)
         }
-        XCTAssertEqual(stableFrames, 3, "问答弹窗应完成呈现并稳定布局后再截图")
-        let image = UIGraphicsImageRenderer(size: size).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        func action(_ key: String) async throws -> (button: NSObject, frame: CGRect) {
+            let label = L10n.text(key)
+            let deadline = ContinuousClock.now + .seconds(2)
+            var candidate = sheetButton(label, in: sheet)
+            while candidate == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(16))
+                window.layoutIfNeeded()
+                candidate = sheetButton(label, in: sheet)
+            }
+            let button = try XCTUnwrap(candidate, "缺少底部操作：\(label)")
+            let frame = window.convert(button.accessibilityFrame, from: scene.screen.coordinateSpace)
+            XCTAssertFalse(button.accessibilityTraits.contains(.notEnabled), label)
+            XCTAssertFalse(frame.isEmpty, label)
+            XCTAssertTrue(window.bounds.contains(frame), label)
+            XCTAssertGreaterThan(frame.midY, size.height * 0.8, label)
+            return (button, frame)
         }
-        assertSnapshot(of: image, as: .image(precision: 0.98))
+
+        let next = try await action("ui.turn_hint_next_step")
+        let skip = try await action("ui.skip")
+        let firstPage = try XCTUnwrap(conversationTimelineScrollView(in: sheet))
+        XCTAssertGreaterThan(distanceFromBottom(firstPage), 80)
+        capture(nil)
+        guard next.button.accessibilityActivate() else { return XCTFail("底部下一步无法进入末题") }
+        let before = try await action("ui.submit")
+        let scroll = try XCTUnwrap(conversationTimelineScrollView(in: sheet))
+        let start = scroll.contentOffset.y
+        let bottom = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
+        XCTAssertGreaterThan(bottom - start, 80, "末题应有实际溢出")
+        scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+        try await waitForSheetLayout(atBottomOf: scroll)
+        XCTAssertGreaterThan(scroll.contentOffset.y - start, 80)
+        XCTAssertLessThanOrEqual(distanceFromBottom(scroll), 1)
+        let submit = try await action("ui.submit")
+        let finalSkip = try await action("ui.skip")
+        XCTAssertEqual(submit.frame.midY, before.frame.midY, accuracy: 1)
+        XCTAssertEqual(finalSkip.frame.midY, skip.frame.midY, accuracy: 1)
+        capture("last-page-bottom")
+        XCTAssertTrue(submit.button.accessibilityActivate())
+        XCTAssertEqual(submitted?[questions[0].id], ["选项 1", "选项 3"])
+        XCTAssertEqual(submitted?[questions[1].id], ["选项 14", "选项 16", "请一并检查分屏。"])
     }
-}
 
-private enum SnapshotAPIError: Error {
-    case unimplemented
-}
-
-private struct SnapshotSessionAPIClient: SessionStoreAPIClient {
-    let projects: [AgentProject]
-    let sessions: [AgentSession]
-
-    func projects() async throws -> [AgentProject] {
-        projects
-    }
-
-    func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {
-        let filtered = projectID.map { id in sessions.filter { $0.projectID == id } } ?? sessions
-        guard let limit else {
-            return filtered
+    // 弹窗的操作栏没有显式 identifier，按实际本地化按钮而非同名静态文字定位。
+    private func sheetButton(_ label: String, in root: UIView) -> NSObject? {
+        findAccessibilityElement(in: root) {
+            $0.accessibilityTraits.contains(.button) && $0.accessibilityLabel == label
         }
-        return Array(filtered.prefix(limit))
-    }
-
-    func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
-        SessionsPage(sessions: try await sessions(projectID: projectID, cursor: cursor, limit: limit))
-    }
-
-    func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
-        throw SnapshotAPIError.unimplemented
-    }
-
-    func createSession(_ payload: CreateSessionRequest) async throws -> CreateSessionResponse {
-        throw SnapshotAPIError.unimplemented
-    }
-
-    func stopSession(id: String) async throws {
-        throw SnapshotAPIError.unimplemented
-    }
-
-    func messages(sessionID: String, before: String?, limit: Int?) async throws -> [CodexHistoryMessage] {
-        throw SnapshotAPIError.unimplemented
-    }
-
-    func messagesPage(sessionID: String, before: String?, limit: Int?) async throws -> HistoryMessagesPage {
-        throw SnapshotAPIError.unimplemented
     }
 }

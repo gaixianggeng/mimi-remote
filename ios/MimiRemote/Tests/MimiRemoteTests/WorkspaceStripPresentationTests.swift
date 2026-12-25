@@ -834,9 +834,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testWorkspaceRootViewReleasesOpenWorkspaceSheetModelsAcrossSubmitAndCancellations() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         let rootResponse = DirectoryListResponse(
             path: "/Users/me",
             parentPath: "/Users",
@@ -1012,8 +1009,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         }
         XCTAssertTrue(textFieldReady, "展开后应当挂载手动路径输入框")
 
-        let pasted = await pasteIntoLiveManualPathTextField("/Users/me/finance", in: window)
-        XCTAssertTrue(pasted, "应当能向手动路径输入框粘贴路径")
+        try autoreleasepool {
+            pasteManualPath(into: try XCTUnwrap(findLiveManualPathTextField(in: window)))
+        }
 
         let submitReady = await waitUntil(timeout: .seconds(3)) {
             self.scrollPresentedSheetToBottom(in: window)
@@ -1131,9 +1129,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testOpenWorkspaceSheetRenderedManualPathSurvivesPasteAndSessionStorePolling() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         let rootResponse = DirectoryListResponse(
             path: "/Users/me",
             parentPath: "/Users",
@@ -1237,10 +1232,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             )
         }
 
-        initialTextField.becomeFirstResponder()
-        try? await Task.sleep(for: .milliseconds(150))
-        UIPasteboard.general.string = "/Users/me/finance"
-        initialTextField.paste(nil)
+        pasteManualPath(into: initialTextField)
         let pasteSynced = await waitUntil(timeout: .seconds(2)) {
             presentation.model.path == "/Users/me/finance"
                 && initialTextField.text == "/Users/me/finance"
@@ -1356,9 +1348,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testOpenWorkspaceManualPathTextFieldUpdateGuardPreservesActiveText() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         final class ManualPathFieldHostState: ObservableObject {
             @Published var text = ""
             @Published var placeholder = "/Users/me/finance"
@@ -1400,12 +1389,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         XCTAssertTrue(mounted, "托管的 OpenWorkspaceManualPathTextField 应当完成挂载")
 
         let textField = try XCTUnwrap(findLiveManualPathTextField(in: window, searchRoot: window))
-        textField.becomeFirstResponder()
-        try? await Task.sleep(for: .milliseconds(100))
 
         // 1. 真实粘贴走生产 Coordinator，立即同步到 SwiftUI Binding。
-        UIPasteboard.general.string = "/Users/me/finance"
-        textField.paste(nil)
+        pasteManualPath(into: textField)
         let pasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
@@ -1470,8 +1456,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         XCTAssertEqual(textField.text, "")
 
         // 清空后重新粘贴同一个路径：若生产 updateUIView 漏更新 lastSyncedText，此处会静默丢弃粘贴。
-        UIPasteboard.general.string = "/Users/me/finance"
-        textField.paste(nil)
+        pasteManualPath(into: textField)
         let repasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
@@ -1863,21 +1848,27 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             XCTAssertTrue(updated, "窗口 \(size) 应保留工作区和设备页，菜单可见性应为 \(expectsMenu)")
         }
     }
+}
 
-    // MARK: - Test Helpers
-
+extension HostedAccessibilityQuerying {
     @MainActor
-    private func makeWorkbenchShell(
+    func makeWorkbenchShell(
         appStore: AppStore, sessionStore: SessionStore, defaults: UserDefaults,
         route: Binding<WorkbenchRestorationRoute>,
         interfaceIdiom: UIUserInterfaceIdiom? = nil,
-        sizeClass: UserInterfaceSizeClass = .compact
+        sizeClass: UserInterfaceSizeClass = .compact,
+        workspaceID: String? = nil
     ) -> some View {
         let keychain = TestKeychainOperations()
+        let selection = WorkspaceBrowseSelectionBox()
+        selection.record(workspaceID)
         return UnifiedWorkbenchShell(
             showingInspector: .constant(false),
             restorationRoute: route,
-            interfaceIdiom: interfaceIdiom
+            interfaceIdiom: interfaceIdiom,
+            compactSelectedTabStorage: CompactSelectedTabPersistenceBox(defaults: defaults),
+            workspaceBrowseSelection: selection,
+            wideSelectedWorkspaceID: workspaceID ?? "all"
         )
         .environment(\.horizontalSizeClass, sizeClass)
         .defaultAppStorage(defaults)
@@ -1901,7 +1892,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
         ))
     }
+}
 
+extension WorkspaceStripPresentationTests {
     @MainActor
     private func measureWorkspaceBottomGap(openedWorkspaces: Bool, lastElementID: String) async throws -> CGFloat {
         let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores(
@@ -1914,17 +1907,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let suite = "WorkspaceTabInsetTest.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        // 避免宿主 App 或前序测试写入 `UserDefaults.standard` 的紧凑 Tab 持久化覆盖本用例的 `.workspaces` 路由。
-        let persistedCompactTabKey = CompactSelectedTabPersistenceBox.defaultStorageKey
-        let previousCompactTab = UserDefaults.standard.object(forKey: persistedCompactTabKey)
-        UserDefaults.standard.removeObject(forKey: persistedCompactTabKey)
-        defer {
-            if let previousCompactTab {
-                UserDefaults.standard.set(previousCompactTab, forKey: persistedCompactTabKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: persistedCompactTabKey)
-            }
-        }
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: WorkspaceSessionRuntimeChoice.preferenceKey)
         defaults.set(false, forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
         let root = makeWorkbenchShell(
@@ -2180,24 +2162,12 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
     }
 
     @MainActor
-    private func pasteIntoLiveManualPathTextField(_ path: String, in window: UIWindow) async -> Bool {
-        let focused: Bool = autoreleasepool {
-            guard let textField = findLiveManualPathTextField(in: window) else {
-                return false
-            }
-            textField.becomeFirstResponder()
-            return true
-        }
-        guard focused else { return false }
-        try? await Task.sleep(for: .milliseconds(100))
-        return autoreleasepool {
-            guard let textField = findLiveManualPathTextField(in: window) else {
-                return false
-            }
-            UIPasteboard.general.string = path
-            textField.paste(nil)
-            return true
-        }
+    private func pasteManualPath(into textField: UITextField, file: StaticString = #filePath, line: UInt = #line) {
+        // 用 UIKit 的粘贴入口递交本次样本。读取并备份宿主剪贴板会在无人值守时卡住授权弹窗。
+        let items = [NSItemProvider(object: "/Users/me/finance" as NSString)]
+        XCTAssertTrue(textField.isFirstResponder || textField.becomeFirstResponder(), file: file, line: line)
+        XCTAssertTrue(textField.canPaste(items), file: file, line: line)
+        textField.paste(itemProviders: items)
     }
 }
 
@@ -2220,25 +2190,41 @@ extension HostedAccessibilityQuerying {
 
     @MainActor
     func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
+        findAccessibilityElements(identifiers: [identifier], in: root)[identifier]
+    }
+
+    /// 多个地标必须来自同一轮布局。只遍历一次，找到全部目标就停止。
+    @MainActor
+    func findAccessibilityElements(identifiers: Set<String>, in root: UIView?) -> [String: NSObject] {
+        var matches: [String: NSObject] = [:]
+        _ = findAccessibilityElement(in: root) { object in
+            guard let id = accessibilityIdentifier(of: object), identifiers.contains(id), matches[id] == nil else {
+                return false
+            }
+            // iOS 26 的工具栏容器可能和内部按钮共用标识。只有按钮能反映禁用状态和响应点击。
+            if !object.isAccessibilityElement,
+               let children = object.accessibilityElements, children.count == 1,
+               let button = children.first as? NSObject,
+               button.isAccessibilityElement, button.accessibilityTraits.contains(.button),
+               accessibilityIdentifier(of: button) == id {
+                matches[id] = button
+            } else {
+                matches[id] = object
+            }
+            return matches.count == identifiers.count
+        }
+        return matches
+    }
+
+    @MainActor
+    func findAccessibilityElement(in root: UIView?, matching predicate: (NSObject) -> Bool) -> NSObject? {
         guard let root else { return nil }
         var visited = Set<ObjectIdentifier>()
 
         func search(_ object: NSObject) -> NSObject? {
             let objectID = ObjectIdentifier(object)
             guard visited.insert(objectID).inserted else { return nil }
-
-            if accessibilityIdentifier(of: object) == identifier {
-                // iOS 26 的工具栏容器可能和内部按钮共用标识。等待可用状态
-                // 和触发操作都应使用按钮本身，容器没有禁用状态，也无法点击。
-                if !object.isAccessibilityElement,
-                   let children = object.accessibilityElements, children.count == 1,
-                   let button = children.first as? NSObject,
-                   button.isAccessibilityElement, button.accessibilityTraits.contains(.button),
-                   accessibilityIdentifier(of: button) == identifier {
-                    return button
-                }
-                return object
-            }
+            if predicate(object) { return object }
 
             if let elements = object.accessibilityElements {
                 for element in elements {

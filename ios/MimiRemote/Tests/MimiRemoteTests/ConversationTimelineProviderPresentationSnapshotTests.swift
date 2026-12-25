@@ -50,7 +50,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         ] {
             try await assertStabilizedConversationSnapshot(
                 of: processConversation(width: width, detailed: detailed, scheme: scheme),
-                size: CGSize(width: width, height: 640), scheme: scheme, named: name
+                size: CGSize(width: width, height: 640), precision: 0.995, scheme: scheme, named: name
             )
         }
     }
@@ -60,16 +60,18 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     func testRunningProcessStepsStayCompactAboveLiveStatus() async throws {
         pinSnapshotTimeZoneToShanghai()
         for (name, scheme) in [("phone-dark", ColorScheme.dark), ("phone-light", ColorScheme.light)] {
-            try await assertStabilizedConversationSnapshot(
-                of: runningClaudeConversation(width: 390, scheme: scheme),
-                size: CGSize(width: 390, height: 480), scheme: scheme, named: name
+            try await assertExpandedProcessSnapshot(
+                of: try runningClaudeConversation(width: 390, scheme: scheme),
+                size: CGSize(width: 390, height: 480), scheme: scheme, named: name,
+                activityCount: 4, expectsLiveStatus: true
             )
         }
     }
 
-    private func runningClaudeConversation(width: CGFloat, scheme: ColorScheme) -> some View {
+    private func runningClaudeConversation(width: CGFloat, scheme: ColorScheme) throws -> some View {
         let dependencies = makeDependencies()
-        let store = dependencies.sessionStore.conversationStore
+        let sessionStore = dependencies.sessionStore
+        let store = sessionStore.conversationStore
         let date = Date(timeIntervalSince1970: 1_782_879_660)
         func step(
             _ category: ConversationActivityCategory, _ title: String, subtitle: String? = nil,
@@ -91,27 +93,43 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         let read = "cd /Users/me/code/mimi && cat docs/operations/agent-guides/issues.md && git log --oneline -3"
         let search = "git fetch -q origin && gh issue list --search 模型列表 --json number,title"
         store.setHistory([
-            CodexHistoryMessage(role: "user", content: "模型列表里混进了 Codex 的模型，帮我查一下", createdAt: date, turnID: "turn-live"),
+            // 估算时间不能作为计时起点，实时状态只显示本轮阶段，不随录制时间变化。
+            CodexHistoryMessage(
+                role: "user", content: "模型列表里混进了 Codex 的模型，帮我查一下",
+                createdAt: date, turnID: "turn-live", isTimestampFallback: true
+            ),
             step(.thinking, L10n.text("ui.reasoning_summary"), subtitle: firstThought, status: "completed", content: firstThought),
             step(.runCommand, L10n.format("ui.run_value", read), status: "completed",
                  content: "# GitHub 问题归档与执行\n\n### 目标", preview: "# GitHub 问题归档与执行", command: read),
             step(.thinking, L10n.text("ui.reasoning_summary"), subtitle: secondThought, status: "completed", content: secondThought),
             step(.runCommand, L10n.format("ui.run_value", search), status: "inProgress", content: "", command: search)
         ], sessionID: "snapshot-running")
-        // 未被选中的会话只读观察：状态行文案与图形都不随时间变化，快照稳定。
-        dependencies.sessionStore.sessions = [AgentSession(
+        let session = AgentSession(
             id: "snapshot-running", projectID: "mimi", project: "mimi", dir: "/Users/me/code/mimi",
             title: "模型列表混入 Codex 模型", status: "running", source: "claude", runtimeProvider: "claude",
             resumeID: "thread-snapshot-running", createdAt: date, updatedAt: date, activeTurnID: "turn-live"
-        )]
-        return ConversationTimelineView(
-            layout: ConversationLayout(containerWidth: width, horizontalSizeClass: .compact),
-            sessionID: "snapshot-running"
         )
-        .environmentObject(dependencies.sessionStore)
+        sessionStore.sessions = [session]
+        sessionStore.selectedSessionID = session.id
+        sessionStore.sessionControlStateByID[session.id] = .takenOver
+        sessionStore.webSocketStatusLease = HostSessionLease(hostScope: sessionStore.appStore.activeHostScope, sessionID: session.id)
+        sessionStore.webSocketStatus = .connected
+        let source = store.timelineSource(for: session.id)
+        let status = try XCTUnwrap(sessionStore.timelineFrame(for: session.id, source: source)?.status)
+        XCTAssertEqual(status.readiness, .live)
+        XCTAssertNil(status.startedAt)
+        XCTAssertNil(status.lastActivityAt)
+        XCTAssertEqual(status.phase, .runningCommand)
+        return ConversationTimelineView(
+            layout: ConversationLayout(containerWidth: width, horizontalSizeClass: .compact)
+        )
+        .environmentObject(sessionStore)
         .environmentObject(store)
         .environmentObject(dependencies.themeStore)
         .environment(\.conversationDetailedTranscript, .constant(false))
+        .environment(\.phoneConversationKeyboardVisible, false)
+        .environment(\.horizontalSizeClass, .compact)
+        .environment(\.scenePhase, .inactive)
         .environment(\.colorScheme, scheme)
         .background(dependencies.themeStore.tokens(for: scheme).conversationCanvasBackground)
         .hidingTopScrollEdgeForSnapshot()
@@ -134,6 +152,9 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
             CodexHistoryMessage(role: "assistant", content: "已完成会话展示调整。\n\n默认保留答复，点击过程入口可查看每一步。", createdAt: date, turnID: "turn")
         ]
         store.setHistory(messages, sessionID: "snapshot-process")
+        dependencies.sessionStore.sessions = [makeSession(
+            id: "snapshot-process", projectID: "mimi", title: "会话展示", status: "completed", source: "codex"
+        )]
         dependencies.sessionStore.selectedSessionID = "snapshot-process"
         return ConversationTimelineView(layout: ConversationLayout(
             containerWidth: width, horizontalSizeClass: width < 600 ? .compact : .regular
@@ -142,56 +163,52 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         .environmentObject(store)
         .environmentObject(dependencies.themeStore)
         .environment(\.conversationDetailedTranscript, .constant(detailed))
+        .environment(\.phoneConversationKeyboardVisible, width < 600 ? false : nil)
+        .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular)
         .environment(\.colorScheme, scheme)
         .hidingTopScrollEdgeForSnapshot()
         .frame(width: width, height: 640)
     }
 
-    /// #585：Desktop 异步提问的答复经真实历史投影后显示为“已回答”精简气泡，
-    /// 不出现协议载荷，并排在紧随其后的普通引导消息之前。只渲染消息行本身，
-    /// 不含滚动边缘和输入框材质，避免不同 Simulator 系统版本的合成差异。
+    /// #585：保留完整回合。只有时间线会把结构化问题分发给提问卡，并按同一会话的消息判定已回答。
     func testAsyncQuestionReplyRendersAsAnswerBubble() async throws {
+        pinSnapshotTimeZoneToShanghai()
         let dependencies = makeDependencies()
-        let store = dependencies.sessionStore.conversationStore
-        store.replaceHistorySnapshot(
-            try await QuestionReplyFixture.fullHistory(),
-            sessionID: QuestionReplyFixture.threadID
-        )
-        let rows = store.messages(for: QuestionReplyFixture.threadID).filter {
-            ["call_async_question", "user_reply", "user_follow_up"].contains($0.itemID ?? "")
+        let sessionStore = dependencies.sessionStore
+        let store = sessionStore.conversationStore
+        let id = QuestionReplyFixture.threadID
+        sessionStore.sessions = [makeSession(
+            id: id, projectID: "mimi", title: "更新商店素材", status: "completed", source: "codex", resumeID: id
+        )]
+        sessionStore.selectedSessionID = id
+        store.replaceHistorySnapshot(try await QuestionReplyFixture.fullHistory(), sessionID: id)
+        let messages = store.messages(for: id)
+        let rows = messages.filter {
+            [QuestionReplyFixture.questionItemID, "user_reply", "user_follow_up"].contains($0.itemID ?? "")
         }
         XCTAssertEqual(rows.map(\.kind), [.message, .questionReply, .message])
-        let layout = ConversationLayout(containerWidth: 820, horizontalSizeClass: .regular)
-        let view = VStack(spacing: 0) {
-            ForEach(rows) { message in
-                MessageRow(
-                    message: message,
-                    themeVersion: dependencies.themeStore.themeVersion,
-                    layout: layout,
-                    showsActiveDeliveryStatus: false,
-                    showsCrossSessionOrigin: false,
-                    skills: [],
-                    retry: { _ in },
-                    stop: {},
-                    previewFile: { URL(fileURLWithPath: $0) }
-                )
-                .padding(layout.messageRowInsets)
-            }
-            Spacer(minLength: 0)
-        }
-        .environmentObject(dependencies.sessionStore)
+        let message = try XCTUnwrap(rows.first)
+        let question = try XCTUnwrap(message.activityPayload?.asyncQuestion)
+        let progress = CodexAsyncQuestionProgress.make(question: question, message: message, messages: messages)
+        XCTAssertEqual(question.questions.map(\.title), [QuestionReplyFixture.questionTitle])
+        XCTAssertTrue(progress.isResolved(question))
+        XCTAssertFalse(progress.isExpired)
+        XCTAssertEqual(rows.first { $0.kind == .questionReply }?.content, QuestionReplyFixture.answer)
+        let followUp = try XCTUnwrap(rows.last)
+        XCTAssertEqual(followUp.userDelivery, .injected)
+        XCTAssertEqual(ConversationUserMessagePresentation.displayContent(from: followUp.content), "可以先更新宣传图")
+        let view = ConversationTimelineView(
+            layout: ConversationLayout(containerWidth: 820, horizontalSizeClass: .regular)
+        )
+        .environmentObject(sessionStore)
         .environmentObject(store)
         .environmentObject(dependencies.themeStore)
+        .environment(\.horizontalSizeClass, .regular)
         .environment(\.colorScheme, .light)
-        .background(dependencies.themeStore.tokens(for: .light).background)
+        .hidingTopScrollEdgeForSnapshot()
 
-        assertSnapshot(
-            of: view,
-            as: .image(
-                precision: 0.98,
-                layout: .fixed(width: 820, height: 460),
-                traits: UITraitCollection(displayScale: 2)
-            )
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: CGSize(width: 820, height: 640), precision: 0.999
         )
     }
 
@@ -347,7 +364,9 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
             try await assertStabilizedConversationSnapshot(
                 of: makeWaitingHintFixture(hint).view,
                 size: CGSize(width: 390, height: 420),
-                named: hint.rawValue
+                named: hint.rawValue,
+                // 三种状态只有尾部短文案不同，整图精度无法区分它们。
+                checking: [CGRect(x: 40, y: 375, width: 126, height: 24)]
             )
         }
     }
@@ -356,36 +375,44 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     /// 补齐后提示消失仍贴底。
     func testTailWaitingHintSwitchKeepsRowHeightAndBottomPin() async throws {
         let fixture = makeWaitingHintFixture(.refreshingLive)
-        let host = UIHostingController(rootView: fixture.view)
+        let host = UIHostingController(rootView: fixture.view.environment(\.accessibilityEnabled, true))
         host.safeAreaRegions = []
         let windowScene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         )
+        let previous = windowScene.keyWindow
         let window = UIWindow(windowScene: windowScene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 420)
         window.rootViewController = host
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        defer {
+            window.isHidden = true
+            previous?.makeKey()
+        }
 
-        let liveContentHeight = try await waitForConversationTimelineAtBottom(in: host.view).contentSize.height
+        // 两种提示的高度相同。只查当前可见的行，避免把等待复用的旧单元格也计入。
+        func showsHint(_ id: String, in scroll: UIScrollView) -> Bool {
+            guard let list = scroll as? UICollectionView else { return false }
+            return list.visibleCells.contains { findAccessibilityElement(identifier: id, in: $0) != nil }
+        }
+        let live = try await waitForConversationTimelineAtBottom(in: host.view) {
+            showsHint(ConversationLiveStatusRow.accessibilityIdentifier, in: $0)
+        }
+        let liveContentHeight = live.contentSize.height
+        let liveRowCount = try XCTUnwrap(live as? UICollectionView).numberOfItems(inSection: 0)
 
         fixture.sessionStore.sessions = [fixture.completedSession]
-        try await settleLayout(host.view)
-        let loading = try await waitForConversationTimelineAtBottom(in: host.view)
+        let loading = try await waitForConversationTimelineAtBottom(in: host.view) {
+            showsHint(ConversationLiveStatusRow.historyLoadingAccessibilityIdentifier, in: $0)
+        }
         XCTAssertEqual(loading.contentSize.height, liveContentHeight, accuracy: 1, "实时状态换成加载提示不能增减行")
-        XCTAssertLessThanOrEqual(distanceFromBottom(loading), 4, "提示切换后仍贴底")
+        XCTAssertEqual((loading as? UICollectionView)?.numberOfItems(inSection: 0), liveRowCount)
 
         fixture.sessionStore.hideHistoryLoading(sessionID: fixture.sessionID)
-        try await settleLayout(host.view)
-        let settled = try await waitForConversationTimelineAtBottom(in: host.view)
-        XCTAssertLessThan(settled.contentSize.height, liveContentHeight - 1, "历史补齐后加载提示消失")
-        XCTAssertLessThanOrEqual(distanceFromBottom(settled), 4, "提示消失后仍贴底")
-    }
-
-    private func settleLayout(_ view: UIView) async throws {
-        for _ in 0..<12 {
-            view.layoutIfNeeded()
-            try await Task.sleep(nanoseconds: 16_000_000)
+        _ = try await waitForConversationTimelineAtBottom(in: host.view) {
+            $0.contentSize.height < liveContentHeight - 1
+                && ($0 as? UICollectionView)?.numberOfItems(inSection: 0) == liveRowCount - 1
+                && !showsHint(ConversationLiveStatusRow.historyLoadingAccessibilityIdentifier, in: $0)
         }
     }
 
@@ -603,30 +630,156 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     }
 }
 
-extension View {
-    /// 使用紧凑工作台的三段式顶栏和相同的安全区插入方式，包含第一条消息与顶栏的间距。
-    @ViewBuilder
-    func snapshotDetailHeader(width: CGFloat, theme: ThemeStore, floating: Bool, scheme: ColorScheme) -> some View {
-        if floating {
-            let tokens = theme.tokens(for: scheme)
-            let title = SessionNavigationTitleDisplayData(
-                title: "检查会话草稿", subtitle: "", showsStatus: false,
-                subtitleColor: tokens.tertiaryText,
-                subtitleFont: theme.uiFont(.caption2, weight: .medium),
-                accessibilityValue: "Mimi", workspaceIcon: .emoji("🐱")
-            )
-            self.environment(\.workbenchHasCompactTabBar, true)
-                .environment(\.workbenchUsesFloatingCapsuleHeader, true)
-                .toolbar(.hidden, for: .navigationBar)
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    PhoneSessionFloatingCapsuleHeader(
-                        data: title, tokens: tokens, availableWidth: width,
-                        isMenuDisabled: false, onBack: {}
-                    ) { Button("刷新") {} }
-                }
-        } else {
-            self.navigationTitle("Mimi").navigationBarTitleDisplayMode(.inline)
+extension SimplifiedChineseSnapshotTestCase {
+    /// 点击真正的「查看过程」而不是打开详细记录，后者还会展开每个工具的命令、状态和输出。
+    func assertExpandedProcessSnapshot(
+        of view: some View, size: CGSize, scheme: ColorScheme, named: String,
+        activityCount: Int, expectsLiveStatus: Bool,
+        file: StaticString = #filePath, testName: String = #function, line: UInt = #line
+    ) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let host = UIHostingController(rootView: view
+            .environment(\.accessibilityEnabled, true)
+            .environment(\._accessibilityReduceMotion, true))
+        host.safeAreaRegions = []
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            previous?.makeKey()
         }
+
+        func timeline(in view: UIView) -> ConversationTimelineCollectionLayout? {
+            if let list = view as? UICollectionView,
+               let layout = list.collectionViewLayout as? ConversationTimelineCollectionLayout { return layout }
+            for child in view.subviews {
+                if let layout = timeline(in: child) { return layout }
+            }
+            return nil
+        }
+
+        func capture(_ name: String?) {
+            let image = UIGraphicsImageRenderer(size: size).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+            assertSnapshot(of: image, as: .image(precision: 0.995), named: name, file: file, testName: testName, line: line)
+        }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        var activated = false
+        var previousFrames: [CGRect] = []
+        repeat {
+            window.layoutIfNeeded()
+            if let layout = timeline(in: host.view), let list = layout.collectionView,
+               !conversationTimelineIsStabilizing(in: host.view),
+               let group = layout.items.firstIndex(where: { $0.id.hasPrefix("process:") }) {
+                let frames = layout.items.indices.compactMap { layout.frame(forItemAt: $0) }
+                let stable = frames == previousFrames && frames.count == layout.items.count
+                previousFrames = frames
+                let steps = layout.items.indices.filter { layout.items[$0].id.hasPrefix("activity:") }
+                let viewport = list.bounds.inset(by: list.adjustedContentInset)
+                if stable, !activated, let cell = list.cellForItem(at: IndexPath(item: group, section: 0)),
+                   let button = findAccessibilityElement(identifier: "conversation.process.\(layout.items[group].id)", in: cell) {
+                    XCTAssertTrue(steps.isEmpty, "默认过程应收起")
+                    XCTAssertTrue(viewport.contains(cell.frame))
+                    if !expectsLiveStatus {
+                        // 横竖图共用首条气泡，默认只展示过程入口、最终答复和文件胶囊。
+                        XCTAssertEqual(group, 1)
+                        XCTAssertEqual(layout.items.count, 4)
+                        let gallery = try XCTUnwrap(layout.frame(forItemAt: 0))
+                        XCTAssertTrue(viewport.contains(gallery))
+                        XCTAssertGreaterThan(gallery.height, ConversationImagePreview.thumbnailHeight)
+                        XCTAssertTrue(layout.items.last?.id.hasPrefix("file-changes:") == true)
+                        capture(nil)
+                    }
+                    guard button.accessibilityActivate() else { return XCTFail("无法展开过程入口") }
+                    activated = true
+                } else if stable, activated, steps.count == activityCount {
+                    XCTAssertEqual(steps, Array((group + 1)...(group + activityCount)))
+                    for index in steps {
+                        let frame = try XCTUnwrap(list.cellForItem(at: IndexPath(item: index, section: 0))).frame
+                        XCTAssertTrue(viewport.contains(frame), "步骤必须完整出现在截图内")
+                        XCTAssertGreaterThanOrEqual(frame.height, 28)
+                        XCTAssertLessThanOrEqual(frame.height, 44, "紧凑步骤不能叠加普通消息行间距")
+                    }
+                    let tail = try XCTUnwrap(layout.frame(forItemAt: layout.items.count - 1))
+                    XCTAssertTrue(viewport.contains(tail))
+                    if expectsLiveStatus {
+                        XCTAssertEqual(layout.items.last?.id, "__conversation_timeline_live_status__")
+                        XCTAssertEqual(steps.last, layout.items.count - 2)
+                    } else {
+                        // 展开后还应有已提交的补充信息、最终答复、文件胶囊。
+                        XCTAssertEqual(steps.last, layout.items.count - 4)
+                        XCTAssertTrue(layout.items.last?.id.hasPrefix("file-changes:") == true)
+                    }
+                    capture(named)
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(16))
+        } while ContinuousClock.now < deadline
+        add(XCTAttachment(image: UIGraphicsImageRenderer(size: size).image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }))
+        XCTFail(activated ? "展开后没有显示全部 \(activityCount) 个步骤" : "未找到可见的过程入口", file: file, line: line)
+    }
+}
+
+extension View {
+    /// iPad 分屏和 iPhone 都走紧凑顶栏；仅 iPhone 由工作台传入非 nil 的键盘状态。
+    @MainActor
+    func snapshotConversationDetail(
+        size: CGSize, store: SessionStore, theme: ThemeStore, keyboardVisible: Bool?,
+        scheme: ColorScheme = .light, workbenchWidth: CGFloat? = nil
+    ) -> some View {
+        let sizeClass: UserInterfaceSizeClass = size.width < 600 ? .compact : .regular
+        let layout = WorkbenchLayout(
+            containerWidth: workbenchWidth ?? size.width, horizontalSizeClass: sizeClass,
+            isPad: keyboardVisible == nil, isPhone: keyboardVisible != nil
+        )
+        let floating = PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: layout)
+        let session = store.selectedSession
+        let title = session?.title ?? L10n.text("ui.session")
+        let tokens = theme.tokens(for: scheme)
+        let subtitle = SessionNavigationTitlePresentation.pendingSubtitle(session: session)
+        let data = SessionNavigationTitleDisplayData(
+            title: title, subtitle: subtitle, showsStatus: false, subtitleColor: tokens.tertiaryText,
+            subtitleFont: SessionNavigationTitlePresentation.subtitleFont(layout: layout, themeStore: theme),
+            accessibilityValue: subtitle,
+            workspaceIcon: SessionNavigationTitlePresentation.showsWorkspaceIcon(layout: layout, projectID: session?.projectID)
+                ? .emoji("🐱") : nil
+        )
+        return NavigationStack {
+            let detail = self.navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarColorScheme(scheme, for: .navigationBar)
+            if floating {
+                detail.toolbar(.hidden, for: .navigationBar)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        PhoneSessionFloatingCapsuleHeader(
+                            data: data, tokens: tokens, availableWidth: layout.containerWidth,
+                            isMenuDisabled: false, draftSession: session?.isLocalDraft == true ? session : nil, onBack: {}
+                        ) { CurrentSessionRefreshMenuButton() }
+                    }
+            } else {
+                detail
+            }
+        }
+        .environmentObject(store)
+        .environmentObject(store.conversationStore)
+        .environmentObject(theme)
+        .environment(\.workbenchHasCompactTabBar, layout.usesCompactNavigation)
+        .environment(\.workbenchUsesFloatingCapsuleHeader, floating)
+        .environment(\.workbenchHeaderEmbedsDraftTargetMenu, floating)
+        .environment(\.phoneConversationKeyboardVisible, keyboardVisible)
+        .environment(\.horizontalSizeClass, sizeClass)
+        .environment(\.locale, AppLanguage.stored().locale)
+        .environment(\.colorScheme, scheme)
+        .frame(width: size.width, height: size.height)
     }
 
     /// PR Gate 的 iOS 26.2 静止时不画顶部滚动边缘虚化，本机 iOS 27.2 会画；时间线快照只比对

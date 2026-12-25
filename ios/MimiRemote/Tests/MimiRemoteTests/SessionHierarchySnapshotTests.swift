@@ -45,6 +45,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             session("other", title: "产品宣传视频策划", status: "history")
         ]
 
+        let height: CGFloat = dynamicTypeSize.isAccessibilitySize ? 660 : (collapsed ? 240 : 300)
         let view = VStack(spacing: 0) {
             SessionHierarchyForEach(sessions: sessions, expansion: expansion) { row, _ in
                 SessionIndexRow(
@@ -57,7 +58,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
                     isObserving: false,
                     isUnread: row.session.id == "child-ui",
                     density: density,
-                    leadingSlot: .runtimeIcon,
+                    leadingSlot: .geometricGlyph,
                     currentDate: { snapshotDate }
                 )
                 .sessionHierarchyRow(
@@ -70,15 +71,20 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 12)
-        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 660 : (collapsed ? 240 : 300))
+        .frame(width: width, height: height)
         .background(tokens.background)
         .environmentObject(theme)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
+        .environment(\._accessibilityReduceMotion, true)
 
+        // 沿父子行的图标轨分段检查，辅助字号换行后也覆盖整条连接线。
+        let leadingRegions = stride(from: CGFloat.zero, to: height, by: 30).flatMap { y in
+            [CGRect(x: 12, y: y, width: 22, height: 30), CGRect(x: 34, y: y, width: 22, height: 30)]
+        }
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.99, layout: .sizeThatFits),
+            as: .image(precision: 0.99, layout: .sizeThatFits).checkingRegions(leadingRegions),
             file: file, testName: testName, line: line
         )
     }
