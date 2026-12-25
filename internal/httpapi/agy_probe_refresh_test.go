@@ -1,0 +1,665 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
+	"github.com/gaixianggeng/mimi-remote/internal/claudebridge"
+	"github.com/gaixianggeng/mimi-remote/internal/config"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
+)
+
+func fetchAppServerConfigChannel(t *testing.T, handler http.Handler, runtimeID string) appServerChannel {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, authedRequest(t, http.MethodGet, "/api/app-server/config", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/app-server/config status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp appServerConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode app-server config: %v body=%s", err, rec.Body.String())
+	}
+	for _, ch := range resp.Channels {
+		if ch.ID == runtimeID {
+			return ch
+		}
+	}
+	t.Fatalf("channel %q not found in /api/app-server/config response: %+v", runtimeID, resp.Channels)
+	return appServerChannel{}
+}
+
+func waitForCondition(t *testing.T, desc string, timeout time.Duration, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAgyConfigStaleSignedInProbeReturnsImmediatelyAndDeduplicatesBackgroundRefresh(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	startedFile := filepath.Join(dir, "models.started")
+	releaseFile := filepath.Join(dir, "models.release")
+	callsFile := filepath.Join(dir, "models.calls")
+
+	fastScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+echo "gemini-4-carbon"
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(fastScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.MaxConcurrentSessions = 2
+		cfg.Agy.Env = map[string]string{
+			"PATH":                    dir,
+			agybridge.AgyBinaryEnvKey: agyPath,
+		}
+	})
+	t.Cleanup(router.Shutdown)
+
+	// 1) 冷启动同步探测，建立已登录健康快照。
+	warm := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if !warm.GatewayAvailable || warm.Bridge == nil || warm.Bridge.Status != "ready" {
+		t.Fatalf("expected warm agy channel ready, got %+v", warm)
+	}
+
+	// 2) 切换为受控慢探测脚本，并令 agyAuthSignedInCacheTTL 过期。
+	slowScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+echo models >> "` + callsFile + `"
+: > "` + startedFile + `"
+while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
+echo "gemini-4-carbon"
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	// 3) 并发发起多个全量 /api/app-server/config 请求，必须毫秒级返回现有快照且不阻塞。
+	const callers = 5
+	var wg sync.WaitGroup
+	results := make([]appServerChannel, callers)
+	elapsed := make([]time.Duration, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			start := time.Now()
+			results[idx] = fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+			elapsed[idx] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range callers {
+		if !results[i].GatewayAvailable || results[i].Bridge == nil || results[i].Bridge.Status != "ready" {
+			t.Fatalf("caller %d expected cached ready channel, got %+v", i, results[i])
+		}
+		if elapsed[i] > 500*time.Millisecond {
+			t.Fatalf("caller %d blocked on stale agy probe for %s", i, elapsed[i])
+		}
+	}
+
+	// 4) 后台单飞刷新已启动且只执行一次 models 探测。
+	waitForCondition(t, "background agy models probe start", 3*time.Second, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+	// 再发一次请求确认在途期间仍不阻塞、不重复起第二个刷新。
+	midStart := time.Now()
+	midCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if !midCh.GatewayAvailable || time.Since(midStart) > 500*time.Millisecond {
+		t.Fatalf("in-flight config call should return cached ready immediately, got %+v in %s", midCh, time.Since(midStart))
+	}
+
+	if err := os.WriteFile(releaseFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "background agy refresh completion", 3*time.Second, func() bool {
+		router.agyMu.Lock()
+		defer router.agyMu.Unlock()
+		return !router.agyBgRefreshRunning && router.agyAuth.checkedAt.After(staleAt) && router.agyProbe.CheckedAt.After(staleAt)
+	})
+
+	callsRaw, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(callsRaw), "models\n"); count != 1 {
+		t.Fatalf("expected single-flight background refresh to run models exactly once, got %d (%q)", count, string(callsRaw))
+	}
+}
+
+func TestAgyBackgroundRefreshPropagatesSignedOutSuspensionAndTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+
+	t.Run("signed_out", func(t *testing.T) {
+		dir := t.TempDir()
+		adapterPath := writeFakeAgyAdapterScript(t, dir)
+		agyPath := filepath.Join(dir, "agy")
+		signedOutMarker := filepath.Join(dir, "signed_out")
+		releaseFile := filepath.Join(dir, "release")
+		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ -f "` + signedOutMarker + `" ]; then
+  while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
+  echo "Error: Please sign in to view available models." >&2
+  exit 1
+fi
+echo "gemini-4-carbon"
+exit 0
+`
+		if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+		handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+			cfg.Agy.Enabled = true
+			cfg.Agy.AdapterBin = adapterPath
+			cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+		})
+		t.Cleanup(router.Shutdown)
+
+		if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+			t.Fatalf("expected initial ready channel, got %+v", ch)
+		}
+		if err := os.WriteFile(signedOutMarker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+		router.agyMu.Lock()
+		router.agyProbe.CheckedAt = staleAt
+		router.agyAuth.checkedAt = staleAt
+		router.agyMu.Unlock()
+
+		start := time.Now()
+		staleCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		if !staleCh.GatewayAvailable || time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("expected non-blocking stale ready channel, got %+v in %s", staleCh, time.Since(start))
+		}
+		if err := os.WriteFile(releaseFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, "signed_out state convergence", 3*time.Second, func() bool {
+			return router.agyAdapterProbeSnapshot().Status == "agy_signed_out"
+		})
+		nextCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		if nextCh.GatewayAvailable || nextCh.Bridge == nil || nextCh.Bridge.Status != "agy_signed_out" {
+			t.Fatalf("expected subsequent config to reflect agy_signed_out, got %+v", nextCh)
+		}
+	})
+
+	t.Run("tos_suspension_and_manual_recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		adapterPath := writeFakeAgyAdapterScript(t, dir)
+		agyPath := filepath.Join(dir, "agy")
+		suspendMarker := filepath.Join(dir, "suspended")
+		callsFile := filepath.Join(dir, "models.calls")
+		const denial = "This service has been disabled in this account for violation of Terms of Service."
+		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+echo models >> "` + callsFile + `"
+if [ -f "` + suspendMarker + `" ]; then
+  echo "` + denial + `" >&2
+  exit 1
+fi
+echo "gemini-4-carbon"
+exit 0
+`
+		if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+		handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+			cfg.Agy.Enabled = true
+			cfg.Agy.AdapterBin = adapterPath
+			cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+		})
+		t.Cleanup(router.Shutdown)
+
+		if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+			t.Fatalf("expected initial ready channel, got %+v", ch)
+		}
+		if err := os.WriteFile(suspendMarker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+		router.agyMu.Lock()
+		router.agyProbe.CheckedAt = staleAt
+		router.agyAuth.checkedAt = staleAt
+		router.agyMu.Unlock()
+
+		// 触发后台刷新。
+		_ = fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		waitForCondition(t, "tos suspension convergence", 3*time.Second, func() bool {
+			snap := router.agyAdapterProbeSnapshot()
+			return snap.suspended && !snap.Healthy && snap.Status == "agy_auth_unknown"
+		})
+		afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_auth_unknown" || afterCh.Bridge.LastProbeError != denial {
+			t.Fatalf("expected config to expose suspension diagnostic, got %+v", afterCh)
+		}
+
+		// 停用后即使缓存再次过期，常规 config 请求也不得重试 models。
+		callsBefore, err := os.ReadFile(callsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router.agyMu.Lock()
+		router.agyProbe.CheckedAt = time.Now().UTC().Add(-time.Hour)
+		router.agyAuth.checkedAt = router.agyProbe.CheckedAt
+		router.agyMu.Unlock()
+		for range 3 {
+			if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); ch.GatewayAvailable {
+				t.Fatalf("suspended channel must remain unavailable on background config reads, got %+v", ch)
+			}
+		}
+		callsAfter, err := os.ReadFile(callsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(callsAfter) != string(callsBefore) {
+			t.Fatalf("suspended account must not retry models on regular config reads: before=%q after=%q", callsBefore, callsAfter)
+		}
+
+		// 移除停用标记后，显式手动刷新可同步恢复。
+		if err := os.Remove(suspendMarker); err != nil {
+			t.Fatal(err)
+		}
+		recovered := router.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+		if !recovered.Healthy || recovered.suspended || recovered.Status != "ready" {
+			t.Fatalf("manual refresh must synchronously recover from suspension, got %+v", recovered)
+		}
+	})
+
+	t.Run("timeout_becomes_unknown", func(t *testing.T) {
+		oldTimeout := agyAuthProbeTimeout
+		agyAuthProbeTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { agyAuthProbeTimeout = oldTimeout })
+
+		dir := t.TempDir()
+		adapterPath := writeFakeAgyAdapterScript(t, dir)
+		agyPath := filepath.Join(dir, "agy")
+		hangMarker := filepath.Join(dir, "hang")
+		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ -f "` + hangMarker + `" ]; then exec /bin/sleep 2; fi
+echo "gemini-4-carbon"
+exit 0
+`
+		if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+		handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+			cfg.Agy.Enabled = true
+			cfg.Agy.AdapterBin = adapterPath
+			cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+		})
+		t.Cleanup(router.Shutdown)
+
+		if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+			t.Fatalf("expected initial ready channel, got %+v", ch)
+		}
+		if err := os.WriteFile(hangMarker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+		router.agyMu.Lock()
+		router.agyProbe.CheckedAt = staleAt
+		router.agyAuth.checkedAt = staleAt
+		router.agyMu.Unlock()
+
+		start := time.Now()
+		ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		if !ch.GatewayAvailable || time.Since(start) > 100*time.Millisecond {
+			t.Fatalf("expected non-blocking cached ready before background timeout, got %+v in %s", ch, time.Since(start))
+		}
+		waitForCondition(t, "timeout agy_auth_unknown convergence", 3*time.Second, func() bool {
+			snap := router.agyAdapterProbeSnapshot()
+			return !snap.Healthy && snap.Status == "agy_auth_unknown"
+		})
+		afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+		if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_auth_unknown" {
+			t.Fatalf("expected subsequent config to report agy_auth_unknown, got %+v", afterCh)
+		}
+	})
+}
+
+func TestAgyBackgroundRefreshDoesNotOverwriteBinaryRemovalOrBlockAdapterEnsure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	startedFile := filepath.Join(dir, "models.started")
+	releaseFile := filepath.Join(dir, "models.release")
+
+	router := newAgySuspensionTestRouter(t, `while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mimi-agy-adapter/0.1.0"}}\n'
+      ;;
+  esac
+done
+`, map[string]string{})
+	t.Cleanup(router.Shutdown)
+	agyPath := router.cfg.Agy.Env[agybridge.AgyBinaryEnvKey]
+
+	initial := router.currentAgyAdapterProbe()
+	if !initial.Healthy || initial.Status != "ready" {
+		t.Fatalf("expected initial ready probe, got %+v", initial)
+	}
+	if _, err := router.ensureAgyAdapter(initial.Path, initial); err != nil {
+		t.Fatalf("start resident agy adapter: %v", err)
+	}
+
+	slowScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+: > "` + startedFile + `"
+while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
+echo "gemini-4-carbon"
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	// 触发后台慢刷新。
+	if ch := router.agyChannelConfig(httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/app-server/config", nil)); !ch.GatewayAvailable {
+		t.Fatalf("expected cached ready channel, got %+v", ch)
+	}
+	waitForCondition(t, "background slow models start", 3*time.Second, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+
+	// 1) 后台慢 models 探测期间，ensureAgyAdapter（WS 建连关键路径）不能被阻塞。
+	ensureStart := time.Now()
+	if _, err := router.ensureAgyAdapter(initial.Path, initial); err != nil {
+		t.Fatalf("ensureAgyAdapter failed during background probe: %v", err)
+	}
+	if elapsed := time.Since(ensureStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("ensureAgyAdapter blocked on background models refresh for %s", elapsed)
+	}
+
+	// 2) 后台刷新进行中移除 agy 二进制，前台必须立即失效为 agy_missing；
+	//    随后晚到的旧后台成功结果不得把状态覆盖回 ready。
+	if err := os.Remove(agyPath); err != nil {
+		t.Fatal(err)
+	}
+	missingCh := router.agyChannelConfig(httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/app-server/config", nil))
+	if missingCh.GatewayAvailable || missingCh.Bridge == nil || missingCh.Bridge.Status != "agy_missing" {
+		t.Fatalf("expected immediate agy_missing after binary removal, got %+v", missingCh)
+	}
+	if err := os.WriteFile(releaseFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "background refresh goroutine exit", 3*time.Second, func() bool {
+		router.agyMu.Lock()
+		defer router.agyMu.Unlock()
+		return !router.agyBgRefreshRunning
+	})
+	if snap := router.agyAdapterProbeSnapshot(); snap.Healthy || snap.Status != "agy_missing" {
+		t.Fatalf("stale background refresh must not overwrite agy_missing, got %+v", snap)
+	}
+	router.agyMu.Lock()
+	authCheckedAt := router.agyAuth.checkedAt
+	router.agyMu.Unlock()
+	if !authCheckedAt.IsZero() {
+		t.Fatalf("stale background refresh after binary removal must not repopulate agyAuth cache, got checkedAt=%v", authCheckedAt)
+	}
+}
+
+func TestAgyManualRefreshStillBlocksForFreshStateWhenSignedInCacheStale(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	signedOutMarker := filepath.Join(dir, "signed_out")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ -f "` + signedOutMarker + `" ]; then
+  /bin/sleep 0.1
+  echo "Error: Please sign in to view available models." >&2
+  exit 1
+fi
+echo "gemini-4-carbon"
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+	t.Cleanup(router.Shutdown)
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected initial ready channel, got %+v", ch)
+	}
+	if err := os.WriteFile(signedOutMarker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	// 手动诊断/刷新（/api/runtime/status?refresh=wait）必须同步拿到最新 signed_out 状态。
+	rec := httptest.NewRecorder()
+	req := authedRequest(t, http.MethodGet, "/api/runtime/status?refresh=wait", nil)
+	req.RemoteAddr = "127.0.0.1:44123"
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("runtime status manual refresh failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var statusResp runtimeStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("decode runtime status: %v", err)
+	}
+	var agyStatus *runtimeAccountStatus
+	for i := range statusResp.Runtimes {
+		if statusResp.Runtimes[i].ID == appServerRuntimeAgyID {
+			agyStatus = &statusResp.Runtimes[i]
+			break
+		}
+	}
+	if agyStatus == nil || agyStatus.State != runtimeStateSignedOut || agyStatus.Reason != "agy_signed_out" {
+		t.Fatalf("manual refresh must synchronously reflect agy_signed_out, got %+v", agyStatus)
+	}
+}
+
+func TestClaudeConfigStaleHealthyProbeReturnsImmediatelyAndDeduplicatesBackgroundRefresh(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	startedFile := filepath.Join(dir, "claude.started")
+	releaseFile := filepath.Join(dir, "claude.release")
+	callsFile := filepath.Join(dir, "claude.calls")
+	failMarker := filepath.Join(dir, "claude.fail")
+	bridgePath := filepath.Join(dir, "fake-claude-bridge")
+	bridgeScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -f "` + failMarker + `" ]; then
+    echo version >> "` + callsFile + `"
+    : > "` + startedFile + `"
+    while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
+    exit 1
+  fi
+  echo "alleycat-claude-bridge ` + claudebridge.MinimumVersion + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(bridgePath, []byte(bridgeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Claude.Enabled = true
+		cfg.Claude.BridgeBin = bridgePath
+		configureTestClaudeCLI(t, &cfg.Claude)
+	})
+	t.Cleanup(router.Shutdown)
+
+	// 冷启动建立健康快照。
+	warm := fetchAppServerConfigChannel(t, handler, appServerRuntimeClaudeID)
+	if !warm.GatewayAvailable || warm.Bridge == nil || warm.Bridge.Status != "ready" {
+		t.Fatalf("expected warm claude channel ready, got %+v", warm)
+	}
+
+	// 令健康快照过期并开启受控慢失败探测。
+	if err := os.WriteFile(failMarker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	router.claudeMu.Lock()
+	router.claudeProbe.CheckedAt = time.Now().UTC().Add(-claudeBridgeProbeCacheTTL - time.Second)
+	router.claudeMu.Unlock()
+
+	const callers = 4
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeClaudeID)
+			if !ch.GatewayAvailable {
+				t.Errorf("expected cached ready claude channel during background refresh, got %+v", ch)
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Errorf("config blocked on stale claude bridge probe for %s", elapsed)
+			}
+		}()
+	}
+	wg.Wait()
+
+	waitForCondition(t, "background claude bridge refresh start", 3*time.Second, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+	if err := os.WriteFile(releaseFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, "background claude bridge refresh failure convergence", 3*time.Second, func() bool {
+		probe := router.claudeBridgeProbe()
+		return !probe.Healthy && probe.Status == "missing_version"
+	})
+	afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeClaudeID)
+	if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "missing_version" {
+		t.Fatalf("expected subsequent config to reflect missing_version, got %+v", afterCh)
+	}
+	callsRaw, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(callsRaw), "version\n"); count != 1 {
+		t.Fatalf("expected single-flight claude background refresh, got %d (%q)", count, string(callsRaw))
+	}
+}
+
+func TestAgyBackgroundRefreshHonorsRouterShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	startedFile := filepath.Join(dir, "models.started")
+	hangMarker := filepath.Join(dir, "hang")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ -f "` + hangMarker + `" ]; then
+  : > "` + startedFile + `"
+  exec /bin/sleep 10
+fi
+echo "gemini-4-carbon"
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected initial ready channel, got %+v", ch)
+	}
+	if err := os.WriteFile(hangMarker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	_ = fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	waitForCondition(t, "hanging background probe start", 3*time.Second, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		router.Shutdown()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("Router.Shutdown did not cancel and drain background agy refresh in time")
+	}
+}

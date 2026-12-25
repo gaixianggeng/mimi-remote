@@ -146,20 +146,33 @@ type Router struct {
 	gatewayHistoryBudgetMu     sync.Mutex
 	gatewayHistoryGlobalBudget appServerGatewayHistoryBudget
 	claudeMu                   sync.Mutex
+	claudeInspectMu            sync.Mutex
 	claudeProbe                appServerBridgeProbe
 	claudeCode                 claudeCodeVersionCache
+	claudeBgRefreshRunning     bool
+	claudeBgClosed             bool
+	claudeBgCtx                context.Context
+	claudeBgCancel             context.CancelFunc
+	claudeBgWG                 sync.WaitGroup
 	activeClaudeBridge         int
 	// claudeForeground 按具名会话登记当前前台连接，由 claudeMu 保护。
-	claudeForeground  map[string]*claudeForegroundLease
-	claudeBridge      *claudeBridgeSupervisor
-	agyMu             sync.Mutex
-	agyInspectMu      sync.Mutex
-	agyAdapterAccount agyAccountKey // agyInspectMu
-	agyProbe          agyAdapterProbe
-	agyAuth           agyAuthProbeCache
-	activeAgySessions int
-	agyForeground     map[string]*claudeForegroundLease
-	agyAdapter        *claudeBridgeSupervisor
+	claudeForeground    map[string]*claudeForegroundLease
+	claudeBridge        *claudeBridgeSupervisor
+	agyMu               sync.Mutex
+	agyInspectMu        sync.Mutex
+	agyAdapterMu        sync.Mutex
+	agyAdapterAccount   agyAccountKey // agyMu
+	agyProbe            agyAdapterProbe
+	agyAuth             agyAuthProbeCache
+	agyMissingEpoch     uint64 // agyMu
+	agyBgRefreshRunning bool   // agyMu
+	agyBgClosed         bool   // agyMu
+	agyBgCtx            context.Context
+	agyBgCancel         context.CancelFunc
+	agyBgWG             sync.WaitGroup
+	activeAgySessions   int
+	agyForeground       map[string]*claudeForegroundLease
+	agyAdapter          *claudeBridgeSupervisor
 	// Harness 原生资源由独立 owner 关闭和限流，Router 只负责入口与组合。
 	// harnessTurnPush 在手机离线后继续观察经 Mimi 提交的 DeepSeek 回合，结束时推送提醒。
 	harnessNative     harnessNativeResources
@@ -482,6 +495,8 @@ func (r *Router) Shutdown() {
 			r.pairingStatus.Close()
 			r.pairingWorkers.wg.Wait()
 		}
+		r.shutdownClaudeBridgeBackgroundRefresh()
+		r.shutdownAgyBackgroundRefresh()
 		if r.claudeBridge != nil {
 			r.claudeBridge.shutdown()
 		}
