@@ -298,12 +298,18 @@ extension SessionStore {
             // 切主机会清空整数 token；新主机同名会话可能重用相同值，提交前还须验证主机代次。
             guard appStore.activeHostScope == hostScope else { return false }
             let ownsJob = historyLoadJobsBySessionID[session.id]?.token == job.token
+            let willReconcileTurnCompletion = ownsJob
+                && job.cachePolicy == .bypass
+                && !isAppInBackground
+                && connectionTermination == nil
+                && appStore.isConfigured
             let didLoad = finishHistoryLoadJob(
                 job,
                 result: result,
                 sessionID: session.id,
                 quiet: quiet,
-                successStatusMessage: successStatusMessage
+                successStatusMessage: successStatusMessage,
+                deferActiveTurnConvergence: willReconcileTurnCompletion
             )
             if didLoad, ownsJob, job.cachePolicy == .bypass {
                 // Runtime 的补偿事件可能投递给正在退役的订阅。使用本次有效的新快照
@@ -341,7 +347,8 @@ extension SessionStore {
         result: HistoryFirstPageResult,
         sessionID: SessionID,
         quiet: Bool,
-        successStatusMessage: String?
+        successStatusMessage: String?,
+        deferActiveTurnConvergence: Bool = false
     ) -> Bool {
         guard let current = historyLoadJobsBySessionID[sessionID], current.token == job.token else {
             // 当前 job 已被用户选择 summary 或新的刷新取代；旧结果可以完成，但不能覆盖界面。
@@ -369,7 +376,12 @@ extension SessionStore {
         let resumesSelection = job.recoveryGeneration == recoveryHistoryGeneration && selectedSessionID == sessionID
             && (resumingTurnSessionID == sessionID || appLifecycleSuspendedSessionID == sessionID
                 || networkSuspendedSessionID == sessionID)
-        applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: resumesSelection)
+        applyHistoryFirstPage(
+            result.page,
+            sessionID: sessionID,
+            isRecovery: resumesSelection,
+            deferActiveTurnConvergence: deferActiveTurnConvergence
+        )
         updateHistoryPageState(
             sessionID: sessionID, page: result.page, firstPageMode: job.loadMode,
             preserveExistingCursorOnEmptyPage: true
@@ -1069,7 +1081,12 @@ extension SessionStore {
         }
     }
 
-    func applyHistoryFirstPage(_ page: HistoryMessagesPage, sessionID: SessionID, isRecovery: Bool = false) {
+    func applyHistoryFirstPage(
+        _ page: HistoryMessagesPage,
+        sessionID: SessionID,
+        isRecovery: Bool = false,
+        deferActiveTurnConvergence: Bool = false
+    ) {
         // 只记录真正被页面采用的读取；取消、过期及仅校准状态的读取不能推进回放边界。
         historyReplayBoundaryBySessionID[sessionID] = page.replayBoundary
         ingestMemberHistory(page.context, sessionID: sessionID, earlier: false)
@@ -1092,7 +1109,23 @@ extension SessionStore {
         )
         replaceHistoryItemEnrichment(page: page, sessionID: sessionID)
         updateHistorySavingsNotice(sessionID: sessionID, page: page)
-        convergeRunningSessionFromAuthoritativeHistoryPage(page, sessionID: sessionID)
+        convergeRunningSessionFromAuthoritativeHistoryPage(
+            page,
+            sessionID: sessionID,
+            deferActiveTurnConvergence: deferActiveTurnConvergence
+        )
+    }
+
+    func authoritativeTurnUpdatedAt(
+        in page: HistoryMessagesPage,
+        turnID: TurnID,
+        fallback: Date?
+    ) -> Date? {
+        let turnDates = page.messages.compactMap { message -> Date? in
+            guard message.turnID == turnID, !message.isTimestampFallback else { return nil }
+            return message.updatedAt ?? message.createdAt
+        }
+        return turnDates.max() ?? fallback
     }
 
     /// 完整权威首屏落地时，如 `turnStates` 已明确证明当前运行回合进入终态（且其后无新运行回合），
@@ -1100,7 +1133,8 @@ extension SessionStore {
     /// 既不让无关列表刷新或额外 WebSocket 往返拖住界面，也防止晚到的旧列表快照把状态拉回运行中。
     func convergeRunningSessionFromAuthoritativeHistoryPage(
         _ page: HistoryMessagesPage,
-        sessionID: SessionID
+        sessionID: SessionID,
+        deferActiveTurnConvergence: Bool = false
     ) {
         let hasNotice = !(page.notice ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1129,6 +1163,16 @@ extension SessionStore {
                   page.turnStates.dropFirst(turnIndex + 1).allSatisfy({ $0.lifecycle.isTerminal }) else {
                 return
             }
+            if deferActiveTurnConvergence,
+               shouldReconcileTurnCompletion(
+                   sessionID: sessionID,
+                   expectedTurnID: activeTurnID,
+                   hostScope: appStore.activeHostScope
+               ) {
+                // `awaitHistoryLoadJob` 紧接着会经 `reconcileTurnCompletionFromHistoryPage`
+                // 走完整 `.turnCompleted` 链路（含队列解阻塞、建议与刷新调度），不在此提前清掉 activeTurnID。
+                return
+            }
             completedTurnID = activeTurnID
             terminalLifecycle = page.turnStates[turnIndex].lifecycle
         } else {
@@ -1142,11 +1186,11 @@ extension SessionStore {
             terminalLifecycle = latest.lifecycle
         }
 
-        let turnDates = page.messages.compactMap { message -> Date? in
-            guard message.turnID == completedTurnID, !message.isTimestampFallback else { return nil }
-            return message.updatedAt ?? message.createdAt
-        }
-        let completedUpdatedAt = turnDates.max() ?? session.updatedAt
+        let completedUpdatedAt = authoritativeTurnUpdatedAt(
+            in: page,
+            turnID: completedTurnID,
+            fallback: session.updatedAt
+        )
         let nextStatus = terminalLifecycle == .failed
             ? SessionStatus.failed.rawValue
             : SessionStatus.completed.rawValue
@@ -1168,10 +1212,18 @@ extension SessionStore {
         )
         completion.progressChanges = [.init(turnID: completedTurnID, sequence: page.snapshotSeq, ended: true)]
         contextStore.upsert(completion, fallbackSessionID: sessionID)
+        if sessionID == selectedSessionID,
+           statusMessage == L10n.text("ui.stopping_current_reply") {
+            setStatusMessage(nil)
+        }
         cancelTurnCompletionReconciliation(sessionID: sessionID)
         clearForegroundActivity(sessionID: sessionID)
         clearRuntimeActivity(sessionID: sessionID)
         clearResumingTurnWait(for: sessionID)
+        reconcileQueuedTurnsAfterTurnCompletion(
+            sessionID: sessionID,
+            completedTurnID: completedTurnID
+        )
     }
 
     func updateHistorySavingsNotice(sessionID: SessionID, page: HistoryMessagesPage) {

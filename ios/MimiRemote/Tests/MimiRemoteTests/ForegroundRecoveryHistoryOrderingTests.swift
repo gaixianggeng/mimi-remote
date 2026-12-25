@@ -757,6 +757,143 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertTrue(store.sessionsByID[fixture.session.id]?.isRunning == true)
     }
 
+    /// PR #1694 P2 回归：完整绕过缓存的历史刷新是唯一完成证据时，不能提前清掉 `activeTurnID` 绕过
+    /// `reconcileTurnCompletionFromHistoryPage`，必须解除等待项的 `expectedTurnID` 并推进排队消息派发。
+    func testAuthoritativeBypassHistoryRefreshAdvancesWaitingQueuedTurn() async {
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q1")
+        let store = fixture.store
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        await store.selectSession(fixture.session)
+        fixture.socket.onStatus?(.connected)
+
+        let queuedEntry = QueuedTurnEntry(
+            sessionID: fixture.session.id,
+            projectID: fixture.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "下一条排队指令"),
+            clientMessageID: "queued-followup-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q1"
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[fixture.session.id] = [queuedEntry]
+        })
+
+        fixture.client.historyPage = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "done-q1", role: "assistant", content: "第一轮已完成",
+                    createdAt: Date(timeIntervalSince1970: 500),
+                    turnID: "turn-q1", itemID: "done-q1",
+                    sendStatus: .confirmed, turnLifecycle: .completed
+                )
+            ],
+            turnStates: [HistoryTurnState(id: "turn-q1", lifecycle: .completed)]
+        )
+
+        let loaded = await store.loadHistory(
+            for: fixture.session,
+            quiet: true,
+            loadMode: .full,
+            force: true
+        )
+        XCTAssertTrue(loaded)
+        await waitUntil("权威历史收敛后应清空 activeTurnID 并立即派发排队后续指令") {
+            store.sessionsByID[fixture.session.id]?.isRunning == false
+                && store.sessionsByID[fixture.session.id]?.activeTurnID == nil
+                && fixture.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-followup-1" })
+        }
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.expectedTurnID)
+        XCTAssertEqual(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.dispatchState, .dispatching)
+    }
+
+    /// 直接通过 `applyHistoryFirstPage` 触发权威收敛时，同样要解除绑定的 `expectedTurnID` 与
+    /// accepted-start 门闩，并保持对重复 `blockedCompletionID` 门闩的保护。
+    func testDirectApplyHistoryFirstPageConvergenceReconcilesQueuedTurnBarriers() async {
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q2")
+        let store = fixture.store
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        await store.selectSession(fixture.session)
+        fixture.socket.onStatus?(.connected)
+        await waitUntil("主连接已就绪") { store.webSocketStatus == .connected }
+
+        let waitingItem = QueuedTurnEntry(
+            sessionID: fixture.session.id,
+            projectID: fixture.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "被门闩挡住的后续项"),
+            clientMessageID: "queued-barrier-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q2",
+            waitsForAcceptedTurnStart: true,
+            blockedCompletionID: "turn-prev"
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[fixture.session.id] = [waitingItem]
+        })
+
+        let page = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "done-q2", role: "assistant", content: "第二轮已完成",
+                    createdAt: Date(timeIntervalSince1970: 600),
+                    turnID: "turn-q2", itemID: "done-q2",
+                    sendStatus: .confirmed, turnLifecycle: .completed
+                )
+            ],
+            turnStates: [HistoryTurnState(id: "turn-q2", lifecycle: .completed)]
+        )
+        store.applyHistoryFirstPage(page, sessionID: fixture.session.id)
+
+        XCTAssertEqual(store.sessionsByID[fixture.session.id]?.isRunning, false)
+        XCTAssertNil(store.sessionsByID[fixture.session.id]?.activeTurnID)
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.expectedTurnID)
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.waitsForAcceptedTurnStart)
+        XCTAssertEqual(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.dispatchState, .dispatching)
+        XCTAssertTrue(fixture.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-barrier-1" }))
+
+        // 边界：若队列门闩明确等待上一轮 `turn-q3` 后的新 turn 启动（blockedCompletionID == "turn-q3"），
+        // 重复收到 `turn-q3` 完成的历史页不得提前释放门闩。
+        let guarded = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q3")
+        await guarded.store.refreshAll(autoAttach: false)
+        guarded.store.takeOverSession(guarded.session)
+        await guarded.store.selectSession(guarded.session)
+        guarded.socket.onStatus?(.connected)
+        await waitUntil("门闩保护用例主连接已就绪") { guarded.store.webSocketStatus == .connected }
+        let blockedItem = QueuedTurnEntry(
+            sessionID: guarded.session.id,
+            projectID: guarded.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "重复完成不能放行"),
+            clientMessageID: "queued-blocked-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q3",
+            waitsForAcceptedTurnStart: true,
+            blockedCompletionID: "turn-q3"
+        )
+        XCTAssertTrue(guarded.store.mutateAndPersistQueuedTurns {
+            guarded.store.queuedRunningTurnsBySessionID[guarded.session.id] = [blockedItem]
+        })
+        guarded.store.applyHistoryFirstPage(
+            HistoryMessagesPage(
+                messages: [
+                    CodexHistoryMessage(
+                        id: "done-q3", role: "assistant", content: "第三轮已完成",
+                        createdAt: Date(timeIntervalSince1970: 700),
+                        turnID: "turn-q3", itemID: "done-q3",
+                        sendStatus: .confirmed, turnLifecycle: .completed
+                    )
+                ],
+                turnStates: [HistoryTurnState(id: "turn-q3", lifecycle: .completed)]
+            ),
+            sessionID: guarded.session.id
+        )
+        XCTAssertEqual(guarded.store.queuedRunningTurnsBySessionID[guarded.session.id]?.first?.waitsForAcceptedTurnStart, true)
+        XCTAssertFalse(guarded.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-blocked-1" }))
+    }
+
     /// 已有已协商能力且未发生断线脏标记时，回前台 `/api/version` 并行刷新，不阻塞当前会话首屏恢复。
     func testForegroundCapabilityRefreshRunsInParallelWhenAlreadyNegotiated() async throws {
         let project = makeProject(id: "proj_cap_parallel")
