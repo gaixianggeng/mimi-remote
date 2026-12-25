@@ -224,9 +224,10 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 		t.Fatalf("unsetEnv = %v, want %v", command.UnsetEnv, wantUnset)
 	}
 
-	// 自定义隔离数据目录时，通过官方全局参数透传到 agy --conversation 之前。
+	// 自定义隔离数据目录和覆盖 HOME 时，分别经官方全局参数与最小 Env 透传，不泄漏代理或宿主变量。
 	cfg.Agy.Env["AGY_ADAPTER_GEMINI_DIR"] = ".gemini-isolated"
 	cfg.Agy.Env["AGY_ADAPTER_APP_DATA_DIR"] = "antigravity-custom"
+	cfg.Agy.Env["HOME"] = "/srv/agy-home"
 	stubHandoffResolvers(t, cfg)
 	command, err = runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
 	if err != nil {
@@ -235,6 +236,9 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 	wantCustomArgv := []string{"/custom/agy", "--gemini_dir", ".gemini-isolated", "--app_data_dir", "antigravity-custom", "--conversation", threadID}
 	if strings.Join(command.Argv, "|") != strings.Join(wantCustomArgv, "|") {
 		t.Fatalf("custom argv = %v, want %v", command.Argv, wantCustomArgv)
+	}
+	if len(command.Env) != 1 || command.Env["HOME"] != "/srv/agy-home" {
+		t.Fatalf("env = %v, want only configured HOME", command.Env)
 	}
 
 	// 旧版 agy 不支持 --conversation，返回明确升级提示。

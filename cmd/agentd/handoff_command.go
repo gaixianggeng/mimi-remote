@@ -38,6 +38,7 @@ const minimumAgyHandoffVersion = "1.5.16"
 var handoffEnvKeys = map[string][]string{
 	"codex":  {"CODEX_HOME"},
 	"claude": {"CLAUDE_CONFIG_DIR"},
+	"agy":    {"HOME"},
 }
 
 func handoffEnv(runtimeID string, env map[string]string) map[string]string {
