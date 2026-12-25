@@ -11,7 +11,19 @@ extension SessionStore {
               cachedSessionIndexProfileID == appStore.activeHostScope.profileID else {
             return false
         }
-        return sessions.contains { cachedPreviewSessionIDs.contains($0.id) && isListableSession($0) }
+        return sessions.contains {
+            cachedPreviewSessionIDs.contains($0.id)
+                && !unavailableWorkspaceIDs.contains($0.projectID)
+                && isListableSession($0)
+        }
+    }
+
+    func installSessionIndexCredentialInvalidationObserver() {
+        appStoreConnectionTerminationCancellable = appStore.$connectionTermination
+            .sink { [weak self] termination in
+                guard let self, termination == .credentialsInvalid else { return }
+                self.removeSessionIndexDiskCache(profileID: self.appStore.activeHostScope.profileID)
+            }
     }
 
     func isCachedPreviewSession(_ sessionID: SessionID) -> Bool {
@@ -302,6 +314,40 @@ extension SessionStore {
                     profileID: remaining.isEmpty ? nil : cachedSessionIndexProfileID
                 )
             }
+        }
+    }
+
+    func handleWorkspaceMarkedUnavailableForSessionIndexCache(projectID: String) {
+        let profileID = appStore.activeHostScope.profileID
+        sessionIndexDiskCache.removeWorkspace(
+            projectID: projectID,
+            profileID: profileID,
+            now: sessionListNow()
+        )
+        guard !cachedPreviewSessionIDs.isEmpty else {
+            return
+        }
+        let staleCachedIDs = Set(
+            sessions.compactMap { session -> SessionID? in
+                guard session.projectID == projectID,
+                      cachedPreviewSessionIDs.contains(session.id) else {
+                    return nil
+                }
+                return session.id
+            }
+        )
+        guard !staleCachedIDs.isEmpty else {
+            return
+        }
+        let remainingPreviewIDs = cachedPreviewSessionIDs.subtracting(staleCachedIDs)
+        setCachedSessionIndexState(
+            previewIDs: remainingPreviewIDs,
+            capturedAt: remainingPreviewIDs.isEmpty ? nil : cachedSessionIndexCapturedAt,
+            profileID: remainingPreviewIDs.isEmpty ? nil : cachedSessionIndexProfileID
+        )
+        let retained = sessions.filter { !staleCachedIDs.contains($0.id) || $0.id == selectedSessionID }
+        if retained != sessions {
+            sessions = retained
         }
     }
 

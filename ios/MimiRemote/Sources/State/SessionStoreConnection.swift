@@ -2613,10 +2613,10 @@ extension SessionStore {
     }
 
     func markWorkspaceUnavailable(_ id: String) {
-        guard !unavailableWorkspaceIDs.contains(id) else {
-            return
+        if !unavailableWorkspaceIDs.contains(id) {
+            unavailableWorkspaceIDs.insert(id)
         }
-        unavailableWorkspaceIDs.insert(id)
+        handleWorkspaceMarkedUnavailableForSessionIndexCache(projectID: id)
     }
 
     func clearWorkspaceUnavailable(_ id: String) {

@@ -839,8 +839,14 @@ extension SessionStore {
             let activeHostScope = appStore.activeHostScope
             let replacedInstallationForSameProfile = activeHostScope.profileID == previousHostScope.profileID
                 && activeHostScope.installationID != previousHostScope.installationID
-            if replacedInstallationForSameProfile {
+            let previousHadCachedPreviewRows = !cachedPreviewSessionIDs.isEmpty
+            if replacedInstallationForSameProfile || previousHadCachedPreviewRows {
+                // 尚未完全联机替换的磁盘缓存预览绝不能晋升为“已联机内存暖快照”，
+                // 否则切回该主机时会丢失 cachedPreviewSessionIDs 保护并把过期运行态误判成刚完成（#1687）。
                 hostWarmSnapshotCache.remove(profileID: previousProfileID)
+                if !replacedInstallationForSameProfile {
+                    flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
+                }
             } else {
                 flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
                 Task {
@@ -889,8 +895,12 @@ extension SessionStore {
     }
 
     private func makeHostWarmSnapshot(profileID: String) -> HostWarmSnapshot {
-        var firstPageSessions = Array(sessions.prefix(Self.initialSessionPageLimit))
+        let liveSessions = cachedPreviewSessionIDs.isEmpty
+            ? sessions
+            : sessions.filter { !cachedPreviewSessionIDs.contains($0.id) }
+        var firstPageSessions = Array(liveSessions.prefix(Self.initialSessionPageLimit))
         if let selectedSessionID,
+           !cachedPreviewSessionIDs.contains(selectedSessionID),
            !firstPageSessions.contains(where: { $0.id == selectedSessionID }),
            let selectedSession = sessionsByID[selectedSessionID] {
             if firstPageSessions.count == Self.initialSessionPageLimit {

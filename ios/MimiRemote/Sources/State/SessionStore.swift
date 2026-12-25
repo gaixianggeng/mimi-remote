@@ -305,6 +305,7 @@ final class SessionStore: ObservableObject {
     var cachedSessionIndexProfileID: String?
     var hasObservedLiveSessionIndexForActiveScope = false
     var sessionIndexDiskCachePersistTask: Task<Void, Never>?
+    var appStoreConnectionTerminationCancellable: AnyCancellable?
 
     func setCachedPreviewSessionIDs(_ value: Set<SessionID>) {
         guard cachedPreviewSessionIDs != value else {
@@ -980,6 +981,7 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        installSessionIndexCredentialInvalidationObserver()
         hydrateSessionIndexFromDiskCacheIfNeeded()
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
@@ -996,6 +998,7 @@ final class SessionStore: ObservableObject {
         sessionSearchTask?.cancel()
         sessionSearchLoadMoreTask?.cancel()
         sessionIndexDiskCachePersistTask?.cancel()
+        appStoreConnectionTerminationCancellable?.cancel()
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }
         queuedSessionReconnectTasks.values.forEach { $0.cancel() }
         turnCompletionReconciliationJobsBySessionID.values.forEach { $0.task.cancel() }

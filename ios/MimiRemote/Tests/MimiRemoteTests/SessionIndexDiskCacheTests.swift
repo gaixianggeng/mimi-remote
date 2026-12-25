@@ -832,6 +832,227 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertNil(cache.load(profileID: "mac-2", now: now))
     }
 
+    func testOfflineCachedHostSwitchRoundTripDoesNotPromoteCachedPreviewIntoWarmSnapshot() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-180)
+        let appStore = makeIsolatedAppStore()
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8788",
+            token: "token-b",
+            profileTarget: .newProfile(id: "mac-b", displayName: "Mac B"),
+            installationID: "inst-b"
+        ))
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8787",
+            token: "token-a",
+            profileTarget: .newProfile(id: "mac-a", displayName: "Mac A"),
+            installationID: "inst-a"
+        ))
+
+        let workspaceA = AgentWorkspace(id: "ws-a", name: "Repo A", path: "/work/a", lastOpenedAt: capturedAt)
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([workspaceA], profileID: "mac-a")
+
+        let readStateDefaults = makeIsolatedDefaults()
+        let readStateStore = SessionHistoryReadStateStore(defaults: readStateDefaults)
+        var runningState = SessionHistoryReadState()
+        runningState.observedRunning = true
+        runningState.pendingTurnID = "turn-a-running"
+        readStateStore.save(["sess-a-running": runningState], profileID: "mac-a")
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: "mac-a",
+                records: [
+                    makeCachedRecord(
+                        id: "sess-a-running",
+                        projectID: workspaceA.id,
+                        title: "Offline Running Task",
+                        status: SessionStatus.running.rawValue,
+                        recencyAt: capturedAt
+                    )
+                ],
+                capturedAt: capturedAt
+            )
+        )
+
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            sessionHistoryReadStateStore: readStateStore,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        // Mac A starts offline with cached preview hydrated and #1687 read state protected
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["sess-a-running"])
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["sess-a-running"])
+
+        // Switch Mac A (offline cached) -> Mac B
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8788",
+            token: "token-b",
+            profileTarget: .existingProfile(id: "mac-b"),
+            installationID: "inst-b"
+        ))
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertNil(
+            store.hostWarmSnapshotCache.snapshot(for: "mac-a"),
+            "Un-synced cached previews must never be promoted into HostWarmSnapshotCache"
+        )
+
+        // Switch back Mac B -> Mac A: must hydrate from disk cache with full preview & #1687 protection intact
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8787",
+            token: "token-a",
+            profileTarget: .existingProfile(id: "mac-a"),
+            installationID: "inst-a"
+        ))
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["sess-a-running"])
+        XCTAssertEqual(store.cachedSessionIndexCapturedAt, capturedAt)
+        XCTAssertEqual(store.sessionsByID["sess-a-running"]?.status, SessionStatus.idle.rawValue)
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["sess-a-running"])
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("sess-a-running"))
+        XCTAssertEqual(store.historyReadStateBySessionID["sess-a-running"]?.observedRunning, true)
+    }
+
+    func testDirectAppStoreMarkCredentialsInvalidImmediatelyWipesDiskCache() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws-auth", name: "AuthRepo", path: "/work/auth", lastOpenedAt: now)
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-preflight-401")
+
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([workspace], profileID: appStore.notificationRoutingProfileID)
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: profileID,
+                records: [makeCachedRecord(id: "revoked-1", projectID: workspace.id, recencyAt: now)],
+                capturedAt: now
+            )
+        )
+
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertNotNil(cache.load(profileID: profileID, now: now))
+
+        // Direct AppStore.markCredentialsInvalid() (e.g. 401/403 during preflightConnection) must wipe disk cache immediately
+        appStore.markCredentialsInvalid()
+
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+        XCTAssertNil(cache.load(profileID: profileID, now: now))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.snapshotFileURL(for: profileID).path))
+
+        // Simulated cold relaunch with clean in-memory termination must not resurrect wiped cache
+        let (relaunchedApp, _) = try await makeConfiguredAppStore(profileID: profileID)
+        let relaunchedStore = SessionStore(
+            appStore: relaunchedApp,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(relaunchedStore.sessions.isEmpty)
+        XCTAssertFalse(relaunchedStore.isShowingCachedSessionIndex)
+    }
+
+    func testUnavailableWorkspacePrunesCachedPreviewRowsDiskCacheAndClearsBanner() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let w1 = AgentWorkspace(id: "ws-valid", name: "Valid", path: "/work/valid", lastOpenedAt: now)
+        let w2 = AgentWorkspace(id: "ws-gone", name: "Gone", path: "/work/gone", lastOpenedAt: now.addingTimeInterval(-60))
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-unavail")
+
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([w1, w2], profileID: appStore.notificationRoutingProfileID)
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: profileID,
+                records: [
+                    makeCachedRecord(id: "s-valid", projectID: w1.id, title: "Valid Session", recencyAt: now),
+                    makeCachedRecord(id: "s-gone", projectID: w2.id, title: "Gone Workspace Session", recencyAt: now.addingTimeInterval(-30))
+                ],
+                capturedAt: now
+            )
+        )
+
+        let liveValid = AgentSession(
+            id: "s-valid",
+            projectID: w1.id,
+            project: w1.name,
+            dir: w1.path,
+            title: "Valid Session Live",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-valid",
+            createdAt: now.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let client = MockSessionStoreClient(
+            projects: [w1.project, w2.project],
+            sessions: [],
+            workspacePages: [w1.id: SessionsPage(sessions: [liveValid])]
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { client },
+            sessionListNow: { now },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-valid", "s-gone"])
+
+        // W1 syncs live; W2 still has cached preview row so banner remains visible
+        await store.refreshSessions(forProjectID: w1.id, showLoading: false)
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-gone"])
+
+        // W2 is determined unavailable on host -> stale cached rows & disk entry pruned, banner clears cleanly
+        store.markWorkspaceUnavailable(w2.id)
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+        XCTAssertNil(store.cachedSessionIndexCapturedAt)
+        XCTAssertNil(store.sessionsByID["s-gone"])
+        XCTAssertNotNil(store.sessionsByID["s-valid"])
+
+        let persisted = try XCTUnwrap(cache.load(profileID: profileID, now: now))
+        XCTAssertFalse(persisted.sessions.contains { $0.projectID == w2.id })
+    }
+
     func testCacheStatusBannerLocalizationInChineseAndEnglish() {
         XCTAssertEqual(
             L10n.text("ui.session_cache_syncing", language: .simplifiedChinese),
