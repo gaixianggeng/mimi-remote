@@ -149,7 +149,11 @@ extension SessionStore {
             stopNativeHarnessHostEvents()
             stopNativeHarnessDirectory()
             cancelMimiRelay()
+            if !appStore.isConfigured {
+                removeSessionIndexDiskCache(profileID: appStore.activeHostScope.profileID)
+            }
             if !appStore.isConfigured, let profileID = currentQueuedTurnProfileID {
+                removeSessionIndexDiskCache(profileID: profileID)
                 do {
                     try queuedTurnStore.remove(profileID: profileID)
                     queuedTurnStorageErrorMessage = nil
@@ -413,6 +417,7 @@ extension SessionStore {
         // Profile 已删除后不再保留事务锁；token 同时失效，迟到请求不会重新写回已清理的偏好。
         discardSessionArchiveMutationState(profileID: profileID)
         hostWarmSnapshotCache.remove(profileID: profileID)
+        removeSessionIndexDiskCache(profileID: profileID)
         conversationStore.remove(profileID: profileID)
         logStore.remove(profileID: profileID)
         contextStore.remove(profileID: profileID)
@@ -831,11 +836,21 @@ extension SessionStore {
             logStore.activate(profileID: activeProfileID)
             contextStore.activate(profileID: activeProfileID, installationID: appStore.activeHostScope.installationID)
             terminalStreamStore.removeAll(profileID: previousProfileID)
-            Task {
-                await hostWarmSnapshotCache.store(previousWarmSnapshot)
+            let activeHostScope = appStore.activeHostScope
+            let replacedInstallationForSameProfile = activeHostScope.profileID == previousHostScope.profileID
+                && activeHostScope.installationID != previousHostScope.installationID
+            if replacedInstallationForSameProfile {
+                hostWarmSnapshotCache.remove(profileID: previousProfileID)
+            } else {
+                flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
+                Task {
+                    await hostWarmSnapshotCache.store(previousWarmSnapshot)
+                }
             }
             clearConnectionData()
-            let activeHostScope = appStore.activeHostScope
+            if replacedInstallationForSameProfile {
+                removeSessionIndexDiskCache(profileID: activeHostScope.profileID)
+            }
             if activeHostScope.profileID != previousHostScope.profileID
                 || activeHostScope.installationID != previousHostScope.installationID {
                 // 提交到清空旧数据之间，旧主机的会话可能已被补进新档案的路由表；换档案时清掉，
@@ -845,6 +860,8 @@ extension SessionStore {
             if let warmSnapshot = hostWarmSnapshotCache.snapshot(for: appStore.activeHostScope.profileID) {
                 applyHostWarmSnapshot(warmSnapshot)
                 HostSwitchSignpost.event("warm_snapshot_visible")
+            } else {
+                hydrateSessionIndexFromDiskCacheIfNeeded()
             }
             reloadQueuedTurns()
         } else if appStore.activeHostScope != previousHostScope {

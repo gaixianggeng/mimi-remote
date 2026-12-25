@@ -275,6 +275,7 @@ extension SessionStore {
         }
 
         isLoading = false
+        clearCachedSessionIndexPreviewState()
         setErrorMessage(nil)
         setStatusMessage(L10n.text("ui.debug_ui_sample_loaded"))
         setProjectsIfChanged([mimiDemo.project, sampleApp.project])
@@ -817,6 +818,10 @@ extension SessionStore {
                 }
             }
             guard let projectID else {
+                if sidebarProjects.isEmpty {
+                    clearCachedPreviewMarkers(for: cachedPreviewSessionIDs)
+                    scheduleSessionIndexDiskCachePersist()
+                }
                 if isSelectionLeaseCurrent(foregroundLease) {
                     if selectedSessionID != nil, !keepsUnassignedDraft {
                         _ = commitSelection(

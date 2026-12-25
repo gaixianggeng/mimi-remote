@@ -298,6 +298,27 @@ final class SessionStore: ObservableObject {
     @Published var isConnectionWarmUpActive = false
     var liveConnectionWarmUpTokens: Set<Int> = []
     var nextConnectionWarmUpToken = 0
+    /// 磁盘缓存冷启动回放中的会话 ID 集合；联机列表返回后按工作区×运行时逐一清除。
+    @Published private(set) var cachedPreviewSessionIDs: Set<SessionID> = []
+    /// 当前展示的本地磁盘会话索引快照捕获时间。
+    @Published private(set) var cachedSessionIndexCapturedAt: Date?
+    var cachedSessionIndexProfileID: String?
+    var hasObservedLiveSessionIndexForActiveScope = false
+    var sessionIndexDiskCachePersistTask: Task<Void, Never>?
+
+    func setCachedPreviewSessionIDs(_ value: Set<SessionID>) {
+        guard cachedPreviewSessionIDs != value else {
+            return
+        }
+        cachedPreviewSessionIDs = value
+    }
+
+    func setCachedSessionIndexCapturedAt(_ value: Date?) {
+        guard cachedSessionIndexCapturedAt != value else {
+            return
+        }
+        cachedSessionIndexCapturedAt = value
+    }
 
     func setConnectionSwitchTargetProfileID(_ profileID: String?) {
         guard connectionSwitchTargetProfileID != profileID else {
@@ -357,6 +378,9 @@ final class SessionStore: ObservableObject {
     let queuedTurnStore: any QueuedTurnPersisting
     let terminalStreamStore = TerminalStreamStore()
     let hostWarmSnapshotCache = HostWarmSnapshotCache()
+    let sessionIndexDiskCache: SessionIndexDiskCache
+    let sessionIndexDiskCacheDebounceNanoseconds: UInt64
+    let sessionIndexDiskCacheSleep: (UInt64) async throws -> Void
     // 文件上传任务跨 ComposerView 重建持续存在，避免旋转、Split View 或切会话时丢失进度。
     let fileUploadStore: FileUploadStore
     // 草稿跟随 SessionStore 生命周期，避免窗口 resize 或详情页重建时随 ComposerView 的 @State 一起丢失。
@@ -776,6 +800,11 @@ final class SessionStore: ObservableObject {
         sessionSearchDebounceNanoseconds: UInt64 = 300_000_000,
         sessionSearchSleep: @escaping (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
+        },
+        sessionIndexDiskCache: SessionIndexDiskCache? = nil,
+        sessionIndexDiskCacheDebounceNanoseconds: UInt64 = 1_500_000_000,
+        sessionIndexDiskCacheSleep: @escaping (UInt64) async throws -> Void = { nanoseconds in
+            try await Task.sleep(nanoseconds: nanoseconds)
         }
     ) {
         self.appStore = appStore
@@ -865,6 +894,19 @@ final class SessionStore: ObservableObject {
         } else {
             self.queuedTurnStore = FileQueuedTurnStore()
         }
+        if let sessionIndexDiskCache {
+            self.sessionIndexDiskCache = sessionIndexDiskCache
+        } else if clientFactory != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            self.sessionIndexDiskCache = SessionIndexDiskCache(
+                directoryURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("SessionStore.SessionIndexCache.\(UUID().uuidString)", isDirectory: true)
+            )
+        } else {
+            self.sessionIndexDiskCache = SessionIndexDiskCache()
+        }
+        self.sessionIndexDiskCacheDebounceNanoseconds = sessionIndexDiskCacheDebounceNanoseconds
+        self.sessionIndexDiskCacheSleep = sessionIndexDiskCacheSleep
         if let sessionReminderScheduler {
             self.sessionReminderScheduler = sessionReminderScheduler
         } else if clientFactory != nil {
@@ -938,6 +980,7 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        hydrateSessionIndexFromDiskCacheIfNeeded()
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in
@@ -952,6 +995,7 @@ final class SessionStore: ObservableObject {
         webSocketReconnectTask?.cancel()
         sessionSearchTask?.cancel()
         sessionSearchLoadMoreTask?.cancel()
+        sessionIndexDiskCachePersistTask?.cancel()
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }
         queuedSessionReconnectTasks.values.forEach { $0.cancel() }
         turnCompletionReconciliationJobsBySessionID.values.forEach { $0.task.cancel() }

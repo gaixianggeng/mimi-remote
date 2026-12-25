@@ -651,6 +651,9 @@ extension SessionStore {
         // 认证失败是确定性终止态：保留 projects、sessions、选择和本地消息，只退役无法再使用的
         // 网络连接并取消重试。新凭据提交成功后 commitPreparedConnection 会显式解除该状态。
         connectionTermination = reason
+        if reason == .credentialsInvalid {
+            removeSessionIndexDiskCache(profileID: appStore.activeHostScope.profileID)
+        }
         cancelRemoteSessionSearchRequestsPreservingResults()
         appStore.markCredentialsInvalid()
         appLifecycleSuspendedSessionID = nil
@@ -2106,7 +2109,7 @@ extension SessionStore {
         // 同一份 sessions 快照里的完成共享观察时间，避免循环顺序制造虚假的先后关系。
         lazy var snapshotCompletionObservedAt = sessionListNow()
 
-        for session in sessions where !session.isLocalDraft {
+        for session in sessions where !session.isLocalDraft && !cachedPreviewSessionIDs.contains(session.id) {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
@@ -2495,6 +2498,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -2973,6 +2977,7 @@ extension SessionStore {
         isCreatingPullRequest = false
         isRefreshingPullRequestStatus = false
         unavailableWorkspaceIDs = []
+        clearCachedSessionIndexPreviewState()
         sessions = []
         setExpandedProjectIDs([])
         setShowingAllSessionProjectIDs([])

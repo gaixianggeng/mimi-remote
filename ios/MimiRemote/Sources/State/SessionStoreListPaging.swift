@@ -238,6 +238,7 @@ extension SessionStore {
     ) {
         guard generation == appStore.connectionGeneration else { return }
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
+        var didApplyAnyPage = false
         for result in results {
             guard let page = result.page,
                   isCurrentWorkspaceIdentity(result.workspace) else { continue }
@@ -266,6 +267,12 @@ extension SessionStore {
                 replacing: consistency == .authoritative && result.requestedCursor == nil
             )
             let pageSessions = sessions(page, in: result.workspace)
+            markLiveSessionsArrived(
+                pageSessions,
+                workspaceID: result.workspace.id,
+                runtimeProvider: normalizedRuntime,
+                pruneMissingCachedForScope: result.requestedCursor == nil
+            )
             if consistency == .fastIndexed {
                 mergeFastIndexedSessionPagePreservingAuthoritativeFields(
                     pageSessions,
@@ -292,6 +299,10 @@ extension SessionStore {
                 )
             }
             clearWorkspaceUnavailable(result.workspace.id)
+            didApplyAnyPage = true
+        }
+        if didApplyAnyPage {
+            scheduleSessionIndexDiskCachePersist()
         }
     }
 
@@ -656,6 +667,17 @@ extension SessionStore {
             page: page,
             limit: Self.initialSessionPageLimit
         )
+        let usesReplacePath = !shouldProtectAuthoritativeWorkspaceSessionFirstPage(
+            workspace: workspace,
+            incomingConsistency: consistency,
+            runtimeProvider: runtimeProvider
+        ) && presentationWindowComplete
+        markLiveSessionsArrived(
+            pageSessions,
+            workspaceID: workspace.id,
+            runtimeProvider: runtimeProvider,
+            pruneMissingCachedForScope: requestedCursor == nil && !usesReplacePath
+        )
         if shouldProtectAuthoritativeWorkspaceSessionFirstPage(
             workspace: workspace,
             incomingConsistency: consistency,
@@ -698,6 +720,7 @@ extension SessionStore {
             runtimeProvider: runtimeProvider
         )
         clearWorkspaceUnavailable(workspace.id)
+        scheduleSessionIndexDiskCachePersist()
         return true
     }
 

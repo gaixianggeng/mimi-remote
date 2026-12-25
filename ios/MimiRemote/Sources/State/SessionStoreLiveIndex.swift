@@ -42,6 +42,7 @@ extension SessionStore {
         }
         let previousSession = existing
         let wasRunning = existing.isRunning
+        clearCachedPreviewMarkers(for: [incoming.id])
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
@@ -142,6 +143,7 @@ extension SessionStore {
                 // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
                 scheduleSessionListReconciliation(projectID: existing.projectID)
             }
+            scheduleSessionIndexDiskCachePersist()
         }
         if let updated = sessionsByID[incoming.id] {
             handleExternalSessionStatusUpdate(

@@ -988,6 +988,7 @@ struct SessionListView: View {
             isEstablishingConnection: sessionStore.isEstablishingConnection,
             awaitsInitialSessionLibrary: effectiveSelectedWorkspaceID == "all"
                 && !skipsInitialLibraryGate
+                && !sessionStore.isShowingCachedSessionIndex
                 && !sessionStore.recentWorkspaces.isEmpty
                 && !sessionStore.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID)
         )
@@ -1202,6 +1203,12 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
+            if sessionStore.isShowingCachedSessionIndex {
+                SessionIndexCacheStatusBannerRow(
+                    tokens: tokens,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
             let familyPartition = projection.familyPartition
             let hasAttention = !familyPartition.attention.isEmpty
             let hasActive = !familyPartition.active.isEmpty

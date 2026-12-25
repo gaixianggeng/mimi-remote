@@ -967,6 +967,7 @@ extension SessionStore {
                let primaryRuntimeProvider,
                Self.normalizedRuntimeProvider(runtimeProvider) == Self.normalizedRuntimeProvider(primaryRuntimeProvider) {
                 let cached = directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: runtimeProvider)
+                    .filter { !cachedPreviewSessionIDs.contains($0.id) }
                 if !cached.isEmpty {
                     // 复用也是本轮目录依据；否则后续全局撤权会误删这些仍有效的行。
                     outcome.fetchedSessionIDs.formUnion(cached.map(\.id))
@@ -1218,6 +1219,8 @@ extension SessionStore {
         var allPreparedSessions: [AgentSession] = []
         var acceptedEntries: [(entry: SessionLibraryDirectoryBatchEntry, normalizedRuntime: String)] = []
         var acceptedFirstPageIDs: Set<SessionID> = []
+        var acceptedLiveIDs = Set<SessionID>()
+        var staleCachedIDsToPrune = Set<SessionID>()
 
         for entry in entries {
             guard isCurrentWorkspaceIdentity(entry.workspace) else { continue }
@@ -1267,6 +1270,18 @@ extension SessionStore {
                     runtimeProvider: normalizedRuntime
                 )
             let pageSessions = sessions(entry.page, in: entry.workspace)
+            let entryLiveIDs = Set(pageSessions.map(\.id))
+            acceptedLiveIDs.formUnion(entryLiveIDs)
+            if entry.requestedCursor == nil {
+                staleCachedIDsToPrune.formUnion(
+                    staleCachedPreviewSessionIDs(
+                        in: nextSessions,
+                        workspaceID: entry.workspace.id,
+                        runtimeProvider: normalizedRuntime,
+                        keepingLiveIDs: entryLiveIDs
+                    )
+                )
+            }
             let resolvedPageSessions: [AgentSession]
             if protectAuthoritative {
                 resolvedPageSessions = pageSessions.map { incoming in
@@ -1305,6 +1320,13 @@ extension SessionStore {
         if nextDirectoryIDs != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = nextDirectoryIDs
         }
+        if !acceptedEntries.isEmpty {
+            let prunedStale = staleCachedIDsToPrune.subtracting(acceptedLiveIDs)
+            if !prunedStale.isEmpty {
+                nextSessions.removeAll { prunedStale.contains($0.id) }
+            }
+            clearCachedPreviewMarkers(for: acceptedLiveIDs.union(prunedStale))
+        }
         if !allPreparedSessions.isEmpty {
             ingestSessionContexts(allPreparedSessions)
         }
@@ -1328,6 +1350,9 @@ extension SessionStore {
                 )
             }
             clearWorkspaceUnavailable(entry.workspace.id)
+        }
+        if !acceptedEntries.isEmpty {
+            scheduleSessionIndexDiskCachePersist()
         }
         // 以整批落库后的行判断是否可展示。稀疏页可能继承到最新的子会话归属。
         if settlement == .completedDirectoryPhase || acceptedFirstPageIDs.contains(where: { id in
@@ -1425,6 +1450,7 @@ extension SessionStore {
             }
         }
         if !preparedDiscovered.isEmpty {
+            clearCachedPreviewMarkers(for: Set(preparedDiscovered.map(\.id)))
             ingestSessionContexts(preparedDiscovered)
         }
         var next = sessions
@@ -1442,6 +1468,9 @@ extension SessionStore {
         }
         if next != sessions {
             sessions = next
+        }
+        if !preparedDiscovered.isEmpty || !revokedSessionIDs.isEmpty {
+            scheduleSessionIndexDiskCachePersist()
         }
     }
 
@@ -1595,8 +1624,15 @@ extension SessionStore {
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
+            markLiveSessionsArrived(
+                prepared,
+                workspaceID: workspace.id,
+                runtimeProvider: normalizedRuntime,
+                pruneMissingCachedForScope: cursor == nil
+            )
             mergeSessionPage(prepared)
             clearWorkspaceUnavailable(workspace.id)
+            scheduleSessionIndexDiskCachePersist()
         }
 
         let listable = prepared.filter { session in

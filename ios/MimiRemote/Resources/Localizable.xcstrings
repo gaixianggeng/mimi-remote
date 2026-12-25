@@ -43614,6 +43614,60 @@
         }
       }
     },
+    "ui.session_cache_last_synced_at": {
+      "comment": "Subtle banner shown when displaying the cached session index after sync finished or timed out. %@ is a short formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Last synced %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 上次同步于 %@"
+          }
+        }
+      }
+    },
+    "ui.session_cache_showing": {
+      "comment": "Fallback subtle banner shown when displaying the cached session index without a formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存"
+          }
+        }
+      }
+    },
+    "ui.session_cache_syncing": {
+      "comment": "Subtle banner shown when displaying the cached session index while background sync is running.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 正在同步"
+          }
+        }
+      }
+    },
     "ui.session_completed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {

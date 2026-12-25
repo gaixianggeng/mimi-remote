@@ -157,6 +157,7 @@ extension SessionStore {
 
         let olderLoadedSessions = canonicalProjectSessions.filter { session in
             guard shouldRetainSessionMissingFromFreshPage(session),
+                  !cachedPreviewSessionIDs.contains(session.id),
                   !knownIDs.contains(session.id) else {
                 return false
             }
@@ -904,6 +905,7 @@ extension SessionStore {
     }
 
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
+        pruneCachedPreviewSessionIDs(validSessionIDs: validSessionIDs)
         codexSessionSync.prune(validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity
         // 继续留在字典里没有业务价值，长时间浏览大量历史时还会慢慢堆内存。
