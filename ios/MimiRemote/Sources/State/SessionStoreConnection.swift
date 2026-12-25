@@ -341,6 +341,9 @@ extension SessionStore {
         webSocketStatusLease = eventLease
         // 先同步发布建连阶段，再启动异步订阅；避免本轮身份已切换而状态还属于旧连接。
         setWebSocketStatus(.connecting)
+        if session.isRunning {
+            markResumingTurnWaitStarted(for: session.id)
+        }
         conversationStore.resetLiveTranscript(sessionID: session.id)
         syncRuntimeActivity(with: session)
         runtimeEventFlushTasks[eventLease]?.cancel()
@@ -430,6 +433,7 @@ extension SessionStore {
                 suspendWebSocketForNetworkLoss(sessionID: sessionID)
                 return
             }
+            clearResumingTurnWait(for: sessionID)
             cancelWebSocketReconnect(resetAttempts: false)
             webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
             setActiveWriterConflict(false, sessionID: sessionID)
@@ -655,6 +659,8 @@ extension SessionStore {
         appStore.markCredentialsInvalid()
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         cancelWebSocketReconnect(resetAttempts: true)
@@ -1809,6 +1815,7 @@ extension SessionStore {
     }
 
     func clearRuntimeActivity(sessionID: SessionID) {
+        clearResumingTurnWait(for: sessionID)
         guard runtimeActivityBySessionID[sessionID] != nil else {
             return
         }
@@ -2879,6 +2886,8 @@ extension SessionStore {
         networkRecoveryTask = nil
         networkSuspendedSessionID = nil
         appLifecycleSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         sessionSearchTask?.cancel()
         sessionSearchTask = nil
         sessionSearchGeneration &+= 1

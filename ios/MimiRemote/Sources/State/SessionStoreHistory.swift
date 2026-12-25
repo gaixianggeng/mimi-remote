@@ -1092,6 +1092,86 @@ extension SessionStore {
         )
         replaceHistoryItemEnrichment(page: page, sessionID: sessionID)
         updateHistorySavingsNotice(sessionID: sessionID, page: page)
+        convergeRunningSessionFromAuthoritativeHistoryPage(page, sessionID: sessionID)
+    }
+
+    /// 完整权威首屏落地时，如 `turnStates` 已明确证明当前运行回合进入终态（且其后无新运行回合），
+    /// 立刻收敛本地陈旧的 `isRunning` / `activeTurnID` 并记下本地完成凭据，
+    /// 既不让无关列表刷新或额外 WebSocket 往返拖住界面，也防止晚到的旧列表快照把状态拉回运行中。
+    func convergeRunningSessionFromAuthoritativeHistoryPage(
+        _ page: HistoryMessagesPage,
+        sessionID: SessionID
+    ) {
+        let hasNotice = !(page.notice ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        guard page.loadMode == .full, !hasNotice, !page.turnStates.isEmpty else {
+            historyConfirmedInProgressTurnIDBySessionID.removeValue(forKey: sessionID)
+            return
+        }
+        if let latestInProgress = page.turnStates.last(where: { $0.lifecycle == .inProgress }) {
+            historyConfirmedInProgressTurnIDBySessionID[sessionID] = latestInProgress.id
+        } else {
+            historyConfirmedInProgressTurnIDBySessionID.removeValue(forKey: sessionID)
+        }
+        guard let session = sessionsByID[sessionID],
+              session.isRunning,
+              canControlSession(session),
+              !session.isHeldOnComputer,
+              !isAwaitingSessionCreation(session) else {
+            return
+        }
+        let completedTurnID: TurnID
+        let terminalLifecycle: ConversationTurnLifecycle
+        if let activeTurnID = session.activeTurnID, !activeTurnID.isEmpty {
+            guard let turnIndex = page.turnStates.lastIndex(where: { $0.id == activeTurnID }),
+                  page.turnStates[turnIndex].lifecycle.isTerminal,
+                  page.turnStates.dropFirst(turnIndex + 1).allSatisfy({ $0.lifecycle.isTerminal }) else {
+                return
+            }
+            completedTurnID = activeTurnID
+            terminalLifecycle = page.turnStates[turnIndex].lifecycle
+        } else {
+            guard !conversationStore.hasLocallyUnreconciledUserDelivery(sessionID: sessionID),
+                  let latest = page.turnStates.last,
+                  latest.lifecycle.isTerminal,
+                  page.turnStates.allSatisfy({ $0.lifecycle.isTerminal }) else {
+                return
+            }
+            completedTurnID = latest.id
+            terminalLifecycle = latest.lifecycle
+        }
+
+        let turnDates = page.messages.compactMap { message -> Date? in
+            guard message.turnID == completedTurnID, !message.isTimestampFallback else { return nil }
+            return message.updatedAt ?? message.createdAt
+        }
+        let completedUpdatedAt = turnDates.max() ?? session.updatedAt
+        let nextStatus = terminalLifecycle == .failed
+            ? SessionStatus.failed.rawValue
+            : SessionStatus.completed.rawValue
+        markSessionLocallyCompleted(
+            sessionID,
+            completedTurnIDs: [session.activeTurnID, completedTurnID],
+            updatedAt: completedUpdatedAt
+        )
+        updateSession(sessionID) { item in
+            item.status = nextStatus
+            item.activeTurnID = nil
+            item.pendingApproval = nil
+            item.pendingUserInput = nil
+        }
+        var completion = SessionContextSnapshot(
+            sessionID: sessionID,
+            status: SessionContextStatus(type: nextStatus),
+            updatedAt: Date()
+        )
+        completion.progressChanges = [.init(turnID: completedTurnID, sequence: page.snapshotSeq, ended: true)]
+        contextStore.upsert(completion, fallbackSessionID: sessionID)
+        cancelTurnCompletionReconciliation(sessionID: sessionID)
+        clearForegroundActivity(sessionID: sessionID)
+        clearRuntimeActivity(sessionID: sessionID)
+        clearResumingTurnWait(for: sessionID)
     }
 
     func updateHistorySavingsNotice(sessionID: SessionID, page: HistoryMessagesPage) {

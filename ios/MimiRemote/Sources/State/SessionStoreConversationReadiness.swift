@@ -176,17 +176,71 @@ extension SessionStore {
             return openingTimeline
         }
         guard let sessionID, let session = sessionsByID[sessionID] else { return nil }
+        let readiness = conversationReadiness(for: session)
         let status = ConversationLiveStatus.make(
             session: session, messages: source.messages,
             foregroundActivity: foregroundActivity(for: session.id),
             runtimeActivity: runtimeActivitySnapshot(for: session.id),
             tokenCounter: turnOutputTokensBySessionID[session.id],
-            readiness: conversationReadiness(for: session)
+            readiness: readiness,
+            resumingSince: readiness == .resumingTurn ? resumingTurnStartedAtBySessionID[session.id] : nil,
+            resumingFeedback: readiness == .resumingTurn ? resumingFeedback(for: session) : nil
         )
         return ConversationTimelineFrame(
             selection: currentSelectionLease(), connectionGeneration: webSocketConnectionGeneration,
             source: source, session: session, status: status
         )
+    }
+
+    func markResumingTurnWaitStarted(
+        for sessionID: SessionID?,
+        at now: Date = Date(),
+        overwrite: Bool = false
+    ) {
+        guard let sessionID else { return }
+        if !overwrite, resumingTurnStartedAtBySessionID[sessionID] != nil {
+            return
+        }
+        resumingTurnStartedAtBySessionID[sessionID] = now
+    }
+
+    /// 前台恢复开始时（包括 Tailcat 唤醒前与凭据恢复前）立刻记下本轮等待起点，
+    /// 保证久置重开或恢复耗时偏长时，尾部状态行按真实阶段提示而不是伪装「思考中…」。
+    func noteForegroundResumeStarting(at now: Date = Date()) {
+        guard let suspendedID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID else { return }
+        markResumingTurnWaitStarted(for: suspendedID, at: now, overwrite: true)
+    }
+
+    func clearResumingTurnWait(for sessionID: SessionID? = nil) {
+        if let sessionID {
+            guard resumingTurnStartedAtBySessionID[sessionID] != nil else { return }
+            resumingTurnStartedAtBySessionID.removeValue(forKey: sessionID)
+        } else if !resumingTurnStartedAtBySessionID.isEmpty {
+            resumingTurnStartedAtBySessionID.removeAll()
+        }
+    }
+
+    func resumingFeedback(for session: AgentSession) -> ConversationLiveStatus.ResumingFeedback {
+        if historyLoadJobsBySessionID[session.id] != nil {
+            return .syncing
+        }
+        let ownsSocket = connectedSessionID == session.id && connectedHostScope == appStore.activeHostScope
+        if isEstablishingConnection
+            || networkSuspendedSessionID == session.id
+            || (ownsSocket && webSocketStatus == .connecting) {
+            return .connecting
+        }
+        return .syncing
+    }
+
+    func hasHistoryConfirmedInProgressTurn(for session: AgentSession) -> Bool {
+        guard let confirmedTurnID = historyConfirmedInProgressTurnIDBySessionID[session.id] else {
+            return false
+        }
+        if let activeTurnID = session.activeTurnID, !activeTurnID.isEmpty {
+            return confirmedTurnID == activeTurnID
+        }
+        return true
     }
 
     func isLoadingEarlierHistory(sessionID: SessionID?) -> Bool {
@@ -302,6 +356,7 @@ extension SessionStore {
     /// 后台沿用前台恢复的读取边界，避免把快照已包含的正文再当作增量追加。
     func resumeCachedTurn(_ session: AgentSession, selection: SessionSelectionLease) {
         resumingTurnSelection = selection
+        markResumingTurnWaitStarted(for: session.id, overwrite: true)
         let generation = beginRecoveryHistoryGeneration()
         let connection = webSocketConnectionGeneration
         Task { [weak self] in
@@ -313,6 +368,16 @@ extension SessionStore {
             let refreshed = await self.reconcileHistoryForRecovery(
                 sessionID: session.id, generation: generation, reconcilesSessionState: false
             )
+            guard self.isSelectionLeaseCurrent(selection), self.recoveryHistoryGeneration == generation,
+                  self.webSocketConnectionGeneration == connection else { return }
+            // 权威首屏若未能通过 turnStates 确认仍在运行（例如未带 turnStates 的旧通道），
+            // 立即做一次状态点读，避免已结束会话继续卡到后续 WebSocket 建连后才收敛。
+            if refreshed,
+               let current = self.selectedSession,
+               current.isRunning,
+               !self.hasHistoryConfirmedInProgressTurn(for: current) {
+                await self.reconcileSessionStateAfterHistoryRefresh(current, selection: selection)
+            }
             guard self.isSelectionLeaseCurrent(selection), self.recoveryHistoryGeneration == generation,
                   self.webSocketConnectionGeneration == connection, self.connectedSessionID == nil,
                   let current = self.selectedSession,
