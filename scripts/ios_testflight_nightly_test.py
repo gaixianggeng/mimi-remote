@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -329,6 +331,219 @@ class PayloadTest(unittest.TestCase):
                 self.assertTrue(nightly.ios_changed(restored, commit()))
             finally:
                 os.chdir(original)
+
+
+class ArchiveMachoAuditTest(unittest.TestCase):
+    """Offline tests for ios_testflight_ci.sh Mach-O SDK + Xcode Swift runtime audit."""
+
+    CI_SCRIPT = Path(__file__).with_name("ios_testflight_ci.sh")
+
+    def _run_audit(self, archive_files, toolchain_files, sdk_version="27.3"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "MimiRemote.xcarchive"
+            toolchain = root / "XcodeDefault.xctoolchain"
+            swiftc = toolchain / "usr/bin/swiftc"
+            swiftc.parent.mkdir(parents=True)
+            swiftc.write_text("#!/bin/sh\nexit 0\n")
+            swiftc.chmod(0o755)
+
+            registry = {}
+
+            def write_fake_macho(path, spec):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("FAKE_MACHO\n")
+                path.chmod(0o755)
+                registry[str(path)] = spec
+
+            for rel, spec in archive_files.items():
+                write_fake_macho(archive / rel, spec)
+            for rel, spec in toolchain_files.items():
+                write_fake_macho(toolchain / "usr/lib" / rel, spec)
+
+            reg_path = root / "registry.json"
+            reg_path.write_text(json.dumps({"swiftc": str(swiftc), "files": registry}))
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            file_stub = fake_bin / "file"
+            file_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"reg = json.loads(open({str(reg_path)!r}).read())['files']\n"
+                "target = sys.argv[-1]\n"
+                "print('Mach-O 64-bit executable arm64' if target in reg else 'ASCII text')\n"
+            )
+            file_stub.chmod(0o755)
+
+            xcrun_stub = fake_bin / "xcrun"
+            xcrun_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"data = json.loads(open({str(reg_path)!r}).read())\n"
+                "reg = data['files']\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--find', 'swiftc']:\n"
+                "    print(data['swiftc'])\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['lipo', '-archs']:\n"
+                "    spec = reg[args[2]]\n"
+                "    print(' '.join(s['arch'] for s in spec))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['dwarfdump', '--uuid']:\n"
+                "    target = args[2]\n"
+                "    for s in reg[target]:\n"
+                "        if s.get('uuid'):\n"
+                "            print(f\"UUID: {s['uuid']} ({s['arch']}) {target}\")\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == 'vtool':\n"
+                "    arch = None\n"
+                "    if len(args) >= 4 and args[1] == '-arch':\n"
+                "        arch = args[2]\n"
+                "        target = args[-1]\n"
+                "    else:\n"
+                "        target = args[-1]\n"
+                "    for s in reg[target]:\n"
+                "        if arch is not None and s['arch'] != arch:\n"
+                "            continue\n"
+                "        print(f\"{target} (architecture {s['arch']}):\")\n"
+                "        cmd = s.get('cmd', 'LC_BUILD_VERSION')\n"
+                "        print(f'      cmd {cmd}')\n"
+                "        if s.get('platform'):\n"
+                "            print(f\" platform {s['platform']}\")\n"
+                "        if s.get('sdk'):\n"
+                "            print(f\"      sdk {s['sdk']}\")\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            xcrun_stub.chmod(0o755)
+
+            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            return subprocess.run(
+                [
+                    "/bin/bash",
+                    "-c",
+                    'set -euo pipefail; IOS_TESTFLIGHT_CI_LIB_ONLY=1 source "$1"; audit_archive_macho_binaries "$2" "$3"',
+                    "audit-test",
+                    str(self.CI_SCRIPT),
+                    str(archive),
+                    sdk_version,
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_accepts_verified_thinned_xcode_swift_compatibility_dylib(self):
+        app_bin = [{"arch": "arm64", "uuid": "11111111-1111-1111-1111-111111111111", "platform": "IOS", "sdk": "27.3"}]
+        span_arm64 = {"arch": "arm64", "uuid": "6974D1D0-F9DA-36D0-904C-AC1E7CFBA2B4", "platform": "IOS", "sdk": "27.0"}
+        span_arm64e = {"arch": "arm64e", "uuid": "B14324FE-811D-3A66-9DAA-DF31AC1ED5D8", "platform": "IOS", "sdk": "27.0"}
+        res = self._run_audit(
+            archive_files={
+                "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": [span_arm64],
+                "Products/Applications/MimiRemote.app/PlugIns/MimiCarStatusWidget.appex/Frameworks/libswiftCompatibilitySpan.dylib": [span_arm64],
+            },
+            toolchain_files={
+                "swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": [span_arm64, span_arm64e],
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("verified Xcode Swift runtime: swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib", res.stdout)
+
+    def test_rejects_uuid_sdk_platform_path_and_slice_mismatches(self):
+        app_bin = [{"arch": "arm64", "uuid": "11111111-1111-1111-1111-111111111111", "platform": "IOS", "sdk": "27.3"}]
+        tc_span = [{"arch": "arm64", "uuid": "6974D1D0-F9DA-36D0-904C-AC1E7CFBA2B4", "platform": "IOS", "sdk": "27.0"}]
+        cases = [
+            (
+                "app binary sdk mismatch",
+                {"Products/Applications/MimiRemote.app/MimiRemote": [{"arch": "arm64", "uuid": "11111111-1111-1111-1111-111111111111", "platform": "IOS", "sdk": "27.0"}]},
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "different toolchain uuid (beta/stale xcode)",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": [
+                        {"arch": "arm64", "uuid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", "platform": "IOS", "sdk": "27.0"}
+                    ],
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "same uuid but sdk tampered",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": [
+                        {"arch": "arm64", "uuid": "6974D1D0-F9DA-36D0-904C-AC1E7CFBA2B4", "platform": "IOS", "sdk": "26.4"}
+                    ],
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "extra slice without uuid",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": [
+                        tc_span[0],
+                        {"arch": "x86_64", "platform": "IOSSIMULATOR", "sdk": "27.0"},
+                    ],
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "non-ios platform slice",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": [
+                        {"arch": "arm64", "uuid": "6974D1D0-F9DA-36D0-904C-AC1E7CFBA2B4", "platform": "IOSSIMULATOR", "sdk": "27.0"}
+                    ],
+                },
+                {
+                    "swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": [
+                        {"arch": "arm64", "uuid": "6974D1D0-F9DA-36D0-904C-AC1E7CFBA2B4", "platform": "IOSSIMULATOR", "sdk": "27.0"}
+                    ]
+                },
+            ),
+            (
+                "third-party framework dylib",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/ThirdParty.framework/ThirdParty": tc_span,
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "unknown libswift dylib not in toolchain",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftFake.dylib": tc_span,
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "libswift dylib outside Frameworks",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/libswiftCompatibilitySpan.dylib": tc_span,
+                },
+                {"swift-6.2/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+            (
+                "swift_static directory must not match",
+                {
+                    "Products/Applications/MimiRemote.app/MimiRemote": app_bin,
+                    "Products/Applications/MimiRemote.app/Frameworks/libswiftCompatibilitySpan.dylib": tc_span,
+                },
+                {"swift_static/iphoneos/libswiftCompatibilitySpan.dylib": tc_span},
+            ),
+        ]
+        for label, archive_files, toolchain_files in cases:
+            with self.subTest(label):
+                res = self._run_audit(archive_files, toolchain_files)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed: {res.stdout}")
+                self.assertIn("SDK mismatch", res.stderr)
 
 
 if __name__ == "__main__":
