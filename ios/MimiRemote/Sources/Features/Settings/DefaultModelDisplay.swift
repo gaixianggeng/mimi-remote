@@ -870,6 +870,8 @@ private extension DefaultModelRuntime {
             return "Antigravity"
         case .deepseek:
             return "DeepSeek"
+        case .pi:
+            return "Pi"
         }
     }
 
@@ -883,6 +885,8 @@ private extension DefaultModelRuntime {
             return .antigravity
         case .deepseek:
             return .deepSeek
+        case .pi:
+            return .pi
         }
     }
 }

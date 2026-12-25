@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 @MainActor
@@ -91,6 +92,7 @@ final class AppStore: ObservableObject {
     /// 换档案就换一份新表，旧 bundle 的迟到写入只落在旧表里。
     private var runtimeRoutes = AppServerRuntimeRouteStore()
     private var runtimeRoutesHostKey: String?
+    let piThreadListChanges = PassthroughSubject<String, Never>()
     /// SessionStore 注入：Runtime 对没有被页面订阅的会话收到的权威快照（#683）。
     /// 只保存一份；bundle 换代（切主机、快速切换）时由 `activeRuntimeBundle` 的 didSet 重新挂上。
     var codexReceiptObserver: ((SessionID, CodexReadReceipt) -> Void)?

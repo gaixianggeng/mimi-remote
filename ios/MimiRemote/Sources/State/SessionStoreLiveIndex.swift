@@ -165,6 +165,16 @@ extension AppStore {
             }
         }
         Task { await runtime.setReceiptObserver(receive) }
+        if let pi = try? bundle.runtime(for: "pi") {
+            Task {
+                await pi.setPiThreadListObserver { [weak self, weak bundle] cwd in
+                    Task { @MainActor in
+                        guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                        self.piThreadListChanges.send(cwd)
+                    }
+                }
+            }
+        }
         bundle.setSessionIndexObserver { [weak self, weak bundle] session in
             Task { @MainActor in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }

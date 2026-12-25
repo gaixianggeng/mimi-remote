@@ -744,7 +744,7 @@ func sanitizeThreadForkResponse(payload []byte) ([]byte, json.RawMessage, error)
 // 应当显式纳入这里，而不是靠这个函数悄悄改变语义。
 func (p *appServerGatewayPolicy) enforcesInboundThreadAuthorization() bool {
 	switch normalizeAppServerRuntimeID(p.runtimeID) {
-	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID:
+	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID:
 		return true
 	default:
 		return false
@@ -768,6 +768,17 @@ func (p *appServerGatewayPolicy) inboundServerRequestAllowed(rawParams json.RawM
 
 func (p *appServerGatewayPolicy) inboundNotificationAllowed(frame *appServerGatewayFrame) bool {
 	method := strings.TrimSpace(frame.Method)
+	if method == "_mimi/pi/threadListChanged" {
+		// 只允许提示已授权目录重新拉取列表。新会话仍须经 thread/list 响应授权。
+		params, err := decodeGatewayParams(frame.Params)
+		cwd, _ := params["cwd"].(string)
+		if normalizeAppServerRuntimeID(p.runtimeID) != appServerRuntimePiID || p.router == nil ||
+			err != nil || len(params) != 1 || !filepath.IsAbs(cwd) {
+			return false
+		}
+		scope, ok := p.router.gatewayReadOnlyScopeForHistoryPath(cwd)
+		return ok && scope.realPath == cwd
+	}
 	if _, ok := inboundGlobalNotificationMethods[method]; ok {
 		return true
 	}
@@ -1121,7 +1132,7 @@ func appServerServerRequestAllowed(runtimeID string, method string) bool {
 // runtime 仍保持原样透传，不改既有语义。
 func appServerRuntimeRedactsInlineImages(runtimeID string) bool {
 	switch normalizeAppServerRuntimeID(runtimeID) {
-	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID:
+	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID:
 		return true
 	default:
 		return false

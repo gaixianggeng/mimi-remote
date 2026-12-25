@@ -372,11 +372,11 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
     func testEnabledRuntimesParsingPreservesOrderAndGuardsLastEnabled() {
         XCTAssertEqual(
             WorkspaceSessionRuntimeChoice.enabledRuntimes(from: nil),
-            [.codex, .claude, .agy, .deepseek]
+            [.codex, .claude, .agy, .deepseek, .pi]
         )
         XCTAssertEqual(
             WorkspaceSessionRuntimeChoice.enabledRuntimes(from: ""),
-            [.codex, .claude, .agy, .deepseek]
+            [.codex, .claude, .agy, .deepseek, .pi]
         )
         XCTAssertEqual(
             WorkspaceSessionRuntimeChoice.enabledRuntimes(from: "deepseek,codex"),

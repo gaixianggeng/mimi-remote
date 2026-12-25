@@ -488,7 +488,7 @@ extension CodexAppServerSessionRuntime {
         case "turn/completed", "thread/closed":
             return true
         case "item/completed":
-            return runtimeProvider == "claude" && notification.replaySequence != nil
+            return (runtimeProvider == "claude" || runtimeProvider == "pi") && notification.replaySequence != nil
         default:
             return false
         }

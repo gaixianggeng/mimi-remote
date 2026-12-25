@@ -1,0 +1,119 @@
+import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
+import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
+import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
+import { base, type Registration } from "./registration.ts";
+
+export type Wire = Record<string, any>;
+
+export interface Receipt {
+  id: string;
+  signature: string;
+  turn: string;
+  timestamp?: number;
+}
+
+export function receipts(id: string): Receipt[] {
+  const path = `${base(id)}.receipts`;
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+}
+
+export function lookup(id: string, cwd?: string): Registration {
+  try {
+    const record: Registration = JSON.parse(readFileSync(`${base(id)}.json`, "utf8"));
+    if (record.id === id && realpathSync(record.cwd) === record.cwd &&
+        (cwd === undefined || realpathSync(cwd) === record.cwd)) return record;
+  } catch { /* do not disclose local paths */ }
+  throw RpcError.invalidParams("Pi 会话不存在或不属于此工作区");
+}
+
+export function textOf(message: Wire): string {
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  return message.content.filter((c: Wire) => c.type === "text").map((c: Wire) => c.text).join("");
+}
+
+// iOS only projects live userMessage events with a clientId. A desktop
+// prompt has no phone-generated ID, so derive one identically on replay.
+export function messageItem(message: Wire, clientId = `pi-native-${message.timestamp}`): ThreadItem {
+  const text = textOf(message);
+  return message.role === "user"
+    ? { type: "userMessage", id: `u-${message.timestamp}`, clientId, content: [{ type: "text", text, text_elements: [] }] }
+    : { type: "agentMessage", id: `a-${message.timestamp}`, text, phase: null, memoryCitation: null, delivery: null, questions: null };
+}
+
+export function toolItem(id: string, name: string, result?: Wire, failed = false): ThreadItem {
+  return { type: "dynamicToolCall", id, namespace: "pi", tool: name, arguments: {},
+    status: result ? (failed ? "failed" : "completed") : "inProgress",
+    success: result ? !failed : null, durationMs: null,
+    contentItems: result ? [{ type: "inputText", text: textOf(result).slice(0, 8192) }] : null };
+}
+
+export function newTurn(timestamp: number): Turn {
+  return { id: String(timestamp), rootTurnId: null, items: [], itemsView: "full", status: "inProgress",
+    error: null, startedAt: Math.floor(timestamp / 1000), completedAt: null, durationMs: null };
+}
+
+export function finish(turn: Turn, status: Turn["status"], end: number) {
+  turn.status = status;
+  turn.completedAt = Math.floor(end / 1000);
+  turn.durationMs = Math.max(0, end - Number(turn.id));
+  if (status === "failed") {
+    turn.error = { message: "Pi 执行失败，请在电脑上检查模型和登录状态", codexErrorInfo: null,
+      additionalDetails: null, misalignment: null };
+  }
+}
+
+// A Pi JSONL file is an append-only tree. Only the live leaf (or Pi's
+// last persisted entry on cold open) and its ancestors belong to this chat.
+export async function history(record: Registration, leaf?: string | null) {
+  const turns: Turn[] = [];
+  let preview = "", name: string | null = null, updated = record.created;
+  if (!record.file || !existsSync(record.file)) return { turns, preview, name, updated };
+  if (!lstatSync(record.file).isFile()) throw RpcError.invalidParams("Pi 会话文件不可用");
+  let header = false;
+  const entries = new Map<string, Wire>();
+  let tail: string | null = null;
+  const invalid = RpcError.invalidParams("Pi 会话记录与工作区不匹配或不完整");
+  for await (const line of readLines(createReadStream(record.file))) {
+    if (line.type !== "line") throw invalid;
+    let entry: Wire;
+    try { entry = JSON.parse(line.text); } catch { throw invalid; }
+    if (!header) {
+      if (entry.type !== "session" || entry.id !== record.id || realpathSync(entry.cwd) !== record.cwd) throw invalid;
+      header = true;
+      continue;
+    }
+    if (!entry.id) continue;
+    if (entry.type === "session_info" && typeof entry.name === "string") name = entry.name;
+    tail = entry.id;
+    entries.set(entry.id, entry);
+  }
+  if (!header) throw invalid;
+  const branch: Wire[] = [];
+  for (let id = leaf === undefined ? tail : leaf; id;) {
+    const entry = entries.get(id);
+    if (!entry) throw invalid;
+    entries.delete(id);
+    if (entry.type === "message" && entry.message) branch.push(entry.message);
+    id = entry.parentId;
+  }
+  const submitted = new Map(receipts(record.id).map((receipt) => [receipt.timestamp, receipt]));
+  for (const msg of branch.reverse()) {
+    if (!Number.isFinite(msg.timestamp)) continue;
+    updated = Math.max(updated, msg.timestamp);
+    const client = msg.role === "user" ? submitted.get(msg.timestamp) : undefined;
+    if (msg.role === "user") {
+      preview ||= textOf(msg).slice(0, 240);
+      if (!client || client.turn !== turns.at(-1)?.id) turns.push(newTurn(msg.timestamp));
+    }
+    const turn = turns.at(-1);
+    if (!turn) continue;
+    if ((msg.role === "user" || msg.role === "assistant") && textOf(msg)) turn.items.push(messageItem(msg, client?.id));
+    if (msg.role === "toolResult") turn.items.push(toolItem(msg.toolCallId, msg.toolName, msg, msg.isError));
+    const status = msg.stopReason === "aborted" ? "interrupted" : msg.stopReason === "error" ? "failed" : "completed";
+    finish(turn, status, msg.timestamp);
+  }
+  return { turns, preview, name, updated };
+}

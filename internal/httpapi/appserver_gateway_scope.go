@@ -82,6 +82,13 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	if hasDangerousConfigSandbox(params["config"]) {
 		return validated, fmt.Errorf("dangerFullAccess 不允许通过 config 使用")
 	}
+	// A Pi turn can originate on the desktop. Require mobile consent even
+	// for steering; sanitizedGatewayTurnSteerParams strips it before forwarding.
+	if runtimeID == appServerRuntimePiID && (method == "thread/start" || method == "turn/start" || method == "turn/steer") {
+		if !gatewayAllowsNoApproval(runtimeID, method, params) || params["approvalPolicy"] != "never" {
+			return validated, fmt.Errorf("Pi 仅支持显式完全访问，请确认电脑端的 Pi 工具权限")
+		}
+	}
 	if runtimeID == "claude" && gatewayAllowsNoApproval(runtimeID, method, params) {
 		if probe := r.claudeBridgeProbe(); !probe.fullAccessAvailable() {
 			if probe.Adapter != nil {
@@ -197,7 +204,7 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	allowsControlledGlobalList := method == "thread/list" &&
 		(runtimeID == appServerRuntimeCodexID ||
 			runtimeID == appServerRuntimeClaudeID ||
-			runtimeID == appServerRuntimeAgyID)
+			runtimeID == appServerRuntimeAgyID || runtimeID == appServerRuntimePiID)
 	if requiresGatewayCWD(method) && !allowsControlledGlobalList {
 		if !validated.hasCWD {
 			return validated, fmt.Errorf("%s.cwd 必须来自 projects allowlist 或 browse_roots", method)
@@ -820,8 +827,8 @@ func hasApprovalPolicyNever(value any) bool {
 
 func gatewayAllowsNoApproval(runtimeID string, method string, params map[string]any) bool {
 	runtimeID = normalizeAppServerRuntimeID(runtimeID)
-	// Codex、Claude 与 Antigravity 同规则：只有显式完全访问才携带 approvalPolicy=never。
-	if runtimeID != appServerRuntimeCodexID && runtimeID != appServerRuntimeClaudeID && runtimeID != appServerRuntimeAgyID {
+	// 只有显式完全访问才携带 approvalPolicy=never。
+	if runtimeID != appServerRuntimeCodexID && runtimeID != appServerRuntimeClaudeID && runtimeID != appServerRuntimeAgyID && runtimeID != appServerRuntimePiID {
 		return false
 	}
 	if profileID, ok := gatewayPermissionProfileID(params["permissions"]); ok && runtimeID == "codex" {
@@ -831,6 +838,11 @@ func gatewayAllowsNoApproval(runtimeID string, method string, params map[string]
 	case "thread/start", "thread/resume", "thread/fork":
 		sandbox, ok := gatewayStringParam(params, "sandbox")
 		return ok && normalizePolicyValue(sandbox) == "dangerfullaccess"
+	case "turn/steer":
+		if runtimeID != appServerRuntimePiID {
+			return false
+		}
+		fallthrough
 	case "turn/start", "thread/settings/update":
 		sandbox, _ := params["sandboxPolicy"].(map[string]any)
 		sandboxType, ok := gatewayStringParam(sandbox, "type")

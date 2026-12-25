@@ -110,7 +110,7 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         client.runtimeChannelAvailability = ["deepseek": true]
         let partial = await store.checkRuntimeAvailability(expectedHostScope: scope, now: Date())
         guard case .checked(let partialObservation) = partial else { return XCTFail("Expected a partial check") }
-        XCTAssertEqual(store.runtimeAvailability(since: partialObservation), ["agy": false, "claude": false, "deepseek": true])
+        XCTAssertEqual(store.runtimeAvailability(since: partialObservation), ["agy": false, "claude": false, "pi": false, "deepseek": true])
         XCTAssertEqual(store.confirmedRuntimeProviders, ["codex", "deepseek"])
 
         client.runtimeChannelErrors = []
@@ -422,14 +422,14 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
             probed.append($0)
             return false
         }
-        XCTAssertEqual(probed, [.agy, .deepseek])
+        XCTAssertEqual(probed, [.agy, .deepseek, .pi])
 
         probed = []
         await WorkspaceSessionRuntimeChoice.recheckUnavailable(in: []) {
             probed.append($0)
             return false
         }
-        XCTAssertEqual(probed, [.claude, .agy, .deepseek], "空集合时 Codex 是兜底可用项，不需要重探")
+        XCTAssertEqual(probed, [.claude, .agy, .deepseek, .pi], "空集合时 Codex 是兜底可用项，不需要重探")
     }
 
     func testRuntimeMissingFromAggregateIsFilledByTargetedFetch() async {

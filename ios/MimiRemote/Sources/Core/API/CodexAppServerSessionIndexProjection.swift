@@ -56,6 +56,10 @@ extension CodexAppServerSessionRuntime {
         sessionIndexObserver = observer
     }
 
+    func setPiThreadListObserver(_ observer: @escaping @Sendable (String) -> Void) {
+        piThreadListObserver = observer
+    }
+
     func setMemberIndexObserver(_ observer: (@Sendable (MemberIndexUpdate) -> Void)?) {
         memberIndexObserver = observer
         publishMemberQueues()

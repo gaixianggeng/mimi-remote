@@ -155,7 +155,7 @@ func (c *connectedClientRegistry) snapshot() connectedClientSnapshot {
 			ConnectedAt:  group.since,
 			SessionScope: group.scope,
 		}
-		for _, runtimeID := range []string{appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, connectedHarnessRuntime} {
+		for _, runtimeID := range []string{appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, connectedHarnessRuntime, appServerRuntimePiID} {
 			if group.refs[runtimeID] > 0 {
 				item.Runtimes = append(item.Runtimes, runtimeID)
 			}
@@ -170,11 +170,11 @@ func (c *connectedClientRegistry) snapshot() connectedClientSnapshot {
 // 旧版常驻连接的会话名包含安装标记。网关诊断也不应将它直接写入日志。
 func isClientSessionName(value string) bool {
 	name := strings.TrimSuffix(value, "-probe")
-	if len(name) < 36 || name[32] != '-' {
+	if len(name) < 35 || name[32] != '-' {
 		return false
 	}
 	switch name[33:] {
-	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID:
+	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID:
 		_, err := uuid.Parse(name[:32])
 		return err == nil
 	default:

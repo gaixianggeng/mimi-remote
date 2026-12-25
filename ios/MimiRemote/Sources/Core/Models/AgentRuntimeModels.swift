@@ -1285,6 +1285,16 @@ struct AgentDelta: Codable, Hashable {
     let text: String
     let role: MessageRole?
     let kind: MessageKind?
+    /// Pi 的流式增量与历史快照共享同一个 item 内的 UTF-8 结束位置。
+    var utf8End: Int? = nil
+
+    func canAppend(_ next: AgentDelta) -> Bool {
+        guard role == next.role, kind == next.kind else { return false }
+        guard let end = utf8End, let nextEnd = next.utf8End else {
+            return utf8End == nil && next.utf8End == nil
+        }
+        return end >= 0 && nextEnd >= end && nextEnd - end == next.text.utf8.count
+    }
 }
 
 struct LogDelta: Codable, Hashable {

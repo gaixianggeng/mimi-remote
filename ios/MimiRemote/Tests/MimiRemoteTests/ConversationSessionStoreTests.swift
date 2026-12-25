@@ -246,6 +246,10 @@ extension ConversationDataFlowTests {
                     return SessionsPage(sessions: [claudeSession])
                 case "agy":
                     return SessionsPage(sessions: [agySession])
+                case "pi":
+                    return SessionsPage(sessions: [makeSession(
+                        id: "pi-global", projectID: project.id, title: "Pi", status: "history", source: "pi"
+                    )])
                 case "deepseek":
                     return SessionsPage(sessions: [harnessSession])
                 default:
@@ -265,12 +269,12 @@ extension ConversationDataFlowTests {
 
         XCTAssertEqual(
             client.requestedControlledGlobalRuntimes,
-            ["codex", "claude", "agy", "deepseek"],
+            ["codex", "claude", "agy", "pi", "deepseek"],
             "每个支持的 runtime 都要遍历，且顺序稳定"
         )
         XCTAssertEqual(
             Set(store.sessions.map(\.id)),
-            ["codex-global", "claude-global", "agy-global", "harness-global"],
+            ["codex-global", "claude-global", "agy-global", "pi-global", "harness-global"],
             "各 runtime 的结果并进同一份 canonical sessions"
         )
     }
