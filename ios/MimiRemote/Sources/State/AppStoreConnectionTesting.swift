@@ -177,14 +177,27 @@ extension AppStore {
             markCredentialsInvalid()
             return false
         }
-        if Self.isInstallationIdentityError(error) {
-            installationIdentityFailureScope = ConnectionProbeScope(self)
+        if Self.blocksBusinessSuccessConnectionCalibration(error) {
+            nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
         }
         if usesTailcatExperiment {
             onTailcatPreflightFailure?(error)
         }
         connectionStatus = .failed(error.localizedDescription)
         lastError = error.localizedDescription
+        return false
+    }
+
+    static func blocksBusinessSuccessConnectionCalibration(_ error: Error) -> Bool {
+        if isInstallationIdentityError(error) || error is ProtocolCompatibilityError {
+            return true
+        }
+        if case AgentAPIError.server(let status, _) = error, status == 426 {
+            return true
+        }
+        if case CodexAppServerConnectionError.transport(let underlying) = error {
+            return blocksBusinessSuccessConnectionCalibration(underlying)
+        }
         return false
     }
 
@@ -307,7 +320,7 @@ extension AppStore {
               !requiresRePairing,
               !isCredentialMemorySuspended,
               authenticatedCredentialFingerprint != nil,
-              installationIdentityFailureScope != ConnectionProbeScope(self) else {
+              nonCalibratablePreflightFailureScope != ConnectionProbeScope(self) else {
             return
         }
         if isTailcatExperimentModeEnabled, tailcatExperimentEndpoint == nil {

@@ -1628,8 +1628,15 @@ extension SessionStore {
         guard isCurrent() else { return }
 
         resumeNativeHarnessHostEvents()
+        let isConnectionFailed: Bool
+        if case .failed = appStore.connectionStatus {
+            isConnectionFailed = true
+        } else {
+            isConnectionFailed = false
+        }
         let shouldVerifyTailcatRoute = rebuiltTailcatRoute
-        async let verified: Void = verifyRecoveredTailcatRoute(ifNeeded: shouldVerifyTailcatRoute)
+        let shouldVerifyRoute = rebuiltTailcatRoute || isConnectionFailed
+        async let verified: Void = verifyRecoveredTailcatRoute(ifNeeded: shouldVerifyRoute)
         if networkSuspendedSessionID != nil || appLifecycleSuspendedSessionID != nil {
             await resumeNetworkTraffic(reloadWorkspaceCatalog: shouldVerifyTailcatRoute) { isCurrent() }
         } else {
@@ -1658,6 +1665,8 @@ extension SessionStore {
                     reuseRecent: false,
                     consistency: .fastIndexed
                 )
+            } else {
+                await refreshSessionLibraryIndex()
             }
         }
         await verified

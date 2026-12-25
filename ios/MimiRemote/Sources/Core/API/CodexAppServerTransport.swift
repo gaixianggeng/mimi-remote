@@ -222,6 +222,7 @@ private final class CodexWebSocketPingResumer: @unchecked Sendable {
 final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     private let session: URLSession
     private let maximumMessageSize: Int
+    private let stateLock = NSLock()
     private var task: URLSessionWebSocketTask?
     private var credentialFingerprint: String?
 
@@ -231,6 +232,13 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     ) {
         self.session = session
         self.maximumMessageSize = max(1, maximumMessageSize)
+    }
+
+    private func activeTaskSnapshot() -> (task: URLSessionWebSocketTask, credentialFingerprint: String?)? {
+        stateLock.withLock {
+            guard let task else { return nil }
+            return (task, credentialFingerprint)
+        }
     }
 
     static func makeConnectRequest(url: URL, token: String) -> URLRequest {
@@ -254,40 +262,46 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         var request = Self.makeConnectRequest(url: url, token: token)
         request.setValue(htmlBinding, forHTTPHeaderField: CodexHTMLAccess.header)
         request.setValue(artifactCapabilities, forHTTPHeaderField: CodexHTMLAccess.capabilitiesHeader)
-        credentialFingerprint = connectionCredentialFingerprint(token)
+        let nextFingerprint = connectionCredentialFingerprint(token)
         let nextTask = session.webSocketTask(with: request)
         WebSocketMessageLimits.apply(to: nextTask, maximumMessageSize: maximumMessageSize)
-        task = nextTask
+        let replacedTask = stateLock.withLock { () -> URLSessionWebSocketTask? in
+            let previous = task
+            task = nextTask
+            credentialFingerprint = nextFingerprint
+            return previous
+        }
+        replacedTask?.cancel(with: .goingAway, reason: nil)
         nextTask.resume()
     }
 
     func send(_ text: String) async throws {
-        guard let task else {
+        guard let snapshot = activeTaskSnapshot() else {
             throw CodexAppServerConnectionError.disconnected
         }
         do {
-            try await task.send(.string(text))
+            try await snapshot.task.send(.string(text))
         } catch {
             throw Self.mappedTaskError(
                 error,
-                response: task.response,
-                credentialFingerprint: credentialFingerprint
+                response: snapshot.task.response,
+                credentialFingerprint: snapshot.credentialFingerprint
             )
         }
     }
 
     func receive() async throws -> String? {
-        guard let task else {
+        guard let snapshot = activeTaskSnapshot() else {
             throw CodexAppServerConnectionError.disconnected
         }
         let message: URLSessionWebSocketTask.Message
         do {
-            message = try await task.receive()
+            message = try await snapshot.task.receive()
         } catch {
             throw Self.mappedTaskError(
                 error,
-                response: task.response,
-                credentialFingerprint: credentialFingerprint
+                response: snapshot.task.response,
+                credentialFingerprint: snapshot.credentialFingerprint
             )
         }
         switch message {
@@ -303,10 +317,11 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     /// 有界 WebSocket Ping 探活。半开 NAT/DERP 链路下 `sendPing` 回调可能永不触发，
     /// 必须与本地超时和 Task 取消竞态收敛，避免探测本身形成新的挂起点。
     func sendPing(timeout: TimeInterval) async throws {
-        guard let currentTask = task else {
+        guard let snapshot = activeTaskSnapshot() else {
             throw CodexAppServerConnectionError.disconnected
         }
-        let capturedFingerprint = credentialFingerprint
+        let currentTask = snapshot.task
+        let capturedFingerprint = snapshot.credentialFingerprint
         let boundedTimeout = max(0.05, timeout)
         let resumer = CodexWebSocketPingResumer()
         let timeoutWorkItem = DispatchWorkItem {
@@ -340,9 +355,13 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     }
 
     func close() async {
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
-        credentialFingerprint = nil
+        let existingTask = stateLock.withLock { () -> URLSessionWebSocketTask? in
+            let current = task
+            task = nil
+            credentialFingerprint = nil
+            return current
+        }
+        existingTask?.cancel(with: .goingAway, reason: nil)
     }
 
     static func mappedTaskError(
@@ -517,7 +536,8 @@ actor CodexAppServerConnection {
     private var confirmedThreadSettings: [String: [String: CodexAppServerJSONValue]] = [:]
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    private var livenessProbeTask: Task<Bool, Never>?
+    private var activeLivenessProbe: (id: UInt64, task: Task<Bool, Never>)?
+    private var nextLivenessProbeID: UInt64 = 0
     private var connectionEpoch: UInt64 = 0
     private var lastInboundActivity: ContinuousClock.Instant = .now
     private var isConnected = false
@@ -558,7 +578,7 @@ actor CodexAppServerConnection {
 
     deinit {
         heartbeatTask?.cancel()
-        livenessProbeTask?.cancel()
+        activeLivenessProbe?.task.cancel()
         receiveTask?.cancel()
         notificationContinuation?.finish()
         serverRequestContinuation?.finish()
@@ -935,7 +955,7 @@ actor CodexAppServerConnection {
         guard isConnected, isInitialized else { return }
         let epoch = connectionEpoch
         let timeout = readOnlyTimeoutProbeTimeout
-        if livenessProbeTask != nil { return }
+        if activeLivenessProbe != nil { return }
         Task { [weak self] in
             _ = await self?.runSingleFlightLivenessProbe(epoch: epoch, timeout: timeout)
         }
@@ -943,15 +963,17 @@ actor CodexAppServerConnection {
 
     private func runSingleFlightLivenessProbe(epoch: UInt64, timeout: TimeInterval) async -> Bool {
         guard isConnected, isInitialized, connectionEpoch == epoch else { return false }
-        if let existing = livenessProbeTask {
-            return await existing.value
+        if let existing = activeLivenessProbe {
+            return await existing.task.value
         }
+        nextLivenessProbeID &+= 1
+        let probeID = nextLivenessProbeID
         let transport = self.transport
         let probeTask = Task<Bool, Never> { [weak self] in
             do {
                 try await transport.sendPing(timeout: timeout)
                 guard !Task.isCancelled else { return false }
-                return await self?.recordLivenessProbeSucceeded(epoch: epoch) ?? false
+                return await self?.recordLivenessProbeSucceeded(epoch: epoch, probeID: probeID) ?? false
             } catch {
                 guard !Task.isCancelled else { return false }
                 if error is CancellationError {
@@ -963,17 +985,19 @@ actor CodexAppServerConnection {
                 return false
             }
         }
-        livenessProbeTask = probeTask
+        activeLivenessProbe = (id: probeID, task: probeTask)
         let alive = await probeTask.value
-        if connectionEpoch == epoch {
-            livenessProbeTask = nil
+        if activeLivenessProbe?.id == probeID {
+            activeLivenessProbe = nil
         }
         return alive
     }
 
-    private func recordLivenessProbeSucceeded(epoch: UInt64) -> Bool {
+    private func recordLivenessProbeSucceeded(epoch: UInt64, probeID: UInt64) -> Bool {
         guard isConnected, isInitialized, connectionEpoch == epoch else { return false }
-        livenessProbeTask = nil
+        if activeLivenessProbe?.id == probeID {
+            activeLivenessProbe = nil
+        }
         lastInboundActivity = .now
         return true
     }
@@ -997,8 +1021,8 @@ actor CodexAppServerConnection {
     private func cancelLivenessTasks() {
         heartbeatTask?.cancel()
         heartbeatTask = nil
-        livenessProbeTask?.cancel()
-        livenessProbeTask = nil
+        activeLivenessProbe?.task.cancel()
+        activeLivenessProbe = nil
     }
 
     private func sendRequestEnvelope(

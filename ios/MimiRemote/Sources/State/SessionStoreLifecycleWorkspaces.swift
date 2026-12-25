@@ -899,7 +899,9 @@ extension SessionStore {
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
             }
-            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
+            if !result.isFromCache && !result.isStale {
+                reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
+            }
 
             if isSelectionLeaseCurrent(foregroundLease),
                let selectedSessionID = foregroundLease.sessionID,
@@ -1134,7 +1136,9 @@ extension SessionStore {
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
             }
-            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
+            if !result.isFromCache && !result.isStale {
+                reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
+            }
             AppDiagnostics.record(
                 stage: .sessionList,
                 result: .succeeded,

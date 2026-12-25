@@ -58,7 +58,7 @@ final class AppStore: ObservableObject {
     let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
     private var runningPreflight: ConnectionProbeScope?
-    var installationIdentityFailureScope: ConnectionProbeScope?
+    var nonCalibratablePreflightFailureScope: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
     var onTailcatPreflightFailure: ((Error) -> Void)?
     private var automaticSettingsConnectionTestState: AutomaticSettingsConnectionTestState = .pending
@@ -1396,7 +1396,7 @@ final class AppStore: ObservableObject {
                     needsCapabilityRefreshAfterDisconnect = false
                 }
                 rememberVerifiedTailcatRoute()
-                installationIdentityFailureScope = nil
+                nonCalibratablePreflightFailureScope = nil
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
                 lastError = nil

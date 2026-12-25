@@ -175,6 +175,49 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         await connection.disconnect()
     }
 
+    func testSingleFlightLivenessProbeCoalescesConcurrentChecksAndAllowsSequentialProbes() async throws {
+        let gate = AsyncGate()
+        let spy = PingSpyCodexAppServerTransport(pingHandler: { _ in
+            await gate.wait()
+        })
+        let connection = CodexAppServerConnection(
+            transport: spy,
+            requestTimeout: 2,
+            heartbeatInterval: nil,
+            pingTimeout: 1
+        )
+        try await connectFakeAppServer(connection, transport: spy.inner)
+
+        let first = Task { await connection.checkLiveness(timeout: 1) }
+        let second = Task { await connection.checkLiveness(timeout: 1) }
+        try await waitUntil(timeout: 2) {
+            await spy.pingCallCount() == 1
+        }
+        await gate.releaseAll()
+        let firstAlive = await first.value
+        let secondAlive = await second.value
+        XCTAssertTrue(firstAlive)
+        XCTAssertTrue(secondAlive)
+        let coalescedCount = await spy.pingCallCount()
+        XCTAssertEqual(coalescedCount, 1, "并发探活必须 single-flight 合并为一次 Ping")
+
+        // 第一轮探活结束后，新一轮探活仍能正常发起并保持独立 single-flight 句柄。
+        await gate.reset()
+        let third = Task { await connection.checkLiveness(timeout: 1) }
+        let fourth = Task { await connection.checkLiveness(timeout: 1) }
+        try await waitUntil(timeout: 2) {
+            await spy.pingCallCount() == 2
+        }
+        await gate.releaseAll()
+        let thirdAlive = await third.value
+        let fourthAlive = await fourth.value
+        XCTAssertTrue(thirdAlive)
+        XCTAssertTrue(fourthAlive)
+        let secondRoundCount = await spy.pingCallCount()
+        XCTAssertEqual(secondRoundCount, 2)
+        await connection.disconnect()
+    }
+
     // MARK: - 2. NWPath Interface / VPN Signature Change Awareness & Debouncing
 
     func testNetworkPathSignatureChangeDebouncesAndRecoversTailcatSocketAndSessions() async throws {
@@ -350,6 +393,122 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 90_000_000)
         XCTAssertNil(store.networkRecoveryTask)
         XCTAssertEqual(sessionsFetchCount, fetchCountBeforeRevokedSwitch)
+    }
+
+    func testNetworkPathChangeRecoversFailedStatusAndLibraryWhenNoProjectSelected() async throws {
+        let suiteName = "TransportStability.NWPathNoProject.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-nwpath-noproject",
+            displayName: "NWPath NoProject Mac",
+            endpoint: "http://127.0.0.1:8787",
+            lastSuccessfulAt: nil,
+            installationID: "install-nwpath-noproject",
+            connectionRoute: .customTailcat
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token-nwpath-noproject", profileID: profile.id)
+        try tokenStore.saveTailcatAddress("tailcat:nwpath-noproject", profileID: profile.id)
+
+        let preflightCounter = CallCounter()
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in
+                await preflightCounter.increment()
+            },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "1.0.0", installationID: "install-nwpath-noproject")
+            }
+        )
+        let tailcatRuntime = TailcatDiscoSpyRuntime(endpoint: "http://127.0.0.1:49209")
+        let tailcatController = TailcatExperimentController(
+            appStore: appStore,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: tailcatRuntime,
+            localEndpointProbe: { _ in true },
+            bridge: .init(
+                isAvailable: true,
+                generatePrivateKey: { "privkey:stub" },
+                publicKey: { _ in "nodekey:stub" }
+            )
+        )
+        let ready = await tailcatController.prepareRoute(appStore: appStore)
+        XCTAssertTrue(ready)
+        try await waitUntil(timeout: 2) {
+            await tailcatRuntime.discoPingCount() >= 1
+        }
+        await tailcatRuntime.resetCounters()
+
+        let project = makeProject(id: "proj_library_only")
+        let session = makeSession(
+            id: "sess_library_only",
+            projectID: project.id,
+            title: "全库会话",
+            status: "completed",
+            source: "codex"
+        )
+        var libraryFetchCount = 0
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [session],
+            messagesResult: []
+        )
+        client.workspacePageHandler = { _, _ in
+            libraryFetchCount += 1
+            return SessionsPage(sessions: [session])
+        }
+        let wifi = NetworkPathSignature(
+            status: .satisfied,
+            usesWiFi: true,
+            interfaceIdentifiers: ["en0#1"],
+            gatewayIdentifiers: ["192.168.1.1"]
+        )
+        let pathSource = SignatureNetworkPathStatusSource(initialStatus: .satisfied, initialSignature: wifi)
+        let workspaceStore = RecentWorkspaceStore(defaults: defaults)
+        workspaceStore.save([AgentWorkspace(project: project)], profileID: profile.id)
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: workspaceStore,
+            tailcatExperimentController: tailcatController,
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: pathSource,
+            networkPathChangeDebounceNanoseconds: 40_000_000
+        )
+
+        // 工作区目录已加载但未选中任何项目，且连接处于 .failed；Tailcat 原地保留同一端口恢复。
+        store.reloadRecentWorkspaces()
+        store.loadedWorkspaceCatalogScope = appStore.activeHostScope
+        store.selectedProjectID = nil
+        appStore.connectionStatus = .failed("切网前探测失败")
+        appStore.lastError = "切网前探测失败"
+
+        let cellular = NetworkPathSignature(
+            status: .satisfied,
+            usesCellular: true,
+            isExpensive: true,
+            interfaceIdentifiers: ["pdp_ip0#2"],
+            gatewayIdentifiers: ["10.0.0.1"]
+        )
+        pathSource.emit(.satisfied, signature: cellular)
+        try await waitUntil(timeout: 2) { store.networkRecoveryTask != nil }
+        let recoveryTask = try XCTUnwrap(store.networkRecoveryTask)
+        await recoveryTask.value
+
+        let preflightCalls = await preflightCounter.value()
+        XCTAssertEqual(preflightCalls, 1, "Tailcat 原地复用端口且状态为 .failed 时也必须执行 preflight 验证")
+        XCTAssertTrue(appStore.connectionStatus.isConnected)
+        XCTAssertGreaterThanOrEqual(libraryFetchCount, 1, "未选中项目时路径切换应刷新会话库索引")
     }
 
     // MARK: - 3. Preflight Timeout Alignment, Healthy Channel Reuse & Business Status Calibration
@@ -555,17 +714,37 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         await store.refreshAll(autoAttach: false)
         XCTAssertEqual(appStore.connectionStatus, .connected(ActiveConnectionRoute.configured.statusTitle))
         XCTAssertNil(appStore.lastError)
+        // 等待 refreshAll 延迟触发的后台会话库刷新完成，避免它与下一步的纯缓存命中测试并发竞态。
+        try await Task.sleep(nanoseconds: 50_000_000)
+        if let job = store.sessionLibraryIndexRefreshJob {
+            await job.task.value
+        }
 
-        // 3. 周期性 refreshSessions 成功也能收敛残留 .failed。
+        // 3. 2s 本地缓存命中不得把 .failed 误校正为 .connected；真实网络请求成功才应收敛。
         appStore.connectionStatus = .failed("偶发探测超时")
         appStore.lastError = "偶发探测超时"
         await store.refreshSessions(forProjectID: project.id, showLoading: false)
+        XCTAssertEqual(
+            appStore.connectionStatus,
+            .failed("偶发探测超时"),
+            "refreshSessions 命中本地 2s 短缓存时没有发生网络往返，不得校正 .failed"
+        )
+        let workspace = try XCTUnwrap(store.workspacesByID[project.id])
+        _ = await store.sessionLibraryPage(workspace: workspace, consistency: .fastIndexed)
+        XCTAssertEqual(
+            appStore.connectionStatus,
+            .failed("偶发探测超时"),
+            "sessionLibraryPage 命中本地短缓存时不得校正 .failed"
+        )
+
+        // 绕过短缓存发出真实网络请求成功后，残留 .failed 收敛为 .connected。
+        await store.refreshSessions(forProjectID: project.id, showLoading: false, reuseRecent: false)
         XCTAssertEqual(appStore.connectionStatus, .connected(ActiveConnectionRoute.configured.statusTitle))
         XCTAssertNil(appStore.lastError)
 
         // 4. 正在 .testing 时不干扰主动探测状态。
         appStore.connectionStatus = .testing
-        await store.refreshSessions(forProjectID: project.id, showLoading: false)
+        await store.refreshSessions(forProjectID: project.id, showLoading: false, reuseRecent: false)
         XCTAssertEqual(appStore.connectionStatus, .testing)
 
         // 5. Tailcat 开启但缺少本地端口时保持 fail-closed，不误校正为 .connected。
@@ -581,6 +760,110 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         XCTAssertTrue(appStore.requiresRePairing)
         guard case .failed = appStore.connectionStatus else {
             return XCTFail("凭据失效终态绝不能被改写为已连接")
+        }
+    }
+
+    func testSessionLibraryPageCapturesHostScopeBeforeAwaitPreventingCrossHostCalibration() async throws {
+        let suiteName = "TransportStability.CrossHostCalibration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in }
+        )
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.10:8787",
+            token: "token-host-a",
+            profileTarget: .newProfile(id: "host-a", displayName: "Host A"),
+            installationID: "install-a"
+        ))
+
+        let projectA = makeProject(id: "proj_host_a")
+        let sessionA = makeSession(
+            id: "sess_host_a",
+            projectID: projectA.id,
+            title: "Host A 会话",
+            status: "completed",
+            source: "codex"
+        )
+        let requestStarted = AsyncGate()
+        let releaseResponse = AsyncGate()
+        let client = MockSessionStoreClient(projects: [projectA], sessions: [sessionA], messagesResult: [])
+        client.workspacePageHandler = { _, _ in
+            await requestStarted.releaseAll()
+            await releaseResponse.wait()
+            return SessionsPage(sessions: [sessionA])
+        }
+        let workspaceStore = RecentWorkspaceStore(defaults: defaults)
+        workspaceStore.save([AgentWorkspace(project: projectA)], profileID: "host-a")
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: workspaceStore,
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let workspaceA = store.ensureWorkspace(for: projectA)
+
+        // 省略显式 hostScope 参数，模拟在途请求跨越主机切换后才返回。
+        let fetchTask = Task {
+            await store.sessionLibraryPage(workspace: workspaceA, consistency: .authoritative)
+        }
+        try await waitUntil(timeout: 2) {
+            await requestStarted.isReleased()
+        }
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787",
+            token: "token-host-b",
+            profileTarget: .newProfile(id: "host-b", displayName: "Host B"),
+            installationID: "install-b"
+        ))
+        appStore.connectionStatus = .failed("Host B 不可达")
+        appStore.lastError = "Host B 不可达"
+
+        await releaseResponse.releaseAll()
+        _ = await fetchTask.value
+
+        XCTAssertEqual(appStore.activeConnectionProfileID, "host-b")
+        XCTAssertEqual(
+            appStore.connectionStatus,
+            .failed("Host B 不可达"),
+            "旧主机 A 的迟到业务成功绝不能把当前主机 B 的 .failed 误校正为 .connected"
+        )
+    }
+
+    func testProtocolIncompatibilityPreflightFailureBlocksBusinessSuccessCalibration() async throws {
+        let protocolErrors: [Error] = [
+            ProtocolCompatibilityError.serverTooOld(serverRevision: 1, minimumServerRevision: 2),
+            AgentAPIError.server(status: 426, message: "protocol upgrade required"),
+            CodexAppServerConnectionError.transport(AgentAPIError.server(status: 426, message: "ws 426"))
+        ]
+        for (index, failure) in protocolErrors.enumerated() {
+            let store = makeIsolatedPreflightStore(
+                routeProbeTimeout: 2,
+                installationID: "install-proto-\(index)",
+                routeProbe: { _, _, _ in throw failure },
+                routeVersionProbe: { _, _, _ in
+                    VersionResponse(name: "agentd", version: "1.0.0", installationID: "install-proto-\(index)")
+                }
+            )
+            let connected = await store.preflightConnection(force: true)
+            XCTAssertFalse(connected)
+            guard case .failed = store.connectionStatus else {
+                return XCTFail("协议不兼容预检应落到 .failed")
+            }
+
+            store.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: store.activeHostScope)
+            guard case .failed = store.connectionStatus else {
+                return XCTFail("协议不兼容（\(failure)）绝不能被业务成功响应洗白为已连接")
+            }
         }
     }
 
@@ -868,4 +1151,33 @@ private actor CallCounter {
     private var count = 0
     func increment() { count += 1 }
     func value() -> Int { count }
+}
+
+private actor AsyncGate {
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func isReleased() -> Bool {
+        released
+    }
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func releaseAll() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func reset() {
+        released = false
+    }
 }
