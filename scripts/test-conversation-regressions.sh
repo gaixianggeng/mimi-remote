@@ -376,6 +376,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/WorktreeHandoffCancellationTests \
   -only-testing:MimiRemoteTests/CodexSessionStateTests \
   -only-testing:MimiRemoteTests/SessionArchiveReconciliationTests \
+  -only-testing:MimiRemoteTests/SessionConnectionRecoveryUXTests \
   -only-testing:MimiRemoteTests/LocalCompletionSupersededTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testManualWorkspaceRefreshRestartsFromFirstCursor \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testManualSessionLibraryRefreshRestartsDirectoryPageFromFirstCursor \

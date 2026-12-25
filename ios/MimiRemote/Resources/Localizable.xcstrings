@@ -43614,6 +43614,23 @@
         }
       }
     },
+    "ui.session_check_connection": {
+      "comment": "Secondary button on session list failure view and diagnostics action label to open Devices and connection diagnostics.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查连接"
+          }
+        }
+      }
+    },
     "ui.session_completed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -44111,6 +44128,125 @@
           "stringUnit": {
             "state": "translated",
             "value": "任务运行中追加消息时，「排队」会等本轮结束后发送，「引导」会尝试影响本轮回复。"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_diagnostics_hint": {
+      "comment": "Accessibility hint for tapping the top session list reconnect banner to view connection diagnostics.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View connection diagnostics"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看连接诊断"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_host_service_unavailable": {
+      "comment": "Concise banner message on session list when the computer was reached but Mimi Remote host service is unavailable.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer service unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端服务暂时不可用"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_offline": {
+      "comment": "Concise banner message on session list when cached sessions are visible while the device is offline.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No internet connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无网络连接"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_peer_unreachable": {
+      "comment": "Concise banner message on session list when the relay is reachable but the computer is not responding.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer not responding"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑暂无响应"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_relay_unreachable": {
+      "comment": "Concise banner message on session list when the relay service cannot be reached.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot reach relay service"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法连上中转服务"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_relay_unreachable_vpn_proxy": {
+      "comment": "Concise banner message on session list when the relay cannot be reached while a VPN or proxy is active.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay unreachable · VPN or proxy active"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中转不可达 · 已开启 VPN/代理"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_retry": {
+      "comment": "Compact one-tap retry button label on the top reconnect banner when sessions are visible.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
           }
         }
       }

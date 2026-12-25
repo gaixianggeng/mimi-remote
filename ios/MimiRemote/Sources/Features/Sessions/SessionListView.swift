@@ -114,6 +114,11 @@ enum SessionListPresentationState: Equatable {
     case runtimeUnavailable(String)
     case loadFailed(String)
 
+    /// 宽屏目录分页页脚仅在列表有真实会话内容时展示，避免在错误/空态下方纵向叠加第二套错误文案。
+    var showsWideWorkspacePageFooter: Bool {
+        self == .content
+    }
+
     /// 连接字标、会话加载和搜索的圆环都在整页居中显示。
     var showsCenteredLoading: Bool {
         switch self {
@@ -223,6 +228,7 @@ struct SessionListView: View {
     @Environment(\.sessionListRenderCovered) private var externalRenderCovered
     @Environment(\.compactSearchOverridesAllWorkspaces) private var overridesAllWorkspacesForSearch
     @Environment(\.compactSingleCanvasBridge) private var compactSingleCanvasBridge
+    @Environment(\.sessionConnectionAutoRecovery) private var connectionAutoRecovery
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
@@ -362,7 +368,7 @@ struct SessionListView: View {
                                 tokens: tokens,
                                 isEmbeddedCompactScroll: false
                             )
-                            if let directoryKey, !presentationState.showsCenteredLoading {
+                            if let directoryKey, presentationState.showsWideWorkspacePageFooter {
                                 WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
@@ -438,6 +444,12 @@ struct SessionListView: View {
                     selectedWorkspaceID: $selectedWorkspaceID,
                     onRefreshRequested: triggerLibraryRefresh
                 )
+            }
+            if let connectionAutoRecovery {
+                SessionListAutoRecoveryWorkspaceSync(coordinator: connectionAutoRecovery) {
+                    guard let key = wideDirectoryKey else { return }
+                    Task { await workspacePages.reload(key, in: sessionStore) }
+                }
             }
         }
         // 与工作区页共用浮层边距；紧凑单画布由底部三段浮栏统一提供新建入口。
@@ -1125,57 +1137,58 @@ struct SessionListView: View {
                 Text(L10n.text("ui.try_changing_keywords_or_filter_conditions"))
             }
             .accessibilityIdentifier("sessions.empty.noMatches")
-        case .networkUnavailable:
-            sessionFailureContent(
-                title: L10n.text("ui.network_is_unavailable"),
-                message: L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been"),
-                systemImage: "wifi.slash",
-                tokens: tokens
-            )
-        case .runtimeUnavailable(let message):
-            sessionFailureContent(
-                title: L10n.text("ui.session_runtime_unavailable"),
-                message: message,
-                systemImage: "exclamationmark.triangle",
-                tokens: tokens
-            )
-        case .loadFailed(let message):
-            sessionFailureContent(
-                title: L10n.text("ui.session_loading_failed"),
-                message: message,
-                systemImage: "exclamationmark.triangle",
-                tokens: tokens
+        case .networkUnavailable, .runtimeUnavailable, .loadFailed:
+            SessionListFailureUnavailableView(
+                state: state,
+                tokens: tokens,
+                onRetry: retrySessionList,
+                onOpenConnection: onConnectComputer
             )
         }
-    }
-
-    private func sessionFailureContent(
-        title: String,
-        message: String,
-        systemImage: String,
-        tokens: ThemeTokens
-    ) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: systemImage)
-        } description: {
-            Text(message)
-        } actions: {
-            Button(L10n.text("ui.try_again"), action: retrySessionList)
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(tokens.primaryActionForeground)
-                .controlSize(.large)
-                .tint(tokens.primaryAction)
-                .accessibilityIdentifier("sessions.empty.retry")
-        }
-        .accessibilityIdentifier("sessions.empty.failure")
     }
 
     private func retrySessionList() {
         guard !appStore.hasNoConfiguredHost else { return }
-        Task {
-            await appStore.preflightConnection()
-            await performLibraryRefresh()
+        let directoryKey = wideDirectoryKey
+        let refreshWideWorkspace: (@MainActor () async -> Void)? = directoryKey.map { key in
+            { await workspacePages.reload(key, in: sessionStore) }
         }
+        Task {
+            if let connectionAutoRecovery {
+                await connectionAutoRecovery.performManualRetry(
+                    appStore: appStore,
+                    sessionStore: sessionStore,
+                    tailcatController: sessionStore.tailcatExperimentController,
+                    refreshActiveWorkspace: refreshWideWorkspace
+                )
+            } else {
+                await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                    mode: .manual,
+                    appStore: appStore,
+                    sessionStore: sessionStore,
+                    tailcatController: sessionStore.tailcatExperimentController,
+                    refreshActiveWorkspace: refreshWideWorkspace
+                )
+            }
+        }
+    }
+
+    private func shouldShowReconnectBanner(presentationState: SessionListPresentationState) -> Bool {
+        let tailcat = sessionStore.tailcatExperimentController
+        return SessionListReconnectBannerState.resolve(
+            presentationState: presentationState,
+            hasNoConfiguredHost: appStore.hasNoConfiguredHost,
+            isEstablishingConnection: sessionStore.isEstablishingConnection,
+            connectionStatus: appStore.connectionStatus,
+            isMissingTailcatEndpoint: sessionStore.isMissingTailcatEndpoint,
+            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
+            appTermination: appStore.connectionTermination,
+            sessionTermination: sessionStore.connectionTermination,
+            requiresRePairing: appStore.requiresRePairing,
+            sessionErrorCategory: sessionStore.errorPresentation?.category,
+            latestTailcatFailure: tailcat?.activeFailure(for: appStore.activeConnectionProfileID),
+            networkEnvironment: tailcat?.currentNetworkEnvironment
+        ) != nil
     }
 
     @ViewBuilder
@@ -1185,6 +1198,26 @@ struct SessionListView: View {
         tokens: ThemeTokens,
         isEmbeddedCompactScroll: Bool
     ) -> some View {
+        if shouldShowReconnectBanner(presentationState: presentationState) {
+            let banner = SessionListReconnectBannerContainer(
+                presentationState: presentationState,
+                tokens: tokens,
+                onRetry: retrySessionList,
+                onOpenConnection: onConnectComputer
+            )
+            if isEmbeddedCompactScroll {
+                banner
+                    .padding(.horizontal, 20)
+                    .padding(.top, 2)
+                    .padding(.bottom, 10)
+            } else {
+                banner
+                    .listRowInsets(.init(top: 8, leading: 20, bottom: 4, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+        }
+
         if hasActiveFilters {
             let chip = activeFilterChip(tokens: tokens)
                 .sessionListReadingWidth()
