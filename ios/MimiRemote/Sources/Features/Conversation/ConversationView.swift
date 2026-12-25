@@ -196,7 +196,10 @@ struct ConversationView: View {
                 .padding(.top, layout.composerTopPadding)
                 .padding(.bottom, composerBottomPadding)
                 .background {
-                    composerReadabilityBackdrop(tokens: tokens)
+                    composerReadabilityBackdrop(
+                        tokens: tokens,
+                        bottomSafeAreaInset: proxy.safeAreaInsets.bottom
+                    )
                 }
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
@@ -579,12 +582,28 @@ struct ConversationView: View {
         }
     }
 
-    private func composerReadabilityBackdrop(tokens: ThemeTokens) -> some View {
+    /// 键盘未弹起且绘制底衬时，把底衬延伸到容器底部安全区（不跨越键盘），避免正文在输入栏与 Home Indicator 之间裸露。
+    static func shouldExtendComposerBackdropIntoBottomSafeArea(
+        paintsBackingPlate: Bool,
+        phoneKeyboardVisible: Bool?
+    ) -> Bool {
+        paintsBackingPlate && phoneKeyboardVisible != true
+    }
+
+    private func composerReadabilityBackdrop(
+        tokens: ThemeTokens,
+        bottomSafeAreaInset: CGFloat
+    ) -> some View {
         let underlay = composerChromeUnderlay
         let usesTranslucentBackdrop = underlay.paintsBackingPlate && Self.usesTranslucentComposerBackdrop(
             reduceTransparency: reduceTransparency,
             hasSoftScrollEdge: Self.systemProvidesSoftScrollEdge
         )
+        let extendsIntoBottomSafeArea = Self.shouldExtendComposerBackdropIntoBottomSafeArea(
+            paintsBackingPlate: underlay.paintsBackingPlate,
+            phoneKeyboardVisible: phoneKeyboardVisible
+        )
+        let safeAreaFillHeight = extendsIntoBottomSafeArea ? max(0, bottomSafeAreaInset) : 0
         return Group {
             if !underlay.paintsBackingPlate {
                 // 宽档玻璃卡自己折射正文。这里再铺画布或渐变，玻璃采到的就是这块底板，
@@ -598,23 +617,30 @@ struct ConversationView: View {
                 // 32% 背景色突然跳回透明，在深色代码块上形成一条明显的亮带。
                 // 字形虚化继续交给 Composer 自身的玻璃，避免叠加第二层采样。
                 // 键盘收起后，单行卡比展开卡更容易透出下方正文。按真实卡高
-                // 渐变，避免键盘动画、换行或动态字号改变时留下固定高度的色带。
+                // 渐变，避免键盘动画、换行或动态字号改变时留下固定高度的色带；
+                // 下方安全区继续承接画布纯色，避免正文在输入栏与 Home Indicator 之间裸露。
                 let canvas = tokens.conversationCanvasBackground
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: canvas.opacity(0.17), location: 0.23),
-                        .init(color: canvas.opacity(0.66), location: 0.50),
-                        .init(color: canvas.opacity(0.94), location: 0.82),
-                        .init(color: canvas, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: canvas.opacity(0.17), location: 0.23),
+                            .init(color: canvas.opacity(0.66), location: 0.50),
+                            .init(color: canvas.opacity(0.94), location: 0.82),
+                            .init(color: canvas, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    if safeAreaFillHeight > 0 {
+                        canvas.frame(height: safeAreaFillHeight)
+                    }
+                }
             }
         }
         .ignoresSafeArea(
-            edges: underlay.paintsBackingPlate && phoneKeyboardVisible == nil ? .bottom : []
+            .container,
+            edges: extendsIntoBottomSafeArea ? .bottom : []
         )
         .allowsHitTesting(false)
         .accessibilityHidden(true)
