@@ -93,6 +93,16 @@ assert_contains "$nested_docs_output" "判定：纯文档/静态内容"
 assert_not_contains "$nested_docs_output" "ios-dev.sh build-for-testing"
 assert_not_contains "$nested_docs_output" "cargo test"
 
+agent_skills_output="$(assert_plan agent_skills .agents/skills/verify/SKILL.md .agents/skills/verify/references/go-agentd.md)"
+assert_contains "$agent_skills_output" "判定：纯文档/静态内容"
+assert_contains "$agent_skills_output" "PR Gate scope：go=false, ios=false, rust=false, macos=false, docs=true"
+assert_contains "$agent_skills_output" "bash ./scripts/check-docs-static.sh"
+assert_not_contains "$agent_skills_output" "go test"
+assert_not_contains "$agent_skills_output" "ios-dev.sh"
+
+agent_skills_script_output="$(assert_plan agent_skills_script .agents/skills/verify/scripts/helper.sh)"
+assert_contains "$agent_skills_script_output" "没有验证映射"
+
 ios_output="$(assert_plan ios_only ios/MimiRemote/Sources/Features/Conversation/ConversationView.swift)"
 assert_contains "$ios_output" "iOS quick 只编译 App，不编译或运行 XCTest"
 assert_contains "$ios_output" "IOS_BUILD_EVIDENCE_REUSE=1 IOS_TARGET_MODE=simulator IOS_SIMULATOR_ID= IOS_SIMULATOR_NAME='iPad Pro 13-inch (M5)' bash ./scripts/ios-dev.sh build"

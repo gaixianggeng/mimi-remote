@@ -8,6 +8,7 @@
 | --- | --- |
 | 报告或处理问题、操作 Issue、分支、PR、完成交付 | [问题归档与执行](docs/operations/agent-guides/issues.md) |
 | 选择或执行验证、交付或 push 前 | [本地验证](CONTRIBUTING.md#本地验证)，先用 `bash ./scripts/verify-change.sh --plan` 查看计划，再按同一模式执行 quick 或 full |
+| 改动运行时行为、UI、CLI 或协议后的端到端自验 | [运行时自验技能](.agents/skills/verify/SKILL.md)（`/verify`），按受影响栈真实构建运行并做边界探测 |
 | 开 PR 或更新已有 PR 前 | [Mac Studio 预验证](docs/operations/apple-ci.md)，有适用的 Apple 或根模块 Go 任务时默认先在 Studio 跑 |
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
 | 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |

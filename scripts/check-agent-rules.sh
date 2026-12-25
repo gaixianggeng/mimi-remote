@@ -188,6 +188,9 @@ agent_docs=()
 if [[ -d docs/operations/agent-guides ]]; then
   while IFS= read -r doc; do agent_docs+=("$doc"); done < <(find docs/operations/agent-guides -name '*.md' | sort)
 fi
+if [[ -d .agents/skills ]]; then
+  while IFS= read -r doc; do agent_docs+=("$doc"); done < <(find .agents/skills -name '*.md' | sort)
+fi
 for doc in "${agent_docs[@]+"${agent_docs[@]}"}"; do
   doc_dir="$(dirname "$doc")"
   while IFS= read -r target; do
