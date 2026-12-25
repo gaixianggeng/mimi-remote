@@ -506,11 +506,11 @@ def parse_test_case_identifier(identifier: str) -> tuple[str, str] | None:
 
 def index_test_cases(test_nodes: list[object], cases: dict[tuple[str, str], dict]) -> str | None:
     """一次遍历校验 xcresulttool 结果树并按类名、方法名建索引。返回错误时不能使用部分结果。"""
-    stack: list[tuple[object, str]] = [
-        (node, f"testNodes[{idx}]") for idx, node in reversed(list(enumerate(test_nodes)))
+    stack: list[tuple[object, str, bool]] = [
+        (node, f"testNodes[{idx}]", False) for idx, node in reversed(list(enumerate(test_nodes)))
     ]
     while stack:
-        node, path = stack.pop()
+        node, path, inside_case = stack.pop()
         if not isinstance(node, dict):
             return f"结果树节点 {path} 必须是对象，实际为 {type(node).__name__}"
 
@@ -528,6 +528,9 @@ def index_test_cases(test_nodes: list[object], cases: dict[tuple[str, str], dict
                 return f"结果树节点 {path}.name 包含无法编码为 UTF-8 的字符"
 
         if node_type == "Test Case":
+            if inside_case:
+                return f"结果树节点 {path} 不能嵌套 Test Case"
+            inside_case = True
             identifier = node.get("nodeIdentifier")
             if not isinstance(identifier, str) or not identifier.strip():
                 return f"结果树节点 {path}.nodeIdentifier 必须是非空字符串"
@@ -565,7 +568,7 @@ def index_test_cases(test_nodes: list[object], cases: dict[tuple[str, str], dict
             if not isinstance(children, list):
                 return f"结果树节点 {path}.children 必须是数组，实际为 {type(children).__name__}"
             for idx in range(len(children) - 1, -1, -1):
-                stack.append((children[idx], f"{path}.children[{idx}]"))
+                stack.append((children[idx], f"{path}.children[{idx}]", inside_case))
 
     return None
 

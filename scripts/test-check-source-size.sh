@@ -100,7 +100,7 @@ write_lines "$fixture/copies/ignored.swift" 2001
 write_lines "$fixture/copies/tracked.swift" 2001
 git -C "$fixture" add -f -- copies/tracked.swift
 write_lines "$fixture/too_big.go" 2001
-if run_fixture "$fixture" "$TEMP_DIR/over.out" "$TEMP_DIR/over.err"; then
+if GIT_LITERAL_PATHSPECS=1 run_fixture "$fixture" "$TEMP_DIR/over.out" "$TEMP_DIR/over.err"; then
   fail "2001 行生产文件必须拦截"
 fi
 grep -q '源码体积超限：too_big.go (2001 行，上限 2000)' "$TEMP_DIR/over.err" \

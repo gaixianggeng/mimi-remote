@@ -710,17 +710,18 @@ fi
 preflight_count="${#checks[@]}"
 
 if [[ "$direct_go" == true ]]; then
+  # 计划按包承诺覆盖范围，不能继承 GOFLAGS 中的定向筛选或只列出用例。
+  go_test_flags="-count=1 -run=. -skip= -list="
   if [[ "$go_requires_full" == true ]]; then
-    add_check "Go 受影响范围使用完整回归" "go test ./... -count=1" "go"
+    add_check "Go 受影响范围使用完整回归" "go test ./... $go_test_flags" "go"
   elif [[ "${#go_packages[@]}" -gt 0 ]]; then
     go_test_command="go test"
     for package_path in "${go_packages[@]}"; do
       go_test_command+=" $(shell_quote "$package_path")"
     done
-    go_test_command+=" -count=1"
-    add_check "Go quick 只测试直接变更的 package" "$go_test_command" "go"
+    add_check "Go quick 只测试直接变更的 package" "$go_test_command $go_test_flags" "go"
   elif [[ "$has_contract" == false && "$has_harness_native_contract" == false ]]; then
-    add_check "Go 受影响范围无法定位 package，使用完整回归" "go test ./... -count=1" "go"
+    add_check "Go 受影响范围无法定位 package，使用完整回归" "go test ./... $go_test_flags" "go"
   fi
   if [[ "$mode" == "full" ]]; then
     add_check "Go full 补充静态分析" "go vet ./..." "go"

@@ -205,6 +205,8 @@ check_batch_files() {
 source_paths="$(mktemp "${TMPDIR:-/tmp}/mimi-source-paths.XXXXXX")"
 trap 'rm -f "$source_paths"' EXIT
 if [[ -e "$ROOT_DIR/.git" ]]; then
+  # 不能让调用方的字面路径模式把 *.go 等当作文件名，导致零文件通过。
+  unset GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
   git -C "$ROOT_DIR" ls-files --cached --others --exclude-standard -z -- \
     '*.swift' '*.go' '*.cs' '*.xaml' > "$source_paths"
 else

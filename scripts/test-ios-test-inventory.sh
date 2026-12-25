@@ -245,10 +245,13 @@ extra=',{"nodeType":"Test Case","nodeIdentifier":"AlphaTests/testExtra()","resul
 write_results "$work_root/extra.json" "$gamma$extra" "Passed"
 write_results "$work_root/skipped.json" "$gamma" "Skipped"
 write_results "$work_root/bad-retry.json" "$gamma" "Passed" ',"children":[{"nodeType":"Repetition","result":"Unknown"}]'
+# 不能把用例的附属记录当成另一个独立执行的方法，即使名字和数量都符合清单。
+write_results "$work_root/nested.json" "" "Passed" ",\"children\":[${gamma#,}]"
 expect_results_fail duplicate "重复记录用例 AlphaTests/testOne"
 expect_results_fail extra "清单之外的方法 AlphaTests/testExtra"
 expect_results_fail skipped "AlphaTests/testThree 非预期跳过"
 expect_results_fail bad-retry "缺失或不是已知的执行结果"
+expect_results_fail nested "不能嵌套 Test Case"
 
 write_results "$work_root/pr.json" "" "Passed"
 expect_results_fail pr "GammaSnapshotTests 应执行 1 个用例，实际执行 0 个"
@@ -267,7 +270,7 @@ verify_full_pr pass || fail "完整全量结果必须覆盖核心。"
 sed 's/GammaSnapshotTests\/testShot()/GammaSnapshotTests\/testUnknown()/' "$work_root/pass.json" > "$work_root/unknown.json"
 sed '/GammaSnapshotTests/s/,"result":"Passed"//' "$work_root/pass.json" > "$work_root/missing-result.json"
 sed '/GammaSnapshotTests/s/"result":"Passed"/"result":"Unknown"/' "$work_root/pass.json" > "$work_root/bad-result.json"
-for invalid in pr skipped flaky duplicate extra unknown missing-result bad-result; do
+for invalid in pr skipped flaky duplicate extra nested unknown missing-result bad-result; do
   if verify_full_pr "$invalid" >/dev/null; then
     fail "全量结果不应掩盖核心失败或方法集合变化 $invalid。"
   fi

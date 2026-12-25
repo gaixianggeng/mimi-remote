@@ -360,6 +360,7 @@ contract_full_output="$(assert_full_plan contract_full contracts/mimi-protocol/c
 assert_contains "$contract_full_output" "go test ./... -count=1"
 for plan in "$contract_http_output" "$contract_full_output"; do
   assert_contains "$plan" "go run ./internal/protocolcontract/cmd/generate --check"
+  assert_contains "$plan" "-count=1 -run=. -skip= -list="
   assert_not_contains "$plan" "check-mimi-protocol-contract.sh"
 done
 
