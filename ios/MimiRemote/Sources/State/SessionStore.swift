@@ -658,7 +658,16 @@ final class SessionStore: ObservableObject {
     @Published var settledInitialSessionLibraryProfileIDs: Set<String> = []
     var initialSessionLibraryGateTimeoutScheduledProfileIDs: Set<String> = []
     let initialSessionLibraryGateTimeout: TimeInterval = 3
-    var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob?
+    /// 后台全库索引刷新是否正在执行，供缓存预览状态条展示“正在同步”。
+    @Published private(set) var isRefreshingSessionLibraryIndex = false
+    var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob? {
+        didSet {
+            let isRefreshing = sessionLibraryIndexRefreshJob != nil
+            if isRefreshingSessionLibraryIndex != isRefreshing {
+                isRefreshingSessionLibraryIndex = isRefreshing
+            }
+        }
+    }
     /// 浏览工作区与已打开会话的项目不同；后台补齐只按当前 Host 的浏览来源排序。
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
     /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。

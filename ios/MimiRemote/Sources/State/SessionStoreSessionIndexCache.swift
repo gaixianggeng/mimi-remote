@@ -30,6 +30,10 @@ extension SessionStore {
         cachedPreviewSessionIDs.contains(sessionID)
     }
 
+    func isListableLiveSession(_ session: AgentSession) -> Bool {
+        isListableSession(session) && !cachedPreviewSessionIDs.contains(session.id)
+    }
+
     /// 冷启动或切回无内存暖快照的主机时，从磁盘缓存回放轻量会话列表。
     func hydrateSessionIndexFromDiskCacheIfNeeded() {
 #if DEBUG

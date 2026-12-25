@@ -1086,6 +1086,375 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         )
     }
 
+    func testFirstUsableLivePageFastFlushesWhileCachedPreviewsAreLoadedAndKeepsSyncingBanner() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-120)
+        let fastWorkspace = AgentWorkspace(id: "ws-fast", name: "FastRepo", path: "/work/fast", lastOpenedAt: now)
+        let slowWorkspace = AgentWorkspace(id: "ws-slow", name: "SlowRepo", path: "/work/slow", lastOpenedAt: now.addingTimeInterval(-60))
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-fast-flush")
+        appStore.connectionStatus = .connected("OK")
+
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([fastWorkspace, slowWorkspace], profileID: appStore.notificationRoutingProfileID)
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: profileID,
+                records: [
+                    makeCachedRecord(
+                        id: "s-fast-running",
+                        projectID: fastWorkspace.id,
+                        title: "Cached Active Session",
+                        status: SessionStatus.running.rawValue,
+                        recencyAt: capturedAt
+                    ),
+                    makeCachedRecord(
+                        id: "s-slow-1",
+                        projectID: slowWorkspace.id,
+                        title: "Cached Slow Session",
+                        status: SessionStatus.completed.rawValue,
+                        recencyAt: capturedAt.addingTimeInterval(-30)
+                    ),
+                ],
+                capturedAt: capturedAt
+            )
+        )
+
+        let liveFastRunning = AgentSession(
+            id: "s-fast-running",
+            projectID: fastWorkspace.id,
+            project: fastWorkspace.name,
+            dir: fastWorkspace.path,
+            title: "Live Active Session",
+            status: SessionStatus.running.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-fast-running",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let liveFastNew = AgentSession(
+            id: "s-fast-new",
+            projectID: fastWorkspace.id,
+            project: fastWorkspace.name,
+            dir: fastWorkspace.path,
+            title: "New Live Session",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-fast-new",
+            createdAt: now.addingTimeInterval(-30),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let liveSlow = AgentSession(
+            id: "s-slow-1",
+            projectID: slowWorkspace.id,
+            project: slowWorkspace.name,
+            dir: slowWorkspace.path,
+            title: "Live Slow Session",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-slow-1",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+
+        let slowGate = InitialLibrarySleepGate()
+        let timeoutGate = InitialLibrarySleepGate()
+        let client = MockSessionStoreClient(
+            projects: [fastWorkspace.project, slowWorkspace.project],
+            sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == slowWorkspace.id {
+                await slowGate.wait(0)
+                return SessionsPage(sessions: [liveSlow])
+            }
+            return SessionsPage(sessions: [liveFastRunning, liveFastNew])
+        }
+
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { client },
+            sessionListNow: { now },
+            sessionListSleep: { await timeoutGate.wait($0) },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertFalse(store.isEstablishingConnection)
+        XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+        XCTAssertEqual(store.sessionsByID["s-fast-running"]?.status, SessionStatus.idle.rawValue)
+
+        let refreshTask = Task { await store.refreshSessionLibraryIndex() }
+        await slowGate.waitUntilStarted()
+
+        // Defect 1: first usable live page must flush immediately while slow workspace is still pending.
+        XCTAssertEqual(store.sessionsByID["s-fast-running"]?.status, SessionStatus.running.rawValue)
+        XCTAssertEqual(store.sessionsByID["s-fast-running"]?.title, "Live Active Session")
+        XCTAssertNotNil(store.sessionsByID["s-fast-new"])
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-slow-1"])
+        XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
+
+        // Defect 2: background library sync must keep the cache banner in syncing state even after
+        // `isLoading` and warm-up have already cleared and `appStore.connectionStatus == .connected`.
+        XCTAssertTrue(store.isRefreshingSessionLibraryIndex)
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        let inFlightBanner = try XCTUnwrap(
+            SessionIndexCacheBannerModel.resolve(appStore: appStore, sessionStore: store, now: now)
+        )
+        XCTAssertTrue(inFlightBanner.isSyncing)
+        XCTAssertEqual(inFlightBanner.text, L10n.text("ui.session_cache_syncing"))
+
+        await slowGate.release()
+        await refreshTask.value
+        await timeoutGate.release()
+
+        XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+        XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.sessionsByID["s-slow-1"]?.title, "Live Slow Session")
+        XCTAssertNil(SessionIndexCacheBannerModel.resolve(appStore: appStore, sessionStore: store, now: now))
+    }
+
+    func testPriorityWorkspaceFastFlushesCachedPreviewsEvenWhenAnotherWorkspaceHasLiveRows() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-90)
+        let otherWorkspace = AgentWorkspace(id: "ws-other", name: "Other", path: "/work/other", lastOpenedAt: now)
+        let priorityWorkspace = AgentWorkspace(id: "ws-priority", name: "Priority", path: "/work/priority", lastOpenedAt: now.addingTimeInterval(-20))
+        let slowWorkspace = AgentWorkspace(id: "ws-slow-tail", name: "SlowTail", path: "/work/slow-tail", lastOpenedAt: now.addingTimeInterval(-40))
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-priority-flush")
+
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([otherWorkspace, priorityWorkspace, slowWorkspace], profileID: appStore.notificationRoutingProfileID)
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: profileID,
+                records: [
+                    makeCachedRecord(id: "s-other", projectID: otherWorkspace.id, title: "Other Cached", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-priority", projectID: priorityWorkspace.id, title: "Priority Cached", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-slow", projectID: slowWorkspace.id, title: "Slow Cached", recencyAt: capturedAt),
+                ],
+                capturedAt: capturedAt
+            )
+        )
+
+        let liveOther = AgentSession(
+            id: "s-other",
+            projectID: otherWorkspace.id,
+            project: otherWorkspace.name,
+            dir: otherWorkspace.path,
+            title: "Other Live",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-other",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let livePriority = AgentSession(
+            id: "s-priority",
+            projectID: priorityWorkspace.id,
+            project: priorityWorkspace.name,
+            dir: priorityWorkspace.path,
+            title: "Priority Live",
+            status: SessionStatus.running.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-priority",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let liveSlow = AgentSession(
+            id: "s-slow",
+            projectID: slowWorkspace.id,
+            project: slowWorkspace.name,
+            dir: slowWorkspace.path,
+            title: "Slow Live",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-slow",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+
+        let slowGate = InitialLibrarySleepGate()
+        let timeoutGate = InitialLibrarySleepGate()
+        let client = MockSessionStoreClient(
+            projects: [otherWorkspace.project, priorityWorkspace.project, slowWorkspace.project],
+            sessions: [],
+            workspacePages: [otherWorkspace.id: SessionsPage(sessions: [liveOther])],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == priorityWorkspace.id {
+                return SessionsPage(sessions: [livePriority])
+            }
+            if workspace.id == slowWorkspace.id {
+                await slowGate.wait(0)
+                return SessionsPage(sessions: [liveSlow])
+            }
+            return SessionsPage(sessions: [liveOther])
+        }
+
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { client },
+            sessionListNow: { now },
+            sessionListSleep: { await timeoutGate.wait($0) },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        // Pre-populate live data for `otherWorkspace` only; `priorityWorkspace` still only holds cached previews.
+        await store.refreshSessions(forProjectID: otherWorkspace.id, showLoading: false)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-priority", "s-slow"])
+
+        store.sessionLibraryPriorityScope = store.workspaceDirectoryScopeKey(for: priorityWorkspace, runtimeProvider: "codex")
+        let refreshTask = Task { await store.refreshSessionLibraryIndex() }
+        await slowGate.waitUntilStarted()
+
+        // Priority workspace's cached previews must NOT block its first live page fast flush.
+        XCTAssertEqual(store.sessionsByID["s-priority"]?.title, "Priority Live")
+        XCTAssertEqual(store.sessionsByID["s-priority"]?.status, SessionStatus.running.rawValue)
+        XCTAssertFalse(store.cachedPreviewSessionIDs.contains("s-priority"))
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-slow"])
+
+        await slowGate.release()
+        await refreshTask.value
+        await timeoutGate.release()
+        XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+    }
+
+    func testRefreshingSessionLibraryIndexResetsOnPartialFailureAndClearConnectionData() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-300)
+        let okWorkspace = AgentWorkspace(id: "ws-ok", name: "OkRepo", path: "/work/ok", lastOpenedAt: now)
+        let failingWorkspace = AgentWorkspace(id: "ws-fail", name: "FailRepo", path: "/work/fail", lastOpenedAt: now.addingTimeInterval(-60))
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-partial-sync")
+        appStore.connectionStatus = .connected("OK")
+
+        let workspaceDefaults = makeIsolatedDefaults()
+        let recentStore = RecentWorkspaceStore(defaults: workspaceDefaults)
+        recentStore.save([okWorkspace, failingWorkspace], profileID: appStore.notificationRoutingProfileID)
+
+        XCTAssertTrue(
+            cache.save(
+                profileID: profileID,
+                records: [
+                    makeCachedRecord(id: "s-ok", projectID: okWorkspace.id, title: "OK Cached", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-fail", projectID: failingWorkspace.id, title: "Fail Cached", recencyAt: capturedAt),
+                ],
+                capturedAt: capturedAt
+            )
+        )
+
+        let liveOK = AgentSession(
+            id: "s-ok",
+            projectID: okWorkspace.id,
+            project: okWorkspace.name,
+            dir: okWorkspace.path,
+            title: "OK Live",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-ok",
+            createdAt: capturedAt.addingTimeInterval(-300),
+            updatedAt: now,
+            recencyAt: now
+        )
+        let timeoutGate = InitialLibrarySleepGate()
+        let partialClient = MockSessionStoreClient(
+            projects: [okWorkspace.project, failingWorkspace.project],
+            sessions: [],
+            workspacePages: [okWorkspace.id: SessionsPage(sessions: [liveOK])],
+            workspaceSessionsError: [failingWorkspace.id: URLError(.timedOut)],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { partialClient },
+            sessionListNow: { now },
+            sessionListSleep: { await timeoutGate.wait($0) },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        await store.refreshSessionLibraryIndex()
+
+        // After refresh job retires with remaining cached rows, banner transitions truthfully to timestamp.
+        XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["s-fail"])
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        let afterFailureBanner = try XCTUnwrap(
+            SessionIndexCacheBannerModel.resolve(appStore: appStore, sessionStore: store, now: now)
+        )
+        XCTAssertFalse(afterFailureBanner.isSyncing)
+        XCTAssertNotEqual(afterFailureBanner.text, L10n.text("ui.session_cache_syncing"))
+
+        // Verify cancel/reset clears `isRefreshingSessionLibraryIndex` immediately.
+        let hangGate = InitialLibrarySleepGate()
+        let hangingClient = MockSessionStoreClient(
+            projects: [okWorkspace.project],
+            sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        hangingClient.workspacePageHandler = { _, _ in
+            await hangGate.wait(0)
+            return SessionsPage(sessions: [])
+        }
+        let resetStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recentStore,
+            clientFactory: { hangingClient },
+            sessionListNow: { now },
+            sessionListSleep: { await timeoutGate.wait($0) },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+
+        let hangingTask = Task { await resetStore.refreshSessionLibraryIndex() }
+        await hangGate.waitUntilStarted()
+        XCTAssertTrue(resetStore.isRefreshingSessionLibraryIndex)
+
+        resetStore.clearConnectionData()
+        XCTAssertFalse(resetStore.isRefreshingSessionLibraryIndex)
+
+        await hangGate.release()
+        await hangingTask.value
+        await timeoutGate.release()
+        XCTAssertFalse(resetStore.isRefreshingSessionLibraryIndex)
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() -> URL {

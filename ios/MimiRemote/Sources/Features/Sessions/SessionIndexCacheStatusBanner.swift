@@ -42,6 +42,29 @@ struct SessionIndexCacheBannerModel: Equatable {
             text: L10n.text("ui.session_cache_showing")
         )
     }
+
+    @MainActor
+    static func resolve(
+        appStore: AppStore,
+        sessionStore: SessionStore,
+        now: Date? = nil,
+        calendar: Calendar = .autoupdatingCurrent,
+        locale: Locale = .autoupdatingCurrent
+    ) -> Self? {
+        let isSyncing = sessionStore.isEstablishingConnection
+            || sessionStore.isLoading
+            || sessionStore.isRefreshingSessionLibraryIndex
+            || appStore.connectionStatus == .testing
+        return resolve(
+            isShowingCachedSessionIndex: sessionStore.isShowingCachedSessionIndex,
+            capturedAt: sessionStore.cachedSessionIndexCapturedAt,
+            isSyncing: isSyncing,
+            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
+            now: now ?? sessionStore.sessionListNow(),
+            calendar: calendar,
+            locale: locale
+        )
+    }
 }
 
 /// 挂在 `SessionListView` `.content` 顶部的轻量缓存同步指示条。
@@ -55,15 +78,9 @@ struct SessionIndexCacheStatusBannerRow: View {
     let isEmbeddedCompactScroll: Bool
 
     var body: some View {
-        let isSyncing = sessionStore.isEstablishingConnection
-            || sessionStore.isLoading
-            || appStore.connectionStatus == .testing
         if let model = SessionIndexCacheBannerModel.resolve(
-            isShowingCachedSessionIndex: sessionStore.isShowingCachedSessionIndex,
-            capturedAt: sessionStore.cachedSessionIndexCapturedAt,
-            isSyncing: isSyncing,
-            isNetworkUnavailable: sessionStore.isNetworkUnavailable,
-            now: sessionStore.sessionListNow()
+            appStore: appStore,
+            sessionStore: sessionStore
         ) {
             let banner = SessionIndexCacheStatusStrip(model: model, tokens: tokens)
                 .frame(maxWidth: WorkspaceStripLayout.maxContentWidth - 40, alignment: .leading)

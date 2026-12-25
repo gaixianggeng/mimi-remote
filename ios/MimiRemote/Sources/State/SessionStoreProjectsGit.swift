@@ -1241,14 +1241,12 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
-        var needsFirstLibraryContent = !sessions.contains {
-            isListableSession($0) && !cachedPreviewSessionIDs.contains($0.id)
-        }
+        var needsFirstLibraryContent = !sessions.contains(where: isListableLiveSession)
         let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
             !directoryScopedSessionsUnsorted(
                 workspaceID: workspace.id,
                 runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-            ).contains { isListableSession($0) && !cachedPreviewSessionIDs.contains($0.id) }
+            ).contains(where: isListableLiveSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
         var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
@@ -1271,13 +1269,13 @@ extension SessionStore {
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
-                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableLiveSession) {
                     needsFirstLibraryContent = false
                 }
                 if needsPriorityContent, self.directoryScopedSessionsUnsorted(
                     workspaceID: workspace.id,
                     runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-                ).contains(where: self.isListableSession) {
+                ).contains(where: self.isListableLiveSession) {
                     needsPriorityContent = false
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }
