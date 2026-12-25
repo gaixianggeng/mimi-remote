@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
 	"github.com/gaixianggeng/mimi-remote/internal/claudeenv"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
@@ -25,7 +26,13 @@ type handoffCommand struct {
 	Argv []string `json:"argv"`
 	// Env 是终端里必须与 Mimi 保持一致的环境变量，否则会去另一个目录找会话。
 	Env map[string]string `json:"env,omitempty"`
+	// UnsetEnv 是终端启动前需要剥离的宿主环境变量名或前缀通配（如 ANTIGRAVITY_*），
+	// 避免桌面版或 IDE 集成终端泄漏的变量把 CLI 重定向到错误的数据目录。
+	UnsetEnv []string `json:"unsetEnv,omitempty"`
 }
+
+// agy 1.5.16 起支持 --conversation <id> 直接续接 CLI 来源会话（#1683）。
+const minimumAgyHandoffVersion = "1.5.16"
 
 // 只透传决定会话存放位置的变量；其余配置（代理、令牌等）不进终端脚本。
 var handoffEnvKeys = map[string][]string{
@@ -70,7 +77,7 @@ func runHandoffCommand(args []string) error {
 func runHandoffCommandWithWriter(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("handoff-command", flag.ContinueOnError)
 	configPath := fs.String("config", config.DefaultPath(), "配置文件路径")
-	runtimeID := fs.String("runtime", "", "codex 或 claude")
+	runtimeID := fs.String("runtime", "", "codex、claude 或 agy")
 	threadID := fs.String("thread", "", "会话 ID")
 	cwd := fs.String("cwd", "", "会话的工作目录（绝对路径）")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -129,7 +136,29 @@ func buildHandoffCommand(cfg config.Config, runtimeID, threadID, cwd string) (ha
 			return handoffCommand{}, err
 		}
 		return handoffCommand{CWD: cwd, Argv: []string{cli.Path, "--resume", threadID}, Env: handoffEnv("claude", cfg.Claude.Env)}, nil
+	case "agy":
+		// 解析 CLI 与终端启动都必须剥离 ANTIGRAVITY_* 与 __CFBundleIdentifier，
+		// 确保 agy 读写 CLI 数据目录而不是桌面版目录（#1683）。
+		env := agybridge.BuildEnv(cfg.Agy.Env)
+		cli, err := handoffResolveRuntime(context.Background(), agentsetup.AgyRuntime(cfg.Agy, minimumAgyHandoffVersion, env))
+		if err != nil {
+			if errors.Is(err, agentsetup.ErrRuntimeIncompatible) {
+				if strings.TrimSpace(cli.Version) != "" {
+					return handoffCommand{}, fmt.Errorf("Antigravity CLI %s 过旧，需要 %s 或更新版本才能在终端继续会话。请升级 agy 后重试。", cli.Version, minimumAgyHandoffVersion)
+				}
+				return handoffCommand{}, fmt.Errorf("Antigravity CLI 版本过旧，需要 %s 或更新版本才能在终端继续会话。请升级 agy 后重试。", minimumAgyHandoffVersion)
+			}
+			return handoffCommand{}, fmt.Errorf("找不到可用的 Antigravity CLI：%w", err)
+		}
+		argv := append([]string{cli.Path}, agybridge.AgyAccountArgs(env)...)
+		argv = append(argv, "--conversation", threadID)
+		return handoffCommand{
+			CWD:      cwd,
+			Argv:     argv,
+			Env:      handoffEnv("agy", cfg.Agy.Env),
+			UnsetEnv: []string{"__CFBundleIdentifier", "ANTIGRAVITY_*"},
+		}, nil
 	default:
-		return handoffCommand{}, errors.New("handoff-command --runtime 只能是 codex 或 claude")
+		return handoffCommand{}, errors.New("handoff-command --runtime 只能是 codex、claude 或 agy")
 	}
 }

@@ -12,9 +12,10 @@ struct SessionsWindowView: View {
     @FocusState private var searchFocused: Bool
     @ScaledMetric private var splitThreshold: CGFloat = 660
 
-    /// Codex 和 Claude 各记各的「打开」去处，因为两边的桌面版不同。
+    /// Codex、Claude 与 Antigravity 各记各的「打开」去处，互不影响。
     @AppStorage("sessions.openTarget.codex") private var codexOpenTarget = ""
     @AppStorage("sessions.openTarget.claude") private var claudeOpenTarget = ""
+    @AppStorage("sessions.openTarget.agy") private var agyOpenTarget = ""
     @AppStorage("sessions.codexSharedHintMuted") private var codexSharedHintMuted = false
     /// 桌面版没在运行时无从判断接没接共用服务，沿用上一次看到的结果。
     @AppStorage("sessions.codexDesktopSharedSeen") private var codexDesktopSharedSeen = false
@@ -520,7 +521,7 @@ struct SessionsWindowView: View {
                         .disabled(store.isDemo)
                 }
             } else {
-                Text("\(session.runtime.title) 目前支持在 Mac 查看会话信息。请在原 App 中继续对话。")
+                Text(DesktopSessionActions.unsupportedHandoffDescription(for: session))
             }
         }
         .font(.callout)
@@ -543,7 +544,7 @@ struct SessionsWindowView: View {
     }
 
     private func candidates(for session: DesktopSession) -> [SessionOpenTarget] {
-        SessionOpenTarget.candidates(for: session.runtime, installedBundleIDs: installedApps)
+        SessionOpenTarget.candidates(for: session, installedBundleIDs: installedApps)
     }
 
     private func storedOpenTarget(for runtime: SessionRuntime) -> String {
@@ -551,7 +552,8 @@ struct SessionsWindowView: View {
         return switch runtime {
         case .codex: codexOpenTarget
         case .claude: claudeOpenTarget
-        case .agy, .deepseek: ""
+        case .agy: agyOpenTarget
+        case .deepseek: ""
         }
     }
 
@@ -559,7 +561,8 @@ struct SessionsWindowView: View {
         switch runtime {
         case .codex: codexOpenTarget = value
         case .claude: claudeOpenTarget = value
-        case .agy, .deepseek: break
+        case .agy: agyOpenTarget = value
+        case .deepseek: break
         }
     }
 
@@ -667,7 +670,14 @@ struct SessionsWindowView: View {
 
     @ViewBuilder
     private func sessionMenu(for session: DesktopSession) -> some View {
-        targetMenu(for: session)
+        let targets = candidates(for: session)
+        if targets.isEmpty, session.runtime == .agy,
+           let reason = DesktopSessionActions.terminalUnavailableReason(for: session) {
+            Button(reason) {}
+                .disabled(true)
+        } else {
+            targetMenu(for: session)
+        }
         if session.runtime == .codex, !codexDesktopSharedSeen {
             Button("让 Codex 桌面版和手机同时使用…") { host.workspace.sheet = .codexSetup }
                 .disabled(store.isDemo)

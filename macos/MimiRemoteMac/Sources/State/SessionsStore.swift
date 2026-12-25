@@ -671,12 +671,13 @@ private struct DemoSessionSource: DesktopSessionSource {
             _ title: String,
             _ project: String,
             _ delay: TimeInterval,
-            activity: DesktopSession.Activity = .idle
+            activity: DesktopSession.Activity = .idle,
+            source: DesktopSession.Source = .unknown
         ) -> DesktopSession {
             DesktopSession(
                 threadID: id, runtime: runtime, title: title, projectName: project,
                 cwd: "/Demo/\(project)", updatedAt: now.addingTimeInterval(-delay),
-                activity: activity, holder: nil
+                activity: activity, holder: nil, source: source
             )
         }
         sessions = [
@@ -686,7 +687,7 @@ private struct DemoSessionSource: DesktopSessionSource {
             item("demo-4", .claude, "补充登录页测试", "Atlas", 93_600),
             item("demo-5", .codex, "调整列表行距", "Mimi Remote", 259_200),
             item("demo-6", .claude, "导出本地报告", "Notes", 345_600),
-            item("demo-7", .agy, "检查同步队列", "Mimi Remote", 95_000),
+            item("demo-7", .agy, "检查同步队列", "Mimi Remote", 95_000, source: .cli),
             item("demo-8", .deepseek, "优化索引速度", "Notes", 175_000),
         ]
     }

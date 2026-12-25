@@ -25,6 +25,10 @@ func stubHandoffResolvers(t *testing.T, cfg config.Config) {
 		switch {
 		case req.Name == "codex":
 			return setup.RuntimeCandidate{Path: "/opt/codex/bin/codex"}, nil
+		case req.Name == "agy" && req.Pin == "/custom/agy":
+			return setup.RuntimeCandidate{Path: req.Pin, Version: "1.6.4"}, nil
+		case req.Name == "agy" && req.Pin == "":
+			return setup.RuntimeCandidate{Path: "/usr/local/bin/agy", Version: "1.6.4"}, nil
 		case req.Pin == "/custom/claude":
 			return setup.RuntimeCandidate{Path: req.Pin}, nil
 		case req.Pin == "":
@@ -136,6 +140,9 @@ func TestHandoffCommandRejectsUnsafeInput(t *testing.T) {
 		{"--runtime", "codex", "--thread", "0190aaaa-bbbb", "--cwd", "relative/path"},
 		{"--runtime", "codex", "--thread", "0190aaaa-bbbb", "--cwd", file},
 		{"--runtime", "codex", "--thread", "0190aaaa-bbbb", "--cwd", filepath.Join(dir, "missing")},
+		{"--runtime", "agy", "--thread", "abc; rm -rf ~", "--cwd", dir},
+		{"--runtime", "agy", "--thread", "0190aaaa-bbbb", "--cwd", "relative/path"},
+		{"--runtime", "agy", "--thread", "0190aaaa-bbbb", "--cwd", filepath.Join(dir, "missing")},
 		{"--runtime", "deepseek", "--thread", "0190aaaa-bbbb", "--cwd", dir},
 	}
 	for _, args := range cases {
@@ -168,5 +175,73 @@ func TestHandoffCommandCarriesSessionLocationOnly(t *testing.T) {
 	}
 	if got := handoffEnv("claude", map[string]string{"CLAUDE_CONFIG_DIR": "~/claude-alt"}); got["CLAUDE_CONFIG_DIR"] != filepath.Join(home, "claude-alt") {
 		t.Fatalf("tilde not expanded: %v", got)
+	}
+}
+
+func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "antigravity")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "host-secret")
+	t.Setenv("__CFBundleIdentifier", "com.google.antigravity")
+
+	cfg := config.Config{}
+	cfg.Agy.Env = map[string]string{
+		"AGY_ADAPTER_AGY_BIN":      "/custom/agy",
+		"ANTIGRAVITY_APP_DATA_DIR": "antigravity",
+		"__CFBundleIdentifier":     "com.google.antigravity",
+		"HTTPS_PROXY":              "http://127.0.0.1:8888",
+	}
+	stubHandoffResolvers(t, cfg)
+	var captured setup.RuntimeRequest
+	origResolve := handoffResolveRuntime
+	handoffResolveRuntime = func(ctx context.Context, req setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		captured = req
+		return origResolve(ctx, req)
+	}
+
+	dir := t.TempDir()
+	threadID := "11111111-2222-4333-8444-555555555555"
+	command, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captured.Name != "agy" || captured.MinimumVersion != minimumAgyHandoffVersion || captured.Pin != "/custom/agy" {
+		t.Fatalf("captured runtime request = %+v", captured)
+	}
+	for _, entry := range captured.Environment {
+		if strings.HasPrefix(entry, "ANTIGRAVITY_") || strings.HasPrefix(entry, "__CFBundleIdentifier=") {
+			t.Fatalf("host Antigravity env leaked into resolver: %q", entry)
+		}
+	}
+	wantArgv := []string{"/custom/agy", "--conversation", threadID}
+	if strings.Join(command.Argv, "|") != strings.Join(wantArgv, "|") || command.CWD != dir {
+		t.Fatalf("command = %+v, want argv %v", command, wantArgv)
+	}
+	if command.Env != nil {
+		t.Fatalf("env = %v, want nil to avoid leaking proxy or host vars", command.Env)
+	}
+	wantUnset := []string{"__CFBundleIdentifier", "ANTIGRAVITY_*"}
+	if strings.Join(command.UnsetEnv, "|") != strings.Join(wantUnset, "|") {
+		t.Fatalf("unsetEnv = %v, want %v", command.UnsetEnv, wantUnset)
+	}
+
+	// 自定义隔离数据目录时，通过官方全局参数透传到 agy --conversation 之前。
+	cfg.Agy.Env["AGY_ADAPTER_GEMINI_DIR"] = ".gemini-isolated"
+	cfg.Agy.Env["AGY_ADAPTER_APP_DATA_DIR"] = "antigravity-custom"
+	stubHandoffResolvers(t, cfg)
+	command, err = runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCustomArgv := []string{"/custom/agy", "--gemini_dir", ".gemini-isolated", "--app_data_dir", "antigravity-custom", "--conversation", threadID}
+	if strings.Join(command.Argv, "|") != strings.Join(wantCustomArgv, "|") {
+		t.Fatalf("custom argv = %v, want %v", command.Argv, wantCustomArgv)
+	}
+
+	// 旧版 agy 不支持 --conversation，返回明确升级提示。
+	handoffResolveRuntime = func(_ context.Context, _ setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		return setup.RuntimeCandidate{Path: "/custom/agy", Version: "1.5.14"}, setup.ErrRuntimeIncompatible
+	}
+	if _, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir); err == nil || !strings.Contains(err.Error(), minimumAgyHandoffVersion) {
+		t.Fatalf("expected incompatible version error mentioning %s, got %v", minimumAgyHandoffVersion, err)
 	}
 }

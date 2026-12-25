@@ -380,6 +380,33 @@ final class SessionsStoreTests: XCTestCase {
             return TerminalHandoffCommand(cwd: "", argv: [])
         }, launch: { _ in })
         XCTAssertEqual(store.actionError, "这一轮结束后才能在终端继续。")
+
+        let agyCLI = DesktopSession(
+            threadID: "11111111-2222-4333-8444-555555555555", runtime: .agy, title: "agy", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil, source: .cli
+        )
+        launched = []
+        store.actionError = nil
+        await store.continueInTerminal(agyCLI, command: { runtime, id, cwd in
+            TerminalHandoffCommand(
+                cwd: cwd,
+                argv: ["/usr/local/bin/agy", "--conversation", id, runtime.rawValue],
+                unsetEnv: ["__CFBundleIdentifier", "ANTIGRAVITY_*"]
+            )
+        }, launch: { launched.append($0) })
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.unsetEnv, ["__CFBundleIdentifier", "ANTIGRAVITY_*"])
+        XCTAssertNil(store.actionError)
+
+        let agyDesktop = DesktopSession(
+            threadID: "other-1", runtime: .agy, title: "desktop", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil, source: .other
+        )
+        await store.continueInTerminal(agyDesktop, command: { _, _, _ in
+            XCTFail("桌面版来源 Antigravity 会话不应生成终端命令")
+            return TerminalHandoffCommand(cwd: "", argv: [])
+        }, launch: { _ in XCTFail("桌面版来源 Antigravity 会话不应启动终端") })
+        XCTAssertEqual(store.actionError, "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。")
     }
 
     func testContinueInTerminalHidesInvalidCommandResponseDetailsAndAllowsRetry() async {
@@ -483,14 +510,26 @@ final class DesktopSessionActionsTests: XCTestCase {
         _ runtime: SessionRuntime,
         activity: DesktopSession.Activity = .idle,
         holder: DesktopSession.Holder? = nil,
-        cwd: String = "/repo"
+        cwd: String = "/repo",
+        cwdMissing: Bool = false,
+        source: DesktopSession.Source = .unknown
     ) -> DesktopSession {
         DesktopSession(threadID: "t", runtime: runtime, title: "t", projectName: "p", cwd: cwd,
-                       updatedAt: nil, activity: activity, holder: holder)
+                       cwdMissing: cwdMissing, updatedAt: nil, activity: activity, holder: holder, source: source)
     }
 
     func testClaudeDesktopAppIsRecognisedByPrefix() {
         XCTAssertEqual(DesktopSessionParser.holder(from: ["claudeOwner": ["entrypoint": "claude-desktop-3p"]], runtime: .claude), .claudeDesktop)
+    }
+
+    func testSourceParserDistinguishesCLIAndAgyDesktopOther() {
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": "cli"]), .cli)
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": " CLI "]), .cli)
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": ["custom": "other"]]), .other)
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": ["custom": "OTHER"]]), .other)
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": ["custom": "vscode"]]), .unknown)
+        XCTAssertEqual(DesktopSessionParser.source(from: ["source": "vscode"]), .unknown)
+        XCTAssertEqual(DesktopSessionParser.source(from: [:]), .unknown)
     }
 
     func testTerminalRules() {
@@ -502,6 +541,44 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, holder: .claudeDesktop)))
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, holder: .claudeTerminal)))
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex, cwd: "")))
+
+        // Antigravity CLI 来源允许空闲或出错态在终端继续；运行中、外部占用、缺失目录和桌面版来源必须拒绝并说明原因。
+        XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.agy, source: .cli)))
+        XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.agy, activity: .failed, source: .cli)))
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, activity: .running, source: .cli)),
+            "这一轮结束后才能在终端继续。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, activity: .waitingForApproval, source: .cli)),
+            "这一轮结束后才能在终端继续。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, holder: .agyDesktop, source: .cli)),
+            "Antigravity 桌面版正在使用这条会话。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, cwd: "", cwdMissing: true, source: .cli)),
+            "这条会话的工作目录不存在，无法在终端继续。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, cwd: "", source: .cli)),
+            "读不到这条会话的工作目录。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, activity: .running, cwd: "", cwdMissing: true, source: .other)),
+            "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。"
+        )
+        XCTAssertEqual(
+            DesktopSessionActions.terminalUnavailableReason(for: session(.agy, source: .unknown)),
+            "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
+        )
+        XCTAssertTrue(
+            DesktopSessionActions.unsupportedHandoffDescription(for: session(.agy, source: .other)).contains("Antigravity 桌面版")
+        )
+        XCTAssertTrue(
+            DesktopSessionActions.unsupportedHandoffDescription(for: session(.deepseek)).contains("DeepSeek")
+        )
     }
 
     func testTerminalScriptQuotesEveryArgument() {
@@ -526,10 +603,34 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertLessThan(exportLine, script.range(of: "exec ")!.lowerBound, "要在启动命令之前生效")
     }
 
+    func testTerminalScriptUnsetsHostEnvironmentSafely() throws {
+        let json = #"""
+        {"cwd":"/repo","argv":["/opt/agy","--conversation","11111111-2222-4333-8444-555555555555"],"unsetEnv":["__CFBundleIdentifier","ANTIGRAVITY_*","BAD; rm -rf /","$(id)*"]}
+        """#
+        let command = try JSONDecoder().decode(TerminalHandoffCommand.self, from: Data(json.utf8))
+        let script = TerminalLauncher.script(for: command)
+        XCTAssertTrue(script.contains("unset __CFBundleIdentifier 2>/dev/null || true"), script)
+        XCTAssertTrue(script.contains(#"for _mimi_env in ${(k)parameters[(I)ANTIGRAVITY_*]}; do unset "$_mimi_env" 2>/dev/null || true; done"#), script)
+        XCTAssertFalse(script.contains("rm -rf"), "不合法的 unset 模式必须丢弃")
+        XCTAssertFalse(script.contains("$(id)"), "不合法的 unset 模式必须丢弃")
+        let unsetPos = try XCTUnwrap(script.range(of: "unset __CFBundleIdentifier")?.lowerBound)
+        let execPos = try XCTUnwrap(script.range(of: "exec ")?.lowerBound)
+        XCTAssertLessThan(unsetPos, execPos)
+
+        // 旧版 agentd 不返回 unsetEnv 时仍可正常解码。
+        let legacyJSON = #"{"cwd":"/repo","argv":["/opt/claude","--resume","abc-123"]}"#
+        let legacy = try JSONDecoder().decode(TerminalHandoffCommand.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.unsetEnv)
+    }
+
     func testHandoffArgumentsAndFriendlyErrors() {
         XCTAssertEqual(
             AgentCommandClient.handoffCommandArguments(runtime: .claude, threadID: "abc", cwd: "/repo"),
             ["handoff-command", "--runtime", "claude", "--thread", "abc", "--cwd", "/repo"]
+        )
+        XCTAssertEqual(
+            AgentCommandClient.handoffCommandArguments(runtime: .agy, threadID: "11111111-2222-4333-8444-555555555555", cwd: "/repo"),
+            ["handoff-command", "--runtime", "agy", "--thread", "11111111-2222-4333-8444-555555555555", "--cwd", "/repo"]
         )
         XCTAssertEqual(
             LocalGatewayError.requestRejected(code: -32602, reason: "turn_active", message: "x").errorDescription,

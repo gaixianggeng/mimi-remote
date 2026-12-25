@@ -31,14 +31,14 @@ final class ExtraSessionSourcesTests: XCTestCase {
             cursors.append(cursor)
             if cursor == nil {
                 return [
-                    "data": [["id": "t1", "name": "第一条", "cwd": "/Demo/Atlas"]],
+                    "data": [["id": "t1", "name": "第一条", "cwd": "/Demo/Atlas", "source": "cli"]],
                     "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "same_page_retry"],
                     "nextCursor": "retry",
                 ]
             }
             if cursor == "retry" {
                 return [
-                    "data": [["id": "t1", "name": "重复"]],
+                    "data": [["id": "t1", "name": "重复", "source": "cli"]],
                     "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
                     "nextCursor": "next",
                 ]
@@ -47,7 +47,8 @@ final class ExtraSessionSourcesTests: XCTestCase {
                 "data": [
                     ["id": "child", "parentThreadId": "t1"],
                     ["id": "t2", "preview": "第二条\n内容", "status": ["type": "active"],
-                     "claudeOwner": ["entrypoint": "desktop"], "cwd": "/Demo/lost", "cwdMissing": true],
+                     "claudeOwner": ["entrypoint": "desktop"], "source": ["custom": "other"],
+                     "cwd": "/Demo/lost", "cwdMissing": true],
                 ] as [[String: Any]],
                 "listMeta": ["schemaVersion": 1, "complete": false, "pageDisposition": "advance"],
             ]
@@ -56,8 +57,12 @@ final class ExtraSessionSourcesTests: XCTestCase {
         XCTAssertEqual(result.sessions.map(\.id), ["agy:t1", "agy:t2"])
         XCTAssertEqual(result.sessions.map(\.title), ["第一条", "第二条"])
         XCTAssertEqual(result.sessions.first?.projectName, "Atlas")
+        XCTAssertEqual(result.sessions.first?.source, .cli)
+        XCTAssertEqual(result.sessions.first?.cwdMissing, false)
         XCTAssertEqual(result.sessions.last?.holder, .agyDesktop)
         XCTAssertEqual(result.sessions.last?.activity, .running)
+        XCTAssertEqual(result.sessions.last?.source, .other)
+        XCTAssertEqual(result.sessions.last?.cwdMissing, true)
         XCTAssertEqual(result.sessions.last?.cwd, "")
         XCTAssertEqual(result.sessions.last?.projectName, "")
         XCTAssertFalse(result.hasMore)
@@ -191,18 +196,76 @@ final class ExtraSessionSourcesTests: XCTestCase {
     }
 
     func testListingSupportDoesNotImplyTerminalOrDesktopHandoff() {
-        let installed = Set([SessionOpenTarget.codexDesktopBundleID, TerminalApp.terminal.bundleID])
-        for runtime in [SessionRuntime.agy, .deepseek] {
-            let session = DesktopSession(
-                threadID: "row", runtime: runtime, title: "样例", projectName: "Atlas", cwd: "/Demo/Atlas",
-                updatedAt: nil, activity: .idle, holder: nil
-            )
-            XCTAssertFalse(runtime.supportsTerminalHandoff)
-            XCTAssertNil(runtime.desktopOpenTarget)
-            XCTAssertTrue(SessionOpenTarget.candidates(for: runtime, installedBundleIDs: installed).isEmpty)
-            XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: session, installedBundleIDs: installed))
-            XCTAssertNotNil(SessionOpenTarget.terminal(.terminal).unavailableReason(for: session, installedBundleIDs: installed))
-        }
+        let installed = Set([
+            SessionOpenTarget.codexDesktopBundleID,
+            TerminalApp.ghostty.bundleID,
+            TerminalApp.herdr.bundleID,
+            TerminalApp.terminal.bundleID,
+        ])
+        let deepSeek = DesktopSession(
+            threadID: "row", runtime: .deepseek, title: "样例", projectName: "Atlas", cwd: "/Demo/Atlas",
+            updatedAt: nil, activity: .idle, holder: nil
+        )
+        XCTAssertFalse(SessionRuntime.deepseek.supportsTerminalHandoff)
+        XCTAssertNil(SessionRuntime.deepseek.desktopOpenTarget)
+        XCTAssertTrue(SessionOpenTarget.candidates(for: .deepseek, installedBundleIDs: installed).isEmpty)
+        XCTAssertTrue(SessionOpenTarget.candidates(for: deepSeek, installedBundleIDs: installed).isEmpty)
+        XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: deepSeek, installedBundleIDs: installed))
+        XCTAssertNotNil(SessionOpenTarget.terminal(.terminal).unavailableReason(for: deepSeek, installedBundleIDs: installed))
+
+        // Antigravity 支持 CLI 来源会话的终端交接，并独立记录偏好键；桌面版（other）和未知来源不暴露终端入口。
+        XCTAssertTrue(SessionRuntime.agy.supportsTerminalHandoff)
+        XCTAssertNil(SessionRuntime.agy.desktopOpenTarget)
+        XCTAssertEqual(SessionRuntime.agy.openTargetPreferenceKey, "sessions.openTarget.agy")
+        XCTAssertEqual(
+            SessionOpenTarget.candidates(for: .agy, installedBundleIDs: installed),
+            [.terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
+        )
+        XCTAssertEqual(
+            SessionOpenTarget.candidates(for: .agy, installedBundleIDs: []),
+            [.terminal(.terminal)],
+            "Antigravity CLI 会话至少保底系统终端"
+        )
+
+        let agyCLI = DesktopSession(
+            threadID: "cli-1", runtime: .agy, title: "CLI 会话", projectName: "Atlas", cwd: "/Demo/Atlas",
+            updatedAt: nil, activity: .idle, holder: nil, source: .cli
+        )
+        let agyDesktop = DesktopSession(
+            threadID: "other-1", runtime: .agy, title: "桌面版会话", projectName: "Atlas", cwd: "/Demo/Atlas",
+            updatedAt: nil, activity: .idle, holder: nil, source: .other
+        )
+        let agyUnknown = DesktopSession(
+            threadID: "unk-1", runtime: .agy, title: "未知来源会话", projectName: "Atlas", cwd: "/Demo/Atlas",
+            updatedAt: nil, activity: .idle, holder: nil, source: .unknown
+        )
+        XCTAssertTrue(agyCLI.supportsTerminalHandoff)
+        XCTAssertFalse(agyDesktop.supportsTerminalHandoff)
+        XCTAssertFalse(agyUnknown.supportsTerminalHandoff)
+        XCTAssertEqual(
+            SessionOpenTarget.candidates(for: agyCLI, installedBundleIDs: installed),
+            [.terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
+        )
+        XCTAssertTrue(SessionOpenTarget.candidates(for: agyDesktop, installedBundleIDs: installed).isEmpty)
+        XCTAssertTrue(SessionOpenTarget.candidates(for: agyUnknown, installedBundleIDs: installed).isEmpty)
+        XCTAssertNil(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: agyCLI, installedBundleIDs: installed))
+        XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: agyCLI, installedBundleIDs: installed))
+        XCTAssertEqual(
+            SessionOpenTarget.terminal(.ghostty).unavailableReason(for: agyDesktop, installedBundleIDs: installed),
+            "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。"
+        )
+        XCTAssertEqual(
+            SessionOpenTarget.terminal(.ghostty).unavailableReason(for: agyUnknown, installedBundleIDs: installed),
+            "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
+        )
+        XCTAssertEqual(
+            SessionOpenTarget.preferred(
+                stored: "terminal.herdr",
+                candidates: SessionOpenTarget.candidates(for: agyCLI, installedBundleIDs: installed),
+                installedBundleIDs: installed
+            ),
+            .terminal(.herdr)
+        )
     }
 }
 
