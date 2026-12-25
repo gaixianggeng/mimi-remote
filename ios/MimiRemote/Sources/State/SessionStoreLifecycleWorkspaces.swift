@@ -835,6 +835,7 @@ extension SessionStore {
                     )
                     setErrorMessage(nil)
                 }
+                reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
                 await reconcilePersistedQueuedTurns()
                 return finish(settledConnectionFirstLoadOutcome)
             }
@@ -898,6 +899,7 @@ extension SessionStore {
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
             }
+            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
 
             if isSelectionLeaseCurrent(foregroundLease),
                let selectedSessionID = foregroundLease.sessionID,
@@ -1094,6 +1096,7 @@ extension SessionStore {
         guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
             throw WorkspaceSessionRefreshError.workspaceUnavailable
         }
+        let hostScope = appStore.activeHostScope
 
         let requestToken = beginSessionFirstPageRequest(
             projectID: workspace.id,
@@ -1131,6 +1134,7 @@ extension SessionStore {
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
             }
+            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
             AppDiagnostics.record(
                 stage: .sessionList,
                 result: .succeeded,

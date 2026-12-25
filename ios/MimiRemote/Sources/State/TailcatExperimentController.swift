@@ -120,8 +120,15 @@ protocol TailcatExperimentRuntimeProtocol: Actor {
     func hasPrepared(endpoint: String) async -> Bool
     func currentEndpoint() async -> String?
     func discoPing() throws -> TailcatDiscoPingPayload
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload
     func stop() async throws
     func stop(ifCurrentEndpoint endpoint: String) throws
+}
+
+extension TailcatExperimentRuntimeProtocol {
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
+        try discoPing()
+    }
 }
 
 struct TailcatExperimentBridgeAdapter {
@@ -244,9 +251,17 @@ actor TailcatExperimentRuntime: TailcatExperimentRuntimeProtocol {
         proxy?.localEndpoint
     }
 
+    /// 覆盖 Go forwarder 3s 对冲探测 + 最长 15s 原地 `recoverClient` 握手预算，
+    /// 避免在 10s 处提前截断并触发整条本地代理重建。
+    static let defaultDiscoPingTimeoutSeconds = 18
+
     func discoPing() throws -> TailcatDiscoPingPayload {
+        try discoPing(timeoutSeconds: Self.defaultDiscoPingTimeoutSeconds)
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
         guard let proxy else { throw URLError(.notConnectedToInternet) }
-        let raw = try proxy.discoPing(timeoutSeconds: 10)
+        let raw = try proxy.discoPing(timeoutSeconds: timeoutSeconds)
         return try JSONDecoder().decode(TailcatDiscoPingPayload.self, from: Data(raw.utf8))
     }
 

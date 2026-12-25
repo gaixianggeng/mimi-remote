@@ -95,6 +95,7 @@ extension SessionStore {
             // refreshSessions 是可见页面的周期 Host API；成功即续期在线证据，
             // 即使会话 payload 未变化，也允许 Widget 在 TTL 中点做有界 heartbeat。
             recordCarStatusHostObservation(at: sessionListNow())
+            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
             // 仅定时轮询可缓交。不要持有加载状态等手势结束，也不能让它覆盖后来的刷新或翻页。
             if isBackgroundPoll, consistency == .fastIndexed, !scrollingSessionListOwners.isEmpty,
                errorMessageOrigin != .connectionProbe, sessionListRecovery?.projectID != projectID, let requestToken,
@@ -210,6 +211,7 @@ extension SessionStore {
                 )
             }
             recordCarStatusHostObservation(at: sessionListNow())
+            reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope ?? appStore.activeHostScope)
             return (workspace, result.page, result.requestedCursor, result.requestLineage)
         } catch {
             if !isCancellationError(error) {

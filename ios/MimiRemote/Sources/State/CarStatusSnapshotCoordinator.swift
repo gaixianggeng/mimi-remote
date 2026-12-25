@@ -180,6 +180,17 @@ extension SessionStore {
         synchronizeCarStatusSnapshot()
     }
 
+    /// 仅在当前主机的真实鉴权业务响应成功（非错误回包）时调用，校正残留的 `.failed` 连接状态。
+    func reconcileConnectionStatusAfterBusinessSuccess(hostScope: HostScope) {
+        guard connectionTermination == nil,
+              !isNetworkUnavailable,
+              !isAppInBackground,
+              appStore.activeHostScope == hostScope else {
+            return
+        }
+        appStore.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: hostScope)
+    }
+
     static func carStatusHostDidRespond(to error: Error) -> Bool {
         guard let apiError = error as? AgentAPIError else {
             return false
