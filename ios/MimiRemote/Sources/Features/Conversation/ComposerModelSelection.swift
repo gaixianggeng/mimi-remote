@@ -75,7 +75,8 @@ extension ComposerView {
     }
 
     var unavailableModelControl: some View {
-        Menu {
+        let tokens = themeStore.tokens(for: colorScheme)
+        return Menu {
             Section {
                 Button(action: {}) {
                     Label(L10n.text("ui.model"), systemImage: "cpu")
@@ -85,14 +86,28 @@ extension ComposerView {
                 Text(ComposerTurnSettingsPolicy.unavailableMenuNotice)
             }
         } label: {
+            // Menu 内的 SwiftUI Label 会被系统按 iconOnly 渲染却仍按含标题宽度占位，
+            // 导致锁图标与左侧「+」之间出现异常宽空白；改用显式 HStack 与 ComposerModelCapsule 对齐。
             ViewThatFits(in: .horizontal) {
-                Label(L10n.text("ui.model"), systemImage: "lock.fill")
-                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-                    .fixedSize()
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.fill")
+                        .font(themeStore.uiFont(size: 12, weight: .semibold))
+                        .foregroundStyle(tokens.conversationSecondaryText)
+                    Text(L10n.text("ui.model"))
+                        .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                }
+                .lineLimit(1)
+                .fixedSize()
+                .composerCapsule()
+                .frame(minWidth: 44, minHeight: 44)
+
                 Image(systemName: "lock.fill")
+                    .font(themeStore.uiFont(size: 14, weight: .medium))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .composerCircle()
+                    .frame(width: 44, height: 44)
             }
-            .composerCapsule()
-            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))

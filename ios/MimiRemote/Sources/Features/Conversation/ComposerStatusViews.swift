@@ -1547,11 +1547,20 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
 }
 
 extension ComposerView {
-    /// 空草稿也要看得见只读原因、接管入口和目标异常；非阻断额度接近上限提示不强撑开单行输入卡。
+    /// 空草稿仅在需要用户立即处理的目录缺失、接管入口、电脑端等待确认或目标异常时撑开单行输入卡；
+    /// 单纯正在电脑端运行（无接管/等待/报错）和非阻断额度接近上限提示保持单行，展开输入后仍可在状态托盘查看。
     var phoneComposerNeedsAttention: Bool {
-        PhoneComposerPresentation.needsAttention(
-            hasSessionControlNotice: sessionStore.selectedSessionControlNotice != nil,
-            hasOwnershipNotice: sessionStore.selectedOwnershipNotice != nil,
+        let ownershipNotice = sessionStore.selectedOwnershipNotice
+        let missingDirectoryNotice = sessionStore.selectedSession?.cwdMissing == true
+            ? sessionStore.selectedSessionControlNotice
+            : nil
+        // 与 composerStatusTray 保持一致：已有 ownershipNotice 且非目录缺失时，不叠加通用只读控制提示。
+        let effectiveSessionControlNotice = (ownershipNotice == nil || missingDirectoryNotice != nil)
+            ? sessionStore.selectedSessionControlNotice
+            : nil
+        return PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: effectiveSessionControlNotice != nil,
+            hasOwnershipNotice: PhoneComposerPresentation.ownershipNoticeRequiresAttention(ownershipNotice),
             hasWarningGoal: selectedVisibleThreadGoal?.status.sessionStatusTone == .warning,
             hasGoalError: sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         )

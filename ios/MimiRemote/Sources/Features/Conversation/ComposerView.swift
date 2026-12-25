@@ -1195,10 +1195,11 @@ struct ComposerView: View {
 
     /// iPhone 与 iPad 的输入卡共用这一层表面。玻璃是否落地由 `ComposerCardResolvedSurface`
     /// 决定。宽档玻璃卡放进 `GlassEffectContainer`，正文直接滑到卡片后面，不再隔一层底板。
-    func composerCardSurfaceModifier(
-        shape: RoundedRectangle,
-        tokens: ThemeTokens
-    ) -> ComposerCardSurfaceModifier<RoundedRectangle> {
+    func composerCardSurfaceModifier<CardShape: InsettableShape>(
+        shape: CardShape,
+        tokens: ThemeTokens,
+        ignoresVoiceAccentBorder: Bool = false
+    ) -> ComposerCardSurfaceModifier<CardShape> {
         ComposerCardSurfaceModifier(
             shape: shape,
             tokens: tokens,
@@ -1206,7 +1207,7 @@ struct ComposerView: View {
             reduceTransparency: reduceTransparency,
             increasedContrast: colorSchemeContrast == .increased,
             usesFloatingGlass: composerUsesFloatingGlassSurface,
-            voiceAccentBorderColor: composerActiveVoiceBorderColor(tokens),
+            voiceAccentBorderColor: ignoresVoiceAccentBorder ? nil : composerActiveVoiceBorderColor(tokens),
             solidBorderColor: composerCardBorderColor(tokens),
             borderWidth: composerCardBorderWidth,
             presentsInGlassContainer: composerChromeUnderlay.groupsLiquidGlass

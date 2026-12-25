@@ -407,6 +407,8 @@ enum PhoneComposerPresentation {
     static let keyboardBottomPadding: CGFloat = 6
     static let minimumBottomScreenMargin: CGFloat = 38
     static let safeAreaThreshold: CGFloat = 64
+    /// 单行输入态下，左侧独立圆形「+」按钮与右侧输入胶囊之间的间距，与列表底栏三段间距对齐。
+    static let standaloneAddButtonSpacing: CGFloat = CompactBottomDockMetrics.interItemSpacing
 
     static var verticalInset: CGFloat {
         (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
@@ -414,6 +416,10 @@ enum PhoneComposerPresentation {
 
     static func collapsedHeight(lineHeight: CGFloat) -> CGFloat {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
+    }
+
+    static func standaloneAddButtonLeadingOffset(collapsedHeight: CGFloat) -> CGFloat {
+        collapsedHeight + standaloneAddButtonSpacing
     }
 
     /// 会话详情输入栏承接长正文阅读并频繁衔接键盘，与会话列表的悬浮底栏解耦：
@@ -441,9 +447,9 @@ enum PhoneComposerPresentation {
             && draft.draft.isEmpty && draft.attachments.isEmpty && !draft.voiceDraftNeedsReview
     }
 
-    /// 仅在需要用户立即知晓只读原因、接管入口或目标异常时撑开单行输入卡；
-    /// 非阻断的额度接近上限提示改在展开输入时通过状态托盘展示，避免单一运行时
-    /// 额度偏高时让所有空闲会话都呈展开态。
+    /// 仅在需要用户立即处理的只读原因、接管入口、电脑端等待确认或目标异常时撑开单行输入卡；
+    /// 单纯正在电脑端运行（无接管入口且无等待确认/报错）及非阻断额度接近上限提示改在展开输入时通过状态托盘展示，
+    /// 避免桌面端运行或额度偏高时让空闲会话一直呈展开态。
     static func needsAttention(
         hasSessionControlNotice: Bool,
         hasOwnershipNotice: Bool,
@@ -451,6 +457,16 @@ enum PhoneComposerPresentation {
         hasGoalError: Bool
     ) -> Bool {
         hasSessionControlNotice || hasOwnershipNotice || hasWarningGoal || hasGoalError
+    }
+
+    /// 电脑端持有提示是否需要主动撑开单行输入卡：
+    /// 仅当存在可点击的接管入口、电脑端正在等待用户确认/输入或上次接管失败时才强制展开；
+    /// 单纯正在电脑端运行保持单行，点击输入展开后仍可查看状态托盘。
+    static func ownershipNoticeRequiresAttention(_ notice: SessionOwnershipNotice?) -> Bool {
+        guard let notice else { return false }
+        return notice.canTakeOver
+            || notice.owner.waitingReason != nil
+            || notice.failureMessage != nil
     }
 
     /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
@@ -555,17 +571,17 @@ extension ComposerView {
             cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
         )
+        let cardLeadingOffset = singleLine
+            ? PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: collapsedPhoneCardHeight)
+            : 0
 
-        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
+        let card = VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             if !singleLine {
                 // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
                 composerStatusHeaderBox()
                     .transition(.opacity)
             }
             HStack(alignment: .top, spacing: 2) {
-                if singleLine {
-                    Color.clear.frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                }
                 // 编辑器始终留在同一位置，展开时只改变外壳和旁边的控件。
                 integratedPhoneEditorBox(tokens: tokens, singleLine: singleLine)
                 if singleLine {
@@ -587,14 +603,21 @@ extension ComposerView {
                     .transition(.opacity)
             }
         }
-        // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
-        .overlay(alignment: singleLine ? .leading : .bottomLeading) {
-            addContentControlBox()
-        }
-        .padding(.horizontal, singleLine ? 6 : 4)
+        .padding(.leading, singleLine ? 14 : 4)
+        .padding(.trailing, singleLine ? 6 : 4)
         .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : 4)
         .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
+
+        return ZStack(alignment: .bottomLeading) {
+            card
+                .padding(.leading, cardLeadingOffset)
+            // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
+            // 单行态独立悬浮在输入胶囊左侧，展开态收进底排工具栏左端，保持编辑器与底栏完整宽度。
+            addContentControlBox(standalone: singleLine)
+                .padding(.leading, singleLine ? 0 : 4)
+                .padding(.bottom, singleLine ? 0 : 4)
+        }
         .tint(tokens.accent)
         .onGeometryChange(for: CGFloat.self) { geometry in
             geometry.size.height
@@ -608,17 +631,39 @@ extension ComposerView {
 
     @ViewBuilder
     var addContentButton: some View {
+        addContentButton(standalone: false)
+    }
+
+    @ViewBuilder
+    func addContentButton(standalone: Bool) -> some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let anchorSize = standalone ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
         ZStack {
             Button {
                 showsAddContentPanel.toggle()
             } label: {
-                Image(systemName: "plus")
-                    .font(themeStore.uiFont(size: 18, weight: .medium))
-                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
-                    .composerCircle()
-                    .frame(width: 44, height: 44)
-                    // 让整个 44pt 标签都响应点按，包含中心的图标区域。
-                    .contentShape(Rectangle())
+                if standalone {
+                    Image(systemName: "plus")
+                        .font(themeStore.uiFont(size: 19, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .frame(width: anchorSize, height: anchorSize)
+                        .modifier(
+                            composerCardSurfaceModifier(
+                                shape: Circle(),
+                                tokens: tokens,
+                                ignoresVoiceAccentBorder: true
+                            )
+                        )
+                        .contentShape(Circle())
+                } else {
+                    Image(systemName: "plus")
+                        .font(themeStore.uiFont(size: 18, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .composerCircle()
+                        .frame(width: 44, height: 44)
+                        // 让整个 44pt 标签都响应点按，包含中心的图标区域。
+                        .contentShape(Rectangle())
+                }
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.add_content"))
@@ -628,7 +673,7 @@ extension ComposerView {
         }
         // Popover 必须挂在不会参与按压缩放的固定锚点上；否则系统可能在 spring
         // 回弹途中读取 source rect，让箭头与“+”入口出现瞬时偏移。
-        .frame(width: 44, height: 44)
+        .frame(width: anchorSize, height: anchorSize)
         #if DEBUG
         .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
         #endif
