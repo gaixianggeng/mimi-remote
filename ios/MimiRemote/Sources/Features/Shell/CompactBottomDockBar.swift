@@ -9,8 +9,8 @@ enum CompactBottomDockMetrics {
     static let topPadding: CGFloat = 8
     static let bottomPadding: CGFloat = 8
     static let keyboardBottomPadding: CGFloat = 8
-    static let minimumBottomScreenMargin: CGFloat = 21
-    static let maxSafeAreaBorrow: CGFloat = 13
+    static let minimumBottomScreenMargin: CGFloat = 38
+    static let maxSafeAreaBorrow: CGFloat = 0
     static let safeAreaBorrowThreshold: CGFloat = 64
     static let meIconSize: CGFloat = 20
     static let plusIconSize: CGFloat = 22
@@ -23,9 +23,9 @@ enum CompactBottomDockMetrics {
     }
 
     /// 紧凑单画布底部浮栏在安全区上方的实际底边距：
-    /// - 常规 Face ID / 灵动岛安全区（如 34pt）适度借用上沿，将浮栏底边沉至距物理屏底约 21pt（距 Home Indicator 约 8pt），
-    ///   贴合 iOS 26/27 原生 Liquid Glass 浮栏高度，避免整体悬空偏高；
-    /// - 搜索聚焦弹出键盘、无底部安全区或存在较大底部遮挡（> 64pt）时保持完整 8pt 正间距。
+    /// - 常规 Face ID / 灵动岛安全区（如 34pt）不再向下借用安全区，而是保留轻量正留白使底边距物理屏底约 38pt
+    ///   （安全区上方 4pt、距 Home Indicator 约 25pt），避开底部屏幕圆角与手势区并和会话输入栏对齐；
+    /// - iPad 紧凑分屏（20pt 安全区）、搜索聚焦弹出键盘、无底部安全区或存在较大底部遮挡（> 64pt）时保持完整 8pt 正间距。
     static func resolvedBottomPadding(
         bottomSafeAreaInset: CGFloat,
         isSearchFocused: Bool
