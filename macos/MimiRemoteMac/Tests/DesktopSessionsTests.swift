@@ -561,6 +561,79 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertEqual(launched.count, 1)
         XCTAssertEqual(launched.first?.cwd, "/repo-latest")
         XCTAssertNil(idleStore.actionError)
+
+        // 6. 结合真实 readLiveSession 校验：thread/read 省略 status 或返回未知 type 时抛 invalidResponse，绝不调用 command/launch；
+        //    返回标准 notLoaded 时正常放行并启动终端。
+        for badStatus in [nil, ["type": "mystery"] as Any?] {
+            let store = SessionsStore(source: FakeSource(results: [:]))
+            await store.continueInTerminal(
+                staleIdle,
+                endpoint: "http://127.0.0.1:8787",
+                refreshLiveSession: { session in
+                    try await LocalGatewayClient.readLiveSession(
+                        runtime: session.runtime,
+                        threadID: session.threadID,
+                        cwd: session.cwd
+                    ) { method, _ in
+                        if method == "thread/list" {
+                            return [
+                                "data": [["id": session.threadID, "cwd": session.cwd, "source": "cli", "status": ["type": "active"]]],
+                                "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                            ]
+                        }
+                        var thread: [String: Any] = ["id": session.threadID, "cwd": session.cwd, "source": "cli"]
+                        if let badStatus { thread["status"] = badStatus }
+                        return ["thread": thread]
+                    }
+                },
+                command: { _, _, _ in
+                    XCTFail("异常 status 响应不得调用 command")
+                    return TerminalHandoffCommand(cwd: "", argv: [])
+                },
+                launch: { _ in XCTFail("异常 status 响应不得调用 launch") }
+            )
+            XCTAssertEqual(store.actionError, "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。")
+            XCTAssertNil(store.workingSessionID)
+        }
+
+        let notLoadedStore = SessionsStore(source: FakeSource(results: [:]))
+        var notLoadedLaunched: [TerminalHandoffCommand] = []
+        await notLoadedStore.continueInTerminal(
+            staleIdle,
+            endpoint: "http://127.0.0.1:8787",
+            refreshLiveSession: { session in
+                try await LocalGatewayClient.readLiveSession(
+                    runtime: session.runtime,
+                    threadID: session.threadID,
+                    cwd: session.cwd
+                ) { method, _ in
+                    if method == "thread/list" {
+                        return [
+                            "data": [["id": session.threadID, "cwd": session.cwd, "source": "cli", "status": ["type": "notLoaded"]]],
+                            "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                        ]
+                    }
+                    return [
+                        "thread": [
+                            "id": session.threadID,
+                            "cwd": session.cwd,
+                            "source": "cli",
+                            "status": ["type": "notLoaded"],
+                        ]
+                    ]
+                }
+            },
+            command: { _, id, cwd in
+                TerminalHandoffCommand(
+                    cwd: cwd,
+                    argv: ["/usr/local/bin/agy", "--conversation", id],
+                    unsetEnv: ["__CFBundleIdentifier", "ANTIGRAVITY_*"]
+                )
+            },
+            launch: { notLoadedLaunched.append($0) }
+        )
+        XCTAssertEqual(notLoadedLaunched.count, 1)
+        XCTAssertNil(notLoadedStore.actionError)
     }
 
     func testContinueInTerminalHidesInvalidCommandResponseDetailsAndAllowsRetry() async {

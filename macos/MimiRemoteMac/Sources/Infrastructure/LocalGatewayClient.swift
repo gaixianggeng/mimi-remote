@@ -318,6 +318,7 @@ struct LocalGatewayClient: DesktopSessionSource {
             ])
         }
         guard let thread = result["thread"] as? [String: Any],
+              (runtime != .agy || DesktopSessionParser.validatedLiveActivity(from: thread["status"]) != nil),
               let session = DesktopSessionParser.session(from: thread, runtime: runtime),
               session.threadID == threadID else {
             throw LocalGatewayError.invalidResponse

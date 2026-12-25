@@ -327,6 +327,7 @@ final class ExtraSessionSourcesTests: XCTestCase {
                     "id": "t-deleted-dir",
                     "cwd": "/Demo/Deleted",
                     "source": "cli",
+                    "status": ["type": "notLoaded"],
                     "mimiRemote": ["cwdMissing": true],
                 ]
             ]
@@ -361,6 +362,81 @@ final class ExtraSessionSourcesTests: XCTestCase {
             XCTFail("找不到会话时必须失败")
         } catch let error as LocalGatewayError {
             guard case .runtimeUnavailable = error else { return XCTFail("预期 runtimeUnavailable，实际 \(error)") }
+        }
+    }
+
+    func testReadLiveSessionRejectsMissingMalformedOrUnknownAgyStatusAndAcceptsKnownStatuses() async throws {
+        // 合法状态：notLoaded / idle / systemError / active 均应保留正常解析。
+        let validCases: [(Any, DesktopSession.Activity)] = [
+            (["type": "notLoaded"], .idle),
+            (["type": "idle"], .idle),
+            (["type": "systemError"], .failed),
+            (["type": "active", "activeFlags": [String]()], .running),
+            (["type": "active", "activeFlags": ["waitingOnApproval"]], .waitingForApproval),
+            ("notLoaded", .idle),
+        ]
+        for (rawStatus, expectedActivity) in validCases {
+            let live = try await LocalGatewayClient.readLiveSession(
+                runtime: .agy,
+                threadID: "t-valid",
+                cwd: "/Demo/Atlas"
+            ) { method, _ in
+                if method == "thread/list" {
+                    return [
+                        "data": [["id": "t-valid", "cwd": "/Demo/Atlas", "source": "cli"]],
+                        "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                    ]
+                }
+                return [
+                    "thread": [
+                        "id": "t-valid",
+                        "cwd": "/Demo/Atlas",
+                        "source": "cli",
+                        "status": rawStatus,
+                    ]
+                ]
+            }
+            XCTAssertEqual(live.activity, expectedActivity)
+        }
+
+        // 缺失、畸形或未知状态必须 fail-closed 抛出 invalidResponse，不得静默降级为 idle。
+        let invalidStatuses: [Any?] = [
+            nil,
+            NSNull(),
+            123,
+            [String: Any](),
+            ["type": 123],
+            ["type": "unknownType"],
+            "busy",
+            ["type": "active", "activeFlags": "not-an-array"],
+        ]
+        for rawStatus in invalidStatuses {
+            do {
+                _ = try await LocalGatewayClient.readLiveSession(
+                    runtime: .agy,
+                    threadID: "t-invalid-status",
+                    cwd: "/Demo/Atlas"
+                ) { method, _ in
+                    if method == "thread/list" {
+                        return [
+                            "data": [["id": "t-invalid-status", "cwd": "/Demo/Atlas", "source": "cli", "status": ["type": "active"]]],
+                            "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                        ]
+                    }
+                    var thread: [String: Any] = [
+                        "id": "t-invalid-status",
+                        "cwd": "/Demo/Atlas",
+                        "source": "cli",
+                    ]
+                    if let rawStatus {
+                        thread["status"] = rawStatus
+                    }
+                    return ["thread": thread]
+                }
+                XCTFail("异常 status \(String(describing: rawStatus)) 不得放行")
+            } catch let error as LocalGatewayError {
+                XCTAssertEqual(error, .invalidResponse)
+            }
         }
     }
 }

@@ -255,6 +255,36 @@ enum DesktopSessionParser {
         }
     }
 
+    /// 严格校验交接前实时读取的原始 `status`：缺失、畸形或未知状态返回 nil，
+    /// 仅接受适配器正常声明的 `notLoaded`、`idle`、`systemError` 与 `active`（#1683）。
+    static func validatedLiveActivity(from value: Any?) -> DesktopSession.Activity? {
+        let type: String
+        var flags: [String] = []
+        if let text = value as? String {
+            type = text
+        } else if let object = value as? [String: Any], let rawType = object["type"] as? String {
+            type = rawType
+            if let rawFlags = object["activeFlags"] {
+                guard let parsedFlags = rawFlags as? [String] else { return nil }
+                flags = parsedFlags
+            }
+        } else {
+            return nil
+        }
+        switch type {
+        case "notLoaded", "idle":
+            return .idle
+        case "systemError":
+            return .failed
+        case "active":
+            if flags.contains("waitingOnApproval") { return .waitingForApproval }
+            if flags.contains("waitingOnUserInput") { return .waitingForInput }
+            return .running
+        default:
+            return nil
+        }
+    }
+
     static func holder(from thread: [String: Any], runtime: SessionRuntime) -> DesktopSession.Holder? {
         switch runtime {
         case .codex:
