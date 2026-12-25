@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -315,13 +316,20 @@ IFS= read -r initialize
 printf '{"id":1,"result":{"userAgent":"fake-claude"}}\n'
 IFS= read -r initialized
 IFS= read -r rate_limit
-sleep 4
+remaining=100
+while [ ! -f "$MIMI_TEST_RELEASE" ]; do
+    [ "$remaining" -gt 0 ] || exit 1
+    remaining=$((remaining - 1))
+    sleep 0.05
+done
 printf '{"id":2,"result":{"rateLimits":{"limitId":"claude","availability":"available"}}}\n'
 while IFS= read -r line; do :; done
 `)
+	release := bridgePath + ".release"
 	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
 		cfg.Claude.Enabled = true
 		cfg.Claude.BridgeBin = bridgePath
+		cfg.Claude.Env = map[string]string{"MIMI_TEST_RELEASE": release}
 		cfg.Claude.MaxConcurrentBridges = 3
 	})
 
@@ -335,6 +343,10 @@ while IFS= read -r line; do :; done
 		claude.Version != "fake-claude" ||
 		claude.Reason != "quota_refresh_in_progress" {
 		t.Fatalf("额度超时时应先保留 Claude 连接与版本：%+v", claude)
+	}
+	// 菜单返回前不能收到额度；返回后让同一次后台查询立即完成。
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

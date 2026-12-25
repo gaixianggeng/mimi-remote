@@ -452,7 +452,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    scripts/check-source-size.sh)
+    scripts/check-source-size.sh|scripts/test-check-source-size.sh)
       has_source_size_control=true
       ;;
   esac
@@ -662,7 +662,12 @@ if [[ "$has_critical_mapping_control" == true && "$has_gate_control" == false &&
   add_check "关键用户链路 selector 与结果保留策略执行无设备自检" "bash ./scripts/check-critical-regressions.sh && python3 ./scripts/test-conversation-results.py"
 fi
 if [[ "$has_ios_test_inventory_control" == true && "$has_gate_control" == false && "$mode" != "full" && "$has_repository_security_control" == false ]]; then
-  add_check "iOS 测试类、selector、每晚集合与隔离清单保持一致" "bash ./scripts/test-ios-test-inventory.sh && bash ./scripts/check-ios-test-selectors.sh"
+  inventory_command="bash ./scripts/test-ios-test-inventory.sh"
+  # check-critical-regressions.sh 已扫描真实清单，夹具自测仍需独立执行。
+  if [[ "$has_critical_mapping_control" == false ]]; then
+    inventory_command+=" && bash ./scripts/check-ios-test-selectors.sh"
+  fi
+  add_check "iOS 测试类、selector、每晚集合与隔离清单保持一致" "$inventory_command"
 fi
 if [[ "$has_linear_polling_control" == true ]]; then
   add_check "Linear 自动化变化保持本地 guard 和单轮调用约束" "bash ./scripts/check-linear-polling-safety.sh"
@@ -673,13 +678,22 @@ fi
 if [[ "$has_development_cache_control" == true ]]; then
   add_check "本地重型构建必须复用仓库外缓存并串行写入" "bash ./scripts/test-development-cache.sh" "all"
 fi
+if [[ "$direct_go" == true && ( "$mode" == "full" || "${#go_packages[@]}" -gt 8 ) ]]; then
+  go_requires_full=true
+fi
 if [[ "$has_contract" == true ]]; then
-  add_check "Go/iOS 共享契约变化" "bash ./scripts/check-mimi-protocol-contract.sh" "go ios"
+  if [[ "$go_requires_full" == true || " ${go_packages[*]:-} " == *" ./internal/httpapi "* ]]; then
+    add_check "Go 回归已包含 HTTP 契约用例，单独核对两端生成文件" "go run ./internal/protocolcontract/cmd/generate --check" "go ios"
+  else
+    add_check "Go/iOS 共享契约变化" "bash ./scripts/check-mimi-protocol-contract.sh" "go ios"
+  fi
 fi
 if [[ "$has_harness_native_contract" == true ]]; then
   add_check "原生 Harness 契约夹具完整性" "bash ./scripts/check-harness-native-contract.sh" "go ios"
 fi
-if [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true || "$has_source_size_control" == true ]]; then
+if [[ "$has_source_size_control" == true ]]; then
+  add_check "源码体积门禁自测包含真实工作树检查" "bash ./scripts/test-check-source-size.sh" "go ios windows"
+elif [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true ]]; then
   # 先用秒级门禁拦住超大源文件，避免等到 Xcode/Go 构建后才失败。
   add_check "Go/iOS/Windows 源码体积快速门禁" "bash ./scripts/check-source-size.sh" "go ios windows"
 fi
@@ -696,7 +710,7 @@ fi
 preflight_count="${#checks[@]}"
 
 if [[ "$direct_go" == true ]]; then
-  if [[ "$mode" == "full" || "$go_requires_full" == true || "${#go_packages[@]}" -gt 8 ]]; then
+  if [[ "$go_requires_full" == true ]]; then
     add_check "Go 受影响范围使用完整回归" "go test ./... -count=1" "go"
   elif [[ "${#go_packages[@]}" -gt 0 ]]; then
     go_test_command="go test"
@@ -750,7 +764,11 @@ if [[ "$direct_claude_sdk" == true ]]; then
 fi
 
 if [[ "$direct_agy_acp" == true ]]; then
-  add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "bash ./scripts/check-agy-acp-adapter.sh" "agy-acp"
+  agy_command="bash ./scripts/check-agy-acp-adapter.sh"
+  if [[ "$direct_claude_sdk" == true ]]; then
+    agy_command+=" --adapter-only"
+  fi
+  add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "$agy_command" "agy-acp"
 fi
 
 if [[ "$direct_windows" == true ]]; then

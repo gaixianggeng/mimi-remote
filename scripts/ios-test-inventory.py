@@ -15,8 +15,7 @@ extension，按文件名写 selector 同样会落空。本脚本直接解析测�
 - 测试目录下的每个 Swift 文件都已登记进 Xcode 工程，不会写了却从未编译。
 
 `verify-results` 子命令读取 `xcrun xcresulttool get test-results tests` 的 JSON，
-按类比较实际执行数与静态清单，任何一个应执行的类执行 0 个、或执行数与清单不一致
-都判失败，用于每晚全量任务。
+逐个核对方法，再按类统计。漏跑、重复、清单外方法以及非预期跳过都判失败。
 """
 
 from __future__ import annotations
@@ -51,7 +50,8 @@ TYPE_HEADER = re.compile(
     re.S,
 )
 RAW_STRING_START = re.compile(r"#+\"")
-FUNC_DECL = re.compile(r"\bfunc\s+(test\w*)\s*\(\s*\)")
+COMMENT_OR_STRING = re.compile(r'//|/\*|#*"')
+SWIFT_MEMBER_TOKEN = re.compile(r"[{};]|\bfunc\s+(test\w*)\s*\(\s*\)")
 SELECTOR = re.compile(r"-only-testing:" + TEST_BUNDLE + r"/([A-Za-z_]\w*)(?:/([A-Za-z_]\w*))?")
 ISSUE_REF = re.compile(r"^#\d+$")
 OWNER_REF = re.compile(r"^@[A-Za-z0-9-]+$")
@@ -62,20 +62,15 @@ def strip_comments_and_strings(source: str) -> str:
     out: list[str] = []
     i = 0
     n = len(source)
-
-    def blank(text: str) -> None:
-        out.append("".join("\n" if ch == "\n" else " " for ch in text))
-
-    while i < n:
-        ch = source[i]
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            end = n if end == -1 else end
-            blank(source[i:end])
-            i = end
-        elif source.startswith("/*", i):
+    while match := COMMENT_OR_STRING.search(source, i):
+        start = match.start()
+        out.append(source[i:start])
+        if match[0] == "//":
+            end = source.find("\n", start)
+            i = n if end == -1 else end
+        elif match[0] == "/*":
             depth = 0
-            j = i
+            j = start
             while j < n:
                 if source.startswith("/*", j):
                     depth += 1
@@ -87,15 +82,11 @@ def strip_comments_and_strings(source: str) -> str:
                         break
                 else:
                     j += 1
-            blank(source[i:j])
-            i = j
-        elif ch == '"' or (ch == "#" and RAW_STRING_START.match(source, i)):
-            j = skip_string_literal(source, i)
-            blank(source[i:j])
             i = j
         else:
-            out.append(ch)
-            i += 1
+            i = skip_string_literal(source, start)
+        out.append(re.sub(r"[^\n]+", " ", source[start:i]))
+    out.append(source[i:])
     return "".join(out)
 
 
@@ -162,11 +153,9 @@ def scan_file(path: Path, root: Path, types: dict[str, TypeInfo]) -> None:
     # 每个作用域记录 (类型名或 None)。func 只有直接位于类型体内才算成员方法。
     stack: list[str | None] = []
     header_start = 0
-    i = 0
-    n = len(code)
-    while i < n:
-        ch = code[i]
-        if ch == "{":
+    for token in SWIFT_MEMBER_TOKEN.finditer(code):
+        i = token.start()
+        if token[0] == "{":
             header = code[header_start:i].strip()
             match = TYPE_HEADER.search(header)
             type_name: str | None = None
@@ -189,19 +178,17 @@ def scan_file(path: Path, root: Path, types: dict[str, TypeInfo]) -> None:
                         ]
             stack.append(type_name)
             header_start = i + 1
-        elif ch == "}":
+        elif token[0] == "}":
             if stack:
                 stack.pop()
             header_start = i + 1
-        elif ch == ";":
+        elif token[0] == ";":
             header_start = i + 1
-        elif ch == "f" and code.startswith("func", i) and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_")):
-            match = FUNC_DECL.match(code, i)
+        else:
             owner = stack[-1] if stack else None
             line_prefix = code[code.rfind("\n", 0, i) + 1 : i]
-            if match and owner and not re.search(r"\b(static|class)\b", line_prefix):
-                types[owner].methods.setdefault(match.group(1), rel)
-        i += 1
+            if owner and not re.search(r"\b(static|class)\b", line_prefix):
+                types[owner].methods.setdefault(token[1], rel)
 
 
 class Inventory:
@@ -517,8 +504,8 @@ def parse_test_case_identifier(identifier: str) -> tuple[str, str] | None:
     return class_name, method
 
 
-def validate_test_results_tree(test_nodes: list[object]) -> str | None:
-    """校验 xcresulttool testNodes 结果树结构，避免遍历时抛出 AttributeError/TypeError/UnicodeEncodeError。"""
+def index_test_cases(test_nodes: list[object], cases: dict[tuple[str, str], dict]) -> str | None:
+    """一次遍历校验 xcresulttool 结果树并按类名、方法名建索引。返回错误时不能使用部分结果。"""
     stack: list[tuple[object, str]] = [
         (node, f"testNodes[{idx}]") for idx, node in reversed(list(enumerate(test_nodes)))
     ]
@@ -546,8 +533,13 @@ def validate_test_results_tree(test_nodes: list[object]) -> str | None:
                 return f"结果树节点 {path}.nodeIdentifier 必须是非空字符串"
             if not is_valid_utf8_text(identifier):
                 return f"结果树节点 {path}.nodeIdentifier 包含无法编码为 UTF-8 的字符"
-            if parse_test_case_identifier(identifier) is None:
+            case = parse_test_case_identifier(identifier)
+            if case is None:
                 return f"结果树节点 {path}.nodeIdentifier 必须包含有效的 类名/方法名 标识"
+            # 重试是同一 Test Case 下的 Repetition，不能用第二条记录覆盖首轮失败。
+            if case in cases:
+                return f"结果树节点 {path} 重复记录用例 {'/'.join(case)}"
+            cases[case] = node
         elif "nodeIdentifier" in node and node["nodeIdentifier"] is not None:
             identifier = node["nodeIdentifier"]
             if not isinstance(identifier, str):
@@ -565,7 +557,7 @@ def validate_test_results_tree(test_nodes: list[object]) -> str | None:
             elif not is_valid_utf8_text(result):
                 return f"结果树节点 {path}.result 包含无法编码为 UTF-8 的字符"
 
-        if node_type == "Test Case" and node.get("result") not in EXECUTED_CASE_RESULTS | {"Skipped"}:
+        if node_type in ("Test Case", "Repetition") and node.get("result") not in EXECUTED_CASE_RESULTS | {"Skipped"}:
             return f"结果树节点 {path}.result 缺失或不是已知的执行结果"
 
         if "children" in node and node["children"] is not None:
@@ -576,43 +568,6 @@ def validate_test_results_tree(test_nodes: list[object]) -> str | None:
                 stack.append((children[idx], f"{path}.children[{idx}]"))
 
     return None
-
-
-def collect_results(
-    root_nodes: list[dict],
-    results: dict[str, dict[str, str]],
-    retried_passed: set[str],
-    case_outcomes: dict[str, set[str]],
-) -> None:
-    stack: list[dict] = list(reversed(root_nodes))
-    while stack:
-        node = stack.pop()
-        node_type = node.get("nodeType")
-        if node_type == "Test Case":
-            parsed = parse_test_case_identifier(node["nodeIdentifier"])
-            if parsed is None:
-                raise ValueError("Test Case 缺少有效的 nodeIdentifier")
-            class_name, method = parsed
-            result = node.get("result", "unknown")
-            results.setdefault(class_name, {})[method] = result
-            case = f"{class_name}/{method}"
-            outcomes = case_outcomes.setdefault(case, set())
-            outcomes.add(result)
-            children = node.get("children") or []
-            for child in children:
-                if child.get("nodeType") == "Repetition":
-                    child_result = child.get("result")
-                    if isinstance(child_result, str):
-                        outcomes.add(child_result)
-            # -retry-tests-on-failure 下，重试后通过的用例结果是 Passed，失败的那次以 Repetition 子节点保留。
-            if result == "Passed" and any(
-                child.get("nodeType") == "Repetition" and child.get("result") == "Failed"
-                for child in children
-            ):
-                retried_passed.add(case)
-            continue
-        for child in reversed(node.get("children") or []):
-            stack.append(child)
 
 
 def is_disallowed_path_char(ch: str) -> bool:
@@ -831,6 +786,7 @@ PR_ENVIRONMENT_SKIPS = frozenset({
     "CodexAppServerProtocolTests/testLivePersistedWindowsCreateResumeAndSendFromPhysicalDevice",
     "HarnessEventClientTests/testLiveH12RealHarnessQuestionFlow",
 })
+FULL_ENVIRONMENT_SKIPS = PR_ENVIRONMENT_SKIPS | {"CommunityContactTests/testBundledContactProducesScannableQRCode"}
 
 
 def command_verify_pr(args: argparse.Namespace) -> int:
@@ -869,7 +825,8 @@ def command_verify_pr(args: argparse.Namespace) -> int:
         print("无法读取 PR 测试结果。")
         return 1
     nodes = payload.get("testNodes") if isinstance(payload, dict) else None
-    if not isinstance(nodes, list) or validate_test_results_tree(nodes) or not expected:
+    cases: dict[tuple[str, str], dict] = {}
+    if not isinstance(nodes, list) or not expected or index_test_cases(nodes, cases):
         print("测试结果或预期清单无效。")
         return 1
 
@@ -877,23 +834,17 @@ def command_verify_pr(args: argparse.Namespace) -> int:
     skipped = set()
     failed = set()
     unexpected = 0
-    stack = list(nodes)
-    while stack:
-        node = stack.pop()
-        if node["nodeType"] != "Test Case":
-            stack.extend(node.get("children") or [])
-            continue
-        case = "/".join(parse_test_case_identifier(node["nodeIdentifier"]))
+    for (name, method), node in cases.items():
+        case = f"{name}/{method}"
         if case in other_methods:
             # 非核心方法的结果、重试和快照由原 verify-results 检查。
-            # 每个只允许出现一次，不能用重复执行替代其他方法。
             other_methods.remove(case)
             continue
-        if case not in expected or case in seen:
+        if case not in expected:
             unexpected += 1
             continue
         seen.add(case)
-        result = node.get("result")
+        result = node["result"]
         if result == "Skipped" and args.suite == "core" and case in PR_ENVIRONMENT_SKIPS:
             skipped.add(case)
         elif result != "Passed":
@@ -903,8 +854,8 @@ def command_verify_pr(args: argparse.Namespace) -> int:
     missing = expected - seen
     print(f"{args.suite}: 应执行 {len(expected)}，已记录 {len(seen)}，跳过 {len(skipped)}，"
           f"缺少 {len(missing)}，重复或非预期 {unexpected}，失败 {len(failed)}")
-    for label, cases in (("缺少", missing), ("失败", failed), ("跳过", skipped)):
-        for case in sorted(cases)[:25]:
+    for label, methods in (("缺少", missing), ("失败", failed), ("跳过", skipped)):
+        for case in sorted(methods)[:25]:
             print(f"{label} {case}")
     if other_methods:
         print(f"全量结果缺少 {len(other_methods)} 个非核心方法。")
@@ -929,7 +880,7 @@ def command_verify_results(args: argparse.Namespace) -> int:
         else:
             rerecorded_paths = loaded_paths
 
-    payload: dict | None = None
+    cases: dict[tuple[str, str], dict] = {}
     results_error: str | None = args.results_error or None
     if results_error is None:
         tests_json_path = Path(args.tests_json)
@@ -943,16 +894,11 @@ def command_verify_results(args: argparse.Namespace) -> int:
             else:
                 if not isinstance(loaded, dict) or not isinstance(loaded.get("testNodes"), list):
                     results_error = f"测试结果 JSON 缺少有效的 testNodes：{tests_json_path}"
-                else:
-                    tree_error = validate_test_results_tree(loaded["testNodes"])
-                    if tree_error is not None:
-                        results_error = f"测试结果 JSON 结构无效（{tests_json_path}）：{tree_error}"
-                    else:
-                        payload = loaded
+                elif tree_error := index_test_cases(loaded["testNodes"], cases):
+                    results_error = f"测试结果 JSON 结构无效（{tests_json_path}）：{tree_error}"
 
-    if results_error is not None or payload is None:
-        final_results_error = results_error or "测试结果不可用"
-        print(sanitize_display_text(final_results_error), file=sys.stderr)
+    if results_error is not None:
+        print(sanitize_display_text(results_error), file=sys.stderr)
         if collection_errors:
             print(f"\n重录快照采集失败（{len(collection_errors)}）：", file=sys.stderr)
             for err in collection_errors:
@@ -963,10 +909,10 @@ def command_verify_results(args: argparse.Namespace) -> int:
             if path_error:
                 reason = f"{path_error}；且测试结果不可用，无法验证归属"
             else:
-                reason = f"测试结果不可用，无法验证归属（{final_results_error}）"
+                reason = f"测试结果不可用，无法验证归属（{results_error}）"
             unmapped_rerecorded.append((raw_path, reason))
         lines: list[str] = [
-            f"测试结果不可用，无法生成按类执行数统计：{sanitize_display_text(final_results_error)}",
+            f"测试结果不可用，无法生成按类执行数统计：{sanitize_display_text(results_error)}",
         ]
         if collection_errors:
             lines += [
@@ -1006,7 +952,14 @@ def command_verify_results(args: argparse.Namespace) -> int:
     results: dict[str, dict[str, str]] = {}
     retried_passed: set[str] = set()
     case_outcomes: dict[str, set[str]] = {}
-    collect_results(payload["testNodes"], results, retried_passed, case_outcomes)
+    for (name, method), node in cases.items():
+        case = f"{name}/{method}"
+        result = node["result"]
+        results.setdefault(name, {})[method] = result
+        attempts = {child["result"] for child in node.get("children") or [] if child["nodeType"] == "Repetition"}
+        case_outcomes[case] = attempts | {result}
+        if result == "Passed" and "Failed" in attempts:
+            retried_passed.add(case)
 
     quarantined: dict[str, set[str]] = {}
     for entry in plan.quarantine:
@@ -1032,25 +985,32 @@ def command_verify_results(args: argparse.Namespace) -> int:
     ]
     totals = [0, 0, 0, 0, 0, 0, 0, 0]
     for name in sorted(runnable):
-        expected_methods = set(runnable[name]) - quarantined.get(name, set())
-        executed = results.get(name, {})
-        passed = sum(1 for value in executed.values() if value == "Passed")
-        flaky_count = sum(1 for method in executed if f"{name}/{method}" in flaky)
-        failed = sum(1 for value in executed.values() if value == "Failed")
-        skipped = sum(1 for value in executed.values() if value == "Skipped")
+        declared = set(runnable[name])
+        excluded = quarantined.get(name, set())
+        expected_methods = declared - excluded
+        recorded = results.get(name, {})
+        passed = sum(value == "Passed" for value in recorded.values())
+        flaky_count = sum(f"{name}/{method}" in flaky for method in recorded)
+        failed = sum(value == "Failed" for value in recorded.values())
+        skipped = {method for method, value in recorded.items() if value == "Skipped"}
         row = [
-            len(runnable[name]), len(quarantined.get(name, ())), len(expected_methods), len(executed),
-            passed, flaky_count, failed, skipped,
+            len(declared), len(excluded), len(expected_methods), len(recorded) - len(skipped),
+            passed, flaky_count, failed, len(skipped),
         ]
         totals = [a + b for a, b in zip(totals, row)]
         lines.append(f"| {name} | " + " | ".join(str(value) for value in row) + " |")
-        if expected_methods and not executed:
+        if expected_methods and not recorded:
             problems.append(f"{name} 应执行 {len(expected_methods)} 个用例，实际执行 0 个。")
             continue
-        missing = sorted(expected_methods - set(executed))
+        missing = sorted(expected_methods - recorded.keys())
         if missing:
             problems.append(f"{name} 有 {len(missing)} 个用例未执行：{', '.join(missing[:5])}{' …' if len(missing) > 5 else ''}")
-        ran_quarantined = sorted(set(executed) & quarantined.get(name, set()))
+        for method in sorted(recorded.keys() - declared):
+            problems.append(f"结果里出现静态清单之外的方法 {name}/{method}。")
+        for method in sorted(skipped & expected_methods):
+            if f"{name}/{method}" not in FULL_ENVIRONMENT_SKIPS:
+                problems.append(f"{name}/{method} 非预期跳过。")
+        ran_quarantined = sorted(recorded.keys() & excluded)
         if ran_quarantined:
             problems.append(f"{name} 的隔离用例仍被执行，-skip-testing 未生效：{', '.join(ran_quarantined)}")
     unknown = sorted(set(results) - set(runnable))
@@ -1110,20 +1070,19 @@ def command_verify_results(args: argparse.Namespace) -> int:
             "",
         ]
         lines += [f"- {case}" for case in sorted(flaky)]
+    failed_cases = [
+        f"{name}/{method}" for (name, method), node in cases.items() if node["result"] == "Failed"
+    ]
+    if failed_cases:
+        lines += ["", f"失败用例（{len(failed_cases)}）：", ""]
+        lines += [f"- {sanitize_display_text(case)}" for case in sorted(failed_cases)]
+    if problems:
+        lines += ["", f"执行数校验失败（{len(problems)}）：", ""]
+        lines += [f"- {sanitize_display_text(problem)}" for problem in problems]
     report = "\n".join(lines)
     if args.markdown:
         Path(args.markdown).write_text(report + "\n", encoding="utf-8")
     print(report)
-    failed_cases = [
-        f"{name}/{method}"
-        for name, methods in sorted(results.items())
-        for method, value in sorted(methods.items())
-        if value == "Failed"
-    ]
-    if failed_cases:
-        print(f"\n失败用例（{len(failed_cases)}）：")
-        for case in failed_cases:
-            print(f"- {case}")
     emit_collection_and_snapshot_annotations(
         collection_errors=collection_errors,
         rerecorded_incomplete=rerecorded_incomplete,
@@ -1136,10 +1095,6 @@ def command_verify_results(args: argparse.Namespace) -> int:
         print(f"\n重录快照采集失败（{len(collection_errors)}）：", file=sys.stderr)
         for err in collection_errors:
             print(f"- {sanitize_display_text(err)}", file=sys.stderr)
-    if problems:
-        print(f"\n执行数校验失败（{len(problems)}）：", file=sys.stderr)
-        for problem in problems:
-            print(f"- {problem}", file=sys.stderr)
     has_rerecorded_failure = bool(
         snapshot_drifted or unmapped_rerecorded or collection_errors or rerecorded_incomplete
     )

@@ -91,15 +91,25 @@ multi_invocations="$(awk 'END { print NR + 0 }' "$wc_multi_log")"
 [[ "$multi_invocations" -eq 2 ]] \
   || fail "201 个普通文件应拆成 2 次批量 wc，实际调用了 $multi_invocations 次"
 
-# 4. 正常生产文件超限（2001 行）必须拦截。
+# 4. 新文件和已跟踪的源码都要检查，忽略的本地副本不能重复计入。
 fixture="$(make_fixture over-limit)"
-write_lines "$fixture/ok.go" 10
+git -C "$fixture" init -q
+mkdir "$fixture/copies"
+printf '/copies/\n' >> "$fixture/.git/info/exclude"
+write_lines "$fixture/copies/ignored.swift" 2001
+write_lines "$fixture/copies/tracked.swift" 2001
+git -C "$fixture" add -f -- copies/tracked.swift
 write_lines "$fixture/too_big.go" 2001
 if run_fixture "$fixture" "$TEMP_DIR/over.out" "$TEMP_DIR/over.err"; then
   fail "2001 行生产文件必须拦截"
 fi
 grep -q '源码体积超限：too_big.go (2001 行，上限 2000)' "$TEMP_DIR/over.err" \
   || fail "超限错误未准确报告 too_big.go：$(cat "$TEMP_DIR/over.err")"
+grep -Fq '源码体积超限：copies/tracked.swift' "$TEMP_DIR/over.err" \
+  || fail "已跟踪的文件即使匹配忽略规则也要检查。"
+if grep -Fq 'copies/ignored.swift' "$TEMP_DIR/over.err"; then
+  fail "不应把 Git 已忽略的本地副本当成项目源码。"
+fi
 
 # 5a. 误放行回归 1：含换行文件名排在 2001 行的 b.go 前，b.go 仍必须被准确拦截。
 fixture="$(make_fixture newline-before-over)"
