@@ -366,7 +366,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
                 size: CGSize(width: 390, height: 420),
                 named: hint.rawValue,
                 // 三种状态只有尾部短文案不同，整图精度无法区分它们。
-                checking: [CGRect(x: 40, y: 375, width: 126, height: 24)]
+                checking: { _ in [CGRect(x: 40, y: 375, width: 126, height: 24)] }
             )
         }
     }

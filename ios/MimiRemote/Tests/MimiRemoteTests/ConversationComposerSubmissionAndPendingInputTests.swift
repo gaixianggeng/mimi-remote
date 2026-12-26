@@ -2149,7 +2149,7 @@ extension ConversationSnapshotTests {
         // 草稿使托盘保持展开。单独检查编辑行，不能让旧的空草稿占位符被上方留白抵消。
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, scheme: .dark,
-            checking: [CGRect(x: 20, y: 391, width: 220, height: 42)], warmUpRenderer: true
+            checking: { _ in [CGRect(x: 20, y: 391, width: 220, height: 42)] }, warmUpRenderer: true
         )
     }
 }

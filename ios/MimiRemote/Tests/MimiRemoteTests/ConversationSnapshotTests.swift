@@ -770,14 +770,20 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 size: size, store: session, theme: theme, keyboardVisible: keyboardVisible, scheme: scheme
             )
             .environment(\.dynamicTypeSize, type)
+            .environment(\.accessibilityEnabled, true)
 
-        // 送达单勾比旧的状态文字小，整图比较会漏掉它。按行检查气泡右端，兼容不同宽度和字号。
-        let deliveryRegions = stride(from: CGFloat.zero, to: size.height, by: 32).map { y in
-            CGRect(x: size.width - 40, y: y, width: 32, height: min(32, size.height - y))
-        }
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, scheme: scheme, named: named,
-            checking: deliveryRegions, warmUpRenderer: true, testName: testName
+            checking: { window in
+                // 按末条消息的实际送达区域比单勾，避免把输入栏的玻璃阴影误作投递状态。
+                let sent = L10n.text("ui.message_status_sent")
+                let mark = try XCTUnwrap(self.findAccessibilityElement(in: window) {
+                    $0.accessibilityLabel == sent
+                }, "末条用户消息缺少送达状态：\(named)")
+                let frame = window.convert(mark.accessibilityFrame, from: window.screen.coordinateSpace)
+                XCTAssertFalse(frame.isEmpty, "送达状态不可见：\(named)")
+                return [frame.integral]
+            }, warmUpRenderer: true, testName: testName
         )
     }
 
@@ -800,7 +806,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let resetLine = CGRect(x: 44, y: size.height - 132, width: 160, height: 24)
             .divided(atDistance: 70, from: .minXEdge)
         try await assertStabilizedConversationSnapshot(
-            of: view, size: size, precision: 0.995, checking: expanded ? [resetLine.slice, resetLine.remainder] : [],
+            of: view, size: size, precision: 0.995, checking: { _ in expanded ? [resetLine.slice, resetLine.remainder] : [] },
             waitForStableGlass: true, testName: testName
         )
     }
@@ -956,7 +962,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // UIKit 导航栏也要继承浅色窗口，不能在浅色背景上录入白色标题。
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995,
-            checking: [CGRect(x: size.width / 2 - 24, y: 0, width: 48, height: 60)]
+            checking: { _ in [CGRect(x: size.width / 2 - 24, y: 0, width: 48, height: 60)] }
         )
     }
 

@@ -1266,8 +1266,12 @@ class SimplifiedChineseSnapshotTestCase: XCTestCase, HostedAccessibilityQuerying
             previous?.makeKey()
         }
 
+        // 先完成同步挂载，让首屏的异步加载有机会启动，再检查连续两帧。首帧可能尚未出现加载指示器。
+        host.view.frame = bounds
+        window.layoutIfNeeded()
         let targets = Set(visible)
         let deadline = ContinuousClock.now + .seconds(4)
+        await Task.yield()
         var lastFrames: [CGRect]?
         var stableFrames: [CGRect]?
         var frames: [CGRect] = []
@@ -1371,7 +1375,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     scheme: ColorScheme = .light,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
-    checking regions: [CGRect] = [],
+    checking regions: (UIWindow) throws -> [CGRect] = { _ in [] },
     warmUpRenderer: Bool = false,
     waitForStableGlass: Bool = false,
     file: StaticString = #filePath,
@@ -1447,9 +1451,10 @@ func assertStabilizedConversationSnapshot<Content: View>(
             }
         }
     }
+    let checkedRegions = try regions(window)
     assertSnapshot(
         of: image,
-        as: .image(precision: precision).checkingRegions(regions),
+        as: .image(precision: precision).checkingRegions(checkedRegions),
         named: named,
         file: file,
         testName: testName,
