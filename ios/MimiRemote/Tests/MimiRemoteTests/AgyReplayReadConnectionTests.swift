@@ -80,6 +80,60 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(closes, 1)
     }
 
+    func testLiveFirstPageReconcilesOldReaderBeforeApplyingNewDeltas() async throws {
+        let (runtime, pool) = fixture()
+        let id = "reader-thread"
+        let history = Task { try await runtime.messagesPage(sessionID: id, before: nil, limit: 20) }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 80)
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        try await initialize(reader)
+        let read = try await waitForFakeAppServerRequest(reader, method: "thread/read")
+        let row = appServerThreadJSON(id: id, cwd: project.path, source: "cli", updatedAt: 1780490300, statusType: "active")
+        transportResponse(reader, id: read.id, result: #"{"thread":\#(row)}"#)
+        let turns = try await waitForFakeAppServerRequest(reader, method: "thread/turns/list")
+        let result = """
+        {"data":[{"id":"turn","status":"inProgress","startedAt":1780490300,
+        "itemsView":"full","items":[{"id":"answer","type":"agentMessage","text":"ABC"}]}],"nextCursor":null}
+        """
+        transportResponse(reader, id: turns.id, result: result)
+        func delta(_ text: String, _ seq: Int) {
+            resident.enqueue("""
+            {"method":"item/agentMessage/delta","params":{"threadId":"reader-thread","turnId":"turn",
+            "itemId":"answer","delta":"\(text)"},"_alleycat_seq":\(seq)}
+            """)
+        }
+        resident.enqueue(#"{"method":"turn/started","params":{"threadId":"reader-thread","turn":{"id":"turn"}},"_alleycat_seq":81}"#)
+        delta("A", 82)
+        delta("B", 83)
+        delta("C", 84)
+        try await initialize(resident)
+        let ordered = try await waitForFakeAppServerRequest(resident, method: "thread/turns/list")
+        transportResponse(resident, id: ordered.id, result: result)
+        delta("D", 85)
+        let page = try await history.value
+        let message = try XCTUnwrap(page.messages.first { $0.content == "ABC" })
+        let attachment = await runtime.attachEventsDeferringStateReplay(
+            sessionID: id, historyReplayBoundary: try XCTUnwrap(page.replayBoundary)
+        )
+        await runtime.completeDeferredStateReplay(sessionID: id, token: attachment.token)
+        // 再读一次作为有序栅栏，不依赖通知泵与测试任务的调度先后。
+        let offset = await resident.sentMessages().count
+        let sync = Task { try await runtime.latestTurnHistoryPage(sessionID: id) }
+        let next = try await waitForFakeAppServerRequest(resident, method: "thread/turns/list", after: offset)
+        transportResponse(resident, id: next.id, result: result)
+        _ = try await sync.value
+        await runtime.finishAttachedEventStreams(sessionID: id)
+        var text = message.content
+        for await event in attachment.events {
+            if case .assistantDelta(let value, _) = event { text += value.text }
+        }
+        XCTAssertEqual(text, "ABCD")
+        XCTAssertNil(pool.transport(at: 2))
+        await runtime.shutdownForHostSwitch()
+    }
+
     func testNoSpareSlotWaitsForOriginalHandshakeWithoutTryingAnotherSocket() async throws {
         let (runtime, pool) = fixture()
         let list = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }

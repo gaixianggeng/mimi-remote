@@ -44,6 +44,7 @@ extension CodexAppServerSessionRuntime {
         _ request: CodexAppServerRequestSpec,
         timeout: TimeInterval,
         firstPageSessionID: SessionID? = nil,
+        requiresResident: Bool = false,
         readChunk: ((String) async throws -> FileReadResponse)? = nil
     ) async throws -> (value: CodexAppServerJSONValue?, boundary: HistoryReplayBoundary?) {
         let negotiated = request.params?.objectValue?["limit"]?.intValue == 1
@@ -54,27 +55,44 @@ extension CodexAppServerSessionRuntime {
             if request.method == "thread/turns/list" { spec.localTurnPageID = UUID() }
         }
         var source: CodexAppServerConnection?
+        var usedAgyReader = false
         let result = try await sendRecoveringFromStaleInitialization(spec, timeout: timeout) {
+            if requiresResident && connection !== $0 { throw CodexAppServerConnectionError.disconnected }
             source = $0
+            usedAgyReader = runtimeProvider == "agy" && agyReads.connection === $0
         }
         let boundary = firstPageSessionID.map(makeHistoryReplayBoundary)
-        guard negotiated, let manifest = result?.objectValue?["mimiHistoryPage"] else {
-            return (result, boundary)
-        }
-        let value: CodexAppServerJSONValue
-        do {
-            guard result?.objectValue?.count == 1 else { throw HistoryChunkFailure.invalidContent }
-            value = try await Self.readHistoryChunks(manifest) { id in
-                if let readChunk { return try await readChunk(id) }
-                return try await self.readHistoryOutput(id: id)
+        let value: CodexAppServerJSONValue?
+        if negotiated, let manifest = result?.objectValue?["mimiHistoryPage"] {
+            do {
+                guard result?.objectValue?.count == 1 else { throw HistoryChunkFailure.invalidContent }
+                value = try await Self.readHistoryChunks(manifest) { id in
+                    if let readChunk { return try await readChunk(id) }
+                    return try await self.readHistoryOutput(id: id)
+                }
+                try Task.checkCancellation()
+            } catch {
+                if let id = spec.localTurnPageID { await source?.finishChunkedTurnPage(id, value: nil) }
+                throw error
             }
-            try Task.checkCancellation()
-        } catch {
-            if let id = spec.localTurnPageID { await source?.finishChunkedTurnPage(id, value: nil) }
-            throw error
+            if let id = spec.localTurnPageID, let source, currentReadConnection(source) {
+                await source.finishChunkedTurnPage(id, value: value)
+            }
+        } else {
+            value = result
         }
-        if let id = spec.localTurnPageID, let source, currentReadConnection(source) {
-            await source.finishChunkedTurnPage(id, value: value)
+        // 旧桥的匿名首屏和常驻通知没有共同序号。仅当首屏含正在生成的正文时，
+        // 在常驻通知流上重新确认一次快照，避免把积压增量再次追加到已读的正文。
+        if usedAgyReader, !requiresResident, let firstPageSessionID,
+           request.method == "thread/turns/list",
+           value?.objectValue?["data"]?.arrayValue?.contains(where: {
+               isActiveHistoryStatus($0.objectValue?["status"])
+           }) == true {
+            _ = try await ensureConnection()
+            return try await sendHistoryPage(
+                request, timeout: timeout, firstPageSessionID: firstPageSessionID,
+                requiresResident: true, readChunk: readChunk
+            )
         }
         return (value, boundary)
     }
