@@ -22,6 +22,12 @@ enum SessionGeometricGlyphVisualState: Equatable, Sendable {
 struct SessionGeometricGlyphSpec: Equatable, Sendable {
     let kind: SessionGeometricGlyphKind
     let paletteIndex: Int
+    let breathOffset: Double
+
+    func runningOpacity(at time: TimeInterval) -> Double {
+        let phase = time / 2.8 + breathOffset
+        return 0.75 + 0.25 * cos(2 * .pi * phase)
+    }
 }
 
 enum SessionGeometricGlyphResolver {
@@ -43,7 +49,9 @@ enum SessionGeometricGlyphResolver {
         let paletteIndex = Int((hash >> 8) % UInt64(normalPaletteCount))
         return SessionGeometricGlyphSpec(
             kind: SessionGeometricGlyphKind(rawValue: kindIndex) ?? .diamondPrism,
-            paletteIndex: paletteIndex
+            paletteIndex: paletteIndex,
+            // 同一会话在列表和侧栏同步，不同会话错开呼吸，避免整列同时变暗。
+            breathOffset: Double(hash & 0xff) / 256
         )
     }
 
@@ -130,11 +138,11 @@ struct SessionGeometricGlyph: View {
         Group {
             if state == .running && animatesWhenRunning && !reduceMotion {
                 TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                    let angle = Angle.degrees(
-                        context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 14.0) / 14.0 * 360.0
-                    )
+                    let time = context.date.timeIntervalSinceReferenceDate
+                    let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 14) / 14 * 360)
                     glyphCanvas(kind: spec.kind, color: color)
                         .rotationEffect(angle)
+                        .opacity(spec.runningOpacity(at: time))
                 }
             } else {
                 glyphCanvas(kind: spec.kind, color: color)
