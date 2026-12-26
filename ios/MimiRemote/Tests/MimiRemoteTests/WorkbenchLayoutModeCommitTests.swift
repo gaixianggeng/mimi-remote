@@ -9,6 +9,48 @@ import XCTest
 final class WorkbenchLayoutModeCommitTests: XCTestCase {
     private var scheduled: [@MainActor () -> Void] = []
 
+    func testInspectorWidthChangeKeepsFocusedEditorAndMarkedText() throws {
+        let suite = "ComposerInspector.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "inspector", title: "Inspector")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let theme = ThemeStore(defaults: defaults)
+        func root(_ width: CGFloat) -> some View {
+            ComposerView(availableWidth: 680, initialComposerCollapsed: false)
+                .modifier(InspectorWidthHarness(width: width))
+                .environmentObject(store)
+                .environmentObject(store.contextStore)
+                .environmentObject(theme)
+                .defaultAppStorage(defaults)
+                .transaction { $0.disablesAnimations = true }
+        }
+        let hosted = makeHostedView(root(1032))
+        defer { hosted.teardown() }
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        input.setMarkedText("duqu", selectedRange: NSRange(location: 4, length: 0))
+        input.delegate?.textViewDidChange?(input)
+        hosted.pump()
+        XCTAssertNotNil(input.markedTextRange)
+        // 两端均为双栏导航，仅右侧详情检视器的呈现方式变化。
+        for width: CGFloat in [1376, 1032, 1180, 1179] {
+            hosted.host.rootView = root(width)
+            hosted.pump()
+            let next = try XCTUnwrap(editor(in: hosted.host.view))
+            XCTAssertTrue(next === input, "不应因未打开的检视器替换编辑器")
+            XCTAssertTrue(next.isFirstResponder)
+            let marked = try XCTUnwrap(next.markedTextRange)
+            XCTAssertEqual(next.text(in: marked), "duqu")
+        }
+        input.insertText("读取")
+        hosted.pump()
+        XCTAssertEqual(input.text, "读取")
+    }
+
     func testRetiringComposerCannotReleaseReplacementKeyboard() {
         let keyboard = PadComposerKeyboard()
         let old = UUID()
@@ -1249,6 +1291,26 @@ private final class BrowseSelectionShellHarnessController: ObservableObject {
     func switchHost() {
         observedBox?.reset()
         hostSwitchGeneration += 1
+    }
+}
+
+private struct InspectorWidthHarness: ViewModifier {
+    let width: CGFloat
+    @Namespace private var namespace
+
+    func body(content: Content) -> some View {
+        content.sessionInspectorPresentation(
+            isPresented: .constant(false),
+            layout: WorkbenchLayout(containerWidth: width, horizontalSizeClass: .regular, isPad: true),
+            transitionContext: nil,
+            presentationNamespace: namespace,
+            relatedSubagent: .constant(nil),
+            parentSessionID: .constant(nil),
+            onOpenSubagent: { _ in },
+            onCloseRelatedSubagent: {},
+            onRequestDismiss: {},
+            onDismiss: {}
+        )
     }
 }
 

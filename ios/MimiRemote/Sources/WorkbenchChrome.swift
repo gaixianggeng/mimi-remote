@@ -1390,37 +1390,72 @@ struct SessionInspectorPresentation: ViewModifier {
     let onRequestDismiss: () -> Void
     let onDismiss: () -> Void
 
+    // 转屏时旧浮层的关闭回调可能晚于新检视器的展示。
+    // 两个绑定都读取同一份当前布局，旧回调不能再关闭新面板。
+    @State private var attachedHost: Bool?
+
+    private var isAttached: Bool {
+        attachedHost ?? layout.usesAttachedInspector
+    }
+
+    private func presentationBinding(attached: Bool) -> Binding<Bool> {
+        Binding(
+            get: { isAttached == attached && isPresented },
+            set: { value in
+                guard isAttached == attached else { return }
+                isPresented = value
+            }
+        )
+    }
+
     @ViewBuilder
     func body(content: Content) -> some View {
-        if layout.usesAttachedInspector {
-            content.inspector(isPresented: $isPresented) {
-                Group {
-                    if let relatedSubagent, let parentSessionID {
-                        RelatedSessionConversationView(
-                            relation: relatedSubagent,
-                            parentSessionID: parentSessionID,
-                            showsCloseButton: true,
-                            onClose: onCloseRelatedSubagent
-                        )
-                    } else {
-                        SessionInspectorView()
-                    }
+        if layout.usesFloatingSidebarSurface {
+            // 大屏 iPad 转向时仍是同一双栏会话。只切换检视器的绑定，
+            // 不用条件分支替换整页，否则会中断拼音组词并折叠消息过程。
+            content
+                .inspector(isPresented: presentationBinding(attached: true)) {
+                    inspectorColumn
                 }
-                .inspectorColumnWidth(
-                    min: layout.inspectorColumn.min,
-                    ideal: layout.inspectorColumn.ideal,
-                    max: layout.inspectorColumn.max
-                )
-                .environment(
-                    \.openSubagentSession,
-                    OpenSubagentSessionAction(handler: onOpenSubagent)
-                )
+                .sheet(isPresented: presentationBinding(attached: false), onDismiss: onDismiss) {
+                    transitionedInspectorSheet
+                }
+                .onChange(of: layout.usesAttachedInspector, initial: true) { _, attached in
+                    attachedHost = attached
+                }
+        } else if layout.usesAttachedInspector {
+            content.inspector(isPresented: $isPresented) {
+                inspectorColumn
             }
         } else {
             content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
                 transitionedInspectorSheet
             }
         }
+    }
+
+    private var inspectorColumn: some View {
+        Group {
+            if let relatedSubagent, let parentSessionID {
+                RelatedSessionConversationView(
+                    relation: relatedSubagent,
+                    parentSessionID: parentSessionID,
+                    showsCloseButton: true,
+                    onClose: onCloseRelatedSubagent
+                )
+            } else {
+                SessionInspectorView()
+            }
+        }
+        .inspectorColumnWidth(
+            min: layout.inspectorColumn.min,
+            ideal: layout.inspectorColumn.ideal,
+            max: layout.inspectorColumn.max
+        )
+        .environment(
+            \.openSubagentSession,
+            OpenSubagentSessionAction(handler: onOpenSubagent)
+        )
     }
 
     @ViewBuilder
