@@ -365,6 +365,46 @@ final class ExtraSessionSourcesTests: XCTestCase {
         }
     }
 
+    func testAgyHistoryLimitDoesNotTriggerGlobalLookup() async throws {
+        var requests = 0
+        let limit = LocalGatewayError.requestRejected(code: -32080, reason: "history_budget_limited", message: "")
+        do {
+            _ = try await LocalGatewayClient.readLiveSession(runtime: .agy, threadID: "limit-test", cwd: "/Demo") { _, params in
+                requests += 1
+                XCTAssertEqual(params["cwd"] as? String, "/Demo")
+                throw limit
+            }
+            XCTFail("读取受限时不应继续查询")
+        } catch let error as LocalGatewayError {
+            XCTAssertEqual(error, limit)
+        }
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testAgyCommandReportsSafeActionableFailures() async throws {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: script) }
+        let client = AgentCommandClient.live(executor: ProcessExecutor(), binaryOverride: script)
+        for (message, expected) in [
+            ("Antigravity CLI 1.5.14 过旧，需要 1.5.16 或更新版本才能在终端继续会话。", "1.5.16"),
+            ("找不到可用的 Antigravity CLI：private-detail", "安装位置"),
+            ("会话的工作目录不存在：private-detail", "工作目录不存在"),
+            ("Antigravity 的 HOME 必须是绝对路径或以 ~/ 开头", "HOME"),
+            ("private-detail", "查看诊断"),
+        ] {
+            let contents = "#!/bin/sh\necho '错误：\(message)' >&2\nexit 1\n"
+            try contents.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            do {
+                _ = try await client.terminalHandoffCommand(.agy, "handoff-test", "/Demo")
+                XCTFail("生成命令失败时必须提示")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(expected))
+                XCTAssertFalse(error.localizedDescription.contains("private-detail"))
+            }
+        }
+    }
+
     func testReadLiveSessionRejectsMissingMalformedOrUnknownAgyStatusAndAcceptsKnownStatuses() async throws {
         // 合法状态：notLoaded / idle / systemError / active 均应保留正常解析。
         let validCases: [(Any, DesktopSession.Activity)] = [
@@ -414,6 +454,7 @@ final class ExtraSessionSourcesTests: XCTestCase {
             ["type": 123],
             ["type": "unknownType"],
             "busy",
+            ["type": "idle", "activeFlags": ["waitingOnApproval"]],
             ["type": "active", "activeFlags": "not-an-array"],
             ["type": "active", "activeFlags": [123]],
             ["type": "active", "activeFlags": NSNull()],

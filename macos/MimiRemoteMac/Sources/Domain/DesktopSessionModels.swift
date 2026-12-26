@@ -113,6 +113,7 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
     let projectName: String
     let cwd: String
     let cwdMissing: Bool
+    let directInputDenied: Bool
     let updatedAt: Date?
     let activity: Activity
     let holder: Holder?
@@ -125,6 +126,7 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         projectName: String,
         cwd: String,
         cwdMissing: Bool = false,
+        directInputDenied: Bool = false,
         updatedAt: Date?,
         activity: Activity,
         holder: Holder?,
@@ -136,6 +138,7 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         self.projectName = projectName
         self.cwd = cwd
         self.cwdMissing = cwdMissing
+        self.directInputDenied = directInputDenied
         self.updatedAt = updatedAt
         self.activity = activity
         self.holder = holder
@@ -193,6 +196,8 @@ enum DesktopSessionParser {
             projectName: projectName,
             cwd: cwd,
             cwdMissing: missingDirectory,
+            directInputDenied: runtime == .agy && (annotation?["readOnly"] as? Bool == true
+                || thread["canAcceptDirectInput"] as? Bool == false),
             updatedAt: date(from: thread["updatedAt"]),
             activity: activity(from: thread["status"]),
             holder: holder(from: thread, runtime: runtime),
@@ -273,9 +278,9 @@ enum DesktopSessionParser {
         }
         switch type {
         case "notLoaded", "idle":
-            return .idle
+            return flags.isEmpty ? .idle : nil
         case "systemError":
-            return .failed
+            return flags.isEmpty ? .failed : nil
         case "active":
             if flags.contains("waitingOnApproval") { return .waitingForApproval }
             if flags.contains("waitingOnUserInput") { return .waitingForInput }
@@ -394,8 +399,10 @@ enum DesktopSessionActions {
             if session.holder == .agyDesktop {
                 return "Antigravity 桌面版正在使用这条会话。"
             }
-            // Antigravity CLI 没有多写入方保护，正在进行的回合结束后再交给终端继续。
-            return session.activity == .idle || session.activity == .failed ? nil : "这一轮结束后才能在终端继续。"
+            guard session.activity == .idle || session.activity == .failed else {
+                return "这一轮结束后才能在终端继续。"
+            }
+            return session.directInputDenied ? "这条会话当前只允许查看，无法在终端继续。" : nil
         case .deepseek:
             return "暂不支持在终端继续 \(session.runtime.title) 会话。"
         }
@@ -406,7 +413,7 @@ enum DesktopSessionActions {
         if session.runtime == .agy {
             switch session.source {
             case .other:
-                return "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。请在 Antigravity 桌面版中继续对话。"
+                return "请在 Antigravity 桌面版中继续这条会话。桌面版会话暂不支持在终端打开。"
             case .unknown:
                 return "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
             case .cli:

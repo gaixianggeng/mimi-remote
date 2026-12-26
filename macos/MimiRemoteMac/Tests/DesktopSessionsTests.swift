@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemoteMac
 
@@ -398,11 +399,14 @@ final class SessionsStoreTests: XCTestCase {
             updatedAt: nil, activity: .idle, holder: nil, source: .cli
         )
         launched = []
-        store.actionError = nil
-        await store.continueInTerminal(
+        let agyStore = SessionsStore(source: FakeSource(
+            results: [.agy: .success(DesktopSessionListing(sessions: [agyCLI], hasMore: false))],
+            liveResults: [agyCLI.threadID: .success(agyCLI)]
+        ))
+        await agyStore.reload(endpoint: "http://127.0.0.1:8787", runtimes: [.agy])
+        await agyStore.continueInTerminal(
             agyCLI,
             endpoint: "http://127.0.0.1:8787",
-            refreshLiveSession: { _ in agyCLI },
             command: { runtime, id, cwd in
                 TerminalHandoffCommand(
                     cwd: cwd,
@@ -414,26 +418,22 @@ final class SessionsStoreTests: XCTestCase {
         )
         XCTAssertEqual(launched.count, 1)
         XCTAssertEqual(launched.first?.unsetEnv, ["__CFBundleIdentifier", "ANTIGRAVITY_*"])
-        XCTAssertNil(store.actionError)
+        XCTAssertNil(agyStore.actionError)
 
         let agyDesktop = DesktopSession(
             threadID: "other-1", runtime: .agy, title: "desktop", projectName: "p", cwd: "/repo",
             updatedAt: nil, activity: .idle, holder: nil, source: .other
         )
-        await store.continueInTerminal(
+        await agyStore.continueInTerminal(
             agyDesktop,
             endpoint: "http://127.0.0.1:8787",
-            refreshLiveSession: { _ in
-                XCTFail("本地已识别桌面版来源时不应再请求网关")
-                return agyDesktop
-            },
             command: { _, _, _ in
                 XCTFail("桌面版来源 Antigravity 会话不应生成终端命令")
                 return TerminalHandoffCommand(cwd: "", argv: [])
             },
             launch: { _ in XCTFail("桌面版来源 Antigravity 会话不应启动终端") }
         )
-        XCTAssertEqual(store.actionError, "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。")
+        XCTAssertEqual(agyStore.actionError, "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。")
     }
 
     func testContinueInTerminalRevalidatesAgyLiveStateBeforeLaunching() async throws {
@@ -568,79 +568,124 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertEqual(launched.count, 1)
         XCTAssertEqual(launched.first?.cwd, "/repo-latest")
         XCTAssertNil(idleStore.actionError)
+    }
 
-        // 6. 结合真实 readLiveSession 校验：thread/read 省略 status 或返回未知 type 时抛 invalidResponse，绝不调用 command/launch；
-        //    返回标准 notLoaded 时正常放行并启动终端。
-        for badStatus in [nil, ["type": "mystery"] as Any?] {
-            let store = SessionsStore(source: FakeSource(results: [:]))
-            await store.continueInTerminal(
-                staleIdle,
-                endpoint: "http://127.0.0.1:8787",
-                refreshLiveSession: { session in
-                    try await LocalGatewayClient.readLiveSession(
-                        runtime: session.runtime,
-                        threadID: session.threadID,
-                        cwd: session.cwd
-                    ) { method, _ in
-                        if method == "thread/list" {
-                            return [
-                                "data": [["id": session.threadID, "cwd": session.cwd, "source": "cli", "status": ["type": "active"]]],
-                                "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
-                            ]
-                        }
-                        var thread: [String: Any] = ["id": session.threadID, "cwd": session.cwd, "source": "cli"]
-                        if let badStatus { thread["status"] = badStatus }
-                        return ["thread": thread]
-                    }
-                },
-                command: { _, _, _ in
-                    XCTFail("异常 status 响应不得调用 command")
-                    return TerminalHandoffCommand(cwd: "", argv: [])
-                },
-                launch: { _ in XCTFail("异常 status 响应不得调用 launch") }
-            )
-            XCTAssertEqual(store.actionError, "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。")
+    func testAgyReadOnlyAndDirectInputDenialBlockHandoffEvenAfterList() async throws {
+        let thread: [String: Any] = ["id": "handoff-test", "cwd": "/repo", "source": "cli", "status": "idle"]
+        let idle = try XCTUnwrap(DesktopSessionParser.session(from: thread, runtime: .agy))
+        let flags: [[String: Any]] = [["mimiRemote": ["readOnly": true]], ["canAcceptDirectInput": false]]
+        for flag in flags {
+            let blocked = try XCTUnwrap(DesktopSessionParser.session(from: thread.merging(flag) { _, new in new }, runtime: .agy))
+            let reason = try XCTUnwrap(DesktopSessionActions.terminalUnavailableReason(for: blocked))
+            XCTAssertTrue(reason.contains("只允许查看"))
+            let store = SessionsStore(source: FakeSource(
+                results: [.agy: .success(DesktopSessionListing(sessions: [idle], hasMore: false))],
+                liveResults: [idle.threadID: .success(blocked)]
+            ))
+            let endpoint = "http://127.0.0.1:8787"
+            await store.reload(endpoint: endpoint, runtimes: [.agy])
+            await store.continueInTerminal(idle, endpoint: endpoint, command: { _, _, _ in
+                XCTFail("只读会话不应生成命令")
+                throw LocalGatewayError.invalidResponse
+            }, launch: { _ in XCTFail("只读会话不得启动终端") })
+            XCTAssertEqual(store.actionError, reason)
+            XCTAssertEqual(store.sessions.first, blocked)
+        }
+    }
+
+    func testAgyHandoffStopsWhenServiceOrScopeChangesDuringCommand() async {
+        let session = DesktopSession(
+            threadID: "handoff-test", runtime: .agy, title: "agy", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil, source: .cli
+        )
+        for stopped in [false, true] {
+            let store = SessionsStore(source: StatusSource(session: session, status: "idle"))
+            let endpoint = "http://127.0.0.1:8787"
+            await store.reload(endpoint: endpoint, runtimes: [.agy])
+            await store.continueInTerminal(session, endpoint: endpoint, command: { _, id, cwd in
+                if stopped {
+                    await store.reload(endpoint: nil, runtimes: [.agy])
+                } else {
+                    await store.reconcileScope(SessionScope(host: [.claude], clients: []))
+                }
+                return TerminalHandoffCommand(cwd: cwd, argv: ["agy", "--conversation", id])
+            }, launch: { _ in XCTFail("服务或可用代理变化后不应启动终端") })
+            XCTAssertTrue(store.sessions.isEmpty)
             XCTAssertNil(store.workingSessionID)
         }
+    }
 
-        let notLoadedStore = SessionsStore(source: FakeSource(results: [:]))
-        var notLoadedLaunched: [TerminalHandoffCommand] = []
-        await notLoadedStore.continueInTerminal(
-            staleIdle,
-            endpoint: "http://127.0.0.1:8787",
-            refreshLiveSession: { session in
-                try await LocalGatewayClient.readLiveSession(
-                    runtime: session.runtime,
-                    threadID: session.threadID,
-                    cwd: session.cwd
-                ) { method, _ in
-                    if method == "thread/list" {
-                        return [
-                            "data": [["id": session.threadID, "cwd": session.cwd, "source": "cli", "status": ["type": "notLoaded"]]],
-                            "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
-                        ]
-                    }
-                    return [
-                        "thread": [
-                            "id": session.threadID,
-                            "cwd": session.cwd,
-                            "source": "cli",
-                            "status": ["type": "notLoaded"],
-                        ]
-                    ]
-                }
-            },
-            command: { _, id, cwd in
-                TerminalHandoffCommand(
-                    cwd: cwd,
-                    argv: ["/usr/local/bin/agy", "--conversation", id],
-                    unsetEnv: ["__CFBundleIdentifier", "ANTIGRAVITY_*"]
-                )
-            },
-            launch: { notLoadedLaunched.append($0) }
+    func testAgyHandoffWindowAtMacSplitWidth() async throws {
+        func row(_ id: String, _ title: String, _ activity: DesktopSession.Activity, _ source: DesktopSession.Source) -> DesktopSession {
+            DesktopSession(threadID: id, runtime: .agy, title: title, projectName: "Atlas", cwd: "/Demo/Atlas",
+                           updatedAt: nil, activity: activity, holder: nil, source: source)
+        }
+        let rows = [
+            row("cli", "整理项目文档", .idle, .cli),
+            row("running", "检查构建进度", .running, .cli),
+            row("desktop", "复核桌面版改动", .idle, .other),
+        ]
+        let store = SessionsStore(source: FakeSource(results: [.agy: .success(
+            DesktopSessionListing(sessions: rows, hasMore: false)
+        )]))
+        await store.reload(endpoint: "http://127.0.0.1:8787", runtimes: [.agy])
+        let host = HostStore.preview(.ready)
+        let view = NSHostingView(rootView: SessionsWindowView(host: host, store: store).frame(width: 824, height: 484))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 824, height: 484),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        for session in rows {
+            store.select(session.id)
+            await Task.yield()
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(store.selectedSession, session)
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let screenshot = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                           uniformTypeIdentifier: "public.png")
+            screenshot.name = "AgyHandoff-\(session.threadID)"
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+        }
+    }
+
+    // 通过真实网关响应解析验证交接，缺失或陌生状态不得启动终端。
+    private struct StatusSource: DesktopSessionSource {
+        let session: DesktopSession
+        let status: String?
+
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { _, _ in DesktopSessionListing(sessions: [session], hasMore: false) }
+        }
+
+        func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
+            try await LocalGatewayClient.readLiveSession(runtime: runtime, threadID: threadID, cwd: cwd) { method, _ in
+                var thread: [String: Any] = ["id": threadID, "cwd": cwd, "source": "cli"]
+                if method == "thread/list" { return ["data": [thread]] }
+                if let status { thread["status"] = ["type": status] }
+                return ["thread": thread]
+            }
+        }
+    }
+
+    func testContinueInTerminalRequiresKnownLiveStatus() async {
+        let session = DesktopSession(
+            threadID: "handoff-test", runtime: .agy, title: "agy", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil, source: .cli
         )
-        XCTAssertEqual(notLoadedLaunched.count, 1)
-        XCTAssertNil(notLoadedStore.actionError)
+        for status in [nil, "mystery", "notLoaded"] {
+            let store = SessionsStore(source: StatusSource(session: session, status: status))
+            let endpoint = "http://127.0.0.1:8787"
+            await store.reload(endpoint: endpoint, runtimes: [.agy])
+            var launched = false
+            await store.continueInTerminal(session, endpoint: endpoint, command: { _, id, cwd in
+                XCTAssertEqual(status, "notLoaded")
+                return TerminalHandoffCommand(cwd: cwd, argv: ["agy", "--conversation", id])
+            }, launch: { _ in launched = true })
+            XCTAssertEqual(launched, status == "notLoaded")
+            XCTAssertEqual(store.actionError, status == "notLoaded" ? nil : "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。")
+            XCTAssertNil(store.workingSessionID)
+        }
     }
 
     func testContinueInTerminalRejectsLiveAgySourceChangeThreadMismatchAndDefaultReader() async {
@@ -938,46 +983,62 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertNil(legacy.unsetEnv)
     }
 
-    func testTerminalScriptActuallyUnsetsHostEnvInZsh() throws {
+    func testEmbeddedAgentdHandoffPreservesAccountAndUnsetsHostEnvInZsh() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "mimi-handoff-script-\(UUID().uuidString)", directoryHint: .isDirectory)
-        let project = root.appending(path: "project", directoryHint: .isDirectory)
+        let project = root.appending(path: "project's folder", directoryHint: .isDirectory)
+        let account = root.appending(path: "account's home", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: account, withIntermediateDirectories: true)
 
         let output = root.appending(path: "output.txt")
-        let stub = root.appending(path: "stub.sh")
+        let stub = root.appending(path: "agy")
         try """
         #!/bin/sh
-        printf '%s|%s|%s|%s|%s|%s\\n' "${__CFBundleIdentifier-unset}" "${ANTIGRAVITY_APP_DATA_DIR-unset}" "${ANTIGRAVITY_CSRF_TOKEN-unset}" "${_mimi_env-unset}" "${HOME-unset}" "$PWD" > '\(output.path)'
+        if [ "$1" = "--version" ]; then
+            [ "$HOME" = "$EXPECTED_HOME" ] || exit 2
+            echo "agy 1.6.4"
+            exit 0
+        fi
+        printf '%s\\n' "${__CFBundleIdentifier-unset}" "${ANTIGRAVITY_APP_DATA_DIR-unset}" "${ANTIGRAVITY_CSRF_TOKEN-unset}" "${_mimi_env-unset}" "$HOME" "$PWD" "$@" > \(TerminalLauncher.shellQuoted(output.path))
         """.write(to: stub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
 
-        let command = TerminalHandoffCommand(
-            cwd: project.path,
-            argv: [stub.path, "--conversation", "11111111-2222-4333-8444-555555555555"],
-            env: ["HOME": "/srv/agy-home"],
-            unsetEnv: ["__CFBundleIdentifier", "ANTIGRAVITY_*"]
+        let config = root.appending(path: "config.json")
+        let options = [
+            "HOME": "~/account's home", "EXPECTED_HOME": account.path, "AGY_ADAPTER_AGY_BIN": stub.path,
+            "AGY_ADAPTER_GEMINI_DIR": ".isolated", "AGY_ADAPTER_APP_DATA_DIR": "test-cli",
+        ]
+        try JSONEncoder().encode(["agy": ["env": options]]).write(to: config)
+        let environment = [
+            "HOME": root.path, "XDG_CONFIG_HOME": root.path, "AGENTD_CONFIG": config.path,
+            "PATH": "/usr/bin:/bin", "__CFBundleIdentifier": "com.google.antigravity",
+            "ANTIGRAVITY_APP_DATA_DIR": "polluted", "ANTIGRAVITY_CSRF_TOKEN": "fixture",
+        ]
+        let threadID = "11111111-2222-4333-8444-555555555555"
+        let result = try await ProcessExecutor.shared.run(
+            executable: XCTUnwrap(Bundle.main.url(forResource: "agentd", withExtension: nil)),
+            arguments: AgentCommandClient.handoffCommandArguments(runtime: .agy, threadID: threadID, cwd: project.path),
+            environment: environment
         )
+        XCTAssertEqual(result.status, 0)
+        let command = try JSONDecoder().decode(TerminalHandoffCommand.self, from: result.stdout)
+        XCTAssertEqual(command.env, ["HOME": account.path])
         let script = root.appending(path: "run.command")
         try TerminalLauncher.script(for: command).write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = [script.path]
-        var environment = ProcessInfo.processInfo.environment
-        environment["__CFBundleIdentifier"] = "com.google.antigravity"
-        environment["ANTIGRAVITY_APP_DATA_DIR"] = "polluted"
-        environment["ANTIGRAVITY_CSRF_TOKEN"] = "host-secret"
-        process.environment = environment
-        try process.run()
-        process.waitUntilExit()
-
-        XCTAssertEqual(process.terminationStatus, 0)
+        let launched = try await ProcessExecutor.shared.run(
+            executable: script, arguments: [], environment: environment
+        )
+        XCTAssertEqual(launched.status, 0)
         let observed = try String(contentsOf: output, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(observed, "unset|unset|unset|unset|/srv/agy-home|\(project.path)")
+            .components(separatedBy: "\n")
+        XCTAssertEqual(observed, [
+            "unset", "unset", "unset", "unset", account.path, project.path,
+            "--gemini_dir", ".isolated", "--app_data_dir", "test-cli", "--conversation", threadID, "",
+        ])
         XCTAssertFalse(FileManager.default.fileExists(atPath: script.path), "脚本执行后应自删")
     }
 

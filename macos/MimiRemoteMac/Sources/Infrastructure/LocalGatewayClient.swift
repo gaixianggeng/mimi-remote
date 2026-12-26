@@ -294,7 +294,8 @@ struct LocalGatewayClient: DesktopSessionSource {
                     pageBudget: scopedPageBudget,
                     call: call
                 )
-            } catch LocalGatewayError.requestRejected {
+            } catch LocalGatewayError.requestRejected(code: -32080, let reason, let message)
+                where reason == "cwd_not_allowed" || (reason == nil && message.contains("cwd")) {
                 // 目录刚被删除或已移出工作区时，单目录列表会被策略拒绝；回退受控全局列表继续确认状态。
                 authorized = false
             }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -208,11 +209,11 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 		t.Fatal(err)
 	}
 	if captured.Name != "agy" || captured.MinimumVersion != minimumAgyHandoffVersion || captured.Pin != "/custom/agy" {
-		t.Fatalf("captured runtime request = %+v", captured)
+		t.Fatal("unexpected agy runtime, minimum version or pinned CLI")
 	}
 	for _, entry := range captured.Environment {
 		if strings.HasPrefix(entry, "ANTIGRAVITY_") || strings.HasPrefix(entry, "__CFBundleIdentifier=") {
-			t.Fatalf("host Antigravity env leaked into resolver: %q", entry)
+			t.Fatal("host Antigravity env leaked into resolver")
 		}
 	}
 	wantArgv := []string{"/custom/agy", "--conversation", threadID}
@@ -220,7 +221,7 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 		t.Fatalf("command = %+v, want argv %v", command, wantArgv)
 	}
 	if command.Env != nil {
-		t.Fatalf("env = %v, want nil to avoid leaking proxy or host vars", command.Env)
+		t.Fatal("expected no proxy or host vars in the handoff command")
 	}
 	wantUnset := []string{"__CFBundleIdentifier", "ANTIGRAVITY_*"}
 	if strings.Join(command.UnsetEnv, "|") != strings.Join(wantUnset, "|") {
@@ -230,7 +231,7 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 	// 自定义隔离数据目录和覆盖 HOME 时，分别经官方全局参数与最小 Env 透传，不泄漏代理或宿主变量。
 	cfg.Agy.Env["AGY_ADAPTER_GEMINI_DIR"] = ".gemini-isolated"
 	cfg.Agy.Env["AGY_ADAPTER_APP_DATA_DIR"] = "antigravity-custom"
-	cfg.Agy.Env["HOME"] = "/srv/agy-home"
+	cfg.Agy.Env["HOME"] = t.TempDir()
 	stubHandoffResolvers(t, cfg)
 	command, err = runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
 	if err != nil {
@@ -240,8 +241,8 @@ func TestHandoffCommandAgyBuildsConversationCommandAndIsolatesHostEnv(t *testing
 	if strings.Join(command.Argv, "|") != strings.Join(wantCustomArgv, "|") {
 		t.Fatalf("custom argv = %v, want %v", command.Argv, wantCustomArgv)
 	}
-	if len(command.Env) != 1 || command.Env["HOME"] != "/srv/agy-home" {
-		t.Fatalf("env = %v, want only configured HOME", command.Env)
+	if len(command.Env) != 1 || command.Env["HOME"] != cfg.Agy.Env["HOME"] {
+		t.Fatal("expected only the configured HOME")
 	}
 
 	// 旧版 agy 不支持 --conversation，返回明确升级提示。
@@ -275,7 +276,9 @@ func TestHandoffCommandAgyReportsMissingOrUnknownVersionCliAndExpandsHome(t *tes
 		t.Fatalf("expected generic old-version error mentioning %s, got %v", minimumAgyHandoffVersion, err)
 	}
 
-	handoffResolveRuntime = func(_ context.Context, _ setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+	var probeEnv []string
+	handoffResolveRuntime = func(_ context.Context, req setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+		probeEnv = req.Environment
 		return setup.RuntimeCandidate{Path: "/custom/agy", Version: "1.6.4"}, nil
 	}
 	command, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir)
@@ -287,6 +290,13 @@ func TestHandoffCommandAgyReportsMissingOrUnknownVersionCliAndExpandsHome(t *tes
 		t.Skip("no home directory")
 	}
 	if len(command.Env) != 1 || command.Env["HOME"] != filepath.Join(home, "agy-home") {
-		t.Fatalf("env = %v, want expanded HOME only", command.Env)
+		t.Fatal("expected only the expanded HOME")
+	}
+	if !slices.Contains(probeEnv, "HOME="+command.Env["HOME"]) {
+		t.Fatal("runtime discovery and terminal must use the same HOME")
+	}
+	cfg.Agy.Env["HOME"] = "relative-home"
+	if _, err := runHandoffForTest(t, "--runtime", "agy", "--thread", threadID, "--cwd", dir); err == nil || !strings.Contains(err.Error(), "HOME") {
+		t.Fatal("relative HOME would change when the terminal enters the project")
 	}
 }

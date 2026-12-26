@@ -38,7 +38,6 @@ const minimumAgyHandoffVersion = "1.5.16"
 var handoffEnvKeys = map[string][]string{
 	"codex":  {"CODEX_HOME"},
 	"claude": {"CLAUDE_CONFIG_DIR"},
-	"agy":    {"HOME"},
 }
 
 func handoffEnv(runtimeID string, env map[string]string) map[string]string {
@@ -141,6 +140,14 @@ func buildHandoffCommand(cfg config.Config, runtimeID, threadID, cwd string) (ha
 		// 解析 CLI 与终端启动都必须剥离 ANTIGRAVITY_* 与 __CFBundleIdentifier，
 		// 确保 agy 读写 CLI 数据目录而不是桌面版目录（#1683）。
 		env := agybridge.BuildEnv(cfg.Agy.Env)
+		var accountEnv map[string]string
+		if strings.TrimSpace(cfg.Agy.Env["HOME"]) != "" {
+			home := agybridge.AgyAccountHome(env)
+			if !filepath.IsAbs(home) {
+				return handoffCommand{}, errors.New("Antigravity 的 HOME 必须是绝对路径或以 ~/ 开头")
+			}
+			accountEnv = map[string]string{"HOME": home}
+		}
 		cli, err := handoffResolveRuntime(context.Background(), agentsetup.AgyRuntime(cfg.Agy, minimumAgyHandoffVersion, env))
 		if err != nil {
 			if errors.Is(err, agentsetup.ErrRuntimeIncompatible) {
@@ -156,7 +163,7 @@ func buildHandoffCommand(cfg config.Config, runtimeID, threadID, cwd string) (ha
 		return handoffCommand{
 			CWD:      cwd,
 			Argv:     argv,
-			Env:      handoffEnv("agy", cfg.Agy.Env),
+			Env:      accountEnv,
 			UnsetEnv: []string{"__CFBundleIdentifier", "ANTIGRAVITY_*"},
 		}, nil
 	default:

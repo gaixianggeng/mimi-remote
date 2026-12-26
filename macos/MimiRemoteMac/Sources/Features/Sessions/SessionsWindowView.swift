@@ -507,7 +507,7 @@ struct SessionsWindowView: View {
                     }
                 }
                 .controlSize(.large)
-                .disabled(store.isDemo || store.workingSessionID != nil)
+                .disabled(store.isDemo || store.workingSessionID != nil || (session.runtime == .agy && reason != nil))
                 if store.workingSessionID == session.id {
                     ProgressView("正在打开…").controlSize(.small)
                 } else if let reason {
@@ -598,7 +598,7 @@ struct SessionsWindowView: View {
             .menuStyle(.button)
             .controlSize(.small)
             .fixedSize()
-            .disabled(store.isDemo || store.workingSessionID != nil)
+            .disabled(store.isDemo || store.workingSessionID != nil || (session.runtime == .agy && reason != nil))
             .help(reason ?? "用 \(target.title) 打开这条会话。")
             .accessibilityIdentifier("sessions.open.\(session.id)")
         }
