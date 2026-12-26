@@ -100,6 +100,7 @@ echo "==> iOS conversation regressions"
 # - SessionListLifecycleCoordinatorTests：滚动冻结、idle 重排和完成/失败 Haptic exactly-once。
 # - SessionListPresentationTests：会话摘要、分支身份、时间格式和紧凑行数策略。
 # - ConversationSnapshotTests：用户气泡/助手文档流、复杂 Markdown、图片和活动行的关键视觉回归。
+# - 窄屏搜索与展开的父子行：真实底栏、几何图形、连接线和未读点不能由品牌图标用例代替。
 # - ConversationQuestionReplyTests：Desktop 异步提问答复的结构化投影，以及实时、重进和分页历史的一致顺序。
 # - MarkdownRenderingTests：proposed_plan 流式和完整渲染。
 # - TurnFileChangesSummaryTests：回合末尾改动汇总、去重、旧数据兼容与 unified diff 解析（#1601）。
@@ -418,6 +419,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testSingleImageMediaCardAlignmentAcrossLayouts \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testUnavailableUserImageGalleryRemainsLegibleInLightTheme \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testSessionRuntimeIconsInPhoneConversationRows \
+  -only-testing:MimiRemoteTests/ConversationSnapshotTests/testNarrowPhoneSearchKeepsClearAndFilterActions \
+  -only-testing:MimiRemoteTests/SessionHierarchySnapshotTests/testExpandedHierarchyOnPhoneWidth \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testProjectSessionDashboard \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testCommentaryAndTrailingActivitiesRendering \
   -only-testing:MimiRemoteTests/ConversationQuestionReplyTests \

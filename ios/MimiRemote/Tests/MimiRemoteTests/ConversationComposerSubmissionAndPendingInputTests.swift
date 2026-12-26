@@ -2146,7 +2146,11 @@ extension ConversationSnapshotTests {
             .padding(8)
             .frame(width: size.width, height: size.height, alignment: .bottom)
             .background(theme.tokens(for: .dark).background)
-        try await assertStabilizedConversationSnapshot(of: view, size: size, scheme: .dark, warmUpRenderer: true)
+        // 草稿使托盘保持展开。单独检查编辑行，不能让旧的空草稿占位符被上方留白抵消。
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: size, precision: 0.995, scheme: .dark,
+            checking: { _ in [CGRect(x: 20, y: 391, width: 220, height: 42)] }, warmUpRenderer: true
+        )
     }
 }
 
@@ -2216,80 +2220,21 @@ extension ConversationDataFlowTests {
     /// 用户截图里的死循环就是这么来的：提交失败 → 卡片恢复 → 再点还是失败。
     /// 失效是终态，卡片收起、会话解除「待输入」，用户才能继续用这个会话。
     func testExpiredUserInputFailureRetiresCardInsteadOfRestoringIt() async throws {
-        let project = makeProject(id: "proj_expired_input")
-        let request = AgentUserInputRequest(
-            id: "input-expired",
-            threadID: "sess_expired_input",
-            turnID: "turn-1",
-            itemID: "input-expired",
-            questions: [
-                AgentUserInputQuestion(
-                    id: "scope",
-                    header: "范围",
-                    question: "先做哪一部分？",
-                    isOther: true,
-                    isSecret: false,
-                    options: [AgentUserInputOption(label: "后端", description: "先落 API")]
-                )
-            ]
-        )
-        let running = AgentSession(
-            id: request.threadID,
-            projectID: project.id,
-            project: project.name,
-            dir: project.path,
-            title: "等待补充信息",
-            status: "waiting_for_input",
-            source: "claude",
-            resumeID: nil,
-            createdAt: Date(timeIntervalSince1970: 1),
-            updatedAt: Date(timeIntervalSince1970: 2),
-            pendingUserInput: request
-        )
-        let client = MockSessionStoreClient(projects: [project], sessions: [running])
-        let appStore = makeIsolatedAppStore()
-        appStore.token = "test-token"
-        let conversationStore = ConversationStore()
-        conversationStore.activate(profileID: appStore.activeHostScope.profileID)
-        conversationStore.appendSystem("等待补充信息：\(request.title)", sessionID: running.id, kind: .userInput)
-        var sockets: [MockWebSocketClient] = []
-        let store = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore(),
-            clientFactory: { client },
-            webSocketFactory: {
-                let socket = MockWebSocketClient()
-                sockets.append(socket)
-                return socket
-            }
-        )
+        // 旧历史没有 itemID，提交时必须补齐，否则失效回调无法定位这条记录。
+        let (store, socket, request) = try await makeExpiredUserInputFailureFixture(includesItemMetadata: false)
+        XCTAssertEqual(store.conversationStore.messages(for: request.threadID).last?.itemID, request.itemID)
 
-        await store.refreshAll(autoAttach: false)
-        store.takeOverSession(running)
-        await store.selectSession(running)
-        for _ in 0..<50 where sockets.isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        let socket = try XCTUnwrap(sockets.first)
-        socket.emitStatus(.connected)
-        try await waitForWebSocketStatus(.connected, store: store)
-
-        store.respondToUserInput(request, answers: ["scope": ["后端"]])
-        XCTAssertEqual(socket.sentUserInputResponses.count, 1)
-        XCTAssertEqual(conversationStore.messages(for: running.id).last?.itemID, request.itemID)
-
-        socket.onUserInputResponseFailure?("input-expired", "补充信息请求已失效：input-expired", true)
+        socket.onUserInputResponseFailure?(request.id, "补充信息请求已失效：\(request.id)", true)
         // 失败回调是异步派发的，而会话在乐观提交时就已经是 running；
         // 必须等它真正落地，否则断言只是在看提交那一刻的状态。
-        for _ in 0..<80 where conversationStore.messages(for: running.id).last?.content != "补充信息请求已失效，答案没有送达" {
+        for _ in 0..<80 where store.isUserInputResponsePending(request) {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertEqual(store.selectedSession?.status, "running", "卡片撤掉后会话不能再卡在待输入")
         XCTAssertNil(store.selectedSession?.pendingUserInput, "失效的卡片不能再放回去")
         XCTAssertFalse(store.isUserInputResponsePending(request))
-        XCTAssertEqual(conversationStore.messages(for: running.id).last?.content, "补充信息请求已失效，答案没有送达")
+        XCTAssertEqual(store.conversationStore.messages(for: request.threadID).last?.content, "补充信息请求已失效，答案没有送达")
     }
 
     func testLateMemberFailureCannotReplaceOrExpireSameItemFromAnotherMember() async throws {
@@ -2379,17 +2324,24 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.errorMessage, error)
     }
 
-    private func makeExpiredUserInputFailureFixture() async throws -> (SessionStore, MockWebSocketClient, AgentUserInputRequest) {
+    private func makeExpiredUserInputFailureFixture(
+        includesItemMetadata: Bool = true
+    ) async throws -> (SessionStore, MockWebSocketClient, AgentUserInputRequest) {
         let project = makeProject(id: "proj_input_failure")
         let request = userInputFailureRequest(id: "input-expired")
         var session = makeSession(id: request.threadID, projectID: project.id, title: "等待补充信息", status: "waiting_for_input", source: "claude")
         session.pendingUserInput = request
-        let client = MockSessionStoreClient(projects: [project], sessions: [session])
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session], runtimeChannelAvailability: ["claude": true]
+        )
         let appStore = makeIsolatedAppStore()
         appStore.token = "test-token"
         let conversationStore = ConversationStore()
         conversationStore.activate(profileID: appStore.activeHostScope.profileID)
-        conversationStore.appendSystem("等待补充信息：范围", sessionID: session.id, kind: .userInput, metadata: userInputFailureMetadata(request))
+        conversationStore.appendSystem(
+            "等待补充信息：\(request.title)", sessionID: session.id, kind: .userInput,
+            metadata: includesItemMetadata ? userInputFailureMetadata(request) : nil
+        )
         let socket = MockWebSocketClient()
         let store = SessionStore(
             appStore: appStore,
@@ -2398,15 +2350,22 @@ extension ConversationDataFlowTests {
             clientFactory: { client },
             webSocketFactory: { socket }
         )
-        await store.refreshAll(autoAttach: false)
+        // refreshAll 会后台回填固定的待输入列表，可能在失效回调后重新挂上旧卡片。
+        try await store.refreshWorkspaceCatalog()
         store.takeOverSession(session)
-        await store.selectSession(session)
+        let selected = await store.selectSession(session)
+        XCTAssertTrue(selected)
         for _ in 0..<50 where socket.connectedSessionIDs.isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
+        XCTAssertEqual(socket.connectedSessionIDs, [request.threadID])
         socket.emitStatus(.connected)
         try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertEqual(store.selectedSession?.pendingUserInput, request)
         XCTAssertTrue(store.respondToUserInput(request, answers: ["scope": ["后端"]]))
+        XCTAssertEqual(socket.sentUserInputResponses.map(\.requestID), [request.id])
+        XCTAssertEqual(socket.sentUserInputResponses.first?.answers, ["scope": ["后端"]])
+        XCTAssertTrue(store.isUserInputResponsePending(request))
         return (store, socket, request)
     }
 
