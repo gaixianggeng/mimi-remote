@@ -20,7 +20,7 @@ extension SessionStore {
             )
         }
         appStore.codexReceiptObserver = { [weak self] id, receipt in
-            self?.acceptReceipt(receipt, for: id)
+            self?.acceptReceipt(receipt, for: id, source: .notification)
         }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)

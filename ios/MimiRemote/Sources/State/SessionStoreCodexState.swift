@@ -5,9 +5,47 @@ struct CodexConfirmedDesktopTurn: Equatable {
     let turnID: String
 }
 
+enum CodexReceiptSource {
+    case snapshot, notification, edit
+}
+
+/// Per connection and row. Revisions are opaque, so a previously replaced
+/// revision is a hint to recheck, never proof of either replay or undo.
+struct CodexReceiptOrder {
+    private(set) var newest: UInt64 = 0
+    private(set) var snapshotFloor: UInt64 = 0
+    private var replaced: [String] = []
+    var needsConfirmation = false
+
+    mutating func accept(
+        _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource
+    ) -> Bool {
+        guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else { return false }
+        if let prior, prior.connectionID == value.connectionID {
+            if source == .notification, prior.revision == value.revision || replaced.contains(value.revision) {
+                // An echo still fences pre-notice pages. It cannot invalidate
+                // an in-flight edit ACK or postpone the ordinary 35 s refresh.
+                // Coalesce repeats until the read already checking this
+                // suspicion returns, so it can confirm a legitimate undo.
+                if !needsConfirmation { snapshotFloor = value.observed }
+                if !prior.sameVersion(as: value) { needsConfirmation = true }
+                return false
+            }
+            if prior.revision != value.revision {
+                replaced.removeAll { $0 == prior.revision }
+                replaced.append(prior.revision)
+                if replaced.count > 8 { replaced.removeFirst() }
+            }
+        }
+        newest = value.observed
+        if newest >= snapshotFloor { needsConfirmation = false }
+        return true
+    }
+}
+
 struct CodexSessionSync {
     var scope: HostScope?
-    var newestReceipt: [SessionID: UInt64] = [:]
+    var receiptOrder: [SessionID: CodexReceiptOrder] = [:]
     var lastBatch: Date = .distantPast
     var pendingEdits: Set<SessionID> = []
     var manualUnread: [SessionID: SessionSelectionLease] = [:]
@@ -20,7 +58,7 @@ struct CodexSessionSync {
     var confirmedRunning: [SessionID: CodexConfirmedDesktopTurn] = [:]
 
     mutating func prune(_ valid: Set<SessionID>) {
-        newestReceipt = newestReceipt.filter { valid.contains($0.key) }
+        receiptOrder = receiptOrder.filter { valid.contains($0.key) }
         manualUnread = manualUnread.filter { valid.contains($0.key) }
         changed.formIntersection(valid)
         lastCheck = lastCheck.filter { valid.contains($0.key) }
@@ -99,15 +137,17 @@ extension SessionStore {
             codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
-        reconcileReceipt(&session, connection: connection)
+        if previous?.codexStateConnection != connection { codexSessionSync.receiptOrder[id] = nil }
+        reconcileReceipt(&session, connection: connection, source: .snapshot)
     }
 
-    private func reconcileReceipt(_ session: inout AgentSession, connection: UUID) {
+    private func reconcileReceipt(_ session: inout AgentSession, connection: UUID, source: CodexReceiptSource) {
         let id = session.id
         let previous = sessionsByID[id]
         if let value = session.codexReceipt, value.connectionID == connection,
-           value.observed >= (codexSessionSync.newestReceipt[id] ?? 0) {
-            codexSessionSync.newestReceipt[id] = value.observed
+           codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].accept(
+               value, after: previous?.codexReceipt, from: source
+           ) {
             if let prior = previous?.codexReceipt, prior.sameVersion(as: value) {
                 session.codexReceipt = prior
             } else if value.position != .manual {
@@ -122,11 +162,11 @@ extension SessionStore {
         }
     }
 
-    func acceptReceipt(_ value: CodexReadReceipt, for id: SessionID) {
-        acceptReceipts([id: value])
+    func acceptReceipt(_ value: CodexReadReceipt, for id: SessionID, source: CodexReceiptSource = .snapshot) {
+        acceptReceipts([id: value], source: source)
     }
 
-    func acceptReceipts(_ values: [SessionID: CodexReadReceipt]) {
+    func acceptReceipts(_ values: [SessionID: CodexReadReceipt], source: CodexReceiptSource = .snapshot) {
         guard !values.isEmpty else { return }
         prepareCodexSyncScope()
         var next = sessions
@@ -136,7 +176,7 @@ extension SessionStore {
                   next[index].codexStateConnection == value.connectionID else { continue }
             let old = next[index].codexReceipt
             next[index].codexReceipt = value
-            reconcileReceipt(&next[index], connection: value.connectionID)
+            reconcileReceipt(&next[index], connection: value.connectionID, source: source)
             if next[index].codexReceipt != old { changed = true }
         }
         if changed { sessions = next }
@@ -157,7 +197,7 @@ extension SessionStore {
         do {
             let value = try await bundle.codex.editReceipt(id: id, seen: seen, read: read, visibleTurn: visibleTurn)
             guard appStore.activeHostScope == host, appStore.activeRuntimeBundle === bundle else { return }
-            acceptReceipt(value, for: id)
+            acceptReceipt(value, for: id, source: .edit)
         } catch {
             guard !Task.isCancelled, appStore.activeHostScope == host,
                   appStore.activeRuntimeBundle === bundle else { return }

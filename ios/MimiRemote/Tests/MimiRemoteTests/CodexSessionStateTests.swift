@@ -15,7 +15,10 @@ final class CodexSessionStateTests: XCTestCase {
         let suite = "CodexSessionStateTests.\(UUID())"
         defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { [defaults] in defaults?.removePersistentDomain(forName: suite) }
-        app = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()))
+        app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in throw MockError.unimplemented }
+        )
         store = SessionStore(
             appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
             sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults),
@@ -219,6 +222,186 @@ final class CodexSessionStateTests: XCTestCase {
         store.upsert(row)
         XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
         XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
+    }
+
+    /// 只替换传输，保留实际列表、AppStore 观察者、写入确认和批量复核的时间戳。
+    private func startReceiptGateway() async throws -> FakeCodexAppServerTransport {
+        let transport = FakeCodexAppServerTransport()
+        let project = makeProject(id: "work")
+        let endpoint = "https://receipts.example.test"
+        let credential = UUID().uuidString
+        let target = PreparedConnectionProfileTarget.newProfile(id: "fixture", displayName: "Fixture")
+        let bundle = AppServerRuntimeBundle(
+            endpoint: endpoint, token: credential,
+            preparedConfig: makeDirectAppServerConfig(project: project, allowedMethods: [
+                "initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/readState/update"
+            ]),
+            transportFactory: { transport }
+        )
+        let lease = PreparedHostLease(
+            endpoint: endpoint, installationID: "fixture", profileTarget: target,
+            profileRevision: nil, tokenFingerprint: connectionCredentialFingerprint(credential)
+        )
+        try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: endpoint, activeEndpoint: endpoint, token: credential,
+            profileTarget: target, installationID: "fixture",
+            hostContext: PreparedHostContext(lease: lease, runtimeBundle: bundle, expiresAt: Date().addingTimeInterval(60))
+        ))
+        addTeardownBlock { await bundle.shutdownForHostSwitch() }
+        let page = Task { try await bundle.codex.sessionsPage(projectID: project.id, cursor: nil, limit: 20) }
+        let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
+        let list = try await waitForFakeAppServerRequest(transport, method: "thread/list")
+        let row = appServerThreadJSON(id: "s", cwd: project.path, source: "appServer", updatedAt: 1_780_500_000)
+        transportResponse(transport, id: list.id, result: #"{"data":[\#(row)],"nextCursor":null,"readStates":{"s":{"revision":"z","firstUnread":null}}}"#)
+        let result = try await page.value
+        store.upsert(try XCTUnwrap(result.sessions.first))
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "z")
+        return transport
+    }
+
+    private func pushReceipt(_ state: String, over transport: FakeCodexAppServerTransport) async throws {
+        let receive = try XCTUnwrap(app.codexReceiptObserver)
+        let delivered = expectation(description: "receipt delivered to the active store")
+        app.codexReceiptObserver = { id, receipt in
+            receive(id, receipt)
+            delivered.fulfill()
+        }
+        defer { app.codexReceiptObserver = receive }
+        transport.enqueue(#"{"method":"thread/readState/changed","params":{"threadId":"s","readState":\#(state)}}"#)
+        await fulfillment(of: [delivered], timeout: 4)
+    }
+
+    func testRepeatedNotificationDoesNotSuppressInFlightEditOrLetOlderPageWin() async throws {
+        let transport = try await startReceiptGateway()
+        let current = try XCTUnwrap(store.sessionsByID["s"])
+        let seen = try XCTUnwrap(current.codexReceipt)
+        let edit = Task { await store.submitReceipt(current, read: false, visibleTurn: nil) }
+        let update = try await waitForFakeAppServerRequest(transport, method: "thread/readState/update")
+        XCTAssertEqual(update.params?["expectedRevision"], .string("z"))
+        let pageStamp = DispatchTime.now().uptimeNanoseconds
+        try await pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport)
+        XCTAssertEqual(store.codexSessionSync.receiptOrder["s"]?.newest, seen.observed)
+        transportResponse(transport, id: update.id, result: #"{"readState":{"revision":"a","firstUnread":{"type":"threadStart"}}}"#)
+        await edit.value
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        var oldPage = current
+        oldPage.codexReceipt = CodexReadReceipt(
+            .object(["revision": .string("z")]), connectionID: seen.connectionID, observed: pageStamp
+        )
+        store.upsert(oldPage)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "a")
+    }
+
+    func testReplayedReadDoesNotClearNewManualMarkBeforeConfirmation() async throws {
+        let transport = try await startReceiptGateway()
+        store.selectedSessionID = "s"
+        try await pushReceipt(#"{"revision":"a","firstUnread":{"type":"threadStart"}}"#, over: transport)
+        let mark = try XCTUnwrap(store.sessionsByID["s"]?.codexReceipt)
+        XCTAssertEqual(mark.position, .manual)
+        let messages = await transport.sentMessages().count
+        try await pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, mark)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        XCTAssertEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
+        let after = await transport.sentMessages().count
+        XCTAssertEqual(after, messages)
+        try await checkReceipt(
+            over: transport, result: #"{"data":[],"readStates":{"s":{"revision":"z","firstUnread":null}}}"#,
+            during: { try await self.pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport) }
+        )
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "z", "权威复核允许真正的撤销")
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+        XCTAssertNil(store.codexSessionSync.manualUnread["s"])
+    }
+
+    private func checkReceipt(
+        over transport: FakeCodexAppServerTransport, result: String?, during: () async throws -> Void = {}
+    ) async throws {
+        let bundle = try XCTUnwrap(app.activeRuntimeBundle)
+        let active = try XCTUnwrap(store.sessionsByID["s"]?.codexStateConnection)
+        let count = await transport.sentMessages().count
+        let refresh = Task {
+            await store.refreshStaleVisibleReceipts(bundle: bundle, scope: app.activeHostScope, activeConnection: active)
+        }
+        let request = try await waitForFakeAppServerRequest(transport, method: "thread/list", after: count)
+        XCTAssertEqual(request.params?["includedThreadIds"], .array([.string("s")]))
+        XCTAssertEqual(request.params?["useStateDbOnly"], .bool(true))
+        try await during()
+        if let result {
+            transportResponse(transport, id: request.id, result: result)
+        } else {
+            transportErrorResponse(transport, id: request.id, code: -32603, message: "fixture failure")
+        }
+        await refresh.value
+        let after = await transport.sentMessages().count
+        XCTAssertEqual(after, count + 1, "复核只读，不重发用户操作")
+    }
+
+    func testRealChangeDuringEditStillWinsOverLateAcknowledgement() async throws {
+        let transport = try await startReceiptGateway()
+        let current = try XCTUnwrap(store.sessionsByID["s"])
+        let edit = Task { await store.submitReceipt(current, read: false, visibleTurn: nil) }
+        let update = try await waitForFakeAppServerRequest(transport, method: "thread/readState/update")
+        try await pushReceipt(#"{"revision":"fresh","firstUnread":{"type":"turn","turnId":"latest"}}"#, over: transport)
+        transportResponse(transport, id: update.id, result: #"{"readState":{"revision":"a","firstUnread":{"type":"threadStart"}}}"#)
+        await edit.value
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.position, .turn("latest"))
+    }
+
+    func testSuspiciousReceiptRecheckIsBoundedAndNonDestructive() async throws {
+        let transport = try await startReceiptGateway()
+        store.desktopStatusRows.show("s")
+        try await pushReceipt(#"{"revision":"a","firstUnread":{"type":"threadStart"}}"#, over: transport)
+        let mark = try XCTUnwrap(store.sessionsByID["s"]?.codexReceipt)
+        let active = mark.connectionID
+        let bundle = try XCTUnwrap(app.activeRuntimeBundle)
+        func candidates() -> [String] {
+            store.staleVisibleReceiptBatch(activeConnection: active, uptime: DispatchTime.now().uptimeNanoseconds)
+        }
+        XCTAssertTrue(candidates().isEmpty)
+        try await pushReceipt(#"{"revision":"a","firstUnread":null}"#, over: transport)
+        XCTAssertEqual(candidates(), ["s"])
+        try await checkReceipt(over: transport, result: #"{"data":[],"readStates":{}}"#)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, mark)
+        XCTAssertTrue(candidates().isEmpty)
+        try await pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport)
+        let count = await transport.sentMessages().count
+        await store.refreshStaleVisibleReceipts(bundle: bundle, scope: app.activeHostScope, activeConnection: active)
+        let after = await transport.sentMessages().count
+        XCTAssertEqual(after, count, "同一个 15 秒窗口内不重复请求")
+        XCTAssertEqual(candidates(), ["s"])
+        store.codexSessionSync.lastBatch = .distantPast
+        try await checkReceipt(over: transport, result: nil)
+        XCTAssertTrue(candidates().isEmpty)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, mark)
+        XCTAssertEqual(store.staleVisibleReceiptBatch(activeConnection: active, uptime: mark.observed + 36_000_000_000), ["s"])
+    }
+
+    func testReplayedUnreadIsScopedToTheCurrentConnectionAndRecentRevisions() throws {
+        let notify = try XCTUnwrap(app.codexReceiptObserver)
+        store.upsert(session(receipt("prior", 1, first: manual)))
+        notify("s", receipt("new", 2))
+        notify("s", receipt("prior", 3, first: manual))
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+        let next = UUID()
+        func current(_ revision: String, _ stamp: UInt64, _ first: CodexAppServerJSONValue) -> CodexReadReceipt {
+            CodexReadReceipt(.object(["revision": .string(revision), "firstUnread": first]),
+                             connectionID: next, observed: stamp)!
+        }
+        var reconnected = session(current("fresh", 4, .null))
+        reconnected.codexStateConnection = next
+        store.upsert(reconnected)
+        notify("s", current("prior", 5, manual))
+        notify("s", receipt("retired", 6))
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        for index in 1...9 {
+            notify("s", current("r\(index)", UInt64(index + 6), .null))
+        }
+        notify("s", current("r1", 16, manual))
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+        notify("s", current("prior", 17, manual))
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"), "旧版本不永久屏蔽")
     }
 
     func testLatePageDoesNotUndoPushAndMissingEntryDoesNotClearMark() {

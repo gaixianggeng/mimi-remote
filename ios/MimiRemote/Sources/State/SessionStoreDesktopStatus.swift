@@ -137,9 +137,11 @@ extension SessionStore {
         var ids = desktopStatusRows.visibleIDs
         if let selectedSessionID { ids.insert(selectedSessionID) }
         return ids.compactMap { id -> (SessionID, UInt64)? in
+            let order = codexSessionSync.receiptOrder[id]
             guard let row = sessionsByID[id], row.codexStateConnection == activeConnection,
-                  row.cwdMissing != true, let observed = codexSessionSync.newestReceipt[id],
-                  uptime > observed, uptime - observed > 35_000_000_000 else { return nil }
+                  row.cwdMissing != true, let observed = order?.newest ?? row.codexReceipt?.observed,
+                  order?.needsConfirmation == true || (uptime > observed && uptime - observed > 35_000_000_000)
+            else { return nil }
             return (id, observed)
         }
         .sorted { $0.1 < $1.1 }
@@ -163,9 +165,19 @@ extension SessionStore {
         )
         guard !batch.isEmpty else { return }
         codexSessionSync.lastBatch = now
-        guard let values = try? await bundle.codex.refreshVisibleReceipts(batch, on: activeConnection),
-              !Task.isCancelled, appStore.activeHostScope == scope, appStore.activeRuntimeBundle === bundle else { return }
-        acceptReceipts(values)
+        // One expedited check per suspicious notice, within the existing
+        // budget. On a missing row or failure, keep the mark and normal TTL.
+        let checks = batch.compactMap { id -> (SessionID, UInt64)? in
+            guard let order = codexSessionSync.receiptOrder[id], order.needsConfirmation else { return nil }
+            return (id, order.snapshotFloor)
+        }
+        let values = try? await bundle.codex.refreshVisibleReceipts(batch, on: activeConnection)
+        guard !Task.isCancelled, appStore.activeHostScope == scope, appStore.activeRuntimeBundle === bundle else { return }
+        for (id, floor) in checks where sessionsByID[id]?.codexStateConnection == activeConnection
+            && codexSessionSync.receiptOrder[id]?.snapshotFloor == floor {
+            codexSessionSync.receiptOrder[id]?.needsConfirmation = false
+        }
+        if let values { acceptReceipts(values) }
     }
 
     func desktopProbes(now: Date, activeConnection: UUID? = nil) -> [Probe] {
