@@ -1,0 +1,147 @@
+import XCTest
+@testable import MimiRemote
+
+final class AgyReplayReadConnectionTests: XCTestCase {
+    private let project = AgentProject(id: "agy-reader", name: "Reader", path: "/tmp/agy-reader")
+    private let endpoint = "http://localhost:8787"
+
+    private func fixture() -> (CodexAppServerSessionRuntime, FakeCodexAppServerTransportPool) {
+        let pool = FakeCodexAppServerTransportPool()
+        let channel = CodexAppServerChannelMetadata(
+            id: "agy", runtimeID: "agy", title: "Antigravity", provider: "agy",
+            type: "agy_acp_adapter", protocolName: "app_server_jsonrpc_stdio_v1",
+            gatewayWSURL: "ws://localhost:8787/api/app-server/ws?runtime=agy",
+            gatewayAvailable: true, managed: false, experimental: true, lifecycle: nil, bridge: nil,
+            methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"],
+            capabilities: nil
+        )
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: endpoint, token: "fixture", runtimeProvider: "agy", transportFactory: { pool.make() },
+            initialConfig: makeDirectAppServerConfig(project: project, channels: [channel])
+        )
+        return (runtime, pool)
+    }
+
+    private func replay(_ transport: FakeCodexAppServerTransport, count: Int) {
+        for index in 1...count {
+            transport.enqueue(#"{"method":"account/rateLimits/updated","params":{},"_alleycat_seq":\#(index)}"#)
+        }
+    }
+
+    private func initialize(_ transport: FakeCodexAppServerTransport) async throws {
+        let request = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: request.id, result: #"{"userAgent":"fixture"}"#)
+    }
+
+    func testReaderOmitsBothNamesAndIsLimitedToReads() throws {
+        let url = try CodexAppServerSessionRuntime.gatewayURL(
+            endpoint: endpoint, sessionID: "fallback-name", runtimeProvider: "agy", purpose: .agyRead
+        )
+        let parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(parts.queryItems, [URLQueryItem(name: "runtime", value: "agy")])
+        for method in ["thread/list", "thread/read", "thread/turns/list", "thread/items/list"] {
+            XCTAssertTrue(AgyReplayReads.allows(method))
+        }
+        for method in ["thread/resume", "turn/start", "turn/steer", "turn/interrupt", "thread/start"] {
+            XCTAssertFalse(AgyReplayReads.allows(method))
+        }
+    }
+
+    func testBacklogDoesNotBlockListAndHistoryAndHostSwitchClosesReader() async throws {
+        let (runtime, pool) = fixture()
+        let list = Task {
+            try await runtime.sessionsPage(projectID: project.id, cursor: nil, limit: 20, consistency: .authoritative)
+        }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 1_900)
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        try await initialize(reader)
+        let query = try await waitForFakeAppServerRequest(reader, method: "thread/list")
+        let row = appServerThreadJSON(id: "reader-thread", cwd: project.path, source: "cli", updatedAt: 1780490300)
+        transportResponse(reader, id: query.id, result: appServerThreadListResult([row], nextCursor: nil))
+        let page = try await list.value
+        XCTAssertEqual(page.sessions.map(\.id), ["reader-thread"])
+
+        let history = Task { try await runtime.messagesPage(sessionID: "reader-thread", before: nil, limit: 20) }
+        let read = try await waitForFakeAppServerRequest(reader, method: "thread/read")
+        transportResponse(reader, id: read.id, result: #"{"thread":\#(row)}"#)
+        let turns = try await waitForFakeAppServerRequest(reader, method: "thread/turns/list")
+        let result = """
+        {"data":[{"id":"turn","status":"completed","startedAt":1780490300,"completedAt":1780490301,
+        "itemsView":"full","items":[{"id":"answer","type":"agentMessage","text":"recovered"}]}],"nextCursor":null}
+        """
+        transportResponse(reader, id: turns.id, result: result)
+        let body = try await history.value
+        XCTAssertTrue(body.messages.contains { $0.content == "recovered" })
+        XCTAssertNil(pool.transport(at: 2))
+        await runtime.shutdownForHostSwitch()
+        let closes = await reader.closeCallCount()
+        XCTAssertGreaterThanOrEqual(closes, 1)
+    }
+
+    func testNoSpareSlotWaitsForOriginalHandshakeWithoutTryingAnotherSocket() async throws {
+        let (runtime, pool) = fixture()
+        let list = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 80)
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        let request = try await waitForFakeAppServerRequest(reader, method: "initialize")
+        let encoded = try jsonFragment(for: request.id)
+        reader.enqueue(#"{"id":\#(encoded),"error":{"code":-32081,"message":"busy","data":{"code":"AGY_ADAPTER_LIMIT_EXCEEDED"}}}"#)
+        try await initialize(resident)
+        let query = try await waitForFakeAppServerRequest(resident, method: "thread/list")
+        transportResponse(resident, id: query.id, result: appServerThreadListResult([], nextCursor: nil))
+        _ = try await list.value
+        XCTAssertNil(pool.transport(at: 2))
+        await runtime.shutdownForHostSwitch()
+    }
+
+    func testSmallReplayStaysOnResidentConnection() async throws {
+        let (runtime, pool) = fixture()
+        let list = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 3)
+        try await initialize(resident)
+        let query = try await waitForFakeAppServerRequest(resident, method: "thread/list")
+        transportResponse(resident, id: query.id, result: appServerThreadListResult([], nextCursor: nil))
+        _ = try await list.value
+        XCTAssertNil(pool.transport(at: 1))
+        await runtime.shutdownForHostSwitch()
+    }
+
+    func testResidentWaiterSurvivesAndGlobalCursorStaysOnIssuingReader() async throws {
+        let (runtime, pool) = fixture()
+        let live = Task { try await runtime.ensureConnection() }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 80)
+        let first = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        try await initialize(reader)
+        let query = try await waitForFakeAppServerRequest(reader, method: "thread/list")
+        transportResponse(reader, id: query.id, result: appServerThreadListResult([], nextCursor: "page2"))
+        let page = try await first.value
+        XCTAssertEqual(page.nextCursor, "page2")
+        try await initialize(resident)
+        let active = try await live.value
+        let ready = await active.isReadyForRequests()
+        XCTAssertTrue(ready)
+        let offset = await reader.sentMessages().count
+        let next = Task { try await runtime.controlledGlobalSessionsPage(cursor: "page2", limit: 20) }
+        let continuation = try await waitForFakeAppServerRequest(reader, method: "thread/list", after: offset)
+        XCTAssertEqual(continuation.params?.objectValue?["cursor"]?.stringValue, "page2")
+        transportResponse(reader, id: continuation.id, result: appServerThreadListResult([], nextCursor: nil))
+        _ = try await next.value
+        await runtime.closeAgyReader()
+        do {
+            _ = try await runtime.controlledGlobalSessionsPage(cursor: "page2", limit: 20)
+            XCTFail("Retired reader cursor must not be replayed on the resident connection")
+        } catch is ControlledGlobalListCursorExpiredError {}
+        let stillReady = await active.isReadyForRequests()
+        XCTAssertTrue(stillReady)
+        await runtime.shutdownForHostSwitch()
+    }
+}
