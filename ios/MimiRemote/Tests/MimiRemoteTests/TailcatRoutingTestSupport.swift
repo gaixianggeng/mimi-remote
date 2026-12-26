@@ -65,6 +65,7 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     private var preparedEndpoint: String?
     private var preparedPreviousAddress: String?
     private var healthy = true
+    private var discoPingTimeoutLog: [Int] = []
     private var activeEngineCount = 0
     private var maximumActiveEngineCount = 0
     private var blocksCurrentEndpoint = false
@@ -166,8 +167,17 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 
     func discoPing() throws -> TailcatDiscoPingPayload {
+        try discoPing(timeoutSeconds: 10)
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
+        discoPingTimeoutLog.append(timeoutSeconds)
         guard healthy else { throw TailcatRuntimeStubError.unhealthy }
         return TailcatDiscoPingPayload(path: "direct", latencyMillis: 1, derpRegionCode: nil)
+    }
+
+    func recordedDiscoPingTimeouts() -> [Int] {
+        discoPingTimeoutLog
     }
 
     func stop() async throws {

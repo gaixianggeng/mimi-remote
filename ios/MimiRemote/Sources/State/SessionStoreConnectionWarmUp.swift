@@ -36,6 +36,9 @@ extension SessionStore {
         let token = nextConnectionWarmUpToken
         liveConnectionWarmUpTokens.insert(token)
         isConnectionWarmUpActive = true
+        if let suspendedID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID {
+            markResumingTurnWaitStarted(for: suspendedID)
+        }
         return token
     }
 
