@@ -76,6 +76,8 @@ def description(base, head, tree, lane):
     if lane not in LANES or not all(SHA.fullmatch(x) for x in (base, head, tree)):
         raise ValueError("invalid proof input")
     tools = GO_TARGETS if lane == "linux_go" else "27C47|26.2"
+    if lane == "ios":
+        tools += "|m5-core+ui-shard-or-serial"
     value = f"{REPO}|v1|{base}|{head}|{tree}|{lane}|{tools}"
     return "v1 " + hashlib.sha256(value.encode("utf-8")).hexdigest()
 

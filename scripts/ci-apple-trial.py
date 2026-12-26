@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import resource
+import runpy
+import shlex
 import signal
 import subprocess
 import sys
@@ -18,6 +20,8 @@ import threading
 import time
 
 M5 = "iPad Pro 13-inch (M5)"
+M5_TYPE = "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M5-12GB"
+UI_SHARD = "Mimi Full Shard 2"
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
 XCODE = "Xcode 27.3\nBuild version 27C47"
 WORKFLOWS = Path(".github/workflows")
@@ -141,6 +145,79 @@ def select_device(devices):
     return "platform=iOS Simulator,id=" + matches[0]
 
 
+def ios_pair(allow_shard):
+    devices = json.loads(read("xcrun", "simctl", "list", "devices", "available", "-j"))["devices"]
+    if select_device(devices) != os.environ["IOS_TEST_DESTINATION"]:
+        raise ValueError("Fixed simulator changed")
+    pair = {}
+    for stage, name in (("core", M5), ("image", UI_SHARD)):
+        if stage == "image" and not allow_shard:
+            return {}
+        matches = [d for d in devices[RUNTIME] if d["isAvailable"] and d["name"] == name]
+        if len(matches) != 1 or matches[0].get("deviceTypeIdentifier") != M5_TYPE:
+            if stage == "core":
+                raise ValueError("Unexpected primary simulator model")
+            return {}
+        pair[stage] = matches[0]["udid"]
+    # 这里只判断能否用分片机。两路执行时仍须各自获取租约，遇到竞争按原预算等待。
+    if pair["image"] == pair["core"] or subprocess.call([
+        "bash", "-ec", 'source scripts/ios-device-lease.sh; ios_lease_device_is_available simulator "$1" "$2"',
+        "bash", pair["image"], UI_SHARD,
+    ]):
+        return {}
+    return pair
+
+
+def paired_ios_jobs(jobs, pair, scratch):
+    # 共享增量缓存只能串行写。下一个 scheme 构建前克隆整个 Products，
+    # 让 xctestrun 里相对 __TESTROOT__ 的引用始终指向这一轮自己的文件。
+    build = []
+    tests = []
+    for (name, timeout, command), scheme, device in zip(
+        jobs[2:4], ("MimiRemote", "MimiRemotePhysicalUITests"), (M5, UI_SHARD),
+    ):
+        derived = scratch / name
+        (derived / "Build").mkdir(parents=True)
+        recipes = f'"$IOS_DERIVED_DATA_PATH"/Build/Products/{scheme}_iphonesimulator*.xctestrun'
+        # 旧配方可能仍能运行上一轮的二进制。只接受本次 build-for-testing 新生成的唯一配方。
+        build.extend([
+            f'for old in {recipes}; do if [[ -e "$old" ]]; then mv "$old" {shlex.quote(str(scratch))}; fi; done',
+            f"SCHEME={scheme} bash ./scripts/ios-dev.sh build-for-testing -quiet",
+            f'recipes=({recipes})',
+            '[[ ${#recipes[@]} == 1 && -f "${recipes[0]}" ]] || exit 1',
+            'cp -cR "$IOS_DERIVED_DATA_PATH/Build/Products" ' + shlex.quote(str(derived / "Build")),
+        ])
+        # 租约会扫描外部构建的命令行。用文件启动，避免把交接进程自身误判为占用者。
+        runner = scratch / (name + ".sh")
+        lines = [
+            "set -eo pipefail", "source ./scripts/ios-device-lease.sh",
+            "export IOS_DERIVED_DATA_PATH=" + shlex.quote(str(derived)),
+            "export IOS_TEST_DESTINATION=" + shlex.quote("platform=iOS Simulator,id=" + pair[name]),
+            shlex.join(["ios_lease_acquire_wait", "simulator", pair[name], device, name, str(derived)]),
+            "ios_lease_install_traps",
+            f'xcodebuild test-without-building -xctestrun {recipes} -destination "$IOS_TEST_DESTINATION" '
+            '-derivedDataPath "$IOS_DERIVED_DATA_PATH" -parallel-testing-enabled NO "$@"',
+        ]
+        runner.write_text("\n".join(lines) + "\n")
+        # 只替换构建和测试调用，沿用工作流原有的结果提取、退出码与逐方法核验。
+        invocation = "bash ./scripts/ios-dev.sh test"
+        replacement = "bash " + shlex.quote(str(runner))
+        if name == "core":
+            invocation = 'bash ./scripts/test-conversation-regressions.sh --ios-only --core-only --result-dir "$dir"'
+            inventory = runpy.run_path("scripts/ios-test-inventory.py")
+            selectors = [f"-only-testing:MimiRemoteTests/{cls}" + (f"/{method}" if method else "")
+                         for _, cls, method in inventory["read_pr_selectors"](inventory["PR_RUNNER"])]
+            if not selectors:
+                raise ValueError("Missing core selectors")
+            selectors.extend(read("python3", "scripts/ios-test-inventory.py", "skip-args").splitlines())
+            replacement += (' -quiet -resultBundlePath "$dir/core.xcresult" -collect-test-diagnostics never '
+                            '-testLanguage zh-Hans -testRegion CN ' + shlex.join(selectors))
+        if command.count(invocation) != 1:
+            raise ValueError(f"Unexpected {name} test entry point")
+        tests.append((name, timeout, command.replace(invocation, replacement)))
+    return [*jobs[:2], ("ios_build", 2100, "\n".join(build)), *tests, *jobs[4:]]
+
+
 def configure(out, cache, jobs, compatibility):
     # SSH sessions may start with only 256 descriptors. Raise the soft limit
     # for this process tree only, without changing launchd or account defaults.
@@ -175,7 +252,7 @@ def configure(out, cache, jobs, compatibility):
     return {"runtime": "26.2", "xcode": xcode, "simulator_sdk": sdk, "compatibility": compatibility}
 
 
-def counts(out, name):
+def counts(out, name, device_id=None):
     if name not in {"core", "image", "full"}:
         return []
     paths = {
@@ -193,6 +270,8 @@ def counts(out, name):
         devices = data.get("devicesAndConfigurations", [])
         if not devices or any(d["device"]["osVersion"] != "26.2" for d in devices):
             raise ValueError("Unexpected XCTest runtime")
+        if device_id is not None and (len(devices) != 1 or devices[0]["device"]["deviceId"] != device_id):
+            raise ValueError("Unexpected XCTest simulator")
         if name == "image":
             expected = proof_module().IOS_UI_TEST_COUNT
             if data["totalTestCount"] != expected or data["passedTests"] != expected or data["skippedTests"]:
@@ -207,7 +286,7 @@ def command_line(name, command):
     shell = ["/bin/bash", "-eo", "pipefail", "-c", command]
     # Preflight checks the GUI helper's teardown. Running the whole trial inside
     # that same helper would leave a parent LaunchAgent visible to its self-test.
-    if name not in {"core", "image", "mac", "full"}:
+    if name not in {"ios_build", "core", "image", "mac", "full"}:
         return shell
     keys = (
         "DEVELOPER_DIR", "MIMI_DEVELOPMENT_CACHE_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
@@ -263,7 +342,7 @@ def execute(command, timeout, name=None, *, cancelled=None):
         raise
 
 
-def run_stage(job, out, cancelled):
+def run_stage(job, out, cancelled, device_id=None):
     name, timeout, command = job
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     print(started, name, "start", flush=True)
@@ -272,7 +351,7 @@ def run_stage(job, out, cancelled):
     stage = {"name": name, "start": started, "seconds": round(time.monotonic() - before, 2), "exit": code}
     if code == 0:
         try:
-            stage["xctest"] = counts(out, name)
+            stage["xctest"] = counts(out, name, device_id)
         except (ValueError, KeyError, subprocess.CalledProcessError):
             stage["evidence_error"] = True
     elif code == 130 and cancelled():
@@ -280,7 +359,7 @@ def run_stage(job, out, cancelled):
     return stage
 
 
-def run_stages(jobs, out, ids, directory=None):
+def run_stages(jobs, out, ids, directory=None, pair=None):
     stop = threading.Event()
     lock = threading.Lock()
     active = set()
@@ -302,7 +381,7 @@ def run_stages(jobs, out, ids, directory=None):
                     return
                 active.add(name)
                 progress()
-            stage = run_stage(job, out, cancelled)
+            stage = run_stage(job, out, cancelled, pair.get(name) if pair else None)
             if stage["exit"] or stage.get("evidence_error"):
                 stop.set()
             with lock:
@@ -313,15 +392,23 @@ def run_stages(jobs, out, ids, directory=None):
             stop.set()
             raise
 
-    # Reject missing translations before starting either Go build. Simulator work stays serial.
+    # 本地化先于两路 Go。第三个工作线程留给核心，主线程跑 UI，等两路收尾再启动后续任务。
     if jobs[0][0] == "localization":
         run(jobs[0])
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(run, job) for job in jobs if job[0] in CONCURRENT_STAGES and not cancelled()]
-        for job in jobs:
+        serial = (job for job in jobs if job[0] not in CONCURRENT_STAGES and job[0] != "localization")
+        for job in serial:
             if cancelled():
                 break
-            if job[0] not in CONCURRENT_STAGES and job[0] != "localization":
+            if pair and job[0] == "core":
+                image = next(serial)
+                if image[0] != "image":
+                    raise ValueError("Missing paired UI stage")
+                core = pool.submit(run, job)
+                run(image)
+                core.result()
+            else:
                 run(job)
         for future in futures:
             future.result()
@@ -348,8 +435,17 @@ def main():
     verify_checkout(*ids)
     blocked = proof_module().blocked_lanes(args.base, args.head, args.merge)
     jobs = plan(args.base, args.head, blocked=blocked)
-    print("Apple jobs:", ", ".join(name for name, _, _ in jobs), flush=True)
+    names = [name for name, _, _ in jobs]
+    ordinary_ios = not args.compatibility and names[:4] == ["localization", "preflight", "core", "image"]
+    # 修改被并行路径替换的入口时，必须运行候选树里的原命令，不能只从它提取 selector。
+    can_pair = ordinary_ios and not read(
+        "git", "diff", "--name-only", "--no-renames", args.base, args.merge, "--",
+        "scripts/ios-dev.sh", "scripts/test-conversation-regressions.sh",
+    )
+    print("Apple jobs:", ", ".join(names), flush=True)
     if args.plan:
+        if can_pair:
+            print("Optional ios_build before parallel core and image when the matching shard is free")
         return 0
     if not args.state:
         parser.error("--state required for execution")
@@ -378,13 +474,18 @@ def main():
             "merge": args.merge, "base": args.base, "head": args.head,
             "tree": read("git", "rev-parse", "HEAD^{tree}"),
             "host_os": read("sw_vers", "-productVersion"), **toolchain,
-            "required": [name for name, _, _ in jobs], "stages": [],
             "complete": False, "passed": False,
         }
-        report["stages"] = run_stages(jobs, out, ids, args.job)
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            pair = ios_pair(can_pair) if ordinary_ios else None
+            if pair:
+                jobs = paired_ios_jobs(jobs, pair, Path(tmp))
+            report["required"] = [name for name, _, _ in jobs]
+            report["stages"] = run_stages(jobs, out, ids, args.job, pair)
         verify_checkout(*ids)
         report["complete"] = len(report["stages"]) == len(jobs)
-        report["passed"] = report["complete"] and not any(
+        cancelled = args.job is not None and (args.job / "cancel").exists()
+        report["passed"] = report["complete"] and not cancelled and not any(
             s["exit"] or s.get("evidence_error") for s in report["stages"])
         atomic_write_json(out / "summary.json", report)
         if args.job:
