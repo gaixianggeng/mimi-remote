@@ -21039,6 +21039,23 @@
         }
       }
     },
+    "ui.host_switch_manage": {
+      "comment": "Short title for opening connection management in the computer switch menu.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理连接"
+          }
+        }
+      }
+    },
     "ui.host_switch_pending": {
       "comment": "Names the computer being verified before committing a switch.",
       "localizations": {
