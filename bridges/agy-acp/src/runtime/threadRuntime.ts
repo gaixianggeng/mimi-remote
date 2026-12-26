@@ -14,6 +14,7 @@ import type {
   AcpSessionUpdate,
 } from "../acp/types.ts";
 import { updatesToTurns } from "../agy/history.ts";
+import type { ResumeHistory } from "../agy/catalog.ts";
 import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
 import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
@@ -196,6 +197,10 @@ export interface RuntimeHost {
     },
   ): Promise<{ turnId: string; attemptId: string }>;
   projectReplay?(threadId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins };
+  historyForResume?(
+    threadId: string, cwd: string, appDataDirName: string | undefined, roster: SwarmSnapshot,
+    previous?: ResumeHistory,
+  ): Promise<ResumeHistory | undefined>;
   existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
   existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
   recordTurnClientId?(turnId: string, clientId: string): void;
@@ -355,6 +360,28 @@ export class ThreadRuntime {
     }
   }
 
+  private async restoreForTurn(client: AcpClient, roster?: SwarmSnapshot) {
+    if (client.supportsSessionResume && roster) {
+      const history = await this.host.historyForResume?.(this.threadId, this.cwd, this.appDataDirName, roster)
+        .catch(() => undefined);
+      if (history && history.nativeTurnCount >= this.historyNativeCount) {
+        const result = await client.sessionResume(this.threadId, this.cwd);
+        if (result) return { result, history, resumed: true as const };
+      }
+    }
+
+    // 没有独立的完整历史时，一次 load 同时负责回放和恢复。断连或鉴权失败不能在这里重试。
+    const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
+    const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
+    const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
+    const history = {
+      turns: projected?.turns ?? nativeTurns,
+      origins: projected?.origins ?? new Map(),
+      nativeTurnCount: nativeTurns.length,
+    };
+    return { result, history, resumed: false as const };
+  }
+
   async startTurn(req: TurnStartRequest): Promise<Turn> {
     if (this.isBusy()) {
       throw RpcError.invalidParams(`会话 ${this.threadId} 已有进行中的回合`);
@@ -363,6 +390,7 @@ export class ThreadRuntime {
     this.cancelIdleClose();
 
     let client: AcpClient | undefined;
+    let resumeInfo: ResumeHistory | undefined;
     try {
       const preservingPermissions = req.preservePermissions === true;
       const planMode = req.planMode === true;
@@ -392,13 +420,15 @@ export class ThreadRuntime {
       const roster = this.persisted ? await this.readRoster() : undefined;
       if (client !== this.client) {
         this.detachSessionHandlers();
-        const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
-        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
-        const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
+        const { result, history, resumed } = await this.restoreForTurn(client, roster);
         this.attachClient(client, this.threadId);
-        this.historyTurns = projected?.turns ?? nativeTurns;
-        this.liveOrigins = projected?.origins ?? new Map();
-        this.historyNativeCount = nativeTurns.length;
+        if (resumed) {
+          resumeInfo = history;
+        } else {
+          this.historyTurns = history.turns;
+          this.liveOrigins = history.origins;
+          this.historyNativeCount = history.nativeTurnCount;
+        }
         this.recordSessionMeta(result, false);
       }
 
@@ -421,7 +451,7 @@ export class ThreadRuntime {
       await this.applySessionControls(client, this.settings, { modeToApply });
 
       // 预留不可复用回合序号与发布回合之前，绕过 300ms 进程缓存重新确认当前持有者（C11 round5），
-      // 防止写前判断到 sessionLoadWithReplay 之间的异步窗口内已被外部进程抢先接手。
+      // 防止恢复会话的异步窗口内已被外部进程抢先接手。
       if (this.host.externalActivity) {
         const freshExt = await this.host.externalActivity(this.threadId, { bypassProcessCache: true });
         if (freshExt?.externallyBusy) {
@@ -431,13 +461,32 @@ export class ThreadRuntime {
         }
       }
 
+      // resume 和设置权限期间可能有完整的新回合落盘。预留编号前按同一版本更新历史与原生计数。
+      if (resumeInfo && roster) {
+        const current = await this.host.historyForResume?.(this.threadId, this.cwd, this.appDataDirName, roster, resumeInfo)
+          .catch(() => undefined);
+        if (!current || current.nativeTurnCount < resumeInfo.nativeTurnCount) {
+          throw new RpcError(ErrorCode.internalError, "Cannot verify history after session/resume. Refresh and retry.", {
+            accepted: false, retryable: true,
+          });
+        }
+        this.historyTurns = current.turns;
+        this.liveOrigins = current.origins;
+        this.historyNativeCount = current.nativeTurnCount;
+        resumeInfo = current;
+      }
       const diskInfo = this.persisted
-        ? (await this.host.existingTurnInfo?.(this.threadId, this.cwd, this.appDataDirName).catch(() => undefined))
+        ? resumeInfo ?? (await this.host.existingTurnInfo?.(this.threadId, this.cwd, this.appDataDirName).catch(() => undefined))
           ?? {
             nativeTurnCount: (await this.host.existingTurnCount?.(this.threadId, this.cwd, this.appDataDirName).catch(() => 0)) ?? 0,
             maxTurnOrdinal: 0,
           }
         : { nativeTurnCount: 0, maxTurnOrdinal: 0 };
+      if (client.isClosed) {
+        throw new RpcError(ErrorCode.internalError, "ACP connection closed before starting turn", {
+          accepted: false, retryable: true,
+        });
+      }
       const persistedBefore = Math.max(this.historyNativeCount, diskInfo.nativeTurnCount);
       const nextTurnIndex = Math.max(this.historyTurns?.length ?? 0, diskInfo.nativeTurnCount, diskInfo.maxTurnOrdinal) + 1;
       const startedAtMs = Date.now();
@@ -505,6 +554,8 @@ export class ThreadRuntime {
       client = undefined;
       return turn.snapshot(false);
     } catch (error) {
+      // 预留之前失败时重新恢复，避免下一次直接复用尚未核实历史的连接。
+      if (resumeInfo && client === this.client) await this.closeClient();
       if (client) this.host.releaseClient?.(client, this.appDataDirName);
       this.stopExternalWriteMonitor();
       this.externalWriteBaseline = undefined;
@@ -1361,7 +1412,7 @@ export class ThreadRuntime {
   }
 
   private recordSessionMeta(open: AcpSessionOpenResult, updateGlobalModelCatalog: boolean): void {
-    // 仅 `session/new` 返回运行时全局默认模型；`session/load` 的 currentValue 是该历史会话固定的模型，
+    // 仅 `session/new` 返回运行时全局默认模型；load/resume 的 currentValue 是该历史会话固定的模型，
     // 不能覆写全局 ModelCatalog 的 isDefault（B20）。
     if (updateGlobalModelCatalog) {
       this.host.onSessionOpen?.(open);

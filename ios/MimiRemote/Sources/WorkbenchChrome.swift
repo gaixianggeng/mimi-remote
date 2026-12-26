@@ -890,6 +890,11 @@ struct WorkbenchLayout: Equatable {
     let prefersSessionTableDensity: Bool
     let isPhone: Bool
 
+    // 组词或转场期间暂时留在宽屏导航树，缩到窄窗后仍要让出侧栏占用的宽度。
+    var hasRoomForFloatingSidebar: Bool {
+        usesFloatingSidebarSurface && containerWidth >= WorkbenchSidebarSurfaceMetrics.minimumContainerWidth
+    }
+
     var usesSheetInspectorNavigation: Bool {
         !usesCompactNavigation && !usesAttachedInspector
     }

@@ -20,6 +20,11 @@ struct NotificationSessionReadingView: View {
     let detail: NotificationDetailPresentation
     let isPhone: Bool
 
+    init(detail: NotificationDetailPresentation, isPhone: Bool) {
+        self.detail = detail
+        self.isPhone = isPhone
+    }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let positioningID = detail.reading?.positioningID

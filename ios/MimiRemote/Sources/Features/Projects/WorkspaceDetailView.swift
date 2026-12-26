@@ -792,9 +792,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let hierarchyGuideX = rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2
-        let hierarchyContentInset = rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
@@ -847,12 +844,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 onAction: handleSessionRowAction
             )
             .accessibilityIdentifier("workspace.session.\(session.id)")
-            .sessionHierarchyRow(
-                row,
-                expansion: sessionStore.sessionHierarchyExpansion,
-                guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset
-            )
+            .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, density: rowDensity)
         }
 
         // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。

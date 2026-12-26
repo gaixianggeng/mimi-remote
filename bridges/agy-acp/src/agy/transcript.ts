@@ -1097,6 +1097,7 @@ export async function readTranscriptTurns(
   running = false,
   holderActive = false,
   members: readonly AgySwarmMember[] = [],
+  requireComplete = false,
 ): Promise<Turn[]> {
   const raw = await readFile(transcriptPath, "utf8");
   const steps: TranscriptStep[] = [];
@@ -1106,6 +1107,7 @@ export async function readTranscriptTurns(
     try {
       steps.push(JSON.parse(trimmed) as TranscriptStep);
     } catch {
+      if (requireComplete) throw new Error("Incomplete transcript for session resume");
       // 忽略正在写入的末尾半行。
     }
   }
