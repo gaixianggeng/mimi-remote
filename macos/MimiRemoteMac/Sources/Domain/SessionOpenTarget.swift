@@ -75,6 +75,13 @@ enum SessionOpenTarget: Hashable, Sendable {
         return terminals.isEmpty ? [.terminal(.terminal)] : terminals
     }
 
+    /// 按具体会话判断是否提供打开目标：Antigravity 仅 CLI 来源会话支持终端续接，
+    /// 桌面版（other）或未知来源会话不暴露误导性的终端打开入口。
+    static func candidates(for session: DesktopSession, installedBundleIDs: Set<String>) -> [SessionOpenTarget] {
+        guard session.supportsTerminalHandoff || session.runtime.desktopOpenTarget != nil else { return [] }
+        return candidates(for: session.runtime, installedBundleIDs: installedBundleIDs)
+    }
+
     /// 「打开」左半边用的去处：上次选的还在就用它，否则用第一个装着的。
     static func preferred(stored: String?, candidates: [SessionOpenTarget], installedBundleIDs: Set<String>) -> SessionOpenTarget? {
         if let stored, let target = SessionOpenTarget(storageValue: stored), candidates.contains(target) {

@@ -445,6 +445,8 @@ final class SessionStore: ObservableObject {
     var sessionCreationLoadingLease: SessionSelectionLease?
     // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
     @Published var submittingLocalDrafts: Set<HostSessionLease> = []
+    // 行内按钮和长按菜单共用。模型准备期间消息仍是失败态，按原气泡隔离并发点击。
+    var retryingUserMessageIDs: Set<UUID> = []
     var selectionGeneration: UInt64 = 0 {
         didSet {
             clearSessionCreationLoading()

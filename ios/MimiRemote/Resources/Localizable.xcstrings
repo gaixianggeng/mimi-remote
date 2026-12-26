@@ -20941,6 +20941,23 @@
         }
       }
     },
+    "ui.host_switch_direct": {
+      "comment": "Switch immediately to the other paired computer, showing its full name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切到 %@"
+          }
+        }
+      }
+    },
     "ui.host_switch_failed_title": {
       "comment": "Title when switching to the target computer fails.",
       "localizations": {
@@ -20954,6 +20971,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能切换到 %@"
+          }
+        }
+      }
+    },
+    "ui.host_switch_pending": {
+      "comment": "Names the computer being verified before committing a switch.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching to %@…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换到 %@…"
           }
         }
       }
