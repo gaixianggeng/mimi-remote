@@ -839,6 +839,86 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         )
     }
 
+    func testSettingsProbeRejectionSurvivesLateSessionListButTransientFailureRecovers() async throws {
+        for status in [401, 426, 403, 503] {
+            let suite = "TransportStability.Settings.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SettingsProbeURLProtocol.self]
+            configuration.httpAdditionalHeaders = ["X-Test-Version-Status": String(status)]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            let app = AppStore(
+                defaults: defaults,
+                tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false,
+                routeProbe: { _, _, _ in },
+                agentAPISession: session
+            )
+            app.endpoint = "https://settings.example.invalid"
+            app.token = "fixture"
+            let project = makeProject(id: "settings")
+            let client = MockSessionStoreClient(projects: [project], sessions: [])
+            let started = AsyncGate()
+            let release = AsyncGate()
+            client.workspacePageHandler = { _, _ in
+                await started.releaseAll()
+                await release.wait()
+                return SessionsPage(sessions: [])
+            }
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let workspace = store.ensureWorkspace(for: project)
+            let fetch = Task { await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative) }
+            try await waitUntil { await started.isReleased() }
+            await app.testConnection(endpoint: app.connectionEndpoint, token: app.token)
+            let rejection = app.connectionStatus
+            await release.releaseAll()
+            let result = await fetch.value
+            XCTAssertNotNil(result.page)
+            XCTAssertEqual(app.lastConnectionTestReport?.stages.last?.kind, .version)
+            guard case .failed(let reason) = rejection else { return XCTFail("设置页测速应失败") }
+            if status == 401 || status == 426 {
+                XCTAssertEqual(app.connectionStatus, rejection, "HTTP \(status) 不能被旧列表校正")
+                XCTAssertEqual(app.lastError, reason)
+            } else {
+                XCTAssertTrue(app.connectionStatus.isConnected, "普通业务拒绝或暂时不可用允许校正")
+                XCTAssertNil(app.lastError)
+            }
+        }
+    }
+
+    func testTailcatPreflightProtectsOnlyCurrentRejectedCredentialUntilReverified() async throws {
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2,
+            installationID: "test-installation",
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "test-installation")
+            }
+        )
+        let current = try XCTUnwrap(app.authenticatedCredentialFingerprint)
+        for fingerprint in ["retired", current] {
+            let error = AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: fingerprint)
+            XCTAssertFalse(app.finishConnectionPreflight(
+                with: CodexAppServerConnectionError.transport(error),
+                usesTailcatExperiment: true
+            ))
+            app.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: app.activeHostScope)
+            XCTAssertEqual(app.connectionStatus.isConnected, fingerprint != current)
+            XCTAssertFalse(app.requiresRePairing)
+        }
+        let verified = await app.preflightConnection(force: true)
+        XCTAssertTrue(verified)
+        app.connectionStatus = .failed("transient")
+        app.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: app.activeHostScope)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+    }
+
     func testProtocolIncompatibilityPreflightFailureBlocksBusinessSuccessCalibration() async throws {
         let protocolErrors: [Error] = [
             ProtocolCompatibilityError.serverTooOld(serverRevision: 1, minimumServerRevision: 2),
@@ -946,6 +1026,29 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         configuration.protocolClasses = [StubAppServerConfigURLProtocol.self]
         return URLSession(configuration: configuration)
     }
+}
+
+private final class SettingsProbeURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let status = request.value(forHTTPHeaderField: "X-Test-Version-Status").flatMap(Int.init),
+              let response = HTTPURLResponse(
+                  url: url, statusCode: url.path == "/healthz" ? 200 : status,
+                  httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let body = url.path == "/healthz" ? #"{"ok":true,"version":"test"}"# : #"{"error":"workspace denied"}"#
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class StubAppServerConfigURLProtocol: URLProtocol {

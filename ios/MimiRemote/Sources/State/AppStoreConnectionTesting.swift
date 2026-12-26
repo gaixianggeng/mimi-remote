@@ -186,15 +186,21 @@ extension AppStore {
             markCredentialsInvalid()
             return false
         }
-        if Self.blocksBusinessSuccessConnectionCalibration(error) {
-            nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
-        }
+        preserveDefinitiveProbeFailure(error)
         if usesTailcatExperiment {
             onTailcatPreflightFailure?(error)
         }
         connectionStatus = .failed(error.localizedDescription)
         lastError = error.localizedDescription
         return false
+    }
+
+    /// 轻量预检和设置页测速都可能先于在途列表返回。只有当前凭据的明确拒绝、
+    /// 安装身份或协议错误才禁止用列表成功校正，普通业务 403 和暂时不可达仍可恢复。
+    private func preserveDefinitiveProbeFailure(_ error: Error) {
+        if acceptsCredentialInvalidation(error) || Self.blocksBusinessSuccessConnectionCalibration(error) {
+            nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
+        }
     }
 
     static func blocksBusinessSuccessConnectionCalibration(_ error: Error) -> Bool {
@@ -305,6 +311,7 @@ extension AppStore {
             let confirmedRejection = statusPolicy == .automatic
                 && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
             if ownsTestingStatus || confirmedRejection {
+                preserveDefinitiveProbeFailure(error)
                 connectionStatus = .failed(error.localizedDescription)
                 lastError = error.localizedDescription
             }
