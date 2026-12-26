@@ -14045,6 +14045,70 @@
         }
       }
     },
+    "ui.desktop_in_control": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制中"
+          }
+        }
+      }
+    },
+    "ui.desktop_phone_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message (text only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入消息（仅文字）"
+          }
+        }
+      }
+    },
+    "ui.desktop_settings_read_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To change the model or permissions, use your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需更改模型或权限，请在电脑上操作。"
+          }
+        }
+      }
+    },
+    "ui.desktop_take_back": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take back"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回"
+          }
+        }
+      }
+    },
     "ui.desktop_options": {
       "localizations": {
         "en": {
