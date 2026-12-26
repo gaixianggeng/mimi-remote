@@ -113,6 +113,7 @@ struct AppDiagnosticsSettingsView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let destructiveTint = colorScheme == .dark ? Color(rgb: 0xFF827A) : Color(rgb: 0xBF302A)
 
         Form {
             Section {
@@ -139,30 +140,50 @@ struct AppDiagnosticsSettingsView: View {
                         presentsExporter = controller.exportDocument != nil
                     }
                 } label: {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.export_app_diagnostics"),
-                        systemImage: "square.and.arrow.up"
-                    )
+                    if controller.isPreparingExport {
+                        HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+                            ProgressView().frame(width: SettingsLayoutMetrics.iconSlot)
+                            Text(L10n.text("ui.app_diagnostics_exporting"))
+                                .settingsTitleFont()
+                        }
+                        .padding(.vertical, 10)
+                        .settingsRow()
+                    } else {
+                        SettingsValueLabel(
+                            title: L10n.text("ui.export_app_diagnostics"),
+                            systemImage: "square.and.arrow.up",
+                            titleTint: tokens.accent,
+                            iconTint: tokens.accent
+                        )
+                    }
                 }
                 .settingsStandardListRow()
                 .disabled(controller.isPreparingExport)
                 .accessibilityIdentifier("settings.appDiagnostics.export")
-
-                Button(role: .destructive) {
-                    showsClearConfirmation = true
-                } label: {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.clear_app_diagnostics"),
-                        systemImage: "trash"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.appDiagnostics.clear")
             } header: {
                 SettingsGroupHeader()
             } footer: {
                 Text(L10n.text("ui.app_diagnostics_storage_explanation"))
                     .settingsSectionFooterStyle()
+            }
+            .settingsGroupRowStyle()
+
+            Section {
+                Button(role: .destructive) {
+                    showsClearConfirmation = true
+                } label: {
+                    SettingsValueLabel(
+                        title: L10n.text("ui.clear_app_diagnostics"),
+                        systemImage: "trash",
+                        titleTint: destructiveTint,
+                        iconTint: destructiveTint
+                    )
+                }
+                .settingsStandardListRow()
+                .disabled(controller.isPreparingExport)
+                .accessibilityIdentifier("settings.appDiagnostics.clear")
+            } header: {
+                SettingsGroupHeader()
             }
             .settingsGroupRowStyle()
 
