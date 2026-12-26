@@ -225,8 +225,9 @@ final class CodexSessionStateTests: XCTestCase {
     }
 
     /// 只替换传输，保留实际列表、AppStore 观察者、写入确认和批量复核的时间戳。
-    private func startReceiptGateway() async throws -> FakeCodexAppServerTransport {
-        let transport = FakeCodexAppServerTransport()
+    private func startReceiptGateway(
+        pool: FakeCodexAppServerTransportPool = FakeCodexAppServerTransportPool()
+    ) async throws -> FakeCodexAppServerTransport {
         let project = makeProject(id: "work")
         let endpoint = "https://receipts.example.test"
         let credential = UUID().uuidString
@@ -236,7 +237,7 @@ final class CodexSessionStateTests: XCTestCase {
             preparedConfig: makeDirectAppServerConfig(project: project, allowedMethods: [
                 "initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/readState/update"
             ]),
-            transportFactory: { transport }
+            transportFactory: { pool.make() }
         )
         let lease = PreparedHostLease(
             endpoint: endpoint, installationID: "fixture", profileTarget: target,
@@ -249,15 +250,114 @@ final class CodexSessionStateTests: XCTestCase {
         ))
         addTeardownBlock { await bundle.shutdownForHostSwitch() }
         let page = Task { try await bundle.codex.sessionsPage(projectID: project.id, cursor: nil, limit: 20) }
+        let transport = try await waitForFakeAppServerTransport(in: pool, index: 0)
         let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
         transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
         let list = try await waitForFakeAppServerRequest(transport, method: "thread/list")
-        let row = appServerThreadJSON(id: "s", cwd: project.path, source: "appServer", updatedAt: 1_780_500_000)
-        transportResponse(transport, id: list.id, result: #"{"data":[\#(row)],"nextCursor":null,"readStates":{"s":{"revision":"z","firstUnread":null}}}"#)
+        transportResponse(transport, id: list.id, result: receiptPage(state: #"{"revision":"z","firstUnread":null}"#))
         let result = try await page.value
         store.upsert(try XCTUnwrap(result.sessions.first))
         XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "z")
         return transport
+    }
+
+    private func receiptPage(state: String) -> String {
+        let row = appServerThreadJSON(
+            id: "s", cwd: makeProject(id: "work").path, source: "appServer", updatedAt: 1_780_500_000
+        )
+        return #"{"data":[\#(row)],"nextCursor":null,"readStates":{"s":\#(state)}}"#
+    }
+
+    func testDeferredDirectoryPageCannotRetireReconnectedReceipt() async throws {
+        let pool = FakeCodexAppServerTransportPool()
+        let oldTransport = try await startReceiptGateway(pool: pool)
+        let runtime = try XCTUnwrap(app.activeRuntimeBundle?.codex)
+        let workspace = AgentWorkspace(project: makeProject(id: "work"))
+        store.recentWorkspaces = [workspace]
+        let scope = app.activeHostScope
+        let generation = app.connectionGeneration
+        let lineage = store.currentSessionListRequestLineage(workspace: workspace, hostScope: scope)
+        let prior = try XCTUnwrap(store.sessionsByID["s"])
+        let owner = UUID()
+        store.setSessionListScrollActive(true, owner: owner)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [SessionLibraryDirectoryBatchEntry(
+                workspace: workspace, runtimeProvider: "codex",
+                page: SessionsPage(sessions: [prior]), requestedCursor: nil, requestLineage: lineage
+            )],
+            hostScope: scope, generation: generation, consistency: .fastIndexed, restartsFromFirst: false,
+            settlement: .completedDirectoryPhase
+        )
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+
+        oldTransport.failReceive()
+        try await waitForRuntimeConnectionToBecomeUnavailable(runtime)
+        let fresh = Task { try await runtime.sessionsPage(projectID: workspace.id, cursor: nil, limit: 20) }
+        let active = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        let initialize = try await waitForFakeAppServerRequest(active, method: "initialize")
+        transportResponse(active, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
+        let list = try await waitForFakeAppServerRequest(active, method: "thread/list")
+        transportResponse(active, id: list.id, result: receiptPage(state: #"{"revision":"a","firstUnread":{"type":"threadStart"}}"#))
+        let page = try await fresh.value
+        let mark = try XCTUnwrap(page.sessions.first?.codexReceipt)
+        XCTAssertNotEqual(mark.connectionID, prior.codexStateConnection)
+        XCTAssertGreaterThan(mark.observed, try XCTUnwrap(prior.codexReceipt?.observed))
+        XCTAssertEqual(app.activeHostScope, scope)
+        XCTAssertEqual(app.connectionGeneration, generation)
+        XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+            workspace: workspace, page: page, consistency: .fastIndexed, requestLineage: lineage
+        ))
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, mark)
+        store.setSessionListScrollActive(false, owner: owner)
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexStateConnection, mark.connectionID)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, mark)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        try await pushReceipt(#"{"revision":"current","firstUnread":null}"#, over: active)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "current")
+    }
+
+    func testLateReceiptOnReplacedConnectionPreservesCurrentOrder() throws {
+        // The delayed page can be the first page ever seen from its connection.
+        let oldPage = session(receipt("z", 1))
+        let active = UUID()
+        func fresh(_ version: String, _ stamp: UInt64, _ first: CodexAppServerJSONValue) -> CodexReadReceipt {
+            CodexReadReceipt(.object(["revision": .string(version), "firstUnread": first]),
+                             connectionID: active, observed: stamp)!
+        }
+        var current = session(fresh("start", 3, .null))
+        current.codexStateConnection = active
+        store.upsert(current)
+        let notify = try XCTUnwrap(app.codexReceiptObserver)
+        notify("s", fresh("a", 4, manual))
+        store.upsert(oldPage)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexStateConnection, active)
+        XCTAssertEqual(store.codexSessionSync.receiptOrder["s"]?.newest, 4)
+        notify("s", fresh("start", 5, .null))
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        notify("s", fresh("b", 6, .null))
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "b")
+    }
+
+    func testMissingReceiptFromRetiredConnectionCannotDisplaceNewConnection() throws {
+        let missing = session(nil)
+        store.upsert(session(receipt("prior", 1)))
+        let next = UUID()
+        var current = session(CodexReadReceipt(
+            .object(["revision": .string("a"), "firstUnread": manual]), connectionID: next, observed: 4
+        ))
+        current.codexStateConnection = next
+        store.upsert(current)
+        store.upsert(missing)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexStateConnection, next)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.position, .manual)
+        var reconnected = session(nil)
+        reconnected.codexStateConnection = UUID()
+        store.upsert(reconnected)
+        let saved = try XCTUnwrap(store.sessionsByID["s"])
+        XCTAssertEqual(saved.codexStateConnection, reconnected.codexStateConnection)
+        XCTAssertEqual(saved.codexReceipt?.position, .manual)
+        XCTAssertFalse(store.canChangeHistoryReadState(saved))
     }
 
     private func pushReceipt(_ state: String, over transport: FakeCodexAppServerTransport) async throws {
@@ -307,7 +407,7 @@ final class CodexSessionStateTests: XCTestCase {
         let after = await transport.sentMessages().count
         XCTAssertEqual(after, messages)
         try await checkReceipt(
-            over: transport, result: #"{"data":[],"readStates":{"s":{"revision":"z","firstUnread":null}}}"#,
+            over: transport, result: receiptPage(state: #"{"revision":"z","firstUnread":null}"#),
             during: { try await self.pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport) }
         )
         XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "z", "权威复核允许真正的撤销")

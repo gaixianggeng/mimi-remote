@@ -139,7 +139,7 @@ extension SessionStore {
         return ids.compactMap { id -> (SessionID, UInt64)? in
             let order = codexSessionSync.receiptOrder[id]
             guard let row = sessionsByID[id], row.codexStateConnection == activeConnection,
-                  row.cwdMissing != true, let observed = order?.newest ?? row.codexReceipt?.observed,
+                  row.cwdMissing != true, let observed = order?.newest ?? row.codexReceipt?.observed, observed > 0,
                   order?.needsConfirmation == true || (uptime > observed && uptime - observed > 35_000_000_000)
             else { return nil }
             return (id, observed)

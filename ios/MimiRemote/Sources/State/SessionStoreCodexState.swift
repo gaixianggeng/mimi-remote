@@ -15,7 +15,20 @@ struct CodexReceiptOrder {
     private(set) var newest: UInt64 = 0
     private(set) var snapshotFloor: UInt64 = 0
     private var replaced: [String] = []
+    private var retiredConnection: UUID?
     var needsConfirmation = false
+
+    // The runtime can reconnect without changing the host or its list
+    // lineage. Uptime still orders the snapshots across this handover.
+    // A page missing its receipt has no stamp, so remember the retired UUID.
+    mutating func adopt(_ connection: UUID, replacing prior: UUID, observed: UInt64?) -> Bool {
+        guard connection != retiredConnection else { return false }
+        if let observed, observed < max(newest, snapshotFloor) { return false }
+        retiredConnection = prior
+        replaced.removeAll()
+        needsConfirmation = false
+        return true
+    }
 
     mutating func accept(
         _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource
@@ -113,6 +126,19 @@ extension SessionStore {
             session.codexStateConnection = previous?.codexStateConnection
         }
         guard let connection = session.codexStateConnection else { return }
+        if let previous, let prior = previous.codexStateConnection, prior != connection {
+            let incoming = session.codexReceipt
+            let stamp = incoming?.connectionID == connection ? incoming?.observed : nil
+            guard codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].adopt(
+                connection, replacing: prior, observed: stamp
+            ) else {
+                session.codexStateConnection = prior
+                session.codexReceipt = previous.codexReceipt
+                session.writerHeldElsewhere = previous.writerHeldElsewhere
+                session.desktopTurn = previous.desktopTurn
+                return
+            }
+        }
         if session.writerHeldElsewhere == nil, previous?.codexStateConnection == connection,
            previous?.writerHeldElsewhere == true, codexSessionSync.lastSuccess[id] != nil {
             // A list refresh can lack a verdict for the same reason as a probe.
@@ -137,7 +163,6 @@ extension SessionStore {
             codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
-        if previous?.codexStateConnection != connection { codexSessionSync.receiptOrder[id] = nil }
         reconcileReceipt(&session, connection: connection, source: .snapshot)
     }
 
