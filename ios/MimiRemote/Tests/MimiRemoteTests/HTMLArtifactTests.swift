@@ -564,12 +564,17 @@ final class HTMLArtifactTests: XCTestCase {
         let artifact: HTMLArtifact = visualization ? .visualization(item, blockID: block)
             : .file(.init(path: "/tmp/page.html", name: "page.html"), embedded: true)
         try source.requireSupportedDependencies(artifact: artifact)
-        let finished = expectation(description: "HTML loaded")
-        let observer = PreviewLoadObserver(finished)
+        let observer = PreviewLoadObserver()
         view.navigationDelegate = observer
+        defer { view.navigationDelegate = nil }
         view.loadHTMLString(String(decoding: source.document(themeCSS: ""), as: UTF8.self), baseURL: nil)
-        await fulfillment(of: [finished], timeout: 12)
-        withExtendedLifetime(observer) { view.navigationDelegate = nil }
+        // 加载失败时不能继续在空页面上验证控件，否则会把一次导航失败报成一串状态回归。
+        let result = await XCTWaiter.fulfillment(of: [observer.finished], timeout: 12)
+        guard result == .completed else {
+            view.stopLoading()
+            throw URLError(.timedOut)
+        }
+        if let error = observer.error { throw error }
         return view
     }
 
@@ -1129,13 +1134,20 @@ final class HTMLArtifactTests: XCTestCase {
 
 @MainActor
 private final class PreviewLoadObserver: NSObject, WKNavigationDelegate {
-    let finished: XCTestExpectation
-
-    init(_ finished: XCTestExpectation) {
-        self.finished = finished
-    }
+    let finished = XCTestExpectation(description: "HTML loaded")
+    private(set) var error: Error?
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        finished.fulfill()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        self.error = error
+        finished.fulfill()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        self.error = error
         finished.fulfill()
     }
 }

@@ -18,7 +18,8 @@ final class DesktopQueueUITests: XCTestCase {
         app.terminate()
     }
 
-    func testDesktopConversationOffersSendAndForkAndKeepsRejectedText() {
+    // UI 门禁按方法名核对结果，不能让只测平板的旧测试包代签手机场景。
+    func testDesktopSendAndForkKeepRejectedTextOnPadAndPhone() {
         assertDesktopSendAndDetails(phone: false)
         app.terminate()
         app.launchArguments.append("--debug-desktop-phone")

@@ -379,30 +379,27 @@ struct LanguageSettingsView: View {
 
         Form {
             Section {
-                SettingsChoiceRow(
-                    title: L10n.text("ui.language"),
-                    systemImage: "globe",
+                LanguagePreferenceOptions(
                     options: AppLanguage.allCases,
-                    selection: appLanguageSelection
+                    selection: appLanguageSelection,
+                    title: languageName
                 )
-                .settingsRow()
                 .accessibilityIdentifier("settings.language.detail.language")
             } header: {
-                SettingsGroupHeader(title: L10n.text("ui.language"), showsDivider: false)
+                SettingsGroupHeader(title: L10n.text("ui.app_language"), showsDivider: false)
             }
             .settingsGroupRowStyle()
 
             Section {
-                SettingsChoiceRow(
-                    title: L10n.text("ui.voice_input"),
-                    systemImage: "waveform",
+                LanguagePreferenceOptions(
                     options: VoiceInputProvider.availableProviders(),
-                    selection: voiceInputProviderSelection
+                    selection: voiceInputProviderSelection,
+                    title: { $0.title },
+                    detail: voiceDescription
                 )
-                .settingsRow(.descriptive)
                 .accessibilityIdentifier("settings.language.detail.voiceInput")
             } header: {
-                SettingsGroupHeader()
+                SettingsGroupHeader(title: L10n.text("ui.voice_input"))
             }
             .settingsGroupRowStyle()
         }
@@ -410,6 +407,22 @@ struct LanguageSettingsView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.language_and_voice"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // 选错语言后，仍能用熟悉的文字找到自己的语言。
+    private func languageName(_ language: AppLanguage) -> String {
+        switch language {
+        case .system: language.displayName
+        case .simplifiedChinese: L10n.text("ui.simplified_chinese", language: .simplifiedChinese)
+        case .english: L10n.text("ui.english", language: .english)
+        }
+    }
+
+    private func voiceDescription(_ provider: VoiceInputProvider) -> String? {
+        switch provider {
+        case .codex: L10n.text("ui.voice_input_codex_detail")
+        case .apple: L10n.text("ui.voice_input_on_device_detail")
+        }
     }
 
     private var appLanguageSelection: Binding<AppLanguage> {
@@ -424,5 +437,67 @@ struct LanguageSettingsView: View {
             get: { VoiceInputProvider.resolved(rawValue: voiceInputProviderRawValue) },
             set: { voiceInputProviderRawValue = $0.rawValue }
         )
+    }
+}
+
+/// 同一组内的每个选项都是独立的整行按钮。旁白分别读取名称、说明和选中状态。
+private struct LanguagePreferenceOptions<Option: SettingsChoiceOption>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    var detail: (Option) -> String? = { _ in nil }
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+
+        VStack(spacing: 0) {
+            ForEach(options) { option in
+                if option != options.first {
+                    Divider().overlay(tokens.settingsRowSeparator)
+                }
+                let isSelected = selection == option
+                let name = title(option)
+                let description = detail(option)
+
+                Button {
+                    // 旧系统可能只是临时回退到 Codex，不覆盖已保存的设备端偏好。
+                    guard !isSelected else { return }
+                    selection = option
+                } label: {
+                    HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(name)
+                                .settingsTitleFont()
+                                .foregroundStyle(tokens.primaryText)
+                            if let description {
+                                Text(description)
+                                    .settingsDetailFont()
+                                    .foregroundStyle(tokens.resolvedScheme == .light ? tokens.settingsIconTint : tokens.secondaryText)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(tokens.accent)
+                            .opacity(isSelected ? 1 : 0)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 10)
+                    .settingsRow(description == nil ? .standard : .descriptive)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(name)
+                .accessibilityValue(description ?? "")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .settingsStandardListRow()
+        .accessibilityElement(children: .contain)
     }
 }

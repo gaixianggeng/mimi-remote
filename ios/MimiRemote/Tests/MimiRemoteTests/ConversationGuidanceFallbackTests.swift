@@ -63,19 +63,23 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.selectedQueuedTurns.first?.expectedTurnID, "turn_queue_guide_now")
     }
 
-    func testQueuedGuidanceFallbackAcceptedAsNewTurnDoesNotNeedConfirmation() async throws {
-        let project = makeProject(id: "proj_queue_guide_stale_active")
+    private func makeQueuedGuidanceFallback(
+        _ scenario: String, activeTurnID: TurnID
+    ) async throws -> (SessionStore, MockWebSocketClient, AgentSession) {
+        let project = makeProject(id: "proj_queue_guide_\(scenario)")
         let running = makeSession(
-            id: "sess_queue_guide_stale_active",
+            id: "sess_queue_guide_\(scenario)",
             projectID: project.id,
-            title: "Queue Guide Stale Active",
+            title: "Queue Guide \(scenario)",
             status: SessionStatus.running.rawValue,
             source: "claude",
-            activeTurnID: "turn_stale"
+            activeTurnID: activeTurnID
         )
         let appStore = makeIsolatedAppStore()
         appStore.token = "test-token"
-        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [running], messagesResult: [], runtimeChannelAvailability: ["claude": true]
+        )
         var sockets: [MockWebSocketClient] = []
         let store = SessionStore(
             appStore: appStore,
@@ -89,12 +93,20 @@ extension ConversationDataFlowTests {
             }
         )
 
-        await store.refreshAll(autoAttach: false)
+        // 只准备目标目录。refreshAll 还会异步回填固定的旧列表，在发送回执后覆盖新回合。
+        try await store.refreshWorkspaceCatalog()
         store.takeOverSession(running)
-        await store.selectSession(running)
+        let selected = await store.selectSession(running)
+        XCTAssertTrue(selected)
         let socket = try XCTUnwrap(sockets.first)
         socket.emitStatus(.connected)
         try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertEqual(store.selectedSession?.activeTurnID, activeTurnID)
+        return (store, socket, running)
+    }
+
+    func testQueuedGuidanceFallbackAcceptedAsNewTurnDoesNotNeedConfirmation() async throws {
+        let (store, socket, _) = try await makeQueuedGuidanceFallback("stale_active", activeTurnID: "turn_stale")
         let acceptedFirstTurn = await store.sendTurn(CodexAppServerTurnPayload(prompt: "下一条普通消息"))
         XCTAssertTrue(acceptedFirstTurn)
         let clientMessageID = try XCTUnwrap(store.selectedQueuedTurns.first?.id)
@@ -116,38 +128,9 @@ extension ConversationDataFlowTests {
     }
 
     func testQueuedGuidanceFallbackCompletedBeforeACKImmediatelyAdvancesFIFO() async throws {
-        let project = makeProject(id: "proj_queue_guide_terminal_before_ack")
-        let running = makeSession(
-            id: "sess_queue_guide_terminal_before_ack",
-            projectID: project.id,
-            title: "Queue Guide Terminal Before ACK",
-            status: SessionStatus.running.rawValue,
-            source: "claude",
-            activeTurnID: "turn_stale"
+        let (store, socket, running) = try await makeQueuedGuidanceFallback(
+            "terminal_before_ack", activeTurnID: "turn_stale"
         )
-        let appStore = makeIsolatedAppStore()
-        appStore.token = "test-token"
-        var sockets: [MockWebSocketClient] = []
-        let store = SessionStore(
-            appStore: appStore,
-            conversationStore: ConversationStore(),
-            logStore: LogStore(),
-            clientFactory: {
-                MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
-            },
-            webSocketFactory: {
-                let socket = MockWebSocketClient()
-                sockets.append(socket)
-                return socket
-            }
-        )
-
-        await store.refreshAll(autoAttach: false)
-        store.takeOverSession(running)
-        await store.selectSession(running)
-        let socket = try XCTUnwrap(sockets.first)
-        socket.emitStatus(.connected)
-        try await waitForWebSocketStatus(.connected, store: store)
         let firstAccepted = await store.sendTurn(
             CodexAppServerTurnPayload(prompt: "fallback 第一条")
         )
@@ -197,37 +180,7 @@ extension ConversationDataFlowTests {
     }
 
     func testQueuedGuidanceFallbackConflictPreservesNewActiveTurn() async throws {
-        let project = makeProject(id: "proj_queue_guide_new_active")
-        let running = makeSession(
-            id: "sess_queue_guide_new_active",
-            projectID: project.id,
-            title: "Queue Guide New Active",
-            status: SessionStatus.running.rawValue,
-            source: "claude",
-            activeTurnID: "turn_old"
-        )
-        let appStore = makeIsolatedAppStore()
-        appStore.token = "test-token"
-        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
-        var sockets: [MockWebSocketClient] = []
-        let store = SessionStore(
-            appStore: appStore,
-            conversationStore: ConversationStore(),
-            logStore: LogStore(),
-            clientFactory: { client },
-            webSocketFactory: {
-                let socket = MockWebSocketClient()
-                sockets.append(socket)
-                return socket
-            }
-        )
-
-        await store.refreshAll(autoAttach: false)
-        store.takeOverSession(running)
-        await store.selectSession(running)
-        let socket = try XCTUnwrap(sockets.first)
-        socket.emitStatus(.connected)
-        try await waitForWebSocketStatus(.connected, store: store)
+        let (store, socket, _) = try await makeQueuedGuidanceFallback("new_active", activeTurnID: "turn_old")
         let acceptedTurn = await store.sendTurn(CodexAppServerTurnPayload(prompt: "等待新 turn 完成"))
         XCTAssertTrue(acceptedTurn)
         let clientMessageID = try XCTUnwrap(store.selectedQueuedTurns.first?.id)
@@ -236,7 +189,7 @@ extension ConversationDataFlowTests {
             clientMessageID,
             .activeTurnConflict(activeTurnID: "turn_new", message: "already active")
         )
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForSelectedActiveTurnID("turn_new", store: store)
 
         XCTAssertEqual(store.selectedSession?.activeTurnID, "turn_new")
         XCTAssertTrue(socket.sentTurns.isEmpty)
