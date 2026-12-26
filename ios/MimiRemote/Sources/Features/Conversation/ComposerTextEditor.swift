@@ -559,6 +559,35 @@ final class CommandSubmitTextView: UITextView {
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
     private var lastReportedLayoutWidth: CGFloat = 0
+    private var visibleCaretBeforeResize: Int?
+
+    override var frame: CGRect {
+        willSet { captureCaretBeforeResize(to: newValue.width) }
+    }
+
+    override var bounds: CGRect {
+        willSet { captureCaretBeforeResize(to: newValue.width) }
+    }
+
+    private var editableCaret: UITextPosition? {
+        guard isFirstResponder, !isRetiredFromComposer, markedTextRange == nil,
+              !isTracking, !isDragging, !isDecelerating,
+              let selection = selectedTextRange, selection.isEmpty else {
+            return nil
+        }
+        return selection.end
+    }
+
+    // UIKit 在宽度改变时可能先重置滚动位置。只跟随原本可见的插入点，
+    // 尊重用户向上翻阅草稿、拖动选区和输入法组词时的位置。
+    private func captureCaretBeforeResize(to width: CGFloat) {
+        guard abs(width - bounds.width) > 0.5, bounds.width > 0,
+              abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
+        visibleCaretBeforeResize = nil
+        guard let caret = editableCaret,
+              bounds.inset(by: adjustedContentInset).intersects(caretRect(for: caret)) else { return }
+        visibleCaretBeforeResize = selectedRange.location
+    }
 
     func retireFromComposer() {
         guard !isRetiredFromComposer else { return }
@@ -572,6 +601,17 @@ final class CommandSubmitTextView: UITextView {
             return
         }
         lastReportedLayoutWidth = bounds.width
+        let location = visibleCaretBeforeResize
+        visibleCaretBeforeResize = nil
+        if let location, location == selectedRange.location, let caret = editableCaret {
+            let rect = caretRect(for: caret)
+            let visible = bounds.inset(by: adjustedContentInset)
+            if rect.maxY > visible.maxY {
+                contentOffset.y += rect.maxY - visible.maxY
+            } else if rect.minY < visible.minY {
+                contentOffset.y -= visible.minY - rect.minY
+            }
+        }
         onContentLayoutChanged?(self)
     }
 
