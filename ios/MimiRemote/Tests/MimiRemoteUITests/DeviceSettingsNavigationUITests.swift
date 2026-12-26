@@ -16,6 +16,26 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 15))
             return
         }
+        if name.contains("testDiagnostics") {
+            let offline = name.contains("Offline")
+            app.launchArguments = [
+                "--debug-skip-pairing", "--debug-seed-store-ui", "--debug-seed-ui", "--debug-open-me",
+                "-agentd.developerMode", "NO", "-app.language", offline ? "en" : "zh-Hans",
+                "-appearance.theme.mode", offline ? "dark" : "light"
+            ]
+            if offline {
+                app.launchArguments += [
+                    "--debug-doctor-unreachable",
+                    "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"
+                ]
+            }
+            app.launch()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 25))
+            scrollTo(element("settings.diagnostics"))
+            element("settings.diagnostics").tap()
+            XCTAssertTrue(element("settings.doctor").waitForExistence(timeout: 10))
+            return
+        }
         let opensMeSheet = name.contains("CompactMeSheetClosesFromToolbar")
         app.launchArguments = [
             "--debug-skip-pairing", "--debug-seed-store-ui",
@@ -301,6 +321,82 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             back.tap()
             XCTAssertTrue(element("settings.tokenUsage").waitForExistence(timeout: 8))
         }
+    }
+
+    func testDiagnosticsAndCapabilityDetails() {
+        let doctor = element("settings.doctor")
+        XCTAssertTrue(doctor.label.contains("电脑诊断"))
+        XCTAssertTrue(element("settings.appDiagnostics").label.contains("应用诊断"))
+        capture("diagnostics-menu")
+        doctor.tap()
+        XCTAssertTrue(element("settings.doctor.summary").waitForExistence(timeout: 8))
+        let suggestion = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "安装并登录 Tailscale")).firstMatch
+        XCTAssertTrue(suggestion.waitForExistence(timeout: 8))
+        XCTAssertFalse(element("settings.doctor.history").exists)
+        capture("doctor-report")
+        suggestion.tap()
+        XCTAssertTrue(app.staticTexts["Offline"].waitForExistence(timeout: 5))
+        capture("doctor-expanded")
+        suggestion.tap()
+        XCTAssertTrue(app.staticTexts["Offline"].waitForNonExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let logs = element("settings.appDiagnostics")
+        XCTAssertTrue(logs.waitForExistence(timeout: 8))
+        logs.tap()
+        let clear = element("settings.appDiagnostics.clear")
+        scrollTo(clear)
+        XCTAssertTrue(element("settings.appDiagnostics.export").exists)
+        XCTAssertTrue(element("settings.appDiagnostics.detailedLogging").exists)
+        capture("app-logs")
+        clear.tap()
+        let confirmation = app.staticTexts["清除本机应用诊断日志？"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        if app.buttons["取消"].exists {
+            app.buttons["取消"].tap()
+        } else {
+            // iPad 的 popover 没有取消按钮，点外部空白处关闭。
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+        }
+        XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(clear.isHittable)
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(doctor.waitForExistence(timeout: 8))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let advanced = element("settings.advancedDevelopment")
+        scrollTo(advanced)
+        advanced.tap()
+        let capabilities = element("settings.capabilities")
+        XCTAssertTrue(capabilities.waitForExistence(timeout: 8))
+        capabilities.tap()
+        let skill = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "SwiftUI Patterns")).firstMatch
+        XCTAssertTrue(skill.waitForExistence(timeout: 8))
+        let path = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "SKILL.md")).firstMatch
+        XCTAssertFalse(path.exists)
+        capture("capabilities")
+        scrollTo(skill)
+        skill.tap()
+        XCTAssertTrue(path.waitForExistence(timeout: 5))
+        skill.tap()
+        XCTAssertTrue(path.waitForNonExistence(timeout: 5))
+    }
+
+    func testDiagnosticsOfflineWithLargeEnglishText() {
+        let doctor = element("settings.doctor")
+        XCTAssertTrue(doctor.label.contains("Computer Diagnostics"))
+        capture("diagnostics-large")
+        doctor.tap()
+        let failure = element("settings.doctor.failure")
+        XCTAssertTrue(failure.waitForExistence(timeout: 8))
+        let retry = element("settings.doctor.recheck")
+        scrollTo(retry)
+        XCTAssertFalse(app.buttons["Try again"].exists)
+        XCTAssertFalse(element("settings.doctor.summary").exists)
+        capture("doctor-failure")
+        retry.tap()
+        XCTAssertTrue(failure.waitForExistence(timeout: 8))
+        XCTAssertTrue(retry.isEnabled)
     }
 
     func testNestedSettingsAndDeviceToolsRemainReachable() throws {

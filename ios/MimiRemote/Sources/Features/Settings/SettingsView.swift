@@ -795,6 +795,8 @@ struct SettingsValueLabel: View {
     let title: String
     var value: String? = nil
     let systemImage: String
+    /// 用途说明始终跟在标题下方，避免宽屏把它误排成右对齐的当前值。
+    var valueBelowTitle = false
     var valueTint: Color? = nil
     /// 动作行（点了就执行，不导航）用强调色标题区分于导航行，与列表里的按钮惯例一致。
     var titleTint: Color? = nil
@@ -825,7 +827,7 @@ struct SettingsValueLabel: View {
                     valueText(value, tokens: tokens)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if dynamicTypeSize.isAccessibilitySize {
+                if valueBelowTitle || dynamicTypeSize.isAccessibilitySize {
                     stacked
                 } else {
                     ViewThatFits(in: .horizontal) {
@@ -864,7 +866,7 @@ struct SettingsValueLabel: View {
         Text(value)
             .settingsDetailFont()
             .monospacedDigit()
-            .foregroundStyle(valueTint ?? tokens.secondaryText)
+            .foregroundStyle(valueTint ?? (valueBelowTitle ? tokens.settingsIconTint : tokens.secondaryText))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -1281,7 +1283,9 @@ struct DiagnosticsAndSupportSettingsView: View {
                 NavigationLink(value: SettingsDestination.appDiagnostics) {
                     SettingsValueLabel(
                         title: L10n.text("ui.app_diagnostics"),
-                        systemImage: "waveform.badge.magnifyingglass"
+                        value: L10n.text("ui.app_diagnostics_summary"),
+                        systemImage: "waveform.badge.magnifyingglass",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
@@ -1289,13 +1293,20 @@ struct DiagnosticsAndSupportSettingsView: View {
 
                 NavigationLink(value: SettingsDestination.doctor) {
                     SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
+                        title: L10n.text("ui.computer_diagnostics"),
+                        value: L10n.text("ui.computer_diagnostics_summary"),
+                        systemImage: "stethoscope",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.doctor")
+            } header: {
+                SettingsGroupHeader(showsDivider: false)
+            }
+            .settingsGroupRowStyle()
 
+            Section {
                 NavigationLink(value: SettingsDestination.support) {
                     SettingsValueLabel(
                         title: L10n.text("ui.support_and_contact"),
@@ -1305,7 +1316,7 @@ struct DiagnosticsAndSupportSettingsView: View {
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.support")
             } header: {
-                SettingsGroupHeader(showsDivider: false)
+                SettingsGroupHeader()
             }
             .settingsGroupRowStyle()
         }
