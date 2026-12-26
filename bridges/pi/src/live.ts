@@ -1,13 +1,12 @@
-import { createHash } from "node:crypto";
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
-import { notificationFrame, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { ErrorCode, notificationFrame, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import type { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
-import { base } from "./registration.ts";
+import { base, promptStartTimeoutMs } from "./registration.ts";
 import { Driver } from "./driver.ts";
-import { finish, history, lookup, messageItem, newTurn, receipts, textOf, toolItem, type Receipt, type Wire } from "./history.ts";
+import { finish, history, inputSignature, lookup, messageItem, newTurn, receipts, textOf, toolItem, updateReceipt, type Receipt, type Wire } from "./history.ts";
 
 export class LiveSession {
   readonly subscribers = new Set<Session>();
@@ -103,19 +102,18 @@ export class LiveSession {
         this.emit("turn/started", { turn: { ...this.turn, items: [] } });
         this.status();
       }
-      // A steer is acknowledged before Pi consumes it. Bind the actual
-      // message timestamp here, not the original turn's start time.
+      // 终端回执由扩展独占写入；仅在本进程持有 RPC 会话时匹配待处理输入。
       const text = textOf(msg).trim();
-      const receipt = [...this.pending].find(([, prompt]) => prompt === text)?.[0];
+      const receipt = this.driver?.terminal ? undefined : [...this.pending].find(([, prompt]) => prompt === text)?.[0];
       if (receipt) {
         this.pending.delete(receipt);
         receipt.timestamp = msg.timestamp;
         receipt.turn = this.turn.id;
-        this.save(receipt);
+        updateReceipt(this.id, receipt);
       }
-      this.item(messageItem(msg, receipt?.id), true);
+      this.item(messageItem(msg, event.clientId ?? receipt?.id), true);
       this.discover();
-      this.onStart?.(this.turn.id);
+      if (!this.driver?.terminal || event.clientId === this.submittingId) this.onStart?.(this.turn.id);
     }
     const turn = this.turn;
     if (!turn) return;
@@ -194,7 +192,7 @@ export class LiveSession {
     if (!message.trim() || message.trimStart().startsWith("/")) throw RpcError.invalidParams("请发送文本，Pi 命令请在电脑执行");
     const clientId = params.clientUserMessageId;
     if (typeof clientId !== "string" || !clientId || clientId.length > 256) throw RpcError.invalidParams("缺少 Pi 消息 ID");
-    const signature = createHash("sha256").update(JSON.stringify([steer, message, params.expectedTurnId])).digest("hex");
+    const signature = inputSignature(steer, message, params.expectedTurnId);
     if (this.submission) {
       if (clientId === this.submittingId && signature === this.signature) return this.submission;
       throw RpcError.invalidParams("Pi 正在接收上一条消息");
@@ -206,19 +204,13 @@ export class LiveSession {
     return this.submission;
   }
 
-  private save(receipt: Receipt) {
-    const path = `${base(this.id)}.receipts`;
-    const recent = receipts(this.id).filter((entry) => entry.id !== receipt.id).slice(-127);
-    writeFileSync(`${path}.tmp`, JSON.stringify([...recent, receipt]), { mode: 0o600 });
-    renameSync(`${path}.tmp`, path);
-  }
-
   private async send(message: string, id: string, signature: string, steer: boolean, expected?: string) {
     const prior = receipts(this.id).find((receipt) => receipt.id === id);
     const response = (turnId: string) => steer ? { turnId } : { turn: { ...newTurn(Number(turnId)),
       status: this.turn?.id === turnId ? "inProgress" : "completed" } };
     if (prior) {
-      if (prior.signature !== signature || !prior.turn) throw RpcError.invalidParams("Pi 消息已提交，请刷新历史确认结果");
+      if (prior.signature !== signature) throw RpcError.invalidParams("Pi 消息 ID 已用于其他输入");
+      if (!prior.turn) throw new RpcError(ErrorCode.internalError, "Pi 消息已提交，请刷新历史确认结果");
       return response(prior.turn);
     }
     await this.connect(!steer);
@@ -229,33 +221,41 @@ export class LiveSession {
     // Persist before dispatch: after an ambiguous failure, reload rather than
     // execute the same prompt (and potentially the same tool) twice.
     const receipt: Receipt = { id, signature, turn: "" };
-    this.save(receipt);
-    this.pending.set(receipt, message.trim());
+    if (!driver.terminal) {
+      updateReceipt(this.id, receipt);
+      this.pending.set(receipt, message.trim());
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const started = new Promise<string | undefined>((resolve) => {
       if (steer) resolve(expected);
-      else {
-        this.onStart = resolve;
-        timer = setTimeout(() => resolve(undefined), 15000);
-      }
+      else this.onStart = resolve;
     });
     try {
-      const result = await driver.call(steer ? "steer" : "prompt", { message, turnId: expected });
-      if (result.disposition === "handled") throw RpcError.invalidParams("Pi 扩展已处理输入，未启动回合");
+      const result = await driver.call(steer ? "steer" : "prompt", {
+        message, turnId: expected, clientId: driver.terminal ? id : undefined,
+      });
+      if (result.disposition === "handled") throw new RpcError(ErrorCode.internalError, "Pi 扩展已处理输入，未启动回合");
+      // Start waiting after dispatch so the terminal's reservation expires
+      // before the caller can submit a new prompt following a timeout.
+      if (!steer) timer = setTimeout(() => this.onStart?.(), promptStartTimeoutMs);
       const turnId = await started;
-      if (!turnId) throw RpcError.invalidParams("Pi 尚未开始回复，请检查电脑端状态");
-      if (!receipt.turn) {
+      if (!turnId) throw new RpcError(ErrorCode.internalError, "未确认 Pi 是否开始回复，请先检查电脑端状态");
+      if (!driver.terminal && !receipt.turn) {
         receipt.turn = turnId;
-        this.save(receipt);
+        updateReceipt(this.id, receipt);
       }
       return response(turnId);
     } catch (error) {
-      this.pending.delete(receipt);
-      if (driver === this.driver && !this.turn) this.releaseRPC();
+      // 仅 RPC 明确拒绝且尚未观察到执行时，允许原消息修复配置后重试。
+      const pending = this.pending.delete(receipt);
+      if (pending && driver === this.driver && error instanceof RpcError && error.code === ErrorCode.invalidParams) {
+        updateReceipt(this.id, receipt, "remove");
+      }
       throw error;
     } finally {
       clearTimeout(timer);
       this.onStart = undefined;
+      if (driver === this.driver && !this.turn) this.releaseRPC();
     }
   }
 }

@@ -21,6 +21,8 @@ let leaf = entries.at(-1).type === "session" ? null : entries.at(-1).id;
 let counter = entries.length;
 const handlers = new Map();
 const rpc = arg("--mode") === "rpc";
+let resumeInput;
+let deferredInput;
 const ctx = {
   mode: "tui", cwd, isIdle: () => true, shutdown: () => process.exit(4), ui: { notify() {} },
   sessionManager: {
@@ -51,18 +53,44 @@ function prompt(text) {
 }
 if (!rpc) {
   const { default: extension } = await import(pathToFileURL(process.env.TEST_PI_EXTENSION));
-  extension({ on: (type, handler) => handlers.set(type, handler), sendUserMessage: prompt });
+  extension({
+    on: (type, handler) => handlers.set(type, handler),
+    sendUserMessage(text) {
+      // Pi returns void and emits no turn events when an input hook handles the prompt.
+      if (text === "handled by extension") return;
+      if (deferredInput) return deferredInput(text);
+      if (text === "wait for desktop") {
+        const gate = Promise.withResolvers();
+        resumeInput = gate.resolve;
+        gate.promise.then(() => prompt("transformed by extension"));
+        // Pi drains input queued during agent_settled in the previous run's context.
+        const settled = Promise.withResolvers();
+        deferredInput = settled.resolve;
+        settled.promise.then(() => {
+          emit("input", { text: "during settle", source: "extension" });
+          prompt("during settle");
+          console.log("drained");
+        });
+        console.log("waiting");
+      } else prompt(text);
+    },
+  });
   await handlers.get("session_start")({}, ctx);
   console.log("ready");
 }
 for await (const line of createInterface({ input: process.stdin })) {
   if (!rpc) {
     prompt(line);
+    resumeInput?.();
     continue;
   }
   const { id, type, message } = JSON.parse(line);
   if (type === "get_state") output({ type: "response", id, success: true, data: { sessionId, sessionFile: file } });
   if (type === "prompt") {
+    if (existsSync(`${cwd}/reject`)) {
+      output({ type: "response", id, success: false, error: "no model configured" });
+      continue;
+    }
     output({ type: "response", id, success: true });
     prompt(message);
   }

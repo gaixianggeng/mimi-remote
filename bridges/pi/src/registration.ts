@@ -14,6 +14,7 @@ export interface Registration {
 }
 
 export const directory = join(homedir(), ".mimi-pi");
+export const promptStartTimeoutMs = 15_000;
 
 export function prepareDirectory() {
   mkdirSync(directory, { mode: 0o700, recursive: true });

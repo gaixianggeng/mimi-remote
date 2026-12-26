@@ -1,4 +1,5 @@
-import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
@@ -14,9 +15,22 @@ export interface Receipt {
   timestamp?: number;
 }
 
+export function inputSignature(steer: boolean, message: string, turnId?: string) {
+  return createHash("sha256").update(JSON.stringify([steer, message, steer ? turnId : undefined])).digest("hex");
+}
+
 export function receipts(id: string): Receipt[] {
   const path = `${base(id)}.receipts`;
   return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
+}
+
+export function updateReceipt(id: string, receipt: Receipt, action: "save" | "remove" = "save") {
+  const path = `${base(id)}.receipts`;
+  const tmp = `${path}.${process.pid}.tmp`;
+  const recent = receipts(id).filter((entry) => entry.id !== receipt.id);
+  if (action === "save") recent.push(receipt);
+  writeFileSync(tmp, JSON.stringify(recent.slice(-128)), { mode: 0o600 });
+  renameSync(tmp, path);
 }
 
 export function lookup(id: string, cwd?: string): Registration {

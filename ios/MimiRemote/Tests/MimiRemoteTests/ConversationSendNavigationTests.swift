@@ -1408,6 +1408,38 @@ extension ConversationDataFlowTests {
         }
     }
 
+    func testPiRetryAfterUnconfirmedStartKeepsMessageIdentity() async throws {
+        let project = makeProject(id: "pi-retry")
+        let session = makeSession(
+            id: "pi-thread", projectID: project.id, title: "Pi", status: "history",
+            source: "pi", runtimeProvider: "pi", resumeID: "pi-thread"
+        )
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session],
+            createSessionResults: Array(repeating: .failure(URLError(.timedOut)), count: 3),
+            messagesResult: []
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(session)
+        var options = CodexAppServerTurnOptions.default
+        options.runtimeProvider = "pi"
+        ComposerPermissionMode.fullAccess.apply(to: &options)
+        let payload = CodexAppServerTurnPayload(prompt: "继续", options: options)
+        _ = await store.sendTurn(payload)
+        let failed = try XCTUnwrap(store.conversationStore.messages(for: session.id).first { $0.sendStatus == .failed })
+        let id = try XCTUnwrap(failed.clientMessageID)
+        _ = await store.retryFailedUserMessage(failed)
+        XCTAssertEqual(client.createPayloads.map(\.clientMessageID), [id, id])
+        XCTAssertEqual(store.conversationStore.messages(for: session.id).filter { $0.role == .user }.count, 1)
+        _ = await store.sendTurn(payload)
+        XCTAssertEqual(client.createPayloads.count, 3)
+        XCTAssertNotEqual(client.createPayloads.last?.clientMessageID, id)
+    }
+
     func testFailedFirstSendKeepsDraftReconnectGuidanceUntilRetry() async throws {
         let project = makeProject(id: "draft-recovery")
         let created = makeSession(

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { existsSync, realpathSync } from "node:fs";
 import { createConnection } from "node:net";
 import type { Readable, Writable } from "node:stream";
-import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
 import { base, claim, register, type Registration } from "./registration.ts";
 import { history, type Wire } from "./history.ts";
@@ -12,7 +12,7 @@ import { history, type Wire } from "./history.ts";
 // Losing a connection never retries a prompt on another process.
 export class Driver {
   private next = 0;
-  private pending = new Map<number, (value?: Wire) => void>();
+  private pending = new Map<number, (response?: Wire) => void>();
   private closed = false;
   private constructor(private output: Writable, readonly terminal: boolean, readonly close: () => Promise<void>) {}
 
@@ -78,6 +78,10 @@ export class Driver {
           (driver.terminal && realpathSync(state.cwd) !== record.cwd) || driver.closed) {
         throw RpcError.invalidParams("Pi 的会话或目录已改变，请刷新");
       }
+      // 旧终端能执行 prompt 却不会登记回执，不能在断线后安全判断是否已经执行。
+      if (driver.terminal && state.promptReceipts !== true) {
+        throw RpcError.invalidParams("请同步更新 Mimi 的 Pi 终端扩展并重新打开会话");
+      }
       if (!record.file) register({ ...record, file: state.sessionFile });
       return { driver, state };
     } catch (error) {
@@ -91,7 +95,7 @@ export class Driver {
       if (line.type !== "line") throw new Error("Pi event too large");
       const frame = JSON.parse(line.text);
       if (frame.type === "response") {
-        this.pending.get(frame.id)?.(frame.success ? (frame.data ?? {}) : undefined);
+        this.pending.get(frame.id)?.(frame);
       } else if (frame.type === "extension_ui_request") {
         // A headless process cannot answer user dialogs. Never auto-approve.
         this.output.write(`${JSON.stringify({ type: "extension_ui_response", id: frame.id, cancelled: true })}\n`);
@@ -104,11 +108,12 @@ export class Driver {
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.pending.get(id)?.(), 10000);
-      this.pending.set(id, (value) => {
+      this.pending.set(id, (response) => {
         clearTimeout(timer);
         this.pending.delete(id);
-        if (value) resolve(value);
-        else reject(RpcError.invalidParams("Pi 未确认操作，请检查电脑端会话状态"));
+        if (response?.success === true) resolve(response.data ?? {});
+        else if (response?.success === false) reject(RpcError.invalidParams("Pi 拒绝了操作，请检查电脑端会话状态"));
+        else reject(new RpcError(ErrorCode.internalError, "Pi 未确认操作，请检查电脑端会话状态"));
       });
       this.output.write(`${JSON.stringify({ id, type, ...fields })}\n`);
     });

@@ -1224,6 +1224,7 @@ extension SessionStore {
         runningDelivery: RunningTurnDelivery = .queued,
         queuedIntent: QueuedTurnIntent? = nil,
         permissionSelection: ComposerPermissionSelectionSnapshot? = nil,
+        retryClientMessageID: ClientMessageID? = nil,
         submissionContext suppliedSubmissionContext: TurnSubmissionContext? = nil
     ) async -> Bool {
         let submissionContext = suppliedSubmissionContext ?? captureTurnSubmissionContext()
@@ -1423,7 +1424,7 @@ extension SessionStore {
             projectID: projectID,
             payload: payload,
             resume: resume,
-            clientMessageID: UUID().uuidString,
+            clientMessageID: retryClientMessageID ?? UUID().uuidString,
             permissionSelection: permissionSelection,
             submissionContext: submissionContext,
             ifCurrent: submissionContext.selectionLease
@@ -1672,7 +1673,10 @@ extension SessionStore {
         let persistedRetryRequirement = permissionTurnRetryRequirementsByClientMessageID[clientMessageID]
         let originalPendingLocation = pendingPermissionTurnBoundaryLocation(clientMessageID: clientMessageID)
         guard let retryRequirement = persistedRetryRequirement ?? originalPendingLocation?.boundary else {
-            return await sendTurn(message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt))
+            // Pi 扩展可能在超时后才启动原回合。重试沿用原 ID 查询回执，避免重复执行工具。
+            let isPi = RuntimeFeatureSupport.isPi(selectedSession?.runtimeProvider ?? selectedSession?.source)
+            let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
+            return await sendTurn(payload, retryClientMessageID: isPi ? clientMessageID : nil)
         }
         let resume = selectedSession
         guard let projectID = resume?.projectID ?? selectedProjectID else {

@@ -41,7 +41,7 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
       const id = ++seq;
       socket!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       const response = await receive(id);
-      if (response.error) throw new Error(response.error.message);
+      if (response.error) throw Object.assign(new Error(response.error.message), response.error);
       return response.result;
     };
     socket.write(JSON.stringify({ method: "_alleycat/attach", params: { sessionKey: "mobile" } }) + "\n");
@@ -84,21 +84,44 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect(user.content[0].text).toBe("from desktop");
     expect(user.clientId).toBeTruthy();
     await receive("turn/completed");
-    await send("back to terminal", "mobile-3");
-    await receive("turn/completed");
+    // An unconfirmed submission is not a pre-dispatch rejection. Do not replay it.
+    await expect(send("handled by extension", "consumed")).rejects.toMatchObject({ code: -32603 });
+    await expect(send("handled by extension", "consumed")).rejects.toMatchObject({ code: -32603 });
+    // An unrelated turn during the next input hook must not confirm the phone's prompt.
+    const waiting = once(desktop.stdout!, "data");
+    const next = send("wait for desktop", "mobile-3");
+    await waiting;
+    desktop.stdin!.write("another desktop turn\n");
+    const resumed = await next;
+    expect((await receive("turn/completed")).params.turn.id).not.toBe(resumed.turn.id);
+    expect((await receive("turn/completed")).params.turn.id).toBe(resumed.turn.id);
+    // Another extension queued identical text during settle. Its turn cannot
+    // confirm our consumed input, even when the terminal then disconnects.
+    const drained = once(desktop.stdout!, "data");
+    const unconfirmed = send("during settle", "deferred");
+    await drained;
+    const closed = once(desktop, "close");
     desktop.stdin!.end();
-    await once(desktop, "close");
+    await expect(unconfirmed).rejects.toMatchObject({ code: -32603 });
+    await closed;
     const items = await history();
     expect(items[2]).toEqual(user);
-    expect(items[3].clientId).toBe("mobile-3");
+    expect(items[4].clientId).toBe("mobile-3");
+    expect(items[5].clientId).not.toBe("deferred");
     inbox.length = 0;
+    // RPC preflight explicitly rejected the prompt. Retrying after fixing the
+    // configuration must not be blocked by an unconfirmed submission receipt.
+    writeFileSync(`${cwd}/reject`, "");
+    await expect(send("terminal closed 🙂", "mobile-4")).rejects.toMatchObject({ code: -32602 });
+    rmSync(`${cwd}/reject`);
     await send("terminal closed 🙂", "mobile-4");
     const prefix = await receive("item/agentMessage/delta");
     const suffix = await receive("item/agentMessage/delta");
     expect([prefix.params.utf8End, suffix.params.utf8End]).toEqual([6, 26]);
     await receive("turn/completed");
     expect((await history()).map((item: any) => item.content[0].text)).toEqual([
-      "from phone", "immediate follow-up", "from desktop", "back to terminal", "terminal closed 🙂",
+      "from phone", "immediate follow-up", "from desktop", "another desktop turn",
+      "transformed by extension", "during settle", "terminal closed 🙂",
     ]);
 
     // One Pi transcript may contain several branches. This new leaf forks
@@ -120,4 +143,4 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     }
     rmSync(cwd, { recursive: true, force: true });
   }
-}, 15000);
+}, 30000);
