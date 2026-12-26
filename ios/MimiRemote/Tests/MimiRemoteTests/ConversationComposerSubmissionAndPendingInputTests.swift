@@ -2133,6 +2133,8 @@ extension ConversationSnapshotTests {
         )
         let size = CGSize(width: 390, height: 500)
         let view = ComposerView(availableWidth: 374, initialGoalStatusExpanded: true)
+            // 草稿在 onAppear 恢复，快照只比较展开完成的布局。
+            .transaction { $0.disablesAnimations = true }
             .environmentObject(store)
             .environmentObject(theme)
             .environment(\.themeInterfaceStyle, theme.interfaceStyle)
