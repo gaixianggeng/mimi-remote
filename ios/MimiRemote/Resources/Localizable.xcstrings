@@ -3747,6 +3747,22 @@
       },
       "shouldTranslate": false
     },
+    "ui.app_language": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Language"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用语言"
+          }
+        }
+      }
+    },
     "ui.app_preferences": {
       "comment": "Section title for app-level preferences on the Me page.",
       "extractionState": "manual",
@@ -56854,6 +56870,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "语音输入"
+          }
+        }
+      }
+    },
+    "ui.voice_input_codex_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After recording, your computer sends the audio to Codex for transcription."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "录音结束后，电脑将音频发给 Codex 转写。"
+          }
+        }
+      }
+    },
+    "ui.voice_input_on_device_detail": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribes on this device as you speak."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "说话时在本机实时转写。"
           }
         }
       }
