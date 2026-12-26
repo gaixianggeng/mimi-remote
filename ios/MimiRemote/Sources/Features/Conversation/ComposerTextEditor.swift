@@ -570,7 +570,7 @@ final class CommandSubmitTextView: UITextView {
     }
 
     private var editableCaret: UITextPosition? {
-        guard isFirstResponder, !isRetiredFromComposer, markedTextRange == nil,
+        guard isFirstResponder, !isRetiredFromComposer,
               !isTracking, !isDragging, !isDecelerating,
               let selection = selectedTextRange, selection.isEmpty else {
             return nil
@@ -579,7 +579,7 @@ final class CommandSubmitTextView: UITextView {
     }
 
     // UIKit 在宽度改变时可能先重置滚动位置。只跟随原本可见的插入点，
-    // 尊重用户向上翻阅草稿、拖动选区和输入法组词时的位置。
+    // 组词时也只滚动视口，不改候选文本、选区或焦点。手动翻阅草稿时不跟随。
     private func captureCaretBeforeResize(to width: CGFloat) {
         guard abs(width - bounds.width) > 0.5, bounds.width > 0,
               abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
