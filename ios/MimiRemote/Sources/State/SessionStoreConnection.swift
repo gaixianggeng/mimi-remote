@@ -2979,6 +2979,7 @@ extension SessionStore {
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
         deferredSessionLibraryCommits.removeAll()
+        codexSessionSync.deferredNotices.removeAll()
         scrollingConversationOwners.removeAll()
         scrollingSessionListOwners.removeAll()
         isWorkspaceHorizontalScrollActive = false

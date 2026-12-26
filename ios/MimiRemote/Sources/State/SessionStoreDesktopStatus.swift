@@ -139,8 +139,11 @@ extension SessionStore {
         return ids.compactMap { id -> (SessionID, UInt64)? in
             let order = codexSessionSync.receiptOrder[id]
             guard let row = sessionsByID[id], row.codexStateConnection == activeConnection,
-                  row.cwdMissing != true, let observed = order?.newest ?? row.codexReceipt?.observed, observed > 0,
-                  order?.needsConfirmation == true || (uptime > observed && uptime - observed > 35_000_000_000)
+                  row.cwdMissing != true else { return nil }
+            // 暖快照只恢复了行。新连接还没有回执时，顺序表的零值不能盖住旧回执时间。
+            let observed = max(order?.newest ?? 0, row.codexReceipt?.observed ?? 0)
+            guard observed > 0,
+                  order?.pendingConfirmation != nil || (uptime > observed && uptime - observed > 35_000_000_000)
             else { return nil }
             return (id, observed)
         }
@@ -168,14 +171,14 @@ extension SessionStore {
         // One expedited check per suspicious notice, within the existing
         // budget. On a missing row or failure, keep the mark and normal TTL.
         let checks = batch.compactMap { id -> (SessionID, UInt64)? in
-            guard let order = codexSessionSync.receiptOrder[id], order.needsConfirmation else { return nil }
+            guard let order = codexSessionSync.receiptOrder[id], order.pendingConfirmation != nil else { return nil }
             return (id, order.snapshotFloor)
         }
         let values = try? await bundle.codex.refreshVisibleReceipts(batch, on: activeConnection)
         guard !Task.isCancelled, appStore.activeHostScope == scope, appStore.activeRuntimeBundle === bundle else { return }
         for (id, floor) in checks where sessionsByID[id]?.codexStateConnection == activeConnection
             && codexSessionSync.receiptOrder[id]?.snapshotFloor == floor {
-            codexSessionSync.receiptOrder[id]?.needsConfirmation = false
+            codexSessionSync.receiptOrder[id]?.pendingConfirmation = nil
         }
         if let values { acceptReceipts(values) }
     }

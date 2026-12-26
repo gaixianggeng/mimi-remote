@@ -160,7 +160,8 @@ extension AppStore {
         let runtime = bundle.codex
         let receive: @Sendable (SessionID, CodexReadReceipt) -> Void = { [weak self, weak runtime] id, receipt in
             Task { @MainActor in
-                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime else { return }
+                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime,
+                      runtime.isCurrentReceiptConnection(receipt.connectionID) else { return }
                 self.codexReceiptObserver?(id, receipt)
             }
         }

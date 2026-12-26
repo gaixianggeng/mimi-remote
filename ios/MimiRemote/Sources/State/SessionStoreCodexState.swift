@@ -16,7 +16,7 @@ struct CodexReceiptOrder {
     private(set) var snapshotFloor: UInt64 = 0
     private var replaced: [String] = []
     private var retiredConnection: UUID?
-    var needsConfirmation = false
+    var pendingConfirmation: CodexReadReceipt?
 
     // 同主机重连不会让滚动期间暂存的页失效。旧连接的首个页可能没有回执，
     // 也从未登记过 UUID，因此先按连接创建时间排序。这个时间在同一连接上保持不变。
@@ -28,7 +28,7 @@ struct CodexReceiptOrder {
            receipt.observed < max(newest, snapshotFloor) { return false }
         retiredConnection = prior.codexStateConnection
         replaced.removeAll()
-        needsConfirmation = false
+        pendingConfirmation = nil
         return true
     }
 
@@ -38,12 +38,15 @@ struct CodexReceiptOrder {
         guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else { return false }
         if let prior, prior.connectionID == value.connectionID {
             if source == .notification, prior.revision == value.revision || replaced.contains(value.revision) {
-                // An echo still fences pre-notice pages. It cannot invalidate
-                // an in-flight edit ACK or postpone the ordinary 35 s refresh.
-                // Coalesce repeats until the read already checking this
-                // suspicion returns, so it can confirm a legitimate undo.
-                if !needsConfirmation { snapshotFloor = value.observed }
-                if !prior.sameVersion(as: value) { needsConfirmation = true }
+                // 回声仍会挡住更旧的列表页，不影响在途的编辑确认和 35 秒常规补查。
+                // 只有同一条待确认通知的重播可共用查询。后来的不同版本或位置
+                // 必须让在途的旧快照失效，并保留下一轮复核。
+                if pendingConfirmation?.sameVersion(as: value) != true {
+                    snapshotFloor = value.observed
+                    if pendingConfirmation != nil || !prior.sameVersion(as: value) {
+                        pendingConfirmation = value
+                    }
+                }
                 return false
             }
             if prior.revision != value.revision {
@@ -53,7 +56,7 @@ struct CodexReceiptOrder {
             }
         }
         newest = value.observed
-        if newest >= snapshotFloor { needsConfirmation = false }
+        if newest >= snapshotFloor { pendingConfirmation = nil }
         return true
     }
 }
@@ -61,6 +64,7 @@ struct CodexReceiptOrder {
 struct CodexSessionSync {
     var scope: HostScope?
     var receiptOrder: [SessionID: CodexReceiptOrder] = [:]
+    var deferredNotices: [(id: SessionID, value: CodexReadReceipt)] = []
     var lastBatch: Date = .distantPast
     var pendingEdits: Set<SessionID> = []
     var manualUnread: [SessionID: SessionSelectionLease] = [:]
@@ -166,28 +170,59 @@ extension SessionStore {
             codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
-        reconcileReceipt(&session, connection: connection, source: .snapshot)
+        reconcileReceipt(&session, after: previous?.codexReceipt, source: .snapshot)
+        guard codexSessionSync.deferredNotices.contains(where: { $0.id == id && $0.value.connectionID == connection }),
+              appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { return }
+        for notice in codexSessionSync.deferredNotices where notice.id == id && notice.value.connectionID == connection {
+            let prior = session.codexReceipt
+            session.codexReceipt = notice.value
+            reconcileReceipt(&session, after: prior, source: .notification)
+        }
+        codexSessionSync.deferredNotices.removeAll { $0.id == id && $0.value.connectionID == connection }
     }
 
-    private func reconcileReceipt(_ session: inout AgentSession, connection: UUID, source: CodexReceiptSource) {
+    private func reconcileReceipt(_ session: inout AgentSession, after prior: CodexReadReceipt?, source: CodexReceiptSource) {
         let id = session.id
-        let previous = sessionsByID[id]
-        if let value = session.codexReceipt, value.connectionID == connection,
+        if let value = session.codexReceipt, value.connectionID == session.codexStateConnection,
            codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].accept(
-               value, after: previous?.codexReceipt, from: source
+               value, after: prior, from: source
            ) {
-            if let prior = previous?.codexReceipt, prior.sameVersion(as: value) {
+            if let prior, prior.sameVersion(as: value) {
                 session.codexReceipt = prior
             } else if value.position != .manual {
                 codexSessionSync.manualUnread[id] = nil
-            } else if selectedSessionID == id, previous?.codexReceipt != nil {
+            } else if selectedSessionID == id, prior != nil {
                 codexSessionSync.manualUnread[id] = currentSelectionLease()
             }
         } else {
             // Incomplete snapshots (including search and reconnect) cannot
             // clear an existing mark. A prior connection's receipt is read-only.
-            session.codexReceipt = previous?.codexReceipt
+            session.codexReceipt = prior
         }
+    }
+
+    // 只保留滚动期间已收到、尚未入库的同连接列表行的推送。页被丢弃时一并清空，
+    // 未知会话的推送既不建行，也不会在以后的列表中生效。
+    private func deferReceiptForQueuedPage(_ value: CodexReadReceipt, id: SessionID) {
+        guard !deferredSessionLibraryCommits.isEmpty,
+              appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(value.connectionID) == true else { return }
+        let host = appStore.activeHostScope
+        let generation = appStore.connectionGeneration
+        func containsRow(_ page: SessionsPage) -> Bool {
+            page.sessions.contains { $0.id == id && $0.codexStateConnection == value.connectionID }
+        }
+        guard deferredSessionLibraryCommits.contains(where: { commit in
+            switch commit {
+            case let .selectedProjectPoll(_, result, scope, gen, _):
+                return scope == host && gen == generation && containsRow(result.page)
+            case let .directoryBatch(entries, scope, gen, _, _, _):
+                return scope == host && gen == generation && entries.contains { containsRow($0.page) }
+            case let .controlledGlobal(pages, _, _, _, scope, gen):
+                return scope == host && gen == generation && pages.contains { containsRow($0) }
+            }
+        }) else { return }
+        if codexSessionSync.deferredNotices.count >= 64 { codexSessionSync.deferredNotices.removeFirst() }
+        codexSessionSync.deferredNotices.append((id, value))
     }
 
     func acceptReceipt(_ value: CodexReadReceipt, for id: SessionID, source: CodexReceiptSource = .snapshot) {
@@ -201,10 +236,13 @@ extension SessionStore {
         var changed = false
         for (id, value) in values {
             guard let index = sessionIndexByID[id], next.indices.contains(index),
-                  next[index].codexStateConnection == value.connectionID else { continue }
+                  next[index].codexStateConnection == value.connectionID else {
+                if source == .notification { deferReceiptForQueuedPage(value, id: id) }
+                continue
+            }
             let old = next[index].codexReceipt
             next[index].codexReceipt = value
-            reconcileReceipt(&next[index], connection: value.connectionID, source: source)
+            reconcileReceipt(&next[index], after: old, source: source)
             if next[index].codexReceipt != old { changed = true }
         }
         if changed { sessions = next }

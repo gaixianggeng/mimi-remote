@@ -1083,6 +1083,7 @@ extension SessionStore {
         }
         let pending = deferredSessionLibraryCommits
         deferredSessionLibraryCommits.removeAll()
+        defer { codexSessionSync.deferredNotices.removeAll() }
         for commit in pending {
             switch commit {
             case let .selectedProjectPoll(workspace, result, scope, generation, token):
