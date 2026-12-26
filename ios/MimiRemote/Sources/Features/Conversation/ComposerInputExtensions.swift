@@ -220,18 +220,10 @@ extension ComposerView {
 import UIKit
 
 enum ComposerTextLayoutPolicy {
-    static func minimumHeight(
-        isPhone: Bool,
-        usesCompactMetrics: Bool,
-        fontLineHeight: CGFloat
-    ) -> CGFloat {
-        guard isPhone else {
-            // 平板先为两到三行文字留出空间，长草稿继续跟随 TextKit 增高。
-            return max(usesCompactMetrics ? 56 : 64, ceil(fontLineHeight) + 8)
-        }
-        // 36pt 只承载一行正文；外围卡片 padding 继续提供可点击余量。
-        // 大字号按真实行高增长，避免 Dynamic Type 首行被裁切。
-        return max(36, ceil(fontLineHeight) + 8)
+    static func minimumHeight(isPhone: Bool, fontLineHeight: CGFloat) -> CGFloat {
+        // 平板空输入与收起按钮同高。大字号按真实行高留白，多行草稿跟随 TextKit 增高。
+        let singleLine: CGFloat = isPhone ? 36 : ConversationMetrics.hitTarget
+        return max(singleLine, ceil(fontLineHeight) + 8)
     }
 
     static func maximumHeight(
@@ -242,11 +234,7 @@ enum ComposerTextLayoutPolicy {
         guard isPhone else {
             return usesCompactMetrics ? 220 : 300
         }
-        let minimum = minimumHeight(
-            isPhone: true,
-            usesCompactMetrics: usesCompactMetrics,
-            fontLineHeight: fontLineHeight
-        )
+        let minimum = minimumHeight(isPhone: true, fontLineHeight: fontLineHeight)
         // 标准字号约五行后转为内部滚动；辅助功能字号最多增至 180pt，
         // 避免输入区吞掉整块会话阅读空间。
         return max(minimum, min(180, ceil(fontLineHeight * 5.2)))
@@ -390,7 +378,8 @@ struct CompactComposerLeadingControlsShell: View {
             addControl
             modelControl
             if let deliveryControl {
-                deliveryControl
+                // 短模型与投递菜单共用一行时，把可压缩空间留给模型，避免「排队」只显示半截。
+                deliveryControl.fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -868,10 +857,11 @@ extension ComposerView {
 
     func expandIPadComposer() {
         guard isIPadComposer else { return }
-        expandComposer()
+        let selection = composerTextSubmitBridge.consumeCollapsedSelection(contentRevision: composerState.contentRevision)
+        expandComposer(restoring: selection)
     }
 
-    func expandComposer() {
+    func expandComposer(restoring selection: ComposerLayoutSelection? = nil) {
         if isExternalQuestionFieldEditing {
             isExternalQuestionFieldEditing = false
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -879,7 +869,14 @@ extension ComposerView {
         isComposerCollapsed = false
         // 焦点请求只服务于这一次“点开输入框”；UITextView 消费后会清空 token，
         // 后续因附件或语音状态重建完整输入框时不会再次误弹键盘。
-        composerTextFocusRequestID = UUID()
+        let requestID = UUID()
+        composerTextFocusRequestID = requestID
+        if let selection {
+            composerTextSubmitBridge.pendingLayoutSelection = .init(
+                requestID: requestID, revision: composerTextExternalRevision,
+                selection: selection, store: sessionStore
+            )
+        }
     }
 
     func collapseIPadComposer() {
@@ -888,6 +885,10 @@ extension ComposerView {
     }
 
     func collapseComposer() {
+        // 先记住同一篇已确认的草稿位置。仅在主动点开预览且正文没有变动时交还选区。
+        composerTextSubmitBridge.rememberSelectionBeforeCollapse(
+            lease: sessionStore.currentSelectionLease(), contentRevision: composerState.contentRevision
+        )
         // 先让输入法提交 marked text，再把最终文本同步回草稿；折叠只改变展示，不丢编辑状态。
         composerTextSubmitBridge.resignFirstResponder()
         synchronizeComposerTextBeforeDraftScopeChange()
@@ -1355,7 +1356,6 @@ extension ComposerView {
     var composerMinHeight: CGFloat {
         let minimum = ComposerTextLayoutPolicy.minimumHeight(
             isPhone: usesNarrowComposerLayout,
-            usesCompactMetrics: usesCompactComposerMetrics,
             fontLineHeight: composerUIFont.lineHeight
         )
         return usesIntegratedPhoneComposer ? max(ConversationMetrics.hitTarget, minimum) : minimum

@@ -4,6 +4,7 @@ import { readLines } from "../rpc/lines.ts";
 import { SessionRegistry } from "../session/registry.ts";
 import { Session, type AttachOutcome } from "../session/session.ts";
 import type { AdapterLogger } from "../util/logging.ts";
+import { AttachReplay } from "./attachReplay.ts";
 import type { Logger, Router } from "./router.ts";
 
 export const ATTACH_METHOD = "_alleycat/attach";
@@ -38,6 +39,7 @@ function parseLine(text: string): { ok: true; value: unknown } | { ok: false } {
 
 export interface ConnectionDeps {
   registry: SessionRegistry;
+  prioritizeStartupRPC?: boolean;
   router: Router;
   log: Logger;
   structuredLogger?: Pick<AdapterLogger, "debug">;
@@ -58,6 +60,7 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
   const lines = readLines(input);
   let session: Session | undefined;
   let outcome: AttachOutcome | undefined;
+  let replay: AttachReplay | undefined;
   let pendingFirst: unknown;
   let hasPendingFirst = false;
 
@@ -80,6 +83,11 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
           floorSeq: outcome.floorSeq,
         },
       });
+      if (deps.prioritizeStartupRPC && AttachReplay.needed(outcome.backlog)) {
+        const { generation } = outcome;
+        replay = new AttachReplay(output, () => resolved.session.detach(generation));
+        session.deferNotifications(replay);
+      }
       session.flushBacklog(outcome.backlog, outcome.generation);
       session.sendReplay(outcome.generation);
       deps.structuredLogger?.debug("connection.attach", {
@@ -89,6 +97,8 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
         currentSeq: outcome.currentSeq,
         backlog: outcome.backlog.length,
       });
+      // 当前连接可能数小时不关闭，不保留已经入队的回放快照。
+      outcome.backlog.length = 0;
     } else {
       const claimsAttach = parsed.ok && (parsed.value as { method?: unknown })?.method === ATTACH_METHOD;
       if (claimsAttach) deps.log("ignoring malformed attach preamble; serving an isolated session");
@@ -117,9 +127,14 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
     switch (classified.kind) {
       case "request": {
         const finishRequest = active.beginClientRequest();
+        // 只调度应答，绝不延迟分派写操作；连接换代后不能再执行排队的旧请求。
+        const priority = replay?.prioritizeReply(classified.frame.method) ?? false;
         const task = deps.router
           .dispatch(classified.frame, { session: active, generation })
-          .then((response) => active.respond(response, generation));
+          .then((response) => {
+            active.respond(response, generation, priority);
+            if (priority) replay?.afterPriorityReply(classified.frame.method);
+          });
         inflight.add(task);
         const settled = () => {
           inflight.delete(task);
@@ -154,6 +169,8 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
       handle(parsed.value);
     }
     await Promise.allSettled([...inflight]);
+    // 双工 socket 的 EOF 表示客户端已经离开，直接退休。独立的 stdio 管道仍须排空输出。
+    if (replay && !Object.is(input, output)) await replay.finish();
   } finally {
     deps.structuredLogger?.debug("connection.end", { session: active.key, inflight: inflight.size });
     active.detach(generation);
