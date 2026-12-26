@@ -49,6 +49,8 @@ var appServerAgyAllowedMethods = map[string]struct{}{
 }
 
 type agyAdapterProbe struct {
+	// 失效检查的观察代次，与常驻适配器的账户代次独立；同路径恢复也要推进。
+	lookupRevision    uint64
 	cliPath           string
 	cliAbsent         bool
 	cliFile           os.FileInfo
@@ -100,6 +102,7 @@ const (
 var agyAuthProbeTimeout = 15 * time.Second
 var agyBackgroundRefreshOverhead = 10 * time.Second
 
+const agyMissingCLIMessage = "未检测到 Antigravity CLI (agy)。请先在电脑安装 agy 并完成登录。"
 const agyAuthProbeTimeoutMessage = "Antigravity CLI 登录状态探测超时，正在重试确认"
 
 func (p agyAdapterProbe) supportsMethod(method string) bool {
@@ -164,6 +167,10 @@ func (r *Router) checkAgyAuthStatusCached(ctx context.Context, probe *agyAdapter
 		current := r.agyAuth
 		r.agyMu.Unlock()
 		return current.state, current.message, current.suspended
+	}
+	if probe.cliFile != nil && r.agyProbe.cliPath == probe.cliPath {
+		// 新复查已经找到同一可执行文件，早于这次确认的缺失不能打断后续 models。
+		r.agyProbe.lookupRevision++
 	}
 	if r.agyAuth.account != probe.account {
 		r.resetAgyAuthLocked(probe.account)
@@ -598,7 +605,14 @@ func (r *Router) inspectAgyAdapter(ctx context.Context, discovery setup.RuntimeD
 		}
 		return probe
 	}
-	probe.cliFile, _ = os.Stat(candidate.Path)
+	probe.cliFile, err = os.Stat(candidate.Path)
+	if isAgyExecutableMissingError(err) {
+		// --version 执行期间入口也可能被移除。不要复用先前登录态或清空新一轮缺失检查。
+		probe.Status = "agy_missing"
+		probe.cliAbsent = true
+		probe.Error = agyMissingCLIMessage
+		return probe
+	}
 	probe.account = agyAccountKey{path: candidate.Path, config: configKey}
 	return r.probeAgyAccount(ctx, probe, env, mode, startMissingEpoch)
 }
@@ -625,6 +639,15 @@ func (r *Router) probeAgyAccount(ctx context.Context, probe agyAdapterProbe, env
 	return probe
 }
 
+func (r *Router) publishAgyProbeLocked(probe agyAdapterProbe) agyAdapterProbe {
+	probe.lookupRevision = r.agyProbe.lookupRevision + 1
+	r.agyProbe = r.applyAgySuspensionLocked(probe)
+	if probe.Status == "agy_missing" && probe.cliAbsent {
+		r.clearAgyMissingAccountLocked(probe)
+	}
+	return r.agyProbe
+}
+
 func (r *Router) setAgyAdapterProbe(probe agyAdapterProbe) agyAdapterProbe {
 	return r.setAgyAdapterProbeIfEpoch(probe, 0, false)
 }
@@ -642,8 +665,7 @@ func (r *Router) setAgyAdapterProbeIfEpoch(probe agyAdapterProbe, expectedMissin
 		return current
 	}
 	probe.CheckedAt = time.Now().UTC()
-	probe = r.applyAgySuspensionLocked(probe)
-	r.agyProbe = probe
+	probe = r.publishAgyProbeLocked(probe)
 	r.agyMu.Unlock()
 	if debuglog.Enabled() {
 		methods := -1
@@ -690,16 +712,29 @@ func isAgyExecutableMissingError(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
-func (r *Router) invalidateAgyMissingProbe() agyAdapterProbe {
+func (r *Router) invalidateAgyMissingProbe(lookupRevision uint64) agyAdapterProbe {
 	r.agyMu.Lock()
-	r.agyMissingEpoch++
+	defer r.agyMu.Unlock()
+	// 文件检查在锁外执行。只撤销发起检查时的那份快照，避免晚到的旧路径
+	// 缺失覆盖手动恢复、切换 CLI 或后台超时后发布的新状态。
+	if r.agyProbe.lookupRevision != lookupRevision {
+		return r.applyAgySuspensionLocked(r.agyProbe)
+	}
 	probe := r.agyProbe
 	probe.Status = "agy_missing"
 	probe.cliAbsent = true
 	probe.Healthy = false
-	probe.Error = "未检测到 Antigravity CLI (agy)。请先在电脑安装 agy 并完成登录。"
+	probe.Error = agyMissingCLIMessage
 	probe.CheckedAt = time.Now().UTC()
-	r.agyProbe = probe
+	return r.publishAgyProbeLocked(probe)
+}
+
+func (r *Router) clearAgyMissingAccountLocked(probe agyAdapterProbe) {
+	if probe.account != (agyAccountKey{}) && r.agyAuth.account != probe.account {
+		// 另一条 CLI 路径已进入认证。旧入口失效应立即可见，但不能撤销新账户的在途结果。
+		return
+	}
+	r.agyMissingEpoch++
 	if !r.agyAuth.suspended {
 		// 保留同一账户及其代次，避免 CLI 短暂移走再放回后丢弃常驻适配器的首次停用信号。
 		r.agyAuth.state = agybridge.AgyAuthUnknown
@@ -708,8 +743,6 @@ func (r *Router) invalidateAgyMissingProbe() agyAdapterProbe {
 	}
 	r.agyRuntimeQuota = nil
 	r.agyRuntimeQuotaCheckedAt = time.Time{}
-	r.agyMu.Unlock()
-	return probe
 }
 
 // currentAgyAdapterProbe 统一返回 config、runtime/status 与新 WS 握手共享的就绪状态（B13）。
@@ -863,7 +896,7 @@ func (r *Router) publishAgyBackgroundTimeout(target agyAdapterProbe, expectedMis
 	timedOut.Healthy = false
 	timedOut.Error = agyAuthProbeTimeoutMessage
 	timedOut.CheckedAt = now
-	r.agyProbe = r.applyAgySuspensionLocked(timedOut)
+	r.publishAgyProbeLocked(timedOut)
 }
 
 func (r *Router) tryFastCachedAgyAdapterProbe(
@@ -912,7 +945,7 @@ func (r *Router) tryFastCachedAgyAdapterProbe(
 			return r.agyAdapterProbeSnapshot(), true
 		}
 		if isAgyExecutableMissingError(err) {
-			return r.invalidateAgyMissingProbe(), true
+			return r.invalidateAgyMissingProbe(probe.lookupRevision), true
 		}
 		return r.agyAdapterProbeSnapshot(), true
 	}
@@ -941,6 +974,8 @@ func (r *Router) currentAgyAdapterProbeFor(ctx context.Context, discovery setup.
 		// 避免后台慢查询消耗手动诊断预算导致漏报登出或超时。
 		r.agyMu.Lock()
 		r.agyManualWaiting++
+		// 旧文件查询不得抢占本次复查；复查期间新发起的查询仍可立即报告真实移除。
+		r.agyProbe.lookupRevision++
 		runCancel := r.agyBgRunCancel
 		r.agyMu.Unlock()
 		if runCancel != nil {
@@ -1008,7 +1043,7 @@ func (r *Router) currentAgyAdapterProbeFor(ctx context.Context, discovery setup.
 		}
 		if isAgyExecutableMissingError(err) {
 			if probe.Status != "agy_missing" {
-				return r.invalidateAgyMissingProbe()
+				return r.invalidateAgyMissingProbe(probe.lookupRevision)
 			}
 			return probe
 		}

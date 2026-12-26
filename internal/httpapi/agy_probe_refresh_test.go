@@ -1365,3 +1365,197 @@ exit 1
 		t.Fatalf("concurrent cold callers beyond TTL must share a single claude probe, got %d (%q)", count, string(callsRaw))
 	}
 }
+
+// 缓存命中后的文件检查不占用 agyInspectMu。慢文件系统可能在手动复查发布后
+// 才把原 CLI 的缺失送回来，即便同一路径恢复、账户代次未变也不能覆盖新结果。
+func TestAgyLateMissingLookupPreservesNewProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	t.Setenv(agybridge.AgyBinaryEnvKey, "")
+	for _, tc := range []struct {
+		name   string
+		move   bool
+		during string
+	}{
+		{name: "rediscovered_cli", move: true},
+		{name: "restored_same_path"},
+		{name: "restored_during_version", during: "--version"},
+		{name: "restored_during_auth", during: "models"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirA, dirB := t.TempDir(), t.TempDir()
+			a, b := filepath.Join(dirA, "agy"), filepath.Join(dirB, "agy")
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.5.14; else echo fake-model; fi\n"
+			if err := os.WriteFile(a, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			r := &Router{cfg: config.Config{Agy: config.AgyConfig{
+				Enabled:    true,
+				AdapterBin: writeFakeAgyAdapterScript(t, t.TempDir()),
+				Env:        map[string]string{"PATH": dirA + string(os.PathListSeparator) + dirB},
+			}}}
+			discovery := setup.NewRuntimeDiscovery()
+			discovery.Home = ""
+			discovery.LookPath = func(path string, _ []string) (string, error) {
+				if path != a && path != b {
+					return "", os.ErrNotExist
+				}
+				_, err := os.Stat(path)
+				return path, err
+			}
+			warm := r.currentAgyAdapterProbeWithDiscovery(discovery)
+			if !warm.Healthy || warm.cliPath != a {
+				t.Fatalf("initial probe did not select first CLI: %s", warm.Status)
+			}
+			if err := os.Rename(a, a+".gone"); err != nil {
+				t.Fatal(err)
+			}
+
+			observed, release := make(chan struct{}), make(chan struct{})
+			late := discovery
+			late.LookPath = func(path string, env []string) (string, error) {
+				resolved, err := discovery.LookPath(path, env)
+				if path == a && os.IsNotExist(err) {
+					close(observed)
+					select {
+					case <-release:
+					case <-t.Context().Done():
+					}
+				}
+				return resolved, err
+			}
+			done := make(chan agyAdapterProbe, 1)
+			go func() { done <- r.currentAgyAdapterProbeWithDiscovery(late) }()
+			select {
+			case <-observed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("cached lookup did not observe missing CLI")
+			}
+
+			restored := a
+			if tc.move {
+				restored = b
+			}
+			if err := os.Rename(a+".gone", restored); err != nil {
+				t.Fatal(err)
+			}
+			if tc.during != "" {
+				// 恢复同一路径并暂缓新复查，令旧缺失结果在它发布前到达。
+				paused := "#!/bin/sh\nif [ \"$1\" = " + tc.during + " ]; then\n" +
+					"  : > \"$0.started\"\n  while [ ! -f \"$0.release\" ]; do /bin/sleep 0.02; done\nfi\n" + script
+				if err := os.WriteFile(a, []byte(paused), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				manual := make(chan agyAdapterProbe, 1)
+				go func() { manual <- r.currentAgyAdapterProbeFor(t.Context(), discovery, agyProbeManual) }()
+				waitForCondition(t, "manual recheck start", 3*time.Second, func() bool {
+					_, err := os.Stat(a + ".started")
+					return err == nil
+				})
+				close(release)
+				old := waitAgyProbeResult(t, done)
+				if err := os.WriteFile(a+".release", nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fresh := waitAgyProbeResult(t, manual)
+				if !old.Healthy || !fresh.Healthy || !r.agyAdapterProbeSnapshot().Healthy {
+					t.Fatalf("late result interrupted recovery: old=%s manual=%s", old.Status, fresh.Status)
+				}
+				return
+			}
+			fresh := r.currentAgyAdapterProbeFor(t.Context(), discovery, agyProbeManual)
+			if !fresh.Healthy || fresh.cliPath != restored || (fresh.generation != warm.generation) != tc.move {
+				t.Fatalf("manual refresh selected unexpected CLI or generation: %s", fresh.Status)
+			}
+			quota := &runtimeRateLimits{}
+			r.agyMu.Lock()
+			r.agyRuntimeQuota, r.agyRuntimeQuotaCheckedAt = quota, fresh.CheckedAt
+			auth, epoch := r.agyAuth, r.agyMissingEpoch
+			r.agyMu.Unlock()
+			close(release)
+			got := waitAgyProbeResult(t, done)
+			cached := r.agyAdapterProbeSnapshot()
+			if got.Status != "ready" || got.cliPath != restored || !cached.Healthy || cached.cliPath != restored {
+				t.Fatalf("late result overwrote manual refresh: returned=%s cached=%s", got.Status, cached.Status)
+			}
+			r.agyMu.Lock()
+			defer r.agyMu.Unlock()
+			if r.agyMissingEpoch != epoch || r.agyAuth != auth || r.agyRuntimeQuota != quota || r.agyRuntimeQuotaCheckedAt != fresh.CheckedAt {
+				t.Fatal("late result invalidated newer account or quota")
+			}
+		})
+	}
+}
+
+// 新 CLI 已经进入账户探测，但探测结果还未发布。旧路径确实缺失，调用方应立即
+// 看见不可用，同时不能撤销另一路径的在途认证或阻止它提交。
+func TestAgyOldPathRemovalDuringRediscoveryPreservesNewAccount(t *testing.T) {
+	t.Setenv(agybridge.AgyBinaryEnvKey, "")
+	r := &Router{cfg: config.Config{Agy: config.AgyConfig{Enabled: true}}}
+	configKey := agyAccountConfigKey(r.cfg.Agy, agybridge.BuildEnv(r.cfg.Agy.Env))
+	a := agyAccountKey{path: filepath.Join(t.TempDir(), "agy"), config: configKey}
+	b := agyAccountKey{path: filepath.Join(t.TempDir(), "agy"), config: configKey}
+	r.resetAgyAuthLocked(a)
+	r.setAgyAdapterProbe(agyAdapterProbe{
+		account: a, cliPath: a.path, generation: r.agyAuth.generation, Status: "ready", Healthy: true,
+	})
+	epoch := r.agyMissingEpochSnapshot()
+	r.resetAgyAuthLocked(b)
+	r.agyAuth.state = agybridge.AgyAuthSignedIn
+	r.agyAuth.checkedAt = time.Now()
+	newAuth := r.agyAuth
+	missing := r.currentAgyAdapterProbe()
+	if missing.Status != "agy_missing" || missing.Healthy {
+		t.Fatalf("expected immediate invalidation of the old path, got %s", missing.Status)
+	}
+	published := r.setAgyAdapterProbeIfEpoch(agyAdapterProbe{
+		account: b, cliPath: b.path, generation: newAuth.generation, Status: "ready", Healthy: true,
+	}, epoch, true)
+	if !published.Healthy || published.cliPath != b.path || r.agyAuth != newAuth {
+		t.Fatalf("old CLI disappearance invalidated the next account: %s", published.Status)
+	}
+}
+
+func waitAgyProbeResult(t *testing.T, done <-chan agyAdapterProbe) agyAdapterProbe {
+	t.Helper()
+	select {
+	case probe := <-done:
+		return probe
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AGY probe")
+		return agyAdapterProbe{}
+	}
+}
+
+// --version 成功不保证进程退出后入口仍存在。无需等待下一次查询才能撤销旧登录结果。
+func TestAgyManualRefreshDetectsRemovalAtVersionExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, cli)
+	r := &Router{cfg: config.Config{Agy: config.AgyConfig{
+		Enabled: true, AdapterBin: writeFakeAgyAdapterScript(t, dir),
+	}}}
+	writeCLI := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCLI("if [ \"$1\" = --version ]; then echo 1.5.14; else echo fake-model; fi\n")
+	if !r.currentAgyAdapterProbe().Healthy {
+		t.Fatal("warm-up must sign in")
+	}
+	writeCLI("/bin/mv \"$0\" \"$0.gone\" || exit 1\necho 1.5.14\n")
+	manual := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+	if manual.Status != "agy_missing" || manual.Healthy || !r.agyAuth.checkedAt.IsZero() {
+		t.Fatalf("version-only success left stale credentials or status: %s", manual.Status)
+	}
+	writeCLI("if [ \"$1\" = --version ]; then echo 1.5.14; exit 0; fi\necho 'Please sign in' >&2\nexit 1\n")
+	if restored := r.currentAgyAdapterProbe(); restored.Status != "agy_signed_out" {
+		t.Fatalf("restored CLI must be rechecked immediately: %s", restored.Status)
+	}
+}
