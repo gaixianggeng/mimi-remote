@@ -118,8 +118,16 @@ struct ComposerView: View {
         MimiMotion.stateTransition.animation(reduceMotion: reduceMotion)
     }
 
+    // 能力按主机缓存。仅向 Claude 查询，避免把其他运行时的结果当作 Claude 的能力。
+    private var takeoverProbeLease: HostSessionLease? {
+        guard let notice = sessionStore.selectedOwnershipNotice,
+              selectedSessionRuntimeProviderForModelMenu == "claude" else { return nil }
+        return HostSessionLease(hostScope: sessionStore.appStore.activeHostScope, sessionID: notice.sessionID)
+    }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let probe = takeoverProbeLease
 
         // 修饰链按职责分段，每段经 ComposerErasedControls.swift 的盒子构建后只留下 AnyView。
         // 整条链写在 body 里时，每个中间值都包着整块输入区，body 单帧在真机上约 400 KB（#869）。
@@ -173,6 +181,11 @@ struct ComposerView: View {
         }
         .onChange(of: sessionStore.selectedThreadGoal) { previousGoal, goal in
             syncGoalStatusBarExpansion(from: previousGoal, to: goal)
+        }
+        // 收起时状态托盘不在视图树中，首次打开也必须能发现接管入口。
+        .task(id: probe) {
+            guard let probe, probe == takeoverProbeLease else { return }
+            await sessionStore.refreshClaudeTakeoverSupportIfNeeded(sessionID: probe.sessionID)
         }
         .task(id: voiceInput.errorMessage) {
             await autoDismissVoiceErrorIfNeeded(voiceInput.errorMessage)
@@ -1195,10 +1208,11 @@ struct ComposerView: View {
 
     /// iPhone 与 iPad 的输入卡共用这一层表面。玻璃是否落地由 `ComposerCardResolvedSurface`
     /// 决定。宽档玻璃卡放进 `GlassEffectContainer`，正文直接滑到卡片后面，不再隔一层底板。
-    func composerCardSurfaceModifier(
-        shape: RoundedRectangle,
-        tokens: ThemeTokens
-    ) -> ComposerCardSurfaceModifier<RoundedRectangle> {
+    func composerCardSurfaceModifier<CardShape: InsettableShape>(
+        shape: CardShape,
+        tokens: ThemeTokens,
+        ignoresVoiceAccentBorder: Bool = false
+    ) -> ComposerCardSurfaceModifier<CardShape> {
         ComposerCardSurfaceModifier(
             shape: shape,
             tokens: tokens,
@@ -1206,7 +1220,7 @@ struct ComposerView: View {
             reduceTransparency: reduceTransparency,
             increasedContrast: colorSchemeContrast == .increased,
             usesFloatingGlass: composerUsesFloatingGlassSurface,
-            voiceAccentBorderColor: composerActiveVoiceBorderColor(tokens),
+            voiceAccentBorderColor: ignoresVoiceAccentBorder ? nil : composerActiveVoiceBorderColor(tokens),
             solidBorderColor: composerCardBorderColor(tokens),
             borderWidth: composerCardBorderWidth,
             presentsInGlassContainer: composerChromeUnderlay.groupsLiquidGlass

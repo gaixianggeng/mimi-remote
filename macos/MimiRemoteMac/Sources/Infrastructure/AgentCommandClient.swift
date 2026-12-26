@@ -532,10 +532,15 @@ extension AgentCommandClient {
             },
             terminalHandoffCommand: { runtime, threadID, cwd in
                 let binary = try requireEmbeddedBinary()
-                return try decode(TerminalHandoffCommand.self, from: try await execute(
+                let result = try await execute(
                     binary: binary,
-                    arguments: handoffCommandArguments(runtime: runtime, threadID: threadID, cwd: cwd)
-                ))
+                    arguments: handoffCommandArguments(runtime: runtime, threadID: threadID, cwd: cwd),
+                    allowFailure: runtime == .agy
+                )
+                if result.status != 0 {
+                    throw AgentClientError.commandFailed(Self.agyHandoffFailure(result))
+                }
+                return try decode(TerminalHandoffCommand.self, from: result)
             },
             releaseCodexSession: {
                 let binary = try requireEmbeddedBinary()
@@ -937,6 +942,24 @@ extension AgentCommandClient {
         default:
             return fallback
         }
+    }
+
+    // agentd 的诊断可能包含路径和底层进程输出，只展示已知错误对应的固定文案。
+    static func agyHandoffFailure(_ result: CommandResult) -> String {
+        let message = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.hasPrefix("错误：Antigravity CLI "), message.contains("过旧") {
+            return "请将 Antigravity CLI 升级到 1.5.16 或更高版本，再在终端继续会话。"
+        }
+        if message.hasPrefix("错误：找不到可用的 Antigravity CLI") {
+            return "找不到可用的 Antigravity CLI。请检查 agy 的安装位置。"
+        }
+        if message.hasPrefix("错误：会话的工作目录不存在") {
+            return "这条会话的工作目录不存在，无法在终端继续。"
+        }
+        if message.hasPrefix("错误：Antigravity 的 HOME 必须") {
+            return "请将 Antigravity 的 HOME 设为绝对路径或以 ~/ 开头的路径。"
+        }
+        return "无法在终端继续这条 Antigravity 会话。请刷新会话列表或查看诊断。"
     }
 
     static func handoffCommandArguments(runtime: SessionRuntime, threadID: String, cwd: String) -> [String] {
