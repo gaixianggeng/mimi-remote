@@ -100,9 +100,35 @@ func (p appServerBridgeProbe) bridgeName() string {
 }
 
 func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
+	return r.refreshClaudeBridgeProbeContext(context.Background(), true)
+}
+
+func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context, force bool) appServerBridgeProbe {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var startGen uint64
+	if !force {
+		r.claudeMu.Lock()
+		startGen = r.claudeProbeGen
+		r.claudeMu.Unlock()
+	}
+	r.claudeInspectMu.Lock()
+	defer r.claudeInspectMu.Unlock()
+	if ctx.Err() != nil {
+		return r.claudeBridgeProbe()
+	}
+	if !force {
+		r.claudeMu.Lock()
+		current := r.claudeProbe
+		currentGen := r.claudeProbeGen
+		r.claudeMu.Unlock()
+		if currentGen != startGen || (!current.CheckedAt.IsZero() && time.Since(current.CheckedAt) < claudeBridgeProbeCacheTTL) {
+			return current
+		}
+	}
 	probe := appServerBridgeProbe{
-		Status:    "disabled",
-		CheckedAt: time.Now().UTC(),
+		Status: "disabled",
 	}
 	if !r.cfg.Claude.Enabled {
 		r.setClaudeBridgeProbe(probe)
@@ -127,7 +153,10 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 	probe.Path = path
 	// 版本门禁是协议安全边界，不能因为 cheap probe 跳过；--version 对兼容 bridge 是无副作用快速调用。
 	var isAdapter bool
-	probe.Version, isAdapter = probeClaudeBridgeVersion(path, r.cfg.Claude.Args, r.cfg.Claude.Env)
+	probe.Version, isAdapter = probeClaudeBridgeVersionContext(ctx, path, r.cfg.Claude.Args, r.cfg.Claude.Env)
+	if ctx.Err() != nil {
+		return r.claudeBridgeProbe()
+	}
 	if probe.Version == "" {
 		probe.Status = "missing_version"
 		probe.Error = claudebridge.UpgradeMessage("")
@@ -142,7 +171,10 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 	}
 	minimum := ""
 	if isAdapter {
-		capabilities, err := probeClaudeAdapterCapabilities(path, r.cfg.Claude.Args, r.cfg.Claude.Env)
+		capabilities, err := probeClaudeAdapterCapabilitiesContext(ctx, path, r.cfg.Claude.Args, r.cfg.Claude.Env)
+		if ctx.Err() != nil {
+			return r.claudeBridgeProbe()
+		}
 		if err != nil {
 			probe.Status = "missing_capabilities"
 			probe.Error = "无法读取 Claude 适配器的能力声明：" + err.Error()
@@ -152,7 +184,10 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 		probe.Adapter = &capabilities
 		minimum = capabilities.ClaudeCode.MinimumVersion
 	}
-	cli, err := r.claudeCode.resolve(setup.ClaudeRuntime(r.cfg.Claude, minimum, buildClaudeBridgeEnv(r.cfg.Claude.Env)))
+	cli, err := r.claudeCode.resolveContext(ctx, setup.ClaudeRuntime(r.cfg.Claude, minimum, buildClaudeBridgeEnv(r.cfg.Claude.Env)))
+	if ctx.Err() != nil {
+		return r.claudeBridgeProbe()
+	}
 	if err != nil {
 		probe.Status, probe.Error = "claude_missing", "请检查 Claude Code 安装或配置的路径"
 		if errors.Is(err, setup.ErrRuntimeIncompatible) {
@@ -170,8 +205,10 @@ func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
 }
 
 func (r *Router) setClaudeBridgeProbe(probe appServerBridgeProbe) {
+	probe.CheckedAt = time.Now().UTC()
 	r.claudeMu.Lock()
 	r.claudeProbe = probe
+	r.claudeProbeGen++
 	r.claudeMu.Unlock()
 	if debuglog.Enabled() {
 		methods := -1
@@ -195,6 +232,67 @@ func (r *Router) claudeBridgeProbe() appServerBridgeProbe {
 	return r.claudeProbe
 }
 
+func (r *Router) cancelClaudeBridgeBackgroundRefreshForShutdown() {
+	r.claudeMu.Lock()
+	r.claudeBgClosed = true
+	cancel := r.claudeBgCancel
+	r.claudeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *Router) waitClaudeBridgeBackgroundRefresh() {
+	r.claudeBgWG.Wait()
+}
+
+func (r *Router) refreshClaudeBridgeProbeForConfig() {
+	if !r.cfg.Claude.Enabled {
+		return
+	}
+	r.claudeMu.Lock()
+	probe := r.claudeProbe
+	r.claudeMu.Unlock()
+	if probe.CheckedAt.IsZero() || !probe.Healthy {
+		if probe.CheckedAt.IsZero() || time.Since(probe.CheckedAt) >= claudeBridgeProbeCacheTTL {
+			r.refreshClaudeBridgeProbeContext(context.Background(), false)
+		}
+		return
+	}
+	if time.Since(probe.CheckedAt) >= claudeBridgeProbeCacheTTL {
+		r.triggerClaudeBackgroundRefresh()
+	}
+}
+
+func (r *Router) triggerClaudeBackgroundRefresh() bool {
+	r.claudeMu.Lock()
+	if r.claudeBgClosed || !r.cfg.Claude.Enabled || r.claudeBgRefreshRunning {
+		r.claudeMu.Unlock()
+		return false
+	}
+	if r.claudeBgCtx == nil {
+		r.claudeBgCtx, r.claudeBgCancel = context.WithCancel(context.Background())
+	}
+	parentCtx := r.claudeBgCtx
+	r.claudeBgRefreshRunning = true
+	r.claudeBgWG.Add(1)
+	r.claudeMu.Unlock()
+
+	go func() {
+		defer r.claudeBgWG.Done()
+		defer func() {
+			r.claudeMu.Lock()
+			r.claudeBgRefreshRunning = false
+			r.claudeMu.Unlock()
+		}()
+		if parentCtx.Err() != nil || !r.cfg.Claude.Enabled {
+			return
+		}
+		r.refreshClaudeBridgeProbeContext(parentCtx, false)
+	}()
+	return true
+}
+
 func (r *Router) refreshClaudeBridgeProbeIfStale() {
 	if !r.cfg.Claude.Enabled {
 		return
@@ -203,7 +301,7 @@ func (r *Router) refreshClaudeBridgeProbeIfStale() {
 	checkedAt := r.claudeProbe.CheckedAt
 	r.claudeMu.Unlock()
 	if checkedAt.IsZero() || time.Since(checkedAt) >= claudeBridgeProbeCacheTTL {
-		r.refreshClaudeBridgeProbe(false)
+		r.refreshClaudeBridgeProbeContext(context.Background(), false)
 	}
 }
 
@@ -230,7 +328,14 @@ func resolveClaudeBridgePath(command string, legacy bool) (string, bool) {
 
 // probeClaudeBridgeVersion 返回版本号，以及输出是否来自 SDK 适配器。
 func probeClaudeBridgeVersion(path string, args []string, env map[string]string) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	return probeClaudeBridgeVersionContext(context.Background(), path, args, env)
+}
+
+func probeClaudeBridgeVersionContext(parent context.Context, path string, args []string, env map[string]string) (string, bool) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	output, err := cliinspect.Stdout(ctx, path, buildClaudeBridgeEnv(env), append(append([]string{}, args...), "--version")...)
 	if err != nil {
@@ -245,7 +350,14 @@ func probeClaudeBridgeVersion(path string, args []string, env map[string]string)
 }
 
 func probeClaudeAdapterCapabilities(path string, args []string, env map[string]string) (claudebridge.AdapterCapabilities, error) {
-	return claudebridge.ReadAdapterCapabilities(context.Background(), path, args, buildClaudeBridgeEnv(env))
+	return probeClaudeAdapterCapabilitiesContext(context.Background(), path, args, env)
+}
+
+func probeClaudeAdapterCapabilitiesContext(ctx context.Context, path string, args []string, env map[string]string) (claudebridge.AdapterCapabilities, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return claudebridge.ReadAdapterCapabilities(ctx, path, args, buildClaudeBridgeEnv(env))
 }
 
 func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Request) {
