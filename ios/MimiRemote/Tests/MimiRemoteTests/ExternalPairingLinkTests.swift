@@ -475,6 +475,43 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertTrue(store.notificationNavigation.isCurrent(later))
     }
 
+    func testExternalPairingCannotDisplaceLaterOpenedNotification() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (_, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let saved = try await saveProfile("a", in: app)
+        let project = makeProject(id: "notice-project")
+        let target = makeSession(id: "notice", projectID: project.id, title: "通知目标", status: "history", source: "codex")
+        let current = MockSessionStoreClient(projects: [project], sessions: [target])
+        let candidate = MockSessionStoreClient(projects: [], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { app.activeConnectionProfileID == saved.id ? current : candidate },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        store.projects = [project]
+        store.sessions = [target]
+
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        let route = SessionNotificationRoute.current(
+            profileID: app.notificationRoutingProfileID, projectID: project.id, sessionID: target.id
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        XCTAssertEqual(store.connectedSessionID, target.id)
+
+        gate.pass()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        XCTAssertEqual(store.connectedSessionID, target.id)
+    }
+
     func testExternalLinkGatewayRejectionDoesNotReplaceSavedConnection() async throws {
         let (store, app, keychain) = makeIdentityStores(
             gateway: { CredentialRejectingCodexAppServerTransport(status: 401) }
@@ -554,6 +591,102 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfileID, saved.id)
         XCTAssertEqual(app.connectionProfiles.map(\.displayName), ["Edited"])
         XCTAssertNil(app.lastError)
+    }
+
+    func testExternalPairingPreservesBackgroundPlatformUpdate() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        var saved = try await saveProfile("a", in: app)
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        // 主机探活补齐平台不改变档案 revision，也不代表用户改选或编辑了电脑。
+        XCTAssertNotEqual(saved.hostPlatform, .windows)
+        app.rememberHostPlatform(.windows, profileID: saved.id, expectedRevision: saved.revision)
+        saved.hostPlatform = .windows
+        XCTAssertEqual(app.activeConnectionProfile, saved)
+        gate.pass()
+        await opening.value
+
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfile?.installationID, "fixture-installation")
+        XCTAssertNotEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.connectionProfiles.count, 2)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == saved.id }, saved)
+    }
+
+    func testUnsuccessfulExternalPairingKeepsNewLiveConnection() async throws {
+        let failure = URLError(.cannotConnectToHost)
+        let outcomes: [(error: Error, message: String?)] = [
+            (failure, failure.localizedDescription), (CancellationError(), nil)
+        ]
+        for outcome in outcomes {
+            let gate = RouteProbeGate()
+            defer { gate.fail(CancellationError()) }
+            let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+            let saved = try await saveProfile("a", in: app)
+            app.connectionStatus = .testing
+            let opening = Task { await store.openPairingLink(Self.tokenLink) }
+            try await waitUntil { gate.isWaiting }
+
+            app.markLiveConnectionEstablished()
+            let liveStatus = app.connectionStatus
+            let revision = app.connectionStatusRevision
+            XCTAssertTrue(liveStatus.isConnected)
+            gate.fail(outcome.error)
+            await opening.value
+
+            XCTAssertEqual(app.activeConnectionProfile, saved)
+            XCTAssertEqual(app.connectionProfiles, [saved])
+            XCTAssertEqual(app.connectionStatus, liveStatus)
+            XCTAssertEqual(app.connectionStatusRevision, revision)
+            XCTAssertEqual(app.lastError, outcome.message)
+            XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        }
+    }
+
+    func testFailedExternalPairingKeepsCurrentProbeAndCredentialTermination() async throws {
+        let failure = URLError(.cannotConnectToHost)
+        for terminated in [false, true] {
+            let gate = RouteProbeGate()
+            defer { gate.fail(CancellationError()) }
+            let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+            _ = try await saveProfile("a", in: app)
+            app.connectionStatus = .testing
+            let opening = Task { await store.openPairingLink(Self.tokenLink) }
+            try await waitUntil { gate.isWaiting }
+            if terminated { app.markCredentialsInvalid() }
+            let status = app.connectionStatus
+            let revision = app.connectionStatusRevision
+            let expectedMessage = terminated ? app.lastError : failure.localizedDescription
+            gate.fail(failure)
+            await opening.value
+
+            XCTAssertEqual(app.connectionStatus, status)
+            XCTAssertEqual(app.connectionStatusRevision, revision)
+            XCTAssertEqual(app.requiresRePairing, terminated)
+            XCTAssertEqual(app.lastError, expectedMessage)
+        }
+    }
+
+    func testExternalPairingRetainsRefreshedTargetPlatformWhenVersionOmitsIt() async throws {
+        let (_, app, _) = makeIdentityStores()
+        let target = try await saveProfile("b", in: app)
+        _ = try await saveProfile("a", in: app)
+        let prepared = try await app.preparePairingURL(
+            Self.tokenLink, selection: .externalPairing(expectedInstallationID: nil)
+        )
+        XCTAssertEqual(prepared.hostPlatform, .unknown)
+
+        // 提交门在写入返回后执行，在这里确定性地插入探活结果。
+        try await app.commitConnectionSettings(prepared) {
+            app.rememberHostPlatform(.linux, profileID: target.id, expectedRevision: target.revision)
+            return true
+        }
+
+        XCTAssertEqual(app.activeConnectionProfileID, target.id)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
     }
 
     func testExplicitRepairAndAddStillRejectWrongOrDuplicateInstallation() async throws {
@@ -1145,9 +1278,10 @@ final class ExternalPairingLinkTests: XCTestCase {
     private func makeIdentityStores(
         defaults: UserDefaults? = nil,
         fault: PairingIdentityURLProtocol.Fault? = nil,
+        routeProbe: ConnectionRouteProbe? = nil,
         gateway: @escaping () -> CodexAppServerTransport = makeAutoInitializingGatewayTransport
     ) -> (SessionStore, AppStore, TestKeychainOperations) {
-        // 跑正式的 version、config、身份校验及预热路径，仅替换 HTTP 和网关传输。
+        // 默认走正式身份校验及预热路径。需要控制时序时注入探测，HTTP 和网关始终隔离。
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [PairingIdentityURLProtocol.self]
         if let fault { config.httpAdditionalHeaders = ["X-Fixture-Fault": fault.rawValue] }
@@ -1155,7 +1289,7 @@ final class ExternalPairingLinkTests: XCTestCase {
         addTeardownBlock { session.invalidateAndCancel() }
         let keychain = TestKeychainOperations()
         let (store, app) = makeStores(
-            routeProbe: nil, agentAPISession: session, keychain: keychain, gateway: gateway, defaults: defaults
+            routeProbe: routeProbe, agentAPISession: session, keychain: keychain, gateway: gateway, defaults: defaults
         )
         return (store, app, keychain)
     }

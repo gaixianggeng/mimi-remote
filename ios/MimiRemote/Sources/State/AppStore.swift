@@ -711,7 +711,7 @@ final class AppStore: ObservableObject {
         } else {
             candidateRuntime = nil
         }
-        let targetProfile: ConnectionProfile
+        var targetProfile: ConnectionProfile
         switch prepared.profileTarget {
         case .currentOrNew(let displayName):
             if let activeConnectionProfileID,
@@ -836,20 +836,15 @@ final class AppStore: ObservableObject {
         // 临时开发档案从未持久化凭据；切到其它档案时必须在同一次提交中淘汰，
         // 否则稍后切回会把“只有内存 Token”的档案误写成可恢复的持久档案。
         let previousEphemeralProfileID = ephemeralLocalProfileID
-        var nextProfiles = connectionProfiles.filter {
-            $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+        let profilesBeforeWrite = connectionProfiles
+        func profilesForCommit() throws -> ([ConnectionProfile], Data) {
+            var profiles = connectionProfiles.filter {
+                $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+            }
+            profiles.append(targetProfile)
+            return (profiles, try JSONEncoder().encode(profiles))
         }
-        nextProfiles.append(targetProfile)
-        let encodedProfiles = try JSONEncoder().encode(nextProfiles)
-        let didChange = normalizedEndpoint != endpoint ||
-            prepared.token != token ||
-            targetProfile.id != activeConnectionProfileID ||
-            targetProfile.installationID != activeConnectionProfile?.installationID ||
-            targetProfile.tailscaleDNSName != activeConnectionProfile?.tailscaleDNSName ||
-            targetProfile.tailscaleDeviceName != activeConnectionProfile?.tailscaleDeviceName ||
-            targetProfile.displayName != activeConnectionProfile?.displayName ||
-            targetProfile.hostPlatform != activeConnectionProfile?.hostPlatform ||
-            targetProfile.connectionRoute != activeConnectionProfile?.connectionRoute
+        var (nextProfiles, encodedProfiles) = try profilesForCommit()
 
         // Token 优先按档案经 Vault actor 写入 Keychain；MainActor 不执行安全框架 I/O。
         // 未签入 provisioning profile 的开发包只在受限私网 + -34018 时使用进程内凭据。
@@ -887,15 +882,37 @@ final class AppStore: ObservableObject {
                 usesEphemeralLocalCredential = true
             }
         }
-        guard credentialLifecycle == credentialLifecycleGeneration, !Task.isCancelled, isStillCurrent() else {
+        do {
+            guard credentialLifecycle == credentialLifecycleGeneration, !Task.isCancelled, isStillCurrent() else {
+                throw CancellationError()
+            }
+            // Vault 写入期间探活仍能补齐平台。用最新档案重建内存和持久化快照，目标机优先用本次验证值。
+            if connectionProfiles != profilesBeforeWrite {
+                guard matchesProfilesIgnoringHostPlatform(profilesBeforeWrite) else { throw CancellationError() }
+                if prepared.hostPlatform == .unknown,
+                   let latest = connectionProfiles.first(where: { $0.id == targetProfile.id }) {
+                    targetProfile.hostPlatform = latest.hostPlatform
+                }
+                (nextProfiles, encodedProfiles) = try profilesForCommit()
+            }
+        } catch {
             // App 在 Keychain await 期间进入后台或切换被取消时，候选提交必须回滚，A 的元数据和 Runtime 不变。
             if usesEphemeralLocalCredential {
                 await credentialVault.rollbackMemory(credentialReceipt, profileID: targetProfile.id)
             } else {
                 try? await credentialVault.rollback(credentialReceipt, profileID: targetProfile.id)
             }
-            throw CancellationError()
+            throw error
         }
+        let didChange = normalizedEndpoint != endpoint ||
+            prepared.token != token ||
+            targetProfile.id != activeConnectionProfileID ||
+            targetProfile.installationID != activeConnectionProfile?.installationID ||
+            targetProfile.tailscaleDNSName != activeConnectionProfile?.tailscaleDNSName ||
+            targetProfile.tailscaleDeviceName != activeConnectionProfile?.tailscaleDeviceName ||
+            targetProfile.displayName != activeConnectionProfile?.displayName ||
+            targetProfile.hostPlatform != activeConnectionProfile?.hostPlatform ||
+            targetProfile.connectionRoute != activeConnectionProfile?.connectionRoute
         if usesEphemeralLocalCredential {
             ephemeralLocalProfileID = targetProfile.id
         } else {

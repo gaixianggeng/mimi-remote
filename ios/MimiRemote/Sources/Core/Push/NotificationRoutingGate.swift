@@ -159,9 +159,12 @@ struct ForegroundResumeTracker: Equatable {
 final class NotificationNavigationOwnership {
     private var current: UUID?
     private var committed = false
+    // 用户点击后即使又离开了会话，也不能让更早的外部配对重新取得切机权。
+    private(set) var acceptedRevision: UInt64 = 0
     var reading: NotificationReading?
 
     func accept(_ intent: UUID = UUID()) -> UUID {
+        acceptedRevision &+= 1
         reading = nil
         current = intent
         committed = false

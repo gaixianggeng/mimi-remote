@@ -343,14 +343,82 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertNil(appStore.lastError)
     }
 
-    func testExternalPairingCommitExcludesDeletionAndForgetting() async throws {
-        let fixture = try await makeHostSwitchFixture(testName: "PairingBeforeDelete")
-        defer { fixture.tearDown() }
-        let target = FakeHost.b
+    private func suspendExternalPairingCommit(
+        to target: FakeHost, in fixture: HostSwitchFixture
+    ) async throws -> Task<Void, Never> {
         let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(target.endpoint)&token=replacement"))
         fixture.keychain.blockMutation(.update, profileID: target.profileID)
         let opening = Task { await fixture.store.openPairingLink(url) }
         try await waitUntil { fixture.keychain.isBlocking }
+        return opening
+    }
+
+    func testExternalPairingKeepsPlatformRefreshDuringCommit() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PairingPlatformDuringCommit")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let saved = try XCTUnwrap(app.activeConnectionProfile)
+        let target = try XCTUnwrap(app.connectionProfiles.first { $0.id == FakeHost.b.profileID })
+        let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+
+        app.rememberHostPlatform(.linux, profileID: saved.id, expectedRevision: saved.revision)
+        app.rememberHostPlatform(.windows, profileID: target.id, expectedRevision: target.revision)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfileID, target.id)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .apple, "目标电脑以本次验证的平台为准")
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == saved.id }?.hostPlatform, .linux)
+        let restored = AppStore(
+            defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        XCTAssertEqual(restored.activeConnectionProfileID, target.id)
+        XCTAssertEqual(restored.connectionProfiles.first { $0.id == saved.id }?.hostPlatform, .linux)
+    }
+
+    func testExternalPairingRollsBackSupersededCommit() async throws {
+        enum Change: CaseIterable { case rename, installation, notification }
+        for change in Change.allCases {
+            let fixture = try await makeHostSwitchFixture(testName: "PairingSupersededDuringCommit")
+            defer { fixture.tearDown() }
+            let app = fixture.appStore
+            let saved = try XCTUnwrap(app.activeConnectionProfile)
+            let target = FakeHost.b
+            let memory = TokenStore(keychain: fixture.keychain)
+            let original = try memory.load(profileID: target.profileID)
+            let opening = try await suspendExternalPairingCommit(to: target, in: fixture)
+
+            switch change {
+            case .rename:
+                XCTAssertTrue(try app.renameConnectionProfile(id: saved.id, displayName: "Edited"))
+            case .installation:
+                // 身份单独变化，即使没有递增 revision 也不能放行。
+                var profiles = app.connectionProfiles
+                let index = try XCTUnwrap(profiles.firstIndex { $0.id == target.profileID })
+                profiles[index].installationID = "replacement-installation"
+                app.replaceConnectionProfiles(profiles)
+            case .notification:
+                _ = fixture.store.notificationNavigation.accept()
+            }
+            let latest = app.connectionProfiles
+            fixture.keychain.release()
+            await opening.value
+
+            XCTAssertEqual(app.activeConnectionProfileID, saved.id, "\(change)")
+            XCTAssertEqual(app.connectionProfiles, latest, "\(change)")
+            XCTAssertNil(app.lastError, "\(change)")
+            XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0, "\(change)")
+            XCTAssertTrue(try memory.load(profileID: target.profileID) == original, "\(change)")
+        }
+    }
+
+    func testExternalPairingCommitExcludesDeletionAndForgetting() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PairingBeforeDelete")
+        defer { fixture.tearDown() }
+        let target = FakeHost.b
+        let opening = try await suspendExternalPairingCommit(to: target, in: fixture)
 
         await XCTAssertThrowsErrorAsync(try await fixture.store.deleteConnectionProfile(id: target.profileID)) {
             XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)

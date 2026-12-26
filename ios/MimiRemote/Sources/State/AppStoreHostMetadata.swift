@@ -6,6 +6,15 @@ import Foundation
 /// 凭据或数据分区判断。身份边界始终是 `installation_id`，任何一次刷新都必须先核对
 /// 档案 revision 与 installation_id 未变化，避免迟到探测覆盖用户刚改过的连接。
 extension AppStore {
+    /// 只放行探活补齐的平台。即使 revision 未变，也不能忽略安装身份、路由或档案集合的变化。
+    func matchesProfilesIgnoringHostPlatform(_ profiles: [ConnectionProfile]) -> Bool {
+        connectionProfiles.elementsEqual(profiles) { current, previous in
+            var expected = previous
+            expected.hostPlatform = current.hostPlatform
+            return current == expected
+        }
+    }
+
     /// 平台只在服务端明确返回时覆盖，异常与旧服务端的空值继续沿用旧档案。
     static func resolvedHostPlatform(
         _ candidate: HostPlatform,
