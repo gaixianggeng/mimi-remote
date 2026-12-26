@@ -1103,6 +1103,49 @@ extension ConversationDataFlowTests {
         XCTAssertLessThanOrEqual(collapsedHeight, 72, "收起态加上 Composer 既有固定间距后仍只能占一行")
     }
 
+    func testRecreatedComposerRejectsDelayedDraftDuringRapidInput() {
+        let editor = CommandSubmitTextView()
+        let bridge = ComposerTextSubmitBridge()
+        let initial = String(repeating: "0123456789 ", count: 88)
+        var state = ComposerState()
+        state.draft = initial
+        func render() -> ComposerTextView {
+            let draft = state.draft
+            let binding = Binding(get: { draft }, set: { text in
+                state.draft = text
+                bridge.latestInputRevision = state.contentRevision
+            })
+            var view = makeComposerTextView(text: binding, focusRequestID: .constant(nil), submitBridge: bridge)
+            view.contentRevision = state.contentRevision
+            return view
+        }
+
+        var draft = initial
+        let coordinator = render().makeCoordinator()
+        render().synchronize(editor, coordinator: coordinator)
+        for (offset, digit) in "82935".enumerated() {
+            // 窗口重建后第一次快速续写，前一轮界面更新还没有交给编辑器。
+            let stale = render()
+            let position = 139 + offset
+            draft.insert(digit, at: draft.index(draft.startIndex, offsetBy: position))
+            editor.text = draft
+            let range = NSRange(location: position + 1, length: 0)
+            editor.selectedRange = range
+            coordinator.textViewDidChange(editor)
+            stale.synchronize(editor, coordinator: coordinator)
+            XCTAssertEqual(editor.text, draft)
+            XCTAssertEqual(editor.selectedRange, range)
+            XCTAssertEqual(state.draft, draft)
+        }
+
+        // 新修订可以清空或替换正文，包括主动恢复到以前出现过的内容。
+        for replacement in ["", initial] {
+            state.draft = replacement
+            render().synchronize(editor, coordinator: coordinator)
+            XCTAssertEqual(editor.text, replacement)
+        }
+    }
+
     func testComposerRetiredTextViewDropsLateInputMethodCallbacks() {
         var boundText = ""
         var focusRequestID: UUID?
@@ -1595,12 +1638,13 @@ extension ConversationDataFlowTests {
     private func makeComposerTextView(
         text: Binding<String>,
         focusRequestID: Binding<UUID?>,
+        submitBridge: ComposerTextSubmitBridge = ComposerTextSubmitBridge(),
         onContentHeightChange: @escaping (CGFloat) -> Void = { _ in },
         onSkillQueryChange: @escaping (ComposerSkillQuery?) -> Void = { _ in }
     ) -> ComposerTextView {
         ComposerTextView(
             text: text,
-            submitBridge: ComposerTextSubmitBridge(),
+            submitBridge: submitBridge,
             font: .preferredFont(forTextStyle: .body),
             textColor: .label,
             tintColor: .systemBlue,

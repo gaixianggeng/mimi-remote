@@ -57,6 +57,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         if name.contains("CompactMeSheetDirectSwitch") {
             app.launchArguments.append("--debug-store-short-host-name")
         }
+        if name.contains("CompactMeSheetLongName") {
+            let size = name.contains("Accessibility") ? "UICTContentSizeCategoryAccessibilityL" : "UICTContentSizeCategoryL"
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", size]
+        }
         if name.contains("RepairPairingBanner") {
             app.launchArguments.append("--debug-show-repair-banner")
         }
@@ -160,7 +164,32 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let target = element("hostSwitcher.profile.debug-store-secondary")
         XCTAssertTrue(target.waitForExistence(timeout: 8))
         XCTAssertTrue(target.label.contains("Travel MacBook"))
+        XCTAssertTrue(target.isEnabled)
+        XCTAssertFalse(element("hostSwitcher.profile.debug-store-primary").isEnabled)
+        let refresh = app.buttons["刷新状态"]
+        let manage = app.buttons["管理连接"]
+        XCTAssertTrue(refresh.isHittable)
+        XCTAssertTrue(manage.isHittable)
+        XCTAssertEqual(refresh.frame.midY, manage.frame.midY, accuracy: 1)
+        XCTAssertLessThanOrEqual(refresh.frame.maxX, manage.frame.minX)
         capture("switch-menu")
+        manage.tap()
+        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 8))
+    }
+
+    func testCompactMeSheetLongNameKeepsActionsAtAccessibilitySize() {
+        let menu = element("settings.deviceCard.switchMenu")
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        XCTAssertTrue(element("hostSwitcher.profile.debug-store-secondary").waitForExistence(timeout: 8))
+        let check = app.buttons["检查主机状态"]
+        let manage = app.buttons["管理连接"]
+        XCTAssertTrue(check.waitForExistence(timeout: 5))
+        XCTAssertTrue(manage.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(check.frame.maxY, manage.frame.minY)
+        capture("switch-menu-accessibility")
+        manage.tap()
+        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 8))
     }
 
     func testNavigationUsesAvailableWidthAcrossRotation() throws {
