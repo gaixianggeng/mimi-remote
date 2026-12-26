@@ -1272,12 +1272,14 @@ extension SessionStore {
             let pageSessions = sessions(entry.page, in: entry.workspace)
             let entryLiveIDs = Set(pageSessions.map(\.id))
             acceptedLiveIDs.formUnion(entryLiveIDs)
-            if entry.requestedCursor == nil {
+            if let scope = completedSessionIndexScope(
+                for: entry.workspace, runtimeProvider: normalizedRuntime, page: entry.page,
+                consistency: consistency, requestedCursor: entry.requestedCursor
+            ) {
                 staleCachedIDsToPrune.formUnion(
                     staleCachedPreviewSessionIDs(
                         in: nextSessions,
-                        workspaceID: entry.workspace.id,
-                        runtimeProvider: normalizedRuntime,
+                        scope: scope,
                         keepingLiveIDs: entryLiveIDs
                     )
                 )
@@ -1285,7 +1287,8 @@ extension SessionStore {
             let resolvedPageSessions: [AgentSession]
             if protectAuthoritative {
                 resolvedPageSessions = pageSessions.map { incoming in
-                    guard let existingIndex = nextIndexByID[incoming.id],
+                    guard !cachedPreviewSessionIDs.contains(incoming.id),
+                          let existingIndex = nextIndexByID[incoming.id],
                           nextSessions.indices.contains(existingIndex) else {
                         return incoming
                     }
@@ -1325,13 +1328,12 @@ extension SessionStore {
             if !prunedStale.isEmpty {
                 nextSessions.removeAll { prunedStale.contains($0.id) }
             }
-            clearCachedPreviewMarkers(for: acceptedLiveIDs.union(prunedStale))
         }
         if !allPreparedSessions.isEmpty {
             ingestSessionContexts(allPreparedSessions)
         }
-        if nextSessions != sessions {
-            sessions = nextSessions
+        if !acceptedEntries.isEmpty {
+            commitLiveSessionIndex(nextSessions, liveIDs: acceptedLiveIDs)
         }
         for (entry, normalizedRuntime) in acceptedEntries {
             if normalizedRuntime == "codex" {
@@ -1350,9 +1352,6 @@ extension SessionStore {
                 )
             }
             clearWorkspaceUnavailable(entry.workspace.id)
-        }
-        if !acceptedEntries.isEmpty {
-            scheduleSessionIndexDiskCachePersist()
         }
         // 以整批落库后的行判断是否可展示。稀疏页可能继承到最新的子会话归属。
         if settlement == .completedDirectoryPhase || acceptedFirstPageIDs.contains(where: { id in
@@ -1450,7 +1449,6 @@ extension SessionStore {
             }
         }
         if !preparedDiscovered.isEmpty {
-            clearCachedPreviewMarkers(for: Set(preparedDiscovered.map(\.id)))
             ingestSessionContexts(preparedDiscovered)
         }
         var next = sessions
@@ -1465,12 +1463,12 @@ extension SessionStore {
         }
         if !revokedSessionIDs.isEmpty {
             next.removeAll { revokedSessionIDs.contains($0.id) }
-        }
-        if next != sessions {
-            sessions = next
+            sessionIndexDiskCache.removeSessions(
+                ids: revokedSessionIDs, profileID: hostScope.profileID, now: sessionListNow()
+            )
         }
         if !preparedDiscovered.isEmpty || !revokedSessionIDs.isEmpty {
-            scheduleSessionIndexDiskCachePersist()
+            commitLiveSessionIndex(next, liveIDs: Set(preparedDiscovered.map(\.id)).subtracting(revokedSessionIDs))
         }
     }
 
@@ -1624,15 +1622,14 @@ extension SessionStore {
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
-            markLiveSessionsArrived(
+            mergeSessionPage(
                 prepared,
-                workspaceID: workspace.id,
-                runtimeProvider: normalizedRuntime,
-                pruneMissingCachedForScope: cursor == nil
+                completedScope: completedSessionIndexScope(
+                    for: workspace, runtimeProvider: normalizedRuntime, page: page,
+                    consistency: .authoritative, requestedCursor: cursor
+                )
             )
-            mergeSessionPage(prepared)
             clearWorkspaceUnavailable(workspace.id)
-            scheduleSessionIndexDiskCachePersist()
         }
 
         let listable = prepared.filter { session in

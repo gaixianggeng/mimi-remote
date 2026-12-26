@@ -1,8 +1,9 @@
+import Combine
 import Foundation
 
 // Stale-While-Revalidate 本地轻量会话索引磁盘缓存集成：
-// - 冷启动及无内存暖快照切机时同步回放记住工作区的轻量会话（运行/等待态保守降级）；
-// - 联机权威或目录首屏落地后按工作区×运行时清除缓存标记、移除已消失的缓存幽灵行，并防抖后台写盘；
+// - 冷启动及切机时同步回放记住工作区的轻量会话（运行/等待态保守降级）；
+// - 联机页逐行确认命中项，权威分页完整结束后按工作区和运行时清理剩余预览，并防抖后台写盘；
 // - 删主机、退出登录、凭据失效重配、忘工作区和归档会话立即清理磁盘，杜绝复活已删内容。
 extension SessionStore {
     /// 当前活跃主机是否仍在展示尚未被联机列表替换的磁盘缓存会话预览。
@@ -34,18 +35,19 @@ extension SessionStore {
         isListableSession(session) && !cachedPreviewSessionIDs.contains(session.id)
     }
 
-    /// 冷启动或切回无内存暖快照的主机时，从磁盘缓存回放轻量会话列表。
-    func hydrateSessionIndexFromDiskCacheIfNeeded() {
+    /// 暖快照仅覆盖首屏。重叠行保留内存内容及磁盘原确认时间，其余有效磁盘行仍按预览回放。
+    func hydrateSessionIndexFromDiskCacheIfNeeded(restoringWarmSnapshot: Bool = false) {
 #if DEBUG
         guard !appStore.shouldSeedDebugWorkbenchUI, !isDebugWorkbenchUISeedActive else {
             return
         }
 #endif
-        guard !appStore.hasNoConfiguredHost,
-              appStore.isConfigured || appStore.activeConnectionProfile != nil,
+        // 仅已保存且归属明确的档案可以跨进程复用。旧版单连接共用 legacy，临时开发档案只在内存中有效。
+        guard appStore.activeConnectionProfile?.id == appStore.activeHostScope.profileID,
+              appStore.ephemeralLocalProfileID != appStore.activeHostScope.profileID,
               connectionTermination == nil,
               !appStore.requiresRePairing,
-              sessions.isEmpty
+              sessions.isEmpty || restoringWarmSnapshot
         else {
             return
         }
@@ -93,7 +95,15 @@ extension SessionStore {
             guard let workspace = workspacesByIDMap[mappedProjectID] else {
                 continue
             }
+            let confirmedAt = record.lastConfirmedAt ?? snapshot.capturedAt
+            if let warm = sessionsByID[record.id] {
+                guard warm.projectID == workspace.id,
+                      SessionIndexStore.isSession(warm, inRuntime: record.runtimeProvider) else { continue }
+                sessionIndexConfirmedAtByID[record.id] = confirmedAt
+                continue
+            }
             hydratedSessions.append(record.hydratedSession(in: workspace))
+            sessionIndexConfirmedAtByID[record.id] = confirmedAt
         }
 
         guard !hydratedSessions.isEmpty else {
@@ -113,69 +123,71 @@ extension SessionStore {
             capturedAt: snapshot.capturedAt,
             profileID: profileID
         )
-        sessions = hydratedSessions
+        sessions.append(contentsOf: hydratedSessions)
+        // 已展示过可用列表，本轮首个实时页撤下最后一条缓存后也不能再退回三秒加载页。
+        if isShowingCachedSessionIndex {
+            settleInitialSessionLibrary(profileID: profileID)
+        }
     }
 
-    /// 联机会话页落地时，为已刷新 ID 解除缓存预览标记，并识别需剔除的过时缓存行。
-    func markLiveSessionsArrived(
-        _ liveSessions: [AgentSession],
-        workspaceID: String? = nil,
-        runtimeProvider: String? = nil,
-        pruneMissingCachedForScope: Bool = false
-    ) {
-        hasObservedLiveSessionIndexForActiveScope = true
-        let liveIDs = Set(liveSessions.map(\.id))
-        var nextPreviewIDs = cachedPreviewSessionIDs
-        nextPreviewIDs.subtract(liveIDs)
+    /// 先用带缓存标记的旧行准备新页，再一次性提交。不要先删缺失行并单独触发
+    /// sessions.didSet，否则命中行仍是降级的 idle，却会被已读逻辑当作刚刚完成。
+    func commitLiveSessionIndex(_ next: [AgentSession], liveIDs: Set<SessionID>) {
+        let confirmsPreview = !cachedPreviewSessionIDs.isDisjoint(with: liveIDs)
+        clearCachedPreviewMarkers(for: liveIDs)
+        if next != sessions {
+            sessions = next
+        } else if confirmsPreview {
+            // 缓存和联机行完全相同也要首次同步真实已读状态。
+            synchronizeHistoryReadStates()
+        }
+        scheduleSessionIndexDiskCachePersist()
+    }
 
-        if pruneMissingCachedForScope,
-           let workspaceID,
-           !nextPreviewIDs.isEmpty {
-            let staleIDs = staleCachedPreviewSessionIDs(
-                in: sessions,
-                workspaceID: workspaceID,
-                runtimeProvider: runtimeProvider,
-                keepingLiveIDs: liveIDs
-            )
-            if !staleIDs.isEmpty {
-                nextPreviewIDs.subtract(staleIDs)
-                setCachedSessionIndexState(
-                    previewIDs: nextPreviewIDs,
-                    capturedAt: nextPreviewIDs.isEmpty ? nil : cachedSessionIndexCapturedAt,
-                    profileID: nextPreviewIDs.isEmpty ? nil : cachedSessionIndexProfileID
-                )
-                let retained = sessions.filter { !staleIDs.contains($0.id) }
-                if retained != sessions {
-                    sessions = retained
-                }
-                return
+    /// 快速索引、欠填页和单独的末页均不能证明其余预览已删除。
+    /// 只跟踪同一主机、工作区和运行时从权威首页连续推进的可信游标。
+    func completedSessionIndexScope(
+        for workspace: AgentWorkspace,
+        runtimeProvider: String,
+        page: SessionsPage,
+        consistency: SessionListConsistency,
+        requestedCursor: String?
+    ) -> WorkspaceDirectorySessionScopeKey? {
+        guard !cachedPreviewSessionIDs.isEmpty, consistency == .authoritative else { return nil }
+        let scope = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtimeProvider)
+        guard requestedCursor == nil || sessionIndexNextCursorByScope[scope] == requestedCursor else { return nil }
+        sessionIndexNextCursorByScope.removeValue(forKey: scope)
+        guard SessionListMeta.resolvedIntegrity(
+            from: page.listMeta, runtimeProvider: runtimeProvider, isControlledGlobal: false
+        ) == .trusted,
+              SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false) == .advance
+        else { return nil }
+        if page.hasMore {
+            if let next = page.nextCursor, !next.isEmpty, next != requestedCursor {
+                sessionIndexNextCursorByScope[scope] = next
             }
+            return nil
         }
-
-        if nextPreviewIDs != cachedPreviewSessionIDs {
-            setCachedSessionIndexState(
-                previewIDs: nextPreviewIDs,
-                capturedAt: nextPreviewIDs.isEmpty ? nil : cachedSessionIndexCapturedAt,
-                profileID: nextPreviewIDs.isEmpty ? nil : cachedSessionIndexProfileID
-            )
-        }
+        return page.nextCursor == nil ? scope : nil
     }
 
-    /// 返回在指定 `(workspaceID, runtimeProvider)` 首屏已联机返回后，仍留在缓存预览中却已不存在的过时 ID。
+    /// 已完整取回的范围内，仅移除未命中且没有本地保留理由的预览。
     func staleCachedPreviewSessionIDs(
         in candidateSessions: [AgentSession],
-        workspaceID: String,
-        runtimeProvider: String?,
+        scope: WorkspaceDirectorySessionScopeKey,
         keepingLiveIDs liveIDs: Set<SessionID>
     ) -> Set<SessionID> {
         guard !cachedPreviewSessionIDs.isEmpty else { return [] }
         var stale = Set<SessionID>()
         for session in candidateSessions {
             guard cachedPreviewSessionIDs.contains(session.id),
-                  session.projectID == workspaceID,
-                  SessionIndexStore.isSession(session, inRuntime: runtimeProvider),
+                  session.projectID == scope.workspaceID,
+                  SessionIndexStore.isSession(session, inRuntime: scope.runtimeProvider),
                   !liveIDs.contains(session.id),
-                  session.id != selectedSessionID else {
+                  session.id != selectedSessionID,
+                  session.id != selectedCarStatusSession?.sessionID,
+                  !controlledGlobalSessionIDs.contains(session.id),
+                  recentActivityProjectionBySessionID[session.id] == nil else {
                 continue
             }
             stale.insert(session.id)
@@ -185,7 +197,14 @@ extension SessionStore {
 
     /// 仅解除缓存预览标记（不直接改写 `sessions`，供批量目录提交在单次 `sessions` 赋值前使用）。
     func clearCachedPreviewMarkers(for liveIDs: Set<SessionID>) {
+        guard connectionTermination == nil, !appStore.requiresRePairing,
+              appStore.activeConnectionProfile?.id == appStore.activeHostScope.profileID,
+              appStore.ephemeralLocalProfileID != appStore.activeHostScope.profileID else { return }
         hasObservedLiveSessionIndexForActiveScope = true
+        let now = sessionListNow()
+        for id in liveIDs {
+            sessionIndexConfirmedAtByID[id] = now
+        }
         guard !cachedPreviewSessionIDs.isEmpty else { return }
         let next = cachedPreviewSessionIDs.subtracting(liveIDs)
         guard next != cachedPreviewSessionIDs else { return }
@@ -197,10 +216,12 @@ extension SessionStore {
     }
 
     func pruneCachedPreviewSessionIDs(validSessionIDs: Set<SessionID>) {
+        if !sessionIndexConfirmedAtByID.isEmpty, !sessionIndexConfirmedAtByID.keys.allSatisfy(validSessionIDs.contains) {
+            sessionIndexConfirmedAtByID = sessionIndexConfirmedAtByID.filter { validSessionIDs.contains($0.key) }
+        }
         guard !cachedPreviewSessionIDs.isEmpty else { return }
-        let next = cachedPreviewSessionIDs
-            .intersection(validSessionIDs)
-            .subtracting(archivedSessionIDs)
+        // 乐观归档只改变可见性，失败后还要恢复同一条预览。
+        let next = cachedPreviewSessionIDs.intersection(validSessionIDs)
         guard next != cachedPreviewSessionIDs else { return }
         setCachedSessionIndexState(
             previewIDs: next,
@@ -211,6 +232,7 @@ extension SessionStore {
 
     func clearCachedSessionIndexPreviewState() {
         hasObservedLiveSessionIndexForActiveScope = false
+        sessionIndexConfirmedAtByID.removeAll()
         cancelPendingSessionIndexDiskCachePersist()
         setCachedSessionIndexState(previewIDs: [], capturedAt: nil, profileID: nil)
     }
@@ -296,10 +318,13 @@ extension SessionStore {
 
     func removeSessionIndexDiskCache(profileID: String) {
         if appStore.activeHostScope.profileID == profileID {
-            hasObservedLiveSessionIndexForActiveScope = false
-            cancelPendingSessionIndexDiskCachePersist()
-            setCachedSessionIndexState(previewIDs: [], capturedAt: nil, profileID: nil)
+            // 撤销凭据时，磁盘回放的行不能变成无标记的联机行或进入内存暖快照。
+            if cachedSessionIndexProfileID == profileID, !cachedPreviewSessionIDs.isEmpty {
+                sessions = sessions.filter { !cachedPreviewSessionIDs.contains($0.id) }
+            }
+            clearCachedSessionIndexPreviewState()
         }
+        hostWarmSnapshotCache.remove(profileID: profileID)
         sessionIndexDiskCache.remove(profileID: profileID)
     }
 
@@ -346,12 +371,7 @@ extension SessionStore {
         guard !staleCachedIDs.isEmpty else {
             return
         }
-        let remainingPreviewIDs = cachedPreviewSessionIDs.subtracting(staleCachedIDs)
-        setCachedSessionIndexState(
-            previewIDs: remainingPreviewIDs,
-            capturedAt: remainingPreviewIDs.isEmpty ? nil : cachedSessionIndexCapturedAt,
-            profileID: remainingPreviewIDs.isEmpty ? nil : cachedSessionIndexProfileID
-        )
+        // 当前仍打开的详情可以保留，但不能把失效目录内的预览升为联机行。
         let retained = sessions.filter { !staleCachedIDs.contains($0.id) || $0.id == selectedSessionID }
         if retained != sessions {
             sessions = retained
@@ -365,16 +385,7 @@ extension SessionStore {
             profileID: targetProfileID,
             now: sessionListNow()
         )
-        if targetProfileID == appStore.activeHostScope.profileID,
-           cachedPreviewSessionIDs.contains(sessionID) {
-            var next = cachedPreviewSessionIDs
-            next.remove(sessionID)
-            setCachedSessionIndexState(
-                previewIDs: next,
-                capturedAt: next.isEmpty ? nil : cachedSessionIndexCapturedAt,
-                profileID: next.isEmpty ? nil : cachedSessionIndexProfileID
-            )
-        }
+        // 归档不等于联机确认。已隐藏的预览仍须保留身份，避免撤销归档或切机时误判完成。
     }
 
     // MARK: - Private Helpers
@@ -403,21 +414,40 @@ extension SessionStore {
     ) {
         let knownWorkspaceIDs = Set(recentWorkspaces.map(\.id))
             .subtracting(unavailableWorkspaceIDs)
-        let records = sessions.compactMap { session -> CachedSessionIndexRecord? in
-            guard !archivedSessionIDs.contains(session.id),
-                  knownWorkspaceIDs.contains(session.projectID)
-            else {
-                return nil
+        let preferences = committedSessionListPreferences(profileID: profileID)
+        let now = sessionListNow()
+        // 先按活动时间裁剪，再生成预算内的磁盘记录。
+        let eligible = sessions.compactMap { session -> AgentSession? in
+            guard let confirmedAt = sessionIndexConfirmedAtByID[session.id],
+                  now.timeIntervalSince(confirmedAt) <= sessionIndexDiskCache.configuration.ttl,
+                  !preferences.archivedSessionIDs.contains(session.id),
+                  knownWorkspaceIDs.contains(session.projectID),
+                  CachedSessionIndexRecord.canCache(session) else { return nil }
+
+            // 本地投影可能尚未提交，不能让它改变离线排序。
+            var remote = session
+            if let projection = listProjectionBySessionID[session.id] {
+                remote.updatedAt = projection.baseRemoteUpdatedAt
             }
-            return CachedSessionIndexRecord(
+            if let projection = recentActivityProjectionBySessionID[session.id] {
+                remote.recencyAt = projection.baseDisplayedRecencyAt
+            }
+            return remote
+        }
+        let limit = sessionIndexDiskCache.configuration.maxSessionsPerHost
+        let newest = eligible.count > limit ? SessionIndexStore.sortedSessions(eligible) : eligible
+        let records = newest.prefix(limit).compactMap { session -> CachedSessionIndexRecord? in
+            var record = CachedSessionIndexRecord(
                 session: session,
-                isPinned: pinnedSessionIDs.contains(session.id)
+                isPinned: preferences.pinnedSessionIDs.contains(session.id)
             )
+            record?.lastConfirmedAt = sessionIndexConfirmedAtByID[session.id]
+            return record
         }
         return (
             profileID: profileID,
             records: records,
-            capturedAt: sessionListNow()
+            capturedAt: now
         )
     }
 
@@ -426,8 +456,10 @@ extension SessionStore {
         capturedAt: Date?,
         profileID: String?
     ) {
+        if previewIDs.isEmpty { sessionIndexNextCursorByScope.removeAll() }
         setCachedPreviewSessionIDs(previewIDs)
-        setCachedSessionIndexCapturedAt(capturedAt)
+        let oldest = previewIDs.compactMap { sessionIndexConfirmedAtByID[$0] }.min()
+        setCachedSessionIndexCapturedAt(oldest ?? capturedAt)
         cachedSessionIndexProfileID = profileID
     }
 }

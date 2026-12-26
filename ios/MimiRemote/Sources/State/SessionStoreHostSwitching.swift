@@ -418,7 +418,6 @@ extension SessionStore {
         pushRegistrationStore?.resultCache.remove(profileID: profileID)
         // Profile 已删除后不再保留事务锁；token 同时失效，迟到请求不会重新写回已清理的偏好。
         discardSessionArchiveMutationState(profileID: profileID)
-        hostWarmSnapshotCache.remove(profileID: profileID)
         removeSessionIndexDiskCache(profileID: profileID)
         conversationStore.remove(profileID: profileID)
         logStore.remove(profileID: profileID)
@@ -810,6 +809,9 @@ extension SessionStore {
         // 旧 WebSocket、runtime bundle、connectionGeneration 和当前会话数据都保持不变。
         let previousHostScope = appStore.activeHostScope
         let previousProfileID = previousHostScope.profileID
+        let previousProfiles = appStore.connectionProfiles
+        let mustDiscardPreviousIndex = appStore.requiresRePairing || connectionTermination == .credentialsInvalid
+            || appStore.ephemeralLocalProfileID == previousProfileID
         let previousWarmSnapshot = makeHostWarmSnapshot(profileID: previousProfileID)
         let didChange = try await appStore.commitConnectionSettings(prepared, isStillCurrent: isStillCurrent)
         if didChange {
@@ -845,23 +847,26 @@ extension SessionStore {
             let activeHostScope = appStore.activeHostScope
             let replacedInstallationForSameProfile = activeHostScope.profileID == previousHostScope.profileID
                 && activeHostScope.installationID != previousHostScope.installationID
-            let previousHadCachedPreviewRows = !cachedPreviewSessionIDs.isEmpty
-            if replacedInstallationForSameProfile || previousHadCachedPreviewRows {
-                // 尚未完全联机替换的磁盘缓存预览绝不能晋升为“已联机内存暖快照”，
-                // 否则切回该主机时会丢失 cachedPreviewSessionIDs 保护并把过期运行态误判成刚完成（#1687）。
-                hostWarmSnapshotCache.remove(profileID: previousProfileID)
-                if !replacedInstallationForSameProfile {
-                    flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
-                }
-            } else {
+            if !replacedInstallationForSameProfile && !mustDiscardPreviousIndex {
                 flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
+            }
+            if replacedInstallationForSameProfile || mustDiscardPreviousIndex || !cachedPreviewSessionIDs.isEmpty {
+                // 尚未联机替换的预览不能晋升为暖快照，否则切回时会丢失标记并误判为刚完成。
+                hostWarmSnapshotCache.remove(profileID: previousProfileID)
+            } else {
                 Task {
                     await hostWarmSnapshotCache.store(previousWarmSnapshot)
                 }
             }
             clearConnectionData()
-            if replacedInstallationForSameProfile {
-                removeSessionIndexDiskCache(profileID: activeHostScope.profileID)
+            // 从 B 切到此前未绑定安装的 A 时，首次绑定 A 也会改变其安装身份。
+            let previousTargetInstallation = previousProfiles.first { $0.id == activeProfileID }.map {
+                $0.installationID ?? AppStore.unboundInstallationID(profileID: $0.id)
+            }
+            if replacedInstallationForSameProfile
+                || previousTargetInstallation.map({ $0 != activeHostScope.installationID }) == true {
+                removeSessionIndexDiskCache(profileID: activeProfileID)
+                forgetInitialSessionLibrary(profileID: activeProfileID)
             }
             if activeHostScope.profileID != previousHostScope.profileID
                 || activeHostScope.installationID != previousHostScope.installationID {
@@ -939,6 +944,7 @@ extension SessionStore {
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
         sessions = snapshot.sessions
+        hydrateSessionIndexFromDiskCacheIfNeeded(restoringWarmSnapshot: true)
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

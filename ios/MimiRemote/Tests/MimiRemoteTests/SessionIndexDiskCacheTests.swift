@@ -1,19 +1,10 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
 @MainActor
-final class SessionIndexDiskCacheTests: XCTestCase {
-    private var temporaryDirectories: [URL] = []
-
-    override func tearDown() {
-        for directory in temporaryDirectories {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        temporaryDirectories.removeAll()
-        super.tearDown()
-    }
-
+final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying {
     // MARK: - Disk Cache Core Behavior
 
     func testRoundTripAtomicWritePrivacyBoundaryAndSanitization() throws {
@@ -167,17 +158,58 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         let record = try XCTUnwrap(loaded.sessions.first)
         XCTAssertEqual(record.id, "sess-rich-1")
         XCTAssertEqual(record.projectID, "ws-alpha")
-        XCTAssertEqual(record.title, "Fix startup cache")
         XCTAssertEqual(record.status, SessionStatus.idle.rawValue)
         XCTAssertTrue(record.wasActiveAtCapture)
-        XCTAssertEqual(record.branch, "feat/swr-cache")
         XCTAssertEqual(record.parentSessionID, "parent-root-1")
         XCTAssertEqual(record.sessionOrigin, "cli")
         XCTAssertTrue(record.isPinned)
-        let preview = try XCTUnwrap(record.preview)
-        XCTAssertLessThanOrEqual(preview.count, CachedSessionIndexRecord.maxPreviewLength)
-        XCTAssertTrue(preview.contains("~/work/repo"))
-        XCTAssertFalse(preview.contains("/Users/secretuser"))
+        let workspace = AgentWorkspace(id: "ws-alpha", name: "Remembered", path: "/work/remembered")
+        let replay = record.hydratedSession(in: workspace)
+        XCTAssertEqual(replay.project, workspace.name)
+        XCTAssertEqual(replay.dir, workspace.path)
+        XCTAssertNil(replay.gitBranchName)
+        XCTAssertNil(replay.preview)
+        XCTAssertFalse(replay.title.isEmpty)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rawJSON.utf8)) as? [String: Any])
+        let rows = try XCTUnwrap(payload["sessions"] as? [[String: Any]])
+        XCTAssertEqual(Set(try XCTUnwrap(rows.first).keys), [
+            "id", "projectID", "status", "runtimeProvider", "createdAt", "updatedAt", "recencyAt",
+            "parentSessionID", "sessionOrigin", "isPinned", "wasActiveAtCapture"
+        ])
+    }
+
+    func testNoMessageFallbackAddressOrPathInDiskMetadata() throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let firstLine = "这是普通用户消息的第一行"
+        let prompt = firstLine + "\n请检查 http://gateway.example.invalid:8080 和 192.0.2.8"
+        let rows = [firstLine, prompt, "直接来自输入框的普通提问"].enumerated().map { index, title in
+            AgentSession(
+                id: "safe-\(index)", projectID: "ws-demo", project: "gateway.example.invalid",
+                dir: "ssh://[2001:db8::1]/private/source", title: title, status: "history",
+                source: "gateway.example.invalid", runtimeProvider: "codex", resumeID: "opaque-\(index)",
+                createdAt: now, updatedAt: now, preview: index == 2 ? nil : prompt,
+                spawnedFromThreadID: "192.0.2.8", sessionOrigin: "gateway.example.invalid",
+                context: SessionContextSnapshot(git: SessionContextGitInfo(branch: "private-branch"))
+            )
+        }
+        XCTAssertTrue(cache.save(profileID: "host", sessions: rows, capturedAt: now))
+        let data = try String(contentsOf: cache.snapshotFileURL(for: "host"), encoding: .utf8)
+        for text in [firstLine, "普通提问", "gateway", "192.0.2.8", "2001:db8", "private", "opaque"] {
+            XCTAssertFalse(data.contains(text))
+        }
+        let loaded = try XCTUnwrap(cache.load(profileID: "host", now: now))
+        XCTAssertEqual(loaded.sessions.count, rows.count)
+        XCTAssertTrue(loaded.sessions.allSatisfy { $0.parentSessionID == nil && $0.sessionOrigin == nil })
+        for invalid in ["/private/source", "192.0.2.8", "[2001:db8::1]", "https://host.example.invalid"] {
+            XCTAssertFalse(cache.save(profileID: invalid, sessions: rows, capturedAt: now))
+            for (id, projectID, runtime) in [(invalid, "ws", "codex"), ("safe", invalid, "codex"), ("safe", "ws", invalid)] {
+                let unsafe = makeSession(
+                    id: id, projectID: projectID, title: "Example", status: "history", source: runtime
+                )
+                XCTAssertNil(CachedSessionIndexRecord(session: unsafe, isPinned: false))
+            }
+        }
     }
 
     func testSchemaVersionMismatchCorruptionAndProfileMismatchCleanlyDiscardAndRebuild() throws {
@@ -280,8 +312,6 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             makeCachedRecord(
                 id: "bulky-\(index)",
                 projectID: "ws-1",
-                title: "Session \(index) " + String(repeating: "T", count: 80),
-                preview: String(repeating: "P", count: 120),
                 recencyAt: now.addingTimeInterval(TimeInterval(index * 100))
             )
         }
@@ -337,17 +367,11 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             let record = CachedSessionIndexRecord(
                 id: "stale-\(rawStatus)",
                 projectID: workspace.id,
-                project: workspace.name,
-                dir: workspace.path,
-                title: "Stale \(rawStatus)",
-                preview: "Preview",
                 status: rawStatus,
-                source: "codex",
                 runtimeProvider: "codex",
                 createdAt: now.addingTimeInterval(-600),
                 updatedAt: now,
                 recencyAt: now,
-                branch: "main",
                 parentSessionID: nil,
                 sessionOrigin: nil,
                 isPinned: false,
@@ -551,8 +575,8 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             cache.save(
                 profileID: profileID,
                 records: [
-                    makeCachedRecord(id: "s1", projectID: workspace.id, title: "Old Title", status: "running", recencyAt: capturedAt),
-                    makeCachedRecord(id: "s2-ghost", projectID: workspace.id, title: "Deleted Remote", status: "completed", recencyAt: capturedAt.addingTimeInterval(-10))
+                    makeCachedRecord(id: "s1", projectID: workspace.id, status: "running", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s2-ghost", projectID: workspace.id, status: "completed", recencyAt: capturedAt.addingTimeInterval(-10))
                 ],
                 capturedAt: capturedAt
             )
@@ -616,8 +640,8 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         // Live refresh replaces cached preview, restores real running state, and prunes ghost row
         now = now.addingTimeInterval(30)
         await store.refreshAll(autoAttach: false)
-        // `refreshAll` with no selected project defers the multi-workspace fetch to `refreshSessionLibraryIndexIfStale`.
-        await store.refreshSessionLibraryIndex(authoritative: false)
+        // 只有完整的权威目录能确认未命中预览是否真的已删除。
+        await store.refreshSessionLibraryIndex(authoritative: true)
         if let persistTask = store.sessionIndexDiskCachePersistTask {
             await persistTask.value
         }
@@ -665,7 +689,7 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             sessionIndexDiskCacheDebounceNanoseconds: 0
         )
         XCTAssertEqual(store.sessions.map(\.id), [record.id])
-        store.markLiveSessionsArrived(store.sessions)
+        store.clearCachedPreviewMarkers(for: Set(store.sessions.map(\.id)))
 
         // 在两次写入前分别挡住串行 I/O 队列，精确控制完成顺序，不阻塞 MainActor。
         func blockWrites() -> DispatchSemaphore {
@@ -730,7 +754,7 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertTrue(
             cache.save(
                 profileID: "mac-a",
-                records: [makeCachedRecord(id: "a-cached-1", projectID: workspaceA.id, title: "Mac A Cached", status: "running", recencyAt: now)],
+                records: [makeCachedRecord(id: "a-cached-1", projectID: workspaceA.id, status: "running", recencyAt: now)],
                 capturedAt: now
             )
         )
@@ -933,7 +957,6 @@ final class SessionIndexDiskCacheTests: XCTestCase {
                     makeCachedRecord(
                         id: "sess-a-running",
                         projectID: workspaceA.id,
-                        title: "Offline Running Task",
                         status: SessionStatus.running.rawValue,
                         recencyAt: capturedAt
                     )
@@ -988,6 +1011,73 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertEqual(store.historyReadStateBySessionID["sess-a-running"]?.observedRunning, true)
     }
 
+    func testWarmHostRoundTripPreservesOnlyValidDiskConfirmationsWhenAnotherWorkspaceTimesOut() async throws {
+        for emptyFirstPage in [true, false] {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "warm-a")
+            let capturedAt = Date(timeIntervalSince1970: 1_750_000_000)
+            var now = capturedAt
+            let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let x = AgentWorkspace(id: "ws-x", name: "X", path: "/work/x", lastOpenedAt: now)
+            let y = AgentWorkspace(id: "ws-y", name: "Y", path: "/work/y", lastOpenedAt: now)
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([x, y], profileID: profileID)
+            let rowX = makeSession(
+                id: "x", projectID: x.id, title: "X", status: "history", source: "codex", updatedAt: now
+            )
+            let rowY = makeSession(
+                id: "y", projectID: y.id, title: "Warm Y", status: "history", source: "codex", updatedAt: now
+            )
+            let client = MockSessionStoreClient(
+                projects: [x.project, y.project], sessions: [],
+                workspacePages: [x.id: SessionsPage(sessions: emptyFirstPage ? [] : [rowX])],
+                workspaceSessionsError: [y.id: URLError(.timedOut)]
+            )
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client },
+                sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            store.reloadRecentWorkspaces()
+            store.mergeSessionPage([rowX, rowY])
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.count, 2)
+            // 暖快照还可包含没有联机确认的行，该行不能获得切回时刻作为确认时间。
+            store.mergeSessionPage([
+                makeSession(id: "unconfirmed", projectID: y.id, title: "Local", status: "history", source: "codex")
+            ], isLivePage: false)
+            _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+                endpoint: "http://127.0.0.1:8788", token: "test-token-warm-b",
+                profileTarget: .newProfile(id: "warm-b", displayName: "B"), installationID: "install-warm-b"
+            ))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while store.hostWarmSnapshotCache.snapshot(for: profileID) == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNotNil(store.hostWarmSnapshotCache.snapshot(for: profileID))
+            now = now.addingTimeInterval(300)
+            _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+                endpoint: "http://127.0.0.1:8787", token: "test-token-warm-a",
+                profileTarget: .existingProfile(id: profileID), installationID: "install-warm-a"
+            ))
+            XCTAssertEqual(store.sessionsByID[rowY.id]?.title, "Warm Y")
+            XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+            XCTAssertEqual(store.sessionIndexConfirmedAtByID[rowY.id], capturedAt)
+            XCTAssertNil(store.sessionIndexConfirmedAtByID["unconfirmed"])
+            await store.refreshSessions(forProjectID: x.id, showLoading: false, consistency: .authoritative)
+            let timeout = await store.sessionLibraryPage(workspace: y, consistency: .authoritative)
+            XCTAssertNil(timeout.page)
+            await store.sessionIndexDiskCachePersistTask?.value
+            let saved = try XCTUnwrap(cache.load(profileID: profileID, now: now))
+            XCTAssertEqual(saved.capturedAt, now)
+            XCTAssertEqual(Set(saved.sessions.map(\.id)), emptyFirstPage ? ["y"] : ["x", "y"])
+            XCTAssertEqual(saved.sessions.first { $0.id == "y" }?.lastConfirmedAt, capturedAt)
+            XCTAssertEqual(saved.sessions.first { $0.id == "x" }?.lastConfirmedAt, emptyFirstPage ? nil : now)
+            let expired = cache.load(profileID: profileID, now: capturedAt.addingTimeInterval(cache.configuration.ttl + 1))
+            XCTAssertEqual(expired?.sessions.map(\.id) ?? [], emptyFirstPage ? [] : ["x"])
+            XCTAssertNil(cache.load(profileID: "warm-b", now: now))
+        }
+    }
+
     func testDirectAppStoreMarkCredentialsInvalidImmediatelyWipesDiskCache() async throws {
         let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
         let now = Date(timeIntervalSince1970: 1_750_000_000)
@@ -1025,8 +1115,24 @@ final class SessionIndexDiskCacheTests: XCTestCase {
 
         XCTAssertFalse(store.isShowingCachedSessionIndex)
         XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+        XCTAssertNil(store.sessionsByID["revoked-1"])
         XCTAssertNil(cache.load(profileID: profileID, now: now))
         XCTAssertFalse(FileManager.default.fileExists(atPath: cache.snapshotFileURL(for: profileID).path))
+
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8788",
+            token: "fixture-other",
+            profileTarget: .newProfile(id: "other", displayName: "Other"),
+            installationID: "other-install"
+        ))
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8787",
+            token: "fixture-renewed",
+            profileTarget: .existingProfile(id: profileID),
+            installationID: "install-\(profileID)"
+        ))
+        XCTAssertNil(store.sessionsByID["revoked-1"])
+        XCTAssertNil(cache.load(profileID: profileID, now: now))
 
         // Simulated cold relaunch with clean in-memory termination must not resurrect wiped cache
         let (relaunchedApp, _) = try await makeConfiguredAppStore(profileID: profileID)
@@ -1059,8 +1165,8 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             cache.save(
                 profileID: profileID,
                 records: [
-                    makeCachedRecord(id: "s-valid", projectID: w1.id, title: "Valid Session", recencyAt: now),
-                    makeCachedRecord(id: "s-gone", projectID: w2.id, title: "Gone Workspace Session", recencyAt: now.addingTimeInterval(-30))
+                    makeCachedRecord(id: "s-valid", projectID: w1.id, recencyAt: now),
+                    makeCachedRecord(id: "s-gone", projectID: w2.id, recencyAt: now.addingTimeInterval(-30))
                 ],
                 capturedAt: now
             )
@@ -1169,14 +1275,12 @@ final class SessionIndexDiskCacheTests: XCTestCase {
                     makeCachedRecord(
                         id: "s-fast-running",
                         projectID: fastWorkspace.id,
-                        title: "Cached Active Session",
                         status: SessionStatus.running.rawValue,
                         recencyAt: capturedAt
                     ),
                     makeCachedRecord(
                         id: "s-slow-1",
                         projectID: slowWorkspace.id,
-                        title: "Cached Slow Session",
                         status: SessionStatus.completed.rawValue,
                         recencyAt: capturedAt.addingTimeInterval(-30)
                     ),
@@ -1309,9 +1413,9 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             cache.save(
                 profileID: profileID,
                 records: [
-                    makeCachedRecord(id: "s-other", projectID: otherWorkspace.id, title: "Other Cached", recencyAt: capturedAt),
-                    makeCachedRecord(id: "s-priority", projectID: priorityWorkspace.id, title: "Priority Cached", recencyAt: capturedAt),
-                    makeCachedRecord(id: "s-slow", projectID: slowWorkspace.id, title: "Slow Cached", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-other", projectID: otherWorkspace.id, recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-priority", projectID: priorityWorkspace.id, recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-slow", projectID: slowWorkspace.id, recencyAt: capturedAt),
                 ],
                 capturedAt: capturedAt
             )
@@ -1428,8 +1532,8 @@ final class SessionIndexDiskCacheTests: XCTestCase {
             cache.save(
                 profileID: profileID,
                 records: [
-                    makeCachedRecord(id: "s-ok", projectID: okWorkspace.id, title: "OK Cached", recencyAt: capturedAt),
-                    makeCachedRecord(id: "s-fail", projectID: failingWorkspace.id, title: "Fail Cached", recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-ok", projectID: okWorkspace.id, recencyAt: capturedAt),
+                    makeCachedRecord(id: "s-fail", projectID: failingWorkspace.id, recencyAt: capturedAt),
                 ],
                 capturedAt: capturedAt
             )
@@ -1482,6 +1586,13 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertFalse(afterFailureBanner.isSyncing)
         XCTAssertNotEqual(afterFailureBanner.text, L10n.text("ui.session_cache_syncing"))
 
+        await store.sessionIndexDiskCachePersistTask?.value
+        let saved = try XCTUnwrap(cache.load(profileID: profileID, now: now))
+        XCTAssertEqual(saved.sessions.first { $0.id == "s-fail" }?.lastConfirmedAt, capturedAt)
+        XCTAssertEqual(saved.sessions.first { $0.id == "s-ok" }?.lastConfirmedAt, now)
+        let afterStaleExpiry = capturedAt.addingTimeInterval(cache.configuration.ttl + 1)
+        XCTAssertEqual(cache.load(profileID: profileID, now: afterStaleExpiry)?.sessions.map(\.id), ["s-ok"])
+
         // Verify cancel/reset clears `isRefreshingSessionLibraryIndex` immediately.
         let hangGate = InitialLibrarySleepGate()
         let hangingClient = MockSessionStoreClient(
@@ -1518,12 +1629,516 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertFalse(resetStore.isRefreshingSessionLibraryIndex)
     }
 
+    func testLivePagesReplaceCachedRecencyAndDropGhostsWithoutObservingFalseCompletion() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let corrected = now.addingTimeInterval(-120)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        for useLibraryMerge in [true, false] {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "recency")
+            let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([workspace], profileID: profileID)
+            let readStates = SessionHistoryReadStateStore(defaults: makeIsolatedDefaults())
+            var running = SessionHistoryReadState()
+            running.observedRunning = true
+            running.pendingTurnID = "in-progress"
+            readStates.save(["kept": running], profileID: profileID)
+            XCTAssertTrue(cache.save(profileID: profileID, records: [
+                makeCachedRecord(id: "kept", projectID: workspace.id, status: "running", recencyAt: now),
+                makeCachedRecord(id: "deleted", projectID: workspace.id, recencyAt: now)
+            ], capturedAt: now))
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, sessionHistoryReadStateStore: readStates,
+                clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+                sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            let live = makeSession(
+                id: "kept", projectID: workspace.id, title: "In progress", status: "running",
+                source: "codex", runtimeProvider: "codex", activeTurnID: "in-progress",
+                updatedAt: now, recencyAt: corrected
+            )
+            let page = SessionsPage(sessions: [live])
+            XCTAssertTrue(store.isShowingCachedSessionIndex)
+            if useLibraryMerge {
+                store.mergeSessionLibraryPages(
+                    [(workspace, page, nil, nil)], generation: app.connectionGeneration, consistency: .authoritative
+                )
+            } else {
+                XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+                    workspace: workspace, page: page, consistency: .authoritative
+                ))
+            }
+            XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
+            XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+            XCTAssertNil(store.sessionsByID["deleted"])
+            XCTAssertEqual(store.sessionsByID[live.id]?.recencyAt, corrected)
+            XCTAssertTrue(store.sessionsByID[live.id]?.isRunning == true)
+            XCTAssertNil(store.historyReadStateBySessionID[live.id]?.latestCompletion)
+            XCTAssertFalse(store.unreadHistorySessionIDs.contains(live.id))
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.first?.recencyAt, corrected)
+        }
+    }
+
+    func testSparseFirstPagesAndContinuationTimeoutKeepOfflineRowsUntilTrustedEnd() async throws {
+        enum Path: CaseIterable { case workspace, library, batch }
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-600)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        for path in Path.allCases {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "paged")
+            let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([workspace], profileID: profileID)
+            XCTAssertTrue(cache.save(profileID: profileID, records: [
+                makeCachedRecord(id: "hit", projectID: workspace.id, recencyAt: capturedAt),
+                makeCachedRecord(id: "unseen", projectID: workspace.id, recencyAt: capturedAt)
+            ], capturedAt: capturedAt))
+            let client = MockSessionStoreClient(
+                projects: [workspace.project], sessions: [], workspaceSessionsError: [workspace.id: URLError(.timedOut)]
+            )
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client },
+                sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            func commit(_ page: SessionsPage, _ consistency: SessionListConsistency, cursor: String? = nil) {
+                switch path {
+                case .workspace:
+                    XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+                        workspace: workspace, page: page, consistency: consistency, requestedCursor: cursor,
+                        restartsFromFirst: cursor == nil
+                    ))
+                case .library:
+                    store.mergeSessionLibraryPages(
+                        [(workspace, page, cursor, nil)], generation: app.connectionGeneration,
+                        consistency: consistency, restartsFromFirst: cursor == nil
+                    )
+                case .batch:
+                    let entry = SessionLibraryDirectoryBatchEntry(
+                        workspace: workspace, runtimeProvider: "codex", page: page,
+                        requestedCursor: cursor, requestLineage: nil
+                    )
+                    store.commitSessionLibraryDirectoryBatch(
+                        [entry], hostScope: app.activeHostScope, generation: app.connectionGeneration,
+                        consistency: consistency, restartsFromFirst: cursor == nil, settlement: nil
+                    )
+                }
+            }
+            commit(SessionsPage(sessions: []), .fastIndexed)
+            XCTAssertEqual(store.cachedPreviewSessionIDs, ["hit", "unseen"])
+            for meta in [SessionListMeta(complete: false), SessionListMeta(rawPageDisposition: "same_page_retry")] {
+                commit(SessionsPage(sessions: [], listMeta: meta), .authoritative)
+                XCTAssertEqual(store.cachedPreviewSessionIDs, ["hit", "unseen"])
+            }
+            commit(SessionsPage(sessions: [], nextCursor: "first", hasMore: true), .authoritative)
+            XCTAssertEqual(store.cachedPreviewSessionIDs, ["hit", "unseen"])
+            let hit = makeSession(
+                id: "hit", projectID: workspace.id, title: "Live", status: "history", source: "codex", updatedAt: now
+            )
+            commit(SessionsPage(sessions: [hit], nextCursor: "second", hasMore: true), .authoritative, cursor: "first")
+            XCTAssertEqual(store.cachedPreviewSessionIDs, ["unseen"])
+            XCTAssertEqual(store.sessionsByID[hit.id]?.title, "Live")
+            let failure = await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative)
+            XCTAssertNil(failure.page)
+            XCTAssertEqual(client.requestedWorkspaceCursors.last ?? nil, "second")
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertTrue(store.isShowingCachedSessionIndex)
+            XCTAssertEqual(store.cachedSessionIndexCapturedAt, capturedAt)
+            let disk = try XCTUnwrap(cache.load(profileID: profileID, now: now))
+            XCTAssertEqual(disk.sessions.first { $0.id == "hit" }?.lastConfirmedAt, now)
+            XCTAssertEqual(disk.sessions.first { $0.id == "unseen" }?.lastConfirmedAt, capturedAt)
+            let offline = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+                sessionIndexDiskCache: cache
+            )
+            XCTAssertEqual(offline.cachedPreviewSessionIDs, ["hit", "unseen"])
+            commit(SessionsPage(sessions: [hit]), .authoritative, cursor: "second")
+            XCTAssertFalse(store.isShowingCachedSessionIndex)
+            XCTAssertEqual(store.sessions.map(\.id), ["hit"])
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.map(\.id), ["hit"])
+        }
+    }
+
+    func testIndependentRuntimePagerRetainsOfflinePreviewUntilMatchingEndAndLivePushReplacesPlaceholder() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "runtime")
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let rows = ["codex", "claude"].map { provider in
+            makeSession(
+                id: "row-\(provider)", projectID: workspace.id, title: "Live \(provider)", status: "history",
+                source: provider, runtimeProvider: provider, preview: "First line", updatedAt: now
+            )
+        }
+        XCTAssertTrue(cache.save(profileID: profileID, sessions: rows, capturedAt: now))
+        let client = MockSessionStoreClient(projects: [workspace.project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        func scoped() -> [AgentSession] {
+            store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "claude")
+        }
+        func page(_ cursor: String?) async throws -> SessionsPage {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "claude", cursor: cursor,
+                limit: SessionStore.initialSessionPageLimit, fillsPresentationWindow: false
+            )
+        }
+        let previousIDs = Set(scoped().map(\.id))
+        XCTAssertEqual(previousIDs, ["row-claude"])
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [], nextCursor: "next", hasMore: true) }
+        var state = WorkspaceRuntimeSessionPageState()
+        let first = try await page(nil)
+        state.replace(
+            with: first, canonicalSessionIDsBeforeLoad: previousIDs,
+            retainingCachedPreviewIDs: store.cachedPreviewSessionIDs
+        )
+        client.workspacePageHandler = { _, _ in throw URLError(.timedOut) }
+        do {
+            _ = try await page(first.nextCursor)
+            XCTFail("续页应超时")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(state.reconciledSessions(with: scoped()).map(\.id), ["row-claude"])
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        _ = try await page("unrelated")
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["row-codex", "row-claude"])
+        let last = try await page(first.nextCursor)
+        state.append(last)
+        XCTAssertTrue(state.reconciledSessions(with: scoped()).isEmpty)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["row-codex"])
+        XCTAssertNotEqual(store.sessionsByID[rows[0].id]?.title, rows[0].title)
+        store.applyLiveSessionIndexUpdate(rows[0])
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        XCTAssertEqual(store.sessionsByID[rows[0].id]?.title, rows[0].title)
+        XCTAssertEqual(store.sessionsByID[rows[0].id]?.preview, rows[0].preview)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.map(\.id), ["row-codex"])
+        let encoded = try String(contentsOf: cache.snapshotFileURL(for: profileID), encoding: .utf8)
+        XCTAssertFalse(encoded.contains("First line"))
+        XCTAssertFalse(encoded.contains("Live codex"))
+    }
+
+    func testDiskPayloadExcludesLocalEchoOptimisticThreadsAndSensitiveFreeText() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "projection")
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        let live = makeSession(
+            id: "live", projectID: workspace.id, title: "Review\npassword=fixture-title", status: "history",
+            source: "codex", preview: "Summary\nCookie: fixture-preview", updatedAt: now
+        )
+        let noPreview = makeSession(
+            id: "empty", projectID: workspace.id, title: "Empty", status: "history", source: "codex", updatedAt: now
+        )
+        let placeholder = store.makeOptimisticSession(
+            id: "local:ws:placeholder", projectID: workspace.id, prompt: "unsent-placeholder", runtimeProvider: "codex"
+        )
+        XCTAssertNil(CachedSessionIndexRecord(session: placeholder, isPinned: false))
+        store.mergeSessionPage([live, noPreview])
+        store.upsert(placeholder)
+        for id in [live.id, noPreview.id] {
+            store.setSessionListProjection(
+                sessionID: id, preview: "unsent-user-input", source: .localUser, clientMessageID: nil
+            )
+            store.setSessionListProjection(
+                sessionID: id, preview: "unsent-assistant-output", source: .localAssistant, clientMessageID: nil
+            )
+        }
+        await store.sessionIndexDiskCachePersistTask?.value
+        let snapshot = try XCTUnwrap(cache.load(profileID: profileID, now: now))
+        XCTAssertEqual(Set(snapshot.sessions.map(\.id)), [live.id, noPreview.id])
+        let encoded = try String(contentsOf: cache.snapshotFileURL(for: profileID), encoding: .utf8)
+        for fragment in ["unsent-", "fixture-title", "fixture-preview", "local:ws:", "Review", "Summary", "Empty"] {
+            XCTAssertFalse(encoded.contains(fragment))
+        }
+    }
+
+    func testArchiveFailureDuringWritePreservesCachedIdentityAndCommittedPin() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "archive")
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let cached = makeCachedRecord(id: "preview", projectID: workspace.id, recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [cached], capturedAt: now))
+        let gate = InitialLibrarySleepGate()
+        let client = MockSessionStoreClient(projects: [], sessions: [], sessionArchiveHandler: { _, _ in
+            await gate.wait(0)
+            throw URLError(.timedOut)
+        })
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, sessionListPreferenceStore: SessionListPreferenceStore(defaults: makeIsolatedDefaults()),
+            clientFactory: { client }, sessionListNow: { now }, sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        let preview = try XCTUnwrap(store.sessionsByID[cached.id])
+        store.toggleSessionPinned(preview)
+        let archive = Task { await store.setSessionArchivedRemote(preview, archived: true) }
+        await gate.waitUntilStarted()
+        store.mergeSessionPage([
+            makeSession(id: "other", projectID: workspace.id, title: "Live", status: "history", source: "codex")
+        ])
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.first { $0.id == cached.id }?.isPinned, true)
+        await gate.release()
+        let result = await archive.value
+        XCTAssertFalse(result)
+        XCTAssertTrue(store.isShowingCachedSessionIndex)
+        XCTAssertTrue(store.isCachedPreviewSession(cached.id))
+        XCTAssertTrue(store.isSessionPinned(cached.id))
+        XCTAssertFalse(store.isSessionArchived(cached.id))
+    }
+
+    func testPartialRemovalPreservesNewestQueuedSnapshotAndRemoveAllInvalidatesWrites() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let old = makeCachedRecord(id: "keep", projectID: "kept", recencyAt: now.addingTimeInterval(-60))
+        let latest = makeCachedRecord(id: old.id, projectID: old.projectID, recencyAt: now)
+        let forgotten = makeCachedRecord(id: "remove", projectID: "gone", recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: "host", records: [old, forgotten], capturedAt: now))
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        cache.enqueueBackgroundSave(profileID: "barrier", records: []) {
+            if gate.wait(timeout: .now() + 10) == .timedOut { XCTFail("未释放写盘队列") }
+        }
+        let completed = expectation(description: "旧主机在途请求已退出")
+        cache.enqueueBackgroundSave(profileID: "host", records: [latest, forgotten], capturedAt: now) {
+            completed.fulfill()
+        }
+        XCTAssertEqual(cache.load(profileID: "host", now: now)?.sessions.first { $0.id == old.id }, latest)
+        cache.removeWorkspace(projectID: forgotten.projectID, profileID: "host", now: now)
+        XCTAssertEqual(cache.load(profileID: "host", now: now)?.sessions, [latest])
+        let cleared = expectation(description: "重置后在途请求已退出")
+        cache.enqueueBackgroundSave(profileID: "other", records: [old], capturedAt: now) {
+            cleared.fulfill()
+        }
+        cache.removeAll()
+        gate.signal()
+        await fulfillment(of: [completed, cleared], timeout: 3)
+        XCTAssertNil(cache.load(profileID: "host", now: now))
+        XCTAssertNil(cache.load(profileID: "other", now: now))
+    }
+
+    func testSwitchAndBindUnboundTargetDoesNotRestoreItsOldIndex() async throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let app = makeIsolatedAppStore()
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        for id in ["target", "source"] {
+            _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: id == "target" ? "http://127.0.0.1:8787" : "http://127.0.0.1:8788",
+                token: "fixture-\(id)", profileTarget: .newProfile(id: id, displayName: id),
+                installationID: id == "target" ? nil : "current"
+            ))
+        }
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: "target")
+        let row = makeCachedRecord(id: "old", projectID: workspace.id, recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: "target", records: [row], capturedAt: now))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache
+        )
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://127.0.0.1:8787", token: "fixture-new",
+            profileTarget: .existingProfile(id: "target"), installationID: "new-install"
+        ))
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        XCTAssertNil(cache.load(profileID: "target", now: now))
+    }
+
+    func testSignOutCancelsDebouncedWriteAndIgnoresLateResume() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "sign-out")
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let record = makeCachedRecord(id: "before-sign-out", projectID: workspace.id, recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [record], capturedAt: now))
+        let gate = InitialLibrarySleepGate()
+        let started = expectation(description: "已登记防抖写入")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheSleep: { delay in
+                started.fulfill()
+                await gate.wait(delay)
+            }
+        )
+        // 实时推送与降级后的预览完全同值，仍应建立联机水位并调度写盘。
+        XCTAssertNil(store.historyReadStateBySessionID[record.id]?.latestCompletion)
+        store.applyLiveSessionIndexUpdate(try XCTUnwrap(store.sessionsByID[record.id]))
+        XCTAssertNotNil(store.historyReadStateBySessionID[record.id]?.latestCompletion)
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
+        let task = try XCTUnwrap(store.sessionIndexDiskCachePersistTask)
+        await fulfillment(of: [started], timeout: 3)
+        do {
+            try await store.clearCurrentConnectionProfile()
+        } catch {
+            await gate.release()
+            throw error
+        }
+        XCTAssertTrue(task.isCancelled)
+        XCTAssertNil(store.sessionIndexDiskCachePersistTask)
+        await gate.release()
+        await task.value
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertTrue(store.cachedPreviewSessionIDs.isEmpty)
+        XCTAssertNil(cache.load(profileID: profileID, now: now))
+    }
+
+    func testEphemeralProfileNeverHydratesOrWritesSessionIndex() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "temporary")
+        app.ephemeralLocalProfileID = profileID
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let record = makeCachedRecord(id: "old", projectID: workspace.id, recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [record], capturedAt: now))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(store.sessions.isEmpty)
+        cache.remove(profileID: profileID)
+        store.reloadRecentWorkspaces()
+        store.mergeSessionPage([record.hydratedSession(in: workspace)])
+        XCTAssertNil(store.sessionIndexDiskCachePersistTask)
+        await store.persistSessionIndexSnapshotNow()
+        XCTAssertNil(cache.load(profileID: profileID, now: now))
+    }
+
+    func testRenderedSessionListKeepsOfflineRowsUntilLiveFirstPage() async throws {
+        for compact in [false, true] {
+            try await renderCachedListTransition(compact: compact)
+        }
+    }
+
+    private func renderCachedListTransition(compact: Bool) async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "ui-demo")
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let capturedAt = now.addingTimeInterval(-600)
+        let workspace = AgentWorkspace(id: "demo", name: "Sample", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let preview = makeCachedRecord(
+            id: "cached", projectID: workspace.id,
+            status: "running", recencyAt: capturedAt
+        )
+        XCTAssertTrue(cache.save(profileID: profileID, records: [preview], capturedAt: capturedAt))
+        let live = makeSession(
+            id: "live", projectID: workspace.id, title: "准备发布检查", status: "running",
+            source: "codex", runtimeProvider: "codex", preview: "正在核对测试结果", updatedAt: now
+        )
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [],
+            workspacePages: [workspace.id: SessionsPage(sessions: [live])]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.unsatisfied),
+            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        // 屏蔽视图首次出现时的自动轮询，显式控制网络恢复和首屏请求之间的窗口。
+        store.lastSessionLibraryIndexRefreshAt = now
+        let theme = ThemeStore(defaults: makeIsolatedDefaults())
+        let root = NavigationStack {
+            SessionListView(isPhone: compact, prefersTableDensity: !compact, usesCompactNavigation: compact)
+        }
+        .environmentObject(app)
+        .environmentObject(store)
+        .environmentObject(theme)
+        .environmentObject(store.workspaceAppearanceStore)
+        .environment(\.accessibilityEnabled, true)
+        .environment(\.compactSingleCanvasEmbedded, compact)
+        .environment(\.workbenchHasBottomTabBar, compact)
+        .environment(\.colorScheme, compact ? .dark : .light)
+        let host = UIHostingController(rootView: root)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let size = compact ? CGSize(width: 390, height: 780) : CGSize(width: 840, height: 620)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.overrideUserInterfaceStyle = compact ? .dark : .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func capture(_ state: String, rowID: String, banner: String?) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(3))
+            var ready = false
+            repeat {
+                try await Task.sleep(for: .milliseconds(40))
+                host.view.layoutIfNeeded()
+                let strip = findAccessibilityElement(identifier: "sessions.cacheStatusBanner", in: host.view)
+                let row = findAccessibilityElement(identifier: "sessions.row.\(rowID)", in: host.view)
+                let hasExpectedBanner = banner.map { strip?.accessibilityLabel?.contains($0) == true } ?? (strip == nil)
+                ready = row != nil && hasExpectedBanner
+            } while !ready && clock.now < deadline
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "session-index-\(compact ? "compact" : "wide")-\(state)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertTrue(ready, "列表行或缓存提示不正确 \(state)")
+            XCTAssertNil(findAccessibilityElement(identifier: "sessions.loading", in: host.view))
+        }
+
+        let offline = try XCTUnwrap(SessionIndexCacheBannerModel.resolve(appStore: app, sessionStore: store))
+        XCTAssertFalse(offline.isSyncing)
+        try await capture("offline", rowID: preview.id, banner: offline.text)
+        store.networkReachabilityStatus = .satisfied
+        let warmup = store.beginConnectionWarmUp()
+        try await capture("syncing", rowID: preview.id, banner: L10n.text("ui.session_cache_syncing"))
+        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, consistency: .authoritative)
+        store.endConnectionWarmUp(warmup)
+        try await capture("live", rowID: live.id, banner: nil)
+        XCTAssertNil(store.sessionsByID[preview.id])
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory() -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("SessionIndexDiskCacheTests.\(UUID().uuidString)", isDirectory: true)
-        temporaryDirectories.append(url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
 
@@ -1551,25 +2166,17 @@ final class SessionIndexDiskCacheTests: XCTestCase {
     private func makeCachedRecord(
         id: String,
         projectID: String,
-        title: String = "Session",
-        preview: String? = "Preview",
         status: String = SessionStatus.completed.rawValue,
         recencyAt: Date
     ) -> CachedSessionIndexRecord {
         CachedSessionIndexRecord(
             id: id,
             projectID: projectID,
-            project: "Project",
-            dir: "/work/project",
-            title: title,
-            preview: preview,
-            status: status,
-            source: "codex",
+            status: CachedSessionIndexRecord.downgradedStatus(from: status, wasActive: false),
             runtimeProvider: "codex",
             createdAt: recencyAt.addingTimeInterval(-300),
             updatedAt: recencyAt,
             recencyAt: recencyAt,
-            branch: "main",
             parentSessionID: nil,
             sessionOrigin: nil,
             isPinned: false,

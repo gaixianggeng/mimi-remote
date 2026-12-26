@@ -8,98 +8,45 @@ import Foundation
 /// - 绝不落盘凭据、Token、Endpoint、聊天正文、附件、审批载荷、待输入请求或活跃 Turn ID；
 /// - 落盘与回放双端均把运行中 / 等待中状态保守降级为 `idle`，绝不伪造实时思考中或耗时。
 struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
-    static let maxTitleLength = 240
-    static let maxPreviewLength = 160
-
+    // title 可能来自首条消息或其首行，preview 是正文。不要在这个类型中添加自由文本、
+    // 分支名或远端路径。工作区名称和目录由当前档案已经记住的工作区提供。
     let id: SessionID
     let projectID: String
-    let project: String
-    let dir: String
-    let title: String
-    let preview: String?
     let status: String
-    let source: String
-    let runtimeProvider: String?
+    let runtimeProvider: String
     let createdAt: Date?
     let updatedAt: Date?
     let recencyAt: Date?
-    let branch: String?
     let parentSessionID: String?
     let sessionOrigin: String?
     let isPinned: Bool
     let wasActiveAtCapture: Bool
+    // 部分工作区刷新成功时，不给超时工作区的旧行续期。缺省值沿用快照时间。
+    var lastConfirmedAt: Date?
 
-    init(
-        id: SessionID,
-        projectID: String,
-        project: String,
-        dir: String,
-        title: String,
-        preview: String?,
-        status: String,
-        source: String,
-        runtimeProvider: String?,
-        createdAt: Date?,
-        updatedAt: Date?,
-        recencyAt: Date?,
-        branch: String?,
-        parentSessionID: String?,
-        sessionOrigin: String?,
-        isPinned: Bool,
-        wasActiveAtCapture: Bool = false
-    ) {
-        self.id = id
-        self.projectID = projectID
-        self.project = project
-        self.dir = dir
-        self.title = title
-        self.preview = preview
-        self.status = status
-        self.source = source
-        self.runtimeProvider = runtimeProvider
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.recencyAt = recencyAt
-        self.branch = branch
-        self.parentSessionID = parentSessionID
-        self.sessionOrigin = sessionOrigin
-        self.isPinned = isPinned
-        self.wasActiveAtCapture = wasActiveAtCapture
+    static func isOpaqueID(_ value: String) -> Bool {
+        // 只接受协议标识符。服务端有时以 cwd 兜底 projectID，不能把路径或地址当作 ID。
+        !value.isEmpty && value.utf8.count <= 160 && value.utf8.allSatisfy { byte in
+            switch byte {
+            case 48...57, 65...90, 97...122, 45, 95: true
+            default: false
+            }
+        }
     }
 
-    init?(session: AgentSession, isPinned: Bool) {
-        let trimmedID = session.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedProjectID = session.projectID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty,
-              !trimmedProjectID.isEmpty,
-              !session.isLocalDraft,
-              !session.isSubagentThread,
-              session.source != "debug"
-        else {
-            return nil
-        }
+    static func canCache(_ session: AgentSession) -> Bool {
+        isOpaqueID(session.id) && isOpaqueID(session.projectID)
+            && session.source != "local" && session.source != "debug"
+            && !session.isSubagentThread
+            && RuntimeFeatureSupport.isKnownRuntimeProvider(session.runtimeProvider ?? session.source)
+    }
 
-        let wasActive = Self.isActiveOrWaiting(session: session)
-        self.id = trimmedID
-        self.projectID = trimmedProjectID
-        self.project = Self.sanitizedSingleLine(session.project, maxLength: Self.maxTitleLength) ?? ""
-        self.dir = session.dir.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.title = Self.sanitizedSingleLine(session.title, maxLength: Self.maxTitleLength) ?? ""
-        self.preview = Self.sanitizedPreview(session.preview)
-        self.status = Self.downgradedStatus(from: session.status, wasActive: wasActive)
-        let normalizedSource = session.source.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.source = normalizedSource.isEmpty ? "codex" : normalizedSource
-        let normalizedProvider = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.runtimeProvider = normalizedProvider?.isEmpty == false ? normalizedProvider : nil
-        self.createdAt = session.createdAt
-        self.updatedAt = session.updatedAt
-        self.recencyAt = session.recencyAt
-        self.branch = Self.sanitizedSingleLine(session.gitBranchName, maxLength: 120)
-        self.parentSessionID = Self.normalizedOptionalID(session.spawnedFromThreadID, excluding: trimmedID)
-        let normalizedOrigin = session.sessionOrigin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.sessionOrigin = normalizedOrigin?.isEmpty == false ? normalizedOrigin : nil
-        self.isPinned = isPinned
-        self.wasActiveAtCapture = wasActive
+    var isSafeRecord: Bool {
+        Self.isOpaqueID(id) && Self.isOpaqueID(projectID)
+            && Self.isSafePersistedTerminalStatus(status)
+            && RuntimeFeatureSupport.knownRuntimeProviderSet.contains(runtimeProvider)
+            && (parentSessionID.map(Self.isOpaqueID) ?? true)
+            && (sessionOrigin == nil || sessionOrigin == "cli" || sessionOrigin == "other")
     }
 
     var orderingDate: Date {
@@ -109,33 +56,28 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
     /// 将磁盘记录安全回放为列表展示用的轻量 `AgentSession`。
     /// 即使磁盘记录本身包含旧版或手动写入的 running / waiting 状态，回放时也强制降级为 `idle`
     /// 并清空一切活跃回合、审批卡、输入请求与外部持有状态，对齐 #1687 真实性边界。
-    func hydratedSession(in workspace: AgentWorkspace?) -> AgentSession {
-        let safeStatus = Self.downgradedStatus(from: status, wasActive: false)
-        let safeSource = source == "local" ? "codex" : source
-        let resolvedProjectID = workspace?.id ?? projectID
-        let resolvedProject = workspace?.name ?? project
-        let resolvedDir = dir.isEmpty ? (workspace?.path ?? "") : dir
-        let minimalContext: SessionContextSnapshot? = branch.flatMap { value in
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return SessionContextSnapshot(git: SessionContextGitInfo(branch: trimmed))
+    func hydratedSession(in workspace: AgentWorkspace) -> AgentSession {
+        let title: String
+        if let timestamp = createdAt ?? updatedAt ?? recencyAt {
+            title = L10n.text("ui.session") + " · " + timestamp.formatted(date: .abbreviated, time: .shortened)
+        } else {
+            title = L10n.text("ui.unnamed_session")
         }
-
         return AgentSession(
             id: id,
-            projectID: resolvedProjectID,
-            project: resolvedProject,
-            dir: resolvedDir,
+            projectID: workspace.id,
+            project: workspace.name,
+            dir: workspace.path,
             title: title,
-            status: safeStatus,
-            source: safeSource,
+            status: Self.downgradedStatus(from: status, wasActive: wasActiveAtCapture),
+            source: runtimeProvider,
             runtimeProvider: runtimeProvider,
             harnessModelSelection: nil,
             resumeID: id,
             createdAt: createdAt,
             updatedAt: updatedAt,
             recencyAt: recencyAt,
-            preview: preview,
+            preview: nil,
             activeTurnID: nil,
             lastSeq: nil,
             revision: nil,
@@ -156,7 +98,7 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
             spawnedFromThreadID: Self.normalizedOptionalID(parentSessionID, excluding: id),
             sessionOrigin: sessionOrigin,
             cwdMissing: nil,
-            context: minimalContext
+            context: nil
         )
     }
 
@@ -206,28 +148,9 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
         }
     }
 
-    static func sanitizedPreview(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let stripped = SessionListPresentation.previewSourceText(raw)
-        return sanitizedSingleLine(stripped, maxLength: maxPreviewLength)
-    }
-
-    static func sanitizedSingleLine(_ raw: String?, maxLength: Int) -> String? {
-        guard let raw else { return nil }
-        let collapsed = raw
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !collapsed.isEmpty else { return nil }
-        guard collapsed.count > maxLength, maxLength > 1 else {
-            return collapsed
-        }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
-    }
-
     private static func normalizedOptionalID(_ raw: String?, excluding selfID: String) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
+              isOpaqueID(trimmed),
               trimmed != selfID else {
             return nil
         }
@@ -235,8 +158,29 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
     }
 }
 
+extension CachedSessionIndexRecord {
+    init?(session: AgentSession, isPinned: Bool) {
+        guard Self.canCache(session) else { return nil }
+        let wasActive = Self.isActiveOrWaiting(session: session)
+        let origin = session.sessionOrigin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.init(
+            id: session.id,
+            projectID: session.projectID,
+            status: Self.downgradedStatus(from: session.status, wasActive: wasActive),
+            runtimeProvider: CodexAppServerSessionRuntime.normalizedRuntimeProvider(session.runtimeProvider ?? session.source),
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+            recencyAt: session.recencyAt,
+            parentSessionID: Self.normalizedOptionalID(session.spawnedFromThreadID, excluding: session.id),
+            sessionOrigin: origin == "cli" || origin == "other" ? origin : nil,
+            isPinned: isPinned,
+            wasActiveAtCapture: wasActive
+        )
+    }
+}
+
 struct SessionIndexDiskCacheSnapshot: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 
     let schemaVersion: Int
     let profileID: String
@@ -310,6 +254,8 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         qos: .utility
     )
     private var mutationGenerationByProfileKey: [String: UInt64] = [:]
+    // 局部删除必须作用在已登记的最新快照上，否则会把其它工作区一并退回上次落盘的版本。
+    private var pendingSnapshots: [String: SessionIndexDiskCacheSnapshot] = [:]
 
     init(
         directoryURL: URL? = nil,
@@ -326,7 +272,8 @@ final class SessionIndexDiskCache: @unchecked Sendable {
             self.directoryURL = base
                 .appendingPathComponent("MimiRemote", isDirectory: true)
                 .appendingPathComponent("SessionIndexCache", isDirectory: true)
-                .appendingPathComponent("v\(SessionIndexDiskCacheSnapshot.currentSchemaVersion)", isDirectory: true)
+                // 保持原目录，读取时才能按 schemaVersion 清除旧的宽字段快照。
+                .appendingPathComponent("v1", isDirectory: true)
         }
     }
 
@@ -341,19 +288,12 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         }
         let profileKey = Self.profileKeyHash(for: normalizedProfileID)
         return withLock {
-            let fileURL = directoryURL.appendingPathComponent("\(profileKey).json", isDirectory: false)
-            guard fileManager.fileExists(atPath: fileURL.path) else {
-                removeManifestEntryLocked(profileKey: profileKey)
-                return nil
+            // A → B → A 可能早于后台写盘。已登记的空页也优先于磁盘旧数据。
+            if let pending = pendingSnapshots[profileKey] {
+                return validSnapshot(pending, profileID: normalizedProfileID, now: now)
             }
-            guard let data = try? Data(contentsOf: fileURL),
-                  let snapshot = try? Self.makeDecoder().decode(SessionIndexDiskCacheSnapshot.self, from: data),
-                  snapshot.schemaVersion == SessionIndexDiskCacheSnapshot.currentSchemaVersion,
-                  snapshot.profileID == normalizedProfileID,
-                  !isExpired(capturedAt: snapshot.capturedAt, now: now)
-            else {
-                try? fileManager.removeItem(at: fileURL)
-                removeManifestEntryLocked(profileKey: profileKey)
+            guard let snapshot = readSnapshotLocked(profileID: normalizedProfileID, profileKey: profileKey, now: now) else {
+                deleteSnapshotLocked(profileKey: profileKey)
                 return nil
             }
 
@@ -381,14 +321,15 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         }
         let effectiveNow = now ?? capturedAt
         let profileKey = Self.profileKeyHash(for: normalizedProfileID)
-        let boundedRecords = Self.boundedRecords(records, limit: configuration.maxSessionsPerHost)
+        let (generation, boundedRecords) = registerWrite(
+            profileKey: profileKey, profileID: normalizedProfileID, records: records, capturedAt: capturedAt
+        )
         let encoded = encodeFittingByteBudget(
             profileID: normalizedProfileID,
             records: boundedRecords,
             capturedAt: capturedAt
         )
         return withLock {
-            let generation = nextMutationGenerationLocked(for: profileKey)
             return commitEncodedSnapshotLocked(
                 encoded: encoded,
                 profileKey: profileKey,
@@ -434,11 +375,11 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         }
         let effectiveNow = now ?? capturedAt
         let profileKey = Self.profileKeyHash(for: normalizedProfileID)
-        let expectedGeneration = withLock { nextMutationGenerationLocked(for: profileKey) }
-        let boundedRecords = Self.boundedRecords(records, limit: configuration.maxSessionsPerHost)
-        ioQueue.async { [weak self] in
+        let (expectedGeneration, boundedRecords) = registerWrite(
+            profileKey: profileKey, profileID: normalizedProfileID, records: records, capturedAt: capturedAt
+        )
+        ioQueue.async {
             defer { completion?() }
-            guard let self else { return }
             let stillCurrent = self.withLock {
                 self.mutationGenerationByProfileKey[profileKey] == expectedGeneration
             }
@@ -489,6 +430,7 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         let profileKey = Self.profileKeyHash(for: normalizedProfileID)
         withLock {
             _ = nextMutationGenerationLocked(for: profileKey)
+            pendingSnapshots[profileKey] = nil
             deleteSnapshotLocked(profileKey: profileKey)
         }
     }
@@ -516,11 +458,54 @@ final class SessionIndexDiskCache: @unchecked Sendable {
             for key in Array(mutationGenerationByProfileKey.keys) {
                 mutationGenerationByProfileKey[key] = (mutationGenerationByProfileKey[key] ?? 0) &+ 1
             }
+            pendingSnapshots.removeAll()
             try? fileManager.removeItem(at: directoryURL)
         }
     }
 
     // MARK: - Internal Implementation
+
+    private func registerWrite(
+        profileKey: String, profileID: String, records: [CachedSessionIndexRecord], capturedAt: Date
+    ) -> (UInt64, [CachedSessionIndexRecord]) {
+        withLock {
+            let generation = nextMutationGenerationLocked(for: profileKey)
+            let bounded = Self.boundedRecords(records, limit: configuration.maxSessionsPerHost)
+            pendingSnapshots[profileKey] = SessionIndexDiskCacheSnapshot(
+                profileID: profileID, capturedAt: capturedAt, sessions: bounded
+            )
+            return (generation, bounded)
+        }
+    }
+
+    private func readSnapshotLocked(
+        profileID: String, profileKey: String, now: Date
+    ) -> SessionIndexDiskCacheSnapshot? {
+        let url = directoryURL.appendingPathComponent("\(profileKey).json", isDirectory: false)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count <= configuration.maxBytesPerHost,
+              let snapshot = try? Self.makeDecoder().decode(SessionIndexDiskCacheSnapshot.self, from: data)
+        else { return nil }
+        return validSnapshot(snapshot, profileID: profileID, now: now)
+    }
+
+    private func validSnapshot(
+        _ snapshot: SessionIndexDiskCacheSnapshot, profileID: String, now: Date
+    ) -> SessionIndexDiskCacheSnapshot? {
+        guard snapshot.schemaVersion == SessionIndexDiskCacheSnapshot.currentSchemaVersion,
+              snapshot.profileID == profileID,
+              !isExpired(capturedAt: snapshot.capturedAt, now: now)
+        else { return nil }
+
+        let records = snapshot.sessions.filter {
+            $0.isSafeRecord && !isExpired(capturedAt: $0.lastConfirmedAt ?? snapshot.capturedAt, now: now)
+        }
+        guard !records.isEmpty else { return nil }
+        return SessionIndexDiskCacheSnapshot(
+            profileID: profileID, capturedAt: snapshot.capturedAt,
+            sessions: Array(records.prefix(configuration.maxSessionsPerHost))
+        )
+    }
 
     private func mutateExistingSnapshot(
         profileID: String,
@@ -533,22 +518,19 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         let profileKey = Self.profileKeyHash(for: normalizedProfileID)
         withLock {
             let generation = nextMutationGenerationLocked(for: profileKey)
-            let fileURL = directoryURL.appendingPathComponent("\(profileKey).json", isDirectory: false)
-            guard fileManager.fileExists(atPath: fileURL.path),
-                  let data = try? Data(contentsOf: fileURL),
-                  let snapshot = try? Self.makeDecoder().decode(SessionIndexDiskCacheSnapshot.self, from: data),
-                  snapshot.schemaVersion == SessionIndexDiskCacheSnapshot.currentSchemaVersion,
-                  snapshot.profileID == normalizedProfileID,
-                  !isExpired(capturedAt: snapshot.capturedAt, now: now)
-            else {
+            let pending = pendingSnapshots.removeValue(forKey: profileKey)
+            let current: SessionIndexDiskCacheSnapshot?
+            if let pending {
+                current = validSnapshot(pending, profileID: normalizedProfileID, now: now)
+            } else {
+                current = readSnapshotLocked(profileID: normalizedProfileID, profileKey: profileKey, now: now)
+            }
+            guard let snapshot = current else {
                 deleteSnapshotLocked(profileKey: profileKey)
                 return
             }
-
             let updated = transform(snapshot.sessions)
-            guard updated != snapshot.sessions else {
-                return
-            }
+            guard pending != nil || updated != snapshot.sessions else { return }
             if updated.isEmpty {
                 deleteSnapshotLocked(profileKey: profileKey)
                 return
@@ -558,13 +540,16 @@ final class SessionIndexDiskCache: @unchecked Sendable {
                 records: updated,
                 capturedAt: snapshot.capturedAt
             )
-            _ = commitEncodedSnapshotLocked(
+            if !commitEncodedSnapshotLocked(
                 encoded: encoded,
                 profileKey: profileKey,
                 capturedAt: snapshot.capturedAt,
                 now: now,
                 expectedGeneration: generation
-            )
+            ) {
+                // 撤销后的裁剪写入失败，不能继续回放仍含已删除项的旧文件。
+                deleteSnapshotLocked(profileKey: profileKey)
+            }
         }
     }
 
@@ -578,6 +563,7 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         guard mutationGenerationByProfileKey[profileKey] == expectedGeneration else {
             return false
         }
+        pendingSnapshots[profileKey] = nil
         guard let encoded else {
             deleteSnapshotLocked(profileKey: profileKey)
             return false
@@ -760,13 +746,13 @@ final class SessionIndexDiskCache: @unchecked Sendable {
                 }
                 return lhs.id < rhs.id
             }
-            .filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            .filter { $0.isSafeRecord && seen.insert($0.id).inserted }
         return Array(sorted.prefix(max(1, limit)))
     }
 
     private static func normalizedProfileID(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return CachedSessionIndexRecord.isOpaqueID(trimmed) ? trimmed : nil
     }
 
     static func profileFileName(for profileID: String) -> String {

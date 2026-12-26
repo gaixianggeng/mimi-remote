@@ -304,6 +304,8 @@ final class SessionStore: ObservableObject {
     /// 当前展示的本地磁盘会话索引快照捕获时间。
     @Published private(set) var cachedSessionIndexCapturedAt: Date?
     var cachedSessionIndexProfileID: String?
+    var sessionIndexConfirmedAtByID: [SessionID: Date] = [:]
+    var sessionIndexNextCursorByScope: [WorkspaceDirectorySessionScopeKey: String] = [:]
     var hasObservedLiveSessionIndexForActiveScope = false
     var sessionIndexDiskCachePersistTask: Task<Void, Never>?
     var appStoreConnectionTerminationCancellable: AnyCancellable?
