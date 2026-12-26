@@ -47,7 +47,8 @@ final class ComposerLayoutHandoff {
         let snapshots = composers.values.map { $0.snapshot() }
         guard let snapshot = snapshots.first(where: \.isEditing)
             ?? snapshots.first(where: { $0.panel != nil })
-            ?? snapshots.first(where: { $0.collapsedLease != nil }) else {
+            ?? snapshots.first(where: { $0.collapsedLease != nil })
+            ?? snapshots.first(where: { $0.selection?.readingAnchor != nil }) else {
             pending = nil
             return
         }
@@ -112,7 +113,7 @@ extension ComposerView {
         let lease = sessionStore.currentSelectionLease()
         let saved = composerTextSubmitBridge.collapsedSelection
         let selection = isComposerCollapsed && saved?.contentRevision == composerState.contentRevision
-            ? saved?.value : composerTextSubmitBridge.layoutSelection(for: lease)
+            ? saved?.value : composerTextSubmitBridge.layoutSelection(for: lease, includeReading: !isComposerCollapsed)
         return ComposerLayoutHandoff.Snapshot(
             scope: activeComposerDraftScope,
             isEditing: composerTextSubmitBridge.isEditing,
@@ -136,6 +137,8 @@ extension ComposerView {
             if let selection = snapshot.selection, selection.lease == lease {
                 composerTextSubmitBridge.collapsedSelection = (composerState.contentRevision, selection)
             }
+        } else if snapshot.collapsedLease == nil, let selection = snapshot.selection {
+            composerTextSubmitBridge.restoreReadingPosition(selection, store: sessionStore)
         }
         guard let panel = snapshot.panel else { return }
         // 旧树里的同一面板正随换树做退场转场。此时呈现会被 UIKit 拒绝，SwiftUI 随即把状态复位，

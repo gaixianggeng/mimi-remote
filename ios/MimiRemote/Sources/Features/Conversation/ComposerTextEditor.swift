@@ -55,6 +55,7 @@ struct ComposerLayoutSelection: Equatable {
             // 必须先结束这次自动滚动，否则其后续帧会覆盖下方按实际尺寸恢复的视口。
             if editor.isScrollAnimating { editor.stopScrollingAndZooming() }
             editor.restoreViewport(readingAnchor: readingAnchor)
+            if requestFocus, readingAnchor != nil { editor.rememberReadingAfterHandoff() }
         }
     }
 }
@@ -109,12 +110,30 @@ final class ComposerTextSubmitBridge {
         isEditing && activeTextView?.hasMarkedText == true
     }
 
-    func layoutSelection(for lease: SessionSelectionLease) -> ComposerLayoutSelection? {
-        guard let editor = activeTextView, editor.isFirstResponder, !editor.hasMarkedText else { return nil }
+    func layoutSelection(
+        for lease: SessionSelectionLease, includeReading: Bool = false
+    ) -> ComposerLayoutSelection? {
+        guard let editor = activeTextView, !editor.hasMarkedText else { return nil }
+        if !editor.isFirstResponder {
+            guard includeReading, editor.traitCollection.userInterfaceIdiom == .pad, editor.window != nil,
+                  editor.contentOffset.y > -editor.adjustedContentInset.top + 1 else { return nil }
+        }
         return ComposerLayoutSelection(
             lease: lease, text: editor.text ?? "", range: editor.selectedRange,
             readingAnchor: editor.readingAnchor
         )
+    }
+
+    // 未聚焦的长稿换树只交还阅读位置。等新输入区装入草稿后再核对，不能请求焦点或写回选区。
+    func restoreReadingPosition(_ selection: ComposerLayoutSelection, store: SessionStore) {
+        guard let anchor = selection.readingAnchor else { return }
+        DispatchQueue.main.async { [weak self, weak store] in
+            guard let editor = self?.activeTextView, !editor.isFirstResponder, !editor.hasMarkedText,
+                  editor.canRestoreViewport, store?.isSelectionLeaseCurrent(selection.lease) == true,
+                  let text = editor.text, text.utf16.elementsEqual(selection.text.utf16) else { return }
+            editor.layoutIfNeeded()
+            editor.restoreViewport(readingAnchor: anchor)
+        }
     }
 
     /// 恢复面板时用来找当前窗口的呈现链。
@@ -652,6 +671,27 @@ final class CommandSubmitTextView: UITextView {
 
     private var viewportBeforeResize: Viewport?
     private var lastReadingAnchor: ComposerReadingAnchor?
+    private var handoffReading: (selection: NSRange, length: Int, beganAt: TimeInterval)?
+
+    fileprivate func rememberReadingAfterHandoff() {
+        handoffReading = (selectedRange, textStorage.length, ProcessInfo.processInfo.systemUptime)
+    }
+
+    // 键盘在新编辑器接管后还可能异步请求把原选区滚到屏幕内。用户仍在同一段落
+    // 回看时才忽略这种请求，实际拖动、改选区、输入和其他目标的滚动照常进行。
+    override func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
+        if animated, contentOffset != self.contentOffset, let handoffReading {
+            if ProcessInfo.processInfo.systemUptime - handoffReading.beganAt <= ComposerLayoutHandoff.restoreWindow,
+               handoffReading.selection == selectedRange, handoffReading.length == textStorage.length,
+               !hasMarkedText, let caret = editableCaret, let lastReadingAnchor,
+               readingAnchor == lastReadingAnchor,
+               CGRect(origin: contentOffset, size: bounds.size).intersects(caretRect(for: caret)) {
+                return
+            }
+            self.handoffReading = nil
+        }
+        super.setContentOffset(contentOffset, animated: animated)
+    }
 
     override var frame: CGRect {
         willSet { captureViewportBeforeResize(to: newValue.width) }
@@ -661,7 +701,7 @@ final class CommandSubmitTextView: UITextView {
         willSet { captureViewportBeforeResize(to: newValue.width) }
     }
 
-    private var canRestoreViewport: Bool {
+    fileprivate var canRestoreViewport: Bool {
         !isRetiredFromComposer && !isTracking && !isDragging && !isDecelerating
     }
 

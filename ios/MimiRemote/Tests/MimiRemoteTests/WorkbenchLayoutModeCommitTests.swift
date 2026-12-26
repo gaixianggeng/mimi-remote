@@ -290,11 +290,85 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(reading.selectedRange, NSRange(location: draft.utf16.count - 8, length: 5))
         XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1,
                        "主动上滚阅读时，切换布局不能把视口拖回文末选区")
+        // 系统窗口换树后，键盘结束重排时还会再次要求显示原来离屏的选区。
+        let tail = CGPoint(x: 0, y: reading.contentSize.height - reading.bounds.height)
+        func scrollToEnd() {
+            reading.setContentOffset(tail, animated: true)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+            } while reading.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertFalse(reading.isScrollAnimating)
+        }
+        reading.setContentOffset(reading.contentOffset, animated: true)
+        scrollToEnd()
+        XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1)
+        reading.selectedRange = NSRange(location: draft.utf16.count, length: 0)
+        scrollToEnd()
+        XCTAssertEqual(reading.contentOffset.y, tail.y, accuracy: 1)
+        reading.selectedRange = NSRange(location: draft.utf16.count - 8, length: 5)
         handoff.capture()
         store.reserveSelectionIntent()
         let changed = try replacementEditor(after: reading, id: ranges.count + 2)
         XCTAssertEqual(changed.text, draft)
         XCTAssertEqual(changed.selectedRange.length, 0, "同名草稿的导航意图已经改变，不沿用旧选区")
+    }
+
+    func testHandoffKeepsLongDraftReadingPositionWithoutRestoringFocus() throws {
+        let suite = "DraftReading.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "reading", title: "Reading")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let handoff = ComposerLayoutHandoff()
+        func root(_ id: Int) -> some View {
+            ComposerView(availableWidth: id.isMultiple(of: 2) ? 900 : 472)
+                .id(id)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, handoff)
+                .defaultAppStorage(defaults)
+        }
+        let hosted = makeHostedView(root(0))
+        defer { hosted.teardown() }
+        hosted.host.traitOverrides.userInterfaceIdiom = .pad
+        hosted.pump()
+        var input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let draft = (1...240).map { "第\($0)行继续核对草稿内容" }.joined(separator: " ")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        hosted.pump()
+        XCTAssertTrue(input.resignFirstResponder())
+        hosted.pump()
+
+        for index in 1...3 {
+            let offset = draft.utf16.count / (index + 1)
+            let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: offset))
+            let y = input.caretRect(for: marker).minY - 30
+            input.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            input.layoutIfNeeded()
+            XCTAssertTrue(input.bounds.intersects(input.caretRect(for: marker)))
+            handoff.capture()
+            if index == 3 { store.reserveSelectionIntent() }
+            hosted.host.rootView = root(index)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+                if let next = editor(in: hosted.host.view), next !== input, next.bounds.height > 80 { break }
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            let next = try XCTUnwrap(editor(in: hosted.host.view))
+            XCTAssertFalse(next === input)
+            XCTAssertEqual(next.text, draft)
+            XCTAssertFalse(next.isFirstResponder)
+            let position = try XCTUnwrap(next.position(from: next.beginningOfDocument, offset: offset))
+            XCTAssertEqual(next.bounds.intersects(next.caretRect(for: position)), index < 3)
+            input = next
+        }
     }
 
     func testEditingInNarrowWindowClearsPreviousCollapseAndReleasesLayoutOnExit() throws {
