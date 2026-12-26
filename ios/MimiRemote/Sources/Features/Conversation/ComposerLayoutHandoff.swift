@@ -15,6 +15,7 @@ final class ComposerLayoutHandoff {
         let isEditing: Bool
         let panel: Panel?
         var selection: ComposerLayoutSelection? = nil
+        var collapsedLease: SessionSelectionLease? = nil
     }
 
     /// 新输入框通常在换树的下一帧出现。过期的记录不再恢复，
@@ -45,7 +46,8 @@ final class ComposerLayoutHandoff {
     func capture(now: Date = Date()) {
         let snapshots = composers.values.map { $0.snapshot() }
         guard let snapshot = snapshots.first(where: \.isEditing)
-            ?? snapshots.first(where: { $0.panel != nil }) else {
+            ?? snapshots.first(where: { $0.panel != nil })
+            ?? snapshots.first(where: { $0.collapsedLease != nil }) else {
             pending = nil
             return
         }
@@ -107,11 +109,16 @@ extension ComposerView {
         } else {
             nil
         }
+        let lease = sessionStore.currentSelectionLease()
+        let saved = composerTextSubmitBridge.collapsedSelection
+        let selection = isComposerCollapsed && saved?.contentRevision == composerState.contentRevision
+            ? saved?.value : composerTextSubmitBridge.layoutSelection(for: lease)
         return ComposerLayoutHandoff.Snapshot(
             scope: activeComposerDraftScope,
             isEditing: composerTextSubmitBridge.isEditing,
             panel: panel,
-            selection: composerTextSubmitBridge.layoutSelection(for: sessionStore.currentSelectionLease())
+            selection: selection,
+            collapsedLease: isComposerCollapsed ? lease : nil
         )
     }
 
@@ -122,12 +129,12 @@ extension ComposerView {
         guard let snapshot = handoff.consume(scope: activeComposerDraftScope) else { return }
         if snapshot.isEditing {
             // 复用“点开输入框”的一次性焦点请求，由新的 UITextView 自己接手第一响应者。
-            expandComposer()
-            if let selection = snapshot.selection, let requestID = composerTextFocusRequestID {
-                composerTextSubmitBridge.pendingLayoutSelection = .init(
-                    requestID: requestID, revision: composerTextExternalRevision,
-                    selection: selection, store: sessionStore
-                )
+            expandComposer(restoring: snapshot.selection)
+        } else if let lease = snapshot.collapsedLease, sessionStore.isSelectionLeaseCurrent(lease) {
+            // 主动收起也会结束组词。随后执行的延迟换树不能立刻重新展开输入卡。
+            isComposerCollapsed = true
+            if let selection = snapshot.selection, selection.lease == lease {
+                composerTextSubmitBridge.collapsedSelection = (composerState.contentRevision, selection)
             }
         }
         guard let panel = snapshot.panel else { return }

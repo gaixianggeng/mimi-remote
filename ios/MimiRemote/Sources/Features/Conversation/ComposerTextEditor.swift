@@ -35,14 +35,22 @@ struct ComposerLayoutSelection: Equatable {
     let range: NSRange
     let readingLocation: Int?
 
-    func restore(in editor: CommandSubmitTextView) {
+    func restore(in editor: CommandSubmitTextView, requestFocus: Bool = false) {
         // 只接手相同正文上的 UTF-16 位置，不能用规范等价的 String 比较替代。
-        guard editor.isFirstResponder, !editor.isRetiredFromComposer, !editor.hasMarkedText,
+        guard editor.isFirstResponder || requestFocus, !editor.isRetiredFromComposer, !editor.hasMarkedText,
               let current = editor.text, current.utf16.elementsEqual(text.utf16),
               range == TextSelectionPolicy.clampedRange(range, in: current) else { return }
-        editor.selectedRange = range
-        editor.layoutIfNeeded()
-        editor.restoreViewport(readingLocation: readingLocation)
+        UIView.performWithoutAnimation {
+            // 先交还选区再聚焦，否则 UIKit 会先按默认文末位置开始滚动，覆盖新视口。
+            editor.selectedRange = range
+            if requestFocus { editor.becomeFirstResponder() }
+            guard editor.isFirstResponder else { return }
+            editor.layoutIfNeeded()
+            // TextKit 此时可能已按初始单行高度启动滚动。换树后的首轮排版会重新测高，
+            // 必须先结束这次自动滚动，否则其后续帧会覆盖下方按实际尺寸恢复的视口。
+            if editor.isScrollAnimating { editor.stopScrollingAndZooming() }
+            editor.restoreViewport(readingLocation: readingLocation)
+        }
     }
 }
 
@@ -54,16 +62,27 @@ final class ComposerTextSubmitBridge {
         weak var store: SessionStore?
 
         @MainActor
-        func restore(in editor: CommandSubmitTextView, revision: Int?) {
+        func restore(in editor: CommandSubmitTextView, revision: Int?, requestFocus: Bool = false) {
             // 等待焦点请求期间可能已切换电脑或重新选择会话，恢复选区前再核对一次。
             guard self.revision == revision, store?.isSelectionLeaseCurrent(selection.lease) == true else { return }
-            selection.restore(in: editor)
+            selection.restore(in: editor, requestFocus: requestFocus)
         }
     }
 
     private weak var textView: CommandSubmitTextView?
     var latestInputRevision: UInt64 = 0
     var pendingLayoutSelection: PendingLayoutSelection?
+    var collapsedSelection: (contentRevision: UInt64, value: ComposerLayoutSelection)?
+
+    func rememberSelectionBeforeCollapse(lease: SessionSelectionLease, contentRevision: UInt64) {
+        collapsedSelection = layoutSelection(for: lease).map { (contentRevision, $0) }
+    }
+
+    func consumeCollapsedSelection(contentRevision: UInt64) -> ComposerLayoutSelection? {
+        defer { collapsedSelection = nil }
+        guard collapsedSelection?.contentRevision == contentRevision else { return nil }
+        return collapsedSelection?.value
+    }
 
     private var activeTextView: CommandSubmitTextView? {
         guard let textView, !textView.isRetiredFromComposer else {
@@ -362,12 +381,13 @@ struct ComposerTextView: UIViewRepresentable {
         let selection = submitBridge.pendingLayoutSelection
         submitBridge.pendingLayoutSelection = nil
         DispatchQueue.main.async { [weak textView, weak coordinator] in
-            let wasFocused = textView?.isFirstResponder == true
-            textView?.becomeFirstResponder()
             // 此时新树已经同步完草稿。旧回调不能抢走更新的请求、外部改稿或用户自己点选的位置。
-            if let selection, selection.requestID == requestID, requestBinding.wrappedValue == requestID,
-               !wasFocused, let textView {
-                selection.restore(in: textView, revision: coordinator?.lastAppliedExternalRevision)
+            guard requestBinding.wrappedValue == requestID else { return }
+            if let textView, !textView.isFirstResponder, !textView.isRetiredFromComposer {
+                if let selection, selection.requestID == requestID {
+                    selection.restore(in: textView, revision: coordinator?.lastAppliedExternalRevision, requestFocus: true)
+                }
+                if !textView.isFirstResponder { textView.becomeFirstResponder() }
             }
             // token 属于父 View，是跨 UIView 重建的一次性事实；消费后立即清空。
             // 即使当前 UITextView 已在转场中销毁，也不能把旧请求留给下一个实例。

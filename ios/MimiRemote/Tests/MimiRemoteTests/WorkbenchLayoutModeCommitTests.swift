@@ -208,6 +208,22 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         }
         let hosted = makeHostedView(root(0))
         defer { hosted.teardown() }
+        func replacementEditor(after previous: CommandSubmitTextView, id: Int) throws -> CommandSubmitTextView {
+            // 新树先以单行高度出现，之后异步接手焦点和正文高度。只等这两个布局条件，
+            // 不依赖固定一帧，也不把选区或滚动结果当作等待条件。
+            let height = previous.bounds.height
+            hosted.host.rootView = root(id)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+                if let next = editor(in: hosted.host.view), next !== previous, next.isFirstResponder,
+                   abs(next.bounds.height - height) <= 1 {
+                    return next
+                }
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            XCTFail("新的草稿编辑器未接手焦点或未恢复同宽下的编辑高度")
+            return try XCTUnwrap(editor(in: hosted.host.view))
+        }
         var active = try XCTUnwrap(editor(in: hosted.host.view))
         XCTAssertTrue(active.becomeFirstResponder())
         // UIKit 已经开始组词，回写 SwiftUI 前跨过分界也不能把旧编辑器换掉。
@@ -227,7 +243,11 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertTrue(commits.isEmpty)
         active.insertText("你好")
         active.delegate?.textViewDidChange?(active)
-        hosted.pump()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while scheduled.isEmpty, ProcessInfo.processInfo.systemUptime < deadline {
+            hosted.pump()
+        }
+        XCTAssertFalse(scheduled.isEmpty, "组词结束后应重新调度布局切换")
         XCTAssertTrue(commits.isEmpty)
         runScheduled()
         XCTAssertFalse(handoff.hasActiveComposition)
@@ -252,9 +272,7 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
             let original = active.caretRect(for: originalEnd)
             XCTAssertTrue(active.bounds.intersects(original), "原选区 \(original) 应在 \(active.bounds) 内")
             handoff.capture()
-            hosted.host.rootView = root(index + 1)
-            hosted.pump()
-            let replacement = try XCTUnwrap(editor(in: hosted.host.view))
+            let replacement = try replacementEditor(after: active, id: index + 1)
             XCTAssertFalse(active === replacement)
             XCTAssertTrue(replacement.isFirstResponder)
             XCTAssertEqual(replacement.text, draft)
@@ -268,19 +286,69 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         active.setContentOffset(.zero, animated: false)
         active.layoutIfNeeded()
         handoff.capture()
-        hosted.host.rootView = root(ranges.count + 1)
-        hosted.pump()
-        let reading = try XCTUnwrap(editor(in: hosted.host.view))
+        let reading = try replacementEditor(after: active, id: ranges.count + 1)
         XCTAssertEqual(reading.selectedRange, NSRange(location: draft.utf16.count - 8, length: 5))
         XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1,
                        "主动上滚阅读时，切换布局不能把视口拖回文末选区")
         handoff.capture()
         store.reserveSelectionIntent()
-        hosted.host.rootView = root(ranges.count + 2)
-        hosted.pump()
-        let changed = try XCTUnwrap(editor(in: hosted.host.view))
+        let changed = try replacementEditor(after: reading, id: ranges.count + 2)
         XCTAssertEqual(changed.text, draft)
         XCTAssertEqual(changed.selectedRange.length, 0, "同名草稿的导航意图已经改变，不沿用旧选区")
+    }
+
+    func testEditingInNarrowWindowClearsPreviousCollapseAndReleasesLayoutOnExit() throws {
+        let suite = "ComposerResize.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "resize", title: "Resize")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let theme = ThemeStore(defaults: defaults)
+        let gate = makeGate()
+        func composer(width: CGFloat, initial: Bool = false) -> some View {
+            ComposerView(availableWidth: width, initialComposerCollapsed: initial)
+                .id(initial)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, gate.composerHandoff)
+                .defaultAppStorage(defaults)
+                .transaction { $0.disablesAnimations = true }
+        }
+        let hosted = makeHostedView(composer(width: 700, initial: true))
+        defer { hosted.teardown() }
+        XCTAssertNil(editor(in: hosted.host.view))
+        gate.composerHandoff.capture()
+        hosted.host.rootView = composer(width: 700)
+        hosted.pump()
+        XCTAssertNil(editor(in: hosted.host.view), "主动收起后若立即切换导航，输入卡仍应保持收起")
+        hosted.host.rootView = composer(width: 400)
+        hosted.pump()
+        let active = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(active.becomeFirstResponder())
+        active.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        active.delegate?.textViewDidChange?(active)
+        hosted.pump()
+        hosted.host.rootView = composer(width: 600)
+        hosted.pump()
+        XCTAssertTrue(editor(in: hosted.host.view) === active)
+        XCTAssertTrue(active.isFirstResponder)
+        XCTAssertNotNil(active.markedTextRange)
+
+        var commits = 0
+        gate.request { commits += 1 }
+        runScheduled()
+        XCTAssertEqual(commits, 0)
+        // 收起箭头先结束编辑，随即停用旧编辑器，下一轮的组词回调已被取消。
+        XCTAssertTrue(active.resignFirstResponder())
+        active.retireFromComposer()
+        hosted.pump()
+        runScheduled()
+        XCTAssertEqual(commits, 1)
+        runScheduled()
+        XCTAssertEqual(commits, 1)
     }
 
     func testLayoutSelectionSkipsUnfocusedMarkedOrReplacedText() throws {
@@ -297,6 +365,12 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         editor.text = "éx"
         editor.selectedRange = NSRange(location: 1, length: 0)
         let selection = try XCTUnwrap(bridge.layoutSelection(for: lease))
+        bridge.rememberSelectionBeforeCollapse(lease: lease, contentRevision: 4)
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 5))
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 4))
+        bridge.rememberSelectionBeforeCollapse(lease: lease, contentRevision: 5)
+        XCTAssertEqual(bridge.consumeCollapsedSelection(contentRevision: 5), selection)
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 5))
         editor.selectedRange = NSRange(location: 0, length: 0)
         let undo = editor.undoManager
         let couldUndo = undo?.canUndo
