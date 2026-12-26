@@ -838,6 +838,7 @@ export class AgyCatalog {
 const HISTORY_CACHE_LIMIT = 8;
 
 export interface ResumeHistory {
+  revision: string;
   turns: Turn[];
   origins: CursorOrigins;
   nativeTurnCount: number;
@@ -857,7 +858,6 @@ export class AgyHistoryStore {
   private readonly cache = new Map<
     string,
     ResumeHistory & {
-      revision: string;
       membership: string;
       rosterRevision: string;
       swarmHistory?: Turn[];
@@ -888,18 +888,22 @@ export class AgyHistoryStore {
   /** 续聊已持有共享 ACP，只读同来源的本地历史，不能重入目录查询或另开一次回放。 */
   async historyForResume(
     sessionId: string, cwd: string, origin: AgySessionOrigin, roster: SwarmSnapshot,
+    previous?: ResumeHistory,
   ): Promise<ResumeHistory | undefined> {
     const disk = await this.backend.diskRevision?.(sessionId, origin);
     if (!disk) return undefined;
+    const revision = JSON.stringify([origin, cwd, disk.signature]);
+    if (previous?.revision === revision) return previous;
     if (disk.transcriptPath && this.backend.loadTranscriptTurns) {
       const native = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false, roster.members, true);
       if (!native.length) return undefined;
+      // 复核时若转写在读取期间又有变化，不能用半途的快照预留回合。
+      if (previous && (await this.backend.diskRevision?.(sessionId, origin))?.signature !== disk.signature) return undefined;
       const projected = this.projectHistory(sessionId, native);
-      return { ...projected, ...turnOrdinals(sessionId, native.length, projected.turns) };
+      return { revision, ...projected, ...turnOrdinals(sessionId, native.length, projected.turns) };
     }
     // 只有数据库时，历史来自此前的 session/load。不能把过期、运行中或其他目录的快照当成完整历史。
     const cached = this.cache.get(sessionId);
-    const revision = JSON.stringify([origin, cwd, disk.signature]);
     const rosterRevision = roster.availability === "available" ? JSON.stringify(roster.members) : "unavailable";
     if (!cached || cached.running || cached.holderActive || cached.revision !== revision || cached.rosterRevision !== rosterRevision) {
       return undefined;

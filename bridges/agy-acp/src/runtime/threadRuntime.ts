@@ -199,6 +199,7 @@ export interface RuntimeHost {
   projectReplay?(threadId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins };
   historyForResume?(
     threadId: string, cwd: string, appDataDirName: string | undefined, roster: SwarmSnapshot,
+    previous?: ResumeHistory,
   ): Promise<ResumeHistory | undefined>;
   existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
   existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
@@ -365,7 +366,7 @@ export class ThreadRuntime {
         .catch(() => undefined);
       if (history && history.nativeTurnCount >= this.historyNativeCount) {
         const result = await client.sessionResume(this.threadId, this.cwd);
-        if (result) return { result, history, diskInfo: history };
+        if (result) return { result, history, resumed: true as const };
       }
     }
 
@@ -378,7 +379,7 @@ export class ThreadRuntime {
       origins: projected?.origins ?? new Map(),
       nativeTurnCount: nativeTurns.length,
     };
-    return { result, history, diskInfo: undefined };
+    return { result, history, resumed: false as const };
   }
 
   async startTurn(req: TurnStartRequest): Promise<Turn> {
@@ -389,6 +390,7 @@ export class ThreadRuntime {
     this.cancelIdleClose();
 
     let client: AcpClient | undefined;
+    let resumeInfo: ResumeHistory | undefined;
     try {
       const preservingPermissions = req.preservePermissions === true;
       const planMode = req.planMode === true;
@@ -416,15 +418,17 @@ export class ThreadRuntime {
       // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
       client = await this.host.acquireClient(this.appDataDirName, this.threadId);
       const roster = this.persisted ? await this.readRoster() : undefined;
-      let resumeInfo: ResumeHistory | undefined;
       if (client !== this.client) {
         this.detachSessionHandlers();
-        const { result, history, diskInfo } = await this.restoreForTurn(client, roster);
+        const { result, history, resumed } = await this.restoreForTurn(client, roster);
         this.attachClient(client, this.threadId);
-        this.historyTurns = history.turns;
-        this.liveOrigins = history.origins;
-        this.historyNativeCount = history.nativeTurnCount;
-        resumeInfo = diskInfo;
+        if (resumed) {
+          resumeInfo = history;
+        } else {
+          this.historyTurns = history.turns;
+          this.liveOrigins = history.origins;
+          this.historyNativeCount = history.nativeTurnCount;
+        }
         this.recordSessionMeta(result, false);
       }
 
@@ -457,6 +461,20 @@ export class ThreadRuntime {
         }
       }
 
+      // resume 和设置权限期间可能有完整的新回合落盘。预留编号前按同一版本更新历史与原生计数。
+      if (resumeInfo && roster) {
+        const current = await this.host.historyForResume?.(this.threadId, this.cwd, this.appDataDirName, roster, resumeInfo)
+          .catch(() => undefined);
+        if (!current || current.nativeTurnCount < resumeInfo.nativeTurnCount) {
+          throw new RpcError(ErrorCode.internalError, "Cannot verify history after session/resume. Refresh and retry.", {
+            accepted: false, retryable: true,
+          });
+        }
+        this.historyTurns = current.turns;
+        this.liveOrigins = current.origins;
+        this.historyNativeCount = current.nativeTurnCount;
+        resumeInfo = current;
+      }
       const diskInfo = this.persisted
         ? resumeInfo ?? (await this.host.existingTurnInfo?.(this.threadId, this.cwd, this.appDataDirName).catch(() => undefined))
           ?? {
@@ -536,6 +554,8 @@ export class ThreadRuntime {
       client = undefined;
       return turn.snapshot(false);
     } catch (error) {
+      // 预留之前失败时重新恢复，避免下一次直接复用尚未核实历史的连接。
+      if (resumeInfo && client === this.client) await this.closeClient();
       if (client) this.host.releaseClient?.(client, this.appDataDirName);
       this.stopExternalWriteMonitor();
       this.externalWriteBaseline = undefined;

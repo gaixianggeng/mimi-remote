@@ -199,8 +199,8 @@ export function createApp(options: AppOptions): App {
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
     projectReplay: (threadId, nativeTurns) => history.projectHistory(threadId, nativeTurns),
-    historyForResume: (threadId, cwd, appDataDirName, roster) =>
-      history.historyForResume(threadId, cwd, originFor(appDataDirName), roster),
+    historyForResume: (threadId, cwd, appDataDirName, roster, previous) =>
+      history.historyForResume(threadId, cwd, originFor(appDataDirName), roster, previous),
     existingTurnCount: (threadId, cwd, appDataDirName) =>
       historyRef?.persistedTurnCount(threadId, cwd, originFor(appDataDirName)) ?? Promise.resolve(0),
     existingTurnInfo: (threadId, cwd, appDataDirName) =>

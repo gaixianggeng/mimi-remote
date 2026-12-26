@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
@@ -98,6 +99,72 @@ test("desktop resume uses its own transcript and mode and sends just one prompt"
   expect(JSON.stringify(live[2])).toContain("fresh reply");
   expect(JSON.stringify(h.events)).not.toContain("old tail");
   expect(h.methods()).toEqual(["session/resume", "session/prompt"]);
+});
+
+test("a complete turn appended during resume is visible before reserving the next turn", async () => {
+  const h = await setup({
+    onResume: () => {
+      appendFileSync(path.join(h.logs, "transcript_full.jsonl"), [
+        "",
+        JSON.stringify({ step_index: 4, type: "USER_INPUT", status: "DONE", content: "third question" }),
+        JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "third answer" }),
+      ].join("\n"));
+      return { result: {} };
+    },
+  }, desktop);
+  const before = await h.history();
+  expect(before).toHaveLength(2);
+  const { turn } = await h.start({ sandbox: "read-only" });
+  const live = await h.history();
+  expect(h.methods()).toEqual(["session/resume", "session/set_mode", "session/prompt"]);
+  expect(live.slice(0, 2)).toEqual(before);
+  expect({ newId: turn.id, visible: live.map((t) => t.id) }).toEqual({
+    newId: `${threadId}:turn:4`, visible: [1, 2, 3, 4].map((n) => `${threadId}:turn:${n}`),
+  });
+  expect(live[2]?.items).toMatchObject([{ content: [{ text: "third question" }] }, { text: "third answer" }]);
+  expect(live[3]?.items[0]).toMatchObject({ clientId: "new-local", content: [{ text: "continue" }] });
+  expect(JSON.stringify(h.events)).not.toContain("third answer");
+  const overlay = JSON.parse(await readFile(path.join(home, "state", "overlay.json"), "utf8"));
+  expect(overlay.sessions[threadId].turnAttempts).toMatchObject([{ turnId: turn.id, afterPersistedTurnCount: 3 }]);
+});
+
+test("a truncated transcript during resume rejects before sending and a retry restores again", async () => {
+  let truncate = true;
+  const h = await setup({
+    onResume: () => {
+      if (truncate) {
+        truncate = false;
+        writeFileSync(path.join(h.logs, "transcript_full.jsonl"), [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "first question" }),
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "first answer" }),
+        ].join("\n"));
+      }
+      return { result: {} };
+    },
+  });
+  const transcript = path.join(h.logs, "transcript_full.jsonl");
+  const original = await readFile(transcript);
+  await expect(h.start()).rejects.toThrow('"accepted":false');
+  expect(h.methods()).toEqual(["session/resume", "session/close"]);
+  expect(JSON.stringify(h.events)).not.toContain("turn/started");
+  await writeFile(transcript, original);
+  const { turn } = await h.start();
+  expect(turn.id).toBe(`${threadId}:turn:3`);
+  expect((await h.history())[1]?.items.at(-1)).toMatchObject({ text: "second answer" });
+  expect(h.methods()).toEqual(["session/resume", "session/close", "session/resume", "session/prompt"]);
+});
+
+test("a database-only cache invalidated during resume cannot reserve a stale ordinal", async () => {
+  const h = await setup({
+    onResume: () => {
+      appendFileSync(h.db, "external write");
+      return { result: {} };
+    },
+  }, cli, false);
+  await h.history();
+  await expect(h.start()).rejects.toThrow('"retryable":true');
+  expect(h.methods()).toEqual(["session/load", "session/close", "session/resume", "session/close"]);
+  expect(JSON.stringify(h.events)).not.toContain("turn/started");
 });
 
 test("empty resume result still applies explicit restrictions and model controls before prompt", async () => {
