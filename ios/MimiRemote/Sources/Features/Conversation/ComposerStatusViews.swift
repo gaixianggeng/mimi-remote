@@ -1551,15 +1551,11 @@ extension ComposerView {
     /// 单纯正在电脑端运行（无接管/等待/报错）和非阻断额度接近上限提示保持单行，展开输入后仍可在状态托盘查看。
     var phoneComposerNeedsAttention: Bool {
         let ownershipNotice = sessionStore.selectedOwnershipNotice
-        let missingDirectoryNotice = sessionStore.selectedSession?.cwdMissing == true
-            ? sessionStore.selectedSessionControlNotice
-            : nil
-        // 与 composerStatusTray 保持一致：已有 ownershipNotice 且非目录缺失时，不叠加通用只读控制提示。
-        let effectiveSessionControlNotice = (ownershipNotice == nil || missingDirectoryNotice != nil)
-            ? sessionStore.selectedSessionControlNotice
-            : nil
+        // 与状态托盘一致：明确的电脑持有提示替代通用只读原因，但不能盖住目录缺失。
+        let showsControlNotice = sessionStore.selectedSession?.cwdMissing == true
+            || (ownershipNotice == nil && sessionStore.selectedSessionControlNotice != nil)
         return PhoneComposerPresentation.needsAttention(
-            hasSessionControlNotice: effectiveSessionControlNotice != nil,
+            hasSessionControlNotice: showsControlNotice,
             hasOwnershipNotice: PhoneComposerPresentation.ownershipNoticeRequiresAttention(ownershipNotice),
             hasWarningGoal: selectedVisibleThreadGoal?.status.sessionStatusTone == .warning,
             hasGoalError: sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -1713,13 +1709,6 @@ extension ComposerView {
                 }
             )
             .environmentObject(themeStore)
-            // 只在出现持有态时探测一次主机是否支持 thread/takeover，老主机不出现接管按钮。
-            .task(id: ownershipNotice?.sessionID) {
-                guard let sessionID = ownershipNotice?.sessionID else {
-                    return
-                }
-                await sessionStore.refreshClaudeTakeoverSupportIfNeeded(sessionID: sessionID)
-            }
             // 接管会结束 Mac 上的一个进程，必须二次确认；失败后按钮保留可重试。
             .confirmationDialog(
                 L10n.text("ui.take_over_claude_session_confirm_title"),

@@ -457,12 +457,11 @@ extension ConversationDataFlowTests {
             }
             return nil
         }
-        if let scrollView = findScrollView(in: host.view) {
-            let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-            scrollView.contentOffset.y = max(0, maxOffsetY - 120)
-            host.view.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(100))
-        }
+        let scrollView = try XCTUnwrap(findScrollView(in: host.view))
+        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+        scrollView.contentOffset.y = max(0, maxOffsetY - 120)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
 
         // 轻透渐变底衬最底部不透明度低于 1.0，输入栏中段保持通透，下方安全区空隙不再用纯色完全挡住正文。
         let maxBackdropOpacity = try XCTUnwrap(ConversationView.translucentComposerBackdropStops.last?.opacity)
@@ -500,6 +499,10 @@ extension ConversationDataFlowTests {
                 let lum = (Int(rgba[offset]) + Int(rgba[offset + 1]) + Int(rgba[offset + 2])) / 3
                 if lum > maxLuminance { maxLuminance = lum }
             }
+        }
+        guard ConversationView.systemProvidesSoftScrollEdge, !UIAccessibility.isReduceTransparencyEnabled else {
+            XCTAssertLessThan(maxLuminance, 45, "旧系统或降低透明度时安全区应为实色")
+            return
         }
         XCTAssertGreaterThan(
             maxLuminance,
@@ -2123,6 +2126,11 @@ extension ConversationSnapshotTests {
         store.sessions = [session]
         store.selectedSessionID = session.id
 
+        // 电脑运行和用量提示本身不再撑开输入框。用未发送草稿覆盖收起键盘后的展开态。
+        store.saveComposerDraft(
+            ComposerDraftSnapshot(text: "Check the layout", attachments: [], voiceDraftNeedsReview: false),
+            for: .session(session.id)
+        )
         let size = CGSize(width: 390, height: 500)
         let view = ComposerView(availableWidth: 374, initialGoalStatusExpanded: true)
             .environmentObject(store)

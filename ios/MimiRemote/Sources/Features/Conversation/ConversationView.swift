@@ -615,7 +615,7 @@ struct ConversationView: View {
             paintsBackingPlate: underlay.paintsBackingPlate,
             phoneKeyboardVisible: phoneKeyboardVisible
         )
-        _ = bottomSafeAreaInset
+        let safeAreaFillHeight = extendsIntoBottomSafeArea ? max(0, bottomSafeAreaInset) : 0
         return Group {
             if !underlay.paintsBackingPlate {
                 // 宽档玻璃卡自己折射正文。这里再铺画布或渐变，玻璃采到的就是这块底板，
@@ -624,7 +624,7 @@ struct ConversationView: View {
             } else if !usesTranslucentBackdrop {
                 // 降低透明度，以及没有 soft scroll edge 的旧系统，都使用确定性实色。
                 tokens.conversationCanvasBackground
-            } else {
+            } else if phoneKeyboardVisible != nil {
                 // 只保留一条轻透连续衰减，横跨输入栏与下方安全区空隙。
                 // 字形虚化继续交给系统 soft scroll edge 与 Composer 自身的玻璃，避免叠加实色遮挡。
                 let canvas = tokens.conversationCanvasBackground
@@ -638,6 +638,25 @@ struct ConversationView: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
+            } else {
+                // 宽档实色卡保留原有的渐变和安全区遮挡。
+                let canvas = tokens.conversationCanvasBackground
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: canvas.opacity(0.17), location: 0.23),
+                            .init(color: canvas.opacity(0.66), location: 0.50),
+                            .init(color: canvas.opacity(0.94), location: 0.82),
+                            .init(color: canvas, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    if safeAreaFillHeight > 0 {
+                        canvas.frame(height: safeAreaFillHeight)
+                    }
+                }
             }
         }
         .ignoresSafeArea(

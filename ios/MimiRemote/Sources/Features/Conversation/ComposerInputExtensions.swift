@@ -424,7 +424,7 @@ enum PhoneComposerPresentation {
 
     /// 会话详情输入栏承接长正文阅读并频繁衔接键盘，与会话列表的悬浮底栏解耦：
     /// - 无键盘态不向下借用底部安全区，在常规 34pt 安全区机型上保留 4pt 正留白（距物理屏底 38pt），
-    ///   配合底部安全区底衬避免正文外漏；
+    ///   让滚动正文在安全区内逐渐淡出；
     /// - 键盘弹出态保持紧凑 6pt 底距；无底部安全区、iPad 紧凑分屏或较大底部遮挡（> 64pt）时保持 8pt 正间距。
     static func dockBottomPadding(
         bottomSafeAreaInset: CGFloat,
@@ -465,6 +465,7 @@ enum PhoneComposerPresentation {
     static func ownershipNoticeRequiresAttention(_ notice: SessionOwnershipNotice?) -> Bool {
         guard let notice else { return false }
         return notice.canTakeOver
+            || notice.isTakingOver
             || notice.owner.waitingReason != nil
             || notice.failureMessage != nil
     }
