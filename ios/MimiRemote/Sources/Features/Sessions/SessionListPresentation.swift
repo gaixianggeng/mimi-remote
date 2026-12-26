@@ -382,7 +382,9 @@ enum SessionListPresentation {
         let label = L10n.text(date == nil ? "ui.unnamed_session" : "ui.session")
         let numbered = ordinal.map { label + " " + $0.formatted() } ?? label
         guard let date else { return numbered }
-        return numbered + " · " + date.formatted(date: .abbreviated, time: .shortened)
+        // 紧凑行还要为助手和状态留出空间，短日期能保留用于区分同日会话的时分。
+        let timestamp = date.formatted(.dateTime.year(.twoDigits).month(.defaultDigits).day().hour().minute())
+        return numbered + " · " + timestamp
     }
 
     /// 只给当前列表里仍在回放、且工作区、助手、占位标题与活动分钟都相同的行编号。

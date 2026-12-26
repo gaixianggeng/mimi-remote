@@ -2192,21 +2192,62 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             previous?.makeKey()
         }
 
+        let rootView = try XCTUnwrap(host.view)
+        // 宽屏的 SwiftUI List 使用 UICollectionView。检查可见行，同时保留复用池的证据，
+        // 防止已经撤下的条幅或重复 ID 的旧行被宿主全树查询命中。
+        func listCells(in view: UIView, visible: Bool) -> [UIView] {
+            if let collection = view as? UICollectionView {
+                if visible { return collection.visibleCells.filter { !$0.isHidden && $0.alpha > 0.01 } }
+                return collection.subviews.compactMap { $0 as? UICollectionViewCell }.filter {
+                    !collection.visibleCells.contains($0)
+                }
+            }
+            return view.subviews.flatMap { listCells(in: $0, visible: visible) }
+        }
+        func matches(_ id: String, in roots: [UIView]) -> [NSObject] {
+            roots.compactMap { findAccessibilityElement(identifier: id, in: $0) }
+        }
         func capture(_ state: String, labels: [SessionID: String], banner: String?) async throws {
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(3))
+            let bannerID = "sessions.cacheStatusBanner"
+            let twinID = "sessions.row.\(duplicate.id)"
+            var readySince: ContinuousClock.Instant?
             var ready = false
+            var details = ""
             repeat {
                 try await Task.sleep(for: .milliseconds(40))
                 host.view.layoutIfNeeded()
-                let strip = findAccessibilityElement(identifier: "sessions.cacheStatusBanner", in: host.view)
+                let roots = compact ? [rootView] : listCells(in: rootView, visible: true)
+                let strips = matches(bannerID, in: roots)
                 let hasExpectedRows = labels.allSatisfy { id, expected in
-                    let row = findAccessibilityElement(identifier: "sessions.row.\(id)", in: host.view)
-                    return row?.accessibilityLabel?.contains(expected) == true
+                    let rows = matches("sessions.row.\(id)", in: roots)
+                    return rows.count == 1 && rows[0].accessibilityLabel?.contains(expected) == true
                 }
-                let hasExpectedBanner = banner.map { strip?.accessibilityLabel?.contains($0) == true } ?? (strip == nil)
-                ready = hasExpectedRows && hasExpectedBanner
+                let hasExpectedBanner = banner.map { expected in
+                    strips.count == 1 && strips[0].accessibilityLabel?.contains(expected) == true
+                } ?? strips.isEmpty
+                let noStaleRow = labels[duplicate.id] != nil || matches(twinID, in: roots).isEmpty
+                let modelMatches = SessionIndexCacheBannerModel.resolve(appStore: app, sessionStore: store)?.text == banner
+                details = "roots=\(roots.count) rows=\(hasExpectedRows) banner=\(hasExpectedBanner) model=\(modelMatches) twin=\(noStaleRow)"
+                if hasExpectedRows && hasExpectedBanner && modelMatches && noStaleRow {
+                    readySince = readySince ?? clock.now
+                } else {
+                    readySince = nil
+                }
+                // 组间切换的弹簧响应为 0.34 秒。可访问性树先于画面稳定，不能在首个匹配帧截图。
+                ready = readySince.map { $0.duration(to: clock.now) >= .milliseconds(500) } ?? false
             } while !ready && clock.now < deadline
+            if !compact, banner == nil {
+                let retained = listCells(in: host.view, visible: false)
+                let hostHasBanner = findAccessibilityElement(identifier: bannerID, in: host.view) != nil
+                let recycledBanners = matches(bannerID, in: retained).count
+                XCTAssertFalse(hostHasBanner && recycledBanners == 0, "宿主仍有无法归入复用池的缓存提示")
+                let report = XCTAttachment(string: "hostBanner=\(hostHasBanner), recycledBanners=\(recycledBanners), \(details)")
+                report.name = "wide-live-accessibility"
+                report.lifetime = .keepAlways
+                add(report)
+            }
             let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
                 host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
             }
@@ -2214,7 +2255,7 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             attachment.name = "session-index-\(compact ? "compact" : "wide")-\(state)"
             attachment.lifetime = .keepAlways
             add(attachment)
-            XCTAssertTrue(ready, "列表行或缓存提示不正确 \(state)")
+            XCTAssertTrue(ready, "列表行或缓存提示不正确 \(compact ? "compact" : "wide") \(state) \(details)")
             XCTAssertNil(findAccessibilityElement(identifier: "sessions.loading", in: host.view))
         }
 
