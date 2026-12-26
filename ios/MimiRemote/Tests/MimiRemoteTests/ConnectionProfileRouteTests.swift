@@ -270,10 +270,13 @@ final class ConnectionProfileRouteTests: XCTestCase {
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
 
+        let revision = store.connectionStatusRevision
         let firstTest = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
         defer { firstTest.cancel() }
         let firstTransport = try await waitForFakeAppServerTransport(in: transports, index: 0)
         _ = try await waitForFakeAppServerRequest(firstTransport, method: "initialize")
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertEqual(store.connectionStatusRevision, revision)
         firstTest.cancel()
         let attempted = await firstTest.value
         XCTAssertTrue(attempted)
@@ -292,6 +295,29 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertNil(acceptedReport.failedStage)
         XCTAssertEqual(store.lastConnectionTestDurationMillis, acceptedReport.totalMillis)
         XCTAssertEqual(store.recentConnectionTestReports, [acceptedReport])
+        XCTAssertEqual(store.connectionStatusRevision, revision)
+    }
+
+    func testSettingsMeasurementDistinguishesTimeoutFromCredentialRejection() async throws {
+        for rejection in [false, true] {
+            let fixture = ClaudeOnlyProbeHTTPFixture(installationID: UUID().uuidString)
+            defer { fixture.invalidate() }
+            let transports = FakeCodexAppServerTransportPool()
+            let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+            let test = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
+            defer { test.cancel() }
+            let transport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+            _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            XCTAssertTrue(store.connectionStatus.isConnected)
+            if rejection {
+                transport.failReceive(AgentAPIError.credentialsInvalid(status: 401))
+            } else {
+                transport.failReceive(URLError(.timedOut))
+            }
+            _ = await test.value
+            XCTAssertEqual(store.connectionStatus.isConnected, !rejection)
+            XCTAssertNotNil(store.lastConnectionTestReport?.failedStage)
+        }
     }
 
     func testWrappedConnectionDiagnosticCancellationDoesNotReplacePreviousReport() async throws {
