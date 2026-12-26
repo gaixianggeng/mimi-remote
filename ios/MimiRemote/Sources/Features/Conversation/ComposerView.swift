@@ -711,6 +711,7 @@ struct ComposerView: View {
         guard activeComposerDraftScope != nextScope else {
             return
         }
+        composerTextSubmitBridge.collapsedSelection = nil
         let previousScope = activeComposerDraftScope
         let isOptimisticHandoff = isOptimisticSessionHandoff(from: previousScope, to: nextScope)
         let restoredSendMode = sessionStore.composerSendModeForScopeActivation(
@@ -1251,6 +1252,7 @@ struct ComposerView: View {
                 textColor: UIColor(tokens.conversationPrimaryText),
                 tintColor: UIColor(tokens.accent),
                 externalTextRevision: composerTextExternalRevision,
+                contentRevision: composerState.contentRevision,
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
                 maxHeight: composerMaxHeight,
@@ -1262,6 +1264,9 @@ struct ComposerView: View {
                     }
                 },
                 onCompositionStateChange: { isComposing in
+                    if !isComposing {
+                        composerLayoutHandoff?.onCompositionEnded?()
+                    }
                     if isComposerTextComposing != isComposing {
                         isComposerTextComposing = isComposing
                     }
@@ -1290,7 +1295,20 @@ struct ComposerView: View {
                     activeSkillQuery = nil
                 },
                 onPasteImages: composerPasteImagesHandler,
-                onEditingStateChange: phoneKeyboardVisible == nil ? nil : { isComposerTextEditing = $0 }
+                onEditingStateChange: { editing in
+                    if phoneKeyboardVisible != nil {
+                        isComposerTextEditing = editing
+                    } else if editing {
+                        // 窄窗自动展开后重新编辑，放宽窗口时不能再沿用先前的收起状态。
+                        if isComposerCollapsed {
+                            isComposerCollapsed = false
+                            composerTextSubmitBridge.collapsedSelection = nil
+                        }
+                    } else {
+                        // 点收起会立即停用编辑器，不能依赖下一轮才送达的组词结束回调。
+                        composerLayoutHandoff?.onCompositionEnded?()
+                    }
+                }
             )
             .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
 
@@ -1319,6 +1337,7 @@ struct ComposerView: View {
                     return
                 }
                 composerState.draft = newValue
+                composerTextSubmitBridge.latestInputRevision = composerState.contentRevision
                 clearVoiceTransientStatus()
             }
         )
