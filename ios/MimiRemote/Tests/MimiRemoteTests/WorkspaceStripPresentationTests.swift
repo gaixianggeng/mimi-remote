@@ -1395,9 +1395,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let pasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
-        XCTAssertTrue(pasted)
-        XCTAssertEqual(state.text, "/Users/me/finance")
-        XCTAssertEqual(textField.text, "/Users/me/finance")
+        guard pasted else {
+            return XCTFail("粘贴未同步到输入框和 binding，不能继续模拟局部编辑")
+        }
 
         // 2. 模拟 UIKit 局部编辑尚未回传时外部触发无关重绘（binding 仍等于 lastSyncedText）：
         // 生产 updateUIView 必须实际执行（以 placeholder 更新为证），且不得把输入框回写成旧值。
@@ -1416,7 +1416,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         // 3. IME 组合态（markedTextRange != nil）下，即使外部修改 binding，生产 updateUIView 也不得打断组合输入。
         textField.text = "/Users/me/"
         textField.sendActions(for: .editingChanged)
-        _ = await waitUntil(timeout: .seconds(2)) { state.text == "/Users/me/" }
+        guard await waitUntil(timeout: .seconds(2), condition: { state.text == "/Users/me/" }) else {
+            return XCTFail("输入前缀未同步到 binding，不能继续模拟组合输入")
+        }
         textField.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
         XCTAssertNotNil(textField.markedTextRange, "输入框应处于 IME 组合态")
 
@@ -1460,7 +1462,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let repasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
-        XCTAssertTrue(repasted, "外部清空后再次粘贴同一路径必须仍能写回 binding")
+        guard repasted else { return XCTFail("外部清空后再次粘贴同一路径必须仍能写回 binding") }
 
         // 5. 触发真实卸载并重建后，新建的 UITextField 必须从生产 makeUIView 恢复当前 binding 文本。
         //    先让旧输入框退出第一响应者并卸载，避免 iOS 27 在仅修改 .id 且输入框仍聚焦时延迟移除旧视图。
