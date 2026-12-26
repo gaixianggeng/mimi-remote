@@ -64,6 +64,9 @@ def validate(report, base, head, tree) -> list[str]:
     groups = dict(STAGES)
     if "core" not in required:
         groups["ios"] = ("localization", "preflight", "image")
+    elif "ios_build" in required:
+        require("full" not in required, "Paired regressions cannot replace full tests")
+        groups["ios"] = ("localization", "preflight", "ios_build", "core", "image")
     lanes = [lane for lane, names in groups.items() if any(n in required for n in names)]
     expected = [name for lane in lanes for name in groups[lane]]
     if "core" not in required:
