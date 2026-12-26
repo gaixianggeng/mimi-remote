@@ -116,8 +116,7 @@ while [ $# -gt 0 ]; do
           exit 1
           ;;
         slow)
-          /bin/sleep 2
-          exit 0
+          exec /bin/sleep 2
           ;;
         *)
           echo "unexpected upstream failure" >&2

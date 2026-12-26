@@ -11,10 +11,10 @@ usage() {
 
 在固定的 iPad Pro 13-inch (M5) Simulator 上运行全量 MimiRemoteTests（含全部视觉快照类），
 只对 config/ios-tests/quarantine.tsv 中登记的单个用例传 -skip-testing。失败的用例重试一次：
-重试后通过的记为抖动，列在摘要里但不算失败；两次都失败才算失败。跑完后按类核对实际
-执行数：任何一个应执行的类执行 0 个、执行数与源码清单不一致，或有失败用例，都返回非零。
+重试后通过的记为抖动，列在摘要里但不算失败；两次都失败才算失败。按方法核对本轮结果，
+漏跑、重复、清单外方法、非预期跳过或最终失败都返回非零。跳过不计入实际执行数。
 
-结果目录保存 full.xcresult、tests.json 与按类统计的 summary.md；默认放在临时目录。
+结果目录保存 full.xcresult、tests.json 与按类统计的 summary.md；默认放在临时目录，指定时请用空目录。
 在 GitHub Actions 中会把统计表追加到 $GITHUB_STEP_SUMMARY。
 
 --record-failed-snapshots 让不匹配的快照就地重录，并把重录的 PNG 按仓库相对路径复制到
@@ -56,20 +56,25 @@ if [[ -z "$result_dir" ]]; then
 fi
 mkdir -p "$result_dir"
 result_bundle="$result_dir/full.xcresult"
-[[ ! -e "$result_bundle" ]] || {
-  echo "结果目录里已有 ${result_bundle}，请换一个空目录。" >&2
-  exit 2
-}
+shard_dir="$result_dir/shards"
+for output in "$result_bundle" "$shard_dir" "$result_dir/tests.json" "$result_dir/summary.md" \
+  "$result_dir/rerecorded-snapshots" "$result_dir/rerecorded-snapshots.txt"; do
+  [[ ! -e "$output" && ! -L "$output" ]] || {
+    echo "结果目录里已有 ${output}，请换一个空目录。" >&2
+    exit 2
+  }
+done
 
 # 先做静态校验：selector、归属或隔离清单有误时，全量结果的按类核对也不可信。
 bash ./scripts/check-ios-test-selectors.sh
 
+quarantine_output="$(python3 ./scripts/ios-test-inventory.py skip-args)"
 skip_args=()
 while IFS= read -r skip_arg; do
   if [[ -n "$skip_arg" ]]; then
     skip_args+=("$skip_arg")
   fi
-done < <(python3 ./scripts/ios-test-inventory.py skip-args)
+done <<<"$quarantine_output"
 echo "==> iOS full XCTest（隔离 ${#skip_args[@]} 个用例）"
 
 snapshot_dir="ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__"
@@ -186,7 +191,6 @@ matching_simulators() {
   '
 }
 
-shard_dir="$result_dir/shards"
 shard_ids=()
 while IFS= read -r udid; do
   [[ -n "$udid" ]] && shard_ids+=("$udid")
@@ -265,7 +269,6 @@ if [[ "${#shard_ids[@]}" -ge 2 ]]; then
       for ((index = 0; index < shard_count; index++)); do
         shard_bundles+=("$shard_dir/shard$index.xcresult")
       done
-      rm -rf "$result_bundle"
       xcrun xcresulttool merge --output-path "$result_bundle" "${shard_bundles[@]}" || test_status=$?
     fi
   fi

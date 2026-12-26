@@ -584,7 +584,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 34), 106)
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
-            4
+            -6
         )
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 20, isSearchFocused: false),
@@ -592,7 +592,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         )
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 44, isSearchFocused: false),
-            0
+            -6
         )
         XCTAssertEqual(
             CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 0, isSearchFocused: false),
@@ -884,6 +884,86 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.me", in: rootView))
             XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
         }
+    }
+
+    @MainActor
+    func testCompactBottomDockSitsAtNativeBottomBarMarginWith34ptSafeArea() async throws {
+        let suite = "CompactDockBottomMargin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let appStore = makeIsolatedAppStore()
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "dock-margin", displayName: "Mac Studio", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        let conversationStore = ConversationStore()
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore()
+        )
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .dark)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+        func measureDockDistanceFromBottom(isSearchFocused: Bool) async throws -> CGFloat {
+            let bridge = CompactSingleCanvasBridge()
+            bridge.activeCanvasMode = .all
+            bridge.isSearchFocused = isSearchFocused
+
+            let root = Color.clear
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    CompactBottomDockBar(
+                        mode: .all,
+                        tokens: tokens,
+                        bridge: bridge,
+                        bottomSafeAreaInset: 34,
+                        onOpenMe: {},
+                        onOpenDevicesForReconnect: {},
+                        onCreateDraftSession: {}
+                    )
+                }
+                .environmentObject(appStore)
+                .environmentObject(sessionStore)
+                .environmentObject(themeStore)
+                .environment(\.colorScheme, .dark)
+
+            let host = UIHostingController(rootView: root)
+            host.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.overrideUserInterfaceStyle = .dark
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            host.view.frame = window.bounds
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+
+            func findTextField(in view: UIView) -> UITextField? {
+                if let field = view as? UITextField { return field }
+                for child in view.subviews {
+                    if let found = findTextField(in: child) { return found }
+                }
+                return nil
+            }
+
+            let searchField = try XCTUnwrap(findTextField(in: host.view))
+            let searchFrame = searchField.convert(searchField.bounds, to: window)
+            let dockBottomEdge = searchFrame.midY + CompactBottomDockMetrics.controlSize / 2
+            return window.bounds.maxY - dockBottomEdge
+        }
+
+        // 34pt 安全区借用 6pt -> 列表底栏底边落在距物理屏底 28pt，与会话详情输入栏（38pt）解耦。
+        let unfocusedDistance = try await measureDockDistanceFromBottom(isSearchFocused: false)
+        XCTAssertEqual(unfocusedDistance, 28, accuracy: 2.5)
+
+        // 搜索聚焦态：不再借用安全区，恢复 8pt 正留白（34 + 8 = 42pt）。
+        let focusedDistance = try await measureDockDistanceFromBottom(isSearchFocused: true)
+        XCTAssertEqual(focusedDistance, 42, accuracy: 2.5)
     }
 
     @MainActor

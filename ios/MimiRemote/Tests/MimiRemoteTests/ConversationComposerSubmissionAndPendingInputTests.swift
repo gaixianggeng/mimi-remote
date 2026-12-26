@@ -289,6 +289,11 @@ extension ConversationDataFlowTests {
             XCTAssertGreaterThanOrEqual(padding, 0)
             XCTAssertEqual(inset + padding, margin)
         }
+        // 会话详情输入栏与列表悬浮底栏底边距解耦：34pt 安全区下输入栏保持 38pt，列表底栏回落至 28pt。
+        XCTAssertEqual(
+            34 + CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
+            28
+        )
         XCTAssertEqual(
             PhoneComposerPresentation.dockBottomPadding(bottomSafeAreaInset: 320, isKeyboardVisible: true),
             6

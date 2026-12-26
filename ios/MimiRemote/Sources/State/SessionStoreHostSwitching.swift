@@ -132,6 +132,8 @@ extension SessionStore {
         connectionTermination = nil
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
         writerConflictRetryLease = nil
@@ -819,6 +821,8 @@ extension SessionStore {
         }
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中
         // 未确认的本地发送标记为失败，不能误写到新主机的同名 session。
         let previousQueues = desktopQueues

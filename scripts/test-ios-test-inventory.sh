@@ -32,8 +32,9 @@ final class AlphaTests: XCTestCase {
     {"brace": "}", "nested": {"value": "{"}}
     """
 
+    /* func testComment() { /* } */ } */
     func testOne() {
-        let text = "} not a scope end"
+        let text = "\(String("}")) not a scope end"
         XCTAssertFalse(text.isEmpty)
     }
 
@@ -195,7 +196,7 @@ write_results() {
   {"nodeType":"Unit test bundle","name":"MimiRemoteTests","children":[
     {"nodeType":"Test Suite","name":"AlphaTests","children":[
       {"nodeType":"Test Case","name":"testOne()","nodeIdentifier":"AlphaTests/testOne()","result":"Passed"},
-      {"nodeType":"Test Case","name":"testTwo()","nodeIdentifier":"AlphaTests/testTwo()","result":"Skipped"},
+      {"nodeType":"Test Case","name":"testTwo()","nodeIdentifier":"AlphaTests/testTwo()","result":"Passed"},
       {"nodeType":"Test Case","name":"testThree()","nodeIdentifier":"AlphaTests/testThree()","result":"${alpha_three_result}"${alpha_three_extra}}
     ]}${gamma_cases}
   ]}
@@ -214,49 +215,85 @@ if grep -Fq '| 其中重试后通过 |' "$work_root/summary.md"; then
   cat "$work_root/summary.md" >&2
   fail "按类统计表不得保留易与重录/未知混淆的「其中重试后通过」列名。"
 fi
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 0 | 0 | 1 |' "$work_root/summary.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |' "$work_root/summary.md" \
   || { cat "$work_root/summary.md" >&2; fail "按类统计表不正确。"; }
 
 retry=',"children":[{"nodeType":"Repetition","name":"First Run","result":"Failed"},{"nodeType":"Repetition","name":"Retry 1","result":"Passed"}]'
 write_results "$work_root/flaky.json" "$gamma" "Passed" "$retry"
 python3 "$inventory" --root "$root" verify-results "$work_root/flaky.json" --markdown "$work_root/flaky.md" \
   > "$work_root/out.txt" 2>&1 || { cat "$work_root/out.txt" >&2; fail "重试后通过的用例不应让任务失败。"; }
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 1 | 0 | 1 |' "$work_root/flaky.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 1 | 0 | 0 |' "$work_root/flaky.md" \
   || { cat "$work_root/flaky.md" >&2; fail "重试后通过的用例没有计入抖动列。"; }
 grep -Fq -- "- AlphaTests/testThree" "$work_root/flaky.md" || fail "抖动用例没有列在摘要里。"
 
-write_results "$work_root/zero.json" "" "Passed"
-if python3 "$inventory" --root "$root" verify-pr core "$work_root/zero.json" >/dev/null; then
-  fail "普通方法意外跳过必须使 PR 失败。"
-fi
-sed 's/"Skipped"/"Passed"/' "$work_root/zero.json" > "$work_root/pr.json"
+expect_results_fail() {
+  local name="$1" expected="$2"
+  if python3 "$inventory" --root "$root" verify-results "$work_root/$name.json" \
+    --markdown "$work_root/$name.md" > "$work_root/out.txt" 2>&1; then
+    fail "全量结果 $name 不应通过。"
+  fi
+  for output in "$work_root/out.txt" "$work_root/$name.md"; do
+    grep -Fq -- "$expected" "$output" || { cat "$output" >&2; fail "$name 缺少诊断：$expected"; }
+  done
+}
+
+# 所有预期用例都在，额外的首轮失败不能被后面的通过覆盖。
+sed '/"nodeIdentifier":"AlphaTests\/testOne()/i\
+      {"nodeType":"Test Case","nodeIdentifier":"MimiRemoteTests/AlphaTests/testOne","result":"Failed"},
+' "$work_root/pass.json" > "$work_root/duplicate.json"
+extra=',{"nodeType":"Test Case","nodeIdentifier":"AlphaTests/testExtra()","result":"Passed"}'
+write_results "$work_root/extra.json" "$gamma$extra" "Passed"
+write_results "$work_root/skipped.json" "$gamma" "Skipped"
+write_results "$work_root/bad-retry.json" "$gamma" "Passed" ',"children":[{"nodeType":"Repetition","result":"Unknown"}]'
+# 不能把用例的附属记录当成另一个独立执行的方法，即使名字和数量都符合清单。
+write_results "$work_root/nested.json" "" "Passed" ",\"children\":[${gamma#,}]"
+expect_results_fail duplicate "重复记录用例 AlphaTests/testOne"
+expect_results_fail extra "清单之外的方法 AlphaTests/testExtra"
+expect_results_fail skipped "AlphaTests/testThree 非预期跳过"
+expect_results_fail bad-retry "缺失或不是已知的执行结果"
+expect_results_fail nested "不能嵌套 Test Case"
+
+write_results "$work_root/pr.json" "" "Passed"
+expect_results_fail pr "GammaSnapshotTests 应执行 1 个用例，实际执行 0 个"
 python3 "$inventory" --root "$root" verify-pr core "$work_root/pr.json" || fail "PR 核心集合不能要求每晚集合。"
-if python3 "$inventory" --root "$root" verify-pr core "$work_root/flaky.json" >/dev/null; then
-  fail "含额外集合或重试的 PR 结果不应通过。"
-fi
-sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/pr.json" > "$work_root/duplicate.json"
-if python3 "$inventory" --root "$root" verify-pr core "$work_root/duplicate.json" >/dev/null; then
-  fail "重复方法不能代替漏跑的方法。"
-fi
-sed 's/"Skipped"/"Passed"/' "$work_root/pass.json" > "$work_root/full-pr.json"
-sed 's/"Skipped"/"Passed"/' "$work_root/flaky.json" > "$work_root/core-retry.json"
-sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/full-pr.json" > "$work_root/full-duplicate.json"
-sed 's/GammaSnapshotTests\/testShot()/GammaSnapshotTests\/testUnknown()/' "$work_root/full-pr.json" > "$work_root/unknown.json"
+write_results "$work_root/pr-skip.json" "" "Skipped"
+sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/pr.json" > "$work_root/pr-duplicate.json"
+for invalid in pr-skip pr-duplicate pass; do
+  if python3 "$inventory" --root "$root" verify-pr core "$work_root/$invalid.json" >/dev/null; then
+    fail "PR 核心不能跳过、重复或混入额外集合：$invalid。"
+  fi
+done
 verify_full_pr() {
   python3 "$inventory" --root "$root" verify-pr core "$work_root/$1.json" --from-full
 }
-verify_full_pr full-pr || fail "完整全量结果必须覆盖核心。"
-sed '/GammaSnapshotTests/s/,"result":"Passed"//' "$work_root/full-pr.json" > "$work_root/missing-result.json"
-sed '/GammaSnapshotTests/s/"result":"Passed"/"result":"Unknown"/' "$work_root/full-pr.json" > "$work_root/bad-result.json"
-for invalid in pr pass core-retry full-duplicate unknown missing-result bad-result; do
+verify_full_pr pass || fail "完整全量结果必须覆盖核心。"
+sed 's/GammaSnapshotTests\/testShot()/GammaSnapshotTests\/testUnknown()/' "$work_root/pass.json" > "$work_root/unknown.json"
+sed '/GammaSnapshotTests/s/,"result":"Passed"//' "$work_root/pass.json" > "$work_root/missing-result.json"
+sed '/GammaSnapshotTests/s/"result":"Passed"/"result":"Unknown"/' "$work_root/pass.json" > "$work_root/bad-result.json"
+for invalid in pr skipped flaky duplicate extra nested unknown missing-result bad-result; do
   if verify_full_pr "$invalid" >/dev/null; then
     fail "全量结果不应掩盖核心失败或方法集合变化 $invalid。"
   fi
 done
 printf 'AlphaTests/testTwo\t原因\t@owner\t#1\n' >> "$root/config/ios-tests/quarantine.tsv"
-if verify_full_pr full-pr >/dev/null; then
+if verify_full_pr pass >/dev/null; then
   fail "隔离方法不得进入全量结果。"
 fi
+
+new_fixture
+cat >> "$root/ios/MimiRemote/Tests/MimiRemoteTests/GammaSnapshotTests.swift" <<'EOF'
+final class CommunityContactTests: XCTestCase {
+    func testBundledContactProducesScannableQRCode() {}
+}
+EOF
+printf 'CommunityContactTests\n' >> "$root/config/ios-tests/nightly-classes.txt"
+contact=',{"nodeType":"Test Case","nodeIdentifier":"CommunityContactTests/testBundledContactProducesScannableQRCode()","result":"Skipped"}'
+write_results "$work_root/environment.json" "$gamma$contact" "Passed"
+python3 "$inventory" --root "$root" verify-results "$work_root/environment.json" > "$work_root/out.txt" 2>&1 \
+  || { cat "$work_root/out.txt" >&2; fail "允许缺少可选配置的用例跳过。"; }
+grep -Fq '| CommunityContactTests | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |' "$work_root/out.txt" \
+  || fail "允许的跳过不能计入实际执行数。"
+
 new_fixture
 ui_dir="$root/ios/MimiRemote/Tests/MimiRemoteUITests"
 mkdir -p "$ui_dir"
@@ -285,18 +322,10 @@ for invalid in skipped wrong-class; do
     fail "UI 结果含跳过或错误归属时应失败。"
   fi
 done
-if python3 "$inventory" --root "$root" verify-results "$work_root/zero.json" > "$work_root/out.txt" 2>&1; then
-  fail "某个类执行 0 个时应失败。"
-fi
-grep -Fq "GammaSnapshotTests 应执行 1 个用例，实际执行 0 个" "$work_root/out.txt" \
-  || { cat "$work_root/out.txt" >&2; fail "执行 0 个缺少明确提示。"; }
 
 retry_failed=',"children":[{"nodeType":"Repetition","name":"First Run","result":"Failed"},{"nodeType":"Repetition","name":"Retry 1","result":"Failed"}]'
 write_results "$work_root/failed.json" "$gamma" "Failed" "$retry_failed"
-if python3 "$inventory" --root "$root" verify-results "$work_root/failed.json" > "$work_root/out.txt" 2>&1; then
-  fail "存在失败用例时应失败。"
-fi
-grep -Fq -- "- AlphaTests/testThree" "$work_root/out.txt" || fail "失败用例没有列出。"
+expect_results_fail failed "- AlphaTests/testThree"
 
 # 夹具：同一次运行中同时出现「重录快照重试通过」与「非快照真抖动重试通过」。
 new_fixture
@@ -312,7 +341,7 @@ if GITHUB_ACTIONS=true python3 "$inventory" --root "$root" verify-results \
   cat "$work_root/out.txt" >&2
   fail "存在重录快照漂移时 verify-results 应判失败。"
 fi
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 1 | 0 | 1 |' "$work_root/mixed.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 1 | 0 | 0 |' "$work_root/mixed.md" \
   || { cat "$work_root/mixed.md" >&2; fail "非快照真抖动用例应保留在抖动列。"; }
 grep -Fq '| GammaSnapshotTests | 1 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |' "$work_root/mixed.md" \
   || { cat "$work_root/mixed.md" >&2; fail "重录快照漂移用例不应计入抖动列。"; }
@@ -442,7 +471,7 @@ grep -Fq "快照漂移（已重录，无法映射/未知，判失败）：6 条"
   || { cat "$work_root/unmapped.md" >&2; fail "无法映射与路径穿越条目应全部标为未知。"; }
 grep -Fq "重试后通过（归属未知：存在无法映射的重录快照，不计为抖动）：2 个" "$work_root/unmapped.md" \
   || { cat "$work_root/unmapped.md" >&2; fail "识别不全时剩余重试通过用例应标为归属未知，而非抖动。"; }
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 0 | 0 | 1 |' "$work_root/unmapped.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |' "$work_root/unmapped.md" \
   || { cat "$work_root/unmapped.md" >&2; fail "识别不全时抖动列不应误计。"; }
 grep -Fq '| GammaSnapshotTests | 1 | 0 | 1 | 1 | 1 | 0 | 0 | 0 |' "$work_root/unmapped.md" \
   || { cat "$work_root/unmapped.md" >&2; fail "识别不全时快照类抖动列应为 0。"; }
@@ -795,6 +824,16 @@ PATH="$mock_bin:$PATH" \
 [[ -f "$suite_result/rerecorded-snapshots.txt" && ! -s "$suite_result/rerecorded-snapshots.txt" ]] \
   || fail "无重录快照时 rerecorded-snapshots.txt 应为空文件。"
 
+# 结果包已移走但留下旧的全绿 JSON 时，不能把它当成本次结果。
+stale_dir="$work_root/stale-result"
+mkdir "$stale_dir"
+cp "$suite_result/tests.json" "$stale_dir/tests.json"
+suite_status=0
+PATH="$mock_bin:$PATH" MOCK_TESTS_JSON="$work_root/failed.json" \
+  bash "$suite_repo/scripts/test-ios-full-suite.sh" --result-dir "$stale_dir" > "$work_root/out.txt" 2>&1 || suite_status=$?
+[[ "$suite_status" -eq 2 && ! -e "$stale_dir/full.xcresult" ]] || fail "发现旧 tests.json 必须在启动测试前拒绝复用目录。"
+cmp "$work_root/pass.json" "$stale_dir/tests.json" || fail "拒绝复用时不能改写旧结果。"
+
 # 夹具：清单含 0x0B（垂直制表符）、\r、\x0C 等控制字符时按 LF 读取完整路径，不得被 splitlines() 切分成合法 PNG。
 new_fixture
 printf 'ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/GammaSnapshotTests/testShot.1.png\x0b\n' \
@@ -923,7 +962,7 @@ PATH="$mock_bin:$PATH" \
     --result-dir "$suite_result" \
     --record-failed-snapshots > "$work_root/out.txt" 2>&1 || suite_status=$?
 [[ "$suite_status" -ne 0 ]] || { cat "$work_root/out.txt" >&2; fail "存在重试通过且测试后 git status 失败时必须返回非零。"; }
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 0 | 0 | 1 |' "$suite_result/summary.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |' "$suite_result/summary.md" \
   || { cat "$suite_result/summary.md" >&2; fail "测试后 git status 失败时已确认抖动列必须为 0。"; }
 grep -Fq "::warning title=重试后通过（归属未知）::AlphaTests/testThree" "$work_root/out.txt" \
   || { cat "$work_root/out.txt" >&2; fail "测试后 git status 失败时重试通过用例应标为归属未知。"; }
@@ -1182,9 +1221,9 @@ if GITHUB_ACTIONS=true python3 "$inventory" --root "$root" verify-results \
   cat "$work_root/out.txt" >&2
   fail "同名快照用例仅为 Skipped 时应判失败。"
 fi
-grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 0 | 0 | 1 |' "$work_root/skipped-snapshot.md" \
+grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 3 | 0 | 0 | 0 |' "$work_root/skipped-snapshot.md" \
   || { cat "$work_root/skipped-snapshot.md" >&2; fail "快照归属未知时其余重试通过用例不得计入已确认抖动列。"; }
-grep -Fq '| GammaSnapshotTests | 1 | 0 | 1 | 1 | 0 | 0 | 0 | 1 |' "$work_root/skipped-snapshot.md" \
+grep -Fq '| GammaSnapshotTests | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 1 |' "$work_root/skipped-snapshot.md" \
   || { cat "$work_root/skipped-snapshot.md" >&2; fail "GammaSnapshotTests 跳过统计不正确。"; }
 grep -Fq "快照漂移（已重录，无法映射/未知，判失败）：1 条" "$work_root/skipped-snapshot.md" \
   || { cat "$work_root/skipped-snapshot.md" >&2; fail "仅有跳过记录的快照应归类为无法映射/未知。"; }

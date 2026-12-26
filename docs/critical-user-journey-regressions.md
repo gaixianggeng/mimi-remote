@@ -103,8 +103,9 @@ xcodebuild 对不存在的 `-only-testing` 类名或方法会静默执行 0 个�
 这些拦截本身有效。
 
 `scripts/test-ios-full-suite.sh` 在固定 `iPad Pro 13-inch (M5)` Simulator 上运行全量
-`MimiRemoteTests`，用 xcresult 按类统计实际执行数；任何应执行的类执行 0 个、执行数与源码清单
-不一致，或存在失败用例，都返回非零。
+`MimiRemoteTests`，用 xcresult 逐个核对方法，再按类统计。漏跑、同一方法多条记录、清单外方法、
+隔离方法仍执行或非预期跳过都会失败。跳过不计入实际执行数。全量仅允许下述 4 个依赖外部环境的
+核心用例及未配置社区联系方式时的 `CommunityContactTests/testBundledContactProducesScannableQRCode` 跳过。
 
 失败的用例自动重试一次（`-retry-tests-on-failure -test-iterations 2`）：
 

@@ -403,6 +403,11 @@ enum PhoneComposerTrailingAction: Equatable {
 }
 
 enum PhoneComposerPresentation {
+    static let bottomPadding: CGFloat = 8
+    static let keyboardBottomPadding: CGFloat = 6
+    static let minimumBottomScreenMargin: CGFloat = 38
+    static let safeAreaThreshold: CGFloat = 64
+
     static var verticalInset: CGFloat {
         (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
     }
@@ -411,16 +416,20 @@ enum PhoneComposerPresentation {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
     }
 
-    /// 右滑返回时输入框与列表搜索栏保持同一底边高度；键盘弹出时仅保留紧凑底距。
+    /// 会话详情输入栏承接长正文阅读并频繁衔接键盘，与会话列表的悬浮底栏解耦：
+    /// - 无键盘态不向下借用底部安全区，在常规 34pt 安全区机型上保留 4pt 正留白（距物理屏底 38pt），
+    ///   配合底部安全区底衬避免正文外漏；
+    /// - 键盘弹出态保持紧凑 6pt 底距；无底部安全区、iPad 紧凑分屏或较大底部遮挡（> 64pt）时保持 8pt 正间距。
     static func dockBottomPadding(
         bottomSafeAreaInset: CGFloat,
         isKeyboardVisible: Bool
     ) -> CGFloat {
-        guard !isKeyboardVisible else { return 6 }
-        return CompactBottomDockMetrics.resolvedBottomPadding(
-            bottomSafeAreaInset: bottomSafeAreaInset,
-            isSearchFocused: false
-        )
+        guard !isKeyboardVisible else { return keyboardBottomPadding }
+        guard bottomSafeAreaInset > 0, bottomSafeAreaInset <= safeAreaThreshold else {
+            return bottomPadding
+        }
+        let targetPadding = minimumBottomScreenMargin - bottomSafeAreaInset
+        return max(0, min(bottomPadding, targetPadding))
     }
 
     static func showsSingleLine(

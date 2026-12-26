@@ -200,11 +200,26 @@ check_batch_files() {
   fi
 }
 
+# 与分层验证一致：保留全部已跟踪源码和未忽略的新文件，不重复扫描本地副本。
+# 先落盘再遍历，避免进程替换吞掉文件枚举失败的退出码。
+source_paths="$(mktemp "${TMPDIR:-/tmp}/mimi-source-paths.XXXXXX")"
+trap 'rm -f "$source_paths"' EXIT
+if [[ -e "$ROOT_DIR/.git" ]]; then
+  # 不能让调用方的字面路径模式把 *.go 等当作文件名，导致零文件通过。
+  unset GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
+  git -C "$ROOT_DIR" ls-files --cached --others --exclude-standard -z -- \
+    '*.swift' '*.go' '*.cs' '*.xaml' > "$source_paths"
+else
+  find "$ROOT_DIR" -type f \( -name '*.swift' -o -name '*.go' -o -name '*.cs' -o -name '*.xaml' \) -print0 > "$source_paths"
+fi
+
 batch_files=()
 fallback_files=()
 while IFS= read -r -d '' source_file; do
   relative_path="${source_file#"$ROOT_DIR"/}"
-  if is_excluded "$relative_path"; then
+  source_file="$ROOT_DIR/$relative_path"
+  # Git 索引还会列出工作区已删除的文件和符号链接；沿用 find -type f 的范围。
+  if [[ ! -f "$source_file" || -L "$source_file" ]] || is_excluded "$relative_path"; then
     continue
   fi
   if needs_single_file_wc "$source_file"; then
@@ -212,7 +227,7 @@ while IFS= read -r -d '' source_file; do
   else
     batch_files+=("$source_file")
   fi
-done < <(find "$ROOT_DIR" -type f \( -name '*.swift' -o -name '*.go' -o -name '*.cs' -o -name '*.xaml' \) -print0)
+done < "$source_paths"
 
 total_batch_files="${#batch_files[@]}"
 batch_size=200
