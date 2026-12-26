@@ -33,6 +33,21 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         transportResponse(transport, id: request.id, result: #"{"userAgent":"fixture"}"#)
     }
 
+    @MainActor
+    func testEventClientKeepsAgyStartupFailureDistinctFromTransportLoss() async throws {
+        let (runtime, pool) = fixture()
+        let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)
+        defer { socket.disconnect() }
+        var statuses: [WebSocketStatus] = []
+        socket.onStatus = { statuses.append($0) }
+        socket.connect(sessionID: "agy-recovery")
+        let transport = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transport.enqueue(#"{"id":null,"error":{"code":-32081,"message":"adapter failed","data":{"code":"AGY_ADAPTER_START_FAILED"}}}"#)
+        try await waitForStatus(.agyAdapterStartFailed, in: { statuses })
+        XCTAssertEqual(statuses.last, .agyAdapterStartFailed)
+    }
+
     func testReaderOmitsBothNamesAndIsLimitedToReads() throws {
         let url = try CodexAppServerSessionRuntime.gatewayURL(
             endpoint: endpoint, sessionID: "fallback-name", runtimeProvider: "agy", purpose: .agyRead

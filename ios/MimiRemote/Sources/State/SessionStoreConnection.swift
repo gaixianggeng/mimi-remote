@@ -74,7 +74,7 @@ extension SessionStore {
                     return
                 }
                 switch status {
-                case .failed, .disconnected, .terminated:
+                case .failed, .agyAdapterStartFailed, .disconnected, .terminated:
                     self?.pendingCodexTakeover = nil
                     await self?.flushRuntimeEvents(lease: eventLease)
                     // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
@@ -385,7 +385,7 @@ extension SessionStore {
         }
         let shouldReconnect: Bool
         switch webSocketStatus {
-        case .failed, .disconnected:
+        case .failed, .agyAdapterStartFailed, .disconnected:
             shouldReconnect = true
         case .connecting, .connected, .terminated:
             shouldReconnect = false
@@ -447,7 +447,8 @@ extension SessionStore {
             // 失败值，设备页不再把过程当结论。
             appStore.markLiveConnectionEstablished()
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
-        case .failed(let message):
+        case .failed, .agyAdapterStartFailed:
+            guard let message = status.failureMessage else { return }
             if isNetworkUnavailable {
                 AppDiagnostics.record(
                     stage: .connection,
@@ -472,6 +473,7 @@ extension SessionStore {
             }
             // 电脑持有 writer 时改走原会话队列，同参数重连只会重复失败。
             let canReconnect = shouldAutoReconnectWebSocket(sessionID: sessionID)
+                && status != .agyAdapterStartFailed
                 && !policyRejected
                 && !activeWriterConflict
             if connectedSessionID == sessionID {
@@ -491,8 +493,16 @@ extension SessionStore {
             if canReconnect {
                 scheduleWebSocketReconnect(sessionID: sessionID, reason: message)
             } else {
-                setWebSocketStatus(.failed(message))
-                if activeWriterConflict {
+                setWebSocketStatus(status)
+                if status == .agyAdapterStartFailed {
+                    // 主机可以访问。保留当前会话的人工重试，撤销同一会话之前的断线退避。
+                    cancelWebSocketReconnect(resetAttempts: false)
+                    webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
+                    setErrorMessage(
+                        message, sessionID: sessionID,
+                        presentation: UserFacingError(category: .described, message: message)
+                    )
+                } else if activeWriterConflict {
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
                     reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
@@ -2567,7 +2577,7 @@ extension SessionStore {
             return
         }
         // 网关已明确指向 AGY 适配器，目录和其余助手仍可用。
-        if AgyListObservation.isStartFailure(error) { return }
+        if CodexAppServerConnectionError.isAgyAdapterStartFailure(error) { return }
         if let policyFailure = sessionListPolicyFailure(from: error) {
             // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(
@@ -3484,7 +3494,7 @@ extension SessionStore {
             // 长任务运行中，thread/list 偶尔会返回滞后的 idle/notLoaded 快照。
             // 当前 iPad 仍有活动实时连接时，以本地运行态为准，避免下一次发送误走历史 resume。
             return true
-        case .disconnected, .failed, .terminated:
+        case .disconnected, .failed, .agyAdapterStartFailed, .terminated:
             return false
         }
     }
@@ -3503,7 +3513,7 @@ extension SessionStore {
         switch webSocketStatus {
         case .connecting, .connected:
             return true
-        case .disconnected, .failed, .terminated:
+        case .disconnected, .failed, .agyAdapterStartFailed, .terminated:
             return false
         }
     }

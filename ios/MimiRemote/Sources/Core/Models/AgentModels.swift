@@ -550,7 +550,7 @@ struct RuntimeActivityDisplay: Equatable {
                 tone: .warning,
                 systemImage: "antenna.radiowaves.left.and.right.slash"
             )
-        case .disconnected, .failed:
+        case .disconnected, .failed, .agyAdapterStartFailed:
             return RuntimeActivityDisplay(
                 detailText: L10n.format("ui.value_connection_disconnected_unable_to_confirm_running_status", runningText),
                 tone: .warning,

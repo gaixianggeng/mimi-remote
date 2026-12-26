@@ -245,7 +245,7 @@ extension SessionStore {
         }
         if ownsStatus {
             switch webSocketStatus {
-            case .failed: return .failed
+            case .failed, .agyAdapterStartFailed: return .failed
             case .terminated(let reason): return .unavailable(reason)
             default: break
             }
@@ -278,7 +278,7 @@ extension SessionStore {
         case .connected: return .live
         case .connecting: return webSocketReconnectTask == nil ? .connecting : .reconnecting
         case .disconnected: return .disconnected
-        case .failed: return .failed
+        case .failed, .agyAdapterStartFailed: return .failed
         case .terminated(let reason): return .unavailable(reason)
         }
     }

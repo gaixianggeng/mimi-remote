@@ -484,7 +484,8 @@ extension SessionStore {
                         self.dispatchPendingGuidance(sessionID: sessionID, socket: currentSocket)
                     }
                     self?.dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
-                case .failed(let message):
+                case .failed, .agyAdapterStartFailed:
+                    guard let message = status.failureMessage else { return }
                     self?.queuedSessionReadyIDs.remove(sessionID)
                     _ = self?.failPendingGuidanceConnection(sessionID: sessionID, message: message)
                     self?.handleQueuedSessionConnectionFailure(

@@ -166,7 +166,7 @@ extension AppStore {
             } catch {
                 // 仅网关明确返回的适配器启动失败可与主机故障分开。不能跳过身份和协议校验，
                 // 也不能把未验证的本机候选当作已配对的电脑。
-                guard AgyListObservation.isStartFailure(error), route != .local,
+                guard CodexAppServerConnectionError.isAgyAdapterStartFailure(error), route != .local,
                       versionProbe != nil else { throw error }
                 agyStartFailed = true
             }
@@ -354,11 +354,6 @@ struct ConnectionProbeScope: Equatable {
 struct AgyListObservation {
     let scope: ConnectionProbeScope
     let revision: UInt64
-
-    static func isStartFailure(_ error: Error) -> Bool {
-        guard case CodexAppServerConnectionError.appServer(let rpc) = error else { return false }
-        return rpc.code == -32081 && rpc.data?.objectValue?["code"]?.stringValue == "AGY_ADAPTER_START_FAILED"
-    }
 
     struct Failure: Equatable {
         let scope: ConnectionProbeScope

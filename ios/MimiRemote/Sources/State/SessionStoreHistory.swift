@@ -463,6 +463,16 @@ extension SessionStore {
            !isCurrentHistoryPageRequest(sessionID: sessionID, token: failure.token) {
             return false
         }
+        let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
+        if CodexAppServerConnectionError.isAgyAdapterStartFailure(underlying), !effectiveQuiet,
+           let message = WebSocketStatus.agyAdapterStartFailed.failureMessage {
+            // 历史请求和实时订阅可能同时失败，只显示一条带重试入口的提示。
+            setHistoryLoadNotice(
+                sessionID: sessionID, kind: job.loadMode == .full ? .fullFailed : .summaryFailed,
+                message: message, coveredErrorMessage: message
+            )
+            return false
+        }
         if let policyFailure = historyPolicyFailure(from: error) {
             let delay = historyPolicyRetryDelay(for: policyFailure)
             recordGlobalHistoryCooldown(error, delay: delay)
@@ -996,6 +1006,11 @@ extension SessionStore {
             if !session.isRunning {
                 clearForegroundActivity(sessionID: session.id)
                 clearRuntimeActivity(sessionID: session.id)
+            }
+            if webSocketStatus == .agyAdapterStartFailed,
+               webSocketStatusLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id),
+               let current = sessionsByID[session.id] {
+                connectWebSocket(current, allowNonRunning: true)
             }
             // 手动刷新当前会话只等待历史页接口；列表/运行态校准放到后台，
             // 避免 thread/list 之类的慢接口把“刷新历史”按钮继续卡住。

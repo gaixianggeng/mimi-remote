@@ -281,6 +281,54 @@ extension AgyReplayRecoveryTests {
     }
 
     @MainActor
+    func testAgyDetailFailureStopsTransportRetryAndManualHistoryRestoresSubscription() async throws {
+        let project = makeProject(id: "agy-recovery")
+        let session = makeSession(
+            id: "recovery", projectID: project.id, title: "History", status: SessionStatus.history.rawValue,
+            source: "agy", runtimeProvider: "agy", resumeID: "recovery"
+        )
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session], messagesResult: [], messagesError: agyAdapterStartError(),
+            runtimeChannelAvailability: ["agy": true]
+        )
+        let app = makeIsolatedAppStore()
+        app.endpoint = endpoint
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        var sockets: [MockWebSocketClient] = []
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            }
+        )
+        store.projects = [project]
+        store.upsert(session)
+        store.selectedSessionID = session.id
+        store.connectWebSocket(session, allowNonRunning: true)
+        store.webSocketReconnectAttemptBySessionID[session.id] = 1
+        let socket = try XCTUnwrap(sockets.first)
+        socket.emitStatus(.agyAdapterStartFailed)
+        try await waitForWebSocketStatus(.agyAdapterStartFailed, store: store)
+        XCTAssertNil(store.webSocketReconnectTask)
+        XCTAssertNil(store.webSocketReconnectAttemptBySessionID[session.id])
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertEqual(store.errorPresentation?.category, .described)
+        _ = await store.loadHistory(for: session, force: true)
+        let notice = try XCTUnwrap(store.historySavingsNoticesBySessionID[session.id])
+        XCTAssertEqual(notice.message, L10n.text("ui.workspace_agy_adapter_start_failed"))
+        XCTAssertEqual(notice.coveredErrorMessage, store.errorMessage)
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: []) }
+        await store.loadFullHistoryForSelectedSession()
+        XCTAssertEqual(sockets.count, 2)
+        XCTAssertNil(store.historySavingsNoticesBySessionID[session.id])
+        XCTAssertNil(store.errorMessage)
+        store.disconnectWebSocket()
+    }
+
+    @MainActor
     func testWideListRetriesOnlyAgyAndClearsFailureOnlyOnLiveListSuccess() async throws {
         let client = MockSessionStoreClient(
             projects: [], sessions: [],

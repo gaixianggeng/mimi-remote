@@ -1057,7 +1057,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
             } catch {
                 activeClient?.disconnect()
                 activeClient = nil
-                onStatus?(.failed(error.localizedDescription))
+                onStatus?(.appServerFailure(error))
                 return
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
@@ -1316,7 +1316,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
                     if isCredentialInvalidatingError(error) {
                         statusHandler?(.terminated(.credentialsInvalid))
                     } else {
-                        statusHandler?(.failed(error.localizedDescription))
+                        statusHandler?(.appServerFailure(error))
                     }
                 }
             }
@@ -1771,5 +1771,19 @@ extension CodexAppServerSessionWebSocketClient {
             }
         }
         return true
+    }
+}
+
+extension CodexAppServerConnectionError {
+    static func isAgyAdapterStartFailure(_ error: Error) -> Bool {
+        guard case CodexAppServerConnectionError.appServer(let rpc) = error else { return false }
+        return rpc.code == -32081 && rpc.data?.objectValue?["code"]?.stringValue == "AGY_ADAPTER_START_FAILED"
+    }
+}
+
+private extension WebSocketStatus {
+    static func appServerFailure(_ error: Error) -> Self {
+        CodexAppServerConnectionError.isAgyAdapterStartFailure(error)
+            ? .agyAdapterStartFailed : .failed(error.localizedDescription)
     }
 }
