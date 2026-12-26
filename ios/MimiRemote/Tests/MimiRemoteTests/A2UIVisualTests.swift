@@ -60,7 +60,7 @@ final class A2UIVisualTests: XCTestCase {
         XCTAssertEqual(sceneDoc.visuals.rings.count, 1)
         XCTAssertEqual(sceneDoc.visuals.presets.count, 1)
         XCTAssertEqual(sceneDoc.visuals.conditionals.count, 1)
-        XCTAssertNotNil(sceneDoc.visuals.coverTint)
+        XCTAssertEqual(sceneDoc.visuals.rings["dial"]?.tint, 0x23534A)
         XCTAssertEqual(sceneDoc.fields.map(\.id), ["plan", "clock"])
 
         let progressDoc = try A2UIFormValidator.validate(data: progressData)
@@ -133,13 +133,15 @@ final class A2UIVisualTests: XCTestCase {
             return XCTFail("Expected single-select percent ProgressRing to validate")
         }
         let ring = try XCTUnwrap(runtime.document.visuals.rings["ring"])
+        XCTAssertNil(ring.tint)
+        XCTAssertEqual(runtime.visibleRingsByFieldID, ["choice": ring])
         XCTAssertEqual(runtime.fraction(for: ring) ?? -1, 0.25, accuracy: 1e-6)
         runtime.setValue(.single("75%"), forFieldID: "choice")
         XCTAssertEqual(runtime.fraction(for: ring) ?? -1, 0.75, accuracy: 1e-6)
 
         let multi = makeJSONL([
             ["id": "root", "component": "Column", "children": ["ring", "checks"]],
-            visual("ring", "ProgressRing", ["label": "Items", "source": "checks"]),
+            visual("ring", "ProgressRing", ["label": "Items", "source": "checks", "tint": "#B3583B"]),
             [
                 "id": "checks",
                 "component": "ChoicePicker",
@@ -159,11 +161,65 @@ final class A2UIVisualTests: XCTestCase {
             return XCTFail("Expected multi-select ProgressRing to validate")
         }
         let multiRing = try XCTUnwrap(multiRuntime.document.visuals.rings["ring"])
+        XCTAssertEqual(multiRuntime.visibleRingsByFieldID["checks"]?.tint, 0xB3583B)
         XCTAssertEqual(multiRuntime.fraction(for: multiRing) ?? -1, 0.75, accuracy: 1e-6)
         XCTAssertEqual(A2UIProgressRing.choiceFraction("0.5"), 0.5)
         XCTAssertEqual(A2UIProgressRing.choiceFraction("100%"), 1.0)
         XCTAssertNil(A2UIProgressRing.choiceFraction("101%"))
         XCTAssertNil(A2UIProgressRing.choiceFraction(".5"))
+    }
+
+    func testVisibleRingTintFollowsSourceAcrossBranchesCardsAndReloads() throws {
+        let scene = makeJSONL([
+            ["id": "root", "component": "Column", "children": ["fixed", "branch", "choice", "alternate", "slider", "quick"]],
+            visual("fixed", "ProgressRing", ["label": "Fixed", "value": 0.5, "tint": "#FF0000"]),
+            visual("branch", "Conditional", ["source": "choice", "equals": "25%", "child": "image", "otherwise": "clay"]),
+            visual("image", "Illustration", ["label": "Sky", "gradient": ["#FFFFFF", "#FFCCAA"], "child": "pine"]),
+            visual("pine", "ProgressRing", ["label": "Pine", "source": "choice", "tint": "#23534A"]),
+            visual("clay", "ProgressRing", ["label": "Clay", "source": "choice", "tint": "#B3583B"]),
+            [
+                "id": "choice", "component": "ChoicePicker", "variant": "mutuallyExclusive", "displayStyle": "chips",
+                "label": "Completion", "value": ["@path": "/done"],
+                "options": ["25%", "50%", "75%", "100%"].map { ["label": $0, "value": $0] },
+            ],
+            visual("alternate", "ProgressRing", ["label": "Second", "source": "choice", "tint": "#FFFFFF"]),
+            ["id": "slider", "component": "Slider", "label": "Quantity", "min": 0, "max": 10, "value": ["@path": "/n"]],
+            visual("quick", "Presets", ["target": "slider", "values": [2, 5]]),
+        ], data: ["done": ["25%"], "n": 2])
+        let store = A2UIFormSessionStore()
+        store.load(jsonl: scene, for: makeScope(1))
+        store.load(jsonl: scene, for: makeScope(2))
+        let first = try XCTUnwrap(store.runtime(for: makeScope(1)))
+        let second = try XCTUnwrap(store.runtime(for: makeScope(2)))
+        XCTAssertEqual(first.visibleRingsByFieldID.mapValues(\.label), ["choice": "Pine"])
+        first.setValue(.single("75%"), forFieldID: "choice")
+        first.applyPreset(5, for: "slider")
+        XCTAssertEqual(first.visibleRingsByFieldID["choice"]?.tint, 0xB3583B)
+        XCTAssertNil(first.visibleRingsByFieldID["slider"])
+        XCTAssertEqual(second.visibleRingsByFieldID["choice"]?.tint, 0x23534A)
+        XCTAssertEqual(second.valuesByFieldID["choice"], .single("25%"))
+
+        let before = try XCTUnwrap(first.buildSummaries())
+        store.load(jsonl: scene.replacingOccurrences(of: "#B3583B", with: "#20574D"), for: makeScope(1))
+        XCTAssertTrue(first.conflicts.isEmpty)
+        XCTAssertEqual(first.visibleRingsByFieldID["choice"]?.tint, 0x20574D)
+        XCTAssertEqual(first.valuesByFieldID["choice"], .single("75%"))
+        XCTAssertEqual(first.surfaceViewModel.dataModel.get("/done"), .array([.string("75%")]))
+        XCTAssertEqual(first.buildSummaries()?.json, before.json)
+        XCTAssertEqual(first.buildSummaries()?.text, before.text)
+        first.resetToDefaults()
+        XCTAssertEqual(first.visibleRingsByFieldID["choice"]?.tint, 0x23534A)
+    }
+
+    func testRejectsNonRGBTintWithoutWeakeningVisualSchema() {
+        let invalid: [Any] = ["#ABC", "#00000000", "systemBlue", "#GG0000", 123456, NSNull(), ["@path": "/color"]]
+        for tint in invalid {
+            let jsonl = makeJSONL([
+                ["id": "root", "component": "Column", "children": ["dial"]],
+                visual("dial", "ProgressRing", ["label": "Done", "value": 0.5, "tint": tint]),
+            ])
+            XCTAssertThrowsError(try A2UIFormValidator.validate(jsonl: jsonl))
+        }
     }
 
     // MARK: - Presets & Conditional Validation

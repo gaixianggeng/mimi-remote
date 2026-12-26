@@ -49,7 +49,8 @@ struct A2UIProgressRing: Equatable, Sendable {
 
     let input: Input
     let label: String
-    let tint: UInt32
+    /// 缺省时在渲染阶段读取当前 Mimi 主题，不能在解析时冻结默认色。
+    let tint: UInt32?
 
     static func accepts(_ kind: A2UIFieldControlKind) -> Bool {
         switch kind {
@@ -106,14 +107,12 @@ struct A2UIVisualDocumentData: Equatable, Sendable {
     let rings: [String: A2UIProgressRing]
     let presets: [String: A2UIPresets]
     let conditionals: [String: A2UIConditional]
-    let coverTint: UInt32?
 
     static let empty = A2UIVisualDocumentData(
         illustrations: [:],
         rings: [:],
         presets: [:],
-        conditionals: [:],
-        coverTint: nil
+        conditionals: [:]
     )
 
     var isEmpty: Bool {

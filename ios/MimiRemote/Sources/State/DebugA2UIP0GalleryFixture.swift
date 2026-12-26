@@ -20,6 +20,7 @@ struct DebugA2UIP0GalleryFixture: View {
 
     private let sessionID: SessionID = "a2ui-p0-gallery-session"
     private let messageID = "a2ui-p0-gallery-message"
+    private let showAccents = ProcessInfo.processInfo.arguments.contains("--debug-a2ui-accents")
 
     private var hostScope: HostScope {
         isolatedAppStore.activeHostScope
@@ -105,14 +106,18 @@ struct DebugA2UIP0GalleryFixture: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    headerView(tokens: tokens)
-                    draftInspectorCard(tokens: tokens)
-                    primaryFormSection(tokens: tokens)
-                    sameSurfaceIsolationSection(tokens: tokens)
-                    malformedFallbackSection(tokens: tokens)
+                    if showAccents {
+                        accentCards
+                    } else {
+                        headerView(tokens: tokens)
+                        draftInspectorCard(tokens: tokens)
+                        primaryFormSection(tokens: tokens)
+                        sameSurfaceIsolationSection(tokens: tokens)
+                        malformedFallbackSection(tokens: tokens)
+                    }
                 }
                 .padding(16)
-                .frame(maxWidth: 740, alignment: .leading)
+                .frame(maxWidth: showAccents ? 1_020 : 740, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
             .background(tokens.surface)
@@ -128,6 +133,22 @@ struct DebugA2UIP0GalleryFixture: View {
         }
         .onReceive(sessionStore.composerDraftAppends) { _ in
             draftVersion &+= 1
+        }
+    }
+
+    private var accentCards: some View {
+        VStack(spacing: 12) {
+            Button {
+                formStore.load(jsonl: A2UIVisualExamples.accentSample(tint: nil, checklistTint: "#B3583B"), for: sharedScopeA)
+            } label: {
+                Text(verbatim: "Use theme for first ring")
+                    .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("a2ui.debug.accent.theme")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 16)], alignment: .leading) {
+                A2UIFormCardView(scope: sharedScopeA, formStore: formStore)
+                A2UIFormCardView(scope: sharedScopeB, formStore: formStore)
+            }
         }
     }
 
@@ -257,6 +278,12 @@ struct DebugA2UIP0GalleryFixture: View {
     }
 
     private func seedFormsIfNeeded() {
+        if showAccents {
+            guard formStore.state(for: sharedScopeA) == nil else { return }
+            formStore.load(jsonl: A2UIVisualExamples.accentSample(tint: "#23534A", checklistTint: "#B3583B"), for: sharedScopeA)
+            formStore.load(jsonl: A2UIVisualExamples.accentSample(tint: "#B3583B", checklistTint: nil), for: sharedScopeB)
+            return
+        }
         if formStore.state(for: primaryScope) == nil {
             formStore.load(jsonl: A2UIP0Prompt.writableExampleJSONL, for: primaryScope)
         }

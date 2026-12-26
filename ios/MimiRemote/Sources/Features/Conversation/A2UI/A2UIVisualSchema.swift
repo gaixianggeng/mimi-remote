@@ -201,14 +201,14 @@ enum A2UIVisualSchema {
               !label.isEmpty, label.count <= Limits.maxRingLabelLength else {
             throw A2UIValidationFailure.invalidVisualDefinition(componentID: componentID)
         }
-        let tint: UInt32
-        if let rawTint = object["tint"]?.stringValue {
-            guard let parsed = parseColor(rawTint) else {
+        let tint: UInt32?
+        if let rawTint = object["tint"] {
+            guard let parsed = parseColor(rawTint.stringValue) else {
                 throw A2UIValidationFailure.invalidVisualDefinition(componentID: componentID)
             }
             tint = parsed
         } else {
-            tint = 0x20574D
+            tint = nil
         }
 
         let source = object["source"]?.stringValue

@@ -151,6 +151,7 @@ private struct A2UIMimiDividerView: View {
 /// 满足单选必选、多选允许为空、浅/深主题对比度、Dynamic Type、VoiceOver 以及 ≥ 44×44pt 命中区。
 private struct A2UIMimiChoicePickerView: View {
     let node: Node
+    @Environment(\.a2uiRingsByFieldID) private var rings
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -226,6 +227,7 @@ private struct A2UIMimiChoicePickerView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let accent = A2UISceneAccent(tint: rings[node.id]?.tint, tokens: tokens)
         let selectedSet = Set(selectedValues)
 
         VStack(alignment: .leading, spacing: 8) {
@@ -240,13 +242,13 @@ private struct A2UIMimiChoicePickerView: View {
             if isChipsStyle {
                 A2UIFlowChipsLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                     ForEach(options) { option in
-                        chipButton(for: option, isSelected: selectedSet.contains(option.value), tokens: tokens)
+                        chipButton(for: option, isSelected: selectedSet.contains(option.value), tokens: tokens, accent: accent)
                     }
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(options) { option in
-                        rowButton(for: option, isSelected: selectedSet.contains(option.value), tokens: tokens)
+                        rowButton(for: option, isSelected: selectedSet.contains(option.value), tokens: tokens, accent: accent)
                     }
                 }
             }
@@ -255,7 +257,7 @@ private struct A2UIMimiChoicePickerView: View {
         .a2uiAccessibilityElement(for: node, children: .contain)
     }
 
-    private func rowButton(for option: Option, isSelected: Bool, tokens: ThemeTokens) -> some View {
+    private func rowButton(for option: Option, isSelected: Bool, tokens: ThemeTokens, accent: A2UISceneAccent) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button {
             toggleOption(option.value)
@@ -263,7 +265,7 @@ private struct A2UIMimiChoicePickerView: View {
             HStack(spacing: 10) {
                 Image(systemName: indicatorSymbol(isSelected: isSelected))
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(isSelected ? tokens.accentText : tokens.secondaryText)
+                    .foregroundStyle(isSelected ? accent.indicator : tokens.secondaryText)
                     .accessibilityHidden(true)
 
                 Text(verbatim: option.label)
@@ -277,9 +279,9 @@ private struct A2UIMimiChoicePickerView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-            .background(isSelected ? tokens.selectionFill : tokens.elevatedSurface, in: shape)
+            .background(isSelected ? accent.selectionFill : tokens.elevatedSurface, in: shape)
             .overlay {
-                shape.strokeBorder(isSelected ? tokens.accentText : tokens.border, lineWidth: isSelected ? 1.25 : 0.75)
+                shape.strokeBorder(isSelected ? accent.indicator : tokens.border, lineWidth: isSelected ? 1.25 : 0.75)
             }
             .contentShape(shape)
         }
@@ -289,7 +291,7 @@ private struct A2UIMimiChoicePickerView: View {
         .accessibilityIdentifier("a2ui.choice.\(node.id).\(option.value)")
     }
 
-    private func chipButton(for option: Option, isSelected: Bool, tokens: ThemeTokens) -> some View {
+    private func chipButton(for option: Option, isSelected: Bool, tokens: ThemeTokens, accent: A2UISceneAccent) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button {
             toggleOption(option.value)
@@ -304,13 +306,13 @@ private struct A2UIMimiChoicePickerView: View {
                     .font(themeStore.uiFont(.subheadline, weight: isSelected ? .semibold : .medium))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(isSelected ? tokens.primaryActionForeground : tokens.primaryText)
+            .foregroundStyle(isSelected ? accent.text : tokens.primaryText)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .frame(minWidth: 44, minHeight: 44)
-            .background(isSelected ? tokens.primaryAction : tokens.elevatedSurface, in: shape)
+            .background(isSelected ? accent.fill : tokens.elevatedSurface, in: shape)
             .overlay {
-                shape.strokeBorder(isSelected ? tokens.primaryAction : tokens.border, lineWidth: 0.75)
+                shape.strokeBorder(isSelected ? accent.fill : tokens.border, lineWidth: 0.75)
             }
             .contentShape(shape)
         }
@@ -331,6 +333,7 @@ private struct A2UIMimiChoicePickerView: View {
 /// Mimi 样式的 `Slider`：直接绑定官方 `DataBinding<Double>`，支持 `steps` 步进与 `@metadata.extensions.unit` 单位展示。
 private struct A2UIMimiSliderView: View {
     let node: Node
+    @Environment(\.a2uiRingsByFieldID) private var rings
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
 
@@ -373,6 +376,7 @@ private struct A2UIMimiSliderView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let accent = A2UISceneAccent(tint: rings[node.id]?.tint, tokens: tokens)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -386,13 +390,13 @@ private struct A2UIMimiSliderView: View {
 
                 Text(verbatim: formattedCurrentValue)
                     .font(themeStore.uiFont(.subheadline, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(tokens.accentText)
+                    .foregroundStyle(accent.indicator)
                     .accessibilityHidden(true)
                     .accessibilityIdentifier("a2ui.slider.value.\(node.id)")
             }
 
             sliderControl
-                .tint(tokens.primaryAction)
+                .tint(accent.fill)
                 .frame(minHeight: 44)
                 .accessibilityValue(Text(verbatim: formattedCurrentValue))
                 .a2uiAccessibilityControl(for: node, defaultLabel: label)

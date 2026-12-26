@@ -4,32 +4,52 @@ import SwiftUI
 
 extension EnvironmentValues {
     @Entry var a2uiCardRuntime: A2UICardRuntime? = nil
-    @Entry var a2uiAccent: A2UISceneAccent? = nil
+    @Entry var a2uiRingsByFieldID: [String: A2UIProgressRing] = [:]
 }
 
-/// Keep a scene's accent inside its own controls. In light mode constrain
-/// relative luminance to 0.16 for white type, in dark mode raise it to 0.35
-/// for black type. Mixing in linear space keeps the contrast predictable.
+/// 选中按钮用实底和配套文字，进度、滑块读数与清单标记用前景强调色。
 struct A2UISceneAccent {
     let fill: Color
     let text: Color
+    let indicator: Color
+    let selectionFill: Color
 
-    init(_ rgb: UInt32, scheme: ColorScheme) {
+    init(tint: UInt32?, tokens: ThemeTokens) {
+        guard let tint else {
+            fill = tokens.primaryAction
+            text = tokens.primaryActionForeground
+            indicator = tokens.accentText
+            selectionFill = tokens.selectionFill
+            return
+        }
+        let dark = tokens.resolvedScheme == .dark
+        let color = Self.readableColor(tint, dark: dark)
+        fill = color
+        text = dark ? .black : .white
+        indicator = color
+        selectionFill = color.opacity(0.10)
+    }
+
+    // 线性空间内先按比例缩放以保留色相，通道饱和后再混白。
+    // 按各预设卡片的明暗范围留出余量，让滑块小字也有足够对比度。
+    private static func readableColor(_ rgb: UInt32, dark: Bool) -> Color {
         func linear(_ component: UInt32) -> Double {
             let v = Double(component & 255) / 255
             return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
         }
         let r = linear(rgb >> 16), g = linear(rgb >> 8), b = linear(rgb)
         let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        func adjusted(_ channel: Double) -> Double {
-            if scheme == .light, luminance > 0.16 { return channel * 0.16 / luminance }
-            if scheme == .dark, luminance < 0.35 {
-                return channel + (1 - channel) * (0.35 - luminance) / (1 - luminance)
-            }
-            return channel
+        let scale: Double
+        let white: Double
+        if dark && luminance < 0.43 {
+            scale = luminance == 0 ? 1 : min(0.43 / luminance, 1 / max(r, g, b))
+            white = max(0, (0.43 - luminance * scale) / (1 - luminance * scale))
+        } else {
+            scale = !dark && luminance > 0.11 ? 0.11 / luminance : 1
+            white = 0
         }
-        fill = Color(.sRGBLinear, red: adjusted(r), green: adjusted(g), blue: adjusted(b))
-        text = scheme == .dark ? .black : .white
+        func adjusted(_ channel: Double) -> Double { channel * scale * (1 - white) + white }
+        return Color(.sRGBLinear, red: adjusted(r), green: adjusted(g), blue: adjusted(b))
     }
 }
 
@@ -202,6 +222,8 @@ struct A2UIRingView: View {
     let ring: A2UIProgressRing
     @ObservedObject var runtime: A2UICardRuntime
     var live = true
+    @EnvironmentObject private var theme: ThemeStore
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .subheadline) private var captionSize: CGFloat = 14
 
@@ -219,11 +241,12 @@ struct A2UIRingView: View {
     private func dial(_ fraction: Double, text: String, spoken: String) -> some View {
         GeometryReader { proxy in
             let side = min(proxy.size.width, proxy.size.height, 234)
-            let tint = A2UISceneAccent(ring.tint, scheme: .light).fill
-            let ink = Color(illustration: 0x173C36)
+            let tokens = theme.tokens(for: scheme)
+            let tint = A2UISceneAccent(tint: ring.tint, tokens: tokens).indicator
+            let ink = tokens.primaryText
             ZStack {
-                Circle().fill(Color(illustration: 0xFFF6E3))
-                    .overlay { Circle().stroke(.white.opacity(0.48), lineWidth: 7) }
+                Circle().fill(tokens.surface)
+                    .overlay { Circle().stroke(tokens.surface.opacity(0.48), lineWidth: 7) }
                     .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
                 Circle().strokeBorder(ink.opacity(0.15), lineWidth: 2)
                 Circle().inset(by: 1.5)
@@ -327,15 +350,16 @@ private struct A2UICountdownNodeView: View {
 struct A2UITimingControls: View {
     let field: A2UIFieldDescriptor
     @ObservedObject var runtime: A2UICardRuntime
-    @Environment(\.a2uiAccent) private var accent
+    @Environment(\.a2uiRingsByFieldID) private var rings
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
 
     private var colors: ThemeTokens { theme.tokens(for: scheme) }
+    private var paired: Bool { rings[field.id] != nil }
 
     var body: some View {
         if let clock = runtime.countdown(for: field.id) {
-            A2UIClockReader(clock: clock, phaseOnly: runtime.hasVisibleRing(for: field.id)) { reading in
+            A2UIClockReader(clock: clock, phaseOnly: paired) { reading in
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         detail(reading).fixedSize(horizontal: true, vertical: false)
@@ -352,7 +376,6 @@ struct A2UITimingControls: View {
     }
 
     private func detail(_ reading: A2UICountdown.Reading) -> some View {
-        let paired = runtime.hasVisibleRing(for: field.id)
         let currentValue = runtime.valuesByFieldID[field.id] ?? field.defaultValue
         let formatted = currentValue.formattedText(for: field.kind, emptySelectionLabel: "")
         return VStack(alignment: .leading, spacing: 2) {
@@ -372,7 +395,8 @@ struct A2UITimingControls: View {
     }
 
     private func actions(_ reading: A2UICountdown.Reading) -> some View {
-        HStack(spacing: 8) {
+        let accent = A2UISceneAccent(tint: rings[field.id]?.tint, tokens: colors)
+        return HStack(spacing: 8) {
             Button {
                 runtime.resetClock(field.id)
             } label: {
@@ -399,8 +423,8 @@ struct A2UITimingControls: View {
                 .padding(.horizontal, 18).padding(.vertical, 5)
                 .frame(minWidth: 94, minHeight: 44)
                 .contentShape(Capsule())
-                .background(accent?.fill ?? colors.primaryAction, in: Capsule())
-                .foregroundStyle(accent?.text ?? colors.primaryActionForeground)
+                .background(accent.fill, in: Capsule())
+                .foregroundStyle(accent.text)
             }
             .disabled(runtime.hasUnresolvedConflicts)
             .accessibilityLabel(Text(verbatim: reading.phase.action))
@@ -428,6 +452,7 @@ struct A2UIPresetsView: View {
     let id: String
     let presets: A2UIPresets
     @ObservedObject var runtime: A2UICardRuntime
+    @Environment(\.a2uiRingsByFieldID) private var rings
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
 
@@ -453,6 +478,7 @@ struct A2UIPresetsView: View {
 
     private func choices(_ field: A2UIFieldDescriptor) -> some View {
         let current = runtime.valuesByFieldID[field.id] ?? field.defaultValue
+        let accent = A2UISceneAccent(tint: rings[field.id]?.tint, tokens: theme.tokens(for: scheme))
         return LazyVGrid(
             columns: [GridItem(.adaptive(minimum: 94), spacing: 8)],
             alignment: .leading,
@@ -462,7 +488,7 @@ struct A2UIPresetsView: View {
                 let value = A2UIFieldValue.number(number)
                 let title = value.formattedText(for: field.kind, emptySelectionLabel: "")
                 let selected = A2UIFieldValue.semanticallyEqual(current, value)
-                A2UIChip(title: title, selected: selected) {
+                A2UIChip(title: title, selected: selected, accent: accent) {
                     runtime.applyPreset(number, for: field.id)
                 }
                 .accessibilityIdentifier("conversation.visual.preset.\(id).\(index)")
@@ -474,8 +500,8 @@ struct A2UIPresetsView: View {
 private struct A2UIChip: View {
     let title: String
     let selected: Bool
+    let accent: A2UISceneAccent
     let activate: () -> Void
-    @Environment(\.a2uiAccent) private var accent
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
 
@@ -491,8 +517,8 @@ private struct A2UIChip: View {
             .font(theme.uiFont(.subheadline, weight: selected ? .semibold : .medium))
             .padding(.horizontal, 8).padding(.vertical, 6)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(selected ? (accent?.text ?? colors.primaryActionForeground) : colors.primaryText)
-            .background(selected ? (accent?.fill ?? colors.primaryAction) : colors.surface, in: Capsule())
+            .foregroundStyle(selected ? accent.text : colors.primaryText)
+            .background(selected ? accent.fill : colors.surface, in: Capsule())
             .overlay { Capsule().strokeBorder(colors.border) }
             .contentShape(Capsule())
         }

@@ -38,6 +38,33 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertEqual(tokens.resolvedScheme, .light)
     }
 
+    func testNativeCardAccentFollowsThemeAndKeepsLocalTintsReadable() {
+        let store = ThemeStore(defaults: defaults)
+        let tints: [UInt32] = [0x23534A, 0xB3583B, 0x000000, 0xFFFFFF, 0xFFFF00, 0x0000FF]
+        for preset in ThemePreset.allCases {
+            store.preset = preset
+            for scheme in [ColorScheme.light, .dark] {
+                let tokens = store.tokens(for: scheme)
+                let themed = A2UISceneAccent(tint: nil, tokens: tokens)
+                XCTAssertEqual(themed.fill, tokens.primaryAction)
+                XCTAssertEqual(themed.text, tokens.primaryActionForeground)
+                XCTAssertEqual(themed.indicator, tokens.accentText)
+                XCTAssertEqual(themed.selectionFill, tokens.selectionFill)
+                for tint in tints {
+                    let context = "\(preset) \(scheme) \(String(tint, radix: 16))"
+                    let accent = A2UISceneAccent(tint: tint, tokens: tokens)
+                    XCTAssertEqual(accent.fill, accent.indicator)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(accent.text, accent.fill), 4.5, context)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(accent.indicator, tokens.planCardBackground), 4.5, context)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(accent.indicator, tokens.surface), 3, context)
+                    let row = flatten(accent.selectionFill, over: tokens.planCardBackground)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(accent.indicator, row), 3, context)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(flatten(tokens.primaryText, over: row), row), 4.5, context)
+                }
+            }
+        }
+    }
+
     func testPersistsAppearancePreferences() {
         let store = ThemeStore(defaults: defaults)
 

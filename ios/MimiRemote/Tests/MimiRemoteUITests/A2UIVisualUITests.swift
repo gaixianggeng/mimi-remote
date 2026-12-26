@@ -17,6 +17,55 @@ final class A2UIVisualUITests: XCTestCase {
         return app
     }
 
+    func testLinkedAccentsStayLocalWhenSelectionAndTintChange() {
+        for mode in ["light", "dark"] {
+            let app = XCUIApplication()
+            app.launchArguments = [
+                "--debug-a2ui-p0-gallery", "--debug-a2ui-accents",
+                "-app.language", "en", "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                "-appearance.theme.mode", mode, "-appearance.theme.preset", "codex",
+            ]
+            app.launch()
+            defer { app.terminate() }
+            let first = app.descendants(matching: .any)["a2ui.card.1"].firstMatch
+            let second = app.descendants(matching: .any)["a2ui.card.2"].firstMatch
+            let choice = first.buttons["a2ui.choice.progress.75%"].firstMatch
+            let task = first.buttons["a2ui.choice.tasks.design"].firstMatch
+            let ring = first.otherElements["conversation.visual.ring.dial"].firstMatch
+            let checklist = first.otherElements["conversation.visual.ring.items"].firstMatch
+            XCTAssertTrue(choice.waitForExistence(timeout: 12))
+            XCTAssertGreaterThanOrEqual(choice.frame.height, 44)
+            choice.tap()
+            choice.tap()
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertTrue((ring.value as? String)?.contains("75") == true)
+            XCTAssertTrue(second.buttons["a2ui.choice.progress.25%"].firstMatch.isSelected)
+            task.tap()
+            XCTAssertFalse(task.isSelected)
+            XCTAssertEqual(checklist.value as? String, "0%")
+            XCTAssertTrue(second.buttons["a2ui.choice.tasks.design"].firstMatch.isSelected)
+            task.tap()
+            XCTAssertTrue(task.isSelected)
+            XCTAssertEqual(checklist.value as? String, "50%")
+            retainScreenshot(app, as: "a2ui-local-accents-\(mode)")
+
+            app.buttons["a2ui.debug.accent.theme"].tap()
+            XCTAssertTrue(choice.waitForExistence(timeout: 5))
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertTrue((ring.value as? String)?.contains("75") == true)
+            XCTAssertTrue(second.buttons["a2ui.choice.progress.25%"].firstMatch.isSelected)
+            retainScreenshot(app, as: "a2ui-restored-theme-\(mode)")
+            first.buttons["a2ui.card.review.1"].firstMatch.tap()
+            let summary = app.staticTexts["a2ui.review.summary"]
+            XCTAssertTrue(summary.waitForExistence(timeout: 5))
+            XCTAssertTrue(summary.label.contains("75%"))
+            XCTAssertFalse(summary.label.contains("#B3583B"))
+            app.buttons["a2ui.review.cancel"].tap()
+            XCTAssertTrue(summary.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(choice.isSelected)
+        }
+    }
+
     func testNativeMountainTimerPresetsStartPauseAndAppendDraft() {
         let app = launchGallery()
         XCTAssertTrue(app.otherElements["conversation.visual.canvas"].waitForExistence(timeout: 10))
