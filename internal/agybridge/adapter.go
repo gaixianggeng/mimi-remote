@@ -191,8 +191,11 @@ func CheckAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthS
 	return state, msg
 }
 
+const agyAuthProbeOutputLimit = 256 << 10
+
 // ProbeAgyAuthStatus 在保留 CheckAgyAuthStatus 对外状态与文案映射的前提下，
 // 额外返回仅供宿主内部使用的账户 ToS 停用信号。
+// 复用 cliinspect.Output 管理进程组与管道关闭，确保脚本包装器派生的子进程在取消或超时时不会拖住探测返回。
 func ProbeAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthState, string, bool) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -200,10 +203,22 @@ func ProbeAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthS
 		defer cancel()
 	}
 	args := AgyModelsArgs(env)
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = env
-	output, err := cmd.CombinedOutput()
-	text := strings.TrimSpace(string(output))
+	stdout, stderr, err := cliinspect.Output(ctx, func() (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = env
+		return cmd, nil
+	}, agyAuthProbeOutputLimit)
+	var combined bytes.Buffer
+	if len(stdout) > 0 {
+		combined.Write(stdout)
+	}
+	if len(stderr) > 0 {
+		if combined.Len() > 0 && !bytes.HasSuffix(stdout, []byte("\n")) {
+			combined.WriteByte('\n')
+		}
+		combined.Write(stderr)
+	}
+	text := strings.TrimSpace(combined.String())
 	suspended := IsAgySuspensionOutput(text)
 	if err == nil {
 		return AgyAuthSignedIn, "", suspended

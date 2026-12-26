@@ -98,6 +98,9 @@ const (
 
 // 真实 `agy 1.5.14` 首次冷探测远端模型目录实测耗时约 7-10 秒；预留 15 秒避免正常已登录账号被误判为超时未知态（B11）。
 var agyAuthProbeTimeout = 15 * time.Second
+var agyBackgroundRefreshOverhead = 10 * time.Second
+
+const agyAuthProbeTimeoutMessage = "Antigravity CLI 登录状态探测超时，正在重试确认"
 
 func (p agyAdapterProbe) supportsMethod(method string) bool {
 	return p.Healthy && p.Capabilities != nil && p.Capabilities.Supports(method)
@@ -805,20 +808,57 @@ func (r *Router) runAgyBackgroundRefresh(runCtx context.Context, discovery setup
 		return
 	}
 
-	// 为外层背景刷新预留大于 agyAuthProbeTimeout 的预算，确保 agy models 超时能被
-	// checkAgyAuthStatusCached 识别为 AgyAuthUnknown，而非被误判为调用方取消。
-	refreshTimeout := agyAuthProbeTimeout + 10*time.Second
+	// 为外层背景刷新预留大于 agyAuthProbeTimeout 的预算，确保常规情况下 agy models 超时能先被
+	// checkAgyAuthStatusCached 识别；若发现阶段加认证阶段整体耗尽后台预算，则主动发布不可用诊断，
+	// 避免继续复用过期的已登录快照。
+	refreshTimeout := agyAuthProbeTimeout + agyBackgroundRefreshOverhead
 	refreshCtx, cancel := context.WithTimeout(runCtx, refreshTimeout)
 	defer cancel()
 
 	inspected := r.inspectAgyAdapter(refreshCtx, discovery, env, configKey, agyProbeCached, missingEpoch)
-	if refreshCtx.Err() != nil {
+	if runCtx.Err() != nil {
+		// 主动取消（Shutdown 或手动刷新抢占）不覆盖当前状态。
 		return
 	}
 	if agyAccountConfigKey(r.cfg.Agy, agybridge.BuildEnv(r.cfg.Agy.Env)) != configKey {
 		return
 	}
+	if errors.Is(refreshCtx.Err(), context.DeadlineExceeded) {
+		r.publishAgyBackgroundTimeout(probe, missingEpoch)
+		return
+	}
+	if refreshCtx.Err() != nil {
+		return
+	}
 	r.setAgyAdapterProbeIfEpoch(inspected, missingEpoch, true)
+}
+
+func (r *Router) publishAgyBackgroundTimeout(previous agyAdapterProbe, expectedMissingEpoch uint64) {
+	now := time.Now().UTC()
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyBgClosed || r.agyManualWaiting > 0 || r.agyMissingEpoch != expectedMissingEpoch {
+		return
+	}
+	if previous.account != (agyAccountKey{}) && r.agyAuth.account != previous.account {
+		return
+	}
+	if previous.generation != 0 && r.agyAuth.generation != previous.generation {
+		return
+	}
+	if r.agyAuth.suspended {
+		return
+	}
+	r.agyAuth.state = agybridge.AgyAuthUnknown
+	r.agyAuth.message = agyAuthProbeTimeoutMessage
+	r.agyAuth.checkedAt = now
+
+	timedOut := previous
+	timedOut.Status = "agy_auth_unknown"
+	timedOut.Healthy = false
+	timedOut.Error = agyAuthProbeTimeoutMessage
+	timedOut.CheckedAt = now
+	r.agyProbe = r.applyAgySuspensionLocked(timedOut)
 }
 
 func (r *Router) tryFastCachedAgyAdapterProbe(

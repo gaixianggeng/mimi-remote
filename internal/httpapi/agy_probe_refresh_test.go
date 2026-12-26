@@ -875,12 +875,14 @@ func TestAgyManualRefreshPreemptsSlowBackgroundProbeAndReportsSignOut(t *testing
 		t.Fatalf("expected warm ready channel, got %+v", ch)
 	}
 
-	// 首次（后台）models 探测挂起 15 秒；第二次（手动）models 探测在 150ms 后返回明确登出。
+	// 首次（后台）models 探测通过子进程挂起 15 秒（非 exec，子进程继承 stdout/stderr 管道）；
+	// 第二次（手动）models 探测在 150ms 后返回明确登出。
 	slowBgThenSignOut := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi
 if [ ! -f "$0.bg_started" ]; then
   : > "$0.bg_started"
-  exec /bin/sleep 15
+  /bin/sleep 15
+  exit 0
 fi
 : > "$0.manual_started"
 /bin/sleep 0.15
@@ -1026,5 +1028,155 @@ exec /bin/sleep 10
 	<-pairingDone
 	if elapsed > 2*time.Second {
 		t.Fatalf("Router.Shutdown blocked waiting for slow background agy probe: elapsed=%s", elapsed)
+	}
+}
+
+func TestAgyBackgroundRefreshOverallDeadlinePublishesUnknownDiagnostic(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	oldAuthTimeout := agyAuthProbeTimeout
+	oldOverhead := agyBackgroundRefreshOverhead
+	agyAuthProbeTimeout = 450 * time.Millisecond
+	agyBackgroundRefreshOverhead = 250 * time.Millisecond
+	t.Cleanup(func() {
+		agyAuthProbeTimeout = oldAuthTimeout
+		agyBackgroundRefreshOverhead = oldOverhead
+	})
+
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	slowMarker := filepath.Join(dir, "slow")
+	modelsStarted := filepath.Join(dir, "models.started")
+
+	// 开启 slowMarker 后：--version 耗时 350ms，随后 models 挂起。
+	// 外层总预算 700ms 先于 models 自身 450ms（350+450=800ms）到期。
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -f "` + slowMarker + `" ]; then /bin/sleep 0.35; fi
+  echo 1.5.14
+  exit 0
+fi
+if [ -f "` + slowMarker + `" ]; then
+  : > "` + modelsStarted + `"
+  /bin/sleep 5
+  exit 0
+fi
+echo gemini-4-carbon
+exit 0
+`
+	if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+	t.Cleanup(router.Shutdown)
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected warm ready channel, got %+v", ch)
+	}
+	if err := os.WriteFile(slowMarker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = expired
+	router.agyAuth.checkedAt = expired
+	router.agyMu.Unlock()
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected stale ready channel on trigger request, got %+v", ch)
+	}
+	waitForCondition(t, "background models start", 3*time.Second, func() bool {
+		_, err := os.Stat(modelsStarted)
+		return err == nil
+	})
+	waitForCondition(t, "background overall deadline completion", 3*time.Second, func() bool {
+		router.agyMu.Lock()
+		defer router.agyMu.Unlock()
+		return !router.agyBgRefreshRunning
+	})
+
+	snap := router.agyAdapterProbeSnapshot()
+	if snap.Healthy || snap.Status != "agy_auth_unknown" || !snap.CheckedAt.After(expired) {
+		t.Fatalf("background overall deadline must publish agy_auth_unknown instead of keeping stale ready, got %+v", snap)
+	}
+	afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_auth_unknown" {
+		t.Fatalf("subsequent config request must reflect agy_auth_unknown after background deadline, got %+v", afterCh)
+	}
+}
+
+func TestClaudeConcurrentColdConfigSharesSingleVersionCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "claude.calls")
+	bridgePath := filepath.Join(dir, "fake-claude-bridge")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo version >> "` + callsFile + `"
+  /bin/sleep 0.35
+  echo "alleycat-claude-bridge ` + claudebridge.MinimumVersion + `"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(bridgePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Claude.Enabled = true
+		cfg.Claude.BridgeBin = bridgePath
+		configureTestClaudeCLI(t, &cfg.Claude)
+	})
+	t.Cleanup(router.Shutdown)
+
+	const callers = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	channels := make([]appServerChannel, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			channels[idx] = fetchAppServerConfigChannel(t, handler, appServerRuntimeClaudeID)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, ch := range channels {
+		if !ch.GatewayAvailable || ch.Bridge == nil || ch.Bridge.Status != "ready" {
+			t.Fatalf("caller %d expected ready claude channel, got %+v", i, ch)
+		}
+	}
+	callsRaw, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(callsRaw), "version\n"); count != 1 {
+		t.Fatalf("concurrent cold config must share a single claude version check, got %d (%q)", count, string(callsRaw))
+	}
+
+	// 显式强制刷新仍必须执行新的探测，不跳过未过期缓存。
+	forced := router.refreshClaudeBridgeProbe(false)
+	if !forced.Healthy || forced.Status != "ready" {
+		t.Fatalf("explicit forced refresh expected ready, got %+v", forced)
+	}
+	callsAfterForce, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(callsAfterForce), "version\n"); count != 2 {
+		t.Fatalf("explicit refreshClaudeBridgeProbe must force a new version check, got %d (%q)", count, string(callsAfterForce))
 	}
 }

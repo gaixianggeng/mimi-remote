@@ -100,10 +100,10 @@ func (p appServerBridgeProbe) bridgeName() string {
 }
 
 func (r *Router) refreshClaudeBridgeProbe(_ bool) appServerBridgeProbe {
-	return r.refreshClaudeBridgeProbeContext(context.Background())
+	return r.refreshClaudeBridgeProbeContext(context.Background(), true)
 }
 
-func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context) appServerBridgeProbe {
+func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context, force bool) appServerBridgeProbe {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -111,6 +111,14 @@ func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context) appServerB
 	defer r.claudeInspectMu.Unlock()
 	if ctx.Err() != nil {
 		return r.claudeBridgeProbe()
+	}
+	if !force {
+		r.claudeMu.Lock()
+		current := r.claudeProbe
+		r.claudeMu.Unlock()
+		if !current.CheckedAt.IsZero() && time.Since(current.CheckedAt) < claudeBridgeProbeCacheTTL {
+			return current
+		}
 	}
 	probe := appServerBridgeProbe{
 		Status:    "disabled",
@@ -239,7 +247,7 @@ func (r *Router) refreshClaudeBridgeProbeForConfig() {
 	r.claudeMu.Unlock()
 	if probe.CheckedAt.IsZero() || !probe.Healthy {
 		if probe.CheckedAt.IsZero() || time.Since(probe.CheckedAt) >= claudeBridgeProbeCacheTTL {
-			r.refreshClaudeBridgeProbe(false)
+			r.refreshClaudeBridgeProbeContext(context.Background(), false)
 		}
 		return
 	}
@@ -272,13 +280,7 @@ func (r *Router) triggerClaudeBackgroundRefresh() bool {
 		if parentCtx.Err() != nil || !r.cfg.Claude.Enabled {
 			return
 		}
-		r.claudeMu.Lock()
-		stale := r.claudeProbe.CheckedAt.IsZero() || time.Since(r.claudeProbe.CheckedAt) >= claudeBridgeProbeCacheTTL
-		r.claudeMu.Unlock()
-		if !stale {
-			return
-		}
-		r.refreshClaudeBridgeProbeContext(parentCtx)
+		r.refreshClaudeBridgeProbeContext(parentCtx, false)
 	}()
 	return true
 }
@@ -291,7 +293,7 @@ func (r *Router) refreshClaudeBridgeProbeIfStale() {
 	checkedAt := r.claudeProbe.CheckedAt
 	r.claudeMu.Unlock()
 	if checkedAt.IsZero() || time.Since(checkedAt) >= claudeBridgeProbeCacheTTL {
-		r.refreshClaudeBridgeProbe(false)
+		r.refreshClaudeBridgeProbeContext(context.Background(), false)
 	}
 }
 
