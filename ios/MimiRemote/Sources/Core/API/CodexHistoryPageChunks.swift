@@ -39,6 +39,13 @@ enum HistoryChunkFailure: LocalizedError {
 }
 
 extension CodexAppServerSessionRuntime {
+    /// 在通知泵处理下一条实时增量前固定边界。取消或换代后的迟到屏障不能新建记录。
+    func recordAgyHistoryBoundary(_ pageID: UUID, from source: CodexAppServerConnection) {
+        guard connection === source, let page = agyReads.historyPages[pageID] else { return }
+        let boundary = makeHistoryReplayBoundary(sessionID: page.sessionID)
+        agyReads.historyPages[pageID]?.boundary = boundary
+    }
+
     /// 只有缩至一条时才协商分块。RPC 返回后先固定快照边界，不能等 REST 下载结束。
     func sendHistoryPage(
         _ request: CodexAppServerRequestSpec,
@@ -53,11 +60,20 @@ extension CodexAppServerSessionRuntime {
             spec = CodexAppServerRequestSpec(method: request.method, params: .object(params))
             if request.method == "thread/turns/list" { spec.localTurnPageID = UUID() }
         }
+        if runtimeProvider == "agy", request.method == "thread/turns/list", let firstPageSessionID {
+            let pageID = spec.localTurnPageID ?? UUID()
+            spec.localTurnPageID = pageID
+            agyReads.historyPages[pageID] = .init(sessionID: firstPageSessionID)
+        }
+        defer {
+            if let pageID = spec.localTurnPageID { agyReads.historyPages.removeValue(forKey: pageID) }
+        }
         var source: CodexAppServerConnection?
         let result = try await sendRecoveringFromStaleInitialization(spec, timeout: timeout) {
             source = $0
         }
-        let boundary = firstPageSessionID.map(makeHistoryReplayBoundary)
+        let boundary = spec.localTurnPageID.flatMap { agyReads.historyPages[$0]?.boundary }
+            ?? firstPageSessionID.map(makeHistoryReplayBoundary)
         guard negotiated, let manifest = result?.objectValue?["mimiHistoryPage"] else {
             return (result, boundary)
         }

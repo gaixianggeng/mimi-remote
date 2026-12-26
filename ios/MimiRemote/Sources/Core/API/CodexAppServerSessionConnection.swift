@@ -70,7 +70,7 @@ extension CodexAppServerSessionRuntime {
                     Task { await self?.redirectWaitingAgyReads(attemptID: attemptID) }
                 }
             }
-            let notifications = await next.notifications()
+            let notifications = await next.notificationDeliveries(orderAgySnapshots: watchReplay)
             let serverRequests = await next.serverRequests()
             await next.setA2UIEventHandler { [weak self, weak next] event in
                 Task { await self?.forwardA2UIEvent(event, from: next) }
@@ -225,8 +225,14 @@ extension CodexAppServerSessionRuntime {
         pendingA2UICapabilityRecycle = false
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
-            for await notification in notifications {
-                await self?.handle(notification, from: installedConnection)
+            for await delivery in notifications {
+                switch delivery {
+                case .notification(let notification):
+                    await self?.handle(notification, from: installedConnection)
+                case .orderedResponse(let id, let pageID):
+                    if let pageID { await self?.recordAgyHistoryBoundary(pageID, from: installedConnection) }
+                    await installedConnection.releaseOrderedResponse(id)
+                }
             }
             guard !Task.isCancelled else { return }
             await self?.handleNotificationStreamEnded(for: installedConnection)

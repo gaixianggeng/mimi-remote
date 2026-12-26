@@ -415,6 +415,12 @@ private enum CodexAppServerRequestIDAllocator {
     }
 }
 
+/// 仅供本地通知泵使用。网络帧只能解码成普通通知，无法伪造响应屏障。
+enum CodexAppServerNotificationDelivery {
+    case notification(CodexAppServerNotification)
+    case orderedResponse(CodexAppServerRequestID, pageID: UUID?)
+}
+
 actor CodexAppServerConnection {
     nonisolated let stateID = UUID()
     private var htmlCatalog: CodexHTMLCatalog?
@@ -440,7 +446,8 @@ actor CodexAppServerConnection {
     private var handshakeReplayHandler: (@Sendable () -> Void)?
     private var handshakeReplayFrames = 0
     private var handshakeReplayBytes = 0
-    private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
+    private var notificationContinuation: AsyncStream<CodexAppServerNotificationDelivery>.Continuation?
+    private var ordersAgySnapshots = false
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
     #if DEBUG
     var queuedArtifactReadCountForTesting: Int { artifactReadWaiters.count }
@@ -466,14 +473,18 @@ actor CodexAppServerConnection {
         serverRequestContinuation?.finish()
     }
 
-    func notifications() -> AsyncStream<CodexAppServerNotification> {
-        var continuation: AsyncStream<CodexAppServerNotification>.Continuation?
-        // app-server 通知包含 delta、完成态和审批状态，任何一条被丢都会让 iPad 时间线和真实
-        // thread 状态不一致；这里宁可让连接级队列短暂增大，也不静默丢旧事件。
-        let stream = AsyncStream<CodexAppServerNotification>(bufferingPolicy: .unbounded) {
-            continuation = $0
+    func notifications() -> AsyncCompactMapSequence<AsyncStream<CodexAppServerNotificationDelivery>, CodexAppServerNotification> {
+        notificationDeliveries(orderAgySnapshots: false).compactMap { delivery in
+            guard case .notification(let notification) = delivery else { return nil }
+            return notification
         }
+    }
+
+    func notificationDeliveries(orderAgySnapshots: Bool) -> AsyncStream<CodexAppServerNotificationDelivery> {
+        // delta、完成态、审批状态和快照屏障都不能丢弃。
+        let (stream, continuation) = AsyncStream<CodexAppServerNotificationDelivery>.makeStream(bufferingPolicy: .unbounded)
         notificationContinuation = continuation
+        ordersAgySnapshots = orderAgySnapshots
         return stream
     }
 
@@ -1099,7 +1110,7 @@ actor CodexAppServerConnection {
                 revokeA2UITurnIfNeeded(for: notification)
                 if !frame.blocks.isEmpty { recordArtifactBlocks(frame, method: nil) }
                 confirmAppliedThreadPermissions(notification)
-                notificationContinuation?.yield(notification)
+                notificationContinuation?.yield(.notification(notification))
             case .serverRequest(let request):
                 serverRequestContinuation?.yield(request)
             }
@@ -1246,10 +1257,10 @@ actor CodexAppServerConnection {
             var params = error.data?.objectValue ?? [:]
             params["requestId"] = requestID
             params["message"] = .string(error.message)
-            notificationContinuation?.yield(CodexAppServerNotification(
+            notificationContinuation?.yield(.notification(CodexAppServerNotification(
                 method: "_mimi/serverRequestResponse/rejected",
                 params: .object(params)
-            ))
+            )))
             return
         }
         guard var pending = pendingResponses[response.id] else {
@@ -1272,7 +1283,30 @@ actor CodexAppServerConnection {
             pendingResponses[response.id] = pending
             return
         }
-        pendingResponses.removeValue(forKey: response.id)
+        // 具名 AGY 连接可能在 initialize 前收到数千条积压通知。RPC 已有回包时，
+        // 通知泵仍可能在投影旧回合。按接收顺序排入屏障，沿用原请求的超时、取消和断线清理。
+        if ordersAgySnapshots, pending.method == "thread/resume" || pending.method == "thread/turns/list" {
+            guard pending.acknowledgedResponse == nil else { return }
+            pending.acknowledgedResponse = response
+            pendingResponses[response.id] = pending
+            let pageID = response.error == nil ? pending.localTurnPageID : nil
+            guard case .enqueued = notificationContinuation?.yield(.orderedResponse(response.id, pageID: pageID)) else {
+                failPendingRequest(id: response.id, error: CodexAppServerConnectionError.disconnected)
+                return
+            }
+            return
+        }
+        completeResponse(response)
+    }
+
+    func releaseOrderedResponse(_ id: CodexAppServerRequestID) {
+        guard isConnected, !Task.isCancelled,
+              let response = pendingResponses[id]?.acknowledgedResponse else { return }
+        completeResponse(response)
+    }
+
+    private func completeResponse(_ response: CodexAppServerResponse) {
+        guard let pending = pendingResponses.removeValue(forKey: response.id) else { return }
         pending.threadListObservation?.state = .settled
         pending.timeoutTask.cancel()
         if let error = response.error {
