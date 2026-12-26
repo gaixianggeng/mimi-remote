@@ -1404,6 +1404,7 @@ struct ConversationTimelineView: View {
             hasher.combine(message.role)
             hasher.combine(message.kind)
             hasher.combine(message.sendStatus)
+            hasher.combine(message.clientMessageID)
             hasher.combine(message.revision)
             hasher.combine(message.userDelivery)
             hasher.combine(message.createdAt)

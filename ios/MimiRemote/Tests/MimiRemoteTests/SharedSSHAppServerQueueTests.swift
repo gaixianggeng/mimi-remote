@@ -1629,9 +1629,20 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.selectedSessionID, selected.id)
 
         let queueSocket = try await waitForSocketConnected(to: created.id, sockets: sockets)
+        func firstInput() -> ConversationMessage? {
+            store.conversationStore.messages(for: created.id).first { $0.clientMessageID == "client-create-switch" }
+        }
+        XCTAssertEqual(firstInput()?.sendStatus, .sending, "建会话还不是首条输入的回执")
         queueSocket.emitStatus(.connected)
         try await waitForSentTurnCount(1, socket: queueSocket)
         XCTAssertEqual(queueSocket.sentTurns.first?.clientMessageID, "client-create-switch")
+        XCTAssertEqual(firstInput()?.sendStatus, .sending)
+        XCTAssertEqual(firstInput()?.userDelivery, .queued)
+        store.handleTurnSendOutcome(
+            clientMessageID: "client-create-switch", sessionID: created.id,
+            outcome: .serverQueued(submissionID: "submission-first", startedTurnID: nil)
+        )
+        XCTAssertEqual(firstInput()?.sendStatus, .sent)
     }
 
     func testUnknownPrivateRequestAndResolutionDoNotCloseKnownApproval() async throws {
