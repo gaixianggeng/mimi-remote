@@ -177,15 +177,15 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
             let layout = ConversationLayout(containerWidth: width, horizontalSizeClass: .compact)
             let image = try await render(
                 width: width, scheme: width == 402 ? .light : .dark, padding: layout.composerHorizontalInset,
-                inspect: { root in
-                    let controls = try ["computer", "more", "fork", "model", "access", "send"].map { name in
-                        try XCTUnwrap(self.findAccessibilityElement(identifier: "desktopQueue.\(name)", in: root))
-                    }
+                inspect: { window in
+                    let controls = try await self.phoneControls(in: window, width: width)
                     XCTAssertTrue(controls[3].accessibilityLabel?.contains("GPT-6.3-Astra · Ultra") == true)
                     XCTAssertTrue(controls[4].accessibilityLabel?.contains("完全文件访问") == true)
                     XCTAssertTrue(controls[4].accessibilityLabel?.contains("免审批") == true)
                     XCTAssertEqual(controls[5].accessibilityLabel, "排到下一轮")
-                    let frames = controls.map { $0.accessibilityFrame }
+                    let frames = controls.map {
+                        window.convert($0.accessibilityFrame, from: window.screen.coordinateSpace)
+                    }
                     for frame in frames {
                         XCTAssertGreaterThanOrEqual(frame.height, ConversationMetrics.hitTarget)
                         XCTAssertGreaterThanOrEqual(frame.width, ConversationMetrics.hitTarget)
@@ -202,6 +202,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
                 }
             ) {
                 longModelComposer(running: true)
+                    // 全量测试宿主没有外部辅助技术客户端，需让 SwiftUI 主动生成无障碍节点。
+                    .environment(\.accessibilityEnabled, true)
             }
             if width == 402 {
                 assertSnapshot(of: image, as: .image(precision: 0.98))
@@ -211,6 +213,21 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
                 attachment.lifetime = .keepAlways
                 add(attachment)
             }
+        }
+    }
+
+    private func phoneControls(in window: UIWindow, width: CGFloat) async throws -> [NSObject] {
+        let names = ["computer", "more", "fork", "model", "access", "send"]
+        let deadline = ContinuousClock.now + .seconds(3)
+        while true {
+            window.layoutIfNeeded()
+            let controls = names.map { findAccessibilityElement(identifier: "desktopQueue.\($0)", in: window) }
+            if controls.allSatisfy({ $0?.accessibilityFrame.isEmpty == false }) || ContinuousClock.now >= deadline {
+                return try zip(names, controls).map { name, control in
+                    try XCTUnwrap(control, "\(width) pt 未找到 desktopQueue.\(name)")
+                }
+            }
+            try await Task.sleep(for: .milliseconds(25))
         }
     }
 
@@ -532,7 +549,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
 
     private func render<Content: View>(
         width: CGFloat, scheme: ColorScheme, padding: CGFloat = 16, preset: ThemePreset = .codex,
-        remeasureMultilineInput: Bool = false, inspect: ((UIView) throws -> Void)? = nil,
+        remeasureMultilineInput: Bool = false, inspect: ((UIWindow) async throws -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) async throws -> UIImage {
         let suite = "DesktopQueueSnapshotTests.\(UUID().uuidString)"
@@ -551,7 +568,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
         // 输入框的文字和玻璃材质需要真实窗口才能一起绘制。
         let host = UIHostingController(rootView: view)
         host.safeAreaRegions = []
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
         let previous = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
         window.overrideUserInterfaceStyle = scheme == .light ? .light : .dark
@@ -574,7 +592,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
             host.view.frame = window.bounds
             window.layoutIfNeeded()
         }
-        try inspect?(host.view)
+        try await inspect?(window)
         return UIGraphicsImageRenderer(size: size).image { _ in
             host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
         }
