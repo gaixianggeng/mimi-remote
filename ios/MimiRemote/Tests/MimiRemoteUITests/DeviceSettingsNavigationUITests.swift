@@ -39,11 +39,23 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let opensMeSheet = name.contains("CompactMeSheet")
         app.launchArguments = [
             "--debug-skip-pairing", "--debug-seed-store-ui",
-            opensMeSheet ? "--debug-open-compact-me-sheet" : "--debug-open-devices",
-            "-app.language", "zh-Hans"
+            opensMeSheet ? "--debug-open-compact-me-sheet" : "--debug-open-devices"
         ]
+        if name.contains("LanguageSwitch") {
+            // 不用启动参数覆盖语言偏好，否则无法验证真实切换和返回后保留的选择。
+            app.launchArguments += [
+                "-appearance.theme.mode", "dark",
+                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"
+            ]
+        } else {
+            app.launchArguments += ["-app.language", "zh-Hans"]
+        }
         if name.contains("CompactMeSheetDirectSwitch") {
             app.launchArguments.append("--debug-store-short-host-name")
+        }
+        if name.contains("CompactMeSheetLongName") {
+            let size = name.contains("Accessibility") ? "UICTContentSizeCategoryAccessibilityL" : "UICTContentSizeCategoryL"
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", size]
         }
         if name.contains("RepairPairingBanner") {
             app.launchArguments.append("--debug-show-repair-banner")
@@ -104,7 +116,32 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let target = element("hostSwitcher.profile.debug-store-secondary")
         XCTAssertTrue(target.waitForExistence(timeout: 8))
         XCTAssertTrue(target.label.contains("Travel MacBook"))
+        XCTAssertTrue(target.isEnabled)
+        XCTAssertFalse(element("hostSwitcher.profile.debug-store-primary").isEnabled)
+        let refresh = app.buttons["刷新状态"]
+        let manage = app.buttons["管理连接"]
+        XCTAssertTrue(refresh.isHittable)
+        XCTAssertTrue(manage.isHittable)
+        XCTAssertEqual(refresh.frame.midY, manage.frame.midY, accuracy: 1)
+        XCTAssertLessThanOrEqual(refresh.frame.maxX, manage.frame.minX)
         capture("switch-menu")
+        manage.tap()
+        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 8))
+    }
+
+    func testCompactMeSheetLongNameKeepsActionsAtAccessibilitySize() {
+        let menu = element("settings.deviceCard.switchMenu")
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        XCTAssertTrue(element("hostSwitcher.profile.debug-store-secondary").waitForExistence(timeout: 8))
+        let check = app.buttons["检查主机状态"]
+        let manage = app.buttons["管理连接"]
+        XCTAssertTrue(check.waitForExistence(timeout: 5))
+        XCTAssertTrue(manage.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(check.frame.maxY, manage.frame.minY)
+        capture("switch-menu-accessibility")
+        manage.tap()
+        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 8))
     }
 
     func testNavigationUsesAvailableWidthAcrossRotation() throws {
@@ -143,26 +180,36 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         let voice = element("settings.language.detail.voiceInput")
         XCTAssertTrue(voice.waitForExistence(timeout: 10))
         capture("language-portrait")
+        let languages = element("settings.language.detail.language").buttons
+        XCTAssertEqual(languages.count, 3)
+        XCTAssertTrue(languages["简体中文"].isSelected)
+        XCTAssertTrue(languages["English"].exists)
         let options = voice.buttons
-        let original = options.allElementsBoundByIndex.first(where: { $0.isSelected })
-        let originalLabel = original?.label
-        let alternative = options.allElementsBoundByIndex.first(where: { !$0.isSelected })
-        XCTAssertNotNil(originalLabel, "选项应公开选中状态")
-        XCTAssertNotNil(alternative, "语音设置应提供可切换项")
-        alternative?.tap()
-        let alternativeLabel = alternative?.label
-
+        for button in languages.allElementsBoundByIndex + options.allElementsBoundByIndex {
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        }
+        XCTAssertEqual(options["Codex"].value as? String, "录音结束后，电脑将音频发给 Codex 转写。")
+        guard #available(iOS 26.0, *) else {
+            XCTAssertEqual(options.count, 1)
+            XCTAssertTrue(options["Codex"].isSelected)
+            return
+        }
+        XCTAssertEqual(options.count, 2)
+        XCTAssertEqual(options["设备端"].value as? String, "说话时在本机实时转写。")
+        let buttons = options.allElementsBoundByIndex
+        let originalLabel = try XCTUnwrap(buttons.first(where: { $0.isSelected })?.label)
+        let alternative = try XCTUnwrap(buttons.first(where: { !$0.isSelected }))
+        let alternativeLabel = alternative.label
+        alternative.tap()
         defer {
-            if let originalLabel {
-                let originalOption = element("settings.language.detail.voiceInput").buttons[originalLabel]
-                if originalOption.exists { originalOption.tap() }
-            }
+            let original = options[originalLabel]
+            if original.exists { original.tap() }
         }
+
         XCUIDevice.shared.orientation = .landscapeLeft
-        XCTAssertTrue(element("settings.language.detail.voiceInput").waitForExistence(timeout: 12), "旋转不能退回我的首页")
-        if let alternativeLabel {
-            XCTAssertTrue(element("settings.language.detail.voiceInput").buttons[alternativeLabel].isSelected)
-        }
+        XCTAssertTrue(voice.waitForExistence(timeout: 12), "旋转不能退回我的首页")
+        XCTAssertTrue(options[alternativeLabel].isSelected)
+        XCTAssertFalse(options[originalLabel].isSelected)
         capture("language-landscape")
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(element("settings.language.detail.voiceInput").waitForExistence(timeout: 12))
@@ -178,10 +225,50 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             scrollTo(languageAgain)
             languageAgain.tap()
             XCTAssertTrue(element("settings.language.detail.voiceInput").waitForExistence(timeout: 8))
-            if let alternativeLabel {
-                XCTAssertTrue(element("settings.language.detail.voiceInput").buttons[alternativeLabel].isSelected)
-            }
+            XCTAssertTrue(options[alternativeLabel].isSelected)
         }
+    }
+
+    func testLanguageSwitchKeepsVoiceSelectionWithLargeText() throws {
+        openMe()
+        let entry = element("settings.language")
+        scrollTo(entry)
+        entry.tap()
+        let language = element("settings.language.detail.language")
+        XCTAssertTrue(language.waitForExistence(timeout: 10))
+        let choices = language.buttons
+        let original = try XCTUnwrap(choices.allElementsBoundByIndex.firstIndex(where: { $0.isSelected }))
+        defer {
+            let previous = choices.element(boundBy: original)
+            if previous.exists, !previous.isSelected { previous.tap() }
+        }
+
+        let voice = element("settings.language.detail.voiceInput")
+        let codex = voice.buttons["Codex"]
+        let wasCodex = codex.isSelected
+        choices["简体中文"].tap()
+        XCTAssertTrue(choices["跟随系统"].waitForExistence(timeout: 6))
+        XCTAssertTrue(choices["简体中文"].isSelected)
+        choices["English"].tap()
+        XCTAssertTrue(choices["System Default"].waitForExistence(timeout: 6))
+        XCTAssertFalse(choices["简体中文"].isSelected)
+        XCTAssertTrue(choices["English"].isSelected)
+        XCTAssertGreaterThan(choices["English"].frame.height, 52, "辅助功能字号应允许选项行增高")
+        XCTAssertEqual(codex.isSelected, wasCodex)
+        XCTAssertEqual(codex.value as? String, "After recording, your computer sends the audio to Codex for transcription.")
+        if #available(iOS 26.0, *) {
+            let local = voice.buttons["On-device"]
+            XCTAssertEqual(local.value as? String, "Transcribes on this device as you speak.")
+            XCTAssertEqual(local.isSelected, !wasCodex)
+            XCTAssertLessThanOrEqual(codex.frame.maxY, local.frame.minY)
+        }
+        capture("language-dark-english")
+        app.navigationBars.buttons.firstMatch.tap()
+        scrollTo(entry)
+        entry.tap()
+        XCTAssertTrue(language.waitForExistence(timeout: 8))
+        XCTAssertTrue(choices["English"].isSelected)
+        XCTAssertEqual(codex.isSelected, wasCodex)
     }
 
     func testLockScreenApprovalSettingsRemainReachableAcrossRotation() throws {
