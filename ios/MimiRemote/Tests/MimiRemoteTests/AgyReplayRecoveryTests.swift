@@ -108,3 +108,138 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(client.requestedControlledGlobalRuntimes.contains("agy"))
     }
 }
+
+extension AgyReplayRecoveryTests {
+    func testResumeDrainsOldTurnsWhenTheHistoryWasReadElsewhere() async throws {
+        try await verifyOrderedReplay(readHistoryOnResident: false)
+    }
+
+    func testResidentSnapshotsWaitForOldTurnsAndKeepOnlyUncoveredLiveText() async throws {
+        try await verifyOrderedReplay(readHistoryOnResident: true)
+    }
+
+    private func verifyOrderedReplay(readHistoryOnResident: Bool) async throws {
+        let project = AgentProject(id: "ordered", name: "Ordered", path: "/tmp/ordered")
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: endpoint, token: "", runtimeProvider: "agy", longRunningRequestTimeout: 3,
+            initialConfig: makeDirectAppServerConfig(project: project)
+        )
+        let transport = FakeCodexAppServerTransport()
+        let connection = CodexAppServerConnection(transport: transport, requestTimeout: 3)
+        // 手动转发同一 FIFO，固定复现回包已到、通知泵尚未消费的窗口。
+        var incoming = await connection.notificationDeliveries(orderAgySnapshots: true).makeAsyncIterator()
+        let (deliveries, pump) = AsyncStream<CodexAppServerNotificationDelivery>.makeStream()
+        var replay = [
+            #"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"A"}}}"#,
+            #"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"A","status":"completed"}}}"#,
+            #"{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"B"}}}"#
+        ]
+        if readHistoryOnResident {
+            replay.append(#"{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"B","itemId":"msg","delta":"ABC"}}"#)
+        }
+        for frame in replay { await connection.ingestTextForTesting(frame) }
+        try await connectFakeAppServer(connection, transport: transport)
+        await runtime.installConnection(CodexAppServerPreparedConnection(
+            connection: connection, notifications: deliveries, serverRequests: await connection.serverRequests()
+        ))
+        await runtime.handle(try decodeAppServerNotification(
+            #"{"method":"thread/started","params":{"thread":{"id":"thread","cwd":"/tmp/ordered","source":"appServer","status":{"type":"active"}}}}"#
+        ))
+        let subscription = await runtime.attachEventsDeferringStateReplay(sessionID: "thread")
+        func forwardReplay() async throws {
+            for _ in replay {
+                let delivery = await incoming.next()
+                guard let delivery, case .notification = delivery else { throw AgentAPIError.invalidResponse }
+                pump.yield(delivery)
+            }
+        }
+        let increment = #"{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"B","itemId":"msg","delta":"D"}}"#
+        var boundary: HistoryReplayBoundary?
+        if readHistoryOnResident {
+            let builder = CodexAppServerRequestBuilder(allowlistedProjects: [project])
+            let history = Task {
+                try await runtime.sendHistoryPage(
+                    builder.threadTurnsList(threadID: "thread"), timeout: 3, firstPageSessionID: "thread"
+                )
+            }
+            let page = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list")
+            await connection.ingestTextForTesting(#"""
+            {"id":\#(try jsonFragment(for: page.id)),"result":{"data":[{"id":"B","status":"inProgress",
+            "itemsView":"full","items":[{"id":"msg","type":"agentMessage","text":"ABC"}]}],"nextCursor":null}}
+            """#)
+            await connection.ingestTextForTesting(increment)
+            try await forwardReplay()
+            guard let snapshot = await incoming.next(), case .orderedResponse(page.id, .some) = snapshot else {
+                return XCTFail("The history receipt must precede the live delta")
+            }
+            pump.yield(snapshot)
+            let receipt = try await history.value
+            boundary = try XCTUnwrap(receipt.boundary)
+        } else {
+            await connection.ingestTextForTesting(increment)
+        }
+        let connect = Task { try await runtime.connectForEvents(sessionID: "thread") }
+        let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+        await connection.ingestTextForTesting(#"""
+        {"id":\#(try jsonFragment(for: resume.id)),"result":{"thread":{"id":"thread","cwd":"/tmp/ordered",
+        "source":"appServer","status":{"type":"active"},"turns":[{"id":"A","status":"completed","items":[]},
+        {"id":"B","status":"inProgress","items":[]}]}}}
+        """#)
+        await connection.ingestTextForTesting(
+            #"{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"B","itemId":"msg","delta":"E"}}"#
+        )
+        if !readHistoryOnResident {
+            try await forwardReplay()
+        }
+        guard let delta = await incoming.next(), case .notification = delta,
+              let barrier = await incoming.next(), case .orderedResponse(resume.id, nil) = barrier else {
+            return XCTFail("The subscription must wait for queued notifications")
+        }
+        pump.yield(delta)
+        pump.yield(barrier)
+        try await connect.value
+        await runtime.completeDeferredStateReplay(
+            sessionID: "thread", token: subscription.token, historyReplayBoundary: boundary
+        )
+        guard case .notification(let live) = await incoming.next() else { return XCTFail("Lost live delta") }
+        await runtime.handle(live, from: connection)
+        await runtime.finishAttachedEventStreams(sessionID: "thread")
+        var started: [String] = []
+        var text = ""
+        for await event in subscription.events {
+            if case .turnStarted(let metadata) = event, let turn = metadata.turnID { started.append(turn) }
+            if case .assistantDelta(let delta, _) = event { text += delta.text }
+        }
+        XCTAssertEqual(started, ["B"])
+        XCTAssertEqual(text, "DE", "历史已有 ABC，只有屏障后的增量应继续拼接")
+        let pending = await runtime.agyReads.historyPages.count
+        XCTAssertEqual(pending, 0)
+        await runtime.shutdownForHostSwitch()
+    }
+
+    func testCancelledOrDisconnectedSnapshotDoesNotWaitForTheNotificationPump() async throws {
+        for cancel in [true, false] {
+            let transport = FakeCodexAppServerTransport()
+            let connection = CodexAppServerConnection(transport: transport, requestTimeout: 3)
+            var incoming = await connection.notificationDeliveries(orderAgySnapshots: true).makeAsyncIterator()
+            try await connectFakeAppServer(connection, transport: transport)
+            let task = Task { try await connection.send(CodexAppServerRequestSpec(method: "thread/resume")) }
+            let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+            await connection.ingestTextForTesting(#"{"id":\#(try jsonFragment(for: resume.id)),"result":{}}"#)
+            await connection.ingestTextForTesting(#"{"method":"_mimi/orderedResponse","params":{}}"#)
+            guard case .orderedResponse(resume.id, nil) = await incoming.next(),
+                  case .notification = await incoming.next() else { return XCTFail("Expected a local barrier") }
+            if cancel { task.cancel() } else { await connection.disconnect() }
+            do {
+                _ = try await task.value
+                XCTFail("An abandoned snapshot cannot succeed")
+            } catch CodexAppServerConnectionError.outcomeUnknown(_, _, let cause) {
+                XCTAssertFalse(cause.contains(L10n.text("ui.request_timed_out_after_sending")))
+            } catch is CancellationError {
+                XCTAssertTrue(cancel)
+            }
+            await connection.releaseOrderedResponse(resume.id)
+            await connection.disconnect()
+        }
+    }
+}

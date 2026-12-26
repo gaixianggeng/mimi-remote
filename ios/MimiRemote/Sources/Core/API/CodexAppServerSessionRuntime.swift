@@ -103,7 +103,7 @@ struct CodexAppServerSessionContext {
 
 struct CodexAppServerPreparedConnection {
     let connection: CodexAppServerConnection
-    let notifications: AsyncStream<CodexAppServerNotification>
+    let notifications: AsyncStream<CodexAppServerNotificationDelivery>
     let serverRequests: AsyncStream<CodexAppServerServerRequest>
 }
 
@@ -3270,6 +3270,10 @@ actor CodexAppServerSessionRuntime {
             } else {
                 throw error
             }
+        }
+        if runtimeProvider == "agy" {
+            try checkConnectionLifetime()
+            guard self.connection === connection else { throw CancellationError() }
         }
         if let thread = threadObject(from: result),
            let session = try? agentSession(

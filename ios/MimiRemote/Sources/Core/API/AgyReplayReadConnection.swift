@@ -5,6 +5,12 @@ import Foundation
 struct AgyReplayBacklog: Error {}
 
 struct AgyReplayReads {
+    struct HistoryPage {
+        let sessionID: SessionID
+        var boundary: HistoryReplayBoundary?
+    }
+
+    var historyPages: [UUID: HistoryPage] = [:]
     var reader: CodexAppServerSessionRuntime?
     weak var connection: CodexAppServerConnection?
     var users = 0
