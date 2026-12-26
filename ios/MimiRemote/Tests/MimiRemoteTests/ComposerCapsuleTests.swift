@@ -152,7 +152,9 @@ final class ComposerCapsuleTests: XCTestCase {
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
 
-        func renderComposer(keyboardVisible: Bool) async throws -> (window: UIWindow, host: UIViewController) {
+        func renderComposer(keyboardVisible: Bool) async throws -> (add: CGRect, model: CGRect, height: CGFloat) {
+            let add = ComposerModelEntryTriggerBridge()
+            let model = ComposerModelEntryTriggerBridge()
             let root = ComposerView(availableWidth: 374)
                 .padding(.horizontal, 8)
                 .environmentObject(sessionStore)
@@ -162,36 +164,42 @@ final class ComposerCapsuleTests: XCTestCase {
                 .environment(\.phoneConversationDetailIsActive, true)
                 .environment(\.horizontalSizeClass, .compact)
                 .environment(\.colorScheme, .dark)
+                .environment(\.composerAddContentEntryTriggerBridge, add)
+                .environment(\.composerModelEntryTriggerBridge, model)
                 .defaultAppStorage(defaults)
             let host = UIHostingController(rootView: root)
+            host.safeAreaRegions = []
             let window = UIWindow(windowScene: scene)
             window.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
             window.overrideUserInterfaceStyle = .dark
             window.rootViewController = host
             window.makeKeyAndVisible()
-            host.view.frame = window.bounds
+            defer { window.isHidden = true }
             host.view.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(150))
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-            return (window, host)
+            // 无 VoiceOver 的独立测试进程可能没有 SwiftUI 辅助节点，直接读取真实布局坐标。
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (!add.isRegistered || (keyboardVisible && model.triggerFrameInGlobal.isEmpty)),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(add.isRegistered)
+            XCTAssertFalse(model.isRegistered, "不可编辑模型不应注册打开模型选择器的动作")
+            let height = host.sizeThatFits(in: window.bounds.size).height
+            return (add.triggerFrameInGlobal, model.triggerFrameInGlobal, height)
         }
 
-        // 未输入（无键盘、空草稿）时保持单行收起，不展示展开后的不可编辑模型按钮或状态托盘。
         let idle = try await renderComposer(keyboardVisible: false)
-        defer { idle.window.isHidden = true }
-        let idleAddFrame = try XCTUnwrap(findAccessibilityFrame(withIdentifier: "composer.addContent", in: idle.host.view))
-        XCTAssertEqual(idleAddFrame.height, ConversationMetrics.collapsedComposerHeight, accuracy: 2.0)
-        XCTAssertNil(findAccessibilityFrame(withIdentifier: "composer.model.unavailable", in: idle.host.view))
-        XCTAssertNil(findAccessibilityFrame(withIdentifier: "composer.statusSummary", in: idle.host.view))
+        XCTAssertEqual(idle.add.height, ConversationMetrics.collapsedComposerHeight, accuracy: 1)
+        XCTAssertEqual(idle.add.width, idle.add.height, accuracy: 1)
+        XCTAssertEqual(idle.height, idle.add.height, accuracy: 1, "空草稿不应被状态托盘撑高")
+        XCTAssertTrue(idle.model.isEmpty)
 
-        // 键盘弹出展开后，「+」和锁定模型胶囊并排且间距均匀（与常规模型胶囊的 4pt 工具栏间距一致）。
         let expanded = try await renderComposer(keyboardVisible: true)
-        defer { expanded.window.isHidden = true }
-        let addFrame = try XCTUnwrap(findAccessibilityFrame(withIdentifier: "composer.addContent", in: expanded.host.view))
-        let modelFrame = try XCTUnwrap(findAccessibilityFrame(withIdentifier: "composer.model.unavailable", in: expanded.host.view))
-        XCTAssertGreaterThan(modelFrame.width, 52, "锁定模型控件应完整显示图标与「模型」胶囊，而非退化为居中窄圆")
-        XCTAssertEqual(modelFrame.minX - addFrame.maxX, 4, accuracy: 2.5)
+        XCTAssertEqual(expanded.add.height, ConversationMetrics.hitTarget, accuracy: 1)
+        XCTAssertGreaterThan(expanded.model.width, 52, "锁定模型控件应完整显示图标与模型标题")
+        XCTAssertEqual(expanded.model.minX - expanded.add.maxX, 4, accuracy: 1)
+        XCTAssertEqual(expanded.model.midY, expanded.add.midY, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、编辑器和工具栏")
     }
 
     func testCollapsedComposerDiscoversTakeoverAndExpandsWhenComputerBecomesIdle() async throws {
@@ -210,10 +218,12 @@ final class ComposerCapsuleTests: XCTestCase {
         store.selectedSessionID = session.id
         XCTAssertNil(store.claudeTakeoverSupport)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let add = ComposerModelEntryTriggerBridge()
         let root = ComposerView(availableWidth: 374)
             .environmentObject(store)
             .environmentObject(store.conversationStore)
             .environmentObject(ThemeStore())
+            .environment(\.composerAddContentEntryTriggerBridge, add)
             .environment(\.phoneConversationKeyboardVisible, false)
             .environment(\.phoneConversationDetailIsActive, true)
             .environment(\.horizontalSizeClass, .compact)
@@ -226,19 +236,17 @@ final class ComposerCapsuleTests: XCTestCase {
 
         func assertExpanded(_ expanded: Bool, line: UInt = #line) async throws {
             host.view.layoutIfNeeded()
-            for _ in 0..<50 {
+            let expected = expanded ? ConversationMetrics.hitTarget : ConversationMetrics.collapsedComposerHeight
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (store.claudeTakeoverSupport == nil || abs(add.triggerFrameInGlobal.height - expected) >= 1),
+                  ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
-                if store.claudeTakeoverSupport != nil,
-                   let frame = findAccessibilityFrame(withIdentifier: "composer.addContent", in: host.view),
-                   abs(frame.height - (expanded ? ConversationMetrics.hitTarget : ConversationMetrics.collapsedComposerHeight)) < 1 {
-                    return
-                }
             }
-            XCTFail("接管探测或输入栏展开状态未按预期更新", line: line)
+            XCTAssertEqual(store.claudeTakeoverSupport?.supported, true, line: line)
+            XCTAssertEqual(add.triggerFrameInGlobal.height, expected, accuracy: 1, line: line)
         }
 
         try await assertExpanded(false)
-        XCTAssertEqual(store.claudeTakeoverSupport?.supported, true)
         session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "idle", pid: 1)
         store.sessions = [session]
         try await assertExpanded(true)
@@ -250,59 +258,5 @@ final class ComposerCapsuleTests: XCTestCase {
         session.cwdMissing = true
         store.sessions = [session]
         try await assertExpanded(true)
-    }
-
-    private func accessibilityIdentifier(of object: NSObject) -> String? {
-        if let identifiable = object as? UIAccessibilityIdentification,
-           let identifier = identifiable.accessibilityIdentifier,
-           !identifier.isEmpty {
-            return identifier
-        }
-        let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
-        guard object.responds(to: selector),
-              let rawValue = object.perform(selector)?.takeUnretainedValue() as? String,
-              !rawValue.isEmpty else {
-            return nil
-        }
-        return rawValue
-    }
-
-    private func findAccessibilityFrame(withIdentifier id: String, in root: UIView) -> CGRect? {
-        var visited = Set<ObjectIdentifier>()
-        func search(_ object: NSObject) -> CGRect? {
-            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
-            if let view = object as? UIView, view.isHidden || view.alpha <= 0.01 || view.accessibilityElementsHidden {
-                return nil
-            }
-            if accessibilityIdentifier(of: object) == id {
-                let frame = object.accessibilityFrame
-                if !frame.isEmpty { return frame }
-                if let view = object as? UIView {
-                    return view.convert(view.bounds, to: nil)
-                }
-                return frame
-            }
-            if let elements = object.accessibilityElements {
-                for case let child as NSObject in elements {
-                    if let match = search(child) { return match }
-                }
-            }
-            let count = object.accessibilityElementCount()
-            if count != NSNotFound && count > 0 {
-                for index in 0..<count {
-                    if let child = object.accessibilityElement(at: index) as? NSObject,
-                       let match = search(child) {
-                        return match
-                    }
-                }
-            }
-            if let view = object as? UIView {
-                for child in view.subviews {
-                    if let match = search(child) { return match }
-                }
-            }
-            return nil
-        }
-        return search(root)
     }
 }

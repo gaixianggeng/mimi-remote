@@ -105,6 +105,10 @@ extension ComposerView {
         .accessibilityLabel(L10n.text("ui.model"))
         .accessibilityValue(ComposerTurnSettingsPolicy.unavailableMenuNotice)
         .accessibilityIdentifier("composer.model.unavailable")
+        #if DEBUG
+        // 仅读取锁定入口的实际位置，不注册打开模型选择器的动作。
+        .modifier(ComposerModelEntryTriggerRegistration(action: nil))
+        #endif
         .help(ComposerTurnSettingsPolicy.unavailableMenuNotice)
     }
 
@@ -790,7 +794,7 @@ final class ComposerModelEntryTriggerBridge {
         toggleAction != nil && triggerFrameInGlobal.width > 0 && triggerFrameInGlobal.height > 0
     }
 
-    func register(frame: CGRect, action: @escaping () -> Void) {
+    func register(frame: CGRect, action: (() -> Void)?) {
         triggerFrameInGlobal = frame
         toggleAction = action
     }
@@ -841,7 +845,7 @@ struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
 
 private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     @Environment(\.composerModelEntryTriggerBridge) private var bridge
-    let action: () -> Void
+    let action: (() -> Void)?
 
     func body(content: Content) -> some View {
         if let bridge {
