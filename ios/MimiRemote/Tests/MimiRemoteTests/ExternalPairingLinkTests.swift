@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 import UIKit
 import XCTest
@@ -301,6 +302,278 @@ final class ExternalPairingLinkTests: XCTestCase {
         }
     }
 
+    // #1263：系统相机打开的配对链接没有指定要修复哪台电脑。名字和地址都不能替代安装身份。
+    func testExternalTicketAddsDistinctInstallationAtSameNameAndAddress() async throws {
+        let (store, app, keychain) = makeIdentityStores()
+        let original = try await saveProfile("a", in: app)
+
+        await store.openPairingLink(try ticketLink(endpoint: original.endpoint))
+
+        XCTAssertNil(app.lastError)
+        let paired = try XCTUnwrap(app.activeConnectionProfile)
+        XCTAssertNotEqual(paired.id, original.id)
+        XCTAssertEqual(paired.installationID, "installation-b")
+        XCTAssertEqual(paired.displayName, original.displayName)
+        XCTAssertEqual(paired.endpoint, original.endpoint)
+        XCTAssertEqual(app.connectionProfiles.count, 2)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(original.id)"), Data("fixture-a".utf8))
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(paired.id)"), Data("claimed-fixture".utf8))
+    }
+
+    func testExternalLinkReusesSavedInstallationWhenAnotherProfileIsActive() async throws {
+        let defaults = isolatedDefaults()
+        let (store, app, keychain) = makeIdentityStores(defaults: defaults)
+        let saved = try await saveProfile("b", in: app, displayName: "Personal name")
+        let original = try await saveProfile("a", in: app)
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.activeConnectionProfile?.displayName, saved.displayName)
+        XCTAssertEqual(app.connectionProfiles.count, 2)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
+
+        let restored = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: keychain),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        XCTAssertEqual(restored.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(restored.connectionProfiles.count, 2)
+        XCTAssertEqual(restored.token, try AppStore.pairingCredentials(from: Self.tokenLink).token)
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(original.id)"), Data("fixture-a".utf8))
+    }
+
+    func testExternalLinkDoesNotClaimLegacyProfileWithoutInstallation() async throws {
+        let (store, app, keychain) = makeIdentityStores()
+        let original = try await saveProfile("a", in: app, bound: false)
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertEqual(app.activeConnectionProfile?.installationID, "installation-b")
+        XCTAssertNotEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(original.id)"), Data("fixture-a".utf8))
+    }
+
+    func testExternalLinkRejectsAmbiguousSavedInstallation() async throws {
+        let (store, app, keychain) = makeIdentityStores()
+        let saved = try await saveProfile("b", in: app)
+        let original = try await saveProfile("a", in: app)
+        let duplicate = ConnectionProfile(
+            id: "duplicate", displayName: "Duplicate", endpoint: saved.endpoint,
+            lastSuccessfulAt: nil, installationID: " INSTALLATION-B "
+        )
+        let profiles = app.connectionProfiles + [duplicate]
+        app.replaceConnectionProfiles(profiles)
+        let writes = keychain.updateCallCount
+
+        await store.openPairingLink(Self.tokenLink)
+
+        let error = ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
+        XCTAssertEqual(app.lastError, error.localizedDescription)
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertEqual(keychain.updateCallCount, writes)
+    }
+
+    func testExternalTicketRejectsUnverifiedIdentityAndEmptyClaimBeforeWriting() async throws {
+        for fault in PairingIdentityURLProtocol.Fault.allCases {
+            let (store, app, keychain) = makeIdentityStores(fault: fault)
+            let original = try await saveProfile("a", in: app)
+            app.markLiveConnectionEstablished()
+            let writes = keychain.updateCallCount
+
+            await store.openPairingLink(try ticketLink(endpoint: original.endpoint))
+
+            switch fault {
+            case .emptyClaim:
+                XCTAssertEqual(app.lastError, PairingLinkError.missingToken.localizedDescription)
+            case .missingIdentity, .blankIdentity, .unboundPlaceholder:
+                XCTAssertEqual(app.lastError, ConnectionProfileError.installationIdentityRequired.localizedDescription)
+            case .unauthorized:
+                XCTAssertNotNil(app.lastError)
+            }
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            XCTAssertFalse(app.requiresRePairing)
+            XCTAssertEqual(app.activeConnectionProfileID, original.id)
+            XCTAssertEqual(app.connectionProfiles, [original])
+            XCTAssertEqual(keychain.updateCallCount, writes)
+        }
+    }
+
+    func testExternalRoutedPairingRequiresAuthorizedInstallationToMatchVerifiedHost() async throws {
+        let (_, app, keychain) = makeIdentityStores()
+        let original = try await saveProfile("a", in: app)
+        let writes = keychain.updateCallCount
+
+        await XCTAssertThrowsErrorAsync(try await app.prepareRoutedConnectionSettings(
+            endpoint: original.endpoint, activeEndpoint: original.endpoint,
+            tailcatAddress: "tailcat:fixture", managed: true, token: "fixture-b",
+            selection: .externalPairing(expectedInstallationID: original.installationID)
+        )) { error in
+            XCTAssertEqual(error as? PairingLinkError, .unsupportedURL)
+        }
+        XCTAssertEqual(app.connectionProfiles, [original])
+        XCTAssertEqual(keychain.updateCallCount, writes)
+    }
+
+    func testExternalTailcatPairingRollsBackBothRoutesWhenCredentialCommitFails() async throws {
+        let defaults = isolatedDefaults()
+        let (_, app, keychain) = makeIdentityStores(defaults: defaults)
+        let saved = try await saveProfile("b", in: app)
+        let original = try await saveProfile("a", in: app)
+        // 隧道地址和主机凭据各有一份假 Keychain，仅让最后一步主机凭据更新失败。
+        let routes = TokenStore(keychain: TestKeychainOperations())
+        try routes.saveTailcatAddress("tailcat:old-a", profileID: original.id)
+        try routes.saveTailcatAddress("tailcat:old-b", profileID: saved.id)
+        try routes.saveFreeTailcatAddress("tailcat:backup-b", profileID: saved.id)
+        let runtime = TailcatExperimentRuntimeStub(startResults: (1...4).map { .success("http://127.0.0.1:980\($0)") })
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: routes, runtime: runtime, localEndpointProbe: { _ in true },
+            bridge: .init(isAvailable: true, generatePrivateKey: { "fixture" }, publicKey: { _ in "nodekey:fixture" }),
+            networkKind: { .cellular }
+        )
+        let enabled = await controller.setEnabled(true, appStore: app)
+        XCTAssertTrue(enabled)
+        let store = makeSessionStore(app, controller: controller)
+        let profiles = app.connectionProfiles
+        keychain.forcedUpdateStatus = errSecInteractionNotAllowed
+        let url = try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL))
+
+        await store.openPairingLink(url)
+
+        XCTAssertEqual(app.lastError, TokenStoreError.saveFailed(errSecInteractionNotAllowed).localizedDescription)
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertEqual(controller.address, "tailcat:old-a")
+        let restoredEndpoint = await runtime.currentEndpoint()
+        XCTAssertEqual(restoredEndpoint, "http://127.0.0.1:9804")
+        XCTAssertEqual(app.tailcatExperimentEndpoint, restoredEndpoint)
+        XCTAssertEqual(try routes.loadTailcatAddress(profileID: original.id), "tailcat:old-a")
+        XCTAssertEqual(try routes.loadTailcatAddress(profileID: saved.id), "tailcat:old-b")
+        XCTAssertEqual(try routes.loadFreeTailcatAddress(profileID: saved.id), "tailcat:backup-b")
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(saved.id)"), Data("fixture-b".utf8))
+    }
+
+    func testExternalPairingInvalidatesOnlyEarlierNotificationNavigation() async throws {
+        let gate = RouteProbeGate()
+        let (store, _) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let earlier = store.notificationNavigation.accept()
+        await store.openPairingLink(Self.expiredTicketLink)
+        XCTAssertTrue(store.notificationNavigation.isCurrent(earlier))
+
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        defer { gate.fail(CancellationError()) }
+        try await waitUntil { gate.isWaiting }
+        XCTAssertFalse(store.notificationNavigation.isCurrent(earlier))
+        let later = store.notificationNavigation.accept()
+        gate.pass()
+        await opening.value
+
+        XCTAssertTrue(store.notificationNavigation.isCurrent(later))
+    }
+
+    func testExternalLinkGatewayRejectionDoesNotReplaceSavedConnection() async throws {
+        let (store, app, keychain) = makeIdentityStores(
+            gateway: { CredentialRejectingCodexAppServerTransport(status: 401) }
+        )
+        let original = try await saveProfile("a", in: app)
+        app.markLiveConnectionEstablished()
+        let writes = keychain.updateCallCount
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertNotNil(app.lastError)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertFalse(app.requiresRePairing)
+        XCTAssertEqual(app.connectionProfiles, [original])
+        XCTAssertEqual(keychain.updateCallCount, writes)
+    }
+
+    func testExternalLinkWriteFailureLeavesBothProfilesAndCredentialsUntouched() async throws {
+        let (store, app, keychain) = makeIdentityStores()
+        let saved = try await saveProfile("b", in: app)
+        let original = try await saveProfile("a", in: app)
+        let profiles = app.connectionProfiles
+        keychain.forcedUpdateStatus = errSecInteractionNotAllowed
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertEqual(app.lastError, TokenStoreError.saveFailed(errSecInteractionNotAllowed).localizedDescription)
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(saved.id)"), Data("fixture-b".utf8))
+        XCTAssertEqual(keychain.data(account: "agentd-profile.\(original.id)"), Data("fixture-a".utf8))
+    }
+
+    func testInvalidatedExternalCommitRollsBackInsertedAndReplacedCredentials() async throws {
+        for reuse in [false, true] {
+            let (_, app, keychain) = makeIdentityStores()
+            if reuse { _ = try await saveProfile("b", in: app) }
+            let original = try await saveProfile("a", in: app)
+            let profiles = app.connectionProfiles
+            let accounts = keychain.accounts
+            let writes = keychain.updateCallCount
+            let prepared = try await app.preparePairingURL(
+                Self.tokenLink, selection: .externalPairing(expectedInstallationID: nil)
+            )
+            let targetID: String
+            switch prepared.profileTarget {
+            case .newProfile(let id, _), .existingProfile(let id): targetID = id
+            case .currentOrNew: return XCTFail("系统外链必须在预热时绑定具体目标")
+            }
+
+            // isStillCurrent 在 Vault 写入后复核，固定模拟取消恰好发生在这个 await 中。
+            await XCTAssertThrowsErrorAsync(try await app.commitConnectionSettings(prepared, isStillCurrent: { false })) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+            await prepared.hostContext?.discard()
+            XCTAssertGreaterThan(keychain.updateCallCount, writes)
+            XCTAssertEqual(app.activeConnectionProfileID, original.id)
+            XCTAssertEqual(app.connectionProfiles, profiles)
+            XCTAssertEqual(keychain.accounts, accounts)
+            let restored = try await app.credentialVault.token(for: targetID)
+            XCTAssertEqual(restored, reuse ? "fixture-b" : "")
+            XCTAssertEqual(keychain.data(account: "agentd-profile.\(targetID)"), reuse ? Data("fixture-b".utf8) : nil)
+        }
+    }
+
+    func testExternalLinkDiscardsCandidateWhenSavedProfilesChangeDuringPreparation() async throws {
+        let gate = RouteProbeGate()
+        let (store, app) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let saved = try await saveProfile("a", in: app)
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        defer { gate.fail(CancellationError()) }
+        try await waitUntil { gate.isWaiting }
+        XCTAssertTrue(try app.renameConnectionProfile(id: saved.id, displayName: "Edited"))
+        gate.pass()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.connectionProfiles.map(\.displayName), ["Edited"])
+        XCTAssertNil(app.lastError)
+    }
+
+    func testExplicitRepairAndAddStillRejectWrongOrDuplicateInstallation() async throws {
+        let (store, app, _) = makeIdentityStores()
+        let saved = try await saveProfile("b", in: app, displayName: "Personal name")
+        let original = try await saveProfile("a", in: app)
+        let profiles = app.connectionProfiles
+
+        await XCTAssertThrowsErrorAsync(try await store.applyPairingURL(Self.tokenLink)) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .installationIdentityMismatch(profileName: original.displayName))
+        }
+        await XCTAssertThrowsErrorAsync(
+            try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New")
+        ) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .duplicateInstallation(profileName: saved.displayName))
+        }
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+    }
+
     func testCancelledExternalPairingKeepsSavedConnectionAndPriorError() async throws {
         let (store, appStore) = makeStores(routeProbe: { _, _, _ in throw URLError(.cancelled) })
         _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
@@ -315,6 +588,7 @@ final class ExternalPairingLinkTests: XCTestCase {
         await store.openPairingLink(Self.tokenLink)
 
         XCTAssertEqual(appStore.activeConnectionProfile?.id, savedProfile.id)
+        XCTAssertEqual(appStore.connectionProfiles, [savedProfile])
         XCTAssertEqual(appStore.connectionStatus, previousStatus)
         XCTAssertEqual(appStore.lastError, "existing feedback")
         XCTAssertEqual(store.pairingLinkAttempt, .idle)
@@ -845,10 +1119,48 @@ final class ExternalPairingLinkTests: XCTestCase {
         return find(root)
     }
 
-    private func makeStores(
-        routeProbe: @escaping ConnectionRouteProbe,
-        agentAPISession: URLSession = .shared
-    ) -> (SessionStore, AppStore) {
+    private func ticketLink(endpoint: String) throws -> URL {
+        var ticket = try XCTUnwrap(URLComponents(string: "mimiremote://pair"))
+        ticket.queryItems = [
+            URLQueryItem(name: "endpoint", value: endpoint),
+            URLQueryItem(name: "issued_at", value: "2026-01-01T00:00:00Z"),
+            URLQueryItem(name: "expires_at", value: "4102444800"),
+            URLQueryItem(name: "pair_sig", value: "test-signature")
+        ]
+        return try XCTUnwrap(ticket.url)
+    }
+
+    private func saveProfile(
+        _ id: String, in app: AppStore, displayName: String = "Studio", bound: Bool = true
+    ) async throws -> ConnectionProfile {
+        try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: try AppStore.pairingCredentials(from: Self.tokenLink).endpoint,
+            token: "fixture-\(id)",
+            profileTarget: .newProfile(id: "profile-\(id)", displayName: displayName),
+            installationID: bound ? "installation-\(id)" : nil
+        ))
+        return try XCTUnwrap(app.activeConnectionProfile)
+    }
+
+    private func makeIdentityStores(
+        defaults: UserDefaults? = nil,
+        fault: PairingIdentityURLProtocol.Fault? = nil,
+        gateway: @escaping () -> CodexAppServerTransport = makeAutoInitializingGatewayTransport
+    ) -> (SessionStore, AppStore, TestKeychainOperations) {
+        // 跑正式的 version、config、身份校验及预热路径，仅替换 HTTP 和网关传输。
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingIdentityURLProtocol.self]
+        if let fault { config.httpAdditionalHeaders = ["X-Fixture-Fault": fault.rawValue] }
+        let session = URLSession(configuration: config)
+        addTeardownBlock { session.invalidateAndCancel() }
+        let keychain = TestKeychainOperations()
+        let (store, app) = makeStores(
+            routeProbe: nil, agentAPISession: session, keychain: keychain, gateway: gateway, defaults: defaults
+        )
+        return (store, app, keychain)
+    }
+
+    private func isolatedDefaults() -> UserDefaults {
         let suiteName = "ExternalPairingLinkTests.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             fatalError("无法创建隔离测试 UserDefaults suite: \(suiteName)")
@@ -857,23 +1169,44 @@ final class ExternalPairingLinkTests: XCTestCase {
         addTeardownBlock {
             defaults.removePersistentDomain(forName: suiteName)
         }
+        return defaults
+    }
+
+    private func makeStores(
+        routeProbe: ConnectionRouteProbe?,
+        agentAPISession: URLSession = .shared,
+        keychain: TestKeychainOperations = TestKeychainOperations(),
+        gateway: @escaping () -> CodexAppServerTransport = makeAutoInitializingGatewayTransport,
+        defaults: UserDefaults? = nil
+    ) -> (SessionStore, AppStore) {
         let appStore = AppStore(
-            defaults: defaults,
-            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            defaults: defaults ?? isolatedDefaults(),
+            tokenStore: TokenStore(keychain: keychain),
             prefersLocalConnection: false,
             routeProbe: routeProbe,
-            agentAPISession: agentAPISession
+            routeVersionProbe: routeProbe == nil ? nil : { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "fixture-installation")
+            },
+            agentAPISession: agentAPISession,
+            gatewayProbeTransportFactory: gateway,
+            gatewayTransportFactory: gateway
         )
+        return (makeSessionStore(appStore), appStore)
+    }
+
+    private func makeSessionStore(
+        _ appStore: AppStore, controller: TailcatExperimentController? = nil
+    ) -> SessionStore {
         let client = MockSessionStoreClient(projects: [], sessions: [], messagesResult: [])
-        let store = SessionStore(
+        return SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
+            tailcatExperimentController: controller,
             clientFactory: { client },
             webSocketFactory: { MockWebSocketClient() },
             webSocketReconnectDelayNanoseconds: { _ in 0 }
         )
-        return (store, appStore)
     }
 
     private func waitUntil(
@@ -905,6 +1238,11 @@ private final class RouteProbeGate {
             self.continuation = continuation
             isWaiting = true
         }
+    }
+
+    func pass() {
+        continuation?.resume()
+        continuation = nil
     }
 
     func fail(_ error: Error) {
@@ -953,6 +1291,58 @@ private final class ExternalPairingClaimStubURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(stub.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// 每个请求均在本地终止，未知路径直接失败。夹具固定扮演 B，无跨用例共享状态。
+private final class PairingIdentityURLProtocol: URLProtocol {
+    enum Fault: String, CaseIterable {
+        case emptyClaim, missingIdentity, blankIdentity, unboundPlaceholder, unauthorized
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        do {
+            let url = try XCTUnwrap(request.url)
+            let fault = request.value(forHTTPHeaderField: "X-Fixture-Fault").flatMap(Fault.init(rawValue:))
+            let body: Data
+            var status = 200
+            switch url.path {
+            case "/api/pair/claim":
+                body = try JSONSerialization.data(withJSONObject: [
+                    "endpoint": "", "token": fault == .emptyClaim ? " " : "claimed-fixture",
+                    "tailcat_address": "tailcat:stable-b"
+                ])
+            case "/api/version":
+                let identity: String?
+                switch fault {
+                case .missingIdentity: identity = nil
+                case .blankIdentity: identity = "  "
+                case .unboundPlaceholder: identity = "unbound:profile-a"
+                default: identity = " INSTALLATION-B "
+                }
+                if fault == .unauthorized { status = 401 }
+                body = try JSONEncoder().encode(VersionResponse(
+                    name: "agentd", version: "test", installationID: identity, deviceName: "Studio"
+                ))
+            case "/api/app-server/config":
+                body = try JSONEncoder().encode(makeDirectAppServerConfig(project: makeProject(id: "fixture-b")))
+            default:
+                throw URLError(.fileDoesNotExist)
+            }
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]
+            ))
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     override func stopLoading() {}

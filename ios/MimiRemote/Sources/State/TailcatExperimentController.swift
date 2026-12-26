@@ -913,7 +913,7 @@ final class TailcatExperimentController: ObservableObject {
     func preparePairingURL(
         _ url: URL,
         appStore: AppStore,
-        profileTarget: PreparedConnectionProfileTarget,
+        selection: ConnectionProfileSelection,
         requiresManagedAuthorization: Bool = false,
         preservingEndpoint: String? = nil
     ) async throws -> PreparedConnectionSettings {
@@ -926,12 +926,12 @@ final class TailcatExperimentController: ObservableObject {
         }
         // 先建立免费连接，再由开通流程自动启用中转。扫码入口不决定免费用户能否连接。
         let usesManagedAuthorization = requiresManagedAuthorization || (link.isManagedPairing && link.freePairAddress == nil)
-        let resolvedProfileTarget: PreparedConnectionProfileTarget
-        if case .currentOrNew(let displayName) = profileTarget,
+        let stableSelection: ConnectionProfileSelection
+        if case .specified(.currentOrNew(let displayName)) = selection,
            appStore.activeConnectionProfileID == nil {
-            resolvedProfileTarget = .newProfile(id: UUID().uuidString, displayName: displayName ?? "")
+            stableSelection = .specified(.newProfile(id: UUID().uuidString, displayName: displayName ?? ""))
         } else {
-            resolvedProfileTarget = profileTarget
+            stableSelection = selection
         }
         let nodeProofClient = try? appStore.client()
         let previousEnabled = isEnabled
@@ -1031,7 +1031,7 @@ final class TailcatExperimentController: ObservableObject {
                     tailcatAddress: stableAddress,
                     managed: claimedManaged,
                     token: response.token,
-                    profileTarget: resolvedProfileTarget,
+                    selection: stableSelection,
                     preparationTimeout: 16
                 )
             }
@@ -1169,7 +1169,7 @@ final class TailcatExperimentController: ObservableObject {
         do {
             try ensureCurrent(operationGeneration)
             let response = try await measurePairingStage(.pairingTicketClaim) {
-                try await AgentAPIClient(endpoint: endpoint, token: "").claimPairing(claim)
+                try await appStore.pairingClaimClient(endpoint: endpoint).claimPairing(claim)
             }
             try ensureCurrent(operationGeneration)
             onClaimed()

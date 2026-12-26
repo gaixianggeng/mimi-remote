@@ -554,13 +554,16 @@ final class AppStore: ObservableObject {
     func prepareConnectionSettings(
         endpoint: String,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget = .currentOrNew(displayName: nil),
+        selection: ConnectionProfileSelection = .specified(.currentOrNew(displayName: nil)),
         tailscaleDNSName: String? = nil,
         tailscaleDeviceName: String? = nil,
         hostDeviceName: String? = nil,
         adoptsHostDeviceName: Bool = true,
         preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
+        if case .externalPairing = selection, token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw PairingLinkError.missingToken
+        }
         let normalizedEndpoint = try Self.validatedEndpoint(endpoint)
         let normalizedDNSName = ConnectionProfile.normalizedTailscaleDNSName(tailscaleDNSName)
         let normalizedDeviceName = ConnectionProfile.normalizedTailscaleDeviceName(
@@ -579,7 +582,7 @@ final class AppStore: ObservableObject {
                         activeEndpoint: candidate,
                         fallbackEndpoint: normalizedEndpoint,
                         token: token,
-                        profileTarget: profileTarget,
+                        selection: selection,
                         tailscaleDNSName: normalizedDNSName,
                         tailscaleDeviceName: normalizedDeviceName,
                         hostDeviceName: hostDeviceName,
@@ -590,14 +593,29 @@ final class AppStore: ObservableObject {
 
                 // 测试和兼容注入仍保留原 routeProbe seam，但候选顺序与生产路径一致。
                 try await routeProbe(candidate, token, routeProbeTimeout)
+                let target: PreparedConnectionProfileTarget
+                var version: VersionResponse?
+                var installationID: String?
+                switch selection {
+                case .specified(let requested):
+                    target = requested
+                case .externalPairing:
+                    guard let routeVersionProbe else { throw ConnectionProfileError.installationIdentityRequired }
+                    let response = try await routeVersionProbe(candidate, token, routeProbeTimeout)
+                    try Task.checkCancellation()
+                    try response.requireCompatible()
+                    (target, installationID) = try resolveProfileTarget(selection, version: response)
+                    version = response
+                }
                 return PreparedConnectionSettings(
                     endpoint: normalizedEndpoint,
                     activeEndpoint: candidate,
                     token: token,
-                    profileTarget: profileTarget,
-                    tailscaleDNSName: normalizedDNSName,
-                    tailscaleDeviceName: normalizedDeviceName,
-                    hostDeviceName: adoptsHostDeviceName ? hostDeviceName : nil
+                    profileTarget: target,
+                    installationID: installationID,
+                    tailscaleDNSName: version?.tailscaleDNSName ?? normalizedDNSName,
+                    tailscaleDeviceName: version?.tailscaleDeviceName ?? normalizedDeviceName,
+                    hostDeviceName: adoptsHostDeviceName ? (version?.deviceName ?? hostDeviceName) : nil
                 )
             } catch {
                 if Task.isCancelled || error is CancellationError {
@@ -617,23 +635,23 @@ final class AppStore: ObservableObject {
         try await prepareConnectionSettings(
             endpoint: endpoint,
             token: token,
-            profileTarget: .newProfile(
+            selection: .specified(.newProfile(
                 id: UUID().uuidString,
                 displayName: Self.normalizedProfileDisplayName(displayName, endpoint: endpoint)
-            )
+            ))
         )
     }
 
     func preparePairingURL(
         _ url: URL,
-        profileTarget: PreparedConnectionProfileTarget = .currentOrNew(displayName: nil)
+        selection: ConnectionProfileSelection = .specified(.currentOrNew(displayName: nil))
     ) async throws -> PreparedConnectionSettings {
         if let ticket = try Self.pairingTicket(from: url) {
             let credentials = try await claimPairing(ticket)
             return try await prepareConnectionSettings(
                 endpoint: credentials.endpoint,
                 token: credentials.token,
-                profileTarget: profileTarget,
+                selection: selection,
                 tailscaleDNSName: credentials.tailscaleDNSName,
                 tailscaleDeviceName: credentials.tailscaleDeviceName
             )
@@ -642,7 +660,7 @@ final class AppStore: ObservableObject {
         return try await prepareConnectionSettings(
             endpoint: credentials.endpoint,
             token: credentials.token,
-            profileTarget: profileTarget,
+            selection: selection,
             tailscaleDNSName: credentials.tailscaleDNSName,
             tailscaleDeviceName: credentials.tailscaleDeviceName
         )
@@ -654,10 +672,10 @@ final class AppStore: ObservableObject {
         // 当前档案更换了安装身份，且 PreparedHostLease 仍会保留错误目标。
         return try await preparePairingURL(
             url,
-            profileTarget: .newProfile(
+            selection: .specified(.newProfile(
                 id: UUID().uuidString,
                 displayName: displayName
-            )
+            ))
         )
     }
 
@@ -1528,8 +1546,13 @@ final class AppStore: ObservableObject {
         return max(0, Int((elapsed * 1_000).rounded()))
     }
 
+    /// 直连和临时配对隧道共用同一 HTTP 会话，领票时都不携带原电脑的凭据。
+    func pairingClaimClient(endpoint: String) -> AgentAPIClient {
+        AgentAPIClient(endpoint: endpoint, token: "", session: agentAPISession)
+    }
+
     private func claimPairing(_ ticket: PairingTicket) async throws -> PairingCredentials {
-        let client = AgentAPIClient(endpoint: ticket.endpoint, token: "", session: agentAPISession)
+        let client = pairingClaimClient(endpoint: ticket.endpoint)
         let response = try await Self.claimPairingWithRetry {
             try await client.claimPairing(ticket.claimRequest)
         }
@@ -1692,7 +1715,7 @@ final class AppStore: ObservableObject {
         activeEndpoint: String,
         fallbackEndpoint: String,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget,
+        selection: ConnectionProfileSelection,
         tailscaleDNSName: String?,
         tailscaleDeviceName: String?,
         hostDeviceName: String?,
@@ -1720,10 +1743,9 @@ final class AppStore: ObservableObject {
         let (version, config) = try await (versionResponse, configResponse)
         try Task.checkCancellation()
         try version.requireCompatible()
-        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
-            throw ConnectionProfileError.installationIdentityRequired
-        }
-        try validateCandidateInstallationIdentity(installationID, target: profileTarget)
+        let (profileTarget, installationID) = try resolveProfileTarget(selection, version: version)
+        // 租约绑定选定档案时的版本，握手中途发生的改名或删除不能被候选覆盖。
+        let revision = profileRevision(for: profileTarget)
 
         var gatewayAttempt = 0
         while true {
@@ -1771,7 +1793,7 @@ final class AppStore: ObservableObject {
                             endpoint: activeEndpoint,
                             installationID: installationID,
                             profileTarget: profileTarget,
-                            profileRevision: profileRevision(for: profileTarget),
+                            profileRevision: revision,
                             tokenFingerprint: Self.tokenFingerprint(token)
                         ),
                         runtimeBundle: bundle,
@@ -1788,43 +1810,6 @@ final class AppStore: ObservableObject {
                     throw error
                 }
                 gatewayAttempt += 1
-            }
-        }
-    }
-
-    private func validateCandidateInstallationIdentity(
-        _ installationID: String,
-        target: PreparedConnectionProfileTarget
-    ) throws {
-        switch target {
-        case .existingProfile(let id):
-            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
-                throw ConnectionProfileError.notFound
-            }
-            try Self.validateInstallationIdentity(
-                actual: installationID,
-                expected: profile.installationID,
-                profileName: profile.displayName
-            )
-            try rejectDuplicateInstallation(
-                installationID,
-                excludingProfileID: profile.id
-            )
-        case .newProfile(let id, _):
-            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
-        case .currentOrNew:
-            if let activeConnectionProfile {
-                try Self.validateInstallationIdentity(
-                    actual: installationID,
-                    expected: activeConnectionProfile.installationID,
-                    profileName: activeConnectionProfile.displayName
-                )
-                try rejectDuplicateInstallation(
-                    installationID,
-                    excludingProfileID: activeConnectionProfile.id
-                )
-            } else {
-                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
             }
         }
     }
@@ -1867,19 +1852,6 @@ final class AppStore: ObservableObject {
         connectionCredentialFingerprint(token)
     }
 
-    private func rejectDuplicateInstallation(
-        _ installationID: String?,
-        excludingProfileID: String?
-    ) throws {
-        guard let installationID,
-              let duplicate = connectionProfiles.first(where: {
-                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
-              }) else {
-            return
-        }
-        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
-    }
-
     static func validateInstallationIdentity(
         actual: String?,
         expected: String?,
@@ -1907,9 +1879,9 @@ final class AppStore: ObservableObject {
         let prepared = try await prepareConnectionSettings(
             endpoint: localAgentEndpoint,
             token: claimedToken,
-            profileTarget: .currentOrNew(
+            selection: .specified(.currentOrNew(
                 displayName: activeConnectionProfile == nil ? L10n.text("ui.this_mac") : nil
-            ),
+            )),
             // 本机直连指向的就是当前设备，「这台电脑」比读到的设备名更准确。
             adoptsHostDeviceName: false
         )

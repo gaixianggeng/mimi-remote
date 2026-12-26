@@ -146,7 +146,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         restore.cancel()
         fixture.store.suspendForBackground()
         appStore.suspendCredentialsForBackground()
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
 
         guard case .failure(let error) = await restore.result else {
             return XCTFail("迟到的旧读取失败不能成为当前恢复结论")
@@ -193,7 +193,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         try await waitUntil { fixture.keychain.isBlocking }
 
         restore.cancel()
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
 
         let outcome = await restore.value
         XCTAssertEqual(outcome, .credentialsUnavailable)
@@ -224,7 +224,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
             ) {}
         }
         try await waitUntil { fixture.keychain.isBlocking }
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
 
         guard case .failure(let error) = await restore.result else {
             return XCTFail("系统取消没有恢复凭据")
@@ -262,7 +262,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         let keychain = GatedKeychainOperations(wrapping: TestKeychainOperations(
             itemData: Data("legacy-token".utf8), forcedAddStatus: errSecAuthFailed
         ))
-        defer { keychain.releaseReads() }
+        defer { keychain.release() }
         let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
         XCTAssertTrue(appStore.hasValidLegacySingleHostCredential)
         let previousFailure = "Earlier connection failure"
@@ -283,7 +283,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
             try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(appStore: appStore, scope: scope) {}
         }
         try await waitUntil { keychain.isBlocking }
-        keychain.releaseReads()
+        keychain.release()
 
         guard case .failure(let error) = await restore.result else {
             return XCTFail("取消的旧凭据读取不应返回成功")
@@ -341,6 +341,48 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertEqual(appStore.activeConnectionProfileID, FakeHost.b.profileID)
         XCTAssertEqual(appStore.connectionStatus, currentStatus)
         XCTAssertNil(appStore.lastError)
+    }
+
+    func testExternalPairingCommitExcludesDeletionAndForgetting() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PairingBeforeDelete")
+        defer { fixture.tearDown() }
+        let target = FakeHost.b
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(target.endpoint)&token=replacement"))
+        fixture.keychain.blockMutation(.update, profileID: target.profileID)
+        let opening = Task { await fixture.store.openPairingLink(url) }
+        try await waitUntil { fixture.keychain.isBlocking }
+
+        await XCTAssertThrowsErrorAsync(try await fixture.store.deleteConnectionProfile(id: target.profileID)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        await XCTAssertThrowsErrorAsync(try await fixture.store.clearCurrentConnectionProfile()) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, target.profileID)
+        XCTAssertEqual(fixture.appStore.connectionProfiles.count, FakeHost.allCases.count)
+        XCTAssertEqual(try TokenStore(keychain: fixture.keychain).load(profileID: target.profileID), "replacement")
+    }
+
+    func testSavedHostDeletionExcludesExternalPairingCommit() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "DeleteBeforePairing")
+        defer { fixture.tearDown() }
+        let target = FakeHost.b
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(target.endpoint)&token=replacement"))
+        fixture.keychain.blockMutation(.delete, profileID: target.profileID)
+        let deletion = Task { try await fixture.store.deleteConnectionProfile(id: target.profileID) }
+        try await waitUntil { fixture.keychain.isBlocking }
+
+        await fixture.store.openPairingLink(url)
+        XCTAssertEqual(fixture.appStore.lastError, ConnectionProfileError.operationInProgress.localizedDescription)
+        fixture.keychain.release()
+        try await deletion.value
+
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+        XCTAssertEqual(fixture.appStore.connectionProfiles.map(\.id), [FakeHost.a.profileID, FakeHost.c.profileID])
+        XCTAssertEqual(try TokenStore(keychain: fixture.keychain).load(profileID: target.profileID), "")
     }
 
     func testSlowHostHandshakeDoesNotBlockSwitchingToAnotherHost() async throws {
@@ -643,7 +685,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         defer { slowSwitch.cancel() }
 
         fixture.store.cancelConnectionSwitch()
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
         do {
             _ = try await slowSwitch.value
             XCTFail("提交途中被取消的切换不能生效")
@@ -670,7 +712,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
             try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
         }
         try await Task.sleep(nanoseconds: 50_000_000)
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
         let staleOutcome = await slowSwitch.result
         XCTAssertThrowsError(try staleOutcome.get(), "被改选的切换不能提交") {
             XCTAssertTrue($0 is CancellationError, "\($0)")
@@ -1280,7 +1322,7 @@ private struct HostSwitchFixture {
     let keychain: GatedKeychainOperations
 
     func tearDown() {
-        keychain.releaseReads()
+        keychain.release()
         FakeHostURLProtocol.uninstall(gateway)
         defaults.removePersistentDomain(forName: suiteName)
     }
@@ -1363,9 +1405,10 @@ private func makeHostSwitchFixture(
     )
 }
 
-/// 可以把某个账号的 Keychain 读取卡住的包装：凭据保管库 actor 被这次读取占住时，
-/// 切换提交里对保管库的 await 就停在那里，用例可以在「提交途中」改选或取消。
+/// 在指定账号的一次 Keychain 操作中暂停 Vault，便于从 MainActor 发起竞争操作。
 private final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
+    enum Operation { case read, update, delete }
+    private var blockedOperation: Operation = .read
     private let wrapped: TestKeychainOperations
     private let lock = NSLock()
     private var blockedAccount: String?
@@ -1380,14 +1423,23 @@ private final class GatedKeychainOperations: KeychainOperating, @unchecked Senda
     var isBlocking: Bool { lock.withLock { blockingCount > 0 } }
 
     func blockReads(account: String, failingWith status: OSStatus? = nil) {
+        block(.read, account: account, failingWith: status)
+    }
+
+    func blockMutation(_ operation: Operation, profileID: String) {
+        block(operation, account: "agentd-profile." + profileID, failingWith: nil)
+    }
+
+    private func block(_ operation: Operation, account: String, failingWith status: OSStatus?) {
         lock.withLock {
+            blockedOperation = operation
             blockedAccount = account
             blockedReadStatus = status
             gate = DispatchSemaphore(value: 0)
         }
     }
 
-    func releaseReads() {
+    func release() {
         let (gate, waiters) = lock.withLock { () -> (DispatchSemaphore, Int) in
             blockedAccount = nil
             return (self.gate, blockingCount)
@@ -1395,25 +1447,32 @@ private final class GatedKeychainOperations: KeychainOperating, @unchecked Senda
         for _ in 0..<waiters { gate.signal() }
     }
 
-    func copyMatching(_ query: CFDictionary, result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+    private func waitIfBlocked(_ operation: Operation, query: CFDictionary) -> OSStatus? {
         let account = (query as NSDictionary)[kSecAttrAccount as String] as? String
         let read = lock.withLock { () -> (DispatchSemaphore, OSStatus?)? in
-            guard let account, account == blockedAccount else { return nil }
+            guard let account, account == blockedAccount, blockedOperation == operation else { return nil }
             blockingCount += 1
             return (gate, blockedReadStatus)
         }
         if let (gate, status) = read {
             _ = gate.wait(timeout: .now() + 10)
             lock.withLock { blockingCount -= 1 }
-            if let status { return status }
+            return status
         }
-        return wrapped.copyMatching(query, result: result)
+        return nil
+    }
+
+    func copyMatching(_ query: CFDictionary, result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        waitIfBlocked(.read, query: query) ?? wrapped.copyMatching(query, result: result)
     }
 
     func update(_ query: CFDictionary, attributesToUpdate: CFDictionary) -> OSStatus {
-        wrapped.update(query, attributesToUpdate: attributesToUpdate)
+        waitIfBlocked(.update, query: query) ?? wrapped.update(query, attributesToUpdate: attributesToUpdate)
     }
 
     func add(_ attributes: CFDictionary) -> OSStatus { wrapped.add(attributes) }
-    func delete(_ query: CFDictionary) -> OSStatus { wrapped.delete(query) }
+
+    func delete(_ query: CFDictionary) -> OSStatus {
+        waitIfBlocked(.delete, query: query) ?? wrapped.delete(query)
+    }
 }

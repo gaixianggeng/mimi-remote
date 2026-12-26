@@ -403,6 +403,13 @@ typealias ConnectionRouteVersionProbe = (_ endpoint: String, _ token: String, _ 
 typealias LocalAgentProbe = (_ endpoint: String, _ timeout: TimeInterval) async throws -> Void
 typealias LocalAgentPairingClaim = (_ endpoint: String, _ timeout: TimeInterval) async throws -> String
 
+/// 显式添加、修复、切换都要遵守指定目标。只有系统外链在认证后才决定目标。
+/// 选定后下游只接受 PreparedConnectionProfileTarget，提交阶段不再重新选择。
+enum ConnectionProfileSelection {
+    case specified(PreparedConnectionProfileTarget)
+    case externalPairing(expectedInstallationID: String?)
+}
+
 extension AppStore {
     static func normalizedInstallationID(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -422,6 +429,88 @@ extension AppStore {
     ) async throws -> VersionResponse {
         try await AgentAPIClient(endpoint: endpoint, token: token, session: session)
             .version(timeout: min(timeout, 2))
+    }
+
+    func resolveProfileTarget(
+        _ selection: ConnectionProfileSelection, version: VersionResponse
+    ) throws -> (target: PreparedConnectionProfileTarget, installationID: String) {
+        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
+            throw ConnectionProfileError.installationIdentityRequired
+        }
+        let target: PreparedConnectionProfileTarget
+        switch selection {
+        case .specified(let requested):
+            target = requested
+        case .externalPairing(let expected):
+            // unbound 是本地尚未绑定的缓存标识，不能认作远端的安装身份。
+            guard !installationID.hasPrefix("unbound:") else {
+                throw ConnectionProfileError.installationIdentityRequired
+            }
+            // 托管二维码里的身份只能额外收紧绑定，不能替代认证后的 version。
+            if let expected, Self.normalizedInstallationID(expected) != installationID {
+                throw PairingLinkError.unsupportedURL
+            }
+            if let saved = connectionProfiles.first(where: {
+                Self.normalizedInstallationID($0.installationID) == installationID
+            }) {
+                target = .existingProfile(id: saved.id)
+            } else {
+                // 未绑定身份的旧档案留给用户显式修复，重名或同址都不能认领。
+                target = .newProfile(id: UUID().uuidString, displayName: "")
+            }
+        }
+        try validateCandidateInstallationIdentity(installationID, target: target)
+        return (target, installationID)
+    }
+
+    private func validateCandidateInstallationIdentity(
+        _ installationID: String,
+        target: PreparedConnectionProfileTarget
+    ) throws {
+        switch target {
+        case .existingProfile(let id):
+            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
+                throw ConnectionProfileError.notFound
+            }
+            try Self.validateInstallationIdentity(
+                actual: installationID,
+                expected: profile.installationID,
+                profileName: profile.displayName
+            )
+            try rejectDuplicateInstallation(
+                installationID,
+                excludingProfileID: profile.id
+            )
+        case .newProfile(let id, _):
+            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
+        case .currentOrNew:
+            if let activeConnectionProfile {
+                try Self.validateInstallationIdentity(
+                    actual: installationID,
+                    expected: activeConnectionProfile.installationID,
+                    profileName: activeConnectionProfile.displayName
+                )
+                try rejectDuplicateInstallation(
+                    installationID,
+                    excludingProfileID: activeConnectionProfile.id
+                )
+            } else {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
+            }
+        }
+    }
+
+    func rejectDuplicateInstallation(
+        _ installationID: String?,
+        excludingProfileID: String?
+    ) throws {
+        guard let installationID,
+              let duplicate = connectionProfiles.first(where: {
+                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
+              }) else {
+            return
+        }
+        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
