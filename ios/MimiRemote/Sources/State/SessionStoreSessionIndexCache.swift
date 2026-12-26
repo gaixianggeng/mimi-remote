@@ -318,6 +318,7 @@ extension SessionStore {
 
     func removeSessionIndexDiskCache(profileID: String) {
         if appStore.activeHostScope.profileID == profileID {
+            activeSessionIndexInvalidationGeneration &+= 1
             // 撤销凭据时，磁盘回放的行不能变成无标记的联机行或进入内存暖快照。
             if cachedSessionIndexProfileID == profileID, !cachedPreviewSessionIDs.isEmpty {
                 sessions = sessions.filter { !cachedPreviewSessionIDs.contains($0.id) }

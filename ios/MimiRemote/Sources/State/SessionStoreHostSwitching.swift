@@ -810,10 +810,13 @@ extension SessionStore {
         let previousHostScope = appStore.activeHostScope
         let previousProfileID = previousHostScope.profileID
         let previousProfiles = appStore.connectionProfiles
-        let mustDiscardPreviousIndex = appStore.requiresRePairing || connectionTermination == .credentialsInvalid
+        let previousIndexGeneration = activeSessionIndexInvalidationGeneration
+        let previousIndexUnavailable = appStore.requiresRePairing || connectionTermination == .credentialsInvalid
             || appStore.ephemeralLocalProfileID == previousProfileID
-        let previousWarmSnapshot = makeHostWarmSnapshot(profileID: previousProfileID)
         let didChange = try await appStore.commitConnectionSettings(prepared, isStillCurrent: isStillCurrent)
+        // Keychain 写入期间，旧主机仍可能移除工作区或撤销单个会话。
+        // 列表要在提交后、断开旧连接前读取，并继续归到原来的档案。
+        let previousWarmSnapshot = makeHostWarmSnapshot(profileID: previousProfileID)
         if didChange {
             for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
                 markDispatchingQueuedTurnsNeedsConfirmation(
@@ -847,6 +850,10 @@ extension SessionStore {
             let activeHostScope = appStore.activeHostScope
             let replacedInstallationForSameProfile = activeHostScope.profileID == previousHostScope.profileID
                 && activeHostScope.installationID != previousHostScope.installationID
+            // 等待新电脑写入 Keychain 时，旧电脑可能已经撤销了索引。提交成功会清除终态，
+            // 因此也要核对等待前的代次，避免把已清理的会话重新存为暖快照。
+            let mustDiscardPreviousIndex = previousIndexUnavailable
+                || previousIndexGeneration != activeSessionIndexInvalidationGeneration
             if !replacedInstallationForSameProfile && !mustDiscardPreviousIndex {
                 flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
             }

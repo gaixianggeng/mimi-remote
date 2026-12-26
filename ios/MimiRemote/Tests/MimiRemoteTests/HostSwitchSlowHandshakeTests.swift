@@ -343,6 +343,111 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertNil(appStore.lastError)
     }
 
+    func testPreviousSessionIndexStaysDiscardedWhenRevokedDuringHostSwitch() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "RevokeDuringSwitch")
+        defer { fixture.tearDown() }
+        let previous = FakeHost.a
+        let store = fixture.store
+        try await switchWhileUpdatingIndex(fixture) {
+            fixture.appStore.markCredentialsInvalid()
+            XCTAssertTrue(fixture.appStore.requiresRePairing)
+            XCTAssertNil(store.hostWarmSnapshotCache.snapshot(for: previous.profileID))
+        }
+        XCTAssertFalse(fixture.appStore.requiresRePairing)
+
+        // 若已清理的快照被异步编码并重新装入，切回 A 会直接显示撤销前的会话。
+        let deadline = ContinuousClock.now + .milliseconds(300)
+        while store.hostWarmSnapshotCache.snapshot(for: previous.profileID) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(store.hostWarmSnapshotCache.snapshot(for: previous.profileID))
+        try await switchBackToPreviousHost(store)
+        XCTAssertNil(store.sessionsByID[previous.session.id])
+    }
+
+    func testHostSwitchPreservesOnlyUnrevokedRowsDuringKeychainWrite() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "RevokeOneDuringSwitch")
+        defer { fixture.tearDown() }
+        let previous = FakeHost.a
+        let store = fixture.store
+        let retained = makeSession(
+            id: "retained", projectID: previous.project.id, title: "Retained", status: "completed", source: "codex"
+        )
+        store.commitLiveSessionIndex([previous.session, retained], liveIDs: [previous.session.id, retained.id])
+        try await switchWhileUpdatingIndex(fixture) {
+            store.commitControlledGlobalSessions(
+                [], ids: [], revokedSessionIDs: [previous.session.id], settledControlledGlobalIDs: [],
+                hostScope: fixture.appStore.activeHostScope, generation: fixture.appStore.connectionGeneration
+            )
+            XCTAssertNil(store.sessionsByID[previous.session.id])
+            XCTAssertNotNil(store.sessionsByID[retained.id])
+        }
+
+        try await waitUntil { store.hostWarmSnapshotCache.snapshot(for: previous.profileID) != nil }
+        let cached = try XCTUnwrap(store.hostWarmSnapshotCache.snapshot(for: previous.profileID))
+        XCTAssertEqual(cached.sessions.map(\.id), [retained.id])
+        try await switchBackToPreviousHost(store)
+        XCTAssertNil(store.sessionsByID[previous.session.id])
+        XCTAssertNotNil(store.sessionsByID[retained.id])
+    }
+
+    func testForgottenWorkspaceStaysForgottenDuringKeychainWrite() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ForgetWorkspaceDuringSwitch")
+        defer { fixture.tearDown() }
+        let previous = FakeHost.a
+        let store = fixture.store
+        let workspace = makeChildWorkspace(id: "recent", name: "Recent", root: previous.project)
+        let recent = makeSession(
+            id: "recent-row", projectID: workspace.id, title: "Recent", status: "completed", source: "codex"
+        )
+        store.recentWorkspaces = [workspace]
+        store.commitLiveSessionIndex([previous.session, recent], liveIDs: [previous.session.id, recent.id])
+        try await switchWhileUpdatingIndex(fixture) {
+            store.forgetWorkspace(workspace.project)
+            XCTAssertNil(store.sessionsByID[recent.id])
+        }
+        try await waitUntil { store.hostWarmSnapshotCache.snapshot(for: previous.profileID) != nil }
+        let cached = try XCTUnwrap(store.hostWarmSnapshotCache.snapshot(for: previous.profileID))
+        XCTAssertEqual(cached.sessions.map(\.id), [previous.session.id])
+        XCTAssertFalse(cached.recentWorkspaces.contains { $0.id == workspace.id })
+        try await switchBackToPreviousHost(store)
+        XCTAssertNil(store.sessionsByID[recent.id])
+        XCTAssertFalse(store.recentWorkspaces.contains { $0.id == workspace.id })
+        XCTAssertNotNil(store.sessionsByID[previous.session.id])
+    }
+
+    private func switchWhileUpdatingIndex(_ fixture: HostSwitchFixture, update: () -> Void) async throws {
+        let target = FakeHost.b
+        let store = fixture.store
+        XCTAssertNotNil(store.sessionsByID[FakeHost.a.session.id])
+        fixture.keychain.blockMutation(.update, profileID: target.profileID)
+        defer { fixture.keychain.release() }
+        let switching = Task { @MainActor in
+            try await store.commitPreparedConnection(PreparedConnectionSettings(
+                endpoint: target.endpoint,
+                token: UUID().uuidString,
+                profileTarget: .existingProfile(id: target.profileID),
+                installationID: target.installationID
+            ))
+        }
+        try await waitUntil { fixture.keychain.isBlocking }
+        update()
+        fixture.keychain.release()
+        let changed = try await switching.value
+        XCTAssertTrue(changed)
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, target.profileID)
+    }
+
+    private func switchBackToPreviousHost(_ store: SessionStore) async throws {
+        let previous = FakeHost.a
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: previous.endpoint,
+            token: UUID().uuidString,
+            profileTarget: .existingProfile(id: previous.profileID),
+            installationID: previous.installationID
+        ))
+    }
+
     func testSlowHostHandshakeDoesNotBlockSwitchingToAnotherHost() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "SupersedeSlowHost")
         defer { fixture.tearDown() }

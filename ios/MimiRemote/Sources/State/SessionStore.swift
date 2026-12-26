@@ -307,6 +307,7 @@ final class SessionStore: ObservableObject {
     var sessionIndexConfirmedAtByID: [SessionID: Date] = [:]
     var sessionIndexNextCursorByScope: [WorkspaceDirectorySessionScopeKey: String] = [:]
     var hasObservedLiveSessionIndexForActiveScope = false
+    var activeSessionIndexInvalidationGeneration: UInt64 = 0
     var sessionIndexDiskCachePersistTask: Task<Void, Never>?
     var appStoreConnectionTerminationCancellable: AnyCancellable?
 
