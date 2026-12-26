@@ -5,7 +5,7 @@ import XCTest
 
 /// 紧凑布局下每个 Tab 只保留路由当前指向的详情栈。程序化跳转把用户带离某个 Tab 后，
 /// 再点回来必须是列表，不能恢复一个早已离开的旧会话（#787）。
-final class WorkbenchCompactTabStackTests: XCTestCase {
+final class WorkbenchCompactTabStackTests: XCTestCase, HostedAccessibilityQuerying {
     func testNotificationFromWorkspaceDetailLeavesWorkspaceTabOnList() {
         var state = WorkbenchNavigationState(
             route: .session(id: "workspace-session", source: .workspaces)
@@ -556,13 +556,11 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             return own + controller.children.flatMap { navigationControllers(in: $0) }
         }
 
+        let dockIDs: Set<String> = ["compact.dock", "compact.dock.me", "compact.dock.search", "compact.dock.newSession"]
         let deadline = Date().addingTimeInterval(3)
         while Date() < deadline {
             host.view.layoutIfNeeded()
-            if findAccessibilityIdentifier("compact.dock", in: host.view),
-               findAccessibilityIdentifier("compact.dock.me", in: host.view),
-               findAccessibilityIdentifier("compact.dock.search", in: host.view),
-               findAccessibilityIdentifier("compact.dock.newSession", in: host.view),
+            if findAccessibilityElements(identifiers: dockIDs, in: host.view).count == dockIDs.count,
                !navigationControllers(in: host).isEmpty {
                 break
             }
@@ -573,13 +571,10 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         XCTAssertTrue(visibleTabBars(in: host.view).isEmpty, "紧凑单画布不得渲染底部 Tab 栏")
         XCTAssertTrue(tabControllers(in: host).isEmpty, "紧凑单画布不再嵌套 UITabBarController")
         XCTAssertEqual(navigationControllers(in: host).count, 1, "紧凑单画布应由单一 NavigationStack 承载")
-        XCTAssertTrue(findAccessibilityIdentifier("compact.dock", in: host.view), "紧凑单画布应挂载底部三段浮栏")
-        XCTAssertTrue(findAccessibilityIdentifier("compact.dock.me", in: host.view), "底栏左侧应暴露「我的」入口")
-        XCTAssertTrue(findAccessibilityIdentifier("compact.dock.search", in: host.view), "底栏中部应暴露搜索胶囊")
-        XCTAssertTrue(findAccessibilityIdentifier("compact.dock.newSession", in: host.view), "底栏右侧应暴露新建草稿按钮")
-        XCTAssertFalse(findAccessibilityIdentifier("compact.topBar", in: host.view), "方案 B 不再在顶部渲染旧顶栏")
-        XCTAssertFalse(findAccessibilityIdentifier("compact.topBar.me", in: host.view))
-        XCTAssertFalse(findAccessibilityIdentifier("compact.topBar.devices", in: host.view))
+        let chrome = findAccessibilityElements(
+            identifiers: dockIDs.union(["compact.topBar", "compact.topBar.me", "compact.topBar.devices"]), in: host.view
+        )
+        XCTAssertEqual(Set(chrome.keys), dockIDs, "紧凑画布应挂载完整底栏，且不再渲染旧顶栏")
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 0), 88)
         XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 34), 106)
         XCTAssertEqual(
@@ -1134,64 +1129,9 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         try body(host.view)
     }
 
+    @MainActor
     private func findAccessibilityIdentifier(_ id: String, in root: UIView) -> Bool {
-        var visited = Set<ObjectIdentifier>()
-
-        func extractIdentifier(of object: NSObject) -> String? {
-            if let identifiable = object as? UIAccessibilityIdentification,
-               let identifier = identifiable.accessibilityIdentifier,
-               !identifier.isEmpty {
-                return identifier
-            }
-            let selector = #selector(getter: UIAccessibilityIdentification.accessibilityIdentifier)
-            guard object.responds(to: selector),
-                  let rawValue = object.perform(selector)?.takeUnretainedValue() as? String,
-                  !rawValue.isEmpty else {
-                return nil
-            }
-            return rawValue
-        }
-
-        func search(_ object: NSObject) -> Bool {
-            guard visited.insert(ObjectIdentifier(object)).inserted else { return false }
-            if extractIdentifier(of: object) == id {
-                return true
-            }
-            if let elements = object.accessibilityElements {
-                for element in elements {
-                    if let child = element as? NSObject, search(child) {
-                        return true
-                    }
-                }
-            }
-            let count = object.accessibilityElementCount()
-            if count != NSNotFound && count > 0 {
-                for index in 0..<count {
-                    if let child = object.accessibilityElement(at: index) as? NSObject,
-                       search(child) {
-                        return true
-                    }
-                }
-            }
-            // 与工作区滚动容器的宿主检查一样，读取 UIKit 输入框关联的 SwiftUI 无障碍节点，
-            // 仍要求精确匹配生产控件的 identifier。
-            if object is UITextField {
-                let selector = NSSelectorFromString("accessibilityNodeForPlatformElement")
-                if object.responds(to: selector),
-                   let node = object.perform(selector)?.takeUnretainedValue() as? NSObject,
-                   search(node) {
-                    return true
-                }
-            }
-            if let view = object as? UIView {
-                for subview in view.subviews where search(subview) {
-                    return true
-                }
-            }
-            return false
-        }
-
-        return search(root)
+        findAccessibilityElement(identifier: id, in: root) != nil
     }
 
     func testCompactSingleCanvasPathAggregatesActiveSessionOrSubagentStack() {

@@ -23,7 +23,10 @@ export interface AcpInitializeResult {
   agentCapabilities?: {
     loadSession?: boolean;
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
-    sessionCapabilities?: Record<string, unknown>;
+    sessionCapabilities?: {
+      resume?: Record<string, unknown> | null;
+      [capability: string]: unknown;
+    };
   };
   authMethods?: Array<{ id: string; name?: string; description?: string }>;
 }
@@ -62,8 +65,9 @@ export interface AcpConfigOption {
   options?: AcpConfigSelectOption[];
 }
 
-export interface AcpSessionOpenResult {
-  sessionId: string;
+/** session/load 和 session/resume 已由请求指定会话，响应可以只含配置或为空对象。 */
+export interface AcpSessionRestoreResult {
+  sessionId?: string;
   models?: {
     availableModels?: AcpModelOption[];
     currentModelId?: string;
@@ -74,6 +78,10 @@ export interface AcpSessionOpenResult {
   };
   configOptions?: AcpConfigOption[];
   _meta?: Record<string, unknown>;
+}
+
+export interface AcpSessionOpenResult extends AcpSessionRestoreResult {
+  sessionId: string;
 }
 
 export type AcpContentBlock =

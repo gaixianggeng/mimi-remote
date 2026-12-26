@@ -5,7 +5,7 @@ import XCTest
 @testable import MimiRemote
 
 @MainActor
-final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, HostedAccessibilityQuerying {
+final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testFullAccessPhoneComposerExpandsWithoutLosingThePermissionAction() async throws {
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
@@ -217,14 +217,14 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, Hosted
     }
 
     private func phoneControls(in window: UIWindow, width: CGFloat) async throws -> [NSObject] {
-        let names = ["computer", "more", "fork", "model", "access", "send"]
+        let identifiers = ["computer", "more", "fork", "model", "access", "send"].map { "desktopQueue.\($0)" }
         let deadline = ContinuousClock.now + .seconds(3)
         while true {
             window.layoutIfNeeded()
-            let controls = names.map { findAccessibilityElement(identifier: "desktopQueue.\($0)", in: window) }
-            if controls.allSatisfy({ $0?.accessibilityFrame.isEmpty == false }) || ContinuousClock.now >= deadline {
-                return try zip(names, controls).map { name, control in
-                    try XCTUnwrap(control, "\(width) pt 未找到 desktopQueue.\(name)")
+            let controls = findAccessibilityElements(identifiers: Set(identifiers), in: window)
+            if identifiers.allSatisfy({ controls[$0]?.accessibilityFrame.isEmpty == false }) || ContinuousClock.now >= deadline {
+                return try identifiers.map { id in
+                    try XCTUnwrap(controls[id], "\(width) pt 未找到 \(id)")
                 }
             }
             try await Task.sleep(for: .milliseconds(25))

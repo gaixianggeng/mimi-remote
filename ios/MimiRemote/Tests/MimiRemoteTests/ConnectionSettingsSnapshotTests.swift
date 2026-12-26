@@ -1,15 +1,13 @@
 import SnapshotTesting
 import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
 /// 共享表单的内容基线覆盖首次配置、已保存电脑和辅助功能字号。
 @MainActor
 final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
-    override func setUpWithError() throws {
-        try super.setUpWithError()
-        try SnapshotTestEnvironment.requireFixedSimulator()
-    }
+    private let snapshotDate = Date(timeIntervalSince1970: 1_785_105_600)
 
     func testAssistantDefaultsAndPinnedModelOnCompactWidth() {
         let fixture = makeFixture(profiles: [], connectionStatus: nil)
@@ -27,6 +25,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .init(id: "shared", title: "DeepSeek Chat", provider: "B", runtimeProvider: "deepseek",
                   isDefault: true, supportedReasoningEfforts: ["high"])
         ]
+        let size = CGSize(width: 393, height: 852)
         let cases = DefaultModelRuntime.allCases.map { ($0, "") } + [(.codex, previous.id)]
         for (runtime, pin) in cases {
             let name = runtime.rawValue + "-model-" + (pin.isEmpty ? "follow" : "pin")
@@ -40,19 +39,11 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environmentObject(fixture.sessionStore)
             .environmentObject(fixture.themeStore)
             .environment(\.colorScheme, .light)
-            .frame(width: 393, height: 852)
-            let image = Snapshotting<AnyView, UIImage>.wait(
-                for: 0.5, on: .image(drawHierarchyInKeyWindow: true, layout: .fixed(width: 393, height: 852))
-            )
-            let rendered = expectation(description: name)
-            image.snapshot(AnyView(view)).run { snapshot in
-                let attachment = XCTAttachment(image: snapshot)
-                attachment.name = name
-                attachment.lifetime = .keepAlways
-                self.add(attachment)
-                rendered.fulfill()
-            }
-            wait(for: [rendered], timeout: 5)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.dynamicTypeSize, .large)
+            .frame(width: size.width, height: size.height)
+
+            assertPageSnapshot(UIHostingController(rootView: view), size: size, precision: 1, named: name)
         }
     }
 
@@ -101,7 +92,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 dnsName: "test.tail.example.ts.net", deviceName: "test", platform: .apple
             )], width: 393, height: 852, connectionStatus: .failed("HTTP 请求失败"),
             routeProbe: FallbackRouteProbe(
-                checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: nil, succeeded: false
+                checkedAt: snapshotDate, pathKind: .direct, relayRegion: nil, httpMillis: nil, succeeded: false
             ),
             phase: .startup, named: "saved-computer-connecting"
         )
@@ -200,7 +191,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             height: 852,
             connectionStatus: .connected("snapshot"),
             routeProbe: FallbackRouteProbe(
-                checkedAt: Date(timeIntervalSince1970: 1_785_105_600),
+                checkedAt: snapshotDate,
                 pathKind: .derp,
                 relayRegion: nil,
                 httpMillis: 61,
@@ -319,24 +310,14 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
+        let host = UIHostingController(rootView: view)
         if phase == .startup {
-            let image = Snapshotting<AnyView, UIImage>.wait(
-                for: 0.5, on: .image(drawHierarchyInKeyWindow: true, precision: 0.98, layout: .fixed(width: width, height: height))
-            )
             let presentation = DeviceConnectionPresentation(appStore: fixture.appStore, sessionStore: fixture.sessionStore, phase: phase)
             XCTAssertEqual(presentation.title, "连接中")
             XCTAssertEqual(presentation.pendingRouteTitle, "等待中")
             XCTAssertNil(presentation.terminalExplanation)
-            let rendered = expectation(description: "实际设备卡片已渲染")
-            image.snapshot(AnyView(view)).run { snapshot in
-                let attachment = XCTAttachment(image: snapshot)
-                attachment.name = name
-                attachment.lifetime = .keepAlways
-                self.add(attachment)
-                rendered.fulfill()
-            }
-            wait(for: [rendered], timeout: 5)
-            return
+            // 保留真实的连接中指示器，只冻结这个宿主的动画时钟，不靠延时猜测转圈帧。
+            host.view.layer.speed = 0
         }
         // iOS 27 在窄屏引导中使用不同的中文断行位置，辅助字号的行高也有变化。
         let baseline: String
@@ -345,17 +326,25 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         } else {
             baseline = name
         }
+        assertPageSnapshot(
+            host, size: CGSize(width: width, height: height), precision: 0.98, named: baseline,
+            file: file, testName: testName, line: line
+        )
+    }
+
+    private func assertPageSnapshot(
+        _ host: UIViewController,
+        size: CGSize,
+        precision: Float,
+        named name: String,
+        file: StaticString = #file,
+        testName: String = #function,
+        line: UInt = #line
+    ) {
         if let failure = verifySnapshot(
-            of: view,
-            as: .wait(
-                for: 0.5,
-                on: .image(
-                    drawHierarchyInKeyWindow: true,
-                    precision: 0.98,
-                    layout: .fixed(width: width, height: height)
-                )
-            ),
-            named: baseline,
+            of: host,
+            as: .image(drawHierarchyInKeyWindow: true, precision: precision, size: size),
+            named: name,
             snapshotDirectory: referenceSnapshotDirectory,
             file: file,
             testName: testName,
@@ -437,7 +426,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             endpoint: endpoint,
             tailscaleDNSName: dnsName,
             tailscaleDeviceName: deviceName,
-            lastSuccessfulAt: Date(timeIntervalSince1970: 1_785_105_600),
+            lastSuccessfulAt: snapshotDate,
             installationID: "installation-\(id)",
             hostPlatform: platform
         )
