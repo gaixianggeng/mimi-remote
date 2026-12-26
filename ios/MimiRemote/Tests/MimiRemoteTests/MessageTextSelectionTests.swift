@@ -93,6 +93,36 @@ final class MessageTextSelectionTests: XCTestCase {
         }
     }
 
+    func testComposerKeepsReadingPositionWithoutReopeningKeyboard() async throws {
+        try await withResizingComposer { input in
+            input.traitOverrides.userInterfaceIdiom = .pad
+            input.updateTraitsIfNeeded()
+            let draft = input.text ?? ""
+            let length = (draft as NSString).length
+            input.selectedRange = NSRange(location: length, length: 0)
+            XCTAssertTrue(input.resignFirstResponder())
+            input.frame.size = CGSize(width: 450, height: 220)
+            input.layoutIfNeeded()
+
+            for offset in [length / 2, length / 3] {
+                let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: offset))
+                let y = input.caretRect(for: marker).minY - 40
+                input.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                input.layoutIfNeeded()
+                XCTAssertTrue(input.bounds.contains(input.caretRect(for: marker)))
+                for width: CGFloat in [604, 844, 604, 450] {
+                    input.frame.size.width = width
+                    input.layoutIfNeeded()
+                    await Task.yield()
+                    input.layoutIfNeeded()
+                    XCTAssertTrue(input.bounds.intersects(input.caretRect(for: marker)))
+                    XCTAssertFalse(input.isFirstResponder)
+                    XCTAssertEqual(input.text, draft)
+                }
+            }
+        }
+    }
+
     func testComposerPreservesReadingThroughLateWindowScrollAndLetsUserMoveCaret() async throws {
         try await withResizingComposer { input in
             let length = (input.text as NSString).length

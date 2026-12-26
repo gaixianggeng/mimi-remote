@@ -644,7 +644,13 @@ final class CommandSubmitTextView: UITextView {
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
     private var lastReportedLayoutWidth: CGFloat = 0
-    private var viewportBeforeResize: (selection: NSRange, readingAnchor: ComposerReadingAnchor?)?
+    private struct Viewport {
+        let selection: NSRange
+        let readingAnchor: ComposerReadingAnchor?
+        let wasEditing: Bool
+    }
+
+    private var viewportBeforeResize: Viewport?
     private var lastReadingAnchor: ComposerReadingAnchor?
 
     override var frame: CGRect {
@@ -655,20 +661,22 @@ final class CommandSubmitTextView: UITextView {
         willSet { captureViewportBeforeResize(to: newValue.width) }
     }
 
+    private var canRestoreViewport: Bool {
+        !isRetiredFromComposer && !isTracking && !isDragging && !isDecelerating
+    }
+
     private var editableCaret: UITextPosition? {
-        guard isFirstResponder, !isRetiredFromComposer,
-              !isTracking, !isDragging, !isDecelerating,
-              let selection = selectedTextRange else {
-            return nil
-        }
-        return selection.end
+        guard isFirstResponder, canRestoreViewport else { return nil }
+        return selectedTextRange?.end
     }
 
     // 换树和原地变宽都可能使 UIKit 重置视口。翻阅草稿时记住顶部字符，不跳回选区。
     fileprivate var readingAnchor: ComposerReadingAnchor? {
         let visible = bounds.inset(by: adjustedContentInset)
-        guard let caret = selectedTextRange?.end, !visible.isEmpty,
-              !visible.intersects(caretRect(for: caret)) else { return nil }
+        guard !visible.isEmpty else { return nil }
+        if isFirstResponder {
+            guard let caret = selectedTextRange?.end, !visible.intersects(caretRect(for: caret)) else { return nil }
+        }
         // 连续缩放时复用同一字符。每帧改取折行后的行首会逐行倒退。
         // 用户另行滚动后，这个字符相对视口的位置已变，应重新取样。
         if let lastReadingAnchor,
@@ -708,8 +716,15 @@ final class CommandSubmitTextView: UITextView {
         guard abs(width - bounds.width) > 0.5, bounds.width > 0,
               abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
         viewportBeforeResize = nil
-        guard editableCaret != nil, !bounds.isEmpty else { return }
-        viewportBeforeResize = (selectedRange, readingAnchor)
+        guard canRestoreViewport, !bounds.isEmpty else { return }
+        // iPad 收起键盘后仍能在展开的输入区翻阅长稿。此时仅保存视口，不恢复焦点。
+        if !isFirstResponder {
+            guard traitCollection.userInterfaceIdiom == .pad, window != nil,
+                  contentSize.height > bounds.height else { return }
+        }
+        viewportBeforeResize = Viewport(
+            selection: selectedRange, readingAnchor: readingAnchor, wasEditing: isFirstResponder
+        )
     }
 
     func retireFromComposer() {
@@ -726,9 +741,10 @@ final class CommandSubmitTextView: UITextView {
         lastReportedLayoutWidth = bounds.width
         let viewport = viewportBeforeResize
         viewportBeforeResize = nil
-        if let viewport, viewport.selection == selectedRange, editableCaret != nil {
+        if let viewport, viewport.selection == selectedRange,
+           viewport.wasEditing == isFirstResponder, canRestoreViewport {
             restoreViewport(readingAnchor: viewport.readingAnchor)
-            if let anchor = viewport.readingAnchor {
+            if viewport.wasEditing, let anchor = viewport.readingAnchor {
                 // 系统在窗口过渡结束时可能才开始把文末光标滚回视野。
                 // 仅在本轮重排且选区、阅读位置和编辑状态仍一致时制止这次自动滚动。
                 DispatchQueue.main.async { [weak self] in
