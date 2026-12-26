@@ -18,13 +18,15 @@ struct CodexReceiptOrder {
     private var retiredConnection: UUID?
     var needsConfirmation = false
 
-    // The runtime can reconnect without changing the host or its list
-    // lineage. Uptime still orders the snapshots across this handover.
-    // A page missing its receipt has no stamp, so remember the retired UUID.
-    mutating func adopt(_ connection: UUID, replacing prior: UUID, observed: UInt64?) -> Bool {
-        guard connection != retiredConnection else { return false }
-        if let observed, observed < max(newest, snapshotFloor) { return false }
-        retiredConnection = prior
+    // 同主机重连不会让滚动期间暂存的页失效。旧连接的首个页可能没有回执，
+    // 也从未登记过 UUID，因此先按连接创建时间排序。这个时间在同一连接上保持不变。
+    mutating func adopt(_ row: AgentSession, replacing prior: AgentSession) -> Bool {
+        guard let connection = row.codexStateConnection, connection != retiredConnection else { return false }
+        if let created = row.codexStateConnectionCreatedAt, let current = prior.codexStateConnectionCreatedAt,
+           created < current { return false }
+        if let receipt = row.codexReceipt, receipt.connectionID == connection,
+           receipt.observed < max(newest, snapshotFloor) { return false }
+        retiredConnection = prior.codexStateConnection
         replaced.removeAll()
         needsConfirmation = false
         return true
@@ -82,6 +84,11 @@ struct CodexSessionSync {
 }
 
 extension AgentSession {
+    mutating func copyCodexConnection(from row: AgentSession) {
+        codexStateConnection = row.codexStateConnection
+        codexStateConnectionCreatedAt = row.codexStateConnectionCreatedAt
+    }
+
     var blocksHistoryRead: Bool {
         isRunning || isLocalDraft || activityState.isRunning || activityState.needsYou
     }
@@ -110,8 +117,8 @@ extension SessionStore {
     // still carry a newer receipt or lock hint independently of updatedAt.
     func preservingScannedContent(_ existing: AgentSession, refreshing incoming: AgentSession) -> AgentSession {
         var base = sessionPreservingSubagentOwnership(existing, withKnown: incoming)
-        guard let connection = incoming.codexStateConnection else { return base }
-        base.codexStateConnection = connection
+        guard incoming.codexStateConnection != nil else { return base }
+        base.copyCodexConnection(from: incoming)
         base.codexReceipt = incoming.codexReceipt
         base.writerHeldElsewhere = incoming.writerHeldElsewhere ?? existing.writerHeldElsewhere
         return base
@@ -122,17 +129,13 @@ extension SessionStore {
         prepareCodexSyncScope()
         let id = session.id
         let previous = sessionsByID[id]
-        if session.codexStateConnection == nil, previous?.runtimeProvider == session.runtimeProvider {
-            session.codexStateConnection = previous?.codexStateConnection
+        if session.codexStateConnection == nil, let previous, previous.runtimeProvider == session.runtimeProvider {
+            session.copyCodexConnection(from: previous)
         }
         guard let connection = session.codexStateConnection else { return }
         if let previous, let prior = previous.codexStateConnection, prior != connection {
-            let incoming = session.codexReceipt
-            let stamp = incoming?.connectionID == connection ? incoming?.observed : nil
-            guard codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].adopt(
-                connection, replacing: prior, observed: stamp
-            ) else {
-                session.codexStateConnection = prior
+            guard codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].adopt(session, replacing: previous) else {
+                session.copyCodexConnection(from: previous)
                 session.codexReceipt = previous.codexReceipt
                 session.writerHeldElsewhere = previous.writerHeldElsewhere
                 session.desktopTurn = previous.desktopTurn

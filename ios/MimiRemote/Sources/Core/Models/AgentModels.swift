@@ -119,6 +119,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
     var writerHeldElsewhere: Bool? = nil
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
     var codexStateConnection: UUID?
+    var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?
     var desktopTurn: CodexDesktopTurn?
     /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。

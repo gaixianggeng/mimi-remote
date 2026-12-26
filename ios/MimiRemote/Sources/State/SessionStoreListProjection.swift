@@ -320,7 +320,7 @@ extension SessionStore {
             context: item.context
         )
         projected.codexReceipt = item.codexReceipt
-        projected.codexStateConnection = item.codexStateConnection
+        projected.copyCodexConnection(from: item)
         projected.desktopTurn = item.desktopTurn
         return projected
     }
