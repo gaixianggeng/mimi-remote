@@ -1027,6 +1027,69 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         }
     }
 
+    func testUpgradeRejectionAfterInitializeWriteSurvivesLateSessionList() async throws {
+        for (status, onReceive) in [(426, false), (426, true), (503, false)] {
+            let suite = "TransportStability.Upgrade.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let project = makeProject(id: "upgrade")
+            let session = Self.makeStubAppServerConfigSession(config: makeDirectAppServerConfig(project: project))
+            defer { session.invalidateAndCancel() }
+            // config 成功后，URLSession 的 HTTP Upgrade 失败可在首个 send 或 receive 才暴露。
+            let url = try XCTUnwrap(URL(string: "https://gateway.test/api/app-server/ws"))
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: nil, headerFields: nil
+            ))
+            let upgradeError = URLSessionCodexAppServerTransport.mappedTaskError(
+                URLError(.badServerResponse), response: response
+            )
+            let app = AppStore(
+                defaults: defaults,
+                tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false,
+                agentAPISession: session,
+                gatewayProbeTransportFactory: {
+                    AutoInitProbeTransport { transport in
+                        if onReceive { transport.failReceive(upgradeError) } else { throw upgradeError }
+                    }
+                }
+            )
+            app.endpoint = "https://gateway.test"
+            app.token = UUID().uuidString
+            let client = MockSessionStoreClient(projects: [project], sessions: [])
+            let started = AsyncGate()
+            let release = AsyncGate()
+            client.workspacePageHandler = { _, _ in
+                await started.releaseAll()
+                await release.wait()
+                return SessionsPage(sessions: [])
+            }
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let workspace = store.ensureWorkspace(for: project)
+            let fetch = Task { await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative) }
+            try await waitUntil { await started.isReleased() }
+            let connected = await app.preflightConnection(force: true)
+            let rejection = app.connectionStatus
+            await release.releaseAll()
+            let result = await fetch.value
+            XCTAssertFalse(connected)
+            XCTAssertNotNil(result.page)
+            guard case .failed(let reason) = rejection else { return XCTFail("握手应失败") }
+            XCTAssertTrue(reason.contains(upgradeError.localizedDescription))
+            if status == 426 {
+                XCTAssertEqual(app.connectionStatus, rejection, "握手协议拒绝不能被旧列表校正")
+                XCTAssertEqual(app.lastError, reason)
+            } else {
+                XCTAssertTrue(app.connectionStatus.isConnected, "临时握手失败允许校正")
+                XCTAssertNil(app.lastError)
+            }
+        }
+    }
+
     func testTailcatPreflightProtectsOnlyCurrentRejectedCredentialUntilReverified() async throws {
         let app = makeIsolatedPreflightStore(
             routeProbeTimeout: 2,
@@ -1268,6 +1331,11 @@ private final class PingSpyCodexAppServerTransport: CodexAppServerTransport {
 
 private final class AutoInitProbeTransport: CodexAppServerTransport {
     private let inner = FakeCodexAppServerTransport()
+    private let rejectInitialize: ((FakeCodexAppServerTransport) throws -> Void)?
+
+    init(rejectInitialize: ((FakeCodexAppServerTransport) throws -> Void)? = nil) {
+        self.rejectInitialize = rejectInitialize
+    }
 
     func connect(url: URL, token: String) async throws {
         try await inner.connect(url: url, token: token)
@@ -1276,6 +1344,10 @@ private final class AutoInitProbeTransport: CodexAppServerTransport {
     func send(_ text: String) async throws {
         try await inner.send(text)
         if let request = try? decodeAppServerRequest(text), request.method == "initialize" {
+            if let rejectInitialize {
+                try rejectInitialize(inner)
+                return
+            }
             let response = CodexAppServerResponse(id: request.id, result: .object([:]), error: nil)
             if let data = try? JSONEncoder().encode(response) {
                 inner.enqueue(String(decoding: data, as: UTF8.self))

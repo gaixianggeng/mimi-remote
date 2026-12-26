@@ -1728,6 +1728,13 @@ actor CodexAppServerConnection {
         if isCredentialInvalidatingError(error) {
             return error
         }
+        // URLSession 可能在 initialize 已开始发送后才报告 HTTP Upgrade 被拒。
+        // 426 明确表示握手未建立，保留类型供预检拦住迟到的业务响应。
+        if pending.method == "initialize",
+           case CodexAppServerConnectionError.transport(let underlying) = error,
+           case AgentAPIError.server(status: 426, message: _) = underlying {
+            return error
+        }
         if pending.preservesCancellation, Self.isExplicitCancellation(error) {
             return error
         }
