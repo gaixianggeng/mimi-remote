@@ -270,7 +270,7 @@ struct ComposerTextView: UIViewRepresentable {
         submitBridge.attach(textView)
         textView.onCommandSubmit = onSubmit
         textView.onContentLayoutChanged = { textView in
-            context.coordinator.reportContentHeight(for: textView)
+            context.coordinator.reportContentHeight(for: textView, widthChanged: true)
         }
         textView.onVoiceShortcutPressChanged = onVoiceShortcutPressChanged
         textView.isSkillAutocompleteActive = skillAutocompleteActive
@@ -324,7 +324,7 @@ struct ComposerTextView: UIViewRepresentable {
             uiView.onCommandSubmit = onSubmit
             uiView.onPasteImages = onPasteImages
             uiView.onContentLayoutChanged = { textView in
-                coordinator.reportContentHeight(for: textView)
+                coordinator.reportContentHeight(for: textView, widthChanged: true)
             }
             uiView.onVoiceShortcutPressChanged = onVoiceShortcutPressChanged
             uiView.isSkillAutocompleteActive = skillAutocompleteActive
@@ -535,13 +535,13 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
-        func reportContentHeight(for textView: UITextView) {
+        func reportContentHeight(for textView: UITextView, widthChanged: Bool = false) {
             guard !isRetiredFromComposer,
                   (textView as? CommandSubmitTextView)?.isRetiredFromComposer != true
             else {
                 return
             }
-            let height = visibleContentHeight(for: textView)
+            let height = visibleContentHeight(for: textView, widthChanged: widthChanged)
             guard abs(lastReportedContentHeight - height) > 0.5 else {
                 // 快速拖动分屏可能在同一轮布局里恢复原高度，取消排队中的过期测量。
                 pendingContentHeight = nil
@@ -618,9 +618,11 @@ struct ComposerTextView: UIViewRepresentable {
             pendingSkillQuery = nil
         }
 
-        private func visibleContentHeight(for textView: UITextView) -> CGFloat {
+        private func visibleContentHeight(for textView: UITextView, widthChanged: Bool) -> CGFloat {
+            // 转屏布局时 contentSize 可能仍是上一方向的高度，即使宽度已经更新。
+            // 只在宽度变化时按当前宽度重测，逐字输入仍直接读取 TextKit 的测量值。
             let contentHeight = ceil(textView.contentSize.height)
-            if contentHeight > 0 {
+            if !widthChanged, contentHeight > 0 {
                 return clampedVisibleHeight(contentHeight)
             }
             let width = max(textView.bounds.width, 1)

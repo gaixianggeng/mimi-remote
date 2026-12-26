@@ -51,6 +51,58 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(input.text, "读取")
     }
 
+    func testComposerRecomputesHeightAtNewWidthWithoutTyping() throws {
+        let draft = String(repeating: "0123456789", count: 62)
+        let bridge = ComposerTextSubmitBridge()
+        var heights: [CGFloat] = []
+        func root(_ width: CGFloat) -> some View {
+            ComposerTextView(
+                text: .constant(draft),
+                submitBridge: bridge,
+                font: .monospacedDigitSystemFont(ofSize: 17, weight: .regular),
+                textColor: .label,
+                tintColor: .systemBlue,
+                externalTextRevision: 0,
+                focusRequestID: .constant(nil),
+                minHeight: 44,
+                maxHeight: 248,
+                onSubmit: { false },
+                onContentHeightChange: { heights.append($0) },
+                onCompositionStateChange: { _ in },
+                onVoiceShortcutPressChanged: { _ in },
+                skillAutocompleteActive: false,
+                onSkillQueryChange: { _ in },
+                onSkillAutocompleteMove: { _ in },
+                onSkillAutocompleteCommit: {},
+                onSkillAutocompleteDismiss: {}
+            )
+            .frame(width: width, height: 128)
+        }
+        let hosted = makeHostedView(root(604))
+        defer { hosted.teardown() }
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let selection = NSRange(location: 530, length: 3)
+        input.selectedRange = selection
+        for width: CGFloat in [604, 844, 604, 844] {
+            let prior = input.contentSize
+            hosted.host.rootView = root(width)
+            hosted.pump()
+            // 真正的旋转动画中 TextKit 可能先更新 bounds，contentSize 仍保留上一方向的高度。
+            // 有时宽度已同步，有时整个 contentSize 都滞后一轮。
+            input.contentSize = CGSize(width: width == 844 ? width : prior.width, height: prior.height)
+            input.onContentLayoutChanged?(input)
+            hosted.pump()
+            XCTAssertTrue(editor(in: hosted.host.view) === input)
+            XCTAssertEqual(input.bounds.width, width, accuracy: 0.5)
+            let fitting = input.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            let expected = min(248, ceil(fitting.height))
+            XCTAssertEqual(try XCTUnwrap(heights.last), expected, accuracy: 0.5, "未输入新字符时就应使用当前宽度")
+            XCTAssertEqual(input.selectedRange, selection)
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(heights.first), try XCTUnwrap(heights.last))
+    }
+
     func testRetiringComposerCannotReleaseReplacementKeyboard() {
         let keyboard = PadComposerKeyboard()
         let old = UUID()
