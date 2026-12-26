@@ -474,6 +474,10 @@ struct SettingsView: View {
     }
 
     private func refreshSettingsOnAppear() async {
+#if DEBUG
+        // 截图档案只有本地样例。不要向演示地址发起账号请求，或让离线错误遮住额度栏。
+        guard !appStore.debugLaunchConfiguration.seedsStoreScreenshotUI else { return }
+#endif
         // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
         guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
             return

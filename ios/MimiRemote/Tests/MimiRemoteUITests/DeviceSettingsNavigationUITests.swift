@@ -109,7 +109,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(title.label, language == "en" ? "Remaining Quota" : "剩余额度")
         XCTAssertEqual(computer.label, "Demo Mac Studio")
         XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 12))
-        // 样例切换侧栏时可能显示离线提示，等它消失后再检查整行和留图。
+        // 等侧栏切换时的临时提示消失再检查整行和留图。
         XCTAssertTrue(element("inAppToast").waitForNonExistence(timeout: 10))
         XCTAssertTrue(refresh.isHittable)
         XCTAssertEqual(refresh.label, language == "en" ? "Refresh Token usage" : "刷新 Token 用量")
