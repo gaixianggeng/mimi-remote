@@ -169,8 +169,8 @@ def ios_pair(allow_shard):
 
 
 def paired_ios_jobs(jobs, pair, scratch):
-    # 共享增量缓存只能串行写。下一个 scheme 构建前克隆整个 Products，
-    # 让 xctestrun 里相对 __TESTROOT__ 的引用始终指向这一轮自己的文件。
+    # development-cache 例外：两路测试各写本轮临时 DerivedData，避免并发写入 Studio 的共享增量缓存。
+    # 每个 scheme 构建后立即克隆整个 Products，保留 xctestrun 相对 __TESTROOT__ 的引用。
     build = []
     tests = []
     for (name, timeout, command), scheme, device in zip(
