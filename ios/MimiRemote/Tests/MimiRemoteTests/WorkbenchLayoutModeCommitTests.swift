@@ -175,6 +175,103 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertNil(handoff.consume(scope: scope), "同一次换树只恢复一次")
     }
 
+    func testHandoffPreservesFocusedCaretAndSelectionThroughEditorReplacement() throws {
+        let suite = "ComposerHandoff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "rotation", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let handoff = ComposerLayoutHandoff()
+        func root(_ id: Int) -> some View {
+            ComposerView(availableWidth: 398)
+                .id(id)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, handoff)
+                .defaultAppStorage(defaults)
+        }
+        let hosted = makeHostedView(root(0))
+        defer { hosted.teardown() }
+        var active = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(active.becomeFirstResponder())
+        let draft = "编辑🧩\n继续验证草稿"
+        active.text = draft
+        active.delegate?.textViewDidChange?(active)
+        hosted.pump()
+        for (index, range) in [NSRange(location: 6, length: 0), (draft as NSString).range(of: "🧩")].enumerated() {
+            active.selectedRange = range
+            handoff.capture()
+            hosted.host.rootView = root(index + 1)
+            hosted.pump()
+            let replacement = try XCTUnwrap(editor(in: hosted.host.view))
+            XCTAssertFalse(active === replacement)
+            XCTAssertTrue(replacement.isFirstResponder)
+            XCTAssertEqual(replacement.text, draft)
+            XCTAssertEqual(replacement.selectedRange, range)
+            active = replacement
+        }
+        handoff.capture()
+        store.reserveSelectionIntent()
+        hosted.host.rootView = root(3)
+        hosted.pump()
+        let changed = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertEqual(changed.text, draft)
+        XCTAssertEqual(changed.selectedRange.length, 0, "同名草稿的导航意图已经改变，不沿用旧选区")
+    }
+
+    func testLayoutSelectionSkipsUnfocusedMarkedOrReplacedText() throws {
+        let hosted = makeHostedView(Color.clear)
+        defer { hosted.teardown() }
+        let editor = CommandSubmitTextView(frame: hosted.host.view.bounds, textContainer: nil)
+        hosted.host.view.addSubview(editor)
+        let bridge = ComposerTextSubmitBridge()
+        bridge.attach(editor)
+        let store = makeShortcutStore()
+        let lease = store.currentSelectionLease()
+        XCTAssertNil(bridge.layoutSelection(for: lease))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.text = "éx"
+        editor.selectedRange = NSRange(location: 1, length: 0)
+        let selection = try XCTUnwrap(bridge.layoutSelection(for: lease))
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        let undo = editor.undoManager
+        let couldUndo = undo?.canUndo
+        let pending = ComposerTextSubmitBridge.PendingLayoutSelection(
+            requestID: UUID(), revision: 1, selection: selection, store: store
+        )
+        pending.restore(in: editor, revision: 2)
+        XCTAssertEqual(editor.selectedRange.location, 0)
+        pending.restore(in: editor, revision: 1)
+        XCTAssertEqual(editor.selectedRange, selection.range)
+        XCTAssertTrue(editor.undoManager === undo)
+        XCTAssertEqual(editor.undoManager?.canUndo, couldUndo)
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        store.reserveSelectionIntent()
+        pending.restore(in: editor, revision: 1)
+        XCTAssertEqual(editor.selectedRange.location, 0)
+        for changed in ["yx", "e\u{301}x"] {
+            editor.text = changed
+            editor.selectedRange = NSRange(location: 0, length: 0)
+            selection.restore(in: editor)
+            XCTAssertEqual(editor.selectedRange.location, 0)
+            XCTAssertTrue(editor.text.utf16.elementsEqual(changed.utf16))
+        }
+        editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNil(bridge.layoutSelection(for: lease))
+        selection.restore(in: editor)
+        XCTAssertNotNil(editor.markedTextRange)
+        editor.unmarkText()
+        editor.resignFirstResponder()
+        editor.text = selection.text
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        selection.restore(in: editor)
+        XCTAssertEqual(editor.selectedRange.location, 0)
+    }
+
     func testHandoffIgnoresOtherScopeAndClearsRecord() {
         let handoff = ComposerLayoutHandoff()
         handoff.register(UUID()) {
@@ -651,6 +748,14 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         )
         store.recentWorkspaces = [AgentWorkspace(project: AgentProject(id: "project-a", name: "Demo", path: "/tmp/demo"))]
         return store
+    }
+
+    private func editor(in view: UIView) -> CommandSubmitTextView? {
+        if let input = view as? CommandSubmitTextView { return input }
+        for child in view.subviews {
+            if let input = editor(in: child) { return input }
+        }
+        return nil
     }
 
     private func makeHostedView<Content: View>(

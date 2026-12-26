@@ -14,6 +14,7 @@ final class ComposerLayoutHandoff {
         let scope: ComposerDraftScopeKey
         let isEditing: Bool
         let panel: Panel?
+        var selection: ComposerLayoutSelection? = nil
     }
 
     /// 新输入框通常在换树的下一帧出现。过期的记录不再恢复，
@@ -101,7 +102,8 @@ extension ComposerView {
         return ComposerLayoutHandoff.Snapshot(
             scope: activeComposerDraftScope,
             isEditing: composerTextSubmitBridge.isEditing,
-            panel: panel
+            panel: panel,
+            selection: composerTextSubmitBridge.layoutSelection(for: sessionStore.currentSelectionLease())
         )
     }
 
@@ -113,6 +115,12 @@ extension ComposerView {
         if snapshot.isEditing {
             // 复用“点开输入框”的一次性焦点请求，由新的 UITextView 自己接手第一响应者。
             expandComposer()
+            if let selection = snapshot.selection, let requestID = composerTextFocusRequestID {
+                composerTextSubmitBridge.pendingLayoutSelection = .init(
+                    requestID: requestID, revision: composerTextExternalRevision,
+                    selection: selection, store: sessionStore
+                )
+            }
         }
         guard let panel = snapshot.panel else { return }
         // 旧树里的同一面板正随换树做退场转场。此时呈现会被 UIKit 拒绝，SwiftUI 随即把状态复位，

@@ -29,8 +29,37 @@ struct ComposerTextSubmitSnapshot {
     let isComposing: Bool
 }
 
+struct ComposerLayoutSelection: Equatable {
+    let lease: SessionSelectionLease
+    let text: String
+    let range: NSRange
+
+    func restore(in editor: CommandSubmitTextView) {
+        // 只接手相同正文上的 UTF-16 位置，不能用规范等价的 String 比较替代。
+        guard editor.isFirstResponder, !editor.isRetiredFromComposer, !editor.hasMarkedText,
+              let current = editor.text, current.utf16.elementsEqual(text.utf16),
+              range == TextSelectionPolicy.clampedRange(range, in: current) else { return }
+        editor.selectedRange = range
+    }
+}
+
 final class ComposerTextSubmitBridge {
+    struct PendingLayoutSelection {
+        let requestID: UUID
+        let revision: Int
+        let selection: ComposerLayoutSelection
+        weak var store: SessionStore?
+
+        @MainActor
+        func restore(in editor: CommandSubmitTextView, revision: Int?) {
+            // 等待焦点请求期间可能已切换电脑或重新选择会话，恢复选区前再核对一次。
+            guard self.revision == revision, store?.isSelectionLeaseCurrent(selection.lease) == true else { return }
+            selection.restore(in: editor)
+        }
+    }
+
     private weak var textView: CommandSubmitTextView?
+    var pendingLayoutSelection: PendingLayoutSelection?
 
     private var activeTextView: CommandSubmitTextView? {
         guard let textView, !textView.isRetiredFromComposer else {
@@ -46,6 +75,11 @@ final class ComposerTextSubmitBridge {
     /// 外壳换树前读取：旧编辑器此时仍在窗口里，焦点是真实状态（#755）。
     var isEditing: Bool {
         activeTextView?.isFirstResponder == true
+    }
+
+    func layoutSelection(for lease: SessionSelectionLease) -> ComposerLayoutSelection? {
+        guard let editor = activeTextView, editor.isFirstResponder, !editor.hasMarkedText else { return nil }
+        return ComposerLayoutSelection(lease: lease, text: editor.text ?? "", range: editor.selectedRange)
     }
 
     /// 恢复面板时用来找当前窗口的呈现链。
@@ -307,8 +341,16 @@ struct ComposerTextView: UIViewRepresentable {
         }
         coordinator.lastHandledFocusRequestID = requestID
         let requestBinding = _focusRequestID
-        DispatchQueue.main.async { [weak textView] in
+        let selection = submitBridge.pendingLayoutSelection
+        submitBridge.pendingLayoutSelection = nil
+        DispatchQueue.main.async { [weak textView, weak coordinator] in
+            let wasFocused = textView?.isFirstResponder == true
             textView?.becomeFirstResponder()
+            // 此时新树已经同步完草稿。旧回调不能抢走更新的请求、外部改稿或用户自己点选的位置。
+            if let selection, selection.requestID == requestID, requestBinding.wrappedValue == requestID,
+               !wasFocused, let textView {
+                selection.restore(in: textView, revision: coordinator?.lastAppliedExternalRevision)
+            }
             // token 属于父 View，是跨 UIView 重建的一次性事实；消费后立即清空。
             // 即使当前 UITextView 已在转场中销毁，也不能把旧请求留给下一个实例。
             requestBinding.wrappedValue = ComposerFocusRequestPolicy.pendingRequest(
