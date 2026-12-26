@@ -1251,6 +1251,7 @@ struct ComposerView: View {
                 textColor: UIColor(tokens.conversationPrimaryText),
                 tintColor: UIColor(tokens.accent),
                 externalTextRevision: composerTextExternalRevision,
+                contentRevision: composerState.contentRevision,
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
                 maxHeight: composerMaxHeight,
@@ -1322,6 +1323,7 @@ struct ComposerView: View {
                     return
                 }
                 composerState.draft = newValue
+                composerTextSubmitBridge.latestInputRevision = composerState.contentRevision
                 clearVoiceTransientStatus()
             }
         )

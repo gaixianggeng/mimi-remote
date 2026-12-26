@@ -62,6 +62,7 @@ final class ComposerTextSubmitBridge {
     }
 
     private weak var textView: CommandSubmitTextView?
+    var latestInputRevision: UInt64 = 0
     var pendingLayoutSelection: PendingLayoutSelection?
 
     private var activeTextView: CommandSubmitTextView? {
@@ -197,6 +198,7 @@ struct ComposerTextView: UIViewRepresentable {
     let textColor: UIColor
     let tintColor: UIColor
     let externalTextRevision: Int
+    var contentRevision: UInt64 = 0
     @Binding var focusRequestID: UUID?
     let minHeight: CGFloat
     let maxHeight: CGFloat
@@ -261,7 +263,13 @@ struct ComposerTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: CommandSubmitTextView, context: Context) {
-        let coordinator = context.coordinator
+        synchronize(uiView, coordinator: context.coordinator)
+    }
+
+    func synchronize(_ uiView: CommandSubmitTextView, coordinator: Coordinator) {
+        // 换树后第一轮快速输入时，SwiftUI 可能晚一帧送达旧草稿。回写它既会倒退正文，
+        // 也会在同步保护期间吞掉紧跟着的键入。新修订仍可正常清空、恢复或追加文本。
+        guard contentRevision >= submitBridge.latestInputRevision else { return }
         // updateUIView 本身运行在 SwiftUI 的视图更新事务中。整段同步都标记为系统驱动，
         // 即使某个 UIKit setter 同步触发 delegate，也不能在同一事务里反向修改 Binding。
         coordinator.performSwiftUISynchronization {
