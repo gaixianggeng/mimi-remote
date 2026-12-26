@@ -23,7 +23,11 @@ struct AgyReplayReads {
         }
     }
 
-    mutating func begin() {
+    /// 一个请求可能在初始化失效后重发一次。只为实际使用匿名连接的请求留一个名额，
+    /// 避免恢复后的常驻连接定时轮询永远续租备用连接。
+    mutating func begin(borrowed: inout Bool) {
+        guard !borrowed else { return }
+        borrowed = true
         users += 1
         idleRelease?.cancel()
         idleRelease = nil
@@ -36,21 +40,28 @@ extension CodexAppServerSessionRuntime {
         connection === candidate || agyReads.connection === candidate
     }
 
-    func connectionForRequest(_ request: CodexAppServerRequestSpec) async throws -> CodexAppServerConnection {
+    func connectionForRequest(
+        _ request: CodexAppServerRequestSpec,
+        borrowedReader: inout Bool
+    ) async throws -> CodexAppServerConnection {
         guard runtimeProvider == "agy", AgyReplayReads.allows(request.method) else {
             return try await ensureConnection()
         }
         try checkConnectionLifetime()
         if let pinned = AgyReplayReads.reauthorizing, request.method == "thread/list" {
             guard currentReadConnection(pinned) else { throw CodexAppServerConnectionError.disconnected }
+            if agyReads.connection === pinned { agyReads.begin(borrowed: &borrowedReader) }
             return pinned
         }
         // 续页仍走签发 cursor 的连接，防止主连接握手稍晚完成后切错通道。
         if let cursor = request.params?.objectValue?["cursor"]?.stringValue,
            request.method == "thread/list", request.params?.objectValue?["cwd"] == nil,
            let issuer = globalListCursorIssuers[cursor] {
-            guard let issuing = issuer.connection, currentReadConnection(issuing),
-                  await issuing.isReadyForRequests() else { throw ControlledGlobalListCursorExpiredError() }
+            guard let issuing = issuer.connection, currentReadConnection(issuing) else {
+                throw ControlledGlobalListCursorExpiredError()
+            }
+            if agyReads.connection === issuing { agyReads.begin(borrowed: &borrowedReader) }
+            guard await issuing.isReadyForRequests() else { throw ControlledGlobalListCursorExpiredError() }
             return issuing
         }
         if agyReads.reader == nil || connection != nil {
@@ -60,6 +71,7 @@ extension CodexAppServerSessionRuntime {
                 try checkConnectionLifetime()
             }
         }
+        agyReads.begin(borrowed: &borrowedReader)
         let config = try await connectionConfig()
         try checkConnectionLifetime()
         let reader: CodexAppServerSessionRuntime

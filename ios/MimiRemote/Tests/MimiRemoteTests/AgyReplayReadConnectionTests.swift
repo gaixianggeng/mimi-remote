@@ -135,7 +135,15 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         XCTAssertEqual(continuation.params?.objectValue?["cursor"]?.stringValue, "page2")
         transportResponse(reader, id: continuation.id, result: appServerThreadListResult([], nextCursor: nil))
         _ = try await next.value
-        await runtime.closeAgyReader()
+        let scheduledID = await runtime.agyReads.releaseID
+        let lease = try XCTUnwrap(scheduledID)
+        let refresh = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }
+        let refreshed = try await waitForFakeAppServerRequest(resident, method: "thread/list")
+        transportResponse(resident, id: refreshed.id, result: appServerThreadListResult([], nextCursor: nil))
+        _ = try await refresh.value
+        let afterRefresh = await runtime.agyReads.releaseID
+        XCTAssertEqual(afterRefresh, lease, "常驻连接上的刷新不应延长匿名连接占用")
+        await runtime.closeAgyReader(ifIdle: lease)
         do {
             _ = try await runtime.controlledGlobalSessionsPage(cursor: "page2", limit: 20)
             XCTFail("Retired reader cursor must not be replayed on the resident connection")

@@ -3803,10 +3803,9 @@ actor CodexAppServerSessionRuntime {
         // 每次真正发出前交出所用连接；绑定连接的请求（全局列表 cursor，#792）在这里拒绝换连接重放。
         beforeSend: (CodexAppServerConnection) throws -> Void = { _ in }
     ) async throws -> CodexAppServerJSONValue? {
-        let isAgyRead = runtimeProvider == "agy" && AgyReplayReads.allows(request.method)
-        if isAgyRead { agyReads.begin() }
-        defer { if isAgyRead { finishAgyRead() } }
-        let firstConnection = try await connectionForRequest(request)
+        var borrowedReader = false
+        defer { if borrowedReader { finishAgyRead() } }
+        let firstConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
         try beforeSend(firstConnection)
         do {
             if request.method == "thread/list" {
@@ -3846,7 +3845,7 @@ actor CodexAppServerSessionRuntime {
                 }
             }
             if await recoverConnectionAfterStaleInitialization(firstConnection, error: error) {
-                let secondConnection = try await connectionForRequest(request)
+                let secondConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
                 try beforeSend(secondConnection)
                 do {
                     let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
