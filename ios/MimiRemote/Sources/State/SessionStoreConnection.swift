@@ -341,6 +341,9 @@ extension SessionStore {
         webSocketStatusLease = eventLease
         // 先同步发布建连阶段，再启动异步订阅；避免本轮身份已切换而状态还属于旧连接。
         setWebSocketStatus(.connecting)
+        if session.isRunning {
+            markResumingTurnWaitStarted(for: session.id)
+        }
         conversationStore.resetLiveTranscript(sessionID: session.id)
         syncRuntimeActivity(with: session)
         runtimeEventFlushTasks[eventLease]?.cancel()
@@ -430,6 +433,7 @@ extension SessionStore {
                 suspendWebSocketForNetworkLoss(sessionID: sessionID)
                 return
             }
+            clearResumingTurnWait(for: sessionID)
             cancelWebSocketReconnect(resetAttempts: false)
             webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
             setActiveWriterConflict(false, sessionID: sessionID)
@@ -658,6 +662,8 @@ extension SessionStore {
         appStore.markCredentialsInvalid()
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         cancelWebSocketReconnect(resetAttempts: true)
@@ -1208,49 +1214,10 @@ extension SessionStore {
                 hostScope: lease.hostScope
             )
             if let completedTurnID = metadata.turnID {
-                let hasPersistedAcceptedTurnBarrier = queuedRunningTurnsBySessionID[id]?.contains(where: {
-                    $0.dispatchState == .waiting
-                        && $0.waitsForAcceptedTurnStart == true
-                        && $0.blockedCompletionID == completedTurnID
-                }) == true
-                let isRepeatedCompletionWhileAwaitingStart = hasPersistedAcceptedTurnBarrier
-                    || (queuedTurnAwaitingStartSessionIDs.contains(id)
-                        && queuedTurnBlockedCompletionIDBySessionID[id] == completedTurnID)
-                if !isRepeatedCompletionWhileAwaitingStart {
-                    let completedBeforeObservedStart = queuedTurnAwaitingStartSessionIDs.remove(id) != nil
-                    queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: id)
-                    // 只解除明确绑定到本次完成 turn 的等待项。dispatching / needsConfirmation
-                    // 绝不能被完成事件自动重放，否则断线窗口会制造重复消息。
-                    _ = mutateAndPersistQueuedTurns {
-                        guard var queue = queuedRunningTurnsBySessionID[id] else { return }
-                        if completedBeforeObservedStart {
-                            for index in queue.indices where queue[index].dispatchState == .waiting {
-                                queue[index].expectedTurnID = completedTurnID
-                            }
-                        }
-                        for index in queue.indices
-                        where queue[index].dispatchState == .waiting
-                            && queue[index].waitsForAcceptedTurnStart == true {
-                            queue[index].waitsForAcceptedTurnStart = nil
-                            queue[index].blockedCompletionID = nil
-                            queue[index].expectedTurnID = completedTurnID
-                        }
-                        for index in queue.indices
-                        where queue[index].dispatchState == .waiting
-                            && queue[index].expectedTurnID == completedTurnID {
-                            queue[index].expectedTurnID = nil
-                        }
-                        queuedRunningTurnsBySessionID[id] = queue
-                    }
-                    queuedTurnStartedIDBySessionID.removeValue(forKey: id)
-                    if queuedRunningTurnsBySessionID[id]?.first?.dispatchState == .waiting,
-                       queuedRunningTurnsBySessionID[id]?.first?.waitsForAcceptedTurnStart != true,
-                       queuedRunningTurnsBySessionID[id]?.first?.expectedTurnID == nil {
-                        queuedTurnBlockedCompletionIDBySessionID[id] = completedTurnID
-                    }
-                    dispatchNextQueuedRunningTurnIfIdle(sessionID: id)
-                    stopQueuedSessionMonitoringIfIdle(sessionID: id)
-                }
+                reconcileQueuedTurnsAfterTurnCompletion(
+                    sessionID: id,
+                    completedTurnID: completedTurnID
+                )
             }
             scheduleDeferredFullHistoryReloadAfterTurnCompletion(sessionID: id)
         }
@@ -1409,6 +1376,7 @@ extension SessionStore {
             }
             if !Self.isRunningStatus(status) {
                 clearRuntimeActivity(sessionID: id)
+                clearResumingTurnWait(for: id)
             }
             contextStore.updateStatus(sessionID: id, status: status)
         }
@@ -1812,6 +1780,7 @@ extension SessionStore {
     }
 
     func clearRuntimeActivity(sessionID: SessionID) {
+        clearResumingTurnWait(for: sessionID)
         guard runtimeActivityBySessionID[sessionID] != nil else {
             return
         }
@@ -2883,6 +2852,8 @@ extension SessionStore {
         networkRecoveryTask = nil
         networkSuspendedSessionID = nil
         appLifecycleSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         sessionSearchTask?.cancel()
         sessionSearchTask = nil
         sessionSearchGeneration &+= 1

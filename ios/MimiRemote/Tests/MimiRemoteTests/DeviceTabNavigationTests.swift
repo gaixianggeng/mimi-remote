@@ -272,10 +272,50 @@ final class DeviceTabNavigationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testCompactHostSwitchUsesOnlyTheSpaceItsActionNeeds() throws {
+        let suite = "HostSwitchLayout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        // 固定菜单替身的大小，同时验证选中了菜单且没有为它预留整块直切宽度。
+        let menu = CGSize(width: 64, height: 60)
+        func measure(
+            _ names: [String], width: CGFloat = 300, type: DynamicTypeSize = .large, switching: String? = nil
+        ) -> CGSize {
+            let profiles = names.enumerated().map { index, name in
+                ConnectionProfile(
+                    id: String(index), displayName: name, endpoint: "https://host\(index).example.invalid",
+                    lastSuccessfulAt: nil
+                )
+            }
+            let control = CompactHostSwitchControl(
+                model: ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "0"),
+                switchingID: switching, switchToProfile: { _ in }, cancel: {}
+            ) {
+                Color.clear.frame(width: menu.width, height: menu.height)
+            }
+            .environment(\.dynamicTypeSize, type)
+            .environmentObject(theme)
+            return UIHostingController(rootView: control).sizeThatFits(in: CGSize(width: width, height: 200))
+        }
+
+        XCTAssertEqual(measure(["A"]), .zero)
+        let direct = measure(["A", "B"])
+        XCTAssertEqual(direct.height, 44)
+        XCTAssertLessThan(direct.width, 152)
+        XCTAssertEqual(measure(["A", "B"], width: 68), menu)
+        XCTAssertEqual(measure(["A", String(repeating: "电脑", count: 30)]), menu)
+        XCTAssertEqual(measure(["A", "a"]), menu)
+        XCTAssertEqual(measure(["A", "B"], type: .accessibility2), menu)
+        XCTAssertEqual(measure(["A", "B", "C"]), menu)
+        XCTAssertEqual(measure(["A", "B", "C"], switching: "1"), menu)
+        XCTAssertEqual(measure(["A", "B"], switching: "1").height, 44)
+    }
+
     func testCompactMeHeroStatusSummaryEliminatesDuplicateConnectingTextAndFormatsOnlineLatency() {
         let onlineWithProbe = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .connected("ok"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: false,
             terminationTitle: nil,
             requiresRePairing: false,
@@ -288,7 +328,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let onlineWithRouteOnly = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .connected("ok"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: false,
             terminationTitle: nil,
             requiresRePairing: false,
@@ -300,7 +339,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let onlineBare = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .connected("ok"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: false,
             terminationTitle: nil,
             requiresRePairing: false,
@@ -311,7 +349,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let connecting = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .testing,
-            isEstablishingConnection: true,
             isNetworkUnavailable: false,
             terminationTitle: nil,
             requiresRePairing: false,
@@ -324,7 +361,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let networkDown = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .connected("ok"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: true,
             terminationTitle: nil,
             requiresRePairing: false,
@@ -336,7 +372,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let terminated = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .connected("ok"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: false,
             terminationTitle: "Token expired",
             requiresRePairing: false,
@@ -348,7 +383,6 @@ final class DeviceTabNavigationTests: XCTestCase {
 
         let failed = CompactMeHeroStatusSummary.resolve(
             connectionStatus: .failed("timeout"),
-            isEstablishingConnection: false,
             isNetworkUnavailable: false,
             terminationTitle: nil,
             requiresRePairing: false,

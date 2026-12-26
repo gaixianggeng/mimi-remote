@@ -132,6 +132,8 @@ extension SessionStore {
         connectionTermination = nil
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
         writerConflictRetryLease = nil
@@ -743,7 +745,9 @@ extension SessionStore {
             let ownsPairingFeedback = pairingLinkAttemptID == nil
                 || (activePairingLinkAttempt?.id == pairingLinkAttemptID
                     && operationGeneration == connectionChangeGeneration)
-            if ownsPairingFeedback,
+            // 切换已配对电脑只验证候选，提交前不写当前电脑的测速和连接状态。
+            // 回写快照会吞掉原机的新结论，甚至让在途预检因版本号变化无法退出 .testing。
+            if switchTargetProfileID == nil, ownsPairingFeedback,
                connectionTermination == previousSessionTermination,
                appStore.connectionTermination == previousAppTermination {
                 appStore.connectionStatus = previousStatus
@@ -824,6 +828,8 @@ extension SessionStore {
         }
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中
         // 未确认的本地发送标记为失败，不能误写到新主机的同名 session。
         let previousQueues = desktopQueues

@@ -3288,13 +3288,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All necessary checks by Doctor passed."
+            "value": "All required checks passed."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Doctor 的所有必要检查已通过。"
+            "value": "必要检查已全部通过。"
           }
         }
       }
@@ -3644,6 +3644,22 @@
         }
       }
     },
+    "ui.app_diagnostics_exporting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing logs…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备日志…"
+          }
+        }
+      }
+    },
     "ui.app_diagnostics_operation_failed": {
       "comment": "A fixed user-facing message when diagnostics export fails.",
       "localizations": {
@@ -3667,13 +3683,29 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Exports include only the last 7 days. Cleanup runs at launch, when returning to the foreground, and periodically while the app runs. Storage is limited to two 5 MB files. Message text, paths, URLs, IP addresses, and account identifiers are excluded."
+            "value": "Exports cover the last 7 days. Logs exclude message text, paths, URLs, IP addresses and account IDs. The app keeps up to two 5 MB files and cleans them at launch, on return to the foreground and periodically while running."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出只包含最近 7 天的日志。应用会在启动、回到前台及运行期间定期清理。存储最多为两个 5 MB 文件。不记录消息正文、路径、网址、IP 地址和账号标识。"
+            "value": "仅导出最近 7 天的日志，不记录消息正文、路径、网址、IP 地址和账号标识。最多保留两个 5 MB 文件，应用启动、回到前台和运行期间会定期清理。"
+          }
+        }
+      }
+    },
+    "ui.app_diagnostics_summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record and export logs from this device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录和导出本机日志"
           }
         }
       }
@@ -5870,6 +5902,70 @@
         }
       }
     },
+    "ui.capabilities_last_result": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh failed. Showing the last results."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新失败，以下为上次的结果。"
+          }
+        }
+      }
+    },
+    "ui.capabilities_load_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load capabilities"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载能力清单"
+          }
+        }
+      }
+    },
+    "ui.capabilities_none": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This list contains no skills or MCP servers."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本次清单中没有技能或 MCP 服务器。"
+          }
+        }
+      }
+    },
+    "ui.capabilities_plugin_scope": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plugin"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "插件"
+          }
+        }
+      }
+    },
     "ui.change": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -6067,13 +6163,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check out the suggestions for handling failed items below and recheck when you're done."
+            "value": "Review the suggestions below, then check again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "查看下方失败项的处理建议，完成后重新检查。"
+            "value": "按下方建议处理后，重新检查。"
           }
         }
       }
@@ -8145,7 +8241,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Competency Checklist"
+            "value": "Capabilities"
           }
         },
         "zh-Hans": {
@@ -8595,6 +8691,38 @@
         }
       },
       "comment": "Short placeholder when the full access warning shares the collapsed phone composer."
+    },
+    "ui.computer_diagnostics": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer Diagnostics"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑诊断"
+          }
+        }
+      }
+    },
+    "ui.computer_diagnostics_summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check services and developer tools on your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查电脑上的服务和开发环境"
+          }
+        }
+      }
     },
     "ui.computer_platform": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
@@ -13997,6 +14125,70 @@
         }
       }
     },
+    "ui.desktop_in_control": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "控制中"
+          }
+        }
+      }
+    },
+    "ui.desktop_phone_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message (text only)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入消息（仅文字）"
+          }
+        }
+      }
+    },
+    "ui.desktop_settings_read_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To change the model or permissions, use your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如需更改模型或权限，请在电脑上操作。"
+          }
+        }
+      }
+    },
+    "ui.desktop_take_back": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take back"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接回"
+          }
+        }
+      }
+    },
     "ui.desktop_options": {
       "localizations": {
         "en": {
@@ -15156,13 +15348,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Off by default. Important failures are still retained using privacy-safe fixed codes."
+            "value": "Off by default. Important failures are still recorded using privacy-safe error codes."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认关闭。重要失败仍会以保护隐私的固定代码保留。"
+            "value": "默认关闭。关闭后仍会用不含隐私信息的固定代码记录重要错误。"
           }
         }
       }
@@ -15293,7 +15485,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Diagnosis and Support"
+            "value": "Diagnostics & Support"
           }
         },
         "zh-Hans": {
@@ -15327,13 +15519,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Diagnostic request failed"
+            "value": "Couldn’t check this computer"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "诊断请求失败"
+            "value": "无法完成电脑诊断"
           }
         }
       }
@@ -15633,13 +15825,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Discover issues that need to be addressed"
+            "value": "Some checks failed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发现需要处理的问题"
+            "value": "有检查项未通过"
           }
         }
       }
@@ -15878,6 +16070,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Codex CLI 检查通过。"
+          }
+        }
+      }
+    },
+    "ui.doctor_failed_checks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs Attention"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要处理"
           }
         }
       }
@@ -16194,13 +16402,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Doctor raw JSON"
+            "value": "Raw JSON"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Doctor 原始 JSON"
+            "value": "原始 JSON"
           }
         }
       }
@@ -16286,6 +16494,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "敏感文件检查通过。"
+          }
+        }
+      }
+    },
+    "ui.doctor_service_info": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Service Details"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务信息"
           }
         }
       }
@@ -20308,13 +20532,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Here, the local Skills and MCP configurations discoverable by agentd are only read-only displayed. The MCP server will not be started, and the environment variable values will not be read or displayed."
+            "value": "This read-only list shows local skills and MCP configurations found by agentd. It doesn’t start MCP servers or read or display environment variable values."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这里只读展示 agentd 可发现的本地 Skills 和 MCP 配置，不会启动 MCP server，也不会读取或显示环境变量值。"
+            "value": "仅显示 agentd 发现的本地技能和 MCP 配置。不会启动 MCP 服务器，也不会读取或显示环境变量值。"
           }
         }
       }
@@ -20463,13 +20687,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Historical diagnostics are only displayed after developer mode is turned on in settings."
+            "value": "Turn on Developer Mode in Settings to view diagnostic history."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "历史诊断仅在设置里开启开发者模式后显示。"
+            "value": "在「高级与开发」中开启开发者模式后，可查看历史诊断。"
           }
         }
       }
@@ -20781,6 +21005,23 @@
         }
       }
     },
+    "ui.host_switch_direct": {
+      "comment": "Switch immediately to the other paired computer, showing its full name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切到 %@"
+          }
+        }
+      }
+    },
     "ui.host_switch_failed_title": {
       "comment": "Title when switching to the target computer fails.",
       "localizations": {
@@ -20794,6 +21035,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能切换到 %@"
+          }
+        }
+      }
+    },
+    "ui.host_switch_pending": {
+      "comment": "Names the computer being verified before committing a switch.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching to %@…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换到 %@…"
           }
         }
       }
@@ -23732,6 +23990,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在运行命令…"
+          }
+        }
+      }
+    },
+    "ui.live_status_syncing_progress": {
+      "comment": "Conversation live status while syncing the latest progress for a reopened or resumed running turn.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing latest progress…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步最新进展…"
           }
         }
       }
@@ -27168,13 +27443,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "MCP server not found"
+            "value": "No MCP servers in this list"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未发现 MCP server"
+            "value": "清单中没有 MCP 服务器"
           }
         }
       }
@@ -36052,13 +36327,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Refresh capabilities"
+            "value": "Refresh Capabilities"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "刷新能力"
+            "value": "刷新清单"
           }
         }
       }
@@ -40241,13 +40516,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Required checks passed; %@ available."
+            "value": "Required checks passed. %@ available."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "必要检查已通过；%@。"
+            "value": "必要检查已通过，另有 %@。"
           }
         }
       }
@@ -41555,13 +41830,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Running Doctor"
+            "value": "Checking your computer…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在运行 Doctor"
+            "value": "正在检查电脑…"
           }
         }
       }
@@ -43535,7 +43810,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Service available, reminders available"
+            "value": "Service available with warnings"
           }
         },
         "zh-Hans": {
@@ -45275,13 +45550,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Skills not found"
+            "value": "No skills in this list"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未发现 Skills"
+            "value": "清单中没有技能"
           }
         }
       }
