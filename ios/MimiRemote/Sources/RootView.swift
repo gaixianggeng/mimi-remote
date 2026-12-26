@@ -629,6 +629,7 @@ struct RootView: View {
         recoverTailcat: Bool,
         credentialScope: ForegroundCredentialRestoreScope
     ) async -> ForegroundResumeOutcome {
+        sessionStore.noteForegroundResumeStarting()
         do {
             try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
                 appStore: appStore,
