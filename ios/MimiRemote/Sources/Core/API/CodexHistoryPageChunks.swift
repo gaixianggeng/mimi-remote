@@ -73,7 +73,7 @@ extension CodexAppServerSessionRuntime {
             if let id = spec.localTurnPageID { await source?.finishChunkedTurnPage(id, value: nil) }
             throw error
         }
-        if let id = spec.localTurnPageID, let source, source === connection {
+        if let id = spec.localTurnPageID, let source, currentReadConnection(source) {
             await source.finishChunkedTurnPage(id, value: value)
         }
         return (value, boundary)

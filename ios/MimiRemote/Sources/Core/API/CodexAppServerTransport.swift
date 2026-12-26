@@ -437,6 +437,9 @@ actor CodexAppServerConnection {
     private var receiveTask: Task<Void, Never>?
     private var isConnected = false
     private var isInitialized = false
+    private var handshakeReplayHandler: (@Sendable () -> Void)?
+    private var handshakeReplayFrames = 0
+    private var handshakeReplayBytes = 0
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
     #if DEBUG
@@ -599,12 +602,29 @@ actor CodexAppServerConnection {
         htmlCatalog?.allowsA2UI == true
     }
 
+    /// 只观察旧版 agy 在握手前补发的通知，既不丢帧，也不把已收取误作已消费。
+    func watchHandshakeReplay(_ handler: @escaping @Sendable () -> Void) {
+        handshakeReplayHandler = handler
+        handshakeReplayFrames = 0
+        handshakeReplayBytes = 0
+    }
+
+    private func observeHandshakeReplay(bytes: Int) {
+        guard !isInitialized, let handler = handshakeReplayHandler else { return }
+        handshakeReplayFrames += 1
+        handshakeReplayBytes += bytes
+        guard handshakeReplayFrames >= 64 || handshakeReplayBytes >= 128 * 1024 else { return }
+        handshakeReplayHandler = nil
+        handler()
+    }
+
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
     func connect(
         url: URL, token: String, initializeTimeout: TimeInterval? = nil,
         preservesInitializeCancellation: Bool = false,
         allowsA2UIArtifact: Bool = false
     ) async throws {
+        defer { handshakeReplayHandler = nil }
         invalidateArtifactReads()
         receiveTask?.cancel()
         receiveTask = nil
@@ -1073,6 +1093,9 @@ actor CodexAppServerConnection {
                 }
                 resolve(response)
             case .notification(let notification):
+                if handshakeReplayHandler != nil, notification.replaySequence != nil {
+                    observeHandshakeReplay(bytes: text.utf8.count)
+                }
                 revokeA2UITurnIfNeeded(for: notification)
                 if !frame.blocks.isEmpty { recordArtifactBlocks(frame, method: nil) }
                 confirmAppliedThreadPermissions(notification)
