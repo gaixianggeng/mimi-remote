@@ -15,6 +15,7 @@ import UIKit
 final class WorkbenchLayoutModeCommitGate {
     typealias Scheduler = (@escaping @MainActor () -> Void) -> Void
 
+    let composerHandoff = ComposerLayoutHandoff()
     private let schedule: Scheduler
     /// 观察者控制器的视图，用来找到所在窗口。
     weak var hostView: UIView?
@@ -26,6 +27,11 @@ final class WorkbenchLayoutModeCommitGate {
         DispatchQueue.main.async { MainActor.assumeIsolated(action) }
     }) {
         self.schedule = schedule
+        composerHandoff.onCompositionEnded = { [weak self] in
+            guard let self, self.pendingCommit != nil else { return }
+            // 选词或输入框离开后，给草稿一次同步机会，再按最新尺寸决定是否换树。
+            self.schedule { [weak self] in self?.flushIfIdle() }
+        }
     }
 
     /// 同一轮里可能来回越过分界；只保留最后一次请求。
@@ -61,7 +67,9 @@ final class WorkbenchLayoutModeCommitGate {
     }
 
     private func flushIfIdle() {
-        guard activeSizeTransitions == 0, let commit = pendingCommit else { return }
+        // 候选列表属于正在输入的 UITextView，不能靠复制拼音到另一个编辑器来恢复。
+        guard activeSizeTransitions == 0, let commit = pendingCommit,
+              !composerHandoff.hasActiveComposition else { return }
         pendingCommit = nil
         commit()
     }
