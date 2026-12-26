@@ -1586,6 +1586,10 @@ extension SessionStore {
                 && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
         }
         guard isCurrent() else { return }
+        markResumingTurnWaitStarted(
+            for: networkSuspendedSessionID ?? appLifecycleSuspendedSessionID,
+            overwrite: true
+        )
 
         let repairedTailcat = needsTailcatRouteForNetworkRecovery
         if repairedTailcat, let controller = tailcatExperimentController {

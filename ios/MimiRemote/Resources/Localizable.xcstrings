@@ -23784,6 +23784,23 @@
         }
       }
     },
+    "ui.live_status_syncing_progress": {
+      "comment": "Conversation live status while syncing the latest progress for a reopened or resumed running turn.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing latest progress…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步最新进展…"
+          }
+        }
+      }
+    },
     "ui.live_status_thinking": {
       "comment": "Conversation live status phase while the agent is thinking.",
       "localizations": {
