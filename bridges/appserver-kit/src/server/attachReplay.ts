@@ -22,7 +22,7 @@ interface Pending {
 
 /**
  * 仅在有积压的具名连接启动期间使用。按 FIFO 保留历史、审批快照及后续实时事件。
- * 请求应答独立于事件序列，可以在等待窗口内先写出。排空后恢复直接投递。
+ * 只有握手和首个列表响应允许提前发送。恢复会话的响应必须排在旧事件之后。
  */
 export class AttachReplay implements DeliveryQueue {
   static needed(backlog: readonly SequencedFrame[]): boolean {
@@ -32,6 +32,7 @@ export class AttachReplay implements DeliveryQueue {
 
   private readonly pending: Pending[] = [];
   private bytes = 0;
+  private firstListSeen = false;
   private phase: "attach" | "initialized" | "listing" | "streaming" | "done" = "attach";
   private timer?: ReturnType<typeof setTimeout>;
   readonly done: Promise<void>;
@@ -54,25 +55,42 @@ export class AttachReplay implements DeliveryQueue {
     this.bytes += bytes;
   }
 
-  onRequest(method: string): void {
-    if (method === "thread/list" && (this.phase === "attach" || this.phase === "initialized")) {
-      this.phase = "listing";
-      this.arm(FIRST_PAGE_PENDING_MS);
+  /** 按请求到达顺序预留优先权，避免并发分页中抢先结束的后页越过历史。 */
+  prioritizeReply(method: string): boolean {
+    if (method === "initialize") return true;
+    if (method === "thread/list") {
+      if (this.firstListSeen) return false;
+      this.firstListSeen = true;
+      if (this.phase === "attach" || this.phase === "initialized") {
+        this.phase = "listing";
+        this.arm(FIRST_PAGE_PENDING_MS);
+      }
+      return true;
     }
+    // 直接恢复会话或写请求不等列表宽限期。审批可能是请求完成的前置条件，
+    // 因此在分派时开始排空，不能等处理器返回后再发待审批通知。
+    this.startStreaming();
+    return false;
   }
 
-  onResponse(method: string): void {
+  afterPriorityReply(method: string): void {
     if (method === "initialize" && this.phase === "attach") {
       this.phase = "initialized";
       this.arm(FIRST_PAGE_GRACE_MS);
-    } else if (method === "thread/list" && this.phase === "listing") {
-      this.arm(0);
+    } else if (method === "thread/list") {
+      this.startStreaming();
     }
+  }
+
+  private startStreaming(): void {
+    if (this.phase === "done" || this.phase === "streaming") return;
+    this.phase = "streaming";
+    this.arm(0);
   }
 
   // 输入是有限的 stdio 管道时，EOF 后不再等待下一次请求。
   finish(): Promise<void> {
-    if (this.phase !== "done" && this.phase !== "streaming") this.arm(0);
+    this.startStreaming();
     return this.done;
   }
 

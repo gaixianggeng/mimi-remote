@@ -23,6 +23,8 @@ function connect(registry: SessionRegistry, options: {
   legacy?: boolean;
   gate?: Promise<void>;
   sink?: Writable;
+  handlers?: [string, Handler][];
+  onAnswer?: (frame: OutboundFrame) => void;
 } = {}) {
   const input = new PassThrough();
   const output = options.sink ?? new PassThrough();
@@ -31,6 +33,7 @@ function connect(registry: SessionRegistry, options: {
   const done = serveConnection(input, output, {
     registry,
     prioritizeStartupRPC: !options.legacy,
+    onClientResponse: (_, __, frame) => options.onAnswer?.(frame),
     log,
     router: new Router(new Map<string, Handler>([
       ["initialize", () => ({ ready: true })],
@@ -38,6 +41,7 @@ function connect(registry: SessionRegistry, options: {
         await options.gate;
         return { data: [] };
       }],
+      ...options.handlers ?? [],
     ]), log),
   });
   const send = (frame: OutboundFrame) => input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
@@ -184,4 +188,107 @@ test("healthy attach and small replay do not gate live notifications on a handsh
     expect(c.frames.at(-1)?._alleycat_seq).toBe(count + 1);
     await c.close();
   }
+});
+
+test.each(["thread/read", "thread/turns/list", "thread/resume", "turn/start"])(
+  "%s: a terminal A cannot arrive after the reply restoring live B",
+  async (method) => {
+    const registry = new SessionRegistry();
+    const { session } = registry.resolve(sessionKey);
+    session.publish(notification(1, large));
+    session.publish(notificationFrame("turn/completed", { turn: { id: "A", status: "completed" } }));
+    session.publish(notificationFrame("turn/started", { turn: { id: "B", status: "inProgress" } }));
+    const c = connect(registry, { cursor: 0, handlers: [[method, () => ({ activeTurnId: "B" })]] });
+    c.send({ id: 1, method: "initialize" });
+    await until(() => c.frames.length >= 2);
+    c.send({ id: 2, method });
+    // No list RPC follows a direct resume. Replay must start without the 1.5s list grace period.
+    await until(() => c.frames.some((f) => f.id === 2));
+    expect(c.frames.map((f) => f.method ?? f.id)).toEqual([
+      ATTACHED_METHOD, 1, "item/agentMessage/delta", "turn/completed", "turn/started", 2,
+    ]);
+    expect(c.frames.at(-1)?.result).toEqual({ activeTurnId: "B" });
+    await c.close();
+  },
+  1_200,
+);
+
+test("only the first admitted list can overtake replay even if a later page finishes first", async () => {
+  const registry = new SessionRegistry();
+  registry.resolve(sessionKey).session.publish(notification(0, large));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  const c = connect(registry, { cursor: 0, handlers: [["thread/list", async () => {
+    const page = ++requests;
+    if (page === 1) await gate;
+    return { page };
+  }]] });
+  c.send({ id: 1, method: "thread/list" });
+  c.send({ id: 2, method: "thread/list" });
+  await until(() => requests === 2);
+  expect(c.frames).toHaveLength(1);
+  release();
+  await until(() => c.frames.length === 4);
+  expect(c.frames.map((f) => f.method ?? f.id)).toEqual([ATTACHED_METHOD, 1, "item/agentMessage/delta", 2]);
+  await c.close();
+});
+
+test("a write awaiting permission drains replay and can receive the decision before replying", async () => {
+  const registry = new SessionRegistry();
+  const { session } = registry.resolve(sessionKey);
+  session.publish(notification(0, large));
+  let resolve!: (answer: unknown) => void;
+  const answer = new Promise((done) => { resolve = done; });
+  const c = connect(registry, {
+    cursor: 0,
+    handlers: [["turn/start", () => {
+      session.publishRequest("q", "test/approval", {});
+      return answer;
+    }]],
+    onAnswer: (frame) => {
+      if (frame.id !== "q") return;
+      session.resolveRequest("q");
+      session.publish(notificationFrame("serverRequest/resolved", { requestId: "q" }));
+      resolve(frame.result);
+    },
+  });
+  c.send({ id: 1, method: "turn/start" });
+  await until(() => c.frames.some((f) => f.id === "q"));
+  c.send({ id: "q", result: { decision: "decline" } });
+  await until(() => c.frames.some((f) => f.id === 1));
+  expect(c.frames.map((f) => f.method ?? f.id)).toEqual([
+    ATTACHED_METHOD, "item/agentMessage/delta", "test/approval", "serverRequest/resolved", 1,
+  ]);
+  expect(c.frames.at(-1)?.result).toEqual({ decision: "decline" });
+  await c.close();
+});
+
+test("takeover retires a queued reply without dispatching an old write later", async () => {
+  const registry = new SessionRegistry();
+  registry.resolve(sessionKey).session.publish(notification(0, large));
+  const sent: OutboundFrame[] = [];
+  let resume!: () => void;
+  const sink = new Writable({
+    highWaterMark: 1,
+    write(chunk, _, callback) {
+      sent.push(JSON.parse(chunk.toString()));
+      // Hold the attach acknowledgement under backpressure; admission must remain synchronous.
+      if (sent.length === 1) resume = callback;
+      else callback();
+    },
+  });
+  let writes = 0;
+  const old = connect(registry, { cursor: 0, sink, handlers: [["turn/start", () => ++writes]] });
+  old.send({ id: 1, method: "turn/start" });
+  await until(() => writes === 1);
+  const current = connect(registry, { cursor: 0 });
+  await until(() => current.frames.length === 1);
+  old.send({ id: 2, method: "turn/start" });
+  resume();
+  await old.close();
+  await current.close();
+  expect(writes).toBe(1);
+  expect(sent.map((f) => f.method)).toEqual([ATTACHED_METHOD]);
+  expect(current.frames.map((f) => f.method)).toEqual([ATTACHED_METHOD, "item/agentMessage/delta"]);
 });
