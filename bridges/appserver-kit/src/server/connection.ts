@@ -84,7 +84,8 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
         },
       });
       if (deps.prioritizeStartupRPC && AttachReplay.needed(outcome.backlog)) {
-        replay = new AttachReplay(output);
+        const { generation } = outcome;
+        replay = new AttachReplay(output, () => resolved.session.detach(generation));
         session.deferNotifications(replay);
       }
       session.flushBacklog(outcome.backlog, outcome.generation);
