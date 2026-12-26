@@ -120,8 +120,15 @@ protocol TailcatExperimentRuntimeProtocol: Actor {
     func hasPrepared(endpoint: String) async -> Bool
     func currentEndpoint() async -> String?
     func discoPing() throws -> TailcatDiscoPingPayload
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload
     func stop() async throws
     func stop(ifCurrentEndpoint endpoint: String) throws
+}
+
+extension TailcatExperimentRuntimeProtocol {
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
+        try discoPing()
+    }
 }
 
 struct TailcatExperimentBridgeAdapter {
@@ -245,8 +252,12 @@ actor TailcatExperimentRuntime: TailcatExperimentRuntimeProtocol {
     }
 
     func discoPing() throws -> TailcatDiscoPingPayload {
+        try discoPing(timeoutSeconds: 10)
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
         guard let proxy else { throw URLError(.notConnectedToInternet) }
-        let raw = try proxy.discoPing(timeoutSeconds: 10)
+        let raw = try proxy.discoPing(timeoutSeconds: timeoutSeconds)
         return try JSONDecoder().decode(TailcatDiscoPingPayload.self, from: Data(raw.utf8))
     }
 
@@ -707,6 +718,10 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
+    /// 前台恢复探活超时：健康隧道通常数百毫秒内响应；久置后台后 NAT/DERP 映射失效时
+    /// 无需死等 10 秒，快速判定失败并触发隧道重建，减少黑箱等待（#1687）。
+    static let foregroundDiscoPingTimeoutSeconds = 3
+
     /// DiscoPing 不经过 loopback 监听，不能单独证明 App 仍能连接本地代理。
     @discardableResult
     func recoverRouteFromForeground(
@@ -738,7 +753,7 @@ final class TailcatExperimentController: ObservableObject {
                     return false
                 }
                 if localEndpointReady {
-                    _ = try await runtime.discoPing()
+                    _ = try await runtime.discoPing(timeoutSeconds: Self.foregroundDiscoPingTimeoutSeconds)
                     guard !Task.isCancelled,
                           capturedGeneration == generation,
                           capturedAddress == address,
@@ -772,7 +787,7 @@ final class TailcatExperimentController: ObservableObject {
         if let endpoint = appStore.tailcatExperimentEndpoint, await localEndpointProbe(endpoint) {
             guard !Task.isCancelled, capturedGeneration == generation else { return false }
             do {
-                _ = try await runtime.discoPing()
+                _ = try await runtime.discoPing(timeoutSeconds: Self.foregroundDiscoPingTimeoutSeconds)
                 guard !Task.isCancelled, capturedGeneration == generation else { return false }
                 return true
             } catch {
