@@ -50,7 +50,6 @@ struct UnifiedWorkbenchShell: View {
     @State private var notificationVisibilitySceneID = UUID()
     @State var navigationBindingScheduler = WorkbenchNavigationBindingScheduler()
     @State private var layoutModeCommitGate = WorkbenchLayoutModeCommitGate()
-    @State private var composerLayoutHandoff = ComposerLayoutHandoff()
     @StateObject private var sidebarHighlightCoordinator = SessionSidebarHighlightCoordinator()
     @State private var didApplyDebugLaunchRoute = false
     @State private var selectedRelatedSubagent: SessionContextSubagent?
@@ -245,7 +244,7 @@ struct UnifiedWorkbenchShell: View {
                 updateVisibleSessionNotificationRoute(nil)
             }
         }
-        .environment(\.composerLayoutHandoff, composerLayoutHandoff)
+        .environment(\.composerLayoutHandoff, layoutModeCommitGate.composerHandoff)
         .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
@@ -428,8 +427,9 @@ struct UnifiedWorkbenchShell: View {
         .navigationSplitViewStyle(.balanced)
     }
 
-    var floatingSidebarProgress: CGFloat {
-        didRestoreFloatingSidebarVisibility
+    func floatingSidebarProgress(for layout: WorkbenchLayout) -> CGFloat {
+        guard layout.hasRoomForFloatingSidebar else { return 0 }
+        return didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.renderTargetProgress
             : (storedFloatingSidebarVisible ? 1 : 0)
     }
@@ -441,9 +441,9 @@ struct UnifiedWorkbenchShell: View {
         bottomSafeAreaInset: CGFloat
     ) -> some View {
         let sidebarWidth = WorkbenchSidebarSurfaceMetrics.overlayWidth
-        let keepsOpenSurfaceInteractive = didRestoreFloatingSidebarVisibility
+        let keepsOpenSurfaceInteractive = layout.hasRoomForFloatingSidebar && (didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.keepsOpenSurfaceInteractive
-            : storedFloatingSidebarVisible
+            : storedFloatingSidebarVisible)
         let showsClosedControls = didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.isIdleClosed
             : !storedFloatingSidebarVisible
@@ -495,7 +495,7 @@ struct UnifiedWorkbenchShell: View {
         }
         .modifier(
             FloatingSidebarProgressModifier(
-                progress: floatingSidebarProgress,
+                progress: floatingSidebarProgress(for: layout),
                 tracker: floatingSidebarRenderedProgress
             )
         )
@@ -503,7 +503,7 @@ struct UnifiedWorkbenchShell: View {
         // gutter、主列表与会话画布共用宽屏基底，任何两块相邻面之间都不留同亮度色差。
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         .overlay(alignment: .topLeading) {
-            if showsClosedControls {
+            if showsClosedControls && layout.hasRoomForFloatingSidebar {
                 WorkbenchFloatingSidebarRevealButton(
                     tokens: tokens,
                     showsAttentionBadge: hasWideSidebarAttention
@@ -523,7 +523,7 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if keepsClosedEdgeInteractive {
+            if keepsClosedEdgeInteractive && layout.hasRoomForFloatingSidebar {
                 GeometryReader { proxy in
                     let hitFrame = FloatingSidebarGestureHitRegion.closedEdgeFrame(
                         containerSize: proxy.size,
@@ -1564,7 +1564,7 @@ struct UnifiedWorkbenchShell: View {
     /// 导航同步与换树同属一个无动画事务：紧凑栈第一帧就带着当前会话，不会先显示根页再 push。
     private func commitLayoutMode(_ layout: WorkbenchLayout) {
         guard layout.usesCompactNavigation != lastCompactNavigation else { return }
-        composerLayoutHandoff.capture()
+        layoutModeCommitGate.composerHandoff.capture()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
