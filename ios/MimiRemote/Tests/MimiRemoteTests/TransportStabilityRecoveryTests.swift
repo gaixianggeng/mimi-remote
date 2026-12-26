@@ -69,6 +69,141 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         await connection.disconnect()
     }
 
+    func testMissedPongGraceIsBoundedByFirstPendingWriteWithoutBusyRetry() {
+        let start = ContinuousClock.Instant.now
+        var grace = CodexAppServerFrameGrace()
+        let interval = Duration.seconds(25)
+        XCTAssertFalse(grace.protectsPendingFrame(oldestWrite: nil, now: start))
+        XCTAssertEqual(grace.retryDelay(interval: interval, now: start), .zero)
+        let firstTimeout = start.advanced(by: .seconds(30))
+        XCTAssertTrue(grace.protectsPendingFrame(oldestWrite: start, now: firstTimeout))
+        XCTAssertEqual(grace.retryDelay(interval: interval, now: firstTimeout), interval)
+        let laterWrite = start.advanced(by: .seconds(60))
+        XCTAssertTrue(grace.protectsPendingFrame(oldestWrite: laterWrite, now: laterWrite))
+        XCTAssertEqual(grace.retryDelay(interval: interval, now: laterWrite), .seconds(15))
+        let limit = start.advanced(by: .seconds(75))
+        XCTAssertFalse(grace.protectsPendingFrame(oldestWrite: laterWrite, now: limit))
+        XCTAssertEqual(grace.retryDelay(interval: interval, now: limit), .zero)
+    }
+
+    func testHeartbeatTimeoutDoesNotInterruptPendingHistoryFrame() async throws {
+        let release = AsyncGate()
+        let spy = PingSpyCodexAppServerTransport { _ in
+            await release.wait()
+            throw URLError(.timedOut)
+        }
+        let connection = CodexAppServerConnection(transport: spy, heartbeatInterval: 0.08, pingTimeout: 0.05)
+        try await connectFakeAppServer(connection, transport: spy.inner)
+        let history = Task { try await connection.send(.init(method: "thread/turns/list"), timeout: 60) }
+        let request = try await waitForFakeAppServerRequest(spy.inner, method: "thread/turns/list")
+        await release.releaseAll()
+        try await waitUntil {
+            if await spy.pingCallCount() >= 2 { return true }
+            return !(await connection.isReadyForRequests())
+        }
+        guard await connection.isReadyForRequests() else {
+            return XCTFail("空闲心跳超时不应中断在途历史页")
+        }
+        transportResponse(spy.inner, id: request.id, result: #"{"data":[]}"#)
+        let page = try await history.value
+        XCTAssertNotNil(page)
+        let closeCount = await spy.inner.closeCallCount()
+        XCTAssertEqual(closeCount, 0)
+        await connection.disconnect()
+    }
+
+    func testProbeRechecksNewRequestOnTimeoutAndCancellationRemovesProtection() async throws {
+        let release = AsyncGate()
+        let spy = PingSpyCodexAppServerTransport { _ in
+            await release.wait()
+            throw URLError(.timedOut)
+        }
+        let connection = CodexAppServerConnection(transport: spy, heartbeatInterval: nil)
+        try await connectFakeAppServer(connection, transport: spy.inner)
+        let probe = Task { await connection.checkLiveness(timeout: 0.2) }
+        try await waitUntil { await spy.pingCallCount() == 1 }
+        let history = Task { try await connection.send(.init(method: "thread/read"), timeout: 60) }
+        _ = try await waitForFakeAppServerRequest(spy.inner, method: "thread/read")
+        await release.releaseAll()
+        let verified = await probe.value
+        XCTAssertFalse(verified, "没有 Pong 不得把连接当作已验证")
+        let ready = await connection.isReadyForRequests()
+        XCTAssertTrue(ready, "探测途中发出的新请求可能正在收大帧")
+        history.cancel()
+        do {
+            _ = try await history.value
+            XCTFail("已发送的请求取消后应保留结果未知语义")
+        } catch CodexAppServerConnectionError.outcomeUnknown(_, _, let cause) {
+            XCTAssertEqual(cause, L10n.text("ui.request_cancelled_after_sending"))
+        }
+        _ = await connection.checkLiveness(timeout: 0.2)
+        let stillReady = await connection.isReadyForRequests()
+        XCTAssertFalse(stillReady, "已取消的请求不应继续保护死连接")
+        let timeouts = await spy.recordedPingTimeouts()
+        XCTAssertEqual(timeouts, [0.2, 0.2])
+    }
+
+    func testHistoryCompletesDuringPingBeforeDelayedTimeout() async throws {
+        let release = AsyncGate()
+        let spy = PingSpyCodexAppServerTransport { _ in
+            await release.wait()
+            throw URLError(.timedOut)
+        }
+        let connection = CodexAppServerConnection(transport: spy, heartbeatInterval: nil)
+        try await connectFakeAppServer(connection, transport: spy.inner)
+        let history = Task { try await connection.send(.init(method: "thread/read"), timeout: 60) }
+        let request = try await waitForFakeAppServerRequest(spy.inner, method: "thread/read")
+        let probe = Task { await connection.checkLiveness() }
+        try await waitUntil { await spy.pingCallCount() == 1 }
+        transportResponse(spy.inner, id: request.id, result: #"{"thread":{}}"#)
+        let delivered = try await history.value
+        XCTAssertNotNil(delivered)
+        await release.releaseAll()
+        let verified = await probe.value
+        XCTAssertFalse(verified, "完整响应不是该次 Ping 的 Pong")
+        let ready = await connection.isReadyForRequests()
+        XCTAssertTrue(ready, "晚到的探测超时不应误杀刚完整收到历史页的连接")
+        _ = await connection.checkLiveness()
+        let stillReady = await connection.isReadyForRequests()
+        XCTAssertFalse(stillReady, "后续没有新活动和在途请求时仍须淘汰死连接")
+    }
+
+    func testDefinitivePingFailureEvictsEvenWithPendingHistory() async throws {
+        let spy = PingSpyCodexAppServerTransport { _ in throw URLError(.networkConnectionLost) }
+        let connection = CodexAppServerConnection(transport: spy, heartbeatInterval: nil)
+        try await connectFakeAppServer(connection, transport: spy.inner)
+        let history = Task { try await connection.send(.init(method: "thread/read"), timeout: 60) }
+        _ = try await waitForFakeAppServerRequest(spy.inner, method: "thread/read")
+        _ = await connection.checkLiveness()
+        let ready = await connection.isReadyForRequests()
+        XCTAssertFalse(ready, "明确断链不能按等待大帧处理")
+        history.cancel()
+        _ = await history.result
+    }
+
+    func testReadOnlyTimeoutDoesNotEvictConcurrentHistoryRequest() async throws {
+        let spy = PingSpyCodexAppServerTransport { _ in throw URLError(.timedOut) }
+        let connection = CodexAppServerConnection(transport: spy, heartbeatInterval: nil)
+        try await connectFakeAppServer(connection, transport: spy.inner)
+        let history = Task { try await connection.send(.init(method: "thread/read"), timeout: 60) }
+        let request = try await waitForFakeAppServerRequest(spy.inner, method: "thread/read")
+        do {
+            _ = try await connection.send(.init(method: "model/list"), timeout: 0.1)
+            XCTFail("短请求仍应遵守调用方超时")
+        } catch CodexAppServerConnectionError.outcomeUnknown(let method, _, _) {
+            XCTAssertEqual(method, "model/list")
+        }
+        try await waitUntil { await spy.pingCallCount() >= 1 }
+        _ = await connection.checkLiveness()
+        guard await connection.isReadyForRequests() else {
+            return XCTFail("另一只读请求超时不应中断在途历史页")
+        }
+        transportResponse(spy.inner, id: request.id, result: #"{"thread":{}}"#)
+        let result = try await history.value
+        XCTAssertNotNil(result)
+        await connection.disconnect()
+    }
+
     func testReadOnlyRPCTimeoutEvictsDeadSocketWhenLivenessProbeFails() async throws {
         let readOnlyMethods = [
             "thread/list",

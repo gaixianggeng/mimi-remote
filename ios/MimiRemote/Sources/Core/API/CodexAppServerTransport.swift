@@ -451,7 +451,34 @@ enum CodexAppServerConnectionError: LocalizedError, CredentialInvalidatingError 
 
 private enum PendingCodexAppServerResponsePhase {
     case registered
-    case writeStarted
+    case writeStarted(at: ContinuousClock.Instant)
+
+    var writeStartedAt: ContinuousClock.Instant? {
+        guard case .writeStarted(let instant) = self else { return nil }
+        return instant
+    }
+}
+
+/// URLSession 只在一整帧到齐后才交给 receive。网关写大帧期间无法插入 Pong，
+/// 首次漏掉 Pong 时按最早在途请求固定上界，后续请求不能滚动延长同一段静默。
+struct CodexAppServerFrameGrace {
+    private var deadline: ContinuousClock.Instant?
+
+    mutating func protectsPendingFrame(
+        oldestWrite: ContinuousClock.Instant?,
+        now: ContinuousClock.Instant
+    ) -> Bool {
+        guard let oldestWrite else { return false }
+        // 与 appServerGatewayLargeFrameMaxWriteWindow 一致；不修改 RPC 自身的超时。
+        let limit = deadline ?? oldestWrite.advanced(by: .seconds(75))
+        deadline = limit
+        return now < limit
+    }
+
+    func retryDelay(interval: Duration, now: ContinuousClock.Instant) -> Duration {
+        guard let deadline, now < deadline else { return .zero }
+        return min(interval, now.duration(to: deadline))
+    }
 }
 
 /// 仅观测：`thread/list` RPC 的发送与归因状态盒子（仅在编码成功进入 `transport.send` 时创建，
@@ -536,10 +563,14 @@ actor CodexAppServerConnection {
     private var confirmedThreadSettings: [String: [String: CodexAppServerJSONValue]] = [:]
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    private var activeLivenessProbe: (id: UInt64, task: Task<Bool, Never>)?
+    private enum ProbeResult { case verified, deferred, failed }
+    private var activeLivenessProbe: (id: UInt64, task: Task<ProbeResult, Never>)?
     private var nextLivenessProbeID: UInt64 = 0
     private var connectionEpoch: UInt64 = 0
-    private var lastInboundActivity: ContinuousClock.Instant = .now
+    private var frameGrace = CodexAppServerFrameGrace()
+    private var lastInboundActivity: ContinuousClock.Instant = .now {
+        didSet { frameGrace = CodexAppServerFrameGrace() }
+    }
     private var isConnected = false
     private var isInitialized = false
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
@@ -808,13 +839,13 @@ actor CodexAppServerConnection {
         }
     }
 
-    /// 主动发起有界 WebSocket Ping 探活；探测失败时立即淘汰当前僵尸连接。
+    /// 主动探测只认实际 Pong。大帧宽限不延长调用方等待，也不冒充探活成功。
     func checkLiveness(timeout: TimeInterval? = nil) async -> Bool {
         guard isReadyForRequests() else { return false }
         return await runSingleFlightLivenessProbe(
             epoch: connectionEpoch,
             timeout: timeout ?? pingTimeout
-        )
+        ) == .verified
     }
 
     /// 近期已有入站活动时直接确认连接健康；否则复用当前连接做一次有界 Ping，避免额外建新 socket。
@@ -823,7 +854,7 @@ actor CodexAppServerConnection {
         if lastInboundActivity.duration(to: .now) < .seconds(max(0, freshWindow)) {
             return true
         }
-        return await runSingleFlightLivenessProbe(epoch: connectionEpoch, timeout: pingTimeout)
+        return await runSingleFlightLivenessProbe(epoch: connectionEpoch, timeout: pingTimeout) == .verified
     }
 
     func send(
@@ -936,9 +967,12 @@ actor CodexAppServerConnection {
         guard isConnected, isInitialized, connectionEpoch == epoch else {
             return nil
         }
-        let elapsed = lastInboundActivity.duration(to: .now)
+        let now = ContinuousClock.Instant.now
+        let elapsed = lastInboundActivity.duration(to: now)
         let target = Duration.seconds(interval)
-        return elapsed < target ? (target - elapsed) : .zero
+        if elapsed < target { return target - elapsed }
+        // 漏 Pong 后上次活动时间仍然过期，必须留出重试间隔，避免空转。
+        return frameGrace.retryDelay(interval: target, now: now)
     }
 
     private func performHeartbeatCheckIfIdle(epoch: UInt64, interval: TimeInterval, timeout: TimeInterval) async -> Bool {
@@ -948,7 +982,7 @@ actor CodexAppServerConnection {
         if lastInboundActivity.duration(to: .now) < .seconds(interval) {
             return true
         }
-        return await runSingleFlightLivenessProbe(epoch: epoch, timeout: timeout)
+        return await runSingleFlightLivenessProbe(epoch: epoch, timeout: timeout) != .failed
     }
 
     private func triggerReadOnlyTimeoutLivenessProbe() {
@@ -961,56 +995,63 @@ actor CodexAppServerConnection {
         }
     }
 
-    private func runSingleFlightLivenessProbe(epoch: UInt64, timeout: TimeInterval) async -> Bool {
-        guard isConnected, isInitialized, connectionEpoch == epoch else { return false }
+    private func runSingleFlightLivenessProbe(epoch: UInt64, timeout: TimeInterval) async -> ProbeResult {
+        guard isConnected, isInitialized, connectionEpoch == epoch else { return .failed }
         if let existing = activeLivenessProbe {
             return await existing.task.value
         }
         nextLivenessProbeID &+= 1
         let probeID = nextLivenessProbeID
         let transport = self.transport
-        let probeTask = Task<Bool, Never> { [weak self] in
+        let activity = lastInboundActivity
+        let probeTask = Task<ProbeResult, Never> { [weak self] in
             do {
                 try await transport.sendPing(timeout: timeout)
-                guard !Task.isCancelled else { return false }
-                return await self?.recordLivenessProbeSucceeded(epoch: epoch, probeID: probeID) ?? false
+                guard !Task.isCancelled else { return .failed }
+                return await self?.recordLivenessProbeSucceeded(epoch: epoch, probeID: probeID) ?? .failed
             } catch {
-                guard !Task.isCancelled else { return false }
-                if error is CancellationError {
-                    return false
-                }
-                let wrapped: Error = (error as? CodexAppServerConnectionError)
-                    ?? CodexAppServerConnectionError.transport(error)
-                await self?.evictUnhealthyConnection(epoch: epoch, with: wrapped)
-                return false
+                guard !Task.isCancelled, !(error is CancellationError) else { return .failed }
+                return await self?.handleProbeFailure(error, epoch: epoch, activity: activity) ?? .failed
             }
         }
         activeLivenessProbe = (id: probeID, task: probeTask)
-        let alive = await probeTask.value
+        let result = await probeTask.value
         if activeLivenessProbe?.id == probeID {
             activeLivenessProbe = nil
         }
-        return alive
+        return result
     }
 
-    private func recordLivenessProbeSucceeded(epoch: UInt64, probeID: UInt64) -> Bool {
-        guard isConnected, isInitialized, connectionEpoch == epoch else { return false }
+    private func recordLivenessProbeSucceeded(epoch: UInt64, probeID: UInt64) -> ProbeResult {
+        guard isConnected, isInitialized, connectionEpoch == epoch else { return .failed }
         if activeLivenessProbe?.id == probeID {
             activeLivenessProbe = nil
         }
         lastInboundActivity = .now
-        return true
+        return .verified
     }
 
-    private func evictUnhealthyConnection(epoch: UInt64, with error: Error) {
-        guard isConnected, connectionEpoch == epoch else { return }
+    private func handleProbeFailure(
+        _ error: Error, epoch: UInt64, activity: ContinuousClock.Instant
+    ) -> ProbeResult {
+        guard isConnected, connectionEpoch == epoch else { return .failed }
+        if (error as? URLError)?.code == .timedOut {
+            // 探测期间可能已收到完整帧，或刚开始新的请求。取消、超时、已收到 ACK 的请求不再保护。
+            if lastInboundActivity != activity { return .deferred }
+            let oldestWrite = pendingResponses.values.compactMap { pending in
+                pending.acknowledgedResponse == nil ? pending.phase.writeStartedAt : nil
+            }.min()
+            if frameGrace.protectsPendingFrame(oldestWrite: oldestWrite, now: .now) { return .deferred }
+        }
         receiveTask?.cancel()
         receiveTask = nil
-        markDisconnected(with: error)
+        let wrapped = (error as? CodexAppServerConnectionError) ?? .transport(error)
+        markDisconnected(with: wrapped)
         let disconnectedEpoch = connectionEpoch
         Task { [weak self] in
             await self?.closeTransportIfStillAtEpoch(disconnectedEpoch)
         }
+        return .failed
     }
 
     private func closeTransportIfStillAtEpoch(_ epoch: UInt64) async {
@@ -1117,7 +1158,7 @@ actor CodexAppServerConnection {
         guard var pending = pendingResponses[id] else {
             return false
         }
-        pending.phase = .writeStarted
+        pending.phase = .writeStarted(at: .now)
         pendingResponses[id] = pending
         return true
     }
@@ -1214,7 +1255,7 @@ actor CodexAppServerConnection {
         if pending.method == "thread/list", pending.threadListObservation?.state != .settled {
             pending.threadListObservation?.state = .settled
             // 仅移除本地 pending 并恢复等待者，未取消底层 `transport.send` 任务，故归类为 `local_wait`。
-            let wasWriteStarted = pending.phase == .writeStarted
+            let wasWriteStarted = pending.phase.writeStartedAt != nil
             WorkspaceSwipeSignpost.recordCancel(
                 layer: .localWait,
                 mode: pending.rpcContext?.mode,
