@@ -626,8 +626,18 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock { requestedDirectoryPathsStorage }
     }
     private var requestedDirectoryPathsStorage: [String] = []
-    var requestedFileReadPaths: [String] = []
-    var requestedHistoryMediaIDs: [String] = []
+    // 同屏图片会并发读取媒体和回退文件，路径与读取上限必须属于同一次请求。
+    private var fileReadRequests: [(path: String, maxBytes: Int?)] = []
+    var requestedFileReadPaths: [String] {
+        requestLogLock.withLock { fileReadRequests.map(\.path) }
+    }
+    var requestedFileReadMaxBytes: [Int?] {
+        requestLogLock.withLock { fileReadRequests.map(\.maxBytes) }
+    }
+    private var requestedHistoryMediaIDsStorage: [String] = []
+    var requestedHistoryMediaIDs: [String] {
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage }
+    }
     var requestedHistoryOutputIDs: [String] = []
     var requestedCommandActionPaths: [String] = []
     var requestedCommandActionRuns: [RequestedCommandActionRun] = []
@@ -1015,7 +1025,6 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         }
     }
 
-    var requestedFileReadMaxBytes: [Int?] = []
     var fileReadHandler: ((String, Int?) async throws -> FileReadResponse)?
 
     func readFile(path: String) async throws -> FileReadResponse {
@@ -1023,8 +1032,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
-        requestedFileReadPaths.append(path)
-        requestedFileReadMaxBytes.append(maxBytes)
+        requestLogLock.withLock { fileReadRequests.append((path, maxBytes)) }
         if let fileReadHandler {
             return try await fileReadHandler(path, maxBytes)
         }
@@ -1039,7 +1047,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
-        requestedHistoryMediaIDs.append(id)
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage.append(id) }
         switch historyMediaResults[id] {
         case .success(let response):
             return response

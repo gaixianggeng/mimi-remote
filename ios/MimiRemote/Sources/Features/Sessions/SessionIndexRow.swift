@@ -30,8 +30,11 @@ enum SessionIndexRowDensity: Equatable {
     /// 来源图标的绘制尺寸，在前导槽里居中。
     static let runtimeIconSize: CGFloat = 14
 
-    /// 前导槽左缘到来源图标的距离；派生会话的连接线停在图标之前。
+    /// 前导槽左缘到来源图标的距离。
     static var runtimeIconInset: CGFloat { (compact.stateGutterWidth - runtimeIconSize) / 2 }
+
+    /// 几何图形左侧的未读点向前探出槽位的距离。层级线也要让出这段空间。
+    var geometricUnreadInset: CGFloat { self == .table ? 10 : 9 }
 
     /// 状态字形在槽内的绘制尺寸，比槽略小以便居中。
     var stateGlyphSize: CGFloat { 16 }
@@ -1241,7 +1244,7 @@ struct SessionIndexRow: View {
             .overlay(alignment: .leading) {
                 if isUnread && glyphState == .normal {
                     unreadIndicator(tokens: tokens, size: 5.5)
-                        .offset(x: density == .table ? -10 : -9)
+                        .offset(x: -density.geometricUnreadInset)
                 }
             }
         case .none:
