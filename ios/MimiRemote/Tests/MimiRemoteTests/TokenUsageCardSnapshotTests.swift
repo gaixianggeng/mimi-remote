@@ -5,13 +5,90 @@ import XCTest
 @testable import MimiRemote
 
 /// Token 使用量卡片只展示多运行时配额环（或单窗口进度条）。
-/// 这里只拍卡片本体，覆盖双/三运行时圆环、纯 Gemini 两环、单窗口进度条、空态及深色模式。
+/// 卡片本体使用快照，分组标题按真实渲染后的文字、热区和辅助功能状态断言。
 @MainActor
 final class TokenUsageCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
     /// iPhone 15/17 Pro 竖屏下卡片的实际可用宽度：屏宽 393 减去列表左右各 16。
     private let compactCardWidth: CGFloat = 361
     /// iPad detail 列下卡片的宽屏展示宽度。
     private let regularCardWidth: CGFloat = 700
+
+    func testQuotaHeaderKeepsSingleRowAndRefreshTargetAtDefaultSize() async throws {
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            let frames = try await renderQuotaHeader(
+                language: language, name: "Demo Mac Studio", width: regularCardWidth, size: .large
+            )
+            XCTAssertEqual(frames.title.midY, frames.name.midY, accuracy: 1)
+            XCTAssertLessThan(frames.title.maxX, frames.name.minX)
+            XCTAssertEqual(frames.name.midY, frames.refresh.midY, accuracy: 1)
+        }
+    }
+
+    func testQuotaHeaderWrapsLongNamesAndKeepsRefreshTargetAtAX5() async throws {
+        for (language, name) in [
+            // 48 字符上限的连续英文名，验证没有空格可断行时也不会挤进按钮。
+            (AppLanguage.english, "EngineeringResearchAndDevelopmentMainWorkstation"),
+            (.simplifiedChinese, "演示工作站一号 · 设计组的 Mac Studio")
+        ] {
+            let idle = try await renderQuotaHeader(language: language, name: name, width: 288, size: .accessibility5)
+            let busy = try await renderQuotaHeader(
+                language: language, name: name, width: 288, size: .accessibility5, refreshing: true
+            )
+            XCTAssertLessThan(idle.title.maxY, idle.name.minY)
+            XCTAssertGreaterThan(idle.name.height, 80, "长名称应完整换行，不能只显示带省略号的一行")
+            XCTAssertEqual(idle.name, busy.name)
+            XCTAssertEqual(idle.refresh, busy.refresh)
+        }
+    }
+
+    private func renderQuotaHeader(
+        language: AppLanguage, name: String, width: CGFloat, size: DynamicTypeSize, refreshing: Bool = false
+    ) async throws -> (title: CGRect, name: CGRect, refresh: CGRect) {
+        AppLanguage.store(language)
+        defer { AppLanguage.store(.simplifiedChinese) }
+        let suite = "QuotaHeader.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ids = ["settings.tokenUsage.title", "settings.tokenUsage.computerName", "settings.tokenUsage.refresh"]
+        let title = L10n.text("ui.remaining_quota")
+        var refreshCount = 0
+        var didActivate = false
+        let header = AccountUsageHeader(
+            title: title, computerName: name, showsDivider: false,
+            isRefreshing: refreshing, onRefresh: { refreshCount += 1 }
+        )
+        .environmentObject(ThemeStore(defaults: defaults))
+        .dynamicTypeSize(size)
+        .frame(maxHeight: .infinity, alignment: .top)
+        let snapshot = try await renderVisibleSnapshot(
+            of: header, size: CGSize(width: width, height: 720), scheme: .light,
+            sizeClass: width < regularCardWidth ? .compact : .regular, visible: ids
+        ) { root, _ in
+            let elements = self.findAccessibilityElements(identifiers: Set(ids), in: root)
+            guard let button = elements[ids[2]] else { return false }
+            XCTAssertEqual(elements[ids[0]]?.accessibilityLabel, title)
+            XCTAssertEqual(elements[ids[1]]?.accessibilityLabel, name)
+            XCTAssertTrue(button.accessibilityTraits.contains(.button))
+            XCTAssertEqual(button.accessibilityTraits.contains(.notEnabled), refreshing)
+            let key = refreshing ? "ui.refreshing_value_usage" : "ui.refresh_value_usage"
+            XCTAssertEqual(button.accessibilityLabel, L10n.format(key, "Token"))
+            if !refreshing && !didActivate {
+                didActivate = button.accessibilityActivate()
+                XCTAssertTrue(didActivate)
+            }
+            return true
+        }
+        let attachment = XCTAttachment(image: snapshot.image)
+        attachment.name = "quota-\(language.rawValue)-\(Int(width))-\(refreshing ? "busy" : "idle")"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertEqual(refreshCount, refreshing ? 0 : 1)
+        let frames = snapshot.frames
+        XCTAssertGreaterThanOrEqual(frames[2].width, 44)
+        XCTAssertGreaterThanOrEqual(frames[2].height, 44)
+        XCTAssertGreaterThanOrEqual(frames[2].minX - max(frames[0].maxX, frames[1].maxX), 7)
+        return (frames[0], frames[1], frames[2])
+    }
 
     func testMultiAgentRingsOnCompactWidth() {
         assertCard(

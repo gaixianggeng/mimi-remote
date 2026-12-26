@@ -18,6 +18,7 @@
 | 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
 | --- | --- | --- | --- |
 | iOS 失败消息重试 | 在首次重试尚未返回时再次点按，等新回复回显 | 同一条消息只重新提交一次，原气泡更新为已确认，列表不重复插入。再次失败后仍能重试 | [重试回归用例](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationSendNavigationTests.swift) |
+| iOS「我的」页剩余额度 | 最大辅助字号下展开和收起 iPad 侧栏，换用长电脑名，观察刷新前后 | 标题和电脑名可换行，文字与刷新热区分开，刷新中仍有读屏名称。普通字号空间充足时保持同一行 | [#1734](https://github.com/gaixianggeng/mimi-remote/issues/1734) · [额度布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |
 
 ## 如何更新
 
