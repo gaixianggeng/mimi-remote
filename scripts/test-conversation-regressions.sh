@@ -233,6 +233,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \
   -only-testing:MimiRemoteTests/ClaudeReplayCursorTests \
   -only-testing:MimiRemoteTests/AgyReplayRecoveryTests \
+  -only-testing:MimiRemoteTests/AgyReplayReadConnectionTests \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testAgyWorkspaceFailureWithAndWithoutSavedRows \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyHandshakeFailureIsSharedOnlyWithinOneLibraryTraversal \
   -only-testing:MimiRemoteTests/CodexHistoryStreamingTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCodexAppServerFakeSmokeCoversThreadTurnAndApproval \
