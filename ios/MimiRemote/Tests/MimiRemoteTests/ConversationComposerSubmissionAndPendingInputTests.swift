@@ -242,12 +242,16 @@ extension ConversationDataFlowTests {
     func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
         XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 48)
         XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 48)
+        XCTAssertEqual(
+            PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48),
+            48 + CompactBottomDockMetrics.interItemSpacing
+        )
         XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
             keyboardVisible: false, isEditing: false, isComposing: false,
             draft: ComposerState(), requiresAttention: true
         ))
         // 非阻断额度接近上限提示不触发 requiresAttention，空闲会话保持单行收起；
-        // 仅观察、电脑持有、目标告警或目标错误仍撑开输入卡。
+        // 仅观察、需要用户处理的电脑持有提示、目标告警或目标错误仍撑开输入卡。
         XCTAssertFalse(PhoneComposerPresentation.needsAttention(
             hasSessionControlNotice: false,
             hasOwnershipNotice: false,
@@ -277,6 +281,46 @@ extension ConversationDataFlowTests {
             hasOwnershipNotice: false,
             hasWarningGoal: false,
             hasGoalError: true
+        ))
+
+        // 电脑端运行中（如 AGY / Claude 桌面端执行中且无接管/等待/报错）不强制撑开单行输入卡。
+        let busyDesktopNotice = SessionOwnershipNotice(
+            sessionID: "s-agy-busy",
+            owner: ClaudeSessionOwner(entrypoint: "agy", kind: "desktop", status: "busy", pid: 42),
+            canTakeOver: false
+        )
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(nil))
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(busyDesktopNotice))
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-desktop-idle",
+                owner: ClaudeSessionOwner(entrypoint: "agy", kind: "desktop", status: "idle", pid: 42),
+                canTakeOver: false
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-claude-takeover",
+                owner: ClaudeSessionOwner(entrypoint: "cli", kind: "terminal", status: "idle", pid: 42),
+                canTakeOver: true
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-desktop-waiting",
+                owner: ClaudeSessionOwner(
+                    entrypoint: "agy", kind: "desktop", status: "waiting", pid: 42, waitingKind: .permission
+                ),
+                canTakeOver: false
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-takeover-failed",
+                owner: ClaudeSessionOwner(entrypoint: "cli", kind: "terminal", status: "idle", pid: 42),
+                canTakeOver: false,
+                failureMessage: "takeover failed"
+            )
         ))
     }
 
@@ -397,8 +441,13 @@ extension ConversationDataFlowTests {
         let composerBottomEdge = inputFrameInWindow.maxY + PhoneComposerPresentation.verticalInset
         let distanceFromScreenBottom = window.bounds.maxY - composerBottomEdge
         XCTAssertEqual(distanceFromScreenBottom, 38, accuracy: 2.5)
+        // 单行输入态下「+」作为独立 48pt 圆形按钮悬浮在输入胶囊左侧，输入框左沿为独立圆钮 + 间距 + 胶囊左内距让位。
+        XCTAssertGreaterThan(
+            inputFrameInWindow.minX,
+            8 + PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48) + 8
+        )
 
-        // 把列表略微向上滚一点，让正文滑入输入栏与底部安全区后方，验证底部安全区不透出正文像素。
+        // 把列表略微向上滚一点，让正文滑入输入栏与底部安全区后方，验证底部安全区采用轻透衰减而不是纯色遮挡。
         func findScrollView(in view: UIView) -> UIScrollView? {
             if let scroll = view as? UIScrollView, !(scroll is UITextView), scroll.contentSize.height > scroll.bounds.height {
                 return scroll
@@ -408,12 +457,16 @@ extension ConversationDataFlowTests {
             }
             return nil
         }
-        if let scrollView = findScrollView(in: host.view) {
-            let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
-            scrollView.contentOffset.y = max(0, maxOffsetY - 120)
-            host.view.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(100))
-        }
+        let scrollView = try XCTUnwrap(findScrollView(in: host.view))
+        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+        scrollView.contentOffset.y = max(0, maxOffsetY - 120)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+
+        // 轻透渐变底衬最底部不透明度低于 1.0，输入栏中段保持通透，下方安全区空隙不再用纯色完全挡住正文。
+        let maxBackdropOpacity = try XCTUnwrap(ConversationView.translucentComposerBackdropStops.last?.opacity)
+        XCTAssertLessThan(maxBackdropOpacity, 0.90)
+        XCTAssertGreaterThan(maxBackdropOpacity, 0.50)
 
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
         let image = renderer.image { _ in
@@ -436,7 +489,7 @@ extension ConversationDataFlowTests {
         ))
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // 采样底部安全区（距离底边 4pt..30pt）内所有像素：应均匀为深色画布色，不应出现高亮度正文文字。
+        // 采样底部安全区（距离底边 4pt..30pt）内所有像素：正文应经过柔和衰减但仍保持可见（高于纯深底色 19、低于刺眼原亮度）。
         let yStart = Int((window.bounds.maxY - 30) * scale)
         let yEnd = Int((window.bounds.maxY - 4) * scale)
         var maxLuminance = 0
@@ -447,10 +500,19 @@ extension ConversationDataFlowTests {
                 if lum > maxLuminance { maxLuminance = lum }
             }
         }
+        guard ConversationView.systemProvidesSoftScrollEdge, !UIAccessibility.isReduceTransparencyEnabled else {
+            XCTAssertLessThan(maxLuminance, 45, "旧系统或降低透明度时安全区应为实色")
+            return
+        }
+        XCTAssertGreaterThan(
+            maxLuminance,
+            40,
+            "底部安全区空隙应保持轻透渐变并柔和透出滚动正文（实测最大亮度 \(maxLuminance)）"
+        )
         XCTAssertLessThan(
             maxLuminance,
-            45,
-            "底部安全区不应在输入栏下方露出未淡出的亮色正文（实测最大亮度 \(maxLuminance)）"
+            145,
+            "底部安全区空隙应经过柔和衰减，避免原始全亮正文在底边突兀露出（实测最大亮度 \(maxLuminance)）"
         )
     }
 
@@ -2064,8 +2126,15 @@ extension ConversationSnapshotTests {
         store.sessions = [session]
         store.selectedSessionID = session.id
 
+        // 电脑运行和用量提示本身不再撑开输入框。用未发送草稿覆盖收起键盘后的展开态。
+        store.saveComposerDraft(
+            ComposerDraftSnapshot(text: "Check the layout", attachments: [], voiceDraftNeedsReview: false),
+            for: .session(session.id)
+        )
         let size = CGSize(width: 390, height: 500)
         let view = ComposerView(availableWidth: 374, initialGoalStatusExpanded: true)
+            // 草稿在 onAppear 恢复，快照只比较展开完成的布局。
+            .transaction { $0.disablesAnimations = true }
             .environmentObject(store)
             .environmentObject(theme)
             .environment(\.themeInterfaceStyle, theme.interfaceStyle)
