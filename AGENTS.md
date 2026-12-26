@@ -9,9 +9,16 @@
 | 报告或处理问题、操作 Issue、分支、PR、完成交付 | [问题归档与执行](docs/operations/agent-guides/issues.md) |
 | 选择或执行验证、交付或 push 前 | [本地验证](CONTRIBUTING.md#本地验证)，先用 `bash ./scripts/verify-change.sh --plan` 查看计划，再按同一模式执行 quick 或 full |
 | 改动运行时行为、UI、CLI 或协议后的端到端自验 | [运行时自验技能](.agents/skills/verify/SKILL.md)（`/verify`），按受影响栈真实构建运行并做边界探测 |
+| 开发或修复 UI、功能时 | 自动执行[独立产品验收](.agents/skills/product-review/SKILL.md)，按需查阅[产品体验记录](docs/design/product-quality.md) |
 | 开 PR 或更新已有 PR 前 | [Mac Studio 预验证](docs/operations/apple-ci.md)，有适用的 Apple 或根模块 Go 任务时默认先在 Studio 跑 |
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
 | 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |
+
+## 独立产品验收
+
+- 凡改动 UI 或产品功能（含无界面的 CLI、服务和跨端行为），主 Agent 在自验后、提交 PR 或交付前主动运行 `product-review`，无需用户提醒。纯文档、测试、工程维护等未改变产品体验或行为的改动跳过。
+- 启动不继承开发上下文的验收 Agent（`fork_turns="none"`），只交代用户目标、受检版本、环境和授权边界。验收者从真实入口自行探索，UI 要看实际渲染和交互过程。验收者不再派发验收。
+- 主 Agent 修复范围内的明确问题后，在最新版本重新自验并安排独立复验。交付时列明独立发现、修复与复验结果、待定取舍和未验范围。无法独立执行或缺少必要运行条件时标明阻塞，不得以自验代签。
 
 ## iPhone 和 iPad 真机验收
 

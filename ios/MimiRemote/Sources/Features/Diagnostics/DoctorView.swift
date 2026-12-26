@@ -253,366 +253,248 @@ struct DoctorView: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                introduction(tokens: tokens)
-                actionBar(tokens: tokens)
-                doctorContent(tokens: tokens)
-                if showsHistoryDiagnostics {
-                    historyContent(tokens: tokens)
+        Form {
+            Section {
+                statusRow(tokens: tokens)
+                if doctorState != .loading {
+                    Button {
+                        Task { await runDoctor() }
+                    } label: {
+                        SettingsValueLabel(
+                            title: L10n.text("ui.recheck"),
+                            systemImage: "arrow.clockwise",
+                            titleTint: tokens.accent,
+                            iconTint: tokens.accent
+                        )
+                    }
+                    .settingsStandardListRow()
+                    .disabled(activeOperation != nil)
+                    .accessibilityHint(L10n.text("ui.request_doctor_diagnosis_results_from_mac_assistant"))
+                    .accessibilityIdentifier("settings.doctor.recheck")
+                }
+            } header: {
+                SettingsGroupHeader(showsDivider: false)
+            } footer: {
+                if case .failed = doctorState {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.text("ui.check_the_mac_assistant_codex_cli_app_server"))
+                        historyAvailability
+                    }
+                    .settingsSectionFooterStyle()
                 }
             }
-            .settingsScrollContent()
+            .settingsGroupRowStyle()
+
+            if case .loaded(let document) = doctorState {
+                reportSections(document, tokens: tokens)
+            }
+
+            if showsHistoryDiagnostics {
+                historySection(tokens: tokens)
+            }
         }
-        .settingsCanvasBackground(tokens: tokens)
-        .navigationTitle(L10n.text("ui.diagnosis"))
+        .themedSettingsForm(tokens: tokens)
+        .settingsDetailPage(tokens: tokens)
+        .navigationTitle(L10n.text("ui.computer_diagnostics"))
+        .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .task {
-            guard doctorState == .idle else {
-                return
-            }
+            guard doctorState == .idle else { return }
             await runDoctor()
         }
     }
 
-    private func introduction(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(L10n.text("ui.check_the_mac_assistant_codex_cli_app_server"))
-                .font(themeStore.uiFont(.callout))
-                .foregroundStyle(tokens.secondaryText)
-            if !showsHistoryDiagnostics {
-                Text(L10n.text("ui.historical_diagnostics_are_only_displayed_after_developer_mode"))
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.secondaryText)
-            }
+    @ViewBuilder
+    private func statusRow(tokens: ThemeTokens) -> some View {
+        switch doctorState {
+        case .idle:
+            SettingsValueLabel(
+                title: L10n.text("ui.diagnostics_have_not_been_run_yet"),
+                value: L10n.text("ui.click_recheck_to_get_status_from_mac_assistant"),
+                systemImage: "stethoscope",
+                valueBelowTitle: true
+            )
+            .settingsStandardListRow()
+        case .loading:
+            loadingRow(L10n.text("ui.running_doctor"))
+        case .failed(let message):
+            SettingsValueLabel(
+                title: L10n.text("ui.diagnostic_request_failed"),
+                value: message,
+                systemImage: "exclamationmark.triangle.fill",
+                valueBelowTitle: true,
+                iconTint: tokens.warning
+            )
+            .textSelection(.enabled)
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.doctor.failure")
+        case .loaded(let document):
+            let report = document.report
+            let status = report.summaryStatus
+            SettingsValueLabel(
+                title: status.summaryTitle,
+                value: report.summaryDetail,
+                systemImage: status.symbol,
+                valueBelowTitle: true,
+                iconTint: status.tint(tokens)
+            )
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.doctor.summary")
         }
     }
 
-    private func actionBar(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                Task { await runDoctor() }
-            } label: {
-                if activeOperation == .doctor {
-                    Label(L10n.text("ui.under_inspection"), systemImage: "hourglass")
-                } else {
-                    Label(L10n.text("ui.recheck"), systemImage: "arrow.clockwise")
-                }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(tokens.primaryAction)
-            .foregroundStyle(tokens.primaryActionForeground)
-            .disabled(activeOperation != nil)
-            .accessibilityHint(L10n.text("ui.request_doctor_diagnosis_results_from_mac_assistant"))
-
-            if showsHistoryDiagnostics {
-                Button {
-                    Task { await runHistoryDiagnostics() }
-                } label: {
-                    if activeOperation == .history {
-                        Label(L10n.text("ui.load_historical_diagnostics"), systemImage: "hourglass")
-                    } else {
-                        Label(L10n.text("ui.historical_diagnosis"), systemImage: "clock.badge.questionmark")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .tint(tokens.accent)
-                .disabled(activeOperation != nil)
-            }
-
-            Spacer(minLength: 0)
+    private func loadingRow(_ title: String) -> some View {
+        HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            ProgressView().frame(width: SettingsLayoutMetrics.iconSlot)
+            Text(title).settingsTitleFont()
         }
+        .padding(.vertical, 10)
+        .settingsRow()
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
-    private func doctorContent(tokens: ThemeTokens) -> some View {
-        switch doctorState {
-        case .idle:
-            diagnosticPlaceholder(
-                title: L10n.text("ui.diagnostics_have_not_been_run_yet"),
-                message: L10n.text("ui.click_recheck_to_get_status_from_mac_assistant"),
-                systemImage: "stethoscope",
-                tokens: tokens
-            )
-        case .loading:
-            loadingCard(tokens: tokens)
-        case .failed(let message):
-            errorCard(message: message, tokens: tokens)
-        case .loaded(let document):
-            diagnosticReport(document, tokens: tokens)
-        }
-    }
-
-    private func loadingCard(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 12) {
-            ProgressView()
-            VStack(alignment: .leading, spacing: 3) {
-                Text(L10n.text("ui.running_doctor"))
-                    .font(themeStore.uiFont(.headline))
-                    .foregroundStyle(tokens.primaryText)
-                Text(L10n.text("ui.waiting_for_mac_assistant_to_return_check_results"))
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.secondaryText)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func errorCard(message: String, tokens: ThemeTokens) -> some View {
-        return VStack(alignment: .leading, spacing: 12) {
-            Label(L10n.text("ui.diagnostic_request_failed"), systemImage: "exclamationmark.triangle.fill")
-                .font(themeStore.uiFont(.headline))
-                .foregroundStyle(tokens.warning)
-            Text(message)
-                .font(themeStore.uiFont(.callout))
-                .foregroundStyle(tokens.primaryText)
-                .textSelection(.enabled)
-            Button {
-                Task { await runDoctor() }
-            } label: {
-                Label(L10n.text("ui.try_again"), systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.bordered)
-            .disabled(activeOperation != nil)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.red.opacity(0.22), lineWidth: 1)
-        }
-    }
-
-    private func diagnosticReport(_ document: DoctorDiagnosticDocument, tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            summaryCard(document.report, tokens: tokens)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text(L10n.text("ui.check_items"))
-                    .font(themeStore.uiFont(.headline))
-                    .foregroundStyle(tokens.primaryText)
-                ForEach(document.report.checks) { check in
-                    checkRow(check, tokens: tokens)
+    private func reportSections(_ document: DoctorDiagnosticDocument, tokens: ThemeTokens) -> some View {
+        let report = document.report
+        ForEach(report.groups) { group in
+            Section {
+                ForEach(group.checks) { check in
+                    DoctorCheckRow(check: check, status: group.status, tokens: tokens)
+                        .settingsStandardListRow()
                 }
+            } header: {
+                SettingsGroupHeader(title: group.status.title)
             }
+            .settingsGroupRowStyle()
+        }
 
-            rawJSONSection(
+        Section {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    LabeledContent(L10n.text("ui.service_version"), value: report.version.isEmpty ? L10n.text("ui.unknown") : report.version)
+                    LabeledContent(L10n.text("ui.listening_address"), value: report.listen.isEmpty ? L10n.text("ui.not_configured") : report.listen)
+                    Text(L10n.text("ui.check_the_mac_assistant_codex_cli_app_server"))
+                        .settingsCaptionStyle()
+                }
+                .settingsDetailFont()
+                .textSelection(.enabled)
+                .padding(.bottom, 14)
+            } label: {
+                SettingsValueLabel(title: L10n.text("ui.doctor_service_info"), systemImage: "server.rack")
+            }
+            .disclosureGroupStyle(SettingsDisclosureGroupStyle())
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.doctor.service")
+
+            rawJSONRow(
                 title: L10n.text("ui.doctor_raw_json"),
                 text: document.rawJSON,
                 isExpanded: $isRawJSONExpanded,
                 tokens: tokens
             )
+        } header: {
+            SettingsGroupHeader()
+        } footer: {
+            historyAvailability.settingsSectionFooterStyle()
         }
-    }
-
-    private func summaryCard(_ report: DoctorDiagnosticReport, tokens: ThemeTokens) -> some View {
-        let warningCount = report.checks.filter(\.isWarning).count
-        let hasWarnings = report.ok && warningCount > 0
-        let iconName = report.ok
-            ? (hasWarnings ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-            : "xmark.octagon.fill"
-        let statusColor: Color = report.ok
-            ? (hasWarnings ? tokens.warning : .green)
-            : .red
-
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: iconName)
-                    .font(.title2)
-                    .foregroundStyle(statusColor)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(report.ok ? (hasWarnings ? L10n.text("ui.service_available_reminders_available") : L10n.text("ui.service_available")) : L10n.text("ui.discover_issues_that_need_to_be_addressed"))
-                        .font(themeStore.uiFont(.headline))
-                        .foregroundStyle(tokens.primaryText)
-                    Text(report.ok
-                        ? (hasWarnings
-                            ? L10n.format(
-                                "ui.required_checks_passed_optional_suggestions",
-                                L10n.plural("ui.optional_suggestions_count", count: warningCount)
-                            )
-                            : L10n.text("ui.all_necessary_checks_by_doctor_passed"))
-                        : L10n.text("ui.check_out_the_suggestions_for_handling_failed_items"))
-                        .font(themeStore.uiFont(.footnote))
-                        .foregroundStyle(tokens.secondaryText)
-                }
-                Spacer(minLength: 0)
-            }
-
-            Divider()
-            LabeledContent(L10n.text("ui.service_version"), value: report.version.isEmpty ? L10n.text("ui.unknown") : report.version)
-            LabeledContent(L10n.text("ui.listening_address"), value: report.listen.isEmpty ? L10n.text("ui.not_configured") : report.listen)
-        }
-        .font(themeStore.uiFont(.callout))
-        .padding(16)
-        .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(tokens.border, lineWidth: 1)
-        }
-    }
-
-    private func checkRow(_ check: DoctorDiagnosticCheck, tokens: ThemeTokens) -> some View {
-        let iconName = check.ok
-            ? "checkmark.circle.fill"
-            : (check.isWarning ? "exclamationmark.triangle.fill" : "xmark.circle.fill")
-        let statusColor: Color = check.ok ? .green : (check.isWarning ? tokens.warning : .red)
-        let statusLabel = check.ok ? L10n.text("ui.passed") : (check.isWarning ? L10n.text("ui.reminder") : L10n.text("ui.failed_349c9e63"))
-
-        return HStack(alignment: .top, spacing: 12) {
-            Image(systemName: iconName)
-                .font(themeStore.uiFont(.body, weight: .semibold))
-                .foregroundStyle(statusColor)
-                .accessibilityLabel(statusLabel)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(check.displayName)
-                        .font(themeStore.uiFont(.subheadline).weight(.semibold))
-                        .foregroundStyle(tokens.primaryText)
-                    if check.displayName != check.name {
-                        Text(check.name)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(tokens.secondaryText)
-                    }
-                }
-                Text(check.displayMessage)
-                    .font(themeStore.uiFont(.callout))
-                    .foregroundStyle(tokens.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !check.ok, let fix = check.displayFix {
-                    Label(fix, systemImage: "wrench.and.screwdriver")
-                        .font(themeStore.uiFont(.footnote))
-                        .foregroundStyle(tokens.primaryText)
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .textSelection(.enabled)
-                }
-                if check.hasRawDiagnosticDetails {
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !check.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                LabeledContent(L10n.text("ui.doctor_raw_message"), value: check.message)
-                                    .textSelection(.enabled)
-                            }
-                            if let fix = check.fix?.trimmingCharacters(in: .whitespacesAndNewlines), !fix.isEmpty {
-                                LabeledContent(L10n.text("ui.doctor_raw_fix"), value: fix)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .font(themeStore.uiFont(.footnote))
-                        .foregroundStyle(tokens.secondaryText)
-                        .padding(.top, 2)
-                    } label: {
-                        Label(L10n.text("ui.mac_returned_raw_diagnostic_details"), systemImage: "doc.text.magnifyingglass")
-                            .font(themeStore.uiFont(.footnote))
-                            .foregroundStyle(tokens.secondaryText)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(14)
-        .background(tokens.codeBlock, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(check.ok ? tokens.border : statusColor.opacity(0.28), lineWidth: 1)
-        }
+        .settingsGroupRowStyle()
     }
 
     @ViewBuilder
-    private func historyContent(tokens: ThemeTokens) -> some View {
-        switch historyState {
-        case .idle:
-            EmptyView()
-        case .loading:
-            HStack(spacing: 10) {
-                ProgressView()
-                Text(L10n.text("ui.loading_historical_diagnostics"))
-                    .foregroundStyle(tokens.secondaryText)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 8) {
-                Label(L10n.text("ui.failed_to_load_historical_diagnostics"), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(tokens.warning)
-                Text(message)
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.secondaryText)
-                    .textSelection(.enabled)
-            }
-        case .loaded(let text):
-            rawJSONSection(
-                title: L10n.text("ui.historical_diagnostic_json"),
-                text: text,
-                isExpanded: $isHistoryJSONExpanded,
-                tokens: tokens
-            )
+    private var historyAvailability: some View {
+        if !showsHistoryDiagnostics {
+            Text(L10n.text("ui.historical_diagnostics_are_only_displayed_after_developer_mode"))
         }
     }
 
-    private func rawJSONSection(
+    private func historySection(tokens: ThemeTokens) -> some View {
+        Section {
+            if historyState == .loading {
+                loadingRow(L10n.text("ui.loading_historical_diagnostics"))
+            } else {
+                Button {
+                    Task { await runHistoryDiagnostics() }
+                } label: {
+                    SettingsValueLabel(
+                        title: L10n.text("ui.load_historical_diagnostics"),
+                        systemImage: "clock.arrow.circlepath",
+                        titleTint: tokens.accent,
+                        iconTint: tokens.accent
+                    )
+                }
+                .settingsStandardListRow()
+                .disabled(activeOperation != nil)
+                .accessibilityIdentifier("settings.doctor.history")
+            }
+            if case .failed(let message) = historyState {
+                SettingsValueLabel(
+                    title: L10n.text("ui.failed_to_load_historical_diagnostics"),
+                    value: message,
+                    systemImage: "exclamationmark.triangle",
+                    valueBelowTitle: true,
+                    iconTint: tokens.warning
+                )
+                .textSelection(.enabled)
+                .settingsStandardListRow()
+            }
+            if case .loaded(let text) = historyState {
+                rawJSONRow(
+                    title: L10n.text("ui.historical_diagnostic_json"),
+                    text: text,
+                    isExpanded: $isHistoryJSONExpanded,
+                    tokens: tokens
+                )
+            }
+        } header: {
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsGroupHeader(title: L10n.text("ui.historical_diagnosis"))
+                Text(L10n.text("ui.historical_diagnostics_may_display_the_local_machine_path"))
+                    .settingsCaptionStyle()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, SettingsLayoutMetrics.groupTitleBottomSpacing)
+            }
+            .listRowInsets(EdgeInsets(
+                top: 0, leading: SettingsLayoutMetrics.rowHorizontalInset,
+                bottom: 0, trailing: SettingsLayoutMetrics.rowHorizontalInset
+            ))
+        }
+        .settingsGroupRowStyle()
+    }
+
+    private func rawJSONRow(
         title: String,
         text: String,
         isExpanded: Binding<Bool>,
         tokens: ThemeTokens
     ) -> some View {
         DisclosureGroup(isExpanded: isExpanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
-                        UIPasteboard.general.string = text
-                    } label: {
-                        Label(L10n.text("ui.copy_original_json"), systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityHint(L10n.text("ui.copy_complete_diagnostic_content_to_clipboard"))
-                }
-
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(text)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(nil)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                }
-                .padding(12)
-                .background(tokens.codeBlock, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Button {
+                UIPasteboard.general.string = text
+            } label: {
+                SettingsValueLabel(
+                    title: L10n.text("ui.copy_original_json"),
+                    systemImage: "doc.on.doc",
+                    titleTint: tokens.accent,
+                    iconTint: tokens.accent
+                )
             }
-            .padding(.top, 8)
+            .buttonStyle(.plain)
+            .accessibilityHint(L10n.text("ui.copy_complete_diagnostic_content_to_clipboard"))
+            ScrollView(.horizontal) {
+                Text(text)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(tokens.primaryText)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+            .background(tokens.codeBlock, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.bottom, 12)
         } label: {
-            Label(title, systemImage: "chevron.left.forwardslash.chevron.right")
-                .font(themeStore.uiFont(.subheadline).weight(.semibold))
-                .foregroundStyle(tokens.primaryText)
+            SettingsValueLabel(title: title, systemImage: "chevron.left.forwardslash.chevron.right")
         }
-        .padding(14)
-        .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(tokens.border, lineWidth: 1)
-        }
-    }
-
-    private func diagnosticPlaceholder(
-        title: String,
-        message: String,
-        systemImage: String,
-        tokens: ThemeTokens
-    ) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: systemImage)
-        } description: {
-            Text(message)
-        }
-        .foregroundStyle(tokens.secondaryText)
-        .frame(maxWidth: .infinity, minHeight: 220)
+        .disclosureGroupStyle(SettingsDisclosureGroupStyle())
+        .settingsStandardListRow()
     }
 
     @MainActor
@@ -621,6 +503,7 @@ struct DoctorView: View {
             return
         }
         activeOperation = .doctor
+        isRawJSONExpanded = false
         doctorState = .loading
         defer { activeOperation = nil }
 
@@ -630,7 +513,7 @@ struct DoctorView: View {
             request.timeoutInterval = 20
             request.setValue("Bearer \(appStore.token)", forHTTPHeaderField: "Authorization")
             MimiProtocolContract.applyClientHeaders(to: &request)
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await diagnosticResponse(for: request)
             try Task.checkCancellation()
             doctorState = .loaded(try DoctorDiagnosticsParser.parseDoctorResponse(data: data, response: response))
         } catch is CancellationError {
@@ -666,7 +549,7 @@ struct DoctorView: View {
             request.timeoutInterval = 30
             request.setValue("Bearer \(appStore.token)", forHTTPHeaderField: "Authorization")
             MimiProtocolContract.applyClientHeaders(to: &request)
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await diagnosticResponse(for: request)
             try Task.checkCancellation()
             historyState = .loaded(try DoctorDiagnosticsParser.parseRawResponse(
                 data: data,
@@ -679,6 +562,31 @@ struct DoctorView: View {
         } catch {
             historyState = .failed(displayMessage(for: error))
         }
+    }
+
+    private func diagnosticResponse(for request: URLRequest) async throws -> (Data, URLResponse) {
+        #if DEBUG
+        // 截图模式只使用演示档案，诊断页也不应把请求发到演示地址。
+        if appStore.debugLaunchConfiguration.seedsStoreScreenshotUI, let url = request.url {
+            if ProcessInfo.processInfo.arguments.contains("--debug-doctor-unreachable") {
+                throw URLError(.cannotConnectToHost)
+            }
+            let sample = """
+            {"ok":true,"version":"1.0","listen":"localhost","checks":[
+                {"name":"token","ok":true,"message":"Configured"},
+                {"name":"projects","ok":true,"message":"Ready"},
+                {"name":"codex","ok":true,"message":"Ready"},
+                {"name":"tailscale","ok":false,"level":"warning","message":"Offline","fix":"Sign in"}
+            ]}
+            """
+            let data = Data((url.path == "/api/doctor" ? sample : "[]").utf8)
+            guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+                throw DoctorDiagnosticError.invalidHTTPResponse
+            }
+            return (data, response)
+        }
+        #endif
+        return try await URLSession.shared.data(for: request)
     }
 
     private func displayMessage(for error: Error) -> String {
@@ -699,5 +607,121 @@ struct DoctorView: View {
             // 未知 URL 错误保留稳定的中文说明和错误码，便于支持人员定位且不泄露底层英文文案。
             return L10n.format("ui.the_network_request_failed_error_code_value_please", urlError.errorCode)
         }
+    }
+}
+
+enum DoctorCheckStatus: CaseIterable {
+    // 显示顺序与服务端检查顺序无关，组内仍保留原顺序。
+    case failed, warning, passed
+
+    var title: String {
+        switch self {
+        case .failed: L10n.text("ui.doctor_failed_checks")
+        case .warning: L10n.text("ui.reminder")
+        case .passed: L10n.text("ui.passed")
+        }
+    }
+
+    var summaryTitle: String {
+        switch self {
+        case .failed: L10n.text("ui.discover_issues_that_need_to_be_addressed")
+        case .warning: L10n.text("ui.service_available_reminders_available")
+        case .passed: L10n.text("ui.service_available")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .failed: "xmark.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .passed: "checkmark.circle.fill"
+        }
+    }
+
+    func tint(_ tokens: ThemeTokens) -> Color {
+        switch self {
+        case .failed: .red
+        case .warning: tokens.warning
+        case .passed: tokens.success
+        }
+    }
+}
+
+extension DoctorDiagnosticReport {
+    struct CheckGroup: Identifiable {
+        let status: DoctorCheckStatus
+        let checks: [DoctorDiagnosticCheck]
+        var id: DoctorCheckStatus { status }
+    }
+
+    var groups: [CheckGroup] {
+        let grouped = Dictionary(grouping: checks) { check -> DoctorCheckStatus in
+            if check.ok { return .passed }
+            return check.isWarning ? .warning : .failed
+        }
+        return DoctorCheckStatus.allCases.compactMap { status in
+            grouped[status].map { CheckGroup(status: status, checks: $0) }
+        }
+    }
+
+    var summaryStatus: DoctorCheckStatus {
+        guard ok else { return .failed }
+        return checks.contains(where: \.isWarning) ? .warning : .passed
+    }
+
+    var summaryDetail: String {
+        switch summaryStatus {
+        case .failed: L10n.text("ui.check_out_the_suggestions_for_handling_failed_items")
+        case .warning:
+            L10n.format(
+                "ui.required_checks_passed_optional_suggestions",
+                L10n.plural("ui.optional_suggestions_count", count: checks.filter(\.isWarning).count)
+            )
+        case .passed: L10n.text("ui.all_necessary_checks_by_doctor_passed")
+        }
+    }
+}
+
+private struct DoctorCheckRow: View {
+    let check: DoctorDiagnosticCheck
+    let status: DoctorCheckStatus
+    let tokens: ThemeTokens
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(check.displayMessage)
+                if check.displayName.caseInsensitiveCompare(check.name) != .orderedSame {
+                    Text(check.name).font(.footnote.monospaced())
+                }
+                if check.hasRawDiagnosticDetails {
+                    Text(L10n.text("ui.mac_returned_raw_diagnostic_details"))
+                        .settingsCaptionStyle()
+                    if !check.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(check.message)
+                    }
+                    if let fix = check.fix?.trimmingCharacters(in: .whitespacesAndNewlines), !fix.isEmpty {
+                        Text(L10n.text("ui.doctor_raw_fix")).settingsCaptionStyle()
+                        Text(fix)
+                    }
+                }
+            }
+            .settingsDetailFont()
+            .foregroundStyle(tokens.primaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .padding(.bottom, 14)
+            .padding(.leading, SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing)
+        } label: {
+            SettingsValueLabel(
+                title: check.displayName,
+                value: check.displayFix,
+                systemImage: status.symbol,
+                valueBelowTitle: true,
+                iconTint: status.tint(tokens)
+            )
+            .accessibilityLabel([check.displayName, status.title, check.displayFix].compactMap { $0 }.joined(separator: ", "))
+        }
+        .disclosureGroupStyle(SettingsDisclosureGroupStyle())
     }
 }
