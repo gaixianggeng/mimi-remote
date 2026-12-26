@@ -294,6 +294,26 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(inset(landscape, .zero), 0)
     }
 
+    func testRestoredIPadKeyboardWithoutHeightRequiresExplicitShowAndCurrentWindow() {
+        let window = CGRect(x: 0, y: 0, width: 1376, height: 1032)
+        let restored = CGRect(x: 0, y: 534, width: 1376, height: 0)
+        func inset(_ frame: CGRect, show: Bool = true, active: Bool = true, local: Bool = true) -> CGFloat {
+            DesktopKeyboardInset.height(
+                window: window, bottomSafeArea: 20, keyboard: frame,
+                isActiveWindow: active, isLocal: local, isPadKeyboardShow: show
+            )
+        }
+        XCTAssertEqual(inset(restored), 478, "浮层退出后停靠键盘恢复，顶边仍有效")
+        XCTAssertEqual(inset(restored, show: false), 0, "普通零高帧不能把键盘重新顶起")
+        XCTAssertEqual(inset(restored, active: false), 0)
+        XCTAssertEqual(inset(restored, local: false), 0)
+        XCTAssertEqual(inset(CGRect(x: 0, y: 534, width: 1032, height: 0)), 0, "上一方向的宽度")
+        XCTAssertEqual(inset(CGRect(x: 210, y: 534, width: 340, height: 0)), 0, "浮动键盘")
+        XCTAssertEqual(inset(restored.offsetBy(dx: -110, dy: 0)), 0, "另一个窗口")
+        XCTAssertEqual(inset(restored.offsetBy(dx: 0, dy: 498)), 0, "收起在屏幕外")
+        XCTAssertEqual(inset(restored.offsetBy(dx: 0, dy: -534)), 0, "无有效顶边")
+    }
+
     func testPadComposerIgnoresOtherWindowsAndUndockedKeyboards() {
         let window = CGRect(x: 0, y: 0, width: 812, height: 1050)
         let keyboard = CGRect(x: -50, y: 730, width: 940, height: 390)

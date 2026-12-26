@@ -38,7 +38,8 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
                 "--debug-seed-ui"
             ]
         }
-        if name.contains("testModelGridKeepsDragDestination") {
+        if name.contains("testModelGridKeepsDragDestination")
+            || name.contains("testComposerVisibleWhenInspectorAttachesDuringEditing") {
             app.launchArguments += ["--debug-open-conversation", "--debug-seed-store-ui"]
         }
         if name.contains("testMCPToolApprovalShowsScopedTrustActions") {
@@ -549,6 +550,47 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertTrue(closeButton.waitForExistence(timeout: 5), "Inspector 展示期间应保留同一工具栏入口")
         closeButton.tap()
         XCTAssertTrue(inspectorContent.waitForNonExistence(timeout: 10), "关闭后不应残留 Sheet 或 attached Inspector")
+    }
+
+    func testComposerVisibleWhenInspectorAttachesDuringEditing() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "仅覆盖 iPad 的检视器切换")
+        try rotate(to: .portrait)
+        try skipUnlessRegularWorkbenchWidth("独立 Inspector 入口")
+        try XCTSkipUnless(app.frame.width < 1180 && app.frame.height >= 1180, "窗口旋转需跨过检视器分栏阈值")
+
+        let input = app.descendant(identifier: "composer.textInput")
+        let keyboard = app.keyboards.firstMatch
+        let inspector = app.descendant(identifier: "sessionDetail.inspector")
+        let panel = app.descendant(identifier: "sessionInspector.content")
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
+        input.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY + 1)
+
+        inspector.tap()
+        XCTAssertTrue(panel.waitForExistence(timeout: 8))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "详情浮层暂时收起键盘")
+        try rotate(to: .landscapeLeft)
+        XCTAssertTrue(panel.waitForExistence(timeout: 8))
+        XCTAssertTrue(inspector.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        if keyboard.exists {
+            XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY + 1, "检视器分栏期间也不能挡住输入框")
+        }
+        inspector.tap()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 8))
+
+        // 系统可能在浮层切换到右栏时自动恢复键盘。已出现时不能盖住输入框，
+        // 未出现时应能直接点按重新编辑，无需先转回竖屏。
+        if !keyboard.exists {
+            XCTAssertTrue(input.isHittable)
+            input.tap()
+        }
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(input.frame.maxY, keyboard.frame.minY + 1)
+        XCTAssertTrue(input.isHittable)
+        let options = app.descendant(identifier: "composer.options")
+        XCTAssertTrue(options.isHittable)
+        XCTAssertLessThanOrEqual(options.frame.maxY, keyboard.frame.minY + 1)
     }
 
     func testWideIPadFloatingSidebarDragDoesNotStealSessionRowGestures() throws {

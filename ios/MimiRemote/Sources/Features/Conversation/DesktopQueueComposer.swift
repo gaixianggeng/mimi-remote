@@ -1082,6 +1082,7 @@ struct ConversationKeyboardReader: UIViewRepresentable {
             guard let window else { return }
             center.addObserver(self, selector: #selector(keyboardChanged), name: UIWindow.didResignKeyNotification, object: window)
             for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification,
+                         UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification,
                          UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification] {
                 center.addObserver(self, selector: #selector(keyboardChanged), name: name, object: nil)
             }
@@ -1098,10 +1099,15 @@ struct ConversationKeyboardReader: UIViewRepresentable {
                 return
             }
             let endFrame = window.convert(frame, from: screen.coordinateSpace)
+            let isShow = notification.name == UIResponder.keyboardWillShowNotification
+                || notification.name == UIResponder.keyboardDidShowNotification
+            // 正常键盘由帧变化处理，额外的显示通知只补 iPad 上丢失的高度。
+            if isShow && (window.traitCollection.userInterfaceIdiom != .pad || endFrame.height != 0) { return }
             let height = DesktopKeyboardInset.height(
                 window: window.bounds, bottomSafeArea: window.safeAreaInsets.bottom, keyboard: endFrame,
                 isActiveWindow: window.isKeyWindow && window.windowScene?.activationState == .foregroundActive,
-                isLocal: notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool ?? true
+                isLocal: notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool ?? true,
+                isPadKeyboardShow: isShow
             )
             onChange?(height, height > 0 ? max(window.bounds.minY, endFrame.minY) : nil)
         }
@@ -1111,9 +1117,16 @@ struct ConversationKeyboardReader: UIViewRepresentable {
 enum DesktopKeyboardInset {
     static func height(
         window: CGRect, bottomSafeArea: CGFloat, keyboard: CGRect,
-        isActiveWindow: Bool = true, isLocal: Bool = true
+        isActiveWindow: Bool = true, isLocal: Bool = true, isPadKeyboardShow: Bool = false
     ) -> CGFloat {
-        guard isActiveWindow, isLocal, !window.isEmpty, !keyboard.isEmpty else { return 0 }
+        guard isActiveWindow, isLocal, !window.isEmpty else { return 0 }
+        // iPad 竖屏详情浮层转为横屏右栏时，系统会恢复键盘，但显示通知可能只有
+        // 正确的顶边和宽度。仅在明确显示、双边吻合当前窗口时补齐到底部的距离。
+        if isPadKeyboardShow, keyboard.height == 0, keyboard.minY > window.minY,
+           abs(keyboard.minX - window.minX) <= 1, abs(keyboard.maxX - window.maxX) <= 1 {
+            return max(0, window.maxY - keyboard.minY - bottomSafeArea)
+        }
+        guard !keyboard.isEmpty else { return 0 }
         let overlap = window.intersection(keyboard)
         guard !overlap.isNull, overlap.maxY >= window.maxY - 1, overlap.width >= window.width - 1 else { return 0 }
         return max(0, overlap.height - bottomSafeArea)
