@@ -53,7 +53,10 @@ final class A2UIVisualUITests: XCTestCase {
             XCTAssertEqual(checklist.value as? String, "50%")
             retainScreenshot(app, as: "a2ui-local-accents-\(mode)")
 
-            app.buttons["a2ui.debug.accent.theme"].tap()
+            let restore = app.buttons["a2ui.debug.accent.theme"]
+            XCTAssertGreaterThanOrEqual(restore.frame.height, 44)
+            // 点文字上方的留白，验证整个标签区域都能触发恢复主题。
+            restore.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
             XCTAssertTrue(choice.waitForExistence(timeout: 5))
             XCTAssertTrue(choice.isSelected)
             XCTAssertTrue((ring.value as? String)?.contains("75") == true)

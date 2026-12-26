@@ -143,6 +143,7 @@ struct DebugA2UIP0GalleryFixture: View {
             } label: {
                 Text(verbatim: "Use theme for first ring")
                     .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityIdentifier("a2ui.debug.accent.theme")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 16)], alignment: .leading) {
