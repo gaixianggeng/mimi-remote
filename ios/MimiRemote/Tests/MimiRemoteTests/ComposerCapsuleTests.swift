@@ -113,4 +113,150 @@ final class ComposerCapsuleTests: XCTestCase {
             }
         }
     }
+
+    func testDesktopRunningSessionStaysSingleLineUntilExpandedAndKeepsUniformLockedModelSpacing() async throws {
+        let suite = "DesktopRunningComposer.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("dark", forKey: "appearance.theme.mode")
+        let theme = ThemeStore(defaults: defaults)
+        let appStore = makeIsolatedAppStore()
+        let conversationStore = ConversationStore()
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore()
+        )
+        let project = AgentProject(id: "p-agy", name: "mimi-remote", path: "/tmp/mimi")
+        let session = AgentSession(
+            id: "s-agy-desktop",
+            projectID: project.id,
+            project: project.name,
+            dir: project.path,
+            title: "AGY Desktop Running",
+            status: "running",
+            source: "agy",
+            runtimeProvider: "agy",
+            resumeID: "s-agy-desktop",
+            createdAt: Date(timeIntervalSince1970: 1_785_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_785_000_000),
+            canAcceptDirectInput: false,
+            claudeOwner: ClaudeSessionOwner(entrypoint: "desktop", kind: "desktop", status: "busy", pid: 777)
+        )
+        sessionStore.projects = [project]
+        sessionStore.sidebarProjects = [project]
+        sessionStore.sessions = [session]
+        sessionStore.selectedProjectID = project.id
+        sessionStore.selectedSessionID = session.id
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+        func renderComposer(keyboardVisible: Bool) async throws -> (add: CGRect, model: CGRect, height: CGFloat) {
+            let add = ComposerModelEntryTriggerBridge()
+            let model = ComposerModelEntryTriggerBridge()
+            let root = ComposerView(availableWidth: 374)
+                .padding(.horizontal, 8)
+                .environmentObject(sessionStore)
+                .environmentObject(conversationStore)
+                .environmentObject(theme)
+                .environment(\.phoneConversationKeyboardVisible, keyboardVisible)
+                .environment(\.phoneConversationDetailIsActive, true)
+                .environment(\.horizontalSizeClass, .compact)
+                .environment(\.colorScheme, .dark)
+                .environment(\.composerAddContentEntryTriggerBridge, add)
+                .environment(\.composerModelEntryTriggerBridge, model)
+                .defaultAppStorage(defaults)
+            let host = UIHostingController(rootView: root)
+            host.safeAreaRegions = []
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+            window.overrideUserInterfaceStyle = .dark
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            // 无 VoiceOver 的独立测试进程可能没有 SwiftUI 辅助节点，直接读取真实布局坐标。
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (!add.isRegistered || (keyboardVisible && model.triggerFrameInGlobal.isEmpty)),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(add.isRegistered)
+            XCTAssertFalse(model.isRegistered, "不可编辑模型不应注册打开模型选择器的动作")
+            let height = host.sizeThatFits(in: window.bounds.size).height
+            return (add.triggerFrameInGlobal, model.triggerFrameInGlobal, height)
+        }
+
+        let idle = try await renderComposer(keyboardVisible: false)
+        XCTAssertEqual(idle.add.height, ConversationMetrics.collapsedComposerHeight, accuracy: 1)
+        XCTAssertEqual(idle.add.width, idle.add.height, accuracy: 1)
+        XCTAssertEqual(idle.height, idle.add.height, accuracy: 1, "空草稿不应被状态托盘撑高")
+        XCTAssertTrue(idle.model.isEmpty)
+
+        let expanded = try await renderComposer(keyboardVisible: true)
+        XCTAssertEqual(expanded.add.height, ConversationMetrics.hitTarget, accuracy: 1)
+        XCTAssertGreaterThan(expanded.model.width, 52, "锁定模型控件应完整显示图标与模型标题")
+        XCTAssertEqual(expanded.model.minX - expanded.add.maxX, 4, accuracy: 1)
+        XCTAssertEqual(expanded.model.midY, expanded.add.midY, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、编辑器和工具栏")
+    }
+
+    func testCollapsedComposerDiscoversTakeoverAndExpandsWhenComputerBecomesIdle() async throws {
+        let project = AgentProject(id: "demo", name: "Demo", path: "/tmp/demo")
+        var session = makeSession(id: "held", projectID: project.id, title: "Demo", status: "running", source: "claude")
+        session.canAcceptDirectInput = false
+        session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: 1)
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: [])
+        client.sessionSupportsThreadTakeoverResult = true
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        XCTAssertNil(store.claudeTakeoverSupport)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let add = ComposerModelEntryTriggerBridge()
+        let root = ComposerView(availableWidth: 374)
+            .environmentObject(store)
+            .environmentObject(store.conversationStore)
+            .environmentObject(ThemeStore())
+            .environment(\.composerAddContentEntryTriggerBridge, add)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .environment(\.phoneConversationDetailIsActive, true)
+            .environment(\.horizontalSizeClass, .compact)
+        let host = UIHostingController(rootView: root)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 400)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        func assertExpanded(_ expanded: Bool, line: UInt = #line) async throws {
+            host.view.layoutIfNeeded()
+            let expected = expanded ? ConversationMetrics.hitTarget : ConversationMetrics.collapsedComposerHeight
+            let deadline = ContinuousClock.now + .seconds(3)
+            while (store.claudeTakeoverSupport == nil || abs(add.triggerFrameInGlobal.height - expected) >= 1),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(store.claudeTakeoverSupport?.supported, true, line: line)
+            XCTAssertEqual(add.triggerFrameInGlobal.height, expected, accuracy: 1, line: line)
+        }
+
+        try await assertExpanded(false)
+        session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "idle", pid: 1)
+        store.sessions = [session]
+        try await assertExpanded(true)
+        XCTAssertEqual(store.selectedOwnershipNotice?.canTakeOver, true)
+
+        session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: 1)
+        store.sessions = [session]
+        try await assertExpanded(false)
+        session.cwdMissing = true
+        store.sessions = [session]
+        try await assertExpanded(true)
+    }
 }
