@@ -126,12 +126,13 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
     switch (classified.kind) {
       case "request": {
         const finishRequest = active.beginClientRequest();
-        replay?.onRequest(classified.frame.method);
+        // 只调度应答，绝不延迟分派写操作；连接换代后不能再执行排队的旧请求。
+        const priority = replay?.prioritizeReply(classified.frame.method) ?? false;
         const task = deps.router
           .dispatch(classified.frame, { session: active, generation })
           .then((response) => {
-            active.respond(response, generation);
-            replay?.onResponse(classified.frame.method);
+            active.respond(response, generation, priority);
+            if (priority) replay?.afterPriorityReply(classified.frame.method);
           });
         inflight.add(task);
         const settled = () => {

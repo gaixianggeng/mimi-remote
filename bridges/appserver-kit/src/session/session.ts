@@ -84,7 +84,7 @@ export class Session {
 
   /** 建议只属于看到本轮完成的连接，不入重放环，也不补给重连或新订阅者。 */
   publishTransient(frame: OutboundFrame, generation: number): void {
-    if (this.isCurrent(generation)) this.notify(frame);
+    if (this.isCurrent(generation)) this.sendOrdered(frame);
   }
 
   detach(generation: number): void {
@@ -106,9 +106,13 @@ export class Session {
    * 请求的响应只发给发起请求的当前连接，不入环也不打序号：重连从不补发响应，
    * 入环只会让大历史响应挤掉尚未确认的通知（#910）。连接已被替换时直接丢弃。
    */
-  respond(frame: OutboundFrame, generation: number): void {
+  respond(frame: OutboundFrame, generation: number, priority = false): void {
     if (generation !== this.generation || !this.sink) return;
-    this.sink(frame);
+    if (priority || !this.deliveryQueue) {
+      this.sink(frame);
+      return;
+    }
+    this.sendOrdered(frame);
   }
 
   /** attach 应答写出之后再补发积压帧，保证客户端先看到应答。 */
@@ -125,10 +129,10 @@ export class Session {
   }
 
   private deliver(entry: SequencedFrame): void {
-    this.notify(entry.frame, entry);
+    this.sendOrdered(entry.frame, entry);
   }
 
-  private notify(frame: OutboundFrame, entry?: SequencedFrame): void {
+  private sendOrdered(frame: OutboundFrame, entry?: SequencedFrame): void {
     const sink = this.sink;
     if (!sink) return;
     if (!this.deliveryQueue) {
