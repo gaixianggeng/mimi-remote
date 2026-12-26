@@ -33,6 +33,7 @@ struct ComposerLayoutSelection: Equatable {
     let lease: SessionSelectionLease
     let text: String
     let range: NSRange
+    let readingLocation: Int?
 
     func restore(in editor: CommandSubmitTextView) {
         // 只接手相同正文上的 UTF-16 位置，不能用规范等价的 String 比较替代。
@@ -40,6 +41,8 @@ struct ComposerLayoutSelection: Equatable {
               let current = editor.text, current.utf16.elementsEqual(text.utf16),
               range == TextSelectionPolicy.clampedRange(range, in: current) else { return }
         editor.selectedRange = range
+        editor.layoutIfNeeded()
+        editor.restoreViewport(readingLocation: readingLocation)
     }
 }
 
@@ -77,9 +80,16 @@ final class ComposerTextSubmitBridge {
         activeTextView?.isFirstResponder == true
     }
 
+    var hasActiveComposition: Bool {
+        isEditing && activeTextView?.hasMarkedText == true
+    }
+
     func layoutSelection(for lease: SessionSelectionLease) -> ComposerLayoutSelection? {
         guard let editor = activeTextView, editor.isFirstResponder, !editor.hasMarkedText else { return nil }
-        return ComposerLayoutSelection(lease: lease, text: editor.text ?? "", range: editor.selectedRange)
+        return ComposerLayoutSelection(
+            lease: lease, text: editor.text ?? "", range: editor.selectedRange,
+            readingLocation: editor.readingLocation
+        )
     }
 
     /// 恢复面板时用来找当前窗口的呈现链。
@@ -601,7 +611,7 @@ final class CommandSubmitTextView: UITextView {
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
     private var lastReportedLayoutWidth: CGFloat = 0
-    private var visibleCaretBeforeResize: Int?
+    private var visibleSelectionBeforeResize: NSRange?
 
     override var frame: CGRect {
         willSet { captureCaretBeforeResize(to: newValue.width) }
@@ -614,21 +624,47 @@ final class CommandSubmitTextView: UITextView {
     private var editableCaret: UITextPosition? {
         guard isFirstResponder, !isRetiredFromComposer,
               !isTracking, !isDragging, !isDecelerating,
-              let selection = selectedTextRange, selection.isEmpty else {
+              let selection = selectedTextRange else {
             return nil
         }
         return selection.end
     }
 
-    // UIKit 在宽度改变时可能先重置滚动位置。只跟随原本可见的插入点，
+    // 换树时旧编辑器会消失。用户正在翻阅草稿时记住视口顶部的字符，不能直接跳到选区。
+    fileprivate var readingLocation: Int? {
+        let visible = bounds.inset(by: adjustedContentInset)
+        guard let caret = selectedTextRange?.end, !visible.isEmpty,
+              !visible.intersects(caretRect(for: caret)),
+              let top = closestPosition(to: CGPoint(x: visible.minX + textContainerInset.left, y: visible.minY + 1))
+        else { return nil }
+        return offset(from: beginningOfDocument, to: top)
+    }
+
+    fileprivate func restoreViewport(readingLocation: Int?) {
+        let visible = bounds.inset(by: adjustedContentInset)
+        if let readingLocation, let top = position(from: beginningOfDocument, offset: readingLocation) {
+            let target = caretRect(for: top).minY - textContainerInset.top
+            let bottom = contentSize.height - bounds.height + adjustedContentInset.bottom
+            contentOffset.y = max(-adjustedContentInset.top, min(bottom, target))
+        } else if let caret = editableCaret {
+            let rect = caretRect(for: caret)
+            if rect.maxY > visible.maxY {
+                contentOffset.y += rect.maxY - visible.maxY
+            } else if rect.minY < visible.minY {
+                contentOffset.y -= visible.minY - rect.minY
+            }
+        }
+    }
+
+    // UIKit 在宽度改变时可能先重置滚动位置。只跟随原本可见的插入点或选区末端，
     // 组词时也只滚动视口，不改候选文本、选区或焦点。手动翻阅草稿时不跟随。
     private func captureCaretBeforeResize(to width: CGFloat) {
         guard abs(width - bounds.width) > 0.5, bounds.width > 0,
               abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
-        visibleCaretBeforeResize = nil
+        visibleSelectionBeforeResize = nil
         guard let caret = editableCaret,
               bounds.inset(by: adjustedContentInset).intersects(caretRect(for: caret)) else { return }
-        visibleCaretBeforeResize = selectedRange.location
+        visibleSelectionBeforeResize = selectedRange
     }
 
     func retireFromComposer() {
@@ -643,16 +679,10 @@ final class CommandSubmitTextView: UITextView {
             return
         }
         lastReportedLayoutWidth = bounds.width
-        let location = visibleCaretBeforeResize
-        visibleCaretBeforeResize = nil
-        if let location, location == selectedRange.location, let caret = editableCaret {
-            let rect = caretRect(for: caret)
-            let visible = bounds.inset(by: adjustedContentInset)
-            if rect.maxY > visible.maxY {
-                contentOffset.y += rect.maxY - visible.maxY
-            } else if rect.minY < visible.minY {
-                contentOffset.y -= visible.minY - rect.minY
-            }
+        let selection = visibleSelectionBeforeResize
+        visibleSelectionBeforeResize = nil
+        if selection == selectedRange {
+            restoreViewport(readingLocation: nil)
         }
         onContentLayoutChanged?(self)
     }

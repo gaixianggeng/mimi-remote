@@ -1262,6 +1262,9 @@ struct ComposerView: View {
                     }
                 },
                 onCompositionStateChange: { isComposing in
+                    if !isComposing {
+                        composerLayoutHandoff?.onCompositionEnded?()
+                    }
                     if isComposerTextComposing != isComposing {
                         isComposerTextComposing = isComposing
                     }

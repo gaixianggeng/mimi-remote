@@ -9,9 +9,13 @@ final class MessageTextSelectionTests: XCTestCase {
         try await withResizingComposer { input in
             let draft = input.text ?? ""
             let length = (draft as NSString).length
-            for location in [length, length * 2 / 3] {
+            for selection in [
+                NSRange(location: length, length: 0),
+                NSRange(location: length * 2 / 3, length: 0),
+                NSRange(location: length - 15, length: 5)
+            ] {
                 input.frame.size = CGSize(width: 844, height: 271)
-                input.selectedRange = NSRange(location: location, length: 0)
+                input.selectedRange = selection
                 input.layoutIfNeeded()
                 let position = try XCTUnwrap(input.selectedTextRange?.end)
                 let initial = input.caretRect(for: position)
@@ -27,7 +31,7 @@ final class MessageTextSelectionTests: XCTestCase {
                 let caret = input.caretRect(for: try XCTUnwrap(input.selectedTextRange?.end))
                 XCTAssertGreaterThanOrEqual(caret.minY, input.bounds.minY - 1)
                 XCTAssertLessThanOrEqual(caret.maxY, input.bounds.maxY + 1)
-                XCTAssertEqual(input.selectedRange, NSRange(location: location, length: 0))
+                XCTAssertEqual(input.selectedRange, selection)
                 XCTAssertEqual(input.text, draft)
                 XCTAssertTrue(input.isFirstResponder)
             }

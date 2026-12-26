@@ -22,20 +22,28 @@ final class ComposerLayoutHandoff {
     static let restoreWindow: TimeInterval = 3
 
     // 换树时新输入框可能先于旧输入框的 onDisappear 登记，sheet 里也可能同时有另一个输入框。
-    private var composers: [UUID: () -> Snapshot] = [:]
+    private var composers: [UUID: (bridge: ComposerTextSubmitBridge?, snapshot: () -> Snapshot)] = [:]
+    var onCompositionEnded: (() -> Void)?
+
+    // 在换树的最后一刻读取 UIKit，避免输入法已经组词而 SwiftUI 状态还在等待下一轮回写。
+    var hasActiveComposition: Bool {
+        composers.values.contains { $0.bridge?.hasActiveComposition == true }
+    }
+
     private var pending: (snapshot: Snapshot, capturedAt: Date)?
 
-    func register(_ id: UUID, snapshot: @escaping () -> Snapshot) {
-        composers[id] = snapshot
+    func register(_ id: UUID, bridge: ComposerTextSubmitBridge? = nil, snapshot: @escaping () -> Snapshot) {
+        composers[id] = (bridge, snapshot)
     }
 
     func unregister(_ id: UUID) {
         composers[id] = nil
+        onCompositionEnded?()
     }
 
     /// 只在换树前调用：此时旧输入框仍在窗口里，焦点和面板都是真实状态。
     func capture(now: Date = Date()) {
-        let snapshots = composers.values.map { $0() }
+        let snapshots = composers.values.map { $0.snapshot() }
         guard let snapshot = snapshots.first(where: \.isEditing)
             ?? snapshots.first(where: { $0.panel != nil }) else {
             pending = nil
@@ -110,7 +118,7 @@ extension ComposerView {
     /// 在 onAppear 里、草稿范围切换之后调用。
     func attachLayoutHandoff() {
         guard let handoff = composerLayoutHandoff else { return }
-        handoff.register(composerInstanceID) { layoutHandoffSnapshot }
+        handoff.register(composerInstanceID, bridge: composerTextSubmitBridge) { layoutHandoffSnapshot }
         guard let snapshot = handoff.consume(scope: activeComposerDraftScope) else { return }
         if snapshot.isEditing {
             // 复用“点开输入框”的一次性焦点请求，由新的 UITextView 自己接手第一响应者。

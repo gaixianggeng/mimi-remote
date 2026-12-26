@@ -20,6 +20,17 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         actions.forEach { $0() }
     }
 
+    func testDeferredWideTreeGivesNarrowWindowTheFullEditorWidth() {
+        for width: CGFloat in [472, 784, 859, 860, 1032] {
+            let layout = WorkbenchLayout(
+                containerWidth: width, horizontalSizeClass: width < 760 ? .compact : .regular,
+                isPad: true, keepsCompactNavigation: false
+            )
+            XCTAssertTrue(layout.usesFloatingSidebarSurface, "组词期间保留原来的导航树")
+            XCTAssertEqual(layout.hasRoomForFloatingSidebar, width >= 860)
+        }
+    }
+
     func testCommitWaitsForNextTurnWithoutSizeTransition() {
         let gate = makeGate()
         var commits = 0
@@ -185,7 +196,8 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         store.sessionsByID[session.id] = session
         store.selectedSessionID = session.id
         store.sessionControlStateByID[session.id] = .takenOver
-        let handoff = ComposerLayoutHandoff()
+        let gate = makeGate()
+        let handoff = gate.composerHandoff
         func root(_ id: Int) -> some View {
             ComposerView(availableWidth: 398)
                 .id(id)
@@ -198,12 +210,47 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         defer { hosted.teardown() }
         var active = try XCTUnwrap(editor(in: hosted.host.view))
         XCTAssertTrue(active.becomeFirstResponder())
-        let draft = "编辑🧩\n继续验证草稿"
+        // UIKit 已经开始组词，回写 SwiftUI 前跨过分界也不能把旧编辑器换掉。
+        active.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        active.delegate?.textViewDidChange?(active)
+        var commits: [Int] = []
+        gate.request { commits.append(1) }
+        runScheduled()
+        hosted.pump()
+        XCTAssertTrue(handoff.hasActiveComposition)
+        XCTAssertNotNil(active.markedTextRange)
+        XCTAssertTrue(commits.isEmpty)
+        let end = gate.sizeTransitionWillBegin()
+        gate.request { commits.append(2) }
+        runScheduled()
+        end()
+        XCTAssertTrue(commits.isEmpty)
+        active.insertText("你好")
+        active.delegate?.textViewDidChange?(active)
+        hosted.pump()
+        XCTAssertTrue(commits.isEmpty)
+        runScheduled()
+        XCTAssertFalse(handoff.hasActiveComposition)
+        XCTAssertEqual(commits, [2])
+        XCTAssertEqual(active.text, "你好")
+        let draft = "编辑🧩\n继续验证草稿" + String(repeating: "长草稿 0123456789 ", count: 125)
         active.text = draft
         active.delegate?.textViewDidChange?(active)
         hosted.pump()
-        for (index, range) in [NSRange(location: 6, length: 0), (draft as NSString).range(of: "🧩")].enumerated() {
+        let ranges = [
+            NSRange(location: draft.utf16.count, length: 0),
+            NSRange(location: 850, length: 0),
+            (draft as NSString).range(of: "🧩")
+        ]
+        for (index, range) in ranges.enumerated() {
             active.selectedRange = range
+            hosted.pump()
+            let originalEnd = try XCTUnwrap(active.selectedTextRange?.end)
+            let y = max(0, active.caretRect(for: originalEnd).maxY - active.bounds.height)
+            active.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            active.layoutIfNeeded()
+            let original = active.caretRect(for: originalEnd)
+            XCTAssertTrue(active.bounds.intersects(original), "原选区 \(original) 应在 \(active.bounds) 内")
             handoff.capture()
             hosted.host.rootView = root(index + 1)
             hosted.pump()
@@ -212,11 +259,24 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
             XCTAssertTrue(replacement.isFirstResponder)
             XCTAssertEqual(replacement.text, draft)
             XCTAssertEqual(replacement.selectedRange, range)
+            let end = try XCTUnwrap(replacement.selectedTextRange?.end)
+            let rect = replacement.caretRect(for: end)
+            XCTAssertTrue(replacement.bounds.intersects(rect), "位置 \(range.location) 的选区末端 \(rect) 应在 \(replacement.bounds) 内")
             active = replacement
         }
+        active.selectedRange = NSRange(location: draft.utf16.count - 8, length: 5)
+        active.setContentOffset(.zero, animated: false)
+        active.layoutIfNeeded()
+        handoff.capture()
+        hosted.host.rootView = root(ranges.count + 1)
+        hosted.pump()
+        let reading = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertEqual(reading.selectedRange, NSRange(location: draft.utf16.count - 8, length: 5))
+        XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1,
+                       "主动上滚阅读时，切换布局不能把视口拖回文末选区")
         handoff.capture()
         store.reserveSelectionIntent()
-        hosted.host.rootView = root(3)
+        hosted.host.rootView = root(ranges.count + 2)
         hosted.pump()
         let changed = try XCTUnwrap(editor(in: hosted.host.view))
         XCTAssertEqual(changed.text, draft)

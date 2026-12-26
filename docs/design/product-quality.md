@@ -18,7 +18,7 @@
 | 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
 | --- | --- | --- | --- |
 | iOS 失败消息重试 | 在首次重试尚未返回时再次点按，等新回复回显 | 同一条消息只重新提交一次，原气泡更新为已确认，列表不重复插入。再次失败后仍能重试 | [重试回归用例](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationSendNavigationTests.swift) |
-| iPad 编辑长草稿时开关侧栏 | 在末尾和中间编辑后收窄窗口，再试主动滚动阅读、选择文字和拼音组词 | 原本可见的插入点重排后仍可见，无需再输入。正文、焦点和选区保持不变，手动阅读时不抢回视口 | [复现与验收](https://github.com/gaixianggeng/mimi-remote/issues/1733) · [编辑器回归](../../ios/MimiRemote/Tests/MimiRemoteTests/MessageTextSelectionTests.swift) |
+| iPad 编辑长草稿时开关侧栏 | 在末尾和中间编辑，跨过 860 点宽度来回缩放窗口，再试主动上滚、选择文字和拼音组词 | 原本可见的插入点重排后仍可见，无需再输入。继续输入落在原位置，待选拼音仍可选词，手动阅读时不抢回视口 | [复现与验收](https://github.com/gaixianggeng/mimi-remote/issues/1733) · [编辑器回归](../../ios/MimiRemote/Tests/MimiRemoteTests/MessageTextSelectionTests.swift) · [布局切换](../../ios/MimiRemote/Tests/MimiRemoteTests/WorkbenchLayoutModeCommitTests.swift) |
 
 ## 如何更新
 
