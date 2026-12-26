@@ -330,6 +330,78 @@ extension AgyReplayRecoveryTests {
         XCTAssertNil(app.currentAgyListError)
         XCTAssertNil(store.lastSessionLibraryIndexRefreshAt)
     }
+
+    @MainActor
+    func testWideDirectoryAgyRetryPreservesOtherStreamsAndRechecksDisabledProvider() async throws {
+        let project = makeProject(id: "wide-recovery")
+        let workspace = AgentWorkspace(project: project)
+        func rows(_ runtime: String, count: Int) -> [AgentSession] {
+            (0..<count).map {
+                let id = "\(runtime)-\($0)"
+                return makeSession(
+                    id: id, projectID: project.id, title: id, status: SessionStatus.history.rawValue,
+                    source: runtime, runtimeProvider: runtime, resumeID: id
+                )
+            }
+        }
+        let claude = rows("claude", count: SessionStore.initialSessionPageLimit)
+        let agy = rows("agy", count: 1)
+        let disabled = RuntimeChannelDiagnostic(
+            provider: "agy", status: "agy_signed_out", cliVersion: nil, minimumCLIVersion: nil,
+            lastProbeError: nil, fix: nil
+        )
+        for selection in [WorkspaceSessionBrowseScope.all, .single(.agy)] {
+            let client = MockSessionStoreClient(
+                projects: [project], sessions: [],
+                runtimeChannelAvailability: ["claude": true, "agy": selection.isAll]
+            )
+            client.workspacePageHandler = { _, runtime in
+                if runtime == "agy" { throw agyAdapterStartError() }
+                return SessionsPage(sessions: claude, nextCursor: "older", hasMore: true)
+            }
+            let app = makeIsolatedAppStore()
+            app.endpoint = endpoint
+            app.token = UUID().uuidString
+            app.connectionStatus = .connected("test")
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+            )
+            store.projects = [project]
+            store.sidebarProjects = [project]
+            store.recentWorkspaces = [workspace]
+            store.availableRuntimeProviders = ["claude", "agy"]
+            if !selection.isAll {
+                client.runtimeChannelDiagnosticsHandler = { ["agy": disabled] }
+                _ = await store.retryRuntimeAvailability("agy")
+                XCTAssertTrue(store.confirmedUnavailableRuntimeProviders.contains("agy"))
+            }
+            let context = WideSessionListContext(
+                selectedWorkspaceID: project.id, selectedProject: project, projectIcon: nil,
+                browseScope: .constant(selection), enabledRuntimes: [.claude, .agy],
+                onOpenGitChanges: nil, onCustomizeWorkspaceIcon: nil, onRemoveWorkspace: nil,
+                onSelectWorkspace: { _ in }
+            )
+            let pages = WideWorkspaceSessionPages()
+            let key = try XCTUnwrap(context.directoryKey(hostScope: app.activeHostScope))
+            await pages.select(key, in: store)
+            XCTAssertNotNil(context.agyListNotice(store: store, pages: pages, directory: key))
+            let start = client.requestedWorkspaceRuntimes.count
+            let original = pages.selectionID(for: key, in: store)
+            client.runtimeChannelAvailability["agy"] = true
+            client.runtimeChannelDiagnosticsHandler = { [:] }
+            client.workspacePageHandler = { _, _ in SessionsPage(sessions: agy) }
+            await context.retryAgyList(store: store, pages: pages, directory: key)
+            await pages.select(key, in: store)
+            XCTAssertEqual(pages.selectionID(for: key, in: store), original)
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(start)), ["agy"])
+            XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
+            XCTAssertEqual(pages.status(for: key).hasMore, selection.isAll)
+            XCTAssertNil(context.agyListNotice(store: store, pages: pages, directory: key))
+            let ids = Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id))
+            XCTAssertTrue(ids.contains(agy[0].id))
+            if selection.isAll { XCTAssertTrue(ids.contains(claude[0].id)) }
+        }
+    }
 }
 
 @MainActor

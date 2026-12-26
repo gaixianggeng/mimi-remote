@@ -518,33 +518,34 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore
     ) async -> Bool {
-        let recovered = await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider)
-        guard recovered, var slot = slots[key] else {
-            return recovered
-        }
-        pruneStaleEnabledRuntimeSlots(keeping: key)
-        // 仅将该恢复的运行时重新置为待加载并拉取首屏，不打断已加载的其他运行时。
-        slot.finishInvocation()
-        slot.engine.resetStreamToIdle(runtime)
+        guard key.enabledRuntimes.contains(runtime), var slot = slots[key], slot.activeInvocationID == nil,
+              sessionStore.appStore.activeHostScope == key.hostScope else { return false }
+        // 探测期间也占用本页的调用权。切页会撤销它，可用性变化不应另起一轮混合分页。
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
-        slot.budget = SessionListRPCBudgetLedger()
         storeSlot(slot, for: key)
-
-        await pumpPages(
+        defer {
+            if var current = slots[key], current.activeInvocationID == invocationID {
+                current.finishInvocation()
+                storeSlot(current, for: key)
+            }
+        }
+        guard await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider),
+              !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
+              var current = slots[key], current.activeInvocationID == invocationID else { return false }
+        current.previousRefreshStreams[runtime] = current.engine.streams[runtime]
+        current.engine.resetStreamToIdle(runtime)
+        current.budget = SessionListRPCBudgetLedger()
+        storeSlot(current, for: key)
+        let result = await pumpPages(
             project: project,
             key: key,
             invocationID: invocationID,
             sessionStore: sessionStore,
-            restartFromFirst: false
+            restartFromFirst: true,
+            onlyRuntime: runtime
         )
-
-        guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
-            return true
-        }
-        finalSlot.finishInvocation()
-        storeSlot(finalSlot, for: key)
-        return true
+        return result.succeededCount > 0
     }
 
     /// 切页时撤销上一选中工作区的在途合并刷新提交权，确保迟到响应不会回写并闪现；
@@ -650,10 +651,11 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         invocationID: UUID,
         sessionStore: SessionStore,
-        restartFromFirst: Bool
+        restartFromFirst: Bool,
+        onlyRuntime: WorkspaceSessionRuntimeChoice? = nil
     ) async -> PumpObservationSummary {
         // 同一 pump 内遭遇 -32080 限流或单路取消的运行时立即记入阻塞集合，避免在 while 波次中紧循环刷爆配额。
-        var blockedRuntimesInPump: Set<WorkspaceSessionRuntimeChoice> = []
+        var blockedRuntimesInPump = Set(key.enabledRuntimes.filter { onlyRuntime != nil && $0 != onlyRuntime })
         var summary = PumpObservationSummary()
         let isInvocationCurrent: () -> Bool = { [weak self, weak sessionStore] in
             sessionStore?.appStore.activeHostScope == key.hostScope

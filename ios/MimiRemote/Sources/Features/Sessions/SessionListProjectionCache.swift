@@ -328,6 +328,15 @@ final class WideWorkspaceSessionPages {
         )
     }
 
+    func retry(
+        _ runtime: WorkspaceSessionRuntimeChoice,
+        for key: WorkspaceMergedPresentationKey,
+        in store: SessionStore
+    ) async {
+        guard let project = project(for: key, in: store) else { return }
+        _ = await coordinator.retryUnavailable(runtime: runtime, project: project, key: key, sessionStore: store)
+    }
+
     func loadMore(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
         guard let project = project(for: key, in: store) else { return }
         guard directoryResetsByKey[key] == selectionID(for: key, in: store)?.directoryResets else {

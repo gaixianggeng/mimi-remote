@@ -573,9 +573,9 @@ extension WideSessionListContext {
         guard selection == .all || selection == .single(.agy),
               agyListNotice(store: store, pages: pages, directory: directory) != nil,
               pages.activeKey == directory else { return }
-        if let directory, directory.enabledRuntimes == [.agy] {
-            // 目录协调器已经限定为单助手，并在失败后重探配置和重新拉取首页。
-            await pages.reload(directory, in: store)
+        if let directory {
+            // 保留同一目录中其他助手的首屏和游标，避免全库刷新使整个目录失效。
+            await pages.retry(.agy, for: directory, in: store)
             return
         }
         guard await store.retryRuntimeAvailability("agy"), scope.canVerify(store.appStore),
@@ -658,7 +658,7 @@ struct WideAgyListNoticeRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .disabled(retrying)
+        .disabled(retrying || directory.map { pages.status(for: $0).isBusy } == true)
         .accessibilityIdentifier("sessions.agy.retry")
     }
 }

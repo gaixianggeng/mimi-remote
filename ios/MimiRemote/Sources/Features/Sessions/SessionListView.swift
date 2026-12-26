@@ -371,14 +371,13 @@ struct SessionListView: View {
                                 .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
                             }
-                            if agyNotice == nil || !visibleSessions.isEmpty {
-                                sessionListItems(
-                                    presentationState: presentationState,
-                                    projection: projection,
-                                    tokens: tokens,
-                                    isEmbeddedCompactScroll: false
-                                )
-                            }
+                            sessionListItems(
+                                presentationState: presentationState,
+                                projection: projection,
+                                tokens: tokens,
+                                isEmbeddedCompactScroll: false,
+                                showsEmptyState: agyNotice == nil
+                            )
                             if let directoryKey, !presentationState.showsCenteredLoading {
                                 WideWorkspacePageFooter(
                                     pages: workspacePages, key: directoryKey, showsFailure: agyNotice == nil
@@ -1202,7 +1201,8 @@ struct SessionListView: View {
         presentationState: SessionListPresentationState,
         projection: SessionListProjectionSnapshot,
         tokens: ThemeTokens,
-        isEmbeddedCompactScroll: Bool
+        isEmbeddedCompactScroll: Bool,
+        showsEmptyState: Bool = true
     ) -> some View {
         if hasActiveFilters {
             let chip = activeFilterChip(tokens: tokens)
@@ -1268,7 +1268,7 @@ struct SessionListView: View {
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
-        } else if !presentationState.showsCenteredLoading {
+        } else if showsEmptyState, !presentationState.showsCenteredLoading {
             let unavailable = sessionListUnavailableContent(state: presentationState, tokens: tokens)
                 .frame(maxWidth: .infinity)
             if isEmbeddedCompactScroll {
