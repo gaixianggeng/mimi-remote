@@ -1427,8 +1427,20 @@ extension ConversationDataFlowTests {
         await store.refreshSessionLibraryIndex()
         await store.selectSession(session)
         let conversation = store.conversationStore
-        conversation.appendLocalUser("重试", sessionID: session.id, clientMessageID: "original", sendStatus: .failed)
+        conversation.appendLocalUser(
+            "重试", sessionID: session.id, clientMessageID: "original", sendStatus: .failed, userDelivery: .guided
+        )
+        XCTAssertTrue(conversation.bindTurnID("previous", clientMessageID: "original", sessionID: session.id))
+        conversation.updateTurnLifecycle(
+            .completed,
+            metadata: AgentEventMetadata(
+                seq: 1, sessionID: session.id, turnID: "previous", itemID: nil,
+                messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil
+            ),
+            fallbackSessionID: session.id
+        )
         let failed = try XCTUnwrap(conversation.messages(for: session.id).first)
+        XCTAssertEqual(failed.turnLifecycle, .completed)
 
         let first = Task { await store.retryFailedUserMessage(failed) }
         await delayed.waitForCreateRequestCount(1)
@@ -1438,6 +1450,10 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(next.createPayloads.isEmpty)
         XCTAssertEqual(delayed.createPayloads.first?.clientMessageID, "original")
         XCTAssertEqual(conversation.messages(for: session.id).map(\.sendStatus), [.sending])
+        let pending = try XCTUnwrap(conversation.messages(for: session.id).first)
+        XCTAssertNil(pending.turnID)
+        XCTAssertNil(pending.turnLifecycle)
+        XCTAssertNil(pending.userDelivery)
 
         delayed.resolveCreate(with: .failure(URLError(.timedOut)))
         let accepted = await first.value
@@ -1453,7 +1469,22 @@ extension ConversationDataFlowTests {
         let afterSuccess = await store.retryFailedUserMessage(failedAgain)
         XCTAssertFalse(afterSuccess)
         XCTAssertEqual(next.createPayloads.count, 1)
-        XCTAssertEqual(conversation.messages(for: session.id).count, 1)
+        XCTAssertTrue(conversation.bindTurnID("new", clientMessageID: "original", sessionID: session.id))
+        conversation.completeMessage(
+            AgentMessage(
+                id: "new-user", sessionID: session.id, clientMessageID: "original", turnID: "new",
+                itemID: "user", role: .user, content: "重试", createdAt: Date(), revision: 1, sendStatus: .confirmed
+            ),
+            metadata: AgentEventMetadata(
+                seq: 2, sessionID: session.id, turnID: "new", itemID: "user", messageID: nil,
+                clientMessageID: "original", revision: 1, createdAt: nil
+            ),
+            fallbackSessionID: session.id
+        )
+        let messages = conversation.messages(for: session.id)
+        XCTAssertEqual(messages.map(\.id), [failed.id])
+        XCTAssertEqual(messages.first?.turnID, "new")
+        XCTAssertEqual(messages.first?.sendStatus, .confirmed)
     }
 
     func testRetryDuringModelLookupIsPerMessageAndIgnoresOldButtons() async throws {

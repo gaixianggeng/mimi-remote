@@ -2806,6 +2806,7 @@ extension ConversationDataFlowTests {
         try await waitForWebSocketStatus(.connected, store: store)
 
         conversationStore.appendLocalUser("请重试", sessionID: running.id, clientMessageID: "client-retry", sendStatus: .failed)
+        XCTAssertTrue(conversationStore.bindTurnID("old", clientMessageID: "client-retry", sessionID: running.id))
         let failedMessage = try XCTUnwrap(conversationStore.messages(for: running.id).first {
             $0.clientMessageID == "client-retry"
         })
@@ -2824,6 +2825,8 @@ extension ConversationDataFlowTests {
         let retriedMessages = messages.filter { $0.clientMessageID == "client-retry" }
         XCTAssertEqual(retriedMessages.count, 1)
         XCTAssertEqual(retriedMessages.first?.sendStatus, .local)
+        XCTAssertNil(retriedMessages.first?.turnID)
+        XCTAssertEqual(retriedMessages.first?.userDelivery, .queued)
 
         sockets[0].emitEvent(.turnCompleted(AgentEventMetadata(
             seq: 1,
@@ -3018,8 +3021,10 @@ extension ConversationDataFlowTests {
             sessionID: running.id,
             clientMessageID: "client-rich-retry",
             sendStatus: .failed,
-            turnPayload: payload
+            turnPayload: payload,
+            userDelivery: .guided
         )
+        XCTAssertTrue(conversationStore.bindTurnID("old", clientMessageID: "client-rich-retry", sessionID: running.id))
 
         let failed = try XCTUnwrap(conversationStore.messages(for: running.id).first)
         let retried = await store.retryFailedUserMessage(failed)
@@ -3030,6 +3035,8 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(sockets[0].sentTurns.count, 1)
         let sent = try XCTUnwrap(sockets[0].sentTurns.first)
         XCTAssertEqual(sent.clientMessageID, "client-rich-retry")
+        XCTAssertNil(conversationStore.messages(for: running.id).first?.turnID)
+        XCTAssertNil(conversationStore.messages(for: running.id).first?.userDelivery)
         XCTAssertEqual(sent.payload.input, payload.input)
         XCTAssertEqual(sent.payload.options.model, "gpt-6-astra")
     }

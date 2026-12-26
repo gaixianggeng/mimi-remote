@@ -443,6 +443,12 @@ final class ConversationStore: ObservableObject {
             guard didChange else {
                 return
             }
+            // 重试保留气泡和投递 ID，但要让新一轮的 ACK 和回显能重新绑定这条消息。
+            if list[index].sendStatus == .failed, sendStatus == .sending || sendStatus == .local {
+                list[index].turnID = nil
+                list[index].turnLifecycle = nil
+                list[index].userDelivery = nil
+            }
             list[index].content = displayText
             list[index].sendStatus = sendStatus
             list[index].turnPayload = turnPayload ?? list[index].turnPayload

@@ -1647,8 +1647,10 @@ extension SessionStore {
                     return false
                 }
             }
-            // 失败消息有 client_message_id 时直接复用原 row 重发，避免 timeline 里出现重复用户气泡。
-            conversationStore.updateSendStatus(clientMessageID: clientMessageID, sessionID: session.id, status: .sending)
+            // 与续聊、排队重试一样，复用原气泡并解除上一轮的绑定。
+            conversationStore.appendLocalUser(
+                message.content, sessionID: session.id, clientMessageID: clientMessageID, turnPayload: resolvedPayload
+            )
             setSessionListProjection(sessionID: session.id, preview: prompt, source: .localUser, clientMessageID: clientMessageID)
             setForegroundActivity(.waitingForAssistant, sessionID: session.id)
             guard socket.sendTurn(resolvedPayload, clientMessageID: clientMessageID) else {
