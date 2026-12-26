@@ -209,11 +209,7 @@ extension ConversationDataFlowTests {
     }
 
     func testPhoneComposerTextStartsAtOneLineAndGrowsToBoundedHeight() {
-        let minimum = ComposerTextLayoutPolicy.minimumHeight(
-            isPhone: true,
-            usesCompactMetrics: true,
-            fontLineHeight: 20
-        )
+        let minimum = ComposerTextLayoutPolicy.minimumHeight(isPhone: true, fontLineHeight: 20)
         let maximum = ComposerTextLayoutPolicy.maximumHeight(
             isPhone: true,
             usesCompactMetrics: true,
@@ -223,20 +219,22 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(minimum, 36)
         XCTAssertGreaterThan(maximum, minimum)
         XCTAssertLessThanOrEqual(maximum, 180)
-        XCTAssertEqual(
-            ComposerTextLayoutPolicy.minimumHeight(
-                isPhone: false,
-                usesCompactMetrics: true,
-                fontLineHeight: 20
-            ),
-            56
-        )
-        XCTAssertEqual(ComposerTextLayoutPolicy.minimumHeight(
-            isPhone: false, usesCompactMetrics: false, fontLineHeight: 22
-        ), 64)
-        XCTAssertGreaterThan(ComposerTextLayoutPolicy.minimumHeight(
-            isPhone: false, usesCompactMetrics: false, fontLineHeight: 70
-        ), 70)
+    }
+
+    func testIPadComposerStartsAtDisclosureHeightAndKeepsRoomForLargerText() {
+        for lineHeight: CGFloat in [20, 22] {
+            XCTAssertEqual(
+                ComposerTextLayoutPolicy.minimumHeight(isPhone: false, fontLineHeight: lineHeight),
+                ConversationMetrics.hitTarget
+            )
+        }
+        XCTAssertEqual(ComposerTextLayoutPolicy.minimumHeight(isPhone: false, fontLineHeight: 70.5), 79)
+        for compact in [true, false] {
+            let limit = ComposerTextLayoutPolicy.maximumHeight(
+                isPhone: false, usesCompactMetrics: compact, fontLineHeight: 22
+            )
+            XCTAssertEqual(limit, compact ? 220 : 300)
+        }
     }
 
     func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
