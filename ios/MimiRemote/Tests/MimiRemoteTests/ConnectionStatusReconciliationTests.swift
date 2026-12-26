@@ -95,6 +95,18 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.settled).status, .testing, "只要实际的启动重试还在运行，就继续显示连接中")
         XCTAssertNotNil(card(.settled).pendingRouteTitle)
         app.markLiveConnectionEstablished()
+        let tokens = ThemeStore(defaults: defaults).tokens(for: .light)
+        for phase in [DeviceConnectionPhase.startup, .settled, .restoringRoute] {
+            let presentation = card(phase)
+            let summary = CompactMeHeroStatusSummary.resolve(
+                sessionStore: store, presentation: presentation, probeDetail: "51 ms"
+            )
+            XCTAssertEqual(summary.isConnecting, phase == .restoringRoute)
+            XCTAssertEqual(presentation.dotColor(tokens: tokens), phase == .restoringRoute ? tokens.warning : tokens.success)
+            if phase != .restoringRoute {
+                XCTAssertEqual(summary.text, "\(L10n.text("ui.connected")) · 51 ms")
+            }
+        }
         XCTAssertTrue(card(.startup).status.isConnected, "首屏数据加载中也立即显示已验证的成功")
         XCTAssertNil(card(.startup).pendingRouteTitle)
         XCTAssertEqual(card(.restoringRoute).status, .testing, "回前台选路期间不采用后台前的连接结论")
@@ -111,6 +123,46 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.startup).title, ConnectionTerminationStatus.credentialsInvalid.title)
         XCTAssertEqual(card(.startup).terminalExplanation, ConnectionTerminationStatus.credentialsInvalid.message)
         XCTAssertEqual(card(.startup).blockingDiagnosis?.steps, [])
+    }
+
+    func testFailedSwitchCannotRestoreTestingOverCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        let original = app.activeHostScope
+        for finishesDuringSwitch in [true, false] {
+            app.connectionStatus = .testing
+            let revision = app.connectionStatusRevision
+            do {
+                _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                    if finishesDuringSwitch { app.markLiveConnectionEstablished() }
+                    throw URLError(.cannotConnectToHost)
+                }
+                XCTFail("意外切换到不可达的电脑")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .cannotConnectToHost)
+            }
+            XCTAssertNil(store.connectionSwitchTargetProfileID)
+            XCTAssertEqual(app.activeHostScope, original)
+            XCTAssertEqual(app.connectionStatus.isConnected, finishesDuringSwitch)
+            XCTAssertEqual(app.connectionStatusRevision, revision + (finishesDuringSwitch ? 1 : 0))
+        }
+    }
+
+    func testFailedSwitchKeepsNewFailureFromCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        app.markLiveConnectionEstablished()
+        let rejection = AgentAPIError.credentialsInvalid(status: 401).localizedDescription
+        do {
+            _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                app.connectionStatus = .failed(rejection)
+                app.lastError = rejection
+                throw URLError(.timedOut)
+            }
+            XCTFail("意外切换到不可达的电脑")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(app.connectionStatus, .failed(rejection))
+        XCTAssertEqual(app.lastError, rejection)
     }
 
     func testLiveConnectionCannotOverrideFailedInstallationVerification() async throws {
@@ -210,8 +262,11 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         let connected = app.connectionStatus
         let warmUp = store.beginConnectionWarmUp()
         app.setTailcatExperimentModeEnabled(true)
+        func presentation() -> DeviceConnectionPresentation {
+            DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled)
+        }
         func summary() -> CompactMeHeroStatusSummary {
-            .resolve(sessionStore: store, probeDetail: "14 ms")
+            .resolve(sessionStore: store, presentation: presentation(), probeDetail: "14 ms")
         }
         func showsWarningDot() -> Bool {
             CompactDockMeAttentionPolicy.showsWarningDot(
@@ -237,7 +292,7 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertTrue(store.isHostDisconnectedForSending)
         XCTAssertEqual(summary().text, L10n.text("ui.connection_interrupted"))
         XCTAssertTrue(summary().isWarning)
-        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.warning)
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.warning)
         XCTAssertFalse(DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled).status.isConnected)
 
         app.connectionStatus = .testing
@@ -250,7 +305,7 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(store.isHostDisconnectedForSending)
         XCTAssertFalse(summary().isWarning)
         XCTAssertEqual(summary().text, "\(L10n.text("ui.connected")) · 14 ms")
-        XCTAssertEqual(SettingsView.connectionStatusTone(sessionStore: store, tokens: colors), colors.success)
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.success)
     }
 
     func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {

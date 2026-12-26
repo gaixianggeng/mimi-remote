@@ -146,11 +146,12 @@ struct HostSwitcherMenu: View {
     }
 }
 
-/// 两个入口共享切换、取消与失败恢复，紧凑模式保留「我的」原生轻点行为。
+/// 侧栏、底部「我的」长按菜单和弹窗快捷按钮共用同一条切换、取消和失败恢复路径。
 struct HostSwitchMenuModifier: ViewModifier {
     enum Placement {
         case sidebar
         case compactDock
+        case compactSheet
     }
 
     @EnvironmentObject private var appStore: AppStore
@@ -186,14 +187,19 @@ struct HostSwitchMenuModifier: ViewModifier {
         // 原生菜单不等待网络；沿用已有的按需探测和缓存，轻点「我的」不触发探测。
         switch placement {
         case .sidebar:
-            Menu {
-                menuItems
-            } label: {
-                content
+            hostMenu(content)
+        case .compactSheet:
+            CompactHostSwitchControl(
+                model: appStore.connectionProfileSettingsModel,
+                switchingID: sessionStore.connectionSwitchTargetProfileID,
+                switchToProfile: switchToProfile,
+                cancel: sessionStore.cancelConnectionSwitch
+            ) {
+                hostMenu(content)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.deviceCard.switchMenu")
             }
-            .simultaneousGesture(TapGesture().onEnded {
-                hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
-            })
         case .compactDock:
             content
                 .contentShape(.contextMenuPreview, Circle())
@@ -203,6 +209,17 @@ struct HostSwitchMenuModifier: ViewModifier {
                 })
                 .accessibilityHint(L10n.text("ui.dock_switch_computer_hint"))
         }
+    }
+
+    private func hostMenu(_ content: Content) -> some View {
+        Menu {
+            menuItems
+        } label: {
+            content
+        }
+        .simultaneousGesture(TapGesture().onEnded {
+            hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
+        })
     }
 
     @ViewBuilder
@@ -223,6 +240,7 @@ struct HostSwitchMenuModifier: ViewModifier {
             }
             // 一台电脑握手慢时仍可改选其他电脑（#801）；只禁用当前电脑和正在切过去的那台。
             .disabled(option.isDisabled)
+            .accessibilityIdentifier("hostSwitcher.profile.\(profile.id)")
         }
 
         if !appStore.connectionProfiles.isEmpty {
