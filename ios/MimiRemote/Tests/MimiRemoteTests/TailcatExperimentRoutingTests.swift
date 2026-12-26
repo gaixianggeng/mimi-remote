@@ -537,14 +537,14 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             appStore: fixture.store,
             client: AgentAPIClient(endpoint: fixture.store.connectionEndpoint, token: "token-a", session: session)
         )
-        let started = expectation(description: "request is waiting")
-        ManagedUpgradeURLProtocol.configure { _ in started.fulfill() }
-        let task = Task { try await context.requestPairingLink(confirmResetSelfHosted: false, appStore: fixture.store) }
-        await fulfillment(of: [started], timeout: 2)
-
-        task.cancel()
+        // 当前测试让出主执行器后任务才开始。由协议在收到请求、还未回包时取消，避免和调度耗时竞速。
+        let task = Task { @MainActor in
+            try await context.requestPairingLink(confirmResetSelfHosted: false, appStore: fixture.store)
+        }
+        ManagedUpgradeURLProtocol.configure { _ in task.cancel() }
 
         await XCTAssertThrowsErrorAsync(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(ManagedUpgradeURLProtocol.requests.map { $0.url?.path }, ["/api/tailcat/managed-pairing-link"])
         XCTAssertEqual(fixture.store.activeConnectionProfileID, "mac-a")
         XCTAssertEqual(fixture.store.activeConnectionProfile?.connectionRoute, .lan)
     }
