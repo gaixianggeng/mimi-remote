@@ -250,7 +250,7 @@ final class AppStore: ObservableObject {
         )
 #if DEBUG
         debugWorkbenchBypassEnabled = debugLaunchConfiguration.opensWorkbenchWithoutPairing
-        _ = debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError)
+        _ = debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self)
 #endif
         // 当前客户端只保留一个 Tailscale 地址；网络直连、Peer Relay 与 DERP 切换统一交给 Tailscale。
         // 启动即清理旧公网备用地址，避免升级后继续保留已下线入口或敏感公网配置。
@@ -1231,7 +1231,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func testConnectionOnFirstSettingsAppearanceIfNeeded() async -> Bool {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return false }
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) { return false }
 #endif
         guard case .pending = automaticSettingsConnectionTestState else {
             return false
@@ -1267,7 +1267,8 @@ final class AppStore: ObservableObject {
         let outcome = await testConnection(
             endpoint: connectionEndpoint,
             token: token,
-            route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale
+            route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale,
+            statusPolicy: .automatic
         )
         if case .cancelled = outcome {
             shouldRetryAfterCancellation = true
@@ -1282,7 +1283,7 @@ final class AppStore: ObservableObject {
         preferredProfileRoute: ConnectionProfileRoute? = nil
     ) async -> Bool {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return true }
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) { return true }
 #endif
         let scope = ConnectionProbeScope(self)
         guard scope.canVerify(self) else { return false }

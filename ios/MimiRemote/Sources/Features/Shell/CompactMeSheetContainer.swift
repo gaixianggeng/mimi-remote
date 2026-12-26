@@ -56,6 +56,7 @@ struct CompactMeSheetContainer: View {
         .modifier(
             CompactMeSheetPresentationStyleModifier(
                 tokens: tokens,
+                isExpanded: selectedDetent == .large,
                 reduceTransparency: reduceTransparency,
                 increasedContrast: colorSchemeContrast == .increased
             )
@@ -65,6 +66,7 @@ struct CompactMeSheetContainer: View {
 
 private struct CompactMeSheetPresentationStyleModifier: ViewModifier {
     let tokens: ThemeTokens
+    let isExpanded: Bool
     let reduceTransparency: Bool
     let increasedContrast: Bool
 
@@ -75,8 +77,13 @@ private struct CompactMeSheetPresentationStyleModifier: ViewModifier {
                 .presentationBackground(tokens.background)
                 .presentationCornerRadius(CompactMeSheetMetrics.fallbackCornerRadius)
         } else if #available(iOS 26.0, *) {
-            // 交还 iOS 26 半高弹窗原生悬浮圆角 Liquid Glass，上拉至全高时由系统自然贴边。
-            content
+            // 浅色全高时系统玻璃会变成纯白，白色分组随之消失。只给内容垫一层主题底色，
+            // 半高时仍完全透出系统玻璃，圆角和拖拽过渡继续交给系统。
+            content.background {
+                if isExpanded && tokens.resolvedScheme == .light {
+                    tokens.elevatedSurface.ignoresSafeArea()
+                }
+            }
         } else {
             content
                 .presentationBackground(.ultraThinMaterial)

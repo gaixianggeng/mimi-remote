@@ -280,6 +280,45 @@ struct EndpointTransportNotice: View {
     }
 }
 
+/// 刷新失败时 SessionStore 保留上一次成功的清单，不能把它当成本次检查的结果。
+struct CapabilityListPresentation {
+    let list: CapabilityListResponse?
+    let isRefreshing: Bool
+    let error: String?
+
+    /// MCP 地址可能包含登录信息或签名参数。界面只需要区分服务来源。
+    static func serviceOrigin(_ address: String?) -> String? {
+        guard let address, let url = URLComponents(string: address),
+              let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()),
+              let host = url.host, !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = url.port
+        return origin.string
+    }
+
+    var failureTitle: String? {
+        guard !isRefreshing, error != nil else { return nil }
+        return hasItems ? L10n.text("ui.capabilities_last_result") : L10n.text("ui.capabilities_load_failed")
+    }
+
+    var hasItems: Bool {
+        guard let list else { return false }
+        return !list.skills.isEmpty || !list.mcpServers.isEmpty
+    }
+
+    var showsEmptyResult: Bool {
+        list != nil && !isRefreshing && error == nil && !hasItems
+    }
+
+    func workspacePath(selectedPath: String?) -> String? {
+        // 已有结果里缺少路径表示只含用户配置，不能套用后来选中的工作区。
+        if let list { return list.path?.appServerNilIfEmpty }
+        return selectedPath?.appServerNilIfEmpty
+    }
+}
+
 struct CapabilitiesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var sessionStore: SessionStore
@@ -287,25 +326,52 @@ struct CapabilitiesView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let state = CapabilityListPresentation(
+            list: sessionStore.capabilityList,
+            isRefreshing: sessionStore.isRefreshingCapabilities,
+            error: sessionStore.capabilityErrorMessage
+        )
 
         Form {
             Section {
-                if let path = sessionStore.capabilityList?.path, !path.isEmpty {
-                    CapabilityValueRow(title: L10n.text("ui.workspace"), value: path)
-                } else {
-                    CapabilityValueRow(title: L10n.text("ui.workspace"), value: sessionStore.selectedCommandActionPath ?? L10n.text("ui.user_level_configuration_only"))
+                workspaceRow(path: state.workspacePath(selectedPath: sessionStore.selectedCommandActionPath))
+                    .settingsStandardListRow()
+                if let failureTitle = state.failureTitle, let message = state.error {
+                    // 原始错误可能来自系统或电脑端，语言与应用不同。先显示本地化结论。
+                    DisclosureGroup {
+                        Text(message)
+                            .settingsDetailFont()
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .padding(.bottom, 14)
+                    } label: {
+                        SettingsValueLabel(
+                            title: failureTitle,
+                            systemImage: "exclamationmark.triangle.fill",
+                            iconTint: tokens.warning
+                        )
+                    }
+                    .disclosureGroupStyle(SettingsDisclosureGroupStyle())
+                    .settingsStandardListRow()
+                    .accessibilityIdentifier("settings.capabilities.failure")
                 }
+
                 Button {
                     Task { await sessionStore.refreshCapabilities(forceReload: true) }
                 } label: {
-                    if sessionStore.isRefreshingCapabilities {
-                        Label(L10n.text("ui.refreshing_21eaf737"), systemImage: "arrow.clockwise")
-                    } else {
-                        Label(L10n.text("ui.refresh_ability"), systemImage: "arrow.clockwise")
+                    HStack(spacing: SettingsLayoutMetrics.trailingAccessorySpacing) {
+                        SettingsValueLabel(
+                            title: state.isRefreshing ? L10n.text("ui.refreshing_21eaf737") : L10n.text("ui.refresh_ability"),
+                            systemImage: "arrow.clockwise",
+                            titleTint: tokens.accent,
+                            iconTint: tokens.accent
+                        )
+                        if state.isRefreshing { ProgressView() }
                     }
                 }
-                .disabled(sessionStore.isRefreshingCapabilities)
-                .settingsRow()
+                .disabled(state.isRefreshing)
+                .settingsStandardListRow()
+                .accessibilityIdentifier("settings.capabilities.refresh")
             } header: {
                 SettingsGroupHeader(showsDivider: false)
             } footer: {
@@ -314,64 +380,25 @@ struct CapabilitiesView: View {
             }
             .settingsGroupRowStyle()
 
-            if let error = sessionStore.capabilityErrorMessage {
+            if state.showsEmptyResult {
                 Section {
-                    Text(error)
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(tokens.warning)
+                    Text(L10n.text("ui.capabilities_none"))
+                        .settingsDetailFont()
+                        .foregroundStyle(tokens.secondaryText)
+                        .padding(.vertical, 10)
+                        .settingsRow()
+                        .accessibilityIdentifier("settings.capabilities.empty")
                 } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.error"))
+                    SettingsGroupHeader()
                 }
                 .settingsGroupRowStyle()
+            } else if let list = state.list, state.hasItems {
+                capabilitySections(list, tokens: tokens)
             }
-
-            Section {
-                let skills = sessionStore.capabilityList?.skills ?? []
-                if skills.isEmpty {
-                    ContentUnavailableView(L10n.text("ui.skills_not_found"), systemImage: "wand.and.stars")
-                        .font(themeStore.uiFont(.caption))
-                } else {
-                    ForEach(skills) { skill in
-                        CapabilityItemRow(
-                            symbolName: "wand.and.stars",
-                            title: skill.name,
-                            subtitle: skill.description,
-                            detail: "\(scopeText(skill.scope)) · \(skill.path)",
-                            isEnabled: skill.enabled
-                        )
-                    }
-                }
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.skills"))
-            }
-            .settingsGroupRowStyle()
-
-            Section {
-                let servers = sessionStore.capabilityList?.mcpServers ?? []
-                if servers.isEmpty {
-                    ContentUnavailableView(L10n.text("ui.mcp_server_not_found"), systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(themeStore.uiFont(.caption))
-                } else {
-                    ForEach(servers) { server in
-                        CapabilityItemRow(
-                            symbolName: "point.3.connected.trianglepath.dotted",
-                            title: serverTitle(server),
-                            subtitle: serverSubtitle(server),
-                            detail: serverDetail(server),
-                            isEnabled: serverIsUsable(server),
-                            statusText: serverStatusText(server),
-                            statusColor: serverStatusColor(server)
-                        )
-                    }
-                }
-            } header: {
-                SettingsGroupHeader(title: "MCP")
-            }
-            .settingsGroupRowStyle()
         }
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
-        .navigationTitle(L10n.text("ui.ability"))
+        .navigationTitle(L10n.text("ui.competency_checklist"))
         .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .task {
@@ -381,29 +408,95 @@ struct CapabilitiesView: View {
         }
     }
 
+    @ViewBuilder
+    private func workspaceRow(path: String?) -> some View {
+        if let path, let folder = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last {
+            DisclosureGroup {
+                Text(path)
+                    .font(.footnote.monospaced())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding(.bottom, 14)
+            } label: {
+                SettingsValueLabel(title: L10n.text("ui.workspace"), value: String(folder), systemImage: "folder")
+            }
+            .disclosureGroupStyle(SettingsDisclosureGroupStyle())
+        } else {
+            SettingsValueLabel(
+                title: L10n.text("ui.workspace"),
+                value: path ?? L10n.text("ui.user_level_configuration_only"),
+                systemImage: "folder"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func capabilitySections(_ list: CapabilityListResponse, tokens: ThemeTokens) -> some View {
+        Section {
+            if list.skills.isEmpty {
+                emptyRow(L10n.text("ui.skills_not_found"))
+            }
+            ForEach(list.skills) { skill in
+                CapabilityItemRow(
+                    title: skill.presentationName,
+                    status: skill.enabled ? scopeText(skill.scope) : L10n.text("ui.deactivated"),
+                    subtitle: skill.shortDescription,
+                    detail: [
+                        skill.presentationName == skill.name ? nil : skill.name,
+                        skill.description == skill.shortDescription ? nil : skill.description,
+                        skill.enabled ? nil : scopeText(skill.scope),
+                        skill.path
+                    ],
+                    statusColor: tokens.settingsIconTint
+                )
+            }
+        } header: {
+            SettingsGroupHeader(title: L10n.text("ui.skills")) {
+                Text(list.skills.count, format: .number).settingsCaptionStyle()
+            }
+        }
+        .settingsGroupRowStyle()
+
+        Section {
+            if list.mcpServers.isEmpty {
+                emptyRow(L10n.text("ui.mcp_server_not_found"))
+            }
+            ForEach(list.mcpServers) { server in
+                CapabilityItemRow(
+                    title: serverTitle(server),
+                    status: serverStatusText(server) ?? L10n.text("ui.unknown"),
+                    subtitle: localizedStatusNote(server),
+                    detail: [
+                        scopeText(server.scope),
+                        transportText(server.transport),
+                        CapabilityListPresentation.serviceOrigin(server.url),
+                        server.command,
+                        server.configPath
+                    ],
+                    statusColor: serverStatusColor(server)
+                )
+            }
+        } header: {
+            SettingsGroupHeader(title: "MCP") {
+                Text(list.mcpServers.count, format: .number).settingsCaptionStyle()
+            }
+        }
+        .settingsGroupRowStyle()
+    }
+
+    private func emptyRow(_ title: String) -> some View {
+        Text(title)
+            .settingsDetailFont()
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 10)
+            .settingsRow()
+    }
+
     private func serverTitle(_ server: MCPCapability) -> String {
         if let plugin = server.plugin, !plugin.isEmpty {
             return "\(server.name) · \(plugin)"
         }
         return server.name
-    }
-
-    private func serverSubtitle(_ server: MCPCapability) -> String? {
-        if let url = server.url, !url.isEmpty {
-            return url
-        }
-        if let command = server.command, !command.isEmpty {
-            return command
-        }
-        return transportText(server.transport)
-    }
-
-    private func serverDetail(_ server: MCPCapability) -> String {
-        let base = "\(scopeText(server.scope)) · \(server.configPath)"
-        guard let note = localizedStatusNote(server) else {
-            return base
-        }
-        return "\(base)\n\(note)"
     }
 
     /// `status_note` is server diagnostics currently authored in Chinese. The status and
@@ -461,18 +554,16 @@ struct CapabilitiesView: View {
         }
     }
 
-    private func serverIsUsable(_ server: MCPCapability) -> Bool {
-        server.enabled && server.status != "missing_command" && server.status != "invalid"
-    }
-
     private func scopeText(_ scope: String) -> String {
         switch scope {
         case "repo":
             return L10n.text("ui.project")
         case "user":
             return L10n.text("ui.user")
-        case "admin":
+        case "admin", "system":
             return L10n.text("ui.system")
+        case "plugin":
+            return L10n.text("ui.capabilities_plugin_scope")
         default:
             return L10n.text("ui.unknown_scope")
         }
@@ -488,95 +579,55 @@ struct CapabilitiesView: View {
     }
 }
 
-struct CapabilityValueRow: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @EnvironmentObject private var themeStore: ThemeStore
-    let title: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .settingsTitleFont(weight: .medium)
-            Text(value)
-                .font(themeStore.codeFont(.subheadline))
-                .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
-                .textSelection(.enabled)
-        }
-        .settingsRow(.descriptive)
-    }
-}
-
-struct CapabilityItemRow: View {
+/// 狭窄窗口或大字号下，先把状态换到下一行，避免挤掉名称。
+private struct CapabilityItemRow: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
-    let symbolName: String
     let title: String
+    let status: String
     let subtitle: String?
-    let detail: String
-    let isEnabled: Bool
-    let statusText: String?
+    let detail: [String?]
     let statusColor: Color
-
-    init(
-        symbolName: String,
-        title: String,
-        subtitle: String?,
-        detail: String,
-        isEnabled: Bool,
-        statusText: String? = nil,
-        statusColor: Color = .secondary
-    ) {
-        self.symbolName = symbolName
-        self.title = title
-        self.subtitle = subtitle
-        self.detail = detail
-        self.isEnabled = isEnabled
-        self.statusText = statusText
-        self.statusColor = statusColor
-    }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let name = Text(title).settingsTitleFont().foregroundStyle(tokens.primaryText)
+        let state = Text(status).settingsDetailFont().foregroundStyle(statusColor)
 
-        HStack(alignment: .top, spacing: SettingsLayoutMetrics.iconSpacing) {
-            Image(systemName: symbolName)
-                .font(.system(size: SettingsLayoutMetrics.symbolPointSize, weight: .regular))
-                .foregroundStyle(tokens.settingsIconTint)
-                .frame(width: SettingsLayoutMetrics.iconSlot, height: SettingsLayoutMetrics.iconSlot)
+        DisclosureGroup {
+            Text(detail.compactMap { $0?.appServerNilIfEmpty }.joined(separator: "\n"))
+                .font(.footnote.monospaced())
+                .foregroundStyle(tokens.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.bottom, 14)
+        } label: {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(title)
-                        .settingsTitleFont(weight: .semibold)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let statusText {
-                        Text(statusText)
-                            .settingsDetailFont(weight: .medium)
-                            .foregroundStyle(statusColor)
-                    } else if !isEnabled {
-                        Text(L10n.text("ui.deactivated"))
-                            .settingsDetailFont(weight: .medium)
-                            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        name.fixedSize()
+                        Spacer(minLength: 4)
+                        state.fixedSize()
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        name
+                        state
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .settingsDetailFont()
-                        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                        .settingsFont(size: 14, relativeTo: .footnote)
+                        .foregroundStyle(tokens.settingsIconTint)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(detail)
-                    .font(themeStore.codeFont(.subheadline))
-                    .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                    .textSelection(.enabled)
             }
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: SettingsLayoutMetrics.standardRowHeight, alignment: .leading)
+            .accessibilityElement(children: .combine)
         }
-        .padding(.vertical, 3)
-        .settingsRow(.descriptive)
+        .disclosureGroupStyle(SettingsDisclosureGroupStyle())
+        .settingsStandardListRow()
     }
 }
 

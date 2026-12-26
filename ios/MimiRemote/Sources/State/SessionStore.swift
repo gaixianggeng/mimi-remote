@@ -123,6 +123,7 @@ final class SessionStore: ObservableObject {
             if selectedSessionID != oldValue {
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
+                if let oldValue { clearResumingTurnWait(for: oldValue) }
                 invalidateNativePromptSuggestion()
             }
         }
@@ -446,6 +447,8 @@ final class SessionStore: ObservableObject {
     var sessionCreationLoadingLease: SessionSelectionLease?
     // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
     @Published var submittingLocalDrafts: Set<HostSessionLease> = []
+    // 行内按钮和长按菜单共用。模型准备期间消息仍是失败态，按原气泡隔离并发点击。
+    var retryingUserMessageIDs: Set<UUID> = []
     var selectionGeneration: UInt64 = 0 {
         didSet {
             clearSessionCreationLoading()
@@ -532,6 +535,10 @@ final class SessionStore: ObservableObject {
     var historyReplayBoundaryBySessionID: [SessionID: HistoryReplayBoundary] = [:]
     var runtimeEventFlushTasks: [HostSessionLease: Task<Void, Never>] = [:]
     var resumingTurnSelection: SessionSelectionLease?
+    /// 记录每个会话当前一次恢复/重开等待的起始时间，供尾部状态行在超过防闪宽限期后如实切换提示。
+    @Published var resumingTurnStartedAtBySessionID: [SessionID: Date] = [:]
+    /// 记录最近一次完整历史首屏明确观察到仍为 `.inProgress` 的最新 turn ID，避免重复点读。
+    var historyConfirmedInProgressTurnIDBySessionID: [SessionID: TurnID] = [:]
     @Published var openingTimeline: ConversationTimelineFrame?
     // flush 跨 await 时 MainActor 可以重入；单独记录真正持有消费权的 lease，避免后续批次并发落地。
     var runtimeEventDrainingLeases: Set<HostSessionLease> = []
@@ -665,7 +672,16 @@ final class SessionStore: ObservableObject {
     var historyPageRequestTokenBySessionID: [SessionID: Int] = [:]
     var historyFirstPageInFlightByKey: [HistoryFirstPageRequestKey: HistoryFirstPageInFlight] = [:]
     var historyFirstPageCacheByKey: [HistoryFirstPageRequestKey: HistoryFirstPageCacheEntry] = [:]
-    var historyLoadJobsBySessionID: [SessionID: HistoryLoadJob] = [:]
+    var historyLoadJobsBySessionID: [SessionID: HistoryLoadJob] = [:] {
+        didSet {
+            guard let selectedSessionID else { return }
+            let hadJob = oldValue[selectedSessionID] != nil
+            let hasJob = historyLoadJobsBySessionID[selectedSessionID] != nil
+            if hadJob != hasJob, resumingTurnStartedAtBySessionID[selectedSessionID] != nil {
+                objectWillChange.send()
+            }
+        }
+    }
     var historyLoadJobTokenBySessionID: [SessionID: Int] = [:]
     var historyLoadedSignatureBySessionID: [SessionID: HistoryLoadSignature] = [:]
     var historyLoadedQualityBySessionID: [SessionID: HistoryLoadQuality] = [:]

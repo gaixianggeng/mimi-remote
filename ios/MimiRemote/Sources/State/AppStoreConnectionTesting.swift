@@ -5,6 +5,13 @@ enum ConnectionTestOutcome {
     case cancelled
 }
 
+enum ConnectionTestStatusPolicy {
+    case update
+    case reportOnly
+    /// 已验证的连接只接受明确的身份或凭据拒绝，不让后台测速覆盖其可用状态。
+    case automatic
+}
+
 extension AppStore {
     static let defaultRouteProbeTimeout: TimeInterval = 5
     static let tailcatDefaultRouteProbeTimeout: TimeInterval = 12
@@ -157,14 +164,16 @@ extension AppStore {
         current: Error?, previous: Error?, snapshot: ConnectionProbeSnapshot
     ) -> Error? {
         guard connectionStatusRevision == snapshot.revision &+ 1 else { return nil }
-        return [current, previous].compactMap { $0 }.first { error in
-            if acceptsCredentialInvalidation(error) { return true }
-            switch error as? ConnectionProfileError {
-            case .installationIdentityRequired?, .installationIdentityMismatch?:
-                return true
-            default:
-                return false
-            }
+        return [current, previous].compactMap { $0 }.first { isDefinitiveConnectionRejection($0) }
+    }
+
+    private func isDefinitiveConnectionRejection(_ error: Error) -> Bool {
+        if acceptsCredentialInvalidation(error) { return true }
+        switch error as? ConnectionProfileError {
+        case .installationIdentityRequired?, .installationIdentityMismatch?:
+            return true
+        default:
+            return false
         }
     }
 
@@ -264,18 +273,17 @@ extension AppStore {
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
-        affectsConnectionStatus: Bool = true
+        statusPolicy: ConnectionTestStatusPolicy = .update
     ) async -> ConnectionTestOutcome {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(
-            status: &connectionStatus,
-            lastError: &lastError
-        ) {
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) {
             return .finished(nil)
         }
 #endif
         let probeSnapshot = captureConnectionProbeSnapshot()
         let scope = ConnectionProbeScope(self)
+        let affectsConnectionStatus = statusPolicy == .update
+            || (statusPolicy == .automatic && !probeSnapshot.status.isConnected)
         var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
@@ -293,7 +301,10 @@ extension AppStore {
                 }
                 return .cancelled
             }
-            if affectsConnectionStatus, connectionStatusRevision == probeSnapshot.revision &+ 1 {
+            let ownsTestingStatus = affectsConnectionStatus && connectionStatusRevision == probeSnapshot.revision &+ 1
+            let confirmedRejection = statusPolicy == .automatic
+                && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
+            if ownsTestingStatus || confirmedRejection {
                 connectionStatus = .failed(error.localizedDescription)
                 lastError = error.localizedDescription
             }

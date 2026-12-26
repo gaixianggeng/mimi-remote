@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -102,16 +104,31 @@ func BuildEnv(custom map[string]string) []string {
 	base := claudeenv.Build(custom)
 	out := make([]string, 0, len(base))
 	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
+		key, value, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
 		if key == "__CFBundleIdentifier" || strings.HasPrefix(key, "ANTIGRAVITY_") {
 			continue
 		}
+		// 适配器和 CLI 都不经 shell 展开 ~。在探测、会话发现和交接前统一解析。
+		if key == "HOME" && custom["HOME"] != "" {
+			value = strings.TrimSpace(value)
+			if value == "~" || strings.HasPrefix(value, "~/") {
+				if home, err := os.UserHomeDir(); err == nil {
+					value = filepath.Join(home, strings.TrimPrefix(value, "~"))
+				}
+			}
+			entry = "HOME=" + value
+		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// AgyAccountHome 与适配器查找会话和登录探测使用同一份运行环境。
+func AgyAccountHome(env []string) string {
+	return envLookup(env, "HOME")
 }
 
 func BuildEnvMap(custom map[string]string) map[string]string {
@@ -171,7 +188,7 @@ func AgyModelsArgs(env []string) []string {
 
 // AgyAuthCacheKey 返回用于缓存登录探测结果的账户隔离键（包含 HOME 与隔离目录参数）。
 func AgyAuthCacheKey(env []string) string {
-	parts := append([]string{"HOME=" + envLookup(env, "HOME")}, AgyAccountArgs(env)...)
+	parts := append([]string{"HOME=" + AgyAccountHome(env)}, AgyAccountArgs(env)...)
 	return strings.Join(parts, "\x00")
 }
 
@@ -191,8 +208,11 @@ func CheckAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthS
 	return state, msg
 }
 
+const agyAuthProbeOutputLimit = 256 << 10
+
 // ProbeAgyAuthStatus 在保留 CheckAgyAuthStatus 对外状态与文案映射的前提下，
 // 额外返回仅供宿主内部使用的账户 ToS 停用信号。
+// 复用 cliinspect.Output 管理进程组与管道关闭，确保脚本包装器派生的子进程在取消或超时时不会拖住探测返回。
 func ProbeAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthState, string, bool) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -200,10 +220,22 @@ func ProbeAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthS
 		defer cancel()
 	}
 	args := AgyModelsArgs(env)
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = env
-	output, err := cmd.CombinedOutput()
-	text := strings.TrimSpace(string(output))
+	stdout, stderr, err := cliinspect.Output(ctx, func() (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = env
+		return cmd, nil
+	}, agyAuthProbeOutputLimit)
+	var combined bytes.Buffer
+	if len(stdout) > 0 {
+		combined.Write(stdout)
+	}
+	if len(stderr) > 0 {
+		if combined.Len() > 0 && !bytes.HasSuffix(stdout, []byte("\n")) {
+			combined.WriteByte('\n')
+		}
+		combined.Write(stderr)
+	}
+	text := strings.TrimSpace(combined.String())
 	suspended := IsAgySuspensionOutput(text)
 	if err == nil {
 		return AgyAuthSignedIn, "", suspended

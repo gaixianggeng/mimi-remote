@@ -68,7 +68,7 @@ enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
 
     /// 与 agentd handoff-command 支持的运行时保持一致。
     var supportsTerminalHandoff: Bool {
-        self == .codex || self == .claude
+        self == .codex || self == .claude || self == .agy
     }
 
     var desktopOpenTarget: SessionOpenTarget? {
@@ -100,17 +100,62 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         case agyDesktop
     }
 
+    /// 会话来源，用于区分可经 CLI 直接续接与桌面版独立数据目录（#1683）。
+    enum Source: Equatable, Sendable {
+        case cli
+        case other
+        case unknown
+    }
+
     let threadID: String
     let runtime: SessionRuntime
     let title: String
     let projectName: String
     let cwd: String
+    let cwdMissing: Bool
+    let directInputDenied: Bool
     let updatedAt: Date?
     let activity: Activity
     let holder: Holder?
+    let source: Source
+
+    init(
+        threadID: String,
+        runtime: SessionRuntime,
+        title: String,
+        projectName: String,
+        cwd: String,
+        cwdMissing: Bool = false,
+        directInputDenied: Bool = false,
+        updatedAt: Date?,
+        activity: Activity,
+        holder: Holder?,
+        source: Source = .unknown
+    ) {
+        self.threadID = threadID
+        self.runtime = runtime
+        self.title = title
+        self.projectName = projectName
+        self.cwd = cwd
+        self.cwdMissing = cwdMissing
+        self.directInputDenied = directInputDenied
+        self.updatedAt = updatedAt
+        self.activity = activity
+        self.holder = holder
+        self.source = source
+    }
 
     /// 各个 runtime 的会话 ID 各自生成，合并列表时要带上 runtime 才唯一。
     var id: String { runtime.rawValue + ":" + threadID }
+
+    /// 这条会话是否支持在终端交接。Antigravity 仅 CLI 来源会话支持 `agy --conversation` 续接。
+    var supportsTerminalHandoff: Bool {
+        guard runtime.supportsTerminalHandoff else { return false }
+        if runtime == .agy {
+            return source == .cli
+        }
+        return true
+    }
 
     func matches(_ query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,9 +183,10 @@ enum DesktopSessionParser {
 
     static func session(from thread: [String: Any], runtime: SessionRuntime) -> DesktopSession? {
         guard let id = nonEmpty(thread["id"] as? String), !isSubagent(thread) else { return nil }
-        let missingDirectory = runtime == .agy && thread["cwdMissing"] as? Bool == true
-        let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let annotation = thread["mimiRemote"] as? [String: Any]
+        let missingDirectory = runtime == .agy
+            && (thread["cwdMissing"] as? Bool == true || annotation?["cwdMissing"] as? Bool == true)
+        let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let projectName = nonEmpty(annotation?["projectName"] as? String)
             ?? (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
         return DesktopSession(
@@ -149,10 +195,26 @@ enum DesktopSessionParser {
             title: title(from: thread),
             projectName: projectName,
             cwd: cwd,
+            cwdMissing: missingDirectory,
+            directInputDenied: runtime == .agy && (annotation?["readOnly"] as? Bool == true
+                || thread["canAcceptDirectInput"] as? Bool == false),
             updatedAt: date(from: thread["updatedAt"]),
             activity: activity(from: thread["status"]),
-            holder: holder(from: thread, runtime: runtime)
+            holder: holder(from: thread, runtime: runtime),
+            source: source(from: thread)
         )
+    }
+
+    /// 解析 `thread.source`：区分 CLI 来源（`"cli"`）与 Antigravity 桌面版来源（`{"custom": "other"}`）。
+    static func source(from thread: [String: Any]) -> DesktopSession.Source {
+        if let raw = nonEmpty(thread["source"] as? String)?.lowercased() {
+            return raw == "cli" ? .cli : .unknown
+        }
+        if let object = thread["source"] as? [String: Any],
+           nonEmpty(object["custom"] as? String)?.lowercased() == "other" {
+            return .other
+        }
+        return .unknown
     }
 
     static func title(from thread: [String: Any]) -> String {
@@ -195,6 +257,36 @@ enum DesktopSessionParser {
             return .failed
         default:
             return .idle
+        }
+    }
+
+    /// 严格校验交接前实时读取的原始 `status`：缺失、畸形或未知状态返回 nil，
+    /// 仅接受适配器正常声明的 `notLoaded`、`idle`、`systemError` 与 `active`（#1683）。
+    static func validatedLiveActivity(from value: Any?) -> DesktopSession.Activity? {
+        let type: String
+        var flags: [String] = []
+        if let text = value as? String {
+            type = text
+        } else if let object = value as? [String: Any], let rawType = object["type"] as? String {
+            type = rawType
+            if let rawFlags = object["activeFlags"] {
+                guard let parsedFlags = rawFlags as? [String] else { return nil }
+                flags = parsedFlags
+            }
+        } else {
+            return nil
+        }
+        switch type {
+        case "notLoaded", "idle":
+            return flags.isEmpty ? .idle : nil
+        case "systemError":
+            return flags.isEmpty ? .failed : nil
+        case "active":
+            if flags.contains("waitingOnApproval") { return .waitingForApproval }
+            if flags.contains("waitingOnUserInput") { return .waitingForInput }
+            return .running
+        default:
+            return nil
         }
     }
 
@@ -276,6 +368,19 @@ enum DesktopSessionGrouping {
 enum DesktopSessionActions {
     /// 不能在终端继续的原因；nil 表示可以。
     static func terminalUnavailableReason(for session: DesktopSession) -> String? {
+        if session.runtime == .agy {
+            switch session.source {
+            case .cli:
+                break
+            case .other:
+                return "这条会话来自 Antigravity 桌面版，暂不支持在终端继续。"
+            case .unknown:
+                return "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
+            }
+        }
+        if session.cwdMissing {
+            return "这条会话的工作目录不存在，无法在终端继续。"
+        }
         guard !session.cwd.isEmpty else { return "读不到这条会话的工作目录。" }
         switch session.runtime {
         case .codex:
@@ -290,8 +395,31 @@ enum DesktopSessionActions {
             }
             // Claude 没有多写入方保护：Mimi 发现终端接手会让出进程，正在跑的回合会被打断。
             return session.activity == .idle || session.activity == .failed ? nil : "这一轮结束后才能在终端继续。"
-        case .agy, .deepseek:
+        case .agy:
+            if session.holder == .agyDesktop {
+                return "Antigravity 桌面版正在使用这条会话。"
+            }
+            guard session.activity == .idle || session.activity == .failed else {
+                return "这一轮结束后才能在终端继续。"
+            }
+            return session.directInputDenied ? "这条会话当前只允许查看，无法在终端继续。" : nil
+        case .deepseek:
             return "暂不支持在终端继续 \(session.runtime.title) 会话。"
         }
+    }
+
+    /// 详情页在会话不支持任何打开目标时展示的说明。
+    static func unsupportedHandoffDescription(for session: DesktopSession) -> String {
+        if session.runtime == .agy {
+            switch session.source {
+            case .other:
+                return "请在 Antigravity 桌面版中继续这条会话。桌面版会话暂不支持在终端打开。"
+            case .unknown:
+                return "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
+            case .cli:
+                break
+            }
+        }
+        return "\(session.runtime.title) 目前支持在 Mac 查看会话信息。请在原 App 中继续对话。"
     }
 }

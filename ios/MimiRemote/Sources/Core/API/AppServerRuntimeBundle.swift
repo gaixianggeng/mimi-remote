@@ -5,33 +5,52 @@ import Foundation
 final class AppServerRuntimeRouteStore: @unchecked Sendable {
     private var lock = NSLock()
     private var runtimeBySessionID: [SessionID: String] = [:]
+    private var cwdBySessionID: [SessionID: String] = [:]
 
-    /// 同一档案换用候选 bundle 时，把旧表已知的路由带进新表（只补缺）。
+    private static func normalizedCWD(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// 同一档案换用候选 bundle 时，把旧表已知的路由与工作目录带进新表（只补缺）。
     func rememberMissing(from other: AppServerRuntimeRouteStore) {
         guard other !== self else { return }
         other.lock.lock()
-        let known = other.runtimeBySessionID
+        let knownRuntimes = other.runtimeBySessionID
+        let knownCWDs = other.cwdBySessionID
         other.lock.unlock()
         lock.lock()
         defer { lock.unlock() }
-        for (sessionID, runtime) in known where runtimeBySessionID[sessionID] == nil {
+        for (sessionID, runtime) in knownRuntimes where runtimeBySessionID[sessionID] == nil {
             runtimeBySessionID[sessionID] = runtime
+        }
+        for (sessionID, cwd) in knownCWDs where cwdBySessionID[sessionID] == nil {
+            cwdBySessionID[sessionID] = cwd
         }
     }
 
     func removeAll() {
         lock.lock()
         runtimeBySessionID.removeAll()
+        cwdBySessionID.removeAll()
         lock.unlock()
     }
 
-    /// 用本地已知会话（列表缓存、恢复快照）补齐缺失的路由（#784）。网络学到的路由优先，
-    /// 这里不覆盖；provider 与 source 都认不出 Runtime 时跳过，不替未知会话写成 Codex。
+    /// 用本地已知会话（列表缓存、恢复快照）补齐缺失的路由与工作目录（#784、#1687）。
+    /// 网络学到的路由优先，这里不覆盖；provider 与 source 都认不出 Runtime 时跳过，不替未知会话写成 Codex。
     func rememberMissing(_ sessions: [AgentSession]) {
         let knownRuntimes = RuntimeFeatureSupport.knownRuntimeProviderSet
         lock.lock()
         defer { lock.unlock() }
-        for session in sessions where runtimeBySessionID[session.id] == nil {
+        for session in sessions {
+            if cwdBySessionID[session.id] == nil,
+               let cwd = Self.normalizedCWD(session.dir) {
+                cwdBySessionID[session.id] = cwd
+            }
+            guard runtimeBySessionID[session.id] == nil else { continue }
             if let explicit = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
                !explicit.isEmpty {
                 runtimeBySessionID[session.id] = CodexAppServerSessionRuntime.normalizedRuntimeProvider(explicit)
@@ -47,6 +66,7 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
 
     func remember(_ session: AgentSession) {
         remember(runtimeProvider: session.runtimeProvider, source: session.source, for: session.id)
+        remember(cwd: session.dir, for: session.id)
     }
 
     func remember(_ sessions: [AgentSession]) {
@@ -59,6 +79,13 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         lock.lock()
         runtimeBySessionID[sessionID] = runtime.isEmpty ? "codex" : runtime
+        lock.unlock()
+    }
+
+    func remember(cwd: String?, for sessionID: SessionID) {
+        guard let normalized = Self.normalizedCWD(cwd) else { return }
+        lock.lock()
+        cwdBySessionID[sessionID] = normalized
         lock.unlock()
     }
 
@@ -79,9 +106,16 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
         return runtimeBySessionID[sessionID]
     }
 
+    func cwd(for sessionID: SessionID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cwdBySessionID[sessionID]
+    }
+
     func remove(sessionID: SessionID) {
         lock.lock()
         runtimeBySessionID.removeValue(forKey: sessionID)
+        cwdBySessionID.removeValue(forKey: sessionID)
         lock.unlock()
     }
 }
@@ -133,6 +167,8 @@ final class AppServerRuntimeBundle {
         foregroundConfigProvider = {
             try await AgentAPIClient(endpoint: endpoint, token: token).appServerConfig(preferCodex: true)
         }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
         for provider in providers {
@@ -140,14 +176,15 @@ final class AppServerRuntimeBundle {
                 endpoint: endpoint,
                 token: token,
                 runtimeProvider: provider,
-                allowsA2UIArtifact: allowsA2UIArtifact
+                allowsA2UIArtifact: allowsA2UIArtifact,
+                threadRuntimeOwnerLookup: ownerLookup,
+                threadCWDLookup: cwdLookup
             )
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
-        installThreadRuntimeOwnerLookup()
     }
 
     init(
@@ -164,6 +201,8 @@ final class AppServerRuntimeBundle {
         let configProvider = suppliedConfigProvider ?? { preparedConfig }
         foregroundConfigProvider = nil
         let transportFactory = transportFactory ?? { URLSessionCodexAppServerTransport() }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
         for provider in providers {
@@ -175,14 +214,15 @@ final class AppServerRuntimeBundle {
                 transportFactory: transportFactory,
                 requestTimeout: requestTimeout,
                 initialConfig: preparedConfig,
-                configProvider: configProvider
+                configProvider: configProvider,
+                threadRuntimeOwnerLookup: ownerLookup,
+                threadCWDLookup: cwdLookup
             )
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
-        installThreadRuntimeOwnerLookup()
     }
 
     init(
@@ -214,14 +254,17 @@ final class AppServerRuntimeBundle {
         installThreadRuntimeOwnerLookup()
     }
 
-    /// 重新授权翻列表前先问路由表：已知属于另一个 Runtime 的会话不会出现在本通道的列表里（#784）。
+    /// 重新授权翻列表前先问路由表：已知属于另一个 Runtime 的会话不会出现在本通道的列表里（#784）；
+    /// 跨 bundle 重建后仍已知工作目录的会话优先走目录作用域列表，避免退化为全局扫描（#1687）。
     private func installThreadRuntimeOwnerLookup() {
         let routes = routes
-        let lookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let runtimes = Array(appServerRuntimes.values)
         Task {
             for runtime in runtimes {
-                await runtime.setThreadRuntimeOwnerLookup(lookup)
+                await runtime.setThreadRuntimeOwnerLookup(ownerLookup)
+                await runtime.setThreadCWDLookup(cwdLookup)
             }
         }
     }

@@ -291,8 +291,10 @@ final class SessionsStore {
     }
 
     /// 让 agentd 生成命令，再交给终端打开。
+    /// Antigravity 交接前必须经当前网关重读最新会话状态，防止列表缓存过期时启动第二个客户端导致并发写入。
     func continueInTerminal(
         _ session: DesktopSession,
+        endpoint: String? = nil,
         command: @Sendable (SessionRuntime, String, String) async throws -> TerminalHandoffCommand,
         launch: @MainActor (TerminalHandoffCommand) async throws -> Void
     ) async {
@@ -303,9 +305,48 @@ final class SessionsStore {
         }
         workingSessionID = session.id
         defer { workingSessionID = nil }
+        let requestGeneration = generation
+        // 网关读取和命令探测都会挂起。切换服务、刷新列表或停用代理后，旧请求失效。
+        func stillCurrent() -> Bool {
+            guard session.runtime == .agy else { return true }
+            guard !Task.isCancelled, generation == requestGeneration else { return false }
+            return endpoint == lastEndpoint && sessions.contains { $0.id == session.id }
+        }
+        var activeSession = session
+        if session.runtime == .agy {
+            do {
+                guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint), stillCurrent() else {
+                    actionError = "无法确认这条 Antigravity 会话的最新状态，请确认 Mimi 服务正在运行并刷新后再试。"
+                    return
+                }
+                activeSession = try await source.readSession(
+                    runtime: session.runtime,
+                    threadID: session.threadID,
+                    cwd: session.cwd,
+                    port: port
+                )
+            } catch {
+                guard stillCurrent() else { return }
+                actionError = Self.liveSessionCheckFailureMessage(for: error)
+                return
+            }
+            guard stillCurrent() else { return }
+            guard activeSession.runtime == session.runtime, activeSession.threadID == session.threadID else {
+                actionError = "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。"
+                return
+            }
+            replaceCachedSession(activeSession)
+            if let reason = DesktopSessionActions.terminalUnavailableReason(for: activeSession) {
+                actionError = reason
+                return
+            }
+        }
         do {
-            try await launch(try await command(session.runtime, session.threadID, session.cwd))
+            let handoff = try await command(activeSession.runtime, activeSession.threadID, activeSession.cwd)
+            guard stillCurrent() else { return }
+            try await launch(handoff)
         } catch {
+            guard stillCurrent() else { return }
             if case .invalidResponse = error as? AgentClientError {
                 // 用户需要知道应刷新哪一端，不能把 JSON 字段名放进错误弹窗。
                 actionError = "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。"
@@ -313,6 +354,30 @@ final class SessionsStore {
                 actionError = error.localizedDescription
             }
         }
+    }
+
+    private func replaceCachedSession(_ updated: DesktopSession) {
+        guard let index = sessions.firstIndex(where: { $0.id == updated.id }) else { return }
+        sessions[index] = updated
+    }
+
+    private static func liveSessionCheckFailureMessage(for error: Error) -> String {
+        if let gatewayError = error as? LocalGatewayError {
+            switch gatewayError {
+            case .timedOut, .accessCheckTimedOut:
+                return "确认 Antigravity 会话最新状态超时，已取消打开。请稍后重试。"
+            case .invalidResponse:
+                return "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。"
+            case .requestRejected(let code, let reason, let message):
+                if reason == "held_elsewhere" { return "这条 Antigravity 会话正在其他窗口中使用。" }
+                if let detail = LocalGatewayError.friendlyMessage(code: code, reason: reason, message: message) {
+                    return "无法确认这条 Antigravity 会话的最新状态：\(detail)"
+                }
+            default:
+                break
+            }
+        }
+        return "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。"
     }
 
     /// 在 Codex 桌面版打开。桌面版没接本机 SSH 且会话被手机占着时，桌面版自己会报错并给「重试」。
@@ -671,12 +736,13 @@ private struct DemoSessionSource: DesktopSessionSource {
             _ title: String,
             _ project: String,
             _ delay: TimeInterval,
-            activity: DesktopSession.Activity = .idle
+            activity: DesktopSession.Activity = .idle,
+            source: DesktopSession.Source = .unknown
         ) -> DesktopSession {
             DesktopSession(
                 threadID: id, runtime: runtime, title: title, projectName: project,
                 cwd: "/Demo/\(project)", updatedAt: now.addingTimeInterval(-delay),
-                activity: activity, holder: nil
+                activity: activity, holder: nil, source: source
             )
         }
         sessions = [
@@ -686,7 +752,7 @@ private struct DemoSessionSource: DesktopSessionSource {
             item("demo-4", .claude, "补充登录页测试", "Atlas", 93_600),
             item("demo-5", .codex, "调整列表行距", "Mimi Remote", 259_200),
             item("demo-6", .claude, "导出本地报告", "Notes", 345_600),
-            item("demo-7", .agy, "检查同步队列", "Mimi Remote", 95_000),
+            item("demo-7", .agy, "检查同步队列", "Mimi Remote", 95_000, source: .cli),
             item("demo-8", .deepseek, "优化索引速度", "Notes", 175_000),
         ]
     }

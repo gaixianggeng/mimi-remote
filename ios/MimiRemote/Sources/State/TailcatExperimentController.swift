@@ -721,6 +721,9 @@ final class TailcatExperimentController: ObservableObject {
         return true
     }
 
+    /// 前台恢复只等一轮对冲探测。探测失败时由控制器重建线路，常规诊断仍可等待引擎原地恢复。
+    static let foregroundDiscoPingTimeoutSeconds = 3
+
     /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
     /// DiscoPing 不经过 loopback 监听，不能单独证明 App 仍能连接本地代理。
     @discardableResult
@@ -753,7 +756,7 @@ final class TailcatExperimentController: ObservableObject {
                     return false
                 }
                 if localEndpointReady {
-                    _ = try await runtime.discoPing()
+                    _ = try await runtime.discoPing(timeoutSeconds: Self.foregroundDiscoPingTimeoutSeconds)
                     guard !Task.isCancelled,
                           capturedGeneration == generation,
                           capturedAddress == address,
@@ -787,7 +790,7 @@ final class TailcatExperimentController: ObservableObject {
         if let endpoint = appStore.tailcatExperimentEndpoint, await localEndpointProbe(endpoint) {
             guard !Task.isCancelled, capturedGeneration == generation else { return false }
             do {
-                _ = try await runtime.discoPing()
+                _ = try await runtime.discoPing(timeoutSeconds: Self.foregroundDiscoPingTimeoutSeconds)
                 guard !Task.isCancelled, capturedGeneration == generation else { return false }
                 return true
             } catch {
