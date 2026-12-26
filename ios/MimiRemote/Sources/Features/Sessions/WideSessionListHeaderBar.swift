@@ -589,6 +589,7 @@ struct WideAgyListNoticeRow: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var retrying = false
 
     let notice: WorkspaceRuntimeListNotice
@@ -600,17 +601,16 @@ struct WideAgyListNoticeRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         if hasContent {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    explanation(tokens: tokens).fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 0)
-                    retryButton
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    explanation(tokens: tokens)
-                    retryButton
-                }
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+            layout {
+                explanation(tokens: tokens)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                retryButton
+                    .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tokens.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
