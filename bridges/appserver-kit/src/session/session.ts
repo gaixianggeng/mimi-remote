@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import {
   isClientRequestResponse,
   isServerToClientRequest,
@@ -18,6 +19,12 @@ export interface AttachOutcome {
 
 export type FrameSink = (frame: OutboundFrame) => void;
 
+export interface DeliveryQueue {
+  enqueue(bytes: number, send: () => void): void;
+  cancel(): void;
+  readonly done: Promise<void>;
+}
+
 /**
  * 一个 agentd 会话（按 sessionKey 区分的客户端）。连接可以断开再接上，
  * 会话里的重放环保证断线期间产生的通知不丢。
@@ -25,6 +32,7 @@ export type FrameSink = (frame: OutboundFrame) => void;
 export class Session {
   readonly ring: ReplayRing;
   private sink: FrameSink | undefined;
+  private deliveryQueue?: DeliveryQueue;
   private generation = 0;
   private detachedAt: number | undefined;
   private lastAttemptedSeq = 0;
@@ -57,6 +65,8 @@ export class Session {
         kind = "driftReload";
       }
     }
+    this.deliveryQueue?.cancel();
+    this.deliveryQueue = undefined;
     this.sink = sink;
     this.generation += 1;
     this.detachedAt = undefined;
@@ -74,11 +84,13 @@ export class Session {
 
   /** 建议只属于看到本轮完成的连接，不入重放环，也不补给重连或新订阅者。 */
   publishTransient(frame: OutboundFrame, generation: number): void {
-    if (this.isCurrent(generation)) this.sink?.(frame);
+    if (this.isCurrent(generation)) this.notify(frame);
   }
 
   detach(generation: number): void {
     if (generation !== this.generation) return;
+    this.deliveryQueue?.cancel();
+    this.deliveryQueue = undefined;
     this.sink = undefined;
     this.detachedAt = Date.now();
   }
@@ -105,10 +117,35 @@ export class Session {
     for (const entry of backlog) this.deliver(entry);
   }
 
+  deferNotifications(queue: DeliveryQueue): void {
+    this.deliveryQueue = queue;
+    void queue.done.then(() => {
+      if (this.deliveryQueue === queue) this.deliveryQueue = undefined;
+    });
+  }
+
   private deliver(entry: SequencedFrame): void {
-    if (!this.sink) return;
-    this.lastAttemptedSeq = Math.max(this.lastAttemptedSeq, entry.seq);
-    this.sink(entry.frame);
+    this.notify(entry.frame, entry);
+  }
+
+  private notify(frame: OutboundFrame, entry?: SequencedFrame): void {
+    const sink = this.sink;
+    if (!sink) return;
+    if (!this.deliveryQueue) {
+      this.writeFrame(sink, frame, entry);
+      return;
+    }
+    const request = isServerToClientRequest(frame) ? this.outstanding.get(String(frame.id)) : undefined;
+    this.deliveryQueue.enqueue(entry?.bytes ?? Buffer.byteLength(JSON.stringify(frame)), () => {
+      if (request && this.outstanding.get(String(frame.id)) !== request) return;
+      this.writeFrame(sink, frame, entry);
+    });
+  }
+
+  private writeFrame(sink: FrameSink, frame: OutboundFrame, entry?: SequencedFrame): void {
+    // 只有真正交给当前代连接的帧才算尝试投递，尚在等待的帧不能推进断线回放起点。
+    if (entry) this.lastAttemptedSeq = Math.max(this.lastAttemptedSeq, entry.seq);
+    sink(frame);
   }
 
   /** 客户端请求可能在断开后才完成，期间保留会话，防止回收旧的重放和订阅状态。 */
@@ -142,8 +179,20 @@ export class Session {
   /** attach 应答之后直接发给当前连接（不入环），列出仍待答复的请求。 */
   sendReplay(generation: number): void {
     if (generation !== this.generation || !this.sink || this.outstanding.size === 0) return;
-    const outstanding = [...this.outstanding].map(([id, entry]) => ({ id, method: entry.method, params: entry.params }));
-    this.sink(notificationFrame("serverRequest/replay", { outstanding }));
+    const snapshot = [...this.outstanding];
+    const replay = (entries: typeof snapshot) => notificationFrame("serverRequest/replay", {
+      outstanding: entries.map(([id, entry]) => ({ id, ...entry })),
+    });
+    const frame = replay(snapshot);
+    if (!this.deliveryQueue) {
+      this.sink(frame);
+      return;
+    }
+    // 排队期间，其他客户端可能已经作答。只恢复 attach 时尚存、投递时仍为同一请求的审批。
+    this.deliveryQueue.enqueue(Buffer.byteLength(JSON.stringify(frame)), () => {
+      const pending = snapshot.filter(([id, entry]) => this.outstanding.get(id) === entry);
+      if (pending.length > 0 && this.isCurrent(generation)) this.sink?.(replay(pending));
+    });
   }
 
   detachedLongerThan(ms: number, now = Date.now()): boolean {
