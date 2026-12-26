@@ -29,11 +29,16 @@ struct ComposerTextSubmitSnapshot {
     let isComposing: Bool
 }
 
+struct ComposerReadingAnchor: Equatable {
+    let location: Int
+    let distanceFromTop: CGFloat
+}
+
 struct ComposerLayoutSelection: Equatable {
     let lease: SessionSelectionLease
     let text: String
     let range: NSRange
-    let readingLocation: Int?
+    let readingAnchor: ComposerReadingAnchor?
 
     func restore(in editor: CommandSubmitTextView, requestFocus: Bool = false) {
         // 只接手相同正文上的 UTF-16 位置，不能用规范等价的 String 比较替代。
@@ -49,7 +54,7 @@ struct ComposerLayoutSelection: Equatable {
             // TextKit 此时可能已按初始单行高度启动滚动。换树后的首轮排版会重新测高，
             // 必须先结束这次自动滚动，否则其后续帧会覆盖下方按实际尺寸恢复的视口。
             if editor.isScrollAnimating { editor.stopScrollingAndZooming() }
-            editor.restoreViewport(readingLocation: readingLocation)
+            editor.restoreViewport(readingAnchor: readingAnchor)
         }
     }
 }
@@ -108,7 +113,7 @@ final class ComposerTextSubmitBridge {
         guard let editor = activeTextView, editor.isFirstResponder, !editor.hasMarkedText else { return nil }
         return ComposerLayoutSelection(
             lease: lease, text: editor.text ?? "", range: editor.selectedRange,
-            readingLocation: editor.readingLocation
+            readingAnchor: editor.readingAnchor
         )
     }
 
@@ -639,14 +644,15 @@ final class CommandSubmitTextView: UITextView {
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
     private var lastReportedLayoutWidth: CGFloat = 0
-    private var visibleSelectionBeforeResize: NSRange?
+    private var viewportBeforeResize: (selection: NSRange, readingAnchor: ComposerReadingAnchor?)?
+    private var lastReadingAnchor: ComposerReadingAnchor?
 
     override var frame: CGRect {
-        willSet { captureCaretBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.width) }
     }
 
     override var bounds: CGRect {
-        willSet { captureCaretBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.width) }
     }
 
     private var editableCaret: UITextPosition? {
@@ -658,20 +664,32 @@ final class CommandSubmitTextView: UITextView {
         return selection.end
     }
 
-    // 换树时旧编辑器会消失。用户正在翻阅草稿时记住视口顶部的字符，不能直接跳到选区。
-    fileprivate var readingLocation: Int? {
+    // 换树和原地变宽都可能使 UIKit 重置视口。翻阅草稿时记住顶部字符，不跳回选区。
+    fileprivate var readingAnchor: ComposerReadingAnchor? {
         let visible = bounds.inset(by: adjustedContentInset)
         guard let caret = selectedTextRange?.end, !visible.isEmpty,
-              !visible.intersects(caretRect(for: caret)),
-              let top = closestPosition(to: CGPoint(x: visible.minX + textContainerInset.left, y: visible.minY + 1))
-        else { return nil }
-        return offset(from: beginningOfDocument, to: top)
+              !visible.intersects(caretRect(for: caret)) else { return nil }
+        // 连续缩放时复用同一字符。每帧改取折行后的行首会逐行倒退。
+        // 用户另行滚动后，这个字符相对视口的位置已变，应重新取样。
+        if let lastReadingAnchor,
+           let top = position(from: beginningOfDocument, offset: lastReadingAnchor.location),
+           abs(caretRect(for: top).minY - visible.minY - lastReadingAnchor.distanceFromTop) < 1 {
+            return lastReadingAnchor
+        }
+        let point = CGPoint(x: visible.minX + textContainerInset.left, y: visible.minY + 1)
+        guard let top = closestPosition(to: point) else { return nil }
+        return ComposerReadingAnchor(
+            location: offset(from: beginningOfDocument, to: top),
+            distanceFromTop: caretRect(for: top).minY - visible.minY
+        )
     }
 
-    fileprivate func restoreViewport(readingLocation: Int?) {
+    fileprivate func restoreViewport(readingAnchor: ComposerReadingAnchor?) {
         let visible = bounds.inset(by: adjustedContentInset)
-        if let readingLocation, let top = position(from: beginningOfDocument, offset: readingLocation) {
-            let target = caretRect(for: top).minY - textContainerInset.top
+        lastReadingAnchor = readingAnchor
+        if let readingAnchor, let top = position(from: beginningOfDocument, offset: readingAnchor.location) {
+            if isScrollAnimating { stopScrollingAndZooming() }
+            let target = caretRect(for: top).minY - readingAnchor.distanceFromTop - adjustedContentInset.top
             let bottom = contentSize.height - bounds.height + adjustedContentInset.bottom
             contentOffset.y = max(-adjustedContentInset.top, min(bottom, target))
         } else if let caret = editableCaret {
@@ -684,15 +702,14 @@ final class CommandSubmitTextView: UITextView {
         }
     }
 
-    // UIKit 在宽度改变时可能先重置滚动位置。只跟随原本可见的插入点或选区末端，
-    // 组词时也只滚动视口，不改候选文本、选区或焦点。手动翻阅草稿时不跟随。
-    private func captureCaretBeforeResize(to width: CGFloat) {
+    // 手动翻阅时保留正在阅读的段落，其余情况跟随原本可见的选区末端。
+    // 组词时也只滚动视口，不改候选文本、选区或焦点。
+    private func captureViewportBeforeResize(to width: CGFloat) {
         guard abs(width - bounds.width) > 0.5, bounds.width > 0,
               abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
-        visibleSelectionBeforeResize = nil
-        guard let caret = editableCaret,
-              bounds.inset(by: adjustedContentInset).intersects(caretRect(for: caret)) else { return }
-        visibleSelectionBeforeResize = selectedRange
+        viewportBeforeResize = nil
+        guard editableCaret != nil, !bounds.isEmpty else { return }
+        viewportBeforeResize = (selectedRange, readingAnchor)
     }
 
     func retireFromComposer() {
@@ -707,10 +724,19 @@ final class CommandSubmitTextView: UITextView {
             return
         }
         lastReportedLayoutWidth = bounds.width
-        let selection = visibleSelectionBeforeResize
-        visibleSelectionBeforeResize = nil
-        if selection == selectedRange {
-            restoreViewport(readingLocation: nil)
+        let viewport = viewportBeforeResize
+        viewportBeforeResize = nil
+        if let viewport, viewport.selection == selectedRange, editableCaret != nil {
+            restoreViewport(readingAnchor: viewport.readingAnchor)
+            if let anchor = viewport.readingAnchor {
+                // 系统在窗口过渡结束时可能才开始把文末光标滚回视野。
+                // 仅在本轮重排且选区、阅读位置和编辑状态仍一致时制止这次自动滚动。
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isScrollAnimating, self.editableCaret != nil,
+                          self.selectedRange == viewport.selection, self.lastReadingAnchor == anchor else { return }
+                    self.restoreViewport(readingAnchor: anchor)
+                }
+            }
         }
         onContentLayoutChanged?(self)
     }

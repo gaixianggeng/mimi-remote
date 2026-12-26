@@ -352,10 +352,14 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
     }
 
     func testLayoutSelectionSkipsUnfocusedMarkedOrReplacedText() throws {
-        let hosted = makeHostedView(Color.clear)
-        defer { hosted.teardown() }
-        let editor = CommandSubmitTextView(frame: hosted.host.view.bounds, textContainer: nil)
-        hosted.host.view.addSubview(editor)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let editor = CommandSubmitTextView(frame: controller.view.bounds, textContainer: nil)
+        controller.view.addSubview(editor)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
         let bridge = ComposerTextSubmitBridge()
         bridge.attach(editor)
         let store = makeShortcutStore()
