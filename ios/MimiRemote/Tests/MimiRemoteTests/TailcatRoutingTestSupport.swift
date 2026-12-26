@@ -167,7 +167,7 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 
     func discoPing() throws -> TailcatDiscoPingPayload {
-        try discoPing(timeoutSeconds: 10)
+        try discoPing(timeoutSeconds: TailcatExperimentRuntime.defaultDiscoPingTimeoutSeconds)
     }
 
     func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
