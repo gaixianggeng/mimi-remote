@@ -24,7 +24,14 @@ type claudeCodeVersionCache struct {
 }
 
 func (c *claudeCodeVersionCache) resolve(req setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	return c.resolveContext(context.Background(), req)
+}
+
+func (c *claudeCodeVersionCache) resolveContext(parent context.Context, req setup.RuntimeRequest) (setup.RuntimeCandidate, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -34,6 +41,9 @@ func (c *claudeCodeVersionCache) resolve(req setup.RuntimeRequest) (setup.Runtim
 		if cachedClaudeFile(ctx, c.candidate.Path, c.info) != nil {
 			return c.candidate, nil
 		}
+	}
+	if ctx.Err() != nil {
+		return setup.RuntimeCandidate{}, ctx.Err()
 	}
 	c.info = nil
 	discover := c.discover
