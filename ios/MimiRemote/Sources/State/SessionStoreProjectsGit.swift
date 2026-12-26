@@ -1237,6 +1237,8 @@ extension SessionStore {
             ).contains(where: isListableSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
+        // 只在同一轮后台索引内合并握手失败。下一轮、手动重试和其他助手不共用此状态。
+        var failedHandshakeRuntimes: Set<String> = []
         var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
@@ -1251,7 +1253,8 @@ extension SessionStore {
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                skippingRuntimes: failedHandshakeRuntimes
             ) { entry in
                 collectedDirectoryEntries.append(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
@@ -1280,6 +1283,7 @@ extension SessionStore {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
+            failedHandshakeRuntimes.formUnion(outcome.failedHandshakeRuntimes)
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
@@ -1323,7 +1327,7 @@ extension SessionStore {
             var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
-                $0 != "codex" || !controlledGlobalDiscoveryUnavailable
+                !failedHandshakeRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
             }
             var round = 0
             while !pendingRuntimes.isEmpty {

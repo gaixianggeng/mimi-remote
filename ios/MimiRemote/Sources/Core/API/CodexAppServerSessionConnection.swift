@@ -483,6 +483,12 @@ extension CodexAppServerSessionRuntime {
     /// 冷启动读历史即可拿回。以前只在回合结束时提交，长回合进行中每次重开都会把整轮重放
     /// 一遍，其中已答复的补充信息请求会再弹出一次。流式增量不算，否则冷启动只能收到一条
     /// 消息的后半段。
+    // 两个常驻 bridge 共享回放协议。Agy 只在回合结束或会话关闭后确认，
+    // 中间的 item/completed 尚不能保证由原生历史完整恢复。
+    static func supportsGatewayReplayCursor(_ runtime: String) -> Bool {
+        runtime == "claude" || runtime == "agy"
+    }
+
     func isReplayBoundaryNotification(_ notification: CodexAppServerNotification) -> Bool {
         switch notification.method {
         case "turn/completed", "thread/closed":

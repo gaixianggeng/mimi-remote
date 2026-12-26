@@ -162,7 +162,8 @@ extension SessionStore {
         consistency: SessionListConsistency = .fastIndexed,
         restartFromFirst: Bool = false,
         client: (any SessionStoreAPIClient)? = nil,
-        hostScope: HostScope? = nil
+        hostScope: HostScope? = nil,
+        onHandshakeFailure: () -> Void = {}
     ) async -> (
         workspace: AgentWorkspace,
         page: SessionsPage?,
@@ -217,6 +218,19 @@ extension SessionStore {
                     recordCarStatusHostObservation(at: sessionListNow())
                 } else {
                     invalidateCarStatusHostObservation(ifNotNewerThan: hostRequestStartedAt)
+                }
+            }
+            // 初始化失败影响整个通道。单个目录的拒绝、列表限流及取消都不能影响下一目录。
+            if let failure = error as? CodexAppServerConnectionError, !isCancellationError(error) {
+                switch failure {
+                case .timeout("initialize", _), .outcomeUnknown("initialize", _, _):
+                    onHandshakeFailure()
+                case .appServer(let gateway):
+                    if gateway.data?.objectValue?["code"]?.stringValue?.hasPrefix("AGY_ADAPTER_") == true {
+                        onHandshakeFailure()
+                    }
+                default:
+                    break
                 }
             }
             // 某个最近工作区失效不能阻断整个会话库；该项目仍可在工作区页单独重试。

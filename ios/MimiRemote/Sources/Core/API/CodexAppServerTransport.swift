@@ -1415,6 +1415,11 @@ actor CodexAppServerConnection {
         if isCredentialInvalidatingError(error) {
             return error
         }
+        // 在 initialize 阶段，网关可能以 id=null 明确拒绝建立通道。
+        // 保留 bridgeStatus 等结构化原因，已开始写入的业务请求仍须按结果未知处理。
+        if pending.method == "initialize", case CodexAppServerConnectionError.appServer = error {
+            return error
+        }
         if pending.preservesCancellation, Self.isExplicitCancellation(error) {
             return error
         }

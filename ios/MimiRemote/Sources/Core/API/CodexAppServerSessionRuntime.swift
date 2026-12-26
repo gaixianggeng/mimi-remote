@@ -3633,7 +3633,7 @@ actor CodexAppServerSessionRuntime {
         }
         // Go 写 WebSocket 成功不等于 App 已经投影完该帧。由客户端带回最后
         // 处理完成的 turn 边界，bridge 才能从真正安全的 cursor 继续回放。
-        if runtime == "claude", let gatewaySession, let lastSeen = gatewayLastSeenSequence(
+        if Self.supportsGatewayReplayCursor(runtime), let gatewaySession, let lastSeen = gatewayLastSeenSequence(
             endpoint: validatedEndpoint,
             gatewaySession: gatewaySession,
             runtimeProvider: runtime,
@@ -4122,7 +4122,7 @@ actor CodexAppServerSessionRuntime {
             return
         }
         if notification.method == "_mimi/claudeReplayCursor/reset",
-           runtimeProvider == "claude",
+           Self.supportsGatewayReplayCursor(runtimeProvider),
            let rawSequence = notification.params?.objectValue?["sequence"]?.intValue,
            rawSequence >= 0 {
             replayCursorEpoch &+= 1
@@ -4280,7 +4280,7 @@ actor CodexAppServerSessionRuntime {
     /// 由 MainActor 在 Conversation/Session 投影全部落地后调用。单调提交避免并行订阅
     /// 的迟到完成事件把 cursor 倒退；scope 隔离不同 Mac、安装会话与 runtime。
     func acknowledgeAppliedReplayBoundary(_ sequence: UInt64, epoch: UInt64?) {
-        guard runtimeProvider == "claude",
+        guard !isRetired, Self.supportsGatewayReplayCursor(runtimeProvider),
               epoch == replayCursorEpoch else {
             return
         }
