@@ -79,6 +79,7 @@ final class SessionListProjectionCache {
         let sessionStoreID: ObjectIdentifier
         let members: MemberActivityGroups
         let storeRevisions: SessionLibraryProjectionRevisionSnapshot
+        let cachedPreviewSessionIDs: Set<SessionID>
         let rawSearchQuery: String
         let appLanguage: AppLanguage
         let selectedWorkspaceID: String
@@ -122,6 +123,7 @@ final class SessionListProjectionCache {
             sessionStoreID: ObjectIdentifier(sessionStore),
             members: members,
             storeRevisions: storeRevisions,
+            cachedPreviewSessionIDs: sessionStore.cachedPreviewSessionIDs,
             rawSearchQuery: sessionStore.sessionSearchQuery,
             appLanguage: AppLanguage.stored(),
             selectedWorkspaceID: selectedWorkspaceID,
@@ -184,7 +186,8 @@ final class SessionListProjectionCache {
             visibleSessions: visibleSessions,
             workspaces: sessionStore.recentWorkspaces,
             selectedWorkspaceID: selectedWorkspaceID,
-            usesWideIPadRow: usesWideIPadRow
+            usesWideIPadRow: usesWideIPadRow,
+            cachedPreviewSessionIDs: key.cachedPreviewSessionIDs
         )
 
         let latestMembership = SessionListMembership(

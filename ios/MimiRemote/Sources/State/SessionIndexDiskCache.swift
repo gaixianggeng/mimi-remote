@@ -57,12 +57,7 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
     /// 即使磁盘记录本身包含旧版或手动写入的 running / waiting 状态，回放时也强制降级为 `idle`
     /// 并清空一切活跃回合、审批卡、输入请求与外部持有状态，对齐 #1687 真实性边界。
     func hydratedSession(in workspace: AgentWorkspace) -> AgentSession {
-        let title: String
-        if let timestamp = createdAt ?? updatedAt ?? recencyAt {
-            title = L10n.text("ui.session") + " · " + timestamp.formatted(date: .abbreviated, time: .shortened)
-        } else {
-            title = L10n.text("ui.unnamed_session")
-        }
+        let title = SessionListPresentation.cachedSessionTitle(at: createdAt ?? updatedAt ?? recencyAt)
         return AgentSession(
             id: id,
             projectID: workspace.id,

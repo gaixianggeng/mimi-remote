@@ -2035,6 +2035,100 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         XCTAssertNil(cache.load(profileID: profileID, now: now))
     }
 
+    func testOnlyIndistinguishableCachedRowsReceiveStableNumbersWithinVisibleList() throws {
+        let minute = Date(timeIntervalSince1970: 1_750_000_020)
+        let workspace = AgentWorkspace(id: "project", name: "Demo", path: "/work/project")
+        let secondWorkspace = AgentWorkspace(id: "other", name: "Demo", path: "/work/other")
+        func row(_ id: String, in project: AgentWorkspace, runtime: String = "codex", offset: TimeInterval = 0) throws -> AgentSession {
+            let source = makeSession(
+                id: id, projectID: project.id, title: "Private", status: "history",
+                source: runtime, runtimeProvider: runtime, updatedAt: minute.addingTimeInterval(offset)
+            )
+            let record = try XCTUnwrap(CachedSessionIndexRecord(session: source, isPinned: false))
+            return record.hydratedSession(in: project)
+        }
+        let first = try row("private-a", in: workspace, offset: 20)
+        let second = try row("private-b", in: workspace)
+        let live = try row("private-online", in: workspace)
+        let other = try row("private-workspace", in: secondWorkspace)
+        let claude = try row("private-assistant", in: workspace, runtime: "claude")
+        let later = try row("private-later", in: workspace, offset: 120)
+        var named = try row("private-named", in: workspace)
+        named.title = "Readable"
+        var alsoNamed = try row("private-also-named", in: workspace)
+        alsoNamed.title = named.title
+        let rows = [second, other, first, live, claude, named, alsoNamed, later]
+        let previewIDs = Set(rows.map(\.id)).subtracting([live.id])
+        func overrides(_ visible: [AgentSession]) -> [SessionID: String] {
+            SessionListPresentation.cachedPreviewTitles(in: visible, previewIDs: previewIDs)
+        }
+        let titles = overrides(rows)
+        XCTAssertEqual(Set(titles.keys), [first.id, second.id])
+        XCTAssertEqual(overrides(Array(rows.reversed())), titles)
+        XCTAssertEqual(overrides([first, second, first]), titles)
+        XCTAssertTrue(overrides([first, first, other, live, claude, later]).isEmpty)
+        XCTAssertTrue(try XCTUnwrap(titles[first.id]).hasPrefix(L10n.text("ui.session") + " 1 "))
+        XCTAssertTrue(try XCTUnwrap(titles[second.id]).hasPrefix(L10n.text("ui.session") + " 2 "))
+        XCTAssertTrue(titles.values.allSatisfy { !$0.contains("private-") })
+        for wide in [false, true] {
+            let projected = SessionListPresentation.sessionLibraryTitles(
+                visibleSessions: rows, workspaces: [workspace, secondWorkspace],
+                selectedWorkspaceID: "all", usesWideIPadRow: wide, cachedPreviewSessionIDs: previewIDs
+            )
+            XCTAssertEqual(projected.titles[first.id], titles[first.id])
+            XCTAssertEqual(projected.titles[second.id], titles[second.id])
+            XCTAssertEqual(projected.titles[live.id], wide ? nil : SessionListPresentation.titleDisplayText(for: live))
+            XCTAssertEqual(projected.titles[named.id], wide ? nil : named.title)
+        }
+    }
+
+    func testPreviewNumbersRetireInLibraryAndWorkspaceEvenWhenOnlyConfirmationChanges() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "numbering")
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let records = ["first", "second"].map { makeCachedRecord(id: $0, projectID: workspace.id, recencyAt: now) }
+        XCTAssertTrue(disk.save(profileID: profileID, records: records, capturedAt: now))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        let library = SessionListProjectionCache()
+        let detail = WorkspaceDetailGroupingCache()
+        func libraryTitles() -> [SessionID: String] {
+            library.snapshot(
+                sessionStore: store, selectedWorkspaceID: "all", selectedStatus: .all,
+                usesWideIPadRow: true, visibleSessionID: nil, coordinatorMembership: nil,
+                now: now, calendar: .current
+            ).displayTitles
+        }
+        func workspaceTitles() -> [SessionID: String] {
+            detail.snapshot(
+                recentSessions: store.sessions, pinnedSessionIDs: [], unreadHistorySessionIDs: [],
+                attentionNow: now, boundaryNow: now, calendar: .current, timeZone: .current,
+                cachedPreviewSessionIDs: store.cachedPreviewSessionIDs
+            ).cachedPreviewTitles
+        }
+        let original = store.sessions
+        let titles = libraryTitles()
+        XCTAssertEqual(titles.count, 2)
+        XCTAssertEqual(workspaceTitles(), titles)
+        XCTAssertEqual(libraryTitles(), titles)
+        XCTAssertEqual(workspaceTitles(), titles)
+        store.applyLiveSessionIndexUpdate(try XCTUnwrap(store.sessionsByID["first"]))
+        XCTAssertEqual(store.sessions, original)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["second"])
+        XCTAssertTrue(libraryTitles().isEmpty)
+        XCTAssertTrue(workspaceTitles().isEmpty)
+        await store.sessionIndexDiskCachePersistTask?.value
+        let data = try String(contentsOf: disk.snapshotFileURL(for: profileID), encoding: .utf8)
+        XCTAssertFalse(data.contains("ordinal"))
+        XCTAssertFalse(data.contains("title"))
+    }
+
     func testRenderedSessionListKeepsOfflineRowsUntilLiveFirstPage() async throws {
         for compact in [false, true] {
             try await renderCachedListTransition(compact: compact)
@@ -2053,9 +2147,10 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             id: "cached", projectID: workspace.id,
             status: "running", recencyAt: capturedAt
         )
-        XCTAssertTrue(cache.save(profileID: profileID, records: [preview], capturedAt: capturedAt))
+        let duplicate = makeCachedRecord(id: "cached-twin", projectID: workspace.id, recencyAt: capturedAt)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [duplicate, preview], capturedAt: capturedAt))
         let live = makeSession(
-            id: "live", projectID: workspace.id, title: "准备发布检查", status: "running",
+            id: preview.id, projectID: workspace.id, title: "准备发布检查", status: "running",
             source: "codex", runtimeProvider: "codex", preview: "正在核对测试结果", updatedAt: now
         )
         let client = MockSessionStoreClient(
@@ -2097,7 +2192,7 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             previous?.makeKey()
         }
 
-        func capture(_ state: String, rowID: String, banner: String?) async throws {
+        func capture(_ state: String, labels: [SessionID: String], banner: String?) async throws {
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(3))
             var ready = false
@@ -2105,9 +2200,12 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
                 try await Task.sleep(for: .milliseconds(40))
                 host.view.layoutIfNeeded()
                 let strip = findAccessibilityElement(identifier: "sessions.cacheStatusBanner", in: host.view)
-                let row = findAccessibilityElement(identifier: "sessions.row.\(rowID)", in: host.view)
+                let hasExpectedRows = labels.allSatisfy { id, expected in
+                    let row = findAccessibilityElement(identifier: "sessions.row.\(id)", in: host.view)
+                    return row?.accessibilityLabel?.contains(expected) == true
+                }
                 let hasExpectedBanner = banner.map { strip?.accessibilityLabel?.contains($0) == true } ?? (strip == nil)
-                ready = row != nil && hasExpectedBanner
+                ready = hasExpectedRows && hasExpectedBanner
             } while !ready && clock.now < deadline
             let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
                 host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
@@ -2122,14 +2220,19 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
 
         let offline = try XCTUnwrap(SessionIndexCacheBannerModel.resolve(appStore: app, sessionStore: store))
         XCTAssertFalse(offline.isSyncing)
-        try await capture("offline", rowID: preview.id, banner: offline.text)
+        let labels = [
+            preview.id: L10n.text("ui.session") + " 1 ",
+            duplicate.id: L10n.text("ui.session") + " 2 "
+        ]
+        try await capture("offline", labels: labels, banner: offline.text)
         store.networkReachabilityStatus = .satisfied
         let warmup = store.beginConnectionWarmUp()
-        try await capture("syncing", rowID: preview.id, banner: L10n.text("ui.session_cache_syncing"))
+        try await capture("syncing", labels: labels, banner: L10n.text("ui.session_cache_syncing"))
         await store.refreshSessions(forProjectID: workspace.id, showLoading: false, consistency: .authoritative)
         store.endConnectionWarmUp(warmup)
-        try await capture("live", rowID: live.id, banner: nil)
-        XCTAssertNil(store.sessionsByID[preview.id])
+        try await capture("live", labels: [live.id: live.title], banner: nil)
+        XCTAssertNil(store.sessionsByID[duplicate.id])
+        XCTAssertEqual(store.sessionsByID[preview.id]?.title, live.title)
         await store.sessionIndexDiskCachePersistTask?.value
     }
 

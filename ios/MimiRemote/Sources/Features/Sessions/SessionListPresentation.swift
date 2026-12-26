@@ -378,6 +378,51 @@ enum SessionListPresentation {
         }
     }
 
+    static func cachedSessionTitle(at date: Date?, ordinal: Int? = nil) -> String {
+        let label = L10n.text(date == nil ? "ui.unnamed_session" : "ui.session")
+        let numbered = ordinal.map { label + " " + $0.formatted() } ?? label
+        guard let date else { return numbered }
+        return numbered + " · " + date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// 只给当前列表里仍在回放、且工作区、助手、占位标题与活动分钟都相同的行编号。
+    /// ID 仅用于确定组内顺序。序号在标题前段，窄屏截尾和 VoiceOver 都能保留它。
+    static func cachedPreviewTitles(
+        in visibleSessions: [AgentSession],
+        previewIDs: Set<SessionID>
+    ) -> [SessionID: String] {
+        guard previewIDs.count > 1 else { return [:] }
+        struct Group: Hashable {
+            let projectID: String
+            let runtime: String
+            let title: String
+            let activityMinute: TimeInterval?
+        }
+        var groups: [Group: Set<SessionID>] = [:]
+        var dates: [SessionID: Date] = [:]
+        for session in visibleSessions where previewIDs.contains(session.id) {
+            let date = session.createdAt ?? session.updatedAt ?? session.recencyAt
+            guard session.title == cachedSessionTitle(at: date),
+                  session.preview?.isEmpty != false else { continue }
+            let activity = session.recencyAt ?? session.updatedAt ?? session.createdAt
+            let key = Group(
+                projectID: session.projectID,
+                runtime: CodexAppServerSessionRuntime.normalizedRuntimeProvider(session.runtimeProvider ?? session.source),
+                title: session.title,
+                activityMinute: activity.map { ($0.timeIntervalSince1970 / 60).rounded(.down) }
+            )
+            groups[key, default: []].insert(session.id)
+            dates[session.id] = date
+        }
+        var titles: [SessionID: String] = [:]
+        for ids in groups.values where ids.count > 1 {
+            for (index, id) in ids.sorted().enumerated() {
+                titles[id] = displayTitle(cachedSessionTitle(at: dates[id], ordinal: index + 1))
+            }
+        }
+        return titles
+    }
+
     /// 紧凑/窄屏会话行按需消歧副标题（session.id → 轻量副标题）。
     ///
     /// 仅当不展示 iPad 宽列摘要/项目右轨，且当前可见会话中存在 2 条及以上 `titleDisplayText(for:)`
@@ -401,14 +446,15 @@ enum SessionListPresentation {
         visibleSessions: [AgentSession],
         workspaces: [AgentWorkspace],
         selectedWorkspaceID: String,
-        usesWideIPadRow: Bool
+        usesWideIPadRow: Bool,
+        cachedPreviewSessionIDs: Set<SessionID> = []
     ) -> (titles: [SessionID: String], subtitles: [SessionID: String]) {
-        guard !usesWideIPadRow else { return ([:], [:]) }
+        var titles = cachedPreviewTitles(in: visibleSessions, previewIDs: cachedPreviewSessionIDs)
+        guard !usesWideIPadRow else { return (titles, [:]) }
 
-        var titles: [SessionID: String] = [:]
         titles.reserveCapacity(visibleSessions.count)
         let groupedByTitle = Dictionary(grouping: stableUniqueSessions(visibleSessions)) { session in
-            let title = titleDisplayText(for: session)
+            let title = titles[session.id] ?? titleDisplayText(for: session)
             titles[session.id] = title
             return title
         }
