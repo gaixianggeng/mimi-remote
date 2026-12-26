@@ -2244,9 +2244,9 @@ extension HostedAccessibilityQuerying {
                 }
             }
 
-            // 没有外部辅助技术客户端时，SwiftUI 滚动容器的 UIKit 子元素可能为空。
-            // 测试宿主通过 SwiftUI 的私有只读接口取得滚动容器的节点，再沿其无障碍子树查找真实按钮。
-            if object is UIScrollView {
+            // 无外部辅助技术客户端时，滚动容器和输入框的标识可能只挂在关联的 SwiftUI 节点上。
+            // 沿该子树继续精确匹配，不能把任意输入框当成搜索框。
+            if object is UIScrollView || object is UITextField {
                 let selector = NSSelectorFromString("accessibilityNodeForPlatformElement")
                 if object.responds(to: selector),
                    let node = object.perform(selector)?.takeUnretainedValue() as? NSObject,

@@ -932,7 +932,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
-    func testEmptyConversationState() {
+    func testEmptyConversationState() async throws {
         let appStore = makeSnapshotAppStore()
         let conversationStore = makeSnapshotConversationStore(appStore: appStore)
         let themeStore = makeThemeStore()
@@ -948,9 +948,10 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let view = WorkspaceView(onOpenWorkspaces: {})
             .snapshotConversationDetail(size: size, store: sessionStore, theme: themeStore, keyboardVisible: nil)
 
-        assertSnapshot(
-            of: view,
-            as: .image(precision: 0.995, layout: .fixed(width: size.width, height: size.height))
+        // UIKit 导航栏也要继承浅色窗口，不能在浅色背景上录入白色标题。
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: size, precision: 0.995,
+            checking: [CGRect(x: size.width / 2 - 24, y: 0, width: 48, height: 60)]
         )
     }
 
