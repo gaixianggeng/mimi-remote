@@ -397,16 +397,23 @@ extension SessionStore {
     }
 
     private func removePairedSource(_ id: String, commit: () async throws -> Void) async throws {
-        guard let store = pushRegistrationStore else { return try await commit() }
-        store.prepareForRemoval(id)
-        let client = try? await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+        // 删除和配对都要跨 Keychain await 修改档案，必须共用提交槽。远端撤票不占用该槽。
+        let generation = try beginPreparedConnectionChange()
+        let store = pushRegistrationStore
+        var client: AgentAPIClient?
         do {
+            defer { finishPreparedConnectionChange(generation) }
+            if let store {
+                store.prepareForRemoval(id)
+                client = try? await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+            }
+            guard generation == connectionChangeGeneration, !Task.isCancelled else { throw CancellationError() }
             try await commit()
         } catch {
-            store.cancelRemoval(id)
+            store?.cancelRemoval(id)
             throw error
         }
-        await store.forgetSource(id, client: client)
+        await store?.forgetSource(id, client: client)
     }
 
     private func purgeConnectionProfileData(profileID: String) {
@@ -483,6 +490,10 @@ extension SessionStore {
            generation == inFlightConnectionChangeGeneration,
            generation == connectionChangeGeneration {
             return
+        }
+        // 用户打开新的配对链接时撤销旧通知导航，不能等到配对完成才清掉此后点击的新通知。
+        if (try? AppStore.pairingTicket(from: url)) != nil || (try? AppStore.pairingCredentials(from: url)) != nil {
+            notificationNavigation.userNavigated()
         }
         let reportsToFirstConnectionPage = appStore.activeConnectionProfile == nil
         let previousAttempt = activePairingLinkAttempt
@@ -585,16 +596,28 @@ extension SessionStore {
 
     @discardableResult
     func applyPairingURL(_ url: URL, pairingLinkAttemptID: UUID? = nil) async throws -> Bool {
-        let changed = try await performPreparedConnectionChange(pairingLinkAttemptID: pairingLinkAttemptID) {
-            if let controller = self.tailcatExperimentController,
-               try TailcatPairingLink.parse(url) != nil {
-                return try await controller.preparePairingURL(
-                    url,
-                    appStore: self.appStore,
-                    profileTarget: .currentOrNew(displayName: nil)
-                )
+        let profiles = appStore.connectionProfiles
+        let currentID = appStore.activeConnectionProfileID
+        let changed = try await performPreparedConnectionChange(
+            isNavigationCurrent: {
+                guard let pairingLinkAttemptID else { return true }
+                return self.activePairingLinkAttempt?.id == pairingLinkAttemptID
+                    && self.appStore.activeConnectionProfileID == currentID
+                    && self.appStore.connectionProfiles == profiles
+            },
+            pairingLinkAttemptID: pairingLinkAttemptID
+        ) {
+            let link = try TailcatPairingLink.parse(url)
+            let selection: ConnectionProfileSelection = pairingLinkAttemptID == nil
+                ? .specified(.currentOrNew(displayName: nil))
+                : .externalPairing(expectedInstallationID: link?.managedMacInstallationID)
+            if link != nil {
+                guard let controller = self.tailcatExperimentController else {
+                    throw PairingLinkError.unsupportedURL
+                }
+                return try await controller.preparePairingURL(url, appStore: self.appStore, selection: selection)
             }
-            return try await self.appStore.preparePairingURL(url)
+            return try await self.appStore.preparePairingURL(url, selection: selection)
         }
         if (try? TailcatPairingLink.parse(url)) != nil, let profileID = appStore.activeConnectionProfileID {
             // 旧二维码没有选择信息时清掉旧偏好，不能把新免费配对重新升级为 Mimi。
@@ -620,8 +643,8 @@ extension SessionStore {
             return try await controller.preparePairingURL(
                 url,
                 appStore: self.appStore,
-                profileTarget: context.map { .existingProfile(id: $0.profile.id) }
-                    ?? .currentOrNew(displayName: nil),
+                selection: .specified(context.map { .existingProfile(id: $0.profile.id) }
+                    ?? .currentOrNew(displayName: nil)),
                 requiresManagedAuthorization: true,
                 preservingEndpoint: context?.profile.endpoint
             )
@@ -636,10 +659,10 @@ extension SessionStore {
                 return try await controller.preparePairingURL(
                     url,
                     appStore: self.appStore,
-                    profileTarget: .newProfile(
+                    selection: .specified(.newProfile(
                         id: UUID().uuidString,
                         displayName: displayName
-                    )
+                    ))
                 )
             }
             return try await self.appStore.prepareNewPairingURL(url, displayName: displayName)
@@ -661,7 +684,7 @@ extension SessionStore {
             return try await controller.preparePairingURL(
                 url,
                 appStore: self.appStore,
-                profileTarget: .newProfile(id: UUID().uuidString, displayName: displayName),
+                selection: .specified(.newProfile(id: UUID().uuidString, displayName: displayName)),
                 requiresManagedAuthorization: true
             )
         }
@@ -711,7 +734,7 @@ extension SessionStore {
             try Task.checkCancellation()
             guard operationGeneration == connectionChangeGeneration,
                   inFlightConnectionChangeGeneration == operationGeneration,
-                  !isAppInBackground else {
+                  !isAppInBackground, isNavigationCurrent() else {
                 throw CancellationError()
             }
             try await tailcatExperimentController?.stagePreparedRouteIfNeeded(prepared, appStore: appStore)

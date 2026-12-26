@@ -800,7 +800,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil),
+                selection: .specified(.currentOrNew(displayName: nil)),
                 requiresManagedAuthorization: true
             )
             XCTFail("旧版托管二维码缺少临时配对公钥时必须停止")
@@ -826,7 +826,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil),
+                selection: .specified(.currentOrNew(displayName: nil)),
                 requiresManagedAuthorization: true
             )
         )
@@ -854,7 +854,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         )
 
@@ -878,7 +878,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         )
 
@@ -911,7 +911,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             let prepared = try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
 
             XCTAssertEqual(authorizer.requests.count, 0)
@@ -942,7 +942,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = try await fixture.controller.preparePairingURL(
             url,
             appStore: fixture.store,
-            profileTarget: .currentOrNew(displayName: nil)
+            selection: .specified(.currentOrNew(displayName: nil))
         )
 
         XCTAssertFalse(prepared.route.profileRoute.isManaged)
@@ -965,7 +965,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
         let url = try XCTUnwrap(URL(string: Self.managedTailcatPairingURL + "&tailcat_free_pair_address=tailcat%3Afree-pair"))
         await XCTAssertThrowsErrorAsync(try await fixture.controller.preparePairingURL(
-            url, appStore: fixture.store, profileTarget: .currentOrNew(displayName: nil), requiresManagedAuthorization: true
+            url, appStore: fixture.store, selection: .specified(.currentOrNew(displayName: nil)), requiresManagedAuthorization: true
         )) { error in
             XCTAssertEqual(error.localizedDescription, authorizer.error?.localizedDescription)
         }
@@ -988,7 +988,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? TailcatPairingError, .managedConnectionRequired)
@@ -1029,7 +1029,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? TailcatPairingError, .pairNodeUnreachable(managed: false))
@@ -1066,7 +1066,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         }
         await fixture.runtime.waitForBlockedStart()
@@ -2405,7 +2405,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = try await fixture.controller.preparePairingURL(
             url,
             appStore: fixture.store,
-            profileTarget: .currentOrNew(displayName: nil)
+            selection: .specified(.currentOrNew(displayName: nil))
         )
 
         XCTAssertEqual(prepared.activeEndpoint, "http://127.0.0.1:49154")
@@ -2439,7 +2439,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? PairingLinkError, .missingTailcatAddress)
