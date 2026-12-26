@@ -93,9 +93,8 @@ extension UnifiedWorkbenchShell {
                 .keyboardShortcut(.cancelAction)
             })
         }
-        let sidebarWidth = layout.usesFloatingSidebarSurface
-            ? FloatingSidebarProjection.clampedLayoutProgress(floatingSidebarProgress) * WorkbenchSidebarSurfaceMetrics.overlayWidth
-            : 0
+        let sidebarWidth = FloatingSidebarProjection.clampedLayoutProgress(floatingSidebarProgress(for: layout))
+            * WorkbenchSidebarSurfaceMetrics.overlayWidth
         let back = wideSessionDetailBackBreadcrumb(session: session, tokens: tokens, layout: layout, onBack: goBack)
             .keyboardShortcut(.cancelAction)
         return AnyView(

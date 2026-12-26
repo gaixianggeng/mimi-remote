@@ -157,9 +157,13 @@ struct ExpandedComposerLayout: Layout {
         // 与 expandedComposerFields 的五个稳定分组一一对应。可选按钮收在各自的栈内。
         let collapse = subviews[1].sizeThatFits(.unspecified)
         let actions = subviews[4].sizeThatFits(.unspecified)
-        let leading = subviews[2].sizeThatFits(
-            ProposedViewSize(width: max(0, width - actions.width - gap), height: nil)
-        )
+        // 先取模型和相邻按钮的自然宽度。直接提议整行余量会让短模型撑满宽度上限，
+        // 推远排队按钮，还可能让本来放得下的权限入口换行。
+        let available = max(0, width - actions.width - gap)
+        let ideal = subviews[2].sizeThatFits(.unspecified)
+        let leading = ideal.width <= available
+            ? ideal
+            : subviews[2].sizeThatFits(ProposedViewSize(width: available, height: nil))
         let context = subviews[3].sizeThatFits(.unspecified)
         let separate = context.width > 0 && leading.width + context.width + actions.width + 4 * gap > width
         let firstRowWidth = max(0, width - collapse.width - (collapse.width > 0 ? gap : 0))
