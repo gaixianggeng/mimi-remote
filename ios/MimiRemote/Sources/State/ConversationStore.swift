@@ -419,6 +419,7 @@ final class ConversationStore: ObservableObject {
             }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
+                (userDelivery != nil && list[index].userDelivery != userDelivery) ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
             guard didChange else {
                 return
@@ -573,8 +574,8 @@ final class ConversationStore: ObservableObject {
 
         // 新建会话时先挂在本地临时 session；服务端返回真实 session_id 后，
         // 只迁移同一个 client_message_id，避免用户气泡被复制两份。
-        var message = source.remove(at: sourceIndex)
-        message.sendStatus = .sent
+        // 建会话成功不代表首条消息已送达，保留原状态，由实际发送回执或回显确认。
+        let message = source.remove(at: sourceIndex)
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {
