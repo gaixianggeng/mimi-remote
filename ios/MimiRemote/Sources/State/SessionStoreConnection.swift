@@ -2093,11 +2093,17 @@ extension SessionStore {
                 }
             } else {
                 let readOnSelection = readsHistoryOnSelection(session)
+                let desktopEnd = session.completedDesktopTurnID
+                // 列表可能先带回下一轮的时间，仍沿用上次探测的终态。保留上轮水位，
+                // 以便下一次直接释放占用而没探测到新终态时，仍能比较到这次进展。
+                if let desktopEnd, desktopEnd == state.latestCompletion?.turnID, !state.observedRunning {
+                    continue
+                }
                 let completedAfterObservedRunning = state.observedRunning
-                    && (state.pendingExternalTurn != true || session.confirmedBoundary(for: state.pendingTurnID))
+                    && (state.pendingExternalTurn != true || (desktopEnd != nil && desktopEnd == state.pendingTurnID))
                 let version = SessionCompletionVersion(
                     session: session,
-                    completedTurnID: completedAfterObservedRunning ? state.pendingTurnID : nil
+                    completedTurnID: completedAfterObservedRunning ? state.pendingTurnID : desktopEnd
                 )
                 guard version.hasStableSignal else {
                     continue
@@ -2184,7 +2190,8 @@ extension SessionStore {
     }
 
     func canChangeHistoryReadState(_ session: AgentSession) -> Bool {
-        guard !session.blocksHistoryRead else { return false }
+        guard !session.blocksHistoryRead,
+              !session.defersDesktopReceipt(historyReadStateBySessionID[session.id]) else { return false }
         if let receipt = session.codexReceipt {
             return receipt.connectionID == session.codexStateConnection && session.allowsDirectInput
         }
@@ -2245,6 +2252,7 @@ extension SessionStore {
         var completed: [SessionID: Date] = [:]
         for session in sessions where !session.blocksHistoryRead {
             let state = states[session.id]
+            if session.defersDesktopReceipt(state) { continue }
             if session.codexReceipt?.unread ?? state?.isUnread ?? false { unread.insert(session.id) }
             if let date = state?.completionObservedAt { completed[session.id] = date }
         }

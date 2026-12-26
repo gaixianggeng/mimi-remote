@@ -35,9 +35,17 @@ extension AgentSession {
         isRunning || isLocalDraft || activityState.isRunning || activityState.needsYou
     }
 
-    func confirmedBoundary(for pending: TurnID?) -> Bool {
-        guard case let .ended(id) = desktopTurn else { return false }
-        return pending == id
+    var completedDesktopTurnID: TurnID? {
+        guard case let .ended(id) = desktopTurn else { return nil }
+        return id
+    }
+
+    /// 探测过期只撤下运行提示。仍待确认的这一轮可能已收到回执，
+    /// 先保留它，不把更早的未读结果或手动标记一起隐藏。
+    func defersDesktopReceipt(_ state: SessionHistoryReadState?) -> Bool {
+        guard desktopTurn == .unknown, state?.pendingExternalTurn == true,
+              case let .turn(id) = codexReceipt?.position else { return false }
+        return id == state?.pendingTurnID
     }
 }
 
