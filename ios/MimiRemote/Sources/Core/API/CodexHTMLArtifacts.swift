@@ -162,6 +162,8 @@ struct CodexInboundFrame: Decodable {
 }
 
 struct CodexHTMLCatalog {
+    static let a2uiRuntimeProviders: Set<String> = ["codex", "claude", "agy"]
+
     /// 服务端 `htmlGrantTTL` 为 15 分钟；客户端提前 1 分钟视为临期，避免先打一发必然 404 的请求。
     static let a2uiSoftFreshnessInterval: TimeInterval = 14 * 60
 
@@ -208,20 +210,17 @@ struct CodexHTMLCatalog {
 
         // Codex 未协商 A2UI 时省略能力头以保持旧网关向后兼容；协商开启后同时声明 HTML 与 A2UI。
         // Claude / Antigravity 仅在协商开启 A2UI 时建立绑定并只声明 `a2ui_artifact_v1`。
-        switch normalizedRuntime {
-        case "codex":
+        guard Self.a2uiRuntimeProviders.contains(normalizedRuntime) else { return nil }
+        if normalizedRuntime == "codex" {
             self.capabilitiesHeader = allowsA2UI
                 ? "\(CodexHTMLAccess.htmlCapability), \(CodexHTMLAccess.a2uiCapability)"
                 : nil
-            self.allowsA2UI = allowsA2UI
-        case "claude", "agy":
+        } else {
             guard allowsA2UI else { return nil }
             self.capabilitiesHeader = CodexHTMLAccess.a2uiCapability
-            self.allowsA2UI = true
-        default:
-            return nil
         }
 
+        self.allowsA2UI = allowsA2UI
         self.runtimeProvider = normalizedRuntime
         var generator = SystemRandomNumberGenerator()
         binding = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max, using: &generator)) }.joined()

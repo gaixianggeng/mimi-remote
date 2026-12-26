@@ -220,7 +220,11 @@ actor CodexAppServerSessionRuntime {
     let endpoint: String
     let token: String
     let runtimeProvider: String
-    var allowsA2UIArtifact: Bool
+    var hostAllowsA2UIArtifact: Bool
+    // 按握手能声明的能力判断是否需要重连。其他通道启用 A2UI 时，Pi 仍复用原连接。
+    var allowsA2UIArtifact: Bool {
+        hostAllowsA2UIArtifact && CodexHTMLCatalog.a2uiRuntimeProviders.contains(runtimeProvider)
+    }
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -400,7 +404,7 @@ actor CodexAppServerSessionRuntime {
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
-        self.allowsA2UIArtifact = allowsA2UIArtifact
+        self.hostAllowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
         self.htmlReader = htmlReader
         self.a2uiReader = a2uiReader

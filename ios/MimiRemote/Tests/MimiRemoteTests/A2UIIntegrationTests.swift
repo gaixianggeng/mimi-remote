@@ -1548,6 +1548,19 @@ final class A2UIIntegrationTests: XCTestCase {
         XCTAssertNil(thirdTransport?.capturedCapabilitiesHeader)
         await runtime.shutdownForHostSwitch()
 
+        // 同一台电脑的 Codex 支持 A2UI，Pi 不支持。首次协商和后续刷新都不能踢掉 Pi 订阅。
+        let pi = Self.makeRuntime(
+            provider: "pi", endpoint: "https://ok.a2ui.invalid", allowsA2UI: true,
+            transportFactory: transportFactory, configuration: config
+        )
+        let subscription = try await pi.ensureConnection()
+        _ = try await pi.modelOptions()
+        await pi.setAllowsA2UIArtifact(true)
+        let stillConnected = await subscription.isReadyForRequests()
+        XCTAssertTrue(stillConnected)
+        XCTAssertNil(lock.withLock { transports.last?.capturedCapabilitiesHeader })
+        await pi.shutdownForHostSwitch()
+
         // 2. AppStore + SessionStore + HostStatusStore + LocalDraftHostConnectionSnapshot 层：
         // 模拟 agentd 重启前后 `/api/version` 能力从不含 a2ui_artifact_v1 升级到包含 a2ui_artifact_v1。
         await verifyAppStoreCapabilityUpgradeFlow()

@@ -277,8 +277,8 @@ struct A2UIArtifactReader: Sendable {
 
 extension CodexAppServerSessionRuntime {
     func setAllowsA2UIArtifact(_ enabled: Bool) async {
-        allowsA2UIArtifact = enabled
-        if !enabled, let active = connection {
+        hostAllowsA2UIArtifact = enabled
+        if !allowsA2UIArtifact, let active = connection {
             await active.clearA2UIGrants()
         }
         await recycleConnectionIfA2UICapabilityMismatched()
@@ -345,10 +345,7 @@ extension CodexAppServerSessionRuntime {
         allowHistoryRefresh: Bool = false
     ) async throws -> A2UIArtifactFetchResult {
         try checkConnectionLifetime()
-        guard allowsA2UIArtifact,
-              RuntimeFeatureSupport.appServerRuntimeProviders.contains(runtimeProvider) else {
-            throw A2UIArtifactFetchFailure.unavailable
-        }
+        guard allowsA2UIArtifact else { throw A2UIArtifactFetchFailure.unavailable }
         let active = try await ensureConnection()
         return try await active.withArtifactReadSlot {
             try await self.readA2UIArtifact(
