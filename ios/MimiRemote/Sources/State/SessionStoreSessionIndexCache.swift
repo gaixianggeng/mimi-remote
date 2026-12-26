@@ -227,6 +227,10 @@ extension SessionStore {
         sessionIndexDiskCachePersistTask?.cancel()
         sessionIndexDiskCachePersistTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // 写盘完成前保留可等待的任务。重新调度会取消旧任务，旧任务不得清除后继任务。
+            defer {
+                if !Task.isCancelled { self.sessionIndexDiskCachePersistTask = nil }
+            }
             do {
                 if delay > 0 {
                     try await self.sessionIndexDiskCacheSleep(delay)
@@ -241,7 +245,6 @@ extension SessionStore {
             else {
                 return
             }
-            self.sessionIndexDiskCachePersistTask = nil
             await self.persistSessionIndexSnapshotNow(for: hostScope.profileID)
         }
     }

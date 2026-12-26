@@ -460,8 +460,9 @@ final class SessionIndexDiskCache: @unchecked Sendable {
         }
     }
 
-    /// 在后台串行队列执行编码与原子落盘，不阻塞 MainActor；
-    /// 若落盘前同主机发生删除、工作区移除或更新写入，自动丢弃过时任务。
+    /// 在 MainActor 采集快照后同步领取写入代次，避免迟于删除或新快照入队。
+    /// 仅等待串行队列的完成回调，编码和原子写盘仍在后台执行。
+    @MainActor
     func saveInBackground(
         profileID: String,
         records: [CachedSessionIndexRecord],

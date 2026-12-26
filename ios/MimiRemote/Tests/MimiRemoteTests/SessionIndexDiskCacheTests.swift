@@ -640,6 +640,69 @@ final class SessionIndexDiskCacheTests: XCTestCase {
         XCTAssertEqual(persisted.sessions.first(where: { $0.id == "s1" })?.wasActiveAtCapture, true)
     }
 
+    func testInFlightSaveKeepsSuccessorAndCannotRestoreForgottenWorkspace() async throws {
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let (appStore, profileID) = try await makeConfiguredAppStore(profileID: "mac-persist")
+        let now = Date()
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: appStore.notificationRoutingProfileID)
+        let record = makeCachedRecord(id: "cached", projectID: workspace.id, recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [record], capturedAt: now))
+        var captured: XCTestExpectation?
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: recent,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: {
+                captured?.fulfill()
+                captured = nil
+                return now
+            },
+            sessionIndexDiskCache: cache,
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertEqual(store.sessions.map(\.id), [record.id])
+        store.markLiveSessionsArrived(store.sessions)
+
+        // 在两次写入前分别挡住串行 I/O 队列，精确控制完成顺序，不阻塞 MainActor。
+        func blockWrites() -> DispatchSemaphore {
+            let gate = DispatchSemaphore(value: 0)
+            cache.enqueueBackgroundSave(profileID: "barrier", records: []) {
+                if gate.wait(timeout: .now() + 10) == .timedOut { XCTFail("缓存写入未释放") }
+            }
+            return gate
+        }
+        func scheduleSave() async throws -> Task<Void, Never> {
+            let snapshot = expectation(description: "已采集待存储的会话列表")
+            captured = snapshot
+            store.scheduleSessionIndexDiskCachePersist()
+            let task = try XCTUnwrap(store.sessionIndexDiskCachePersistTask)
+            await fulfillment(of: [snapshot], timeout: 3)
+            XCTAssertEqual(store.sessionIndexDiskCachePersistTask, task)
+            return task
+        }
+
+        let firstGate = blockWrites()
+        defer { firstGate.signal() }
+        let first = try await scheduleSave()
+        let secondGate = blockWrites()
+        defer { secondGate.signal() }
+        let second = try await scheduleSave()
+        XCTAssertTrue(first.isCancelled)
+        firstGate.signal()
+        await first.value
+        XCTAssertEqual(store.sessionIndexDiskCachePersistTask, second)
+
+        store.removeWorkspaceFromSessionIndexDiskCache(projectID: workspace.id)
+        secondGate.signal()
+        await second.value
+        XCTAssertNil(store.sessionIndexDiskCachePersistTask)
+        XCTAssertNil(cache.load(profileID: profileID, now: now))
+    }
+
     func testHostSwitchHydratesFromDiskCacheWhenWarmSnapshotAbsentAndWipesOnInstallationChange() async throws {
         let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
         let now = Date(timeIntervalSince1970: 1_750_000_000)
