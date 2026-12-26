@@ -740,7 +740,9 @@ extension SessionStore {
             let ownsPairingFeedback = pairingLinkAttemptID == nil
                 || (activePairingLinkAttempt?.id == pairingLinkAttemptID
                     && operationGeneration == connectionChangeGeneration)
-            if ownsPairingFeedback,
+            // 切换已配对电脑只验证候选，提交前不写当前电脑的测速和连接状态。
+            // 回写快照会吞掉原机的新结论，甚至让在途预检因版本号变化无法退出 .testing。
+            if switchTargetProfileID == nil, ownsPairingFeedback,
                connectionTermination == previousSessionTermination,
                appStore.connectionTermination == previousAppTermination {
                 appStore.connectionStatus = previousStatus
