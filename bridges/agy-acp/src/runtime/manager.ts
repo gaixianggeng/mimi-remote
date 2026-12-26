@@ -81,6 +81,7 @@ export interface ManagerOptions {
     },
   ) => Promise<{ turnId: string; attemptId: string }>;
   projectReplay?: RuntimeHost["projectReplay"];
+  historyForResume?: RuntimeHost["historyForResume"];
   existingTurnCount?: RuntimeHost["existingTurnCount"];
   existingTurnInfo?: RuntimeHost["existingTurnInfo"];
   hasCustomTitle?: (threadId: string) => boolean;
@@ -129,6 +130,7 @@ export class ThreadManager {
       onTurnPersisted: options.onTurnPersisted,
       reserveTurnAttempt: options.reserveTurnAttempt,
       projectReplay: options.projectReplay,
+      historyForResume: options.historyForResume,
       existingTurnCount: options.existingTurnCount,
       existingTurnInfo: options.existingTurnInfo,
       recordTurnClientId: (turnId, clientId) => this.recordTurnClientId(turnId, clientId),
