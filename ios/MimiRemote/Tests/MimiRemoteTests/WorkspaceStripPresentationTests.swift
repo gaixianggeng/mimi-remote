@@ -737,7 +737,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let firstPresented = await waitUntil(timeout: .seconds(3)) {
             recorder.createdModels.count == 1
                 && !recorder.callbackProbes.isEmpty
-                && window.rootViewController?.presentedViewController?.view != nil
+                && testWindow.sheetIsPresented
                 && recorder.createdModels.first?.value?.browsePath == "/Users/me"
         }
         guard firstPresented else { return XCTFail("首次 OpenWorkspaceSheet 应当完成呈现并加载根目录") }
@@ -748,7 +748,11 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         temporarilyRetainedFirstModel?.isManualPathExpanded = true
         temporarilyRetainedFirstModel?.updateManualPath("/Users/me/finance")
         sessionStore.objectWillChange.send()
-        try? await Task.sleep(for: .milliseconds(200))
+        let pathRendered = await waitUntil(timeout: .seconds(3)) {
+            self.scrollPresentedSheetToBottom(in: window)
+            return self.findLiveManualPathTextField(in: window)?.text == "/Users/me/finance"
+        }
+        guard pathRendered else { return XCTFail("取消前应显示刷新后保留的手动路径") }
 
         XCTAssertTrue(
             activateAccessibilityElement(
@@ -785,7 +789,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
         let secondPresented = await waitUntil(timeout: .seconds(3)) {
             recorder.createdModels.count == 2
-                && window.rootViewController?.presentedViewController?.view != nil
+                && testWindow.sheetIsPresented
                 && recorder.createdModels.dropFirst().first?.value?.browsePath == "/Users/me"
         }
         guard secondPresented else { return XCTFail("再次打开的 OpenWorkspaceSheet 应当完成呈现") }
@@ -834,9 +838,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testWorkspaceRootViewReleasesOpenWorkspaceSheetModelsAcrossSubmitAndCancellations() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         let rootResponse = DirectoryListResponse(
             path: "/Users/me",
             parentPath: "/Users",
@@ -1012,8 +1013,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         }
         XCTAssertTrue(textFieldReady, "展开后应当挂载手动路径输入框")
 
-        let pasted = await pasteIntoLiveManualPathTextField("/Users/me/finance", in: window)
-        XCTAssertTrue(pasted, "应当能向手动路径输入框粘贴路径")
+        try autoreleasepool {
+            pasteManualPath(into: try XCTUnwrap(findLiveManualPathTextField(in: window)))
+        }
 
         let submitReady = await waitUntil(timeout: .seconds(3)) {
             self.scrollPresentedSheetToBottom(in: window)
@@ -1131,9 +1133,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testOpenWorkspaceSheetRenderedManualPathSurvivesPasteAndSessionStorePolling() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         let rootResponse = DirectoryListResponse(
             path: "/Users/me",
             parentPath: "/Users",
@@ -1237,10 +1236,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             )
         }
 
-        initialTextField.becomeFirstResponder()
-        try? await Task.sleep(for: .milliseconds(150))
-        UIPasteboard.general.string = "/Users/me/finance"
-        initialTextField.paste(nil)
+        pasteManualPath(into: initialTextField)
         let pasteSynced = await waitUntil(timeout: .seconds(2)) {
             presentation.model.path == "/Users/me/finance"
                 && initialTextField.text == "/Users/me/finance"
@@ -1356,12 +1352,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testOpenWorkspaceManualPathTextFieldUpdateGuardPreservesActiveText() async throws {
-        let previousClipboardItems = UIPasteboard.general.items
-        defer { UIPasteboard.general.items = previousClipboardItems }
-
         final class ManualPathFieldHostState: ObservableObject {
             @Published var text = ""
-            @Published var placeholder = "/Users/me/finance"
+            @Published var placeholder = ""
             @Published var isMounted = true
             @Published var remountID = UUID()
         }
@@ -1378,7 +1371,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                             font: .monospacedSystemFont(ofSize: 13, weight: .regular),
                             textColor: .label,
                             placeholderColor: .secondaryLabel,
-                            onFocusChange: { _ in },
+                            onFocusChange: { focused in
+                                if focused { state.placeholder = "focused" }
+                            },
                             onSubmit: {}
                         )
                         .id(state.remountID)
@@ -1394,24 +1389,25 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         defer { testWindow.tearDown() }
         let window = testWindow.window
 
-        let mounted = await waitUntil(timeout: .seconds(2)) {
-            self.findLiveManualPathTextField(in: window, searchRoot: window) != nil
+        // 首次唤起键盘时，输入框已经挂载不代表焦点回调和 SwiftUI 重绘已完成。
+        let ready = await waitUntil(timeout: .seconds(2)) {
+            guard window.isKeyWindow,
+                  let field = self.findLiveManualPathTextField(in: window, searchRoot: window),
+                  field.isFirstResponder || field.becomeFirstResponder() else { return false }
+            return field.isEditing && field.attributedPlaceholder?.string == "focused"
         }
-        XCTAssertTrue(mounted, "托管的 OpenWorkspaceManualPathTextField 应当完成挂载")
+        guard ready else { return XCTFail("首次粘贴前输入框应获得焦点并完成重绘") }
 
         let textField = try XCTUnwrap(findLiveManualPathTextField(in: window, searchRoot: window))
-        textField.becomeFirstResponder()
-        try? await Task.sleep(for: .milliseconds(100))
 
         // 1. 真实粘贴走生产 Coordinator，立即同步到 SwiftUI Binding。
-        UIPasteboard.general.string = "/Users/me/finance"
-        textField.paste(nil)
+        pasteManualPath(into: textField)
         let pasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
-        XCTAssertTrue(pasted)
-        XCTAssertEqual(state.text, "/Users/me/finance")
-        XCTAssertEqual(textField.text, "/Users/me/finance")
+        guard pasted else {
+            return XCTFail("粘贴未同步到输入框和 binding，不能继续模拟局部编辑")
+        }
 
         // 2. 模拟 UIKit 局部编辑尚未回传时外部触发无关重绘（binding 仍等于 lastSyncedText）：
         // 生产 updateUIView 必须实际执行（以 placeholder 更新为证），且不得把输入框回写成旧值。
@@ -1430,7 +1426,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         // 3. IME 组合态（markedTextRange != nil）下，即使外部修改 binding，生产 updateUIView 也不得打断组合输入。
         textField.text = "/Users/me/"
         textField.sendActions(for: .editingChanged)
-        _ = await waitUntil(timeout: .seconds(2)) { state.text == "/Users/me/" }
+        guard await waitUntil(timeout: .seconds(2), condition: { state.text == "/Users/me/" }) else {
+            return XCTFail("输入前缀未同步到 binding，不能继续模拟组合输入")
+        }
         textField.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
         XCTAssertNotNil(textField.markedTextRange, "输入框应处于 IME 组合态")
 
@@ -1470,12 +1468,11 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         XCTAssertEqual(textField.text, "")
 
         // 清空后重新粘贴同一个路径：若生产 updateUIView 漏更新 lastSyncedText，此处会静默丢弃粘贴。
-        UIPasteboard.general.string = "/Users/me/finance"
-        textField.paste(nil)
+        pasteManualPath(into: textField)
         let repasted = await waitUntil(timeout: .seconds(2)) {
             state.text == "/Users/me/finance" && textField.text == "/Users/me/finance"
         }
-        XCTAssertTrue(repasted, "外部清空后再次粘贴同一路径必须仍能写回 binding")
+        guard repasted else { return XCTFail("外部清空后再次粘贴同一路径必须仍能写回 binding") }
 
         // 5. 触发真实卸载并重建后，新建的 UITextField 必须从生产 makeUIView 恢复当前 binding 文本。
         //    先让旧输入框退出第一响应者并卸载，避免 iOS 27 在仅修改 .id 且输入框仍聚焦时延迟移除旧视图。
@@ -1892,21 +1889,27 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             XCTAssertTrue(updated, "窗口 \(size) 应保留工作区和设备页，菜单可见性应为 \(expectsMenu)")
         }
     }
+}
 
-    // MARK: - Test Helpers
-
+extension HostedAccessibilityQuerying {
     @MainActor
-    private func makeWorkbenchShell(
+    func makeWorkbenchShell(
         appStore: AppStore, sessionStore: SessionStore, defaults: UserDefaults,
         route: Binding<WorkbenchRestorationRoute>,
         interfaceIdiom: UIUserInterfaceIdiom? = nil,
-        sizeClass: UserInterfaceSizeClass = .compact
+        sizeClass: UserInterfaceSizeClass = .compact,
+        workspaceID: String? = nil
     ) -> some View {
         let keychain = TestKeychainOperations()
+        let selection = WorkspaceBrowseSelectionBox()
+        selection.record(workspaceID)
         return UnifiedWorkbenchShell(
             showingInspector: .constant(false),
             restorationRoute: route,
-            interfaceIdiom: interfaceIdiom
+            interfaceIdiom: interfaceIdiom,
+            compactSelectedTabStorage: CompactSelectedTabPersistenceBox(defaults: defaults),
+            workspaceBrowseSelection: selection,
+            wideSelectedWorkspaceID: workspaceID ?? "all"
         )
         .environment(\.horizontalSizeClass, sizeClass)
         .defaultAppStorage(defaults)
@@ -1930,7 +1933,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
         ))
     }
+}
 
+extension WorkspaceStripPresentationTests {
     @MainActor
     private func measureWorkspaceBottomGap(openedWorkspaces: Bool, lastElementID: String) async throws -> CGFloat {
         let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores(
@@ -1943,17 +1948,6 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let suite = "WorkspaceTabInsetTest.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        // 避免宿主 App 或前序测试写入 `UserDefaults.standard` 的紧凑 Tab 持久化覆盖本用例的 `.workspaces` 路由。
-        let persistedCompactTabKey = CompactSelectedTabPersistenceBox.defaultStorageKey
-        let previousCompactTab = UserDefaults.standard.object(forKey: persistedCompactTabKey)
-        UserDefaults.standard.removeObject(forKey: persistedCompactTabKey)
-        defer {
-            if let previousCompactTab {
-                UserDefaults.standard.set(previousCompactTab, forKey: persistedCompactTabKey)
-            } else {
-                UserDefaults.standard.removeObject(forKey: persistedCompactTabKey)
-            }
-        }
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: WorkspaceSessionRuntimeChoice.preferenceKey)
         defaults.set(false, forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
         let root = makeWorkbenchShell(
@@ -2090,6 +2084,13 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let host: UIViewController
         weak var previousKeyWindow: UIWindow?
 
+        // SwiftUI 会在呈现动画结束前就挂载目录和提交按钮。
+        @MainActor
+        var sheetIsPresented: Bool {
+            guard let sheet = host.presentedViewController else { return false }
+            return sheet.viewIfLoaded?.window === window && !sheet.isBeingPresented && sheet.transitionCoordinator == nil
+        }
+
         @MainActor
         func enforcePhoneBoundsAndLayout() {
             if window.frame != Self.phoneBounds {
@@ -2209,24 +2210,12 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
     }
 
     @MainActor
-    private func pasteIntoLiveManualPathTextField(_ path: String, in window: UIWindow) async -> Bool {
-        let focused: Bool = autoreleasepool {
-            guard let textField = findLiveManualPathTextField(in: window) else {
-                return false
-            }
-            textField.becomeFirstResponder()
-            return true
-        }
-        guard focused else { return false }
-        try? await Task.sleep(for: .milliseconds(100))
-        return autoreleasepool {
-            guard let textField = findLiveManualPathTextField(in: window) else {
-                return false
-            }
-            UIPasteboard.general.string = path
-            textField.paste(nil)
-            return true
-        }
+    private func pasteManualPath(into textField: UITextField, file: StaticString = #filePath, line: UInt = #line) {
+        // 用 UIKit 的粘贴入口递交本次样本。读取并备份宿主剪贴板会在无人值守时卡住授权弹窗。
+        let items = [NSItemProvider(object: "/Users/me/finance" as NSString)]
+        XCTAssertTrue(textField.isFirstResponder || textField.becomeFirstResponder(), file: file, line: line)
+        XCTAssertTrue(textField.canPaste(items), file: file, line: line)
+        textField.paste(itemProviders: items)
     }
 }
 
@@ -2249,25 +2238,41 @@ extension HostedAccessibilityQuerying {
 
     @MainActor
     func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
+        findAccessibilityElements(identifiers: [identifier], in: root)[identifier]
+    }
+
+    /// 多个地标必须来自同一轮布局。只遍历一次，找到全部目标就停止。
+    @MainActor
+    func findAccessibilityElements(identifiers: Set<String>, in root: UIView?) -> [String: NSObject] {
+        var matches: [String: NSObject] = [:]
+        _ = findAccessibilityElement(in: root) { object in
+            guard let id = accessibilityIdentifier(of: object), identifiers.contains(id), matches[id] == nil else {
+                return false
+            }
+            // iOS 26 的工具栏容器可能和内部按钮共用标识。只有按钮能反映禁用状态和响应点击。
+            if !object.isAccessibilityElement,
+               let children = object.accessibilityElements, children.count == 1,
+               let button = children.first as? NSObject,
+               button.isAccessibilityElement, button.accessibilityTraits.contains(.button),
+               accessibilityIdentifier(of: button) == id {
+                matches[id] = button
+            } else {
+                matches[id] = object
+            }
+            return matches.count == identifiers.count
+        }
+        return matches
+    }
+
+    @MainActor
+    func findAccessibilityElement(in root: UIView?, matching predicate: (NSObject) -> Bool) -> NSObject? {
         guard let root else { return nil }
         var visited = Set<ObjectIdentifier>()
 
         func search(_ object: NSObject) -> NSObject? {
             let objectID = ObjectIdentifier(object)
             guard visited.insert(objectID).inserted else { return nil }
-
-            if accessibilityIdentifier(of: object) == identifier {
-                // iOS 26 的工具栏容器可能和内部按钮共用标识。等待可用状态
-                // 和触发操作都应使用按钮本身，容器没有禁用状态，也无法点击。
-                if !object.isAccessibilityElement,
-                   let children = object.accessibilityElements, children.count == 1,
-                   let button = children.first as? NSObject,
-                   button.isAccessibilityElement, button.accessibilityTraits.contains(.button),
-                   accessibilityIdentifier(of: button) == identifier {
-                    return button
-                }
-                return object
-            }
+            if predicate(object) { return object }
 
             if let elements = object.accessibilityElements {
                 for element in elements {
@@ -2287,9 +2292,9 @@ extension HostedAccessibilityQuerying {
                 }
             }
 
-            // 没有外部辅助技术客户端时，SwiftUI 滚动容器的 UIKit 子元素可能为空。
-            // 测试宿主通过 SwiftUI 的私有只读接口取得滚动容器的节点，再沿其无障碍子树查找真实按钮。
-            if object is UIScrollView {
+            // 无外部辅助技术客户端时，滚动容器和输入框的标识可能只挂在关联的 SwiftUI 节点上。
+            // 沿该子树继续精确匹配，不能把任意输入框当成搜索框。
+            if object is UIScrollView || object is UITextField {
                 let selector = NSSelectorFromString("accessibilityNodeForPlatformElement")
                 if object.responds(to: selector),
                    let node = object.perform(selector)?.takeUnretainedValue() as? NSObject,

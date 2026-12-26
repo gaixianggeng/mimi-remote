@@ -17881,7 +17881,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Expected %@ to reset"
+            "value": "Est. reset: %@"
           }
         },
         "zh-Hans": {
