@@ -5,7 +5,7 @@ import XCTest
 @testable import MimiRemote
 
 @MainActor
-final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
+final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase, HostedAccessibilityQuerying {
     func testFullAccessPhoneComposerExpandsWithoutLosingThePermissionAction() async throws {
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
@@ -172,6 +172,90 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
 
+    func testPhoneDesktopSettingsAndSendShareOneRow() async throws {
+        for width: CGFloat in [402, 390, 320] {
+            let layout = ConversationLayout(containerWidth: width, horizontalSizeClass: .compact)
+            let image = try await render(
+                width: width, scheme: width == 402 ? .light : .dark, padding: layout.composerHorizontalInset,
+                inspect: { window in
+                    let controls = try await self.phoneControls(in: window, width: width)
+                    XCTAssertTrue(controls[3].accessibilityLabel?.contains("GPT-6.3-Astra · Ultra") == true)
+                    XCTAssertTrue(controls[4].accessibilityLabel?.contains("完全文件访问") == true)
+                    XCTAssertTrue(controls[4].accessibilityLabel?.contains("免审批") == true)
+                    XCTAssertEqual(controls[5].accessibilityLabel, "排到下一轮")
+                    let frames = controls.map {
+                        window.convert($0.accessibilityFrame, from: window.screen.coordinateSpace)
+                    }
+                    for frame in frames {
+                        XCTAssertGreaterThanOrEqual(frame.height, ConversationMetrics.hitTarget)
+                        XCTAssertGreaterThanOrEqual(frame.width, ConversationMetrics.hitTarget)
+                        XCTAssertGreaterThanOrEqual(frame.minX, layout.composerHorizontalInset)
+                        XCTAssertLessThanOrEqual(frame.maxX, width - layout.composerHorizontalInset)
+                    }
+                    for row in [frames.prefix(3), frames.suffix(3)] {
+                        for (left, right) in zip(row, row.dropFirst()) {
+                            XCTAssertEqual(left.midY, right.midY, accuracy: 1, "width \(width)")
+                            XCTAssertLessThanOrEqual(left.maxX, right.minX + 0.5, "width \(width)")
+                        }
+                    }
+                    XCTAssertLessThan(frames[0].maxY, frames[3].minY)
+                }
+            ) {
+                longModelComposer(running: true)
+                    // 全量测试宿主没有外部辅助技术客户端，需让 SwiftUI 主动生成无障碍节点。
+                    .environment(\.accessibilityEnabled, true)
+            }
+            if width == 402 {
+                assertSnapshot(of: image, as: .image(precision: 0.98))
+            } else {
+                let attachment = XCTAttachment(image: image)
+                attachment.name = "desktop-settings-\(Int(width))"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
+    }
+
+    private func phoneControls(in window: UIWindow, width: CGFloat) async throws -> [NSObject] {
+        let names = ["computer", "more", "fork", "model", "access", "send"]
+        let deadline = ContinuousClock.now + .seconds(3)
+        while true {
+            window.layoutIfNeeded()
+            let controls = names.map { findAccessibilityElement(identifier: "desktopQueue.\($0)", in: window) }
+            if controls.allSatisfy({ $0?.accessibilityFrame.isEmpty == false }) || ContinuousClock.now >= deadline {
+                return try zip(names, controls).map { name, control in
+                    try XCTUnwrap(control, "\(width) pt 未找到 desktopQueue.\(name)")
+                }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    func testPhoneDesktopEmptyDraftSendsToIdleComputer() async throws {
+        let image = try await render(width: 402, scheme: .light, padding: 8) {
+            longModelComposer(running: false)
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testNarrowPhoneShowsFullAccessAtLargestTextSize() async throws {
+        let image = try await render(width: 320, scheme: .light, padding: 6) {
+            longModelComposer(running: true).dynamicTypeSize(.accessibility5)
+        }
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    private func longModelComposer(running: Bool) -> some View {
+        DesktopQueueComposer(
+            state: DesktopQueueState(
+                available: true, text: running ? "先跑一下测试" : "",
+                settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .ultra)
+            ),
+            computerName: "MacBook", showsSync: running, running: running,
+            onEdit: { _ in }, onSend: {}, onCheck: {}, present: { _ in }
+        )
+    }
+
     func testPhoneDesktopModeDark() async throws {
         let settings = DesktopQueueSettings(model: "GPT-6.3-Astra", access: .fullAccess, reasoningEffort: .medium)
         let image = try await render(width: 390, scheme: .dark) {
@@ -257,10 +341,10 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testLargeTextAndLongDraft() async throws {
-        let image = try await render(width: 320, scheme: .dark) {
+        let image = try await render(width: 320, scheme: .dark, remeasureMultilineInput: true) {
             DesktopQueueComposer(
                 state: DesktopQueueState(
-                    available: true, text: "检查提交，整理今天的进展并列出尚未完成的工作。",
+                    available: true, text: "检查提交，\n整理今天的进展并列出尚未完成的工作。",
                     settings: DesktopQueueSettings(model: "GPT-6.3-Astra", access: .sandboxDisabled, reasoningEffort: .medium)
                 ),
                 computerName: "Studio Desktop Computer in Home Office",
@@ -465,6 +549,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     private func render<Content: View>(
         width: CGFloat, scheme: ColorScheme, padding: CGFloat = 16, preset: ThemePreset = .codex,
+        remeasureMultilineInput: Bool = false, inspect: ((UIWindow) async throws -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) async throws -> UIImage {
         let suite = "DesktopQueueSnapshotTests.\(UUID().uuidString)"
@@ -483,7 +568,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 输入框的文字和玻璃材质需要真实窗口才能一起绘制。
         let host = UIHostingController(rootView: view)
         host.safeAreaRegions = []
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
         let previous = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
         window.overrideUserInterfaceStyle = scheme == .light ? .light : .dark
@@ -493,11 +579,20 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
             window.isHidden = true
             previous?.makeKey()
         }
-        let size = host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        let proposal = CGSize(width: width, height: .greatestFiniteMagnitude)
+        var size = host.sizeThatFits(in: proposal)
         window.frame = CGRect(origin: .zero, size: size)
         host.view.frame = window.bounds
         window.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(250))
+        if remeasureMultilineInput {
+            // 多行输入框在真实窗口取得目标宽度后才会确定行高。
+            size = host.sizeThatFits(in: proposal)
+            window.frame = CGRect(origin: .zero, size: size)
+            host.view.frame = window.bounds
+            window.layoutIfNeeded()
+        }
+        try await inspect?(window)
         return UIGraphicsImageRenderer(size: size).image { _ in
             host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
         }

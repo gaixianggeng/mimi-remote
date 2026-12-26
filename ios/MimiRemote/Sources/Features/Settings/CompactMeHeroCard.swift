@@ -36,13 +36,15 @@ struct CompactMeHeroStatusSummary: Equatable {
     let text: String
     let isWarning: Bool
     let isConnecting: Bool
+    var shortText: String?
 
     @MainActor
-    static func resolve(sessionStore: SessionStore, probeDetail: String?) -> Self {
+    static func resolve(
+        sessionStore: SessionStore, presentation: DeviceConnectionPresentation, probeDetail: String?
+    ) -> Self {
         let appStore = sessionStore.appStore
         return resolve(
-            connectionStatus: sessionStore.connectionStatusForDisplay,
-            isEstablishingConnection: sessionStore.isEstablishingConnection,
+            connectionStatus: presentation.status,
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
             requiresRePairing: appStore.requiresRePairing,
@@ -53,7 +55,6 @@ struct CompactMeHeroStatusSummary: Equatable {
 
     static func resolve(
         connectionStatus: ConnectionStatus,
-        isEstablishingConnection: Bool,
         isNetworkUnavailable: Bool,
         terminationTitle: String?,
         requiresRePairing: Bool,
@@ -72,22 +73,19 @@ struct CompactMeHeroStatusSummary: Equatable {
         if requiresRePairing {
             return Self(text: L10n.text("ui.connection_interrupted"), isWarning: true, isConnecting: false)
         }
-        if isEstablishingConnection || connectionStatus == .testing {
-            return Self(text: L10n.text("ui.connecting"), isWarning: false, isConnecting: true)
-        }
         switch connectionStatus {
         case .connected:
             let connected = L10n.text("ui.connected")
             if let probeDetail {
                 let trimmed = probeDetail.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false)
+                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false, shortText: connected)
                 }
             }
             if let routeTitle {
                 let trimmed = routeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false)
+                    return Self(text: "\(connected) · \(trimmed)", isWarning: false, isConnecting: false, shortText: connected)
                 }
             }
             return Self(text: connected, isWarning: false, isConnecting: false)
@@ -133,6 +131,8 @@ struct CompactMeHeroCard: View {
     let isRefreshingQuota: Bool
     let onOpenDevices: () -> Void
     let onRefreshQuota: () async -> Void
+    var showsHostSwitcher = false
+    var switchingToName: String?
 
     private var usageItems: [CombinedUsageItem] {
         CombinedUsageItem.make(
@@ -218,6 +218,36 @@ struct CompactMeHeroCard: View {
     }
 
     private func pairedHostHeader(tokens: ThemeTokens) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return VStack(alignment: .leading, spacing: 4) {
+            layout {
+                deviceDetailsButton(tokens: tokens)
+                if showsHostSwitcher {
+                    CompactHostSwitchLabel(title: L10n.text("ui.switch_computer"), symbol: "chevron.down")
+                        .modifier(HostSwitchMenuModifier(placement: .compactSheet, manageConnections: onOpenDevices))
+                }
+            }
+            if let switchingToName {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.format("ui.host_switch_pending", switchingToName))
+                        .settingsFont(size: 13, relativeTo: .footnote)
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .truncationMode(.middle)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.deviceCard.switching")
+            }
+        }
+        .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
+        .padding(.top, 13)
+        .padding(.bottom, 11)
+    }
+
+    private func deviceDetailsButton(tokens: ThemeTokens) -> some View {
         Button(action: onOpenDevices) {
             HStack(alignment: .center, spacing: 12) {
                 RoundedRectangle(
@@ -240,11 +270,14 @@ struct CompactMeHeroCard: View {
                 .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(deviceName)
-                        .settingsTitleFont(weight: .semibold)
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 5) {
+                        Text(deviceName)
+                            .settingsTitleFont(weight: .semibold)
+                            .foregroundStyle(tokens.primaryText)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                            .truncationMode(.middle)
+                        if showsHostSwitcher { detailsChevron(tokens: tokens) }
+                    }
 
                     HStack(alignment: .center, spacing: 6) {
                         Circle()
@@ -252,29 +285,35 @@ struct CompactMeHeroCard: View {
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
 
-                        Text(statusSummary.text)
-                            .settingsFont(size: 13, relativeTo: .footnote)
-                            .foregroundStyle(statusSummary.isWarning ? tokens.warning : tokens.secondaryText)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                            .truncationMode(.tail)
+                        ViewThatFits(in: .horizontal) {
+                            Text(statusSummary.text)
+                            if showsHostSwitcher, !dynamicTypeSize.isAccessibilitySize, let shortText = statusSummary.shortText {
+                                Text(shortText)
+                            }
+                        }
+                        .settingsFont(size: 13, relativeTo: .footnote)
+                        .foregroundStyle(statusSummary.isWarning ? tokens.warning : tokens.secondaryText)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.tail)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .accessibilityHidden(true)
+                if !showsHostSwitcher { detailsChevron(tokens: tokens) }
             }
-            .padding(.horizontal, SettingsLayoutMetrics.rowHorizontalInset)
-            .padding(.top, 13)
-            .padding(.bottom, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings.deviceCard")
+    }
+
+    private func detailsChevron(tokens: ThemeTokens) -> some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: showsHostSwitcher ? 11 : 13, weight: .semibold))
+            .foregroundStyle(tokens.tertiaryText)
+            .accessibilityHidden(true)
     }
 
     private func quotaSection(tokens: ThemeTokens) -> some View {
@@ -435,5 +474,103 @@ struct CompactMeHeroCard: View {
             return agyDisplay.creditText
         }
         return L10n.text("ui.account_usage_has_not_been_obtained_yet")
+    }
+}
+
+/// 只有能完整展示唯一目标时才允许一键切换。用实际排版宽度处理不同语言和字体。
+struct CompactHostSwitchControl<MenuButton: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let model: ConnectionProfileSettingsModel
+    let switchingID: String?
+    let switchToProfile: (String) -> Void
+    let cancel: () -> Void
+    @ViewBuilder let menu: () -> MenuButton
+
+    var body: some View {
+        if let current = model.current, let other = model.others.first {
+            if model.others.count == 1 && switchingID == other.id {
+                Button(action: cancel) {
+                    CompactHostSwitchLabel(title: L10n.text("ui.cancel"))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("ui.cancel_computer_switch"))
+                .accessibilityIdentifier("settings.deviceCard.cancelSwitch")
+            } else if !dynamicTypeSize.isAccessibilitySize, switchingID == nil,
+                      model.others.count == 1,
+                      let name = directTargetName(current: current.profile, other: other.profile) {
+                CompactHostSwitchLayout {
+                    ViewThatFits(in: .horizontal) {
+                        Button {
+                            switchToProfile(other.id)
+                        } label: {
+                            CompactHostSwitchLabel(
+                                title: L10n.format("ui.host_switch_direct", name),
+                                symbol: "arrow.left.arrow.right"
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings.deviceCard.switchDirect")
+                        menu()
+                    }
+                }
+            } else {
+                menu()
+            }
+        }
+    }
+
+    private func directTargetName(current: ConnectionProfile, other: ConnectionProfile) -> String? {
+        let name = other.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentName = current.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains(where: \.isNewline),
+              name.localizedCaseInsensitiveCompare(currentName) != .orderedSame else { return nil }
+        return name
+    }
+}
+
+/// 只限制传给 ViewThatFits 的可用宽度。直接设置 frame(maxWidth:) 会在退回
+/// 短菜单时仍占满 152 pt，让旁边原本能放下的当前电脑名提前截断。
+private struct CompactHostSwitchLayout: Layout {
+    private let maximumWidth: CGFloat = 152
+
+    private func limited(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: min(proposal.width ?? maximumWidth, maximumWidth), height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(limited(proposal)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: limited(proposal))
+    }
+}
+
+struct CompactHostSwitchLabel: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    var symbol: String?
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        HStack(spacing: 5) {
+            if let symbol, symbol != "chevron.down" {
+                Image(systemName: symbol).accessibilityHidden(true)
+            }
+            Text(title)
+            if symbol == "chevron.down" {
+                Image(systemName: "chevron.down").font(.caption2.bold()).accessibilityHidden(true)
+            }
+        }
+        .settingsFont(size: 13, relativeTo: .subheadline, weight: .semibold)
+        .foregroundStyle(tokens.accentText)
+        .lineLimit(1)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 34)
+        .background(tokens.accent.opacity(0.09), in: Capsule())
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
 }

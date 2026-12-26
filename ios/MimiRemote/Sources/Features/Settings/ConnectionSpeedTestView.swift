@@ -585,7 +585,7 @@ struct ConnectionSpeedTestView: View {
             endpoint: endpoint,
             token: appStore.token,
             route: route,
-            affectsConnectionStatus: route.isActive(in: appStore)
+            statusPolicy: route.isActive(in: appStore) ? .update : .reportOnly
         )
 
         guard case .finished(let report) = outcome else { return }

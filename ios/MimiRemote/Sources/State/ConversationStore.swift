@@ -187,6 +187,25 @@ final class ConversationStore: ObservableObject {
         loadedHistorySessionIDs.contains(scopedSessionID(for: sessionID))
     }
 
+    func failedUserMessage(id: UUID, sessionID: SessionID) -> ConversationMessage? {
+        guard let index = messageIndex(uuid: id, sessionID: sessionID) else { return nil }
+        let message = messages(for: sessionID)[index]
+        return message.role == .user && message.sendStatus == .failed ? message : nil
+    }
+
+    func removeRetriedLegacyMessage(
+        id: UUID, sessionID: SessionID, replacementID: ClientMessageID, accepted: Bool
+    ) {
+        // 预检被拒时没有新气泡，必须保留旧入口。发出后超时则只保留新气泡供下次重试。
+        guard accepted || messageIndex(clientMessageID: replacementID, sessionID: sessionID) != nil,
+              let index = messageIndex(uuid: id, sessionID: sessionID) else { return }
+        var list = messages(for: sessionID)
+        guard list[index].role == .user, list[index].clientMessageID == nil,
+              list[index].sendStatus == .failed else { return }
+        list.remove(at: index)
+        replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID)
+    }
+
     func hasLocallyUnreconciledUserDelivery(sessionID: String) -> Bool {
         // 与时间线“等待回复”判定保持同一边界：只检查最后一个普通 assistant 气泡之后的
         // 用户发送态。切换目录丢掉 completion 时，这能触发一次权威历史对账；已完整展示
@@ -419,9 +438,16 @@ final class ConversationStore: ObservableObject {
             }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
+                (userDelivery != nil && list[index].userDelivery != userDelivery) ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
             guard didChange else {
                 return
+            }
+            // 重试保留气泡和投递 ID，但要让新一轮的 ACK 和回显能重新绑定这条消息。
+            if list[index].sendStatus == .failed, sendStatus == .sending || sendStatus == .local {
+                list[index].turnID = nil
+                list[index].turnLifecycle = nil
+                list[index].userDelivery = nil
             }
             list[index].content = displayText
             list[index].sendStatus = sendStatus
@@ -573,8 +599,8 @@ final class ConversationStore: ObservableObject {
 
         // 新建会话时先挂在本地临时 session；服务端返回真实 session_id 后，
         // 只迁移同一个 client_message_id，避免用户气泡被复制两份。
-        var message = source.remove(at: sourceIndex)
-        message.sendStatus = .sent
+        // 建会话成功不代表首条消息已送达，保留原状态，由实际发送回执或回显确认。
+        let message = source.remove(at: sourceIndex)
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {

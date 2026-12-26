@@ -147,6 +147,14 @@ typealias DesktopSessionReader = @Sendable (SessionRuntime, Int) async throws ->
 
 protocol DesktopSessionSource: Sendable {
     func prepareList(port: Int) async throws -> DesktopSessionReader
+    /// 交接前经当前网关重新读取单条会话的最新状态（来源、目录、回合与占用状态）。
+    func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession
+}
+
+extension DesktopSessionSource {
+    func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
+        throw LocalGatewayError.runtimeUnavailable("当前无法确认这条会话的最新状态，请刷新后重试。")
+    }
 }
 
 enum LocalGatewayError: LocalizedError, Equatable {
@@ -247,6 +255,128 @@ struct LocalGatewayClient: DesktopSessionSource {
         return { runtime, budget in
             try Task.checkCancellation()
             return try await listSessions(runtime: runtime, port: port, token: token, pageBudget: budget)
+        }
+    }
+
+    /// 交接前在独立一次性网关连接上重新读取单条会话的最新状态，不挤掉手机具名连接。
+    func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
+        let token = try await claimToken(port: port)
+        let channel = try await connect(runtime: runtime, port: port, token: token)
+        defer { channel.close() }
+        return try await withTaskCancellationHandler {
+            try await Self.readLiveSession(runtime: runtime, threadID: threadID, cwd: cwd) { method, params in
+                try await channel.call(method, params: params)
+            }
+        } onCancel: {
+            channel.close()
+        }
+    }
+
+    /// 网关要求 `thread/read` 只能访问当前连接已通过 `thread/list` 授权的 `threadId`：
+    /// 先按目录（若非空）快速定位授权，未命中或目录策略拒绝时回退受控全局 `thread/list`，
+    /// 授权后再调用 `thread/read(includeTurns: false)` 读取最新来源、目录、回合与外部占用状态。
+    static func readLiveSession(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        scopedPageBudget: Int = 10,
+        globalPageBudget: Int = 20,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> DesktopSession {
+        var authorized = false
+        let trimmedCWD = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCWD.isEmpty {
+            do {
+                authorized = try await authorizeThreadInList(
+                    runtime: runtime,
+                    threadID: threadID,
+                    cwd: trimmedCWD,
+                    pageBudget: scopedPageBudget,
+                    call: call
+                )
+            } catch LocalGatewayError.requestRejected(code: -32080, let reason, let message)
+                where reason == "cwd_not_allowed" || (reason == nil && message.contains("cwd")) {
+                // 目录刚被删除或已移出工作区时，单目录列表会被策略拒绝；回退受控全局列表继续确认状态。
+                authorized = false
+            }
+        }
+        if !authorized {
+            authorized = try await authorizeThreadInList(
+                runtime: runtime,
+                threadID: threadID,
+                cwd: nil,
+                pageBudget: globalPageBudget,
+                call: call
+            )
+        }
+        guard authorized else {
+            throw LocalGatewayError.runtimeUnavailable("找不到这条会话的最新状态，请刷新会话列表后重试。")
+        }
+        let result = try await callWithHistoryRetry {
+            try await call("thread/read", [
+                "threadId": threadID,
+                "includeTurns": false,
+            ])
+        }
+        guard let thread = result["thread"] as? [String: Any],
+              (runtime != .agy || DesktopSessionParser.validatedLiveActivity(from: thread["status"]) != nil),
+              let session = DesktopSessionParser.session(from: thread, runtime: runtime),
+              session.threadID == threadID else {
+            throw LocalGatewayError.invalidResponse
+        }
+        return session
+    }
+
+    private static func authorizeThreadInList(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String?,
+        pageBudget: Int,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> Bool {
+        var cursor: String?
+        var pages = 0
+        var retriedSamePage = false
+        repeat {
+            try Task.checkCancellation()
+            var params = threadListParams(cursor: cursor)
+            if let cwd { params["cwd"] = cwd }
+            let result = try await callWithHistoryRetry {
+                try await call("thread/list", params)
+            }
+            if runtime == .agy, !(result["data"] is [[String: Any]]) {
+                throw LocalGatewayError.invalidResponse
+            }
+            let page = DesktopSessionParser.page(from: result, runtime: runtime)
+            if page.sessions.contains(where: { $0.threadID == threadID }) {
+                return true
+            }
+            cursor = page.nextCursor
+            if runtime == .agy {
+                let metadata = result["listMeta"] as? [String: Any]
+                if metadata?["pageDisposition"] as? String == "same_page_retry" {
+                    if !retriedSamePage, cursor != nil {
+                        retriedSamePage = true
+                        continue
+                    }
+                    break
+                }
+                retriedSamePage = false
+            }
+            pages += 1
+        } while cursor != nil && pages < max(1, pageBudget)
+        return false
+    }
+
+    private static func callWithHistoryRetry(
+        _ operation: () async throws -> [String: Any]
+    ) async throws -> [String: Any] {
+        do {
+            return try await operation()
+        } catch LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: _) {
+            try await Task.sleep(for: .seconds(1))
+            try Task.checkCancellation()
+            return try await operation()
         }
     }
 

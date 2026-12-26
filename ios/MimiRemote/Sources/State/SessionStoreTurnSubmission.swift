@@ -24,6 +24,34 @@ struct PendingGuidanceSubmission {
 }
 
 extension SessionStore {
+    // 没有投递标识的旧消息需要新 ID，后续重试都复用这次创建的气泡。
+    func retryLegacyUserMessage(
+        _ id: UUID,
+        sessionID: SessionID,
+        payload: CodexAppServerTurnPayload,
+        context: TurnSubmissionContext
+    ) async -> Bool {
+        let replacementID = UUID().uuidString
+        let accepted = await sendTurn(payload, retryClientMessageID: replacementID, submissionContext: context)
+        if isSubmissionHostCurrent(context) {
+            conversationStore.removeRetriedLegacyMessage(
+                id: id, sessionID: sessionID, replacementID: replacementID, accepted: accepted
+            )
+        }
+        return accepted
+    }
+
+    func showQueuedRetry(_ item: QueuedTurnEntry) {
+        conversationStore.appendLocalUser(
+            item.previewText,
+            sessionID: item.sessionID,
+            clientMessageID: item.clientMessageID,
+            sendStatus: .local,
+            turnPayload: item.payload,
+            userDelivery: .queued
+        )
+    }
+
     var canSendInSelectedSession: Bool {
         canControlSession(selectedSession)
             && !isAwaitingSessionCreation(selectedSession)
