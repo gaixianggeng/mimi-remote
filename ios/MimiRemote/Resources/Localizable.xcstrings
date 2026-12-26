@@ -43889,23 +43889,6 @@
         }
       }
     },
-    "ui.session_check_connection": {
-      "comment": "Secondary button on session list failure view and diagnostics action label to open Devices and connection diagnostics.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Check Connection"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "检查连接"
-          }
-        }
-      }
-    },
     "ui.session_completed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -43919,6 +43902,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话已完成"
+          }
+        }
+      }
+    },
+    "ui.session_connection_check": {
+      "comment": "Secondary button on session list failure view and diagnostics action label to open Devices and connection diagnostics.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查连接"
           }
         }
       }

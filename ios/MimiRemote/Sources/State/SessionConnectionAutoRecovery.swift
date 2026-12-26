@@ -102,6 +102,10 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
         if InitialConnectionErrorClassifier.isCredentialRejection(raw) {
             return true
         }
+        // 连接测试可能只留下已本地化的终止文案，外层传输错误不一定保留 HTTP 状态码。
+        if [AppLanguage.english, .simplifiedChinese].contains(where: { language in
+            raw.contains(L10n.text("ui.the_access_code_has_expired_and_automatic_retries", language: language))
+        }) { return true }
         let hasHTTP403 = raw.range(of: #"(^|\D)403(\D|$)"#, options: .regularExpression) != nil
         guard hasHTTP403 else { return false }
         if AgentAPIError.hasCredentialRejectionEvidence(message: raw, authenticationChallenge: nil) {
@@ -217,12 +221,14 @@ final class SessionConnectionAutoRecovery: ObservableObject {
 
     private(set) var completedAttemptsInEpisode = 0
     private(set) var hasExhaustedEpisode = false
-    private(set) var isAttemptInFlight = false
+    private enum AttemptPhase { case idle, checking, refreshing }
+    private var attemptPhase: AttemptPhase = .idle
+    var isAttemptInFlight: Bool { attemptPhase != .idle }
 
     private var episodeHostScope: HostScope?
     private var scheduleGeneration: UInt64 = 0
     private var scheduledTask: Task<Void, Never>?
-    private var manualRetryTask: (scope: HostScope, task: Task<Bool, Never>)?
+    private var manualRetryTask: (scope: ConnectionProbeScope, task: Task<Bool, Never>)?
 
     var isScheduled: Bool {
         scheduledTask != nil
@@ -246,7 +252,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         scheduleGeneration &+= 1
         scheduledTask?.cancel()
         scheduledTask = nil
-        isAttemptInFlight = false
+        attemptPhase = .idle
     }
 
     /// 重置当前失败周期的退避计数并取消旧任务（用于手动重试、回到前台、网络恢复或恢复已连接）。
@@ -265,13 +271,17 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         if let episodeHostScope, episodeHostScope != input.hostScope {
             resetEpisode()
         }
-        if let manualRetryTask, manualRetryTask.scope != input.hostScope {
+        if let manualRetryTask, manualRetryTask.scope.host != input.hostScope {
             manualRetryTask.task.cancel()
             self.manualRetryTask = nil
             isManualRetryInFlight = false
         }
 
         if input.isEffectivelyConnected {
+            // 本轮预检先发布已连接，目录和会话刷新随后完成。仅放行该段收尾；
+            // 外部先连上、主机切换或进入不可重试状态时仍取消当前任务。
+            if attemptPhase == .refreshing, episodeHostScope == input.hostScope,
+               !input.hasBlockingCondition { return }
             resetEpisode()
             return
         }
@@ -314,7 +324,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             defer {
                 if self.scheduleGeneration == generation {
                     self.scheduledTask = nil
-                    self.isAttemptInFlight = false
+                    self.attemptPhase = .idle
                 }
             }
 
@@ -336,11 +346,11 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 }
 
                 self.completedAttemptsInEpisode += 1
-                self.isAttemptInFlight = true
+                self.attemptPhase = .checking
                 let succeeded = await attemptRecovery()
-                self.isAttemptInFlight = false
-
+                // 旧任务可能不响应取消，不能在换代后清掉新主机的进行中状态。
                 guard !Task.isCancelled, self.scheduleGeneration == generation else { return }
+                self.attemptPhase = .idle
                 if succeeded {
                     self.completedAttemptsInEpisode = 0
                     self.hasExhaustedEpisode = false
@@ -379,11 +389,13 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             return false
         }
 
-        let scope = appStore.activeHostScope
+        let scope = ConnectionProbeScope(appStore)
+        guard !sessionStore.isConnectionSwitchInProgress, !Task.isCancelled else { return false }
+        let draining = isAttemptInFlight && episodeHostScope == scope.host ? scheduledTask : nil
         resetEpisode()
 
         if let existing = manualRetryTask {
-            if existing.scope == scope {
+            if existing.scope.canVerifyAfterRouteChange(appStore) {
                 return await existing.task.value
             }
             existing.task.cancel()
@@ -392,7 +404,11 @@ final class SessionConnectionAutoRecovery: ObservableObject {
 
         isManualRetryInFlight = true
         let task = Task<Bool, Never> { @MainActor in
-            await Self.performUnifiedRecovery(
+            // 取消不是同步释放。旧自动预检未退出前，同一主机的强制预检会被拒绝。
+            await draining?.value
+            guard !Task.isCancelled, scope.canVerifyAfterRouteChange(appStore),
+                  !sessionStore.isConnectionSwitchInProgress else { return false }
+            return await Self.performUnifiedRecovery(
                 mode: .manual,
                 appStore: appStore,
                 sessionStore: sessionStore,
@@ -412,12 +428,15 @@ final class SessionConnectionAutoRecovery: ObservableObject {
     @discardableResult
     static func performUnifiedRecovery(
         mode: SessionConnectionRecoveryMode,
+        automaticCoordinator: SessionConnectionAutoRecovery? = nil,
         appStore: AppStore,
         sessionStore: SessionStore,
         tailcatController: TailcatExperimentController?,
         refreshActiveWorkspace: (@MainActor () async -> Void)? = nil
     ) async -> Bool {
         guard !Task.isCancelled,
+              !sessionStore.isAppInBackground,
+              !sessionStore.isConnectionSwitchInProgress,
               !appStore.hasNoConfiguredHost,
               appStore.isConfigured,
               !appStore.isCredentialMemorySuspended,
@@ -428,11 +447,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         }
 
         if mode == .automatic {
-            guard !sessionStore.isAppInBackground,
-                  !sessionStore.isNetworkUnavailable,
-                  !sessionStore.isConnectionSwitchInProgress else {
-                return false
-            }
+            guard !sessionStore.isNetworkUnavailable else { return false }
             let classified = SessionConnectionAutoRecoveryInput.classifyNonRecoverableFailure(
                 connectionStatus: appStore.connectionStatus,
                 lastError: appStore.lastError,
@@ -459,10 +474,9 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 && appStore.connectionTermination == nil
                 && sessionStore.connectionTermination == nil
                 && !appStore.requiresRePairing
-                && (mode == .manual
-                    || (!sessionStore.isAppInBackground
-                        && !sessionStore.isNetworkUnavailable
-                        && !sessionStore.isConnectionSwitchInProgress))
+                && !sessionStore.isConnectionSwitchInProgress
+                && !sessionStore.isAppInBackground
+                && (mode == .manual || !sessionStore.isNetworkUnavailable)
         }
 
         let warmUpToken = mode == .manual
@@ -511,6 +525,9 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         let isConnected = preflightSucceeded
             || (appStore.connectionStatus.isConnected && !sessionStore.isMissingTailcatEndpoint)
         guard isConnected else { return false }
+        if mode == .automatic, preflightSucceeded, automaticCoordinator?.attemptPhase == .checking {
+            automaticCoordinator?.attemptPhase = .refreshing
+        }
 
         // 预检已确认当前主机恢复连通；先清掉恢复前遗留的旧错误，避免无 selectedProjectID 或
         // 静默刷新走 refreshWorkspaceCatalog 时把陈旧错误留在列表状态里。后续刷新若产生新错误会重新写入。
@@ -644,6 +661,7 @@ struct SessionConnectionAutoRecoveryLifecycle: ViewModifier {
             attemptRecovery: {
                 await SessionConnectionAutoRecovery.performUnifiedRecovery(
                     mode: .automatic,
+                    automaticCoordinator: coordinator,
                     appStore: appStore,
                     sessionStore: sessionStore,
                     tailcatController: tailcatExperimentController

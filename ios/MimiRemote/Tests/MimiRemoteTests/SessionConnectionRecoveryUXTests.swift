@@ -637,6 +637,107 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
+    func testCancelledAttemptCannotClearNewHostsInFlightPreflight() async {
+        let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+        let first = makeAutoRecoveryInput(
+            hostScope: HostScope(profileID: "one", installationID: "one", generation: 1)
+        )
+        let second = makeAutoRecoveryInput(
+            hostScope: HostScope(profileID: "two", installationID: "two", generation: 2)
+        )
+        let old = AsyncStepGate()
+        let new = AsyncStepGate()
+        var oldStarted = false
+        var oldReturned = false
+        var newStarted = false
+        coordinator.reconcile(input: first, currentInput: { first }) {
+            oldStarted = true
+            await old.wait()
+            oldReturned = true
+            return true
+        }
+        await waitUntilCondition { oldStarted }
+        XCTAssertTrue(oldStarted)
+        coordinator.reconcile(input: second, currentInput: { second }) {
+            newStarted = true
+            await new.wait()
+            return !Task.isCancelled
+        }
+        await waitUntilCondition { newStarted }
+        XCTAssertTrue(newStarted)
+        await old.release()
+        await waitUntilCondition { oldReturned }
+        XCTAssertTrue(oldReturned)
+        XCTAssertTrue(coordinator.isAttemptInFlight)
+        XCTAssertEqual(coordinator.lastAutoRecoverySuccessRevision, 0)
+        let testing = makeAutoRecoveryInput(hostScope: second.hostScope, connectionStatus: .testing)
+        coordinator.reconcile(input: testing, currentInput: { testing }, attemptRecovery: { false })
+        XCTAssertTrue(coordinator.isScheduled)
+        await new.release()
+        await waitUntilCondition { !coordinator.isScheduled }
+        XCTAssertEqual(coordinator.lastAutoRecoverySuccessRevision, 1)
+    }
+
+    func testManualRetryWaitsForAutomaticPreflightAndRejectsReplacedCredentials() async throws {
+        enum Handoff { case unchanged, replacedCredentials, background }
+        for handoff in [Handoff.unchanged, .replacedCredentials, .background] {
+            let name = "RecoveryTakeover.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let gate = AsyncStepGate()
+            var probes = 0
+            let appStore = AppStore(
+                defaults: defaults,
+                tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false,
+                routeProbe: { _, _, _ in
+                    probes += 1
+                    if probes == 1 {
+                        await gate.wait()
+                        try Task.checkCancellation()
+                    }
+                }
+            )
+            appStore.endpoint = "https://recovery.invalid"
+            appStore.token = UUID().uuidString
+            appStore.connectionStatus = .failed("timeout")
+            let store = SessionStore(
+                appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+                clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+            )
+            store.loadedWorkspaceCatalogScope = appStore.activeHostScope
+            let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+            let input = makeAutoRecoveryInput(hostScope: appStore.activeHostScope)
+            coordinator.reconcile(input: input, currentInput: { input }) {
+                await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                    mode: .automatic, automaticCoordinator: coordinator,
+                    appStore: appStore, sessionStore: store, tailcatController: nil
+                )
+            }
+            await waitUntilCondition { probes == 1 }
+            XCTAssertEqual(probes, 1)
+            let manual = Task { @MainActor in
+                await coordinator.performManualRetry(
+                    appStore: appStore, sessionStore: store, tailcatController: nil
+                )
+            }
+            await waitUntilCondition { coordinator.isManualRetryInFlight }
+            XCTAssertTrue(coordinator.isManualRetryInFlight)
+            switch handoff {
+            case .unchanged: break
+            case .replacedCredentials: appStore.token = UUID().uuidString
+            case .background: store.isAppInBackground = true
+            }
+            await gate.release()
+            let succeeded = await manual.value
+            XCTAssertEqual(succeeded, handoff == .unchanged)
+            XCTAssertEqual(probes, handoff == .unchanged ? 2 : 1)
+            XCTAssertFalse(coordinator.isManualRetryInFlight)
+            XCTAssertFalse(store.isEstablishingConnection)
+        }
+    }
+
     func testForegroundAutoRecoveryCancelsOnBackgroundHostSwitchOfflineConnectedAndManualRetry() async throws {
         let sleepGate = CancellableSleepGate()
         let coordinator = SessionConnectionAutoRecovery(
@@ -788,6 +889,15 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             latestTailcatFailure: nil
         )
         XCTAssertTrue(auth401.isAuthentication)
+
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            let expired = L10n.text("ui.the_access_code_has_expired_and_automatic_retries", language: language)
+            let localized = SessionConnectionAutoRecoveryInput.classifyNonRecoverableFailure(
+                connectionStatus: .failed("Transport: " + expired), lastError: nil, appTermination: nil,
+                sessionTermination: nil, requiresRePairing: false, sessionErrorCategory: nil, latestTailcatFailure: nil
+            )
+            XCTAssertTrue(localized.isAuthentication)
+        }
 
         let auth403 = SessionConnectionAutoRecoveryInput.classifyNonRecoverableFailure(
             connectionStatus: .failed("HTTP 403 forbidden"),
@@ -1038,14 +1148,31 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             sessionStore.setErrorMessage("请求超时。")
             XCTAssertNotNil(sessionStore.errorMessage)
 
-            let recovered = await SessionConnectionAutoRecovery.performUnifiedRecovery(
-                mode: .automatic,
-                appStore: appStore,
-                sessionStore: sessionStore,
-                tailcatController: nil
-            )
-
-            XCTAssertTrue(recovered)
+            let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+            let scope = appStore.activeHostScope
+            let failed = makeAutoRecoveryInput(hostScope: scope, connectionStatus: appStore.connectionStatus)
+            var refreshed = false
+            coordinator.reconcile(input: failed, currentInput: { failed }) {
+                await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                    mode: .automatic,
+                    automaticCoordinator: coordinator,
+                    appStore: appStore,
+                    sessionStore: sessionStore,
+                    tailcatController: nil,
+                    refreshActiveWorkspace: {
+                        // 生命周期在列表刷新期间收到预检发布的 .connected 事件。
+                        let connected = self.makeAutoRecoveryInput(
+                            hostScope: scope, connectionStatus: appStore.connectionStatus
+                        )
+                        XCTAssertTrue(connected.isEffectivelyConnected)
+                        coordinator.reconcile(input: connected, currentInput: { connected }, attemptRecovery: { false })
+                        refreshed = !Task.isCancelled
+                    }
+                )
+            }
+            await waitUntilCondition { !coordinator.isScheduled }
+            XCTAssertTrue(refreshed)
+            XCTAssertEqual(coordinator.lastAutoRecoverySuccessRevision, 1)
             XCTAssertTrue(appStore.connectionStatus.isConnected)
             XCTAssertNil(sessionStore.errorMessage, "静默自动恢复成功后不得残留恢复前的陈旧 errorMessage")
         }
@@ -1191,14 +1318,20 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
                     .environmentObject(themeStore)
                     .frame(width: width)
             ).uiImage
-            XCTAssertNotNil(diagImage)
+            let diagnosis = XCTAttachment(image: try XCTUnwrap(diagImage))
+            diagnosis.name = "recovery-diagnosis-\(Int(width))"
+            diagnosis.lifetime = .keepAlways
+            add(diagnosis)
 
             let bannerImage = ImageRenderer(
                 content: bannerView
                     .environmentObject(themeStore)
                     .frame(width: width)
             ).uiImage
-            XCTAssertNotNil(bannerImage)
+            let reconnect = XCTAttachment(image: try XCTUnwrap(bannerImage))
+            reconnect.name = "recovery-banner-\(Int(width))"
+            reconnect.lifetime = .keepAlways
+            add(reconnect)
         }
     }
 

@@ -339,12 +339,12 @@ struct SessionListFailureUnavailableView: View {
         }
         if showsCheckConnection, let onOpenConnection {
             if allowsRetry {
-                Button(L10n.text("ui.session_check_connection"), action: onOpenConnection)
+                Button(L10n.text("ui.session_connection_check"), action: onOpenConnection)
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .accessibilityIdentifier("sessions.empty.checkConnection")
             } else {
-                Button(L10n.text("ui.session_check_connection"), action: onOpenConnection)
+                Button(L10n.text("ui.session_connection_check"), action: onOpenConnection)
                     .buttonStyle(.borderedProminent)
                     .foregroundStyle(tokens.primaryActionForeground)
                     .controlSize(.large)

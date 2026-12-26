@@ -448,7 +448,12 @@ struct SessionListView: View {
             if let connectionAutoRecovery {
                 SessionListAutoRecoveryWorkspaceSync(coordinator: connectionAutoRecovery) {
                     guard let key = wideDirectoryKey else { return }
-                    Task { await workspacePages.reload(key, in: sessionStore) }
+                    let scope = ConnectionProbeScope(appStore)
+                    Task {
+                        guard scope.canVerifyAfterRouteChange(appStore),
+                              !sessionStore.isConnectionSwitchInProgress else { return }
+                        await workspacePages.reload(key, in: sessionStore)
+                    }
                 }
             }
         }
@@ -1149,11 +1154,14 @@ struct SessionListView: View {
 
     private func retrySessionList() {
         guard !appStore.hasNoConfiguredHost else { return }
+        let scope = ConnectionProbeScope(appStore)
         let directoryKey = wideDirectoryKey
         let refreshWideWorkspace: (@MainActor () async -> Void)? = directoryKey.map { key in
             { await workspacePages.reload(key, in: sessionStore) }
         }
         Task {
+            guard scope.canVerifyAfterRouteChange(appStore),
+                  !sessionStore.isConnectionSwitchInProgress else { return }
             if let connectionAutoRecovery {
                 await connectionAutoRecovery.performManualRetry(
                     appStore: appStore,
