@@ -55,6 +55,28 @@ final class ModuleControlsTests: XCTestCase {
         XCTAssertFalse(store.pairingUnavailableReason.contains("全部"))
     }
 
+    func testPiOnlyHostRequiresAnEnabledAndAvailableRuntimeToPair() async {
+        let cases: [(Bool, AgentRuntimeConnectionState, Bool)] = [
+            (true, .available, true), (true, .connected, true),
+            (false, .available, false), (true, .unavailable, false), (true, .disabled, false),
+        ]
+        for (enabled, state, ready) in cases {
+            let pi = AgentRuntimeStatus(
+                id: "pi", title: "Pi", enabled: enabled, state: state,
+                authMode: nil, planType: nil, reason: nil, rateLimits: nil
+            )
+            let fixture = ModuleFixture(codex: false, claude: false, ts: true, lan: false, pi: pi)
+            fixture.succeedOnPair = true
+            let store = fixture.store()
+            await store.bootstrap()
+            XCTAssertEqual(store.canPair, ready, "Pi enabled=\(enabled) state=\(state)")
+            XCTAssertEqual(store.pairingUnavailableReason.contains("全部"), !enabled)
+            await store.refreshPairing()
+            XCTAssertEqual(fixture.pairCalls, ready ? 1 : 0)
+            XCTAssertEqual(store.pairing?.hasTicket == true, ready)
+        }
+    }
+
     func testOnlyEnabledAvailableNetworkIsOffered() async {
         let fixture = ModuleFixture(codex: true, claude: false, ts: false, lan: true)
         let store = fixture.store()
@@ -374,6 +396,7 @@ private final class ModuleFixture: @unchecked Sendable {
     private var codex: Bool
     private var claude: Bool
     private var deepSeek: Bool
+    private let pi: AgentRuntimeStatus?
     private var claudeOnDisk: Bool
     private var ts: Bool
     private var lan: Bool
@@ -413,10 +436,11 @@ private final class ModuleFixture: @unchecked Sendable {
     var restoredNetwork: NetworkConfigurationResult? { lock.withLock { _restoredNetwork } }
     var registrationCalls: Int { lock.withLock { _registrationCalls } }
 
-    init(codex: Bool, claude: Bool, claudeOnDisk: Bool? = nil, ts: Bool, lan: Bool, deepSeek: Bool = false) {
+    init(codex: Bool, claude: Bool, claudeOnDisk: Bool? = nil, ts: Bool, lan: Bool, deepSeek: Bool = false, pi: AgentRuntimeStatus? = nil) {
         self.codex = codex
         self.claude = claude
         self.deepSeek = deepSeek
+        self.pi = pi
         self.claudeOnDisk = claudeOnDisk ?? claude
         self.ts = ts
         self.lan = lan
@@ -441,7 +465,7 @@ private final class ModuleFixture: @unchecked Sendable {
                                     state: deepSeek ? .connected : .disabled,
                                     authMode: nil, planType: nil, reason: nil, rateLimits: nil
                                 )
-                            ],
+                            ] + [pi].compactMap { $0 },
                             refreshing: false,
                             stale: false
                         ),

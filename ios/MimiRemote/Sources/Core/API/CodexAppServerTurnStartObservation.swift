@@ -16,6 +16,7 @@ extension CodexAppServerSessionRuntime {
 
     func recordPendingTurnStartBoundary(from notification: CodexAppServerNotification) {
         guard notification.method == "turn/completed"
+                || (runtimeProvider == "pi" && notification.method == "turn/started")
                 || notification.method == "thread/closed" else {
             return
         }
@@ -26,7 +27,12 @@ extension CodexAppServerSessionRuntime {
         guard var observation = pendingTurnStartObservationsBySessionID[threadID] else {
             return
         }
-        if notification.method == "thread/closed" {
+        if notification.method == "turn/started" {
+            guard let sender = params["clientUserMessageId"]?.stringValue, !sender.isEmpty,
+                  sender == observation.clientMessageID,
+                  let turnID = params["turn"]?["id"]?.stringValue, !turnID.isEmpty else { return }
+            observation.piStartedTurnID = turnID
+        } else if notification.method == "thread/closed" {
             observation.threadClosed = true
         } else if let turnID = completedTurnID(from: params) {
             let turn = params["turn"]?.objectValue ?? params

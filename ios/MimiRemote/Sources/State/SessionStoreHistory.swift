@@ -2,6 +2,42 @@ import Foundation
 
 // 加载会话历史，处理预算、进度、同步与翻页。
 extension SessionStore {
+    func piBranchChanged(sessionID: SessionID) {
+        guard let session = sessionsByID[sessionID],
+              RuntimeFeatureSupport.isPi(session.runtimeProvider ?? session.source) else { return }
+        if let job = historyLoadJobsBySessionID[sessionID] {
+            cancelHistoryLoadJob(job, sessionID: sessionID)
+        }
+        _ = beginHistoryLoadJob(sessionID: sessionID)
+        _ = beginHistoryPageRequest(sessionID: sessionID)
+        resetPiBranchHistory(sessionID: sessionID)
+        let host = appStore.activeHostScope
+        Task { [weak self] in
+            guard let self, self.appStore.activeHostScope == host, self.selectedSessionID == sessionID else { return }
+            await self.loadHistory(for: session, force: true, reason: .authoritativeReopen)
+        }
+    }
+
+    private func resetPiBranchHistory(sessionID: SessionID) {
+        let profile = appStore.activeHostScope.profileID
+        for key in historyFirstPageInFlightByKey.keys where key.profileID == profile && key.sessionID == sessionID {
+            historyFirstPageInFlightByKey.removeValue(forKey: key)?.task.cancel()
+        }
+        historyFirstPageCacheByKey = historyFirstPageCacheByKey.filter {
+            $0.key.profileID != profile || $0.key.sessionID != sessionID
+        }
+        historyLoadedSignatureBySessionID.removeValue(forKey: sessionID)
+        freshEmptyHistorySignatureBySessionID.removeValue(forKey: sessionID)
+        historyLoadedQualityBySessionID.removeValue(forKey: sessionID)
+        historyReplayBoundaryBySessionID.removeValue(forKey: sessionID)
+        historyFirstPageMarkers.removeValue(forKey: sessionID)
+        historySessionsWithAdditionalPages.remove(sessionID)
+        earlierHistoryFailures.remove(sessionID)
+        closeHistoryPagination(sessionID: sessionID)
+        cancelHistoryItemEnrichment(sessionID: sessionID)
+        conversationStore.reset(sessionID: sessionID, keepingPendingInput: true)
+    }
+
     func markEmptyHistoryLoaded(for session: AgentSession) {
         conversationStore.replaceHistorySnapshot([], sessionID: session.id)
         historyLoadedSignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
@@ -1087,6 +1123,10 @@ extension SessionStore {
         isRecovery: Bool = false,
         deferActiveTurnConvergence: Bool = false
     ) {
+        // 手机新建线程在首屏读取前只有原始分支的实时回显。断线期间切树后不能把这些行拼回去。
+        if let branch = page.piBranchID, branch != (historyFirstPageMarkers[sessionID]?.piBranchID ?? "root") {
+            resetPiBranchHistory(sessionID: sessionID)
+        }
         // 只记录真正被页面采用的读取；取消、过期及仅校准状态的读取不能推进回放边界。
         historyReplayBoundaryBySessionID[sessionID] = page.replayBoundary
         ingestMemberHistory(page.context, sessionID: sessionID, earlier: false)
@@ -1293,8 +1333,9 @@ extension SessionStore {
             } else {
                 economyHistorySessions.remove(sessionID)
             }
-            let markers = page.historyMarkers
+            var markers = page.historyMarkers
             let previous = historyFirstPageMarkers[sessionID]
+            markers.piBranchID = markers.piBranchID ?? previous?.piBranchID
             let hasGap = page.hasMoreBefore && !markers.isEmpty
                 && previous?.isEmpty == false && previous?.isDisjoint(with: markers) == true
             if page.resetsPaginationContext || economy {
@@ -1310,7 +1351,7 @@ extension SessionStore {
                     original: previous, checkpoint: checkpoint, newerTurns: markers.turns
                 ))
             }
-            if !markers.isEmpty || page.resetsPaginationContext {
+            if !markers.isEmpty || page.resetsPaginationContext || page.piBranchID != nil {
                 historyFirstPageMarkers[sessionID] = markers
             }
             if hasGap || page.resetsPaginationContext || economy || wasEconomy {

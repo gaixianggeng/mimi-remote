@@ -606,6 +606,9 @@ struct ComposerView: View {
             )
             guard submissionContext.hostScope == sessionStore.appStore.activeHostScope else { return }
             if !accepted {
+                // Pi 已创建真实线程时，原气泡保留重试身份。恢复成新草稿会绕过防重。
+                if RuntimeFeatureSupport.isPi(runtimeProvider),
+                   isOptimisticSessionHandoff(from: submittedDraftScope, to: currentComposerDraftScope) { return }
                 restoreSubmittedDraft(submitted, originalScope: submittedDraftScope)
             } else {
                 restoreTransientSelectionsAfterSubmit(selectionCheckpoint)

@@ -12455,6 +12455,70 @@
         }
       }
     },
+    "ui.pi_model_live": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last recorded model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话上次记录的模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未确认"
+          }
+        }
+      }
+    },
+    "ui.pi_model_managed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use /model in Pi on your computer to view or switch models."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑端 Pi 输入 /model 查看或切换模型。"
+          }
+        }
+      }
+    },
     "ui.pi_requires_full_access": {
       "localizations": {
         "en": {

@@ -1,15 +1,16 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import type { Server, Socket } from "node:net";
-import { realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
-import { inputSignature, receipts, textOf, updateReceipt, type Receipt } from "./history.ts";
-import { claim, prepareDirectory, promptStartTimeoutMs, register } from "./registration.ts";
+import { branchIdentity, inputSignature, lookup, modelInfo, receipts, selectedBranch, textOf, updateReceipt, type Receipt } from "./history.ts";
+import { base, claim, prepareDirectory, promptStartTimeoutMs, register, threadId } from "./registration.ts";
 
 // Structural subset of Pi's extension API. The extension is loaded by the
 // user's installed Pi; it must not ship another copy of the agent or SDK.
 interface Context {
   mode: string;
   cwd: string;
+  model?: { id: string; name: string; provider: string };
   isIdle(): boolean;
   abort(): void;
   shutdown(): void;
@@ -18,33 +19,102 @@ interface Context {
     getSessionId(): string;
     getSessionFile(): string | undefined;
     getLeafId(): string | null;
+    getEntries(): { id: string; parentId: string | null; type: string }[];
     getHeader(): { cwd: string; timestamp: string } | null;
   };
 }
 
 interface Api {
   on(event: string, handler: (event: Record<string, any>, ctx: Context) => unknown): void;
-  sendUserMessage(message: string, options?: { deliverAs: "steer" }): void;
+  registerCommand(name: string, command: { description: string; handler(args: string, ctx: Context): Promise<void> }): void;
+  getCommands(): { name: string; source: string }[];
+  sendUserMessage(message: string, options?: { deliverAs?: "steer"; expandPromptTemplates?: boolean }): void;
+}
+
+function selection(sm: Context["sessionManager"]) {
+  const leafId = sm.getLeafId();
+  const tail = sm.getEntries().at(-1)?.id ?? null;
+  return { leafId, selectedBranch: selectedBranch(leafId, tail) };
 }
 
 export default function mimi(pi: Api) {
   let server: Server | undefined;
+  let activeId: string | undefined;
   const clients = new Set<Socket>();
   let running: number | undefined;
   let user: unknown;
   let partial: unknown;
-  const prompts = new AsyncLocalStorage<Receipt>();
-  let starting: { receipt: Receipt; until: number } | undefined;
+  let dispatching: Receipt | undefined;
+  let runReceipt: Receipt | undefined;
+  let inputs = new WeakMap<object, Receipt>();
+  let starting: {
+    receipt: Receipt;
+    until: number;
+    queued?: { ticket: string; branch: string; message: string; reply(success: boolean, data?: unknown): void };
+  } | undefined;
+
+  // Pi 1.10 passes the input's images array through text rewrites to
+  // before_agent_start. An empty array identifies this text-only preflight
+  // without adding anything to the prompt or transcript. Never tag a later
+  // callback: another input hook can submit even identical text recursively.
+  pi.on("input", (event) => {
+    if (!dispatching || event.source !== "extension" || event.images) return;
+    const images: never[] = [];
+    inputs.set(images, dispatching);
+    dispatching = undefined;
+    return { action: "transform", text: event.text, images };
+  });
+  pi.on("before_agent_start", (event) => {
+    runReceipt = event.messageType === "user" ? inputs.get(event.images) : undefined;
+    if (runReceipt) inputs.delete(event.images);
+  });
+
+  // Pi defers prompts during agent_settled, before it locks tree navigation.
+  // Dispatch only an opaque ticket through that queue. Check the branch when
+  // Pi drains it, then enter normal prompt preflight without yielding.
+  const command = "mimi-dispatch";
+  pi.registerCommand(command, {
+    description: "Internal Mimi prompt dispatch",
+    async handler(ticket, ctx) {
+      if (!activeId || !starting || starting.queued?.ticket !== ticket) return;
+      const { receipt, until, queued: { branch, message, reply } } = starting;
+      starting.queued = undefined;
+      try {
+        const sm = ctx.sessionManager;
+        const current = branchIdentity(sm.getEntries(), sm.getLeafId());
+        const branchChanged = branch !== current.id && branch !== current.from;
+        if (branchChanged || performance.now() >= until || running || !ctx.isIdle() ||
+            receipts(activeId).some((entry) => entry.id === receipt.id)) {
+          starting = undefined;
+          reply(false, { branchChanged });
+          return;
+        }
+        updateReceipt(activeId, receipt);
+        dispatching = receipt;
+        pi.sendUserMessage(message);
+        reply(true, { disposition: "submitted" });
+        if (dispatching) {
+          ctx.ui.notify("Mimi: Cannot confirm this input. Check history before retrying and load Mimi before other input extensions.", "warning");
+        }
+      } catch {
+        starting = undefined;
+        reply(false);
+      } finally {
+        dispatching = undefined;
+      }
+    },
+  });
 
   pi.on("session_start", async (_, ctx) => {
     if (ctx.mode !== "tui") return;
     const sm = ctx.sessionManager;
-    const id = sm.getSessionId();
+    const nativeId = sm.getSessionId();
     const file = sm.getSessionFile();
     const header = sm.getHeader();
     if (!header || !file || realpathSync(header.cwd) !== realpathSync(ctx.cwd)) return;
     try {
       prepareDirectory();
+      const id = threadId(ctx.cwd, nativeId);
       server = await claim(id, (socket) => {
         clients.add(socket);
         socket.on("close", () => clients.delete(socket));
@@ -56,8 +126,8 @@ export default function mimi(pi: Api) {
             const cmd = JSON.parse(frame.text);
             const reply = (success: boolean, data?: unknown) => send({ type: "response", id: cmd.id, success, data });
             if (cmd.type === "get_state") {
-              reply(true, { sessionId: id, sessionFile: file, cwd: ctx.cwd, running, user, partial,
-                leafId: sm.getLeafId(), promptReceipts: true });
+              reply(true, { sessionId: nativeId, sessionFile: file, cwd: ctx.cwd, running, user, partial,
+                ...selection(sm), model: modelInfo(ctx.model, "live"), promptReceipts: true });
             } else if (cmd.type === "abort" && running && cmd.turnId === String(running)) {
               ctx.abort();
               reply(true);
@@ -68,20 +138,22 @@ export default function mimi(pi: Api) {
               const steer = cmd.type === "steer";
               try {
                 // 多个适配器可以同时监听，只有终端持有写入权。先登记再提交，断线也不重发。
-                if (receipts(id).some((entry) => entry.id === cmd.clientId)) {
-                  reply(false);
-                  continue;
-                }
                 const signature = inputSignature(steer, cmd.message, cmd.turnId);
                 const receipt: Receipt = { id: cmd.clientId, signature, turn: steer ? cmd.turnId : "" };
-                updateReceipt(id, receipt);
-                if (steer) pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
-                else {
-                  // input 扩展处理完可能没有任何事件，也可能仍在异步等待。超时只释放占用，不取消原请求。
-                  starting = { receipt, until: performance.now() + promptStartTimeoutMs };
-                  prompts.run(receipt, () => pi.sendUserMessage(cmd.message));
-                }
-                reply(true, { disposition: steer ? "queued" : "submitted" });
+                if (steer) {
+                  if (receipts(id).some((entry) => entry.id === receipt.id)) {
+                    reply(false);
+                    continue;
+                  }
+                  updateReceipt(id, receipt);
+                  pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
+                  reply(true, { disposition: "queued" });
+                } else if (pi.getCommands().some((c) => c.source === "extension" && c.name === command)) {
+                  const ticket = randomUUID();
+                  starting = { receipt, until: performance.now() + promptStartTimeoutMs,
+                    queued: { ticket, branch: cmd.piBranchId, message: cmd.message, reply } };
+                  pi.sendUserMessage(`/${command} ${ticket}`, { expandPromptTemplates: true });
+                } else reply(false); // Pi renames colliding commands. Never send a missing command to the model.
               } catch {
                 if (!steer) starting = undefined;
                 reply(false);
@@ -90,27 +162,45 @@ export default function mimi(pi: Api) {
           }
         })().catch(() => socket.destroy());
       });
-      register({ id, file, cwd: ctx.cwd, created: Date.parse(header.timestamp) });
+      // Pi reads the transcript *before* loading extensions. A phone may have
+      // finished another turn before we acquired the lease. Compare the log,
+      // not just the selected leaf (which can intentionally be on a branch).
+      const previous = existsSync(`${base(id)}.json`) ? lookup(id).file : undefined;
+      if (previous && previous !== file && existsSync(previous)) throw new Error("Different transcript");
+      const entries = sm.getEntries();
+      if (existsSync(file)) {
+        const lines = readFileSync(file, "utf8").trimEnd().split("\n");
+        const disk = JSON.parse(lines[0]!);
+        if (disk.type !== "session" || disk.id !== nativeId || disk.timestamp !== header.timestamp ||
+            realpathSync(disk.cwd) !== realpathSync(ctx.cwd) || lines.length !== entries.length + 1 ||
+            entries.some((entry, i) => {
+              const saved = JSON.parse(lines[i + 1]!);
+              return saved.id !== entry.id || saved.parentId !== entry.parentId;
+            })) throw new Error("Stale transcript");
+      } else if (entries.some((entry) => entry.type === "message")) throw new Error("Missing transcript");
+      register({ id, nativeId, file, cwd: ctx.cwd, created: Date.parse(header.timestamp) });
+      activeId = id;
     } catch {
-      ctx.ui.notify("Mimi: Pi session already open or unavailable. Reopen after the other writer finishes.", "error");
+      server?.close();
+      server = undefined;
+      ctx.ui.notify("Mimi: Pi session is busy, changed or unavailable. Reopen it to load the latest history.", "error");
       ctx.shutdown();
     }
   });
 
-  for (const type of ["message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_end", "agent_settled", "session_tree"]) {
+  for (const type of ["message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_end",
+    "agent_settled", "session_tree", "session_info_changed", "model_select"]) {
     pi.on(type, (event, ctx) => {
-      if (!server) return;
+      if (!activeId) return;
       let clientId: string | undefined;
       if (type === "message_start" && event.message.role === "user") {
-        const id = ctx.sessionManager.getSessionId();
+        const id = activeId;
         let receipt: Receipt | undefined;
         if (!running) {
           running = event.message.timestamp;
           user = event.message;
-          // Pi 在 agent_settled 后延迟执行的输入可能沿用上一轮的上下文。
-          // 其他扩展也能提交同文消息，无法确认归属时不能按文本推断成功。
-          const origin = prompts.getStore();
-          if (origin && !origin.turn) receipt = origin;
+          receipt = runReceipt;
+          runReceipt = undefined;
         } else {
           const signature = inputSignature(true, textOf(event.message), String(running));
           receipt = receipts(id).find((entry) => entry.timestamp === undefined && entry.turn === String(running) && entry.signature === signature);
@@ -135,7 +225,9 @@ export default function mimi(pi: Api) {
       if (!clients.size) return;
       const frame = type === "message_update"
         ? { type, assistantMessageEvent: { type: event.assistantMessageEvent.type, delta: event.assistantMessageEvent.delta } }
-        : { ...event, type, clientId, leafId: ctx.sessionManager.getLeafId() };
+        : type === "model_select" || type === "session_info_changed" || type === "session_tree" || type === "agent_settled"
+        ? { type, ...selection(ctx.sessionManager), model: modelInfo(ctx.model, "live"), aborted: event.aborted }
+        : { ...event, type, clientId };
       const line = `${JSON.stringify(frame)}\n`;
       for (const socket of clients) socket.write(line);
     });
@@ -145,9 +237,12 @@ export default function mimi(pi: Api) {
     clients.clear();
     server?.close();
     server = undefined;
+    activeId = undefined;
     running = undefined;
     user = undefined;
     partial = undefined;
+    inputs = new WeakMap();
+    runReceipt = undefined;
     starting = undefined;
   });
 }

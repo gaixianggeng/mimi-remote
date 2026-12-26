@@ -65,6 +65,7 @@ enum AgentEvent {
     case goalUpdated(ThreadGoal, AgentEventMetadata)
     case goalCleared(AgentEventMetadata)
     case promptSuggestion(AgentPromptSuggestion, AgentEventMetadata)
+    case piBranchChanged(SessionID)
     case turnStarted(AgentEventMetadata)
     case assistantDelta(AgentDelta, AgentEventMetadata)
     case messageCompleted(AgentMessage, AgentEventMetadata)

@@ -1414,10 +1414,12 @@ extension ConversationDataFlowTests {
             id: "pi-thread", projectID: project.id, title: "Pi", status: "history",
             source: "pi", runtimeProvider: "pi", resumeID: "pi-thread"
         )
+        var page = HistoryMessagesPage(messages: [])
+        page.piBranchID = "leaf:abc"
         let client = MockSessionStoreClient(
             projects: [project], sessions: [session],
-            createSessionResults: Array(repeating: .failure(URLError(.timedOut)), count: 3),
-            messagesResult: []
+            createSessionResults: Array(repeating: .failure(URLError(.timedOut)), count: 4),
+            historyPages: [session.id: page]
         )
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
@@ -1434,9 +1436,18 @@ extension ConversationDataFlowTests {
         let id = try XCTUnwrap(failed.clientMessageID)
         _ = await store.retryFailedUserMessage(failed)
         XCTAssertEqual(client.createPayloads.map(\.clientMessageID), [id, id])
+        XCTAssertEqual(client.createPayloads.map(\.turnOptions.piBranchID), ["leaf:abc", "leaf:abc"])
+        let retry = try XCTUnwrap(store.conversationStore.messages(for: session.id).first { $0.sendStatus == .failed })
+        store.permissionTurnRetryRequirementsByClientMessageID[id] = PendingPermissionTurnBoundary(
+            sessionID: session.id, clientMessageID: id,
+            permissionSelection: ComposerPermissionSelectionSnapshot(options: options, requiresNewTurn: true)
+        )
+        _ = await store.retryFailedUserMessage(retry)
+        XCTAssertEqual(client.createPayloads.map(\.clientMessageID), [id, id, id])
+        XCTAssertEqual(client.createPayloads.last?.turnOptions.piBranchID, "leaf:abc")
         XCTAssertEqual(store.conversationStore.messages(for: session.id).filter { $0.role == .user }.count, 1)
         _ = await store.sendTurn(payload)
-        XCTAssertEqual(client.createPayloads.count, 3)
+        XCTAssertEqual(client.createPayloads.count, 4)
         XCTAssertNotEqual(client.createPayloads.last?.clientMessageID, id)
     }
 
@@ -1614,6 +1625,159 @@ extension ConversationDataFlowTests {
         let duplicate = await store.retryFailedUserMessage(failed)
         XCTAssertFalse(duplicate)
         XCTAssertEqual(store.queuedTurns(sessionID: session.id).map(\.clientMessageID), ["retry"])
+    }
+
+    func testPiFirstTurnRetryResumesCreatedThreadWithOriginalMessageID() async throws {
+        enum Scenario { case lostACK, rejected, matchingStart, unrelatedStart }
+        for scenario in [Scenario.lostACK, .rejected, .matchingStart, .unrelatedStart] {
+            let project = AgentProject(id: "pi-first-turn", name: "Pi", path: "/workspace/pi-first-turn")
+            let pool = FakeCodexAppServerTransportPool()
+            let config = makeDirectAppServerConfig(project: project, channels: [
+                CodexAppServerChannelMetadata(
+                    id: "pi", runtimeID: "pi", title: "Pi", provider: "pi", type: "pi_bridge",
+                    protocolName: nil, gatewayWSURL: "ws://localhost/api/app-server/ws?runtime=pi",
+                    gatewayAvailable: true, managed: false, experimental: nil, lifecycle: nil, bridge: nil,
+                    methods: ["initialize", "initialized", "thread/start", "thread/resume", "turn/start", "thread/turns/list"],
+                    capabilities: nil
+                )
+            ])
+            let runtime = CodexAppServerSessionRuntime(
+                endpoint: "http://localhost:8787", token: "test-token", runtimeProvider: "pi",
+                transportFactory: { pool.make() }, gatewayDefaults: makeIsolatedDraftDefaults(),
+                configProvider: { config }
+            )
+            let client = CodexAppServerSessionAPIClient(runtime: runtime)
+            let store = SessionStore(
+                appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+            )
+            store.appServerModelOptions = [.init(id: "draft-model", runtimeProvider: "pi", isDefault: true)]
+            await store.startNewSession(in: project, runtimeProvider: "pi")
+            let draftID = try XCTUnwrap(store.selectedSessionID)
+            var options = CodexAppServerTurnOptions.default
+            options.runtimeProvider = "pi"
+            options.model = "draft-model"
+            ComposerPermissionMode.fullAccess.apply(to: &options)
+            let payload = CodexAppServerTurnPayload(prompt: "执行一次", options: options)
+            let sending = Task { await store.sendTurn(payload) }
+            let first = try await waitForFakeAppServerTransport(in: pool, index: 0)
+            let initialize = try await waitForFakeAppServerRequest(first, method: "initialize")
+            transportResponse(first, id: initialize.id, result: #"{"userAgent":"fake-pi","platformFamily":"macos"}"#)
+            let start = try await waitForFakeAppServerRequest(first, method: "thread/start")
+            XCTAssertEqual(start.params?["cwd"]?.stringValue, project.path)
+            let threadID = "pi-created"
+            let thread = appServerThreadJSON(id: threadID, cwd: project.path, source: "cli", updatedAt: 1_780_500_000)
+            transportResponse(first, id: start.id, result: #"{"thread":\#(thread)}"#)
+            let turn = try await waitForFakeAppServerRequest(first, method: "turn/start")
+            let id = try XCTUnwrap(turn.params?["clientUserMessageId"]?.stringValue)
+            XCTAssertEqual(turn.params?["threadId"]?.stringValue, threadID)
+            XCTAssertEqual(turn.params?["piBranchId"]?.stringValue, "root")
+            XCTAssertNil(turn.params?["model"], "模型由 Pi 决定，手机不得覆盖会话选择")
+            await runtime.handle(try decodeAppServerNotification(#"""
+            {"method":"_mimi/pi/modelChanged","params":{"threadId":"\#(threadID)",
+            "piModel":{"id":"session-model","source":"live","name":"Session Model","provider":"test"}}}
+            """#))
+            let lostACK = scenario != .rejected
+            if scenario == .matchingStart || scenario == .unrelatedStart {
+                let sender = scenario == .matchingStart ? id : "another-client"
+                await runtime.handle(try decodeAppServerNotification(#"""
+                {"method":"turn/started","params":{"threadId":"\#(threadID)","clientUserMessageId":"\#(sender)",
+                "turn":{"id":"live","status":"inProgress","items":[]}}}
+                """#))
+            }
+            if lostACK {
+                first.failReceive(URLError(.networkConnectionLost))
+            } else {
+                transportErrorResponse(first, id: turn.id, code: -32602, message: "Pi configuration rejected")
+            }
+            let accepted = await sending.value
+            XCTAssertEqual(store.selectedSession?.resumeID, threadID)
+            XCTAssertEqual(store.selectedSession?.piModel?.id, "session-model")
+            XCTAssertNil(store.sessionsByID[draftID])
+            if scenario == .matchingStart {
+                XCTAssertTrue(accepted, "匹配的 started 已证明首条消息送达，不能恢复到输入栏")
+                XCTAssertNil(store.errorMessage)
+                XCTAssertEqual(store.selectedSession?.activeTurnID, "live")
+                XCTAssertEqual(store.conversationStore.messages(for: threadID).map(\.sendStatus), [.sent])
+                continue
+            }
+            XCTAssertFalse(accepted)
+            XCTAssertNotNil(store.errorMessage)
+            let failed = try XCTUnwrap(store.conversationStore.messages(for: threadID).first { $0.sendStatus == .failed })
+            XCTAssertEqual(failed.clientMessageID, id)
+            XCTAssertEqual(failed.turnPayload?.input, payload.input)
+            if scenario == .unrelatedStart { continue }
+            XCTAssertFalse(store.selectedSession?.isRunning == true)
+
+            let offset = lostACK ? 0 : await first.sentMessages().count
+            let retry = Task { await store.retryFailedUserMessage(failed) }
+            let transport = try await waitForFakeAppServerTransport(in: pool, index: lostACK ? 1 : 0)
+            if lostACK {
+                let reconnect = try await waitForFakeAppServerRequest(transport, method: "initialize")
+                transportResponse(transport, id: reconnect.id, result: #"{"userAgent":"fake-pi","platformFamily":"macos"}"#)
+            }
+            let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: offset)
+            XCTAssertEqual(resume.params?["threadId"]?.stringValue, threadID)
+            XCTAssertEqual(resume.params?["cwd"]?.stringValue, project.path)
+            transportResponse(transport, id: resume.id, result: #"{"thread":\#(thread)}"#)
+            let retried = try await waitForFakeAppServerRequest(transport, method: "turn/start", after: offset)
+            XCTAssertEqual(retried.params?["threadId"]?.stringValue, threadID)
+            XCTAssertEqual(retried.params?["clientUserMessageId"]?.stringValue, id)
+            XCTAssertEqual(retried.params?["input"], turn.params?["input"])
+            let status = lostACK ? "completed" : "inProgress"
+            transportResponse(transport, id: retried.id, result: #"{"turn":{"id":"original-turn","status":"\#(status)"}}"#)
+            let history = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: offset)
+            transportResponse(transport, id: history.id, result: #"""
+            {"data":[{"id":"original-turn","status":"\#(status)","itemsView":"full","items":[
+                {"type":"userMessage","id":"user-1","clientId":"\#(id)","content":[{"type":"text","text":"执行一次"}]}
+            ]}],"nextCursor":null}
+            """#)
+            let succeeded = await retry.value
+            XCTAssertTrue(succeeded)
+            XCTAssertEqual(store.selectedSession?.isRunning, !lostACK)
+            let users = store.conversationStore.messages(for: threadID).filter { $0.role == .user }
+            XCTAssertEqual(users.map(\.clientMessageID), [id])
+            XCTAssertEqual(users.first?.sendStatus, .confirmed)
+            let writes = await transport.sentMessages().dropFirst(offset)
+                .compactMap { try? decodeAppServerRequest($0).method }
+                .filter { ["thread/start", "thread/resume", "turn/start"].contains($0) }
+            XCTAssertEqual(writes, ["thread/resume", "turn/start"])
+        }
+    }
+
+    func testPiDraftRetryAfterThreadStartFailureCanStillCreateAndRejectsStaleRetry() async throws {
+        let project = makeProject(id: "pi-draft")
+        let created = makeSession(
+            id: "new-pi", projectID: project.id, title: "Pi", status: "running",
+            source: "pi", runtimeProvider: "pi", resumeID: "new-pi"
+        )
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [], createSessionResults: [
+                .failure(URLError(.cannotConnectToHost)), .success(try makeCreateSessionResponse(session: created))
+            ]
+        )
+        let store = SessionStore(
+            appStore: makeConfiguredDraftAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.startNewSession(in: project, runtimeProvider: "pi")
+        let draftID = try XCTUnwrap(store.selectedSessionID)
+        var options = CodexAppServerTurnOptions.default
+        options.runtimeProvider = "pi"
+        ComposerPermissionMode.fullAccess.apply(to: &options)
+        _ = await store.sendTurn(.init(prompt: "首条消息", options: options))
+        XCTAssertTrue(store.selectedSession?.isLocalDraft == true)
+        let failed = try XCTUnwrap(store.conversationStore.messages(for: draftID).first { $0.sendStatus == .failed })
+        let id = try XCTUnwrap(failed.clientMessageID)
+        let retried = await store.retryFailedUserMessage(failed)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(client.createPayloads.map(\.resumeID), ["", ""])
+        XCTAssertEqual(client.createPayloads.map(\.clientMessageID), [id, id])
+        XCTAssertEqual(store.selectedSessionID, created.id)
+        await store.startNewSession(in: makeProject(id: "other-project"), runtimeProvider: "pi")
+        let stale = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(stale)
+        XCTAssertEqual(client.createPayloads.count, 2)
     }
 
     func testFailedFirstSendKeepsDraftReconnectGuidanceUntilRetry() async throws {

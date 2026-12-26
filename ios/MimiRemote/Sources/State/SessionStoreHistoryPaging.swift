@@ -3,6 +3,7 @@ import Foundation
 struct HistoryWindowMarkers {
     let messages: Set<MessageID>
     let turns: Set<TurnID>
+    var piBranchID: String?
 
     var isEmpty: Bool { messages.isEmpty && turns.isEmpty }
 
@@ -26,7 +27,7 @@ struct HistoryGap {
 extension HistoryMessagesPage {
     /// 实时事件可能已经写入正文，不能用整个时间线判断新旧首屏是否相交。
     var historyMarkers: HistoryWindowMarkers {
-        HistoryWindowMarkers(messages: Set(messages.map(\.id)), turns: coveredTurns)
+        HistoryWindowMarkers(messages: Set(messages.map(\.id)), turns: coveredTurns, piBranchID: piBranchID)
     }
 
     var coveredTurns: Set<TurnID> {
@@ -128,9 +129,15 @@ extension SessionStore {
             try Task.checkCancellation()
             guard isCurrent() else { throw CancellationError() }
             do {
-                return try await client.messagesPage(
+                let page = try await client.messagesPage(
                     sessionID: sessionID, before: before, limit: requested, loadMode: mode
                 )
+                if before != nil, let branch = page.piBranchID, isCurrent(),
+                   branch != historyFirstPageMarkers[sessionID]?.piBranchID {
+                    piBranchChanged(sessionID: sessionID)
+                    throw CancellationError()
+                }
+                return page
             } catch {
                 guard isCurrent(), !Task.isCancelled else { throw CancellationError() }
                 let failure = historyPolicyFailure(from: error)

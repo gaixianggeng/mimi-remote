@@ -278,7 +278,7 @@ enum CodexAppServerBufferedEventReplay {
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session, .unknown, .promptSuggestion:
+        case .session, .unknown, .promptSuggestion, .piBranchChanged:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -379,7 +379,7 @@ extension AgentEvent {
     func withReplayBoundarySequence(_ sequence: UInt64?, epoch: UInt64?) -> AgentEvent {
         guard let sequence else { return self }
         switch self {
-        case .session, .promptSuggestion, .unknown:
+        case .session, .promptSuggestion, .piBranchChanged, .unknown:
             return self
         case .sessionRow(let row, let metadata):
             return .sessionRow(row, metadata.withReplayBoundarySequence(sequence, epoch: epoch))

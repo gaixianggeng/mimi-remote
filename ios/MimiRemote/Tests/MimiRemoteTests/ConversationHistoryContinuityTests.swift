@@ -4,6 +4,63 @@ import XCTest
 
 @MainActor
 final class ConversationHistoryContinuityTests: XCTestCase {
+    func testPiTreeSwitchDiscardsLatePagesAndPreservesRetryableInput() async throws {
+        let appStore = makeIsolatedAppStore()
+        let history = HistoryFixture(appStore: appStore, provider: "pi")
+        try await history.read(3...5, next: "older", piBranch: "root")
+        let oldPage = Task { await history.store.loadEarlierHistoryForSelectedSession() }
+        try await history.waitUntil("旧分支开始翻页") { history.client.requestedMessageCursors.count == 2 }
+        history.store.conversationStore.appendLocalUser(
+            "待重试", sessionID: history.session.id, clientMessageID: "retry", sendStatus: .failed
+        )
+        let id = history.session.id
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://localhost:8787", token: "test", runtimeProvider: "pi")
+        let events = await runtime.attachEvents(sessionID: id)
+        await runtime.handle(CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string(id), "turnId": .string("t6"),
+            "item": .object(["type": .string("agentMessage"), "id": .string("a6"), "text": .string("旧分支末条回复")])
+        ])))
+        await runtime.handle(CodexAppServerNotification(method: "_mimi/pi/branchChanged", params: .object(["threadId": .string(id)])))
+        await runtime.finishAttachedEventStreams(sessionID: id)
+        var batch: [AgentEvent] = []
+        for await event in events { batch.append(event) }
+        XCTAssertTrue(batch.contains { if case .messageCompleted = $0 { return true }; return false })
+        await history.store.applyRuntimeEventBatch(batch, lease: HostSessionLease(hostScope: appStore.activeHostScope, sessionID: id))
+        try await history.waitUntil("切树后重新请求首屏") { history.client.requestedMessageCursors.count == 3 }
+        XCTAssertEqual(history.client.requestedMessageCursors, [nil, "older", nil])
+        history.client.resolveHistoryRequest(at: 2, with: HistoryMessagesPage(messages: history.rows(3)))
+        try await history.waitUntil("新分支加载完成") { history.messages.contains { $0.content == "a3" } }
+        history.client.resolveHistoryRequest(at: 1, with: HistoryMessagesPage(messages: history.rows(2)))
+        await oldPage.value
+        XCTAssertEqual(history.messages.map(\.content), ["q3", "a3", "待重试"])
+        XCTAssertEqual(history.messages.last?.clientMessageID, "retry")
+        XCTAssertFalse(history.canLoadEarlier)
+
+        appStore.piBranchObserver?(history.session.id)
+        try await history.waitUntil("切回空分支") { history.client.requestedMessageCursors.count == 4 }
+        history.client.resolveHistoryRequest(at: 3, with: HistoryMessagesPage(messages: []))
+        try await history.waitUntil("空分支加载完成") { !history.store.isShowingHistoryLoading(sessionID: history.session.id) }
+        XCTAssertEqual(history.messages.map(\.content), ["待重试"])
+    }
+
+    func testPiMissedTreeSwitchReplacesSharedAncestorHistoryOnRecovery() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore(), provider: "pi")
+        try await history.read(1...4, piBranch: "root")
+        try await history.read(2...3, recovering: true, piBranch: "leaf:3")
+        history.assertTimeline(2...3)
+    }
+
+    func testPiRecoveryBeforeFirstHistoryReadReplacesConfirmedRowsOnly() async throws {
+        let history = HistoryFixture(appStore: makeIsolatedAppStore(), provider: "pi")
+        let conversation = history.store.conversationStore
+        let id = history.session.id
+        conversation.appendLocalUser("旧分支", sessionID: id, clientMessageID: "old", sendStatus: .confirmed)
+        conversation.appendLocalUser("待确认", sessionID: id, clientMessageID: "pending", sendStatus: .uncertain)
+        try await history.read(2...2, recovering: true, piBranch: "fork:2")
+        XCTAssertEqual(history.messages.map(\.content), ["q2", "a2", "待确认"])
+        XCTAssertEqual(history.messages.last?.clientMessageID, "pending")
+    }
+
     func testHistoryChunkRoundTripAndRejectionOfPartialPages() async throws {
         let size = 512 * 1024
         let prefix = #"{"data":" "#
@@ -447,11 +504,11 @@ private final class HistoryFixture {
     let client: OrderedHistoryPageClient
     let store: SessionStore
 
-    init(appStore: AppStore) {
+    init(appStore: AppStore, provider: String = "codex") {
         let project = makeProject(id: "history-pages")
         let session = makeSession(
             id: "long-history", projectID: project.id, title: "历史连续性",
-            status: "history", source: "codex"
+            status: "history", source: provider
         )
         let client = OrderedHistoryPageClient(projects: [project], page: SessionsPage(sessions: [session]))
         self.session = session
@@ -492,7 +549,8 @@ private final class HistoryFixture {
         detail: Int? = nil,
         recovering: Bool = false,
         disconnectOnce: Bool = false,
-        economy: Bool = false
+        economy: Bool = false,
+        piBranch: String? = nil
     ) async throws {
         let continuation = detail.map { number in
             HistoryTurnItemsContinuation(
@@ -501,12 +559,13 @@ private final class HistoryFixture {
                 threadIsActive: false, isLatestTurn: false, hasVisibleUserMessageBefore: false
             )
         }
-        let page = HistoryMessagesPage(
+        var page = HistoryMessagesPage(
             messages: turns.flatMap { rows($0) }, previousCursor: next, hasMoreBefore: next != nil,
             loadMode: economy ? .economy : .full,
             itemContinuations: continuation.map { [$0] } ?? [],
             turnStates: turns.map { HistoryTurnState(id: "t\($0)", lifecycle: .completed) }
         )
+        page.piBranchID = piBranch
         var index = client.requestedMessageCursors.count
         var finished = false
         let request = Task { @MainActor [store, session] in

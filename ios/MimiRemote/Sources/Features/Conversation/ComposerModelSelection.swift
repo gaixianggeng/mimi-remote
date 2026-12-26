@@ -143,10 +143,23 @@ extension ComposerView {
 
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
+        let isPi = RuntimeFeatureSupport.isPi(composerRuntimeProvider)
+        let piModel = isPi ? piComposerModel : nil
+        let piTitle = piModel?.name ?? piModel?.id ?? L10n.text("ui.pi_model_unknown")
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            if showsTitle || usesIntegratedPhoneComposer {
+            if isPi && (showsTitle || usesIntegratedPhoneComposer) {
+                Text(piTitle)
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .truncationMode(.middle)
+                    .composerCapsule()
+                    .frame(minWidth: 44, maxWidth: usesCompactTitle ? nil : modelCapsuleWidth, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            } else if showsTitle || usesIntegratedPhoneComposer {
                 ComposerModelCapsule(
                     title: selectedModelOption?.title ?? selectedModelSummaryTitle,
                     effort: modelCapsuleEffort,
@@ -164,16 +177,50 @@ extension ComposerView {
             }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
-        .accessibilityValue(modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
-        .accessibilityHint(L10n.text("ui.select_the_model_to_use_in_the_next"))
+        .accessibilityLabel(L10n.text(isPi ? "ui.model" : "ui.switch_model_and_inference_strength"))
+        .accessibilityValue(isPi ? piTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
+        .accessibilityHint(L10n.text(isPi ? "ui.pi_model_managed" : "ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
         #if DEBUG
         .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
         #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            modelGridPickerPopoverContent
+            if isPi {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal")
+                        Text("Pi")
+                        switch piModel?.source {
+                        case .live: Text(L10n.text("ui.pi_model_live"))
+                        case .history: Text(L10n.text("ui.pi_model_history"))
+                        case .default: Text(L10n.text("ui.default_model"))
+                        case nil: EmptyView()
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    Text(piTitle).font(.headline)
+                    if let piModel, piModel.provider != nil || piModel.id != piTitle {
+                        Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
+                            .font(.callout).textSelection(.enabled)
+                    }
+                    Text(L10n.text("ui.pi_model_managed"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(18)
+                .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
+                .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
+                .accessibilityIdentifier("composer.piModel")
+            } else {
+                modelGridPickerPopoverContent
+            }
         }
+    }
+
+    private var piComposerModel: PiSessionModel? {
+        if let session = sessionStore.selectedSession, !session.isLocalDraft { return session.piModel }
+        return PiSessionModel(draftDefault: CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu))
     }
 
     private var modelCapsuleWidth: CGFloat {

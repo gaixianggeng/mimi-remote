@@ -7,6 +7,7 @@ struct TurnSubmissionContext {
     let selectionLease: SessionSelectionLease
     let projectID: String?
     let session: AgentSession?
+    var piBranchID: String?
 }
 
 enum PendingGuidanceDispatchState: Equatable {
@@ -109,7 +110,8 @@ extension SessionStore {
             hostScope: appStore.activeHostScope,
             selectionLease: currentSelectionLease(),
             projectID: selectedSession?.projectID ?? selectedProjectID,
-            session: selectedSession
+            session: selectedSession,
+            piBranchID: selectedSessionID.flatMap { historyFirstPageMarkers[$0]?.piBranchID }
         )
     }
 

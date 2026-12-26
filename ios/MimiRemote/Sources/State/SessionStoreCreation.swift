@@ -196,7 +196,7 @@ extension SessionStore {
                 Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == Self.nativeHarnessRuntimeProvider
                     ? session.id : nil
             }
-            let response = try await client.createSession(CreateSessionRequest(
+            let request = CreateSessionRequest(
                 projectID: projectID,
                 projectPath: workspace.path,
                 projectName: workspace.name,
@@ -208,7 +208,16 @@ extension SessionStore {
                 resumeID: resume?.resumeID ?? nativeResumeID ?? "",
                 clientMessageID: clientMessageID,
                 mimiTaskProposal: mimiTaskProposal
-            ))
+            )
+            let response: CreateSessionResponse
+            var initialTurnError: Error?
+            do {
+                response = try await client.createSession(request)
+            } catch let failure as PiInitialTurnFailure {
+                // thread/start 已成功，先按正常流程迁移选择与回显；不能把它退回可再次新建的草稿。
+                response = failure.response
+                initialTurnError = failure.underlying
+            }
             guard appStore.activeHostScope == hostScope else { return false }
             var responseSession = self.session(response.session, in: workspace)
             if responseSession.id == nativeResumeID, responseSession.harnessModelSelection == nil {
@@ -320,6 +329,21 @@ extension SessionStore {
                     reason: .userOpen,
                     ifCurrent: createIntent
                 )
+            }
+
+            if let initialTurnError {
+                // 只有线程身份得到确认，原消息仍须可重试。已到达的真实 turn 事件继续由订阅对账。
+                if let clientMessageID {
+                    conversationStore.updateSendStatus(clientMessageID: clientMessageID, sessionID: responseSession.id, status: .failed)
+                    clearSessionListProjection(sessionID: responseSession.id, clientMessageID: clientMessageID)
+                    clearSessionRecentActivityProjection(sessionID: responseSession.id, clientMessageID: clientMessageID)
+                }
+                clearForegroundActivity(sessionID: responseSession.id)
+                if let responseSelectionLease, isSelectionLeaseCurrent(responseSelectionLease) {
+                    if responseSession.isRunning { connectWebSocket(responseSession) }
+                    setErrorMessage(for: initialTurnError)
+                }
+                return false
             }
 
             // 非队列发送在 create/resume 响应中已经拿到 turn ACK，历史补拉不应延迟确认。

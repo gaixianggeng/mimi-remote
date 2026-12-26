@@ -80,6 +80,31 @@ struct AgentWorkspace: Identifiable, Codable, Hashable {
     }
 }
 
+struct PiSessionModel: Hashable {
+    enum Source: String { case live, history, `default` }
+    let source: Source
+    let id: String
+    let name: String?
+    let provider: String?
+
+    init?(_ value: CodexAppServerJSONValue?) {
+        guard let source = value?["source"]?.stringValue.flatMap(Source.init(rawValue:)),
+              let id = value?["id"]?.stringValue?.trimmedNonEmpty else { return nil }
+        self.source = source
+        self.id = id
+        name = value?["name"]?.stringValue?.trimmedNonEmpty
+        provider = value?["provider"]?.stringValue?.trimmedNonEmpty
+    }
+
+    init?(draftDefault option: CodexAppServerModelOption?) {
+        guard let option, option.isDefault, option.runtimeProvider == "pi", option.model != "pi-default" else { return nil }
+        source = .default
+        id = option.model
+        name = option.title
+        provider = option.provider
+    }
+}
+
 struct AgentSession: Identifiable, Codable, Hashable {
     let id: SessionID
     let projectID: String
@@ -92,6 +117,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     let resumeID: String?
     // Harness 目录的下一轮模型投影，只在内存中用于展示。
     var harnessModelSelection: HarnessModelSelection?
+    // Pi 在电脑上选模型，不把展示值写进草稿或下一次提交。
+    var piModel: PiSessionModel?
     var createdAt: Date?
     var updatedAt: Date?
     var recencyAt: Date?

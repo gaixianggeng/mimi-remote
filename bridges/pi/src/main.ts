@@ -12,8 +12,8 @@ import { Router, type Handler } from "@mimi/appserver-kit/server/router.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { decodeCursor, encodeCursor, readDirection, readLimit } from "@mimi/appserver-kit/util/cursor.ts";
-import { base, directory, prepareDirectory, register } from "./registration.ts";
-import { history, lookup, type Wire } from "./history.ts";
+import { base, directory, prepareDirectory, register, threadId } from "./registration.ts";
+import { defaultModel, history, lookup, type Wire } from "./history.ts";
 import { LiveSession } from "./live.ts";
 
 const args = process.argv.slice(2);
@@ -75,7 +75,9 @@ const watcher = watch(directory, (_, file) => {
 async function readThread(id: string, includeTurns = false, cwd?: string, subscriber?: Session) {
   const { record, live } = sessionFor(id, cwd, subscriber);
   await live.connect();
-  const snapshot = await history(record, live.leaf);
+  const selectedBranch = live.selectedBranch;
+  const snapshot = await history(record, selectedBranch ? live.leaf : undefined);
+  const piModel = (live.driver ? live.model : snapshot.model) ?? null;
   const { turns, name, updated } = snapshot;
   let preview = snapshot.preview;
   if (live.turn) {
@@ -88,13 +90,14 @@ async function readThread(id: string, includeTurns = false, cwd?: string, subscr
   return {
     id, sessionId: id, cwd: record.cwd, name, preview, path: null,
     forkedFromId: null, parentThreadId: null, ephemeral: false, section: null, sectionEnteredAt: null,
-    projectId: null, modelProvider: "pi", model: "pi-default", reasoningEffort: null, historyMode: "paginated",
+    projectId: null, modelProvider: "pi", model: piModel?.id ?? null, piModel, reasoningEffort: null, historyMode: "paginated",
     createdAt: Math.floor(record.created / 1000), updatedAt: Math.floor(Math.max(updated, Number(live.turn?.id ?? 0)) / 1000),
     recencyAt: null, status: live.turn ? { type: "active", activeFlags: [] } : { type: "idle" },
     cliVersion: "mimi-pi-adapter", originator: null, source: "cli", threadSource: null,
     agentNickname: null, agentRole: null, gitInfo: null, canAcceptDirectInput: true,
     turns: includeTurns ? turns : [],
-  } satisfies Thread & { canAcceptDirectInput: boolean };
+    piBranchId: selectedBranch ?? snapshot.branch.id,
+  } satisfies Thread & { canAcceptDirectInput: boolean; piBranchId: string; piModel: typeof piModel };
 }
 
 async function list(params: Wire, session: Session) {
@@ -146,24 +149,34 @@ async function resume(id: string, cwd: string | undefined, session: Session) {
     collaborationMode: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
 }
 
-const pages = createHistoryHandlers({ turns: async (id) => (await readThread(id, true)).turns },
-  (turn) => ({ ...turn, itemsView: "summary", items: turn.items.filter((item) => item.type === "userMessage" || item.type === "agentMessage") }));
+async function readPage(raw: unknown, kind: "turns" | "items") {
+  const thread = await readThread((raw as Wire).threadId, true);
+  const pages = createHistoryHandlers({ turns: async () => thread.turns },
+    (turn) => ({ ...turn, itemsView: "summary", items: turn.items.filter((item) => item.type === "userMessage" || item.type === "agentMessage") }));
+  const page = await pages[kind](raw);
+  return { ...page, piBranchId: thread.piBranchId };
+}
+
 const handlers = new Map<string, Handler>([
   ["initialize", () => ({ userAgent: "mimi-pi-adapter", platformFamily: "unix", platformOs: process.platform, codexHome: directory })],
-  ["model/list", () => ({ data: [{ id: "pi-default", model: "pi-default", displayName: "Pi", description: "Pi CLI",
-    isDefault: true, hidden: false, inputModalities: ["text"], supportedReasoningEfforts: [], defaultReasoningEffort: "none" }], nextCursor: null })],
+  ["model/list", () => {
+    const model = defaultModel();
+    return { data: model ? [{ id: model.id, model: model.id, provider: model.provider, displayName: model.id,
+      isDefault: true, hidden: false, inputModalities: ["text"], supportedReasoningEfforts: [] }] : [], nextCursor: null };
+  }],
   ["thread/list", (raw, { session }) => list(raw as Wire, session)],
   ["thread/read", async (raw) => {
     const p = raw as Wire;
     return { thread: await readThread(p.threadId, p.includeTurns === true, p.cwd) };
   }],
-  ["thread/turns/list", pages.turns],
-  ["thread/items/list", pages.items],
+  ["thread/turns/list", (raw) => readPage(raw, "turns")],
+  ["thread/items/list", (raw) => readPage(raw, "items")],
   ["thread/start", (raw, { session }) => {
     const { cwd } = raw as Wire;
     if (typeof cwd !== "string" || !isAbsolute(cwd) || !statSync(cwd).isDirectory()) throw RpcError.invalidParams("请选择工作区");
-    const id = randomUUID();
-    register({ id, cwd, created: Date.now() });
+    const nativeId = randomUUID();
+    const id = threadId(cwd, nativeId);
+    register({ id, nativeId, cwd, created: Date.now() });
     return resume(id, cwd, session);
   }],
   ["thread/resume", (raw, { session }) => resume((raw as Wire).threadId, (raw as Wire).cwd, session)],

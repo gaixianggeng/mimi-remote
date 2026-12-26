@@ -253,8 +253,8 @@ final class ConversationStore: ObservableObject {
         touchConversationSession(scopedSessionID)
     }
 
-    /// 本地空草稿被放弃时立即释放消息与索引，避免失败过的首发内容留在不可见缓存中。
-    func reset(sessionID: String) {
+    /// 切换 Pi 历史分支时只清理旧分支的投影，本地未确认的输入仍需保留。
+    func reset(sessionID: String, keepingPendingInput: Bool = false) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         let messages = messagesByScopedSessionID[scopedSessionID] ?? []
         clearConversationSessionState(scopedSessionID: scopedSessionID, messages: messages)
@@ -264,6 +264,14 @@ final class ConversationStore: ObservableObject {
         var next = messagesByScopedSessionID
         next.removeValue(forKey: scopedSessionID)
         messagesByScopedSessionID = next
+        if keepingPendingInput {
+            let pending = messages.filter {
+                $0.role == .user && [.local, .sending, .uncertain, .failed].contains($0.sendStatus)
+            }
+            if !pending.isEmpty {
+                setMessages(pending, sessionID: sessionID, changeReasons: .historyReplacement)
+            }
+        }
     }
 
     func setHistory(

@@ -345,6 +345,7 @@ extension SessionStore {
         submissionContext: TurnSubmissionContext? = nil
     ) async -> CodexAppServerTurnPayload {
         var resolved = payload
+        resolved.options.piBranchID = submissionContext?.piBranchID
         let session = submissionContext.map(\.session) ?? selectedSession
         let lockedRuntimeProvider = runtimeProviderForTurn(session: session)
         if let lockedRuntimeProvider {
@@ -360,7 +361,7 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
         }
-        if RuntimeFeatureSupport.inheritsHarnessModel(resolved.options, for: session) {
+        if RuntimeFeatureSupport.isPi(resolved.options.runtimeProvider) || RuntimeFeatureSupport.inheritsHarnessModel(resolved.options, for: session) {
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
@@ -1285,7 +1286,7 @@ extension SessionStore {
             )
         }
 
-        let payload = runningDelivery == .queued
+        let payload = runningDelivery == .queued || RuntimeFeatureSupport.isPi(targetSession?.runtimeProvider)
             ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
             : payload
         guard isSubmissionHostCurrent(submissionContext) else { return false }
@@ -1433,8 +1434,7 @@ extension SessionStore {
             resume: resume,
             clientMessageID: clientMessageID,
             permissionSelection: permissionSelection,
-            submissionContext: submissionContext,
-            ifCurrent: submissionContext.selectionLease
+            submissionContext: submissionContext
         )
     }
 
@@ -1704,7 +1704,8 @@ extension SessionStore {
             projectID: session.projectID,
             payload: payload,
             resume: session,
-            clientMessageID: clientMessageID
+            clientMessageID: clientMessageID,
+            submissionContext: context
         )
         guard !didSend else {
             return true

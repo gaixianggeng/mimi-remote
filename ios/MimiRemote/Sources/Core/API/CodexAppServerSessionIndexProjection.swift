@@ -1,5 +1,10 @@
 import Foundation
 
+enum PiHistoryChange: Sendable {
+    case list(cwd: String)
+    case branch(sessionID: SessionID)
+}
+
 // 列表级实时状态（#683）：没有页面订阅（没有邮箱）的会话，事件只进缓冲区，等被选中时回放。
 // 列表不能等到那时——终端里的 Claude 开始 / 结束处理、本 App 在别的页面发起的会话跑完，都要
 // 立刻反映到行上。这里把会改变列表状态的事件折算成会话快照交给 sessionIndexObserver。
@@ -10,6 +15,8 @@ extension CodexAppServerSessionRuntime {
             return session.id
         case .sessionRow(let row, _):
             return row.id
+        case .piBranchChanged(let id):
+            return id
         case .sessionStatus(_, let metadata),
              .sessionContext(_, let metadata),
              .permissionProfileUpdated(_, let metadata),
@@ -56,8 +63,8 @@ extension CodexAppServerSessionRuntime {
         sessionIndexObserver = observer
     }
 
-    func setPiThreadListObserver(_ observer: @escaping @Sendable (String) -> Void) {
-        piThreadListObserver = observer
+    func setPiHistoryObserver(_ observer: @escaping @Sendable (PiHistoryChange) -> Void) {
+        piHistoryObserver = observer
     }
 
     func setMemberIndexObserver(_ observer: (@Sendable (MemberIndexUpdate) -> Void)?) {

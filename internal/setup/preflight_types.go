@@ -69,6 +69,9 @@ type PreflightCheck struct {
 	Code     string         `json:"code,omitempty"`
 	Fix      *OnboardingFix `json:"fix,omitempty"`
 	Enabled  *bool          `json:"enabled,omitempty"`
+	// Pi is configured outside onboarding. Carry its pairing evidence on
+	// assistant_any without changing the fixed v1 checklist or its actions.
+	PiReady bool `json:"pi_ready,omitempty"`
 	// A member with unknown availability must emit JSON null. Aggregate and
 	// structural rows omit this field entirely.
 	Available       **bool                `json:"available,omitempty"`

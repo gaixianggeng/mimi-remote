@@ -1042,6 +1042,10 @@ extension SessionStore {
         isCurrentTransport: @MainActor () -> Bool = { true }
     ) async {
         guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
+        if case .piBranchChanged(let id) = event {
+            if id == lease.sessionID { piBranchChanged(sessionID: id) }
+            return
+        }
         if case .promptSuggestion = event {
             observeNativePromptSuggestion(event, lease: lease)
             return
@@ -1565,7 +1569,7 @@ extension SessionStore {
 
     func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session:
+        case .session, .piBranchChanged:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -1735,7 +1739,7 @@ extension SessionStore {
                 turnOutputTokensBySessionID[sessionID] = next
             }
         case .permissionProfileUpdated, .collaborationModeUpdated,
-             .goalUpdated, .goalCleared, .promptSuggestion, .unknown:
+             .goalUpdated, .goalCleared, .promptSuggestion, .piBranchChanged, .unknown:
             return
         }
     }

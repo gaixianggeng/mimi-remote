@@ -1,12 +1,32 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
-import { base, type Registration } from "./registration.ts";
+import { base, threadId, type Registration } from "./registration.ts";
 
 export type Wire = Record<string, any>;
+
+// Never forward the Pi model object: it also carries transport settings.
+export function modelInfo(model: Wire | undefined, source: "live" | "history" | "default") {
+  if (typeof model?.id !== "string" || !model.id.trim()) return undefined;
+  return { id: model.id.trim(), source,
+    name: typeof model.name === "string" ? model.name.trim() : undefined,
+    provider: typeof model.provider === "string" ? model.provider.trim() : undefined };
+}
+
+export function defaultModel() {
+  // A draft has no session. Report only the configured default, without
+  // launching extensions, opening a transcript or guessing a provider.
+  const dir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  try {
+    const settings = JSON.parse(readFileSync(join(dir.replace(/^~(?=\/|$)/, homedir()), "settings.json"), "utf8"));
+    return modelInfo({ id: settings.defaultModel, provider: settings.defaultProvider }, "default");
+  } catch { return undefined; }
+}
 
 export interface Receipt {
   id: string;
@@ -36,7 +56,7 @@ export function updateReceipt(id: string, receipt: Receipt, action: "save" | "re
 export function lookup(id: string, cwd?: string): Registration {
   try {
     const record: Registration = JSON.parse(readFileSync(`${base(id)}.json`, "utf8"));
-    if (record.id === id && realpathSync(record.cwd) === record.cwd &&
+    if (record.id === id && threadId(record.cwd, record.nativeId) === id && realpathSync(record.cwd) === record.cwd &&
         (cwd === undefined || realpathSync(cwd) === record.cwd)) return record;
   } catch { /* do not disclose local paths */ }
   throw RpcError.invalidParams("Pi 会话不存在或不属于此工作区");
@@ -79,12 +99,36 @@ export function finish(turn: Turn, status: Turn["status"], end: number) {
   }
 }
 
+// A selection is identified by both its parent and the log tail at selection
+// time. Only the fork appended directly from that pair can inherit its queue.
+export function selectedBranch(leaf: string | null, tail: string | null) {
+  return leaf === tail ? undefined : `leaf:${leaf}:${tail}`;
+}
+
+export function branchIdentity(entries: Iterable<Wire>, leaf?: string | null) {
+  let tail: string | null = null;
+  let id = "root";
+  let from: string | undefined;
+  for (const entry of entries) {
+    if (entry.parentId !== tail) {
+      id = `fork:${entry.id}`;
+      from = selectedBranch(entry.parentId, tail);
+    }
+    tail = entry.id;
+  }
+  const selected = leaf === undefined ? undefined : selectedBranch(leaf, tail);
+  return selected ? { id: selected, from: undefined } : { id, from };
+}
+
 // A Pi JSONL file is an append-only tree. Only the live leaf (or Pi's
 // last persisted entry on cold open) and its ancestors belong to this chat.
 export async function history(record: Registration, leaf?: string | null) {
   const turns: Turn[] = [];
   let preview = "", name: string | null = null, updated = record.created;
-  if (!record.file || !existsSync(record.file)) return { turns, preview, name, updated };
+  let model: ReturnType<typeof modelInfo>;
+  if (!record.file || !existsSync(record.file)) {
+    return { turns, preview, name, updated, branch: branchIdentity([]), model: record.file ? undefined : defaultModel() };
+  }
   if (!lstatSync(record.file).isFile()) throw RpcError.invalidParams("Pi 会话文件不可用");
   let header = false;
   const entries = new Map<string, Wire>();
@@ -95,7 +139,7 @@ export async function history(record: Registration, leaf?: string | null) {
     let entry: Wire;
     try { entry = JSON.parse(line.text); } catch { throw invalid; }
     if (!header) {
-      if (entry.type !== "session" || entry.id !== record.id || realpathSync(entry.cwd) !== record.cwd) throw invalid;
+      if (entry.type !== "session" || entry.id !== record.nativeId || realpathSync(entry.cwd) !== record.cwd) throw invalid;
       header = true;
       continue;
     }
@@ -105,11 +149,16 @@ export async function history(record: Registration, leaf?: string | null) {
     entries.set(entry.id, entry);
   }
   if (!header) throw invalid;
+  const selected = branchIdentity(entries.values(), leaf);
   const branch: Wire[] = [];
   for (let id = leaf === undefined ? tail : leaf; id;) {
     const entry = entries.get(id);
     if (!entry) throw invalid;
     entries.delete(id);
+    if (entry.type === "model_change") model ??= modelInfo({ id: entry.modelId, provider: entry.provider }, "history");
+    if (entry.message?.role === "assistant") {
+      model ??= modelInfo({ id: entry.message.model, provider: entry.message.provider }, "history");
+    }
     if (entry.type === "message" && entry.message) branch.push(entry.message);
     id = entry.parentId;
   }
@@ -129,5 +178,5 @@ export async function history(record: Registration, leaf?: string | null) {
     const status = msg.stopReason === "aborted" ? "interrupted" : msg.stopReason === "error" ? "failed" : "completed";
     finish(turn, status, msg.timestamp);
   }
-  return { turns, preview, name, updated };
+  return { turns, preview, name, updated, branch: selected, model };
 }

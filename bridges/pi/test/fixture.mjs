@@ -14,8 +14,8 @@ const arg = (key) => args.includes(key) ? args[args.indexOf(key) + 1] : undefine
 const cwd = process.cwd();
 const file = arg("--session") ?? `${cwd}/${arg("--session-id")}.jsonl`;
 const header = { type: "session", cwd, id: arg("--session-id"), timestamp: new Date().toISOString() };
-if (!existsSync(file)) writeFileSync(file, JSON.stringify(header) + "\n");
-const entries = readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+// Pi first persists its header with the first message, not on get_state.
+const entries = existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map(JSON.parse) : [header];
 const sessionId = entries[0].id;
 let leaf = entries.at(-1).type === "session" ? null : entries.at(-1).id;
 let counter = entries.length;
@@ -23,21 +23,27 @@ const handlers = new Map();
 const rpc = arg("--mode") === "rpc";
 let resumeInput;
 let deferredInput;
+let afterTree;
 const ctx = {
   mode: "tui", cwd, isIdle: () => true, shutdown: () => process.exit(4), ui: { notify() {} },
+  model: { id: "initial", name: "Initial model", provider: "fixture", baseUrl: "local-only" },
   sessionManager: {
     getSessionId: () => sessionId, getSessionFile: () => file, getHeader: () => entries[0], getLeafId: () => leaf,
+    getEntries: () => entries.slice(1),
   },
 };
 const output = (frame) => console.log(JSON.stringify(frame));
 const emit = (type, fields = {}) => {
   const event = { type, ...fields };
   if (rpc) output(event);
-  else handlers.get(type)?.(event, ctx);
+  else return handlers.get(type)?.(event, ctx);
 };
-function prompt(text) {
+function prompt(text, images) {
+  if (!rpc) emit("before_agent_start", { messageType: "user", prompt: text, images });
+  if (!existsSync(file)) writeFileSync(file, JSON.stringify(header) + "\n");
   for (const role of ["user", "assistant"]) {
     const message = { role, timestamp: 1700000000000 + counter, content: role === "user" ? text : `reply ${text}` };
+    if (role === "assistant") Object.assign(message, { model: ctx.model.id, provider: ctx.model.provider });
     emit("message_start", { message });
     if (role === "assistant") {
       for (const delta of ["reply ", text]) {
@@ -46,53 +52,117 @@ function prompt(text) {
     }
     const entry = { type: "message", id: String(counter++), parentId: leaf, message };
     leaf = entry.id;
+    entries.push(entry);
     appendFileSync(file, JSON.stringify(entry) + "\n");
     emit("message_end", { message });
   }
-  emit("agent_settled");
+  if (text !== "wait for steer") emit("agent_settled");
 }
 if (!rpc) {
   const { default: extension } = await import(pathToFileURL(process.env.TEST_PI_EXTENSION));
+  const commands = new Map();
+  if (process.env.TEST_DEFER_UNTIL_TREE) {
+    deferredInput = (resume) => {
+      afterTree = resume;
+      console.log("deferred");
+    };
+  }
   extension({
     on: (type, handler) => handlers.set(type, handler),
-    sendUserMessage(text) {
+    registerCommand: (name, command) => commands.set(name, command),
+    getCommands: () => [...commands.keys()].map((name) => ({ name, source: "extension" })),
+    sendUserMessage(text, options) {
+      if (deferredInput) return deferredInput(() => this.sendUserMessage(text, options));
+      if (options?.expandPromptTemplates && text.startsWith("/")) {
+        const [name, args] = text.slice(1).split(" ");
+        if (commands.has(name)) return void commands.get(name).handler(args, ctx);
+      }
+      const input = emit("input", { text, source: "extension" });
       // Pi returns void and emits no turn events when an input hook handles the prompt.
-      if (text === "handled by extension") return;
-      if (deferredInput) return deferredInput(text);
+      if (text === "handled by extension" || text === "during settle") return;
       if (text === "wait for desktop") {
         const gate = Promise.withResolvers();
         resumeInput = gate.resolve;
-        gate.promise.then(() => prompt("transformed by extension"));
+        gate.promise.then(() => {
+          // A second extension starts and finishes its own prompt inside the
+          // phone's input hook, then transforms the original to identical text.
+          this.sendUserMessage("transformed by extension");
+          prompt("transformed by extension", input?.images);
+        });
         // Pi drains input queued during agent_settled in the previous run's context.
         const settled = Promise.withResolvers();
-        deferredInput = settled.resolve;
-        settled.promise.then(() => {
+        settled.promise.then((resume) => {
+          deferredInput = undefined;
           emit("input", { text: "during settle", source: "extension" });
           prompt("during settle");
+          resume();
           console.log("drained");
         });
+        gate.promise.then(() => { deferredInput = settled.resolve; });
         console.log("waiting");
-      } else prompt(text);
+      } else prompt(text, input?.images);
     },
   });
+  if (process.env.TEST_PAUSE_BEFORE_CLAIM) {
+    console.log("loaded");
+    await new Promise((resolve) => process.stdin.once("data", resolve));
+  }
   await handlers.get("session_start")({}, ctx);
   console.log("ready");
 }
 for await (const line of createInterface({ input: process.stdin })) {
   if (!rpc) {
+    if (line === "/tree") {
+      leaf = entries[2].id;
+      emit("session_tree");
+      deferredInput = undefined;
+      afterTree?.();
+      continue;
+    }
+    if (line === "/model" || line === "/name") {
+      const change = line === "/model";
+      if (change) ctx.model = { ...ctx.model, id: "alternate", name: "Alternate model" };
+      const fields = change ? { type: "model_change", modelId: ctx.model.id, provider: ctx.model.provider }
+                            : { type: "session_info", name: "Renamed" };
+      const entry = { ...fields, id: String(counter++), parentId: leaf };
+      entries.push(entry);
+      leaf = entry.id;
+      appendFileSync(file, JSON.stringify(entry) + "\n");
+      emit(change ? "model_select" : "session_info_changed");
+      continue;
+    }
     prompt(line);
     resumeInput?.();
     continue;
   }
   const { id, type, message } = JSON.parse(line);
-  if (type === "get_state") output({ type: "response", id, success: true, data: { sessionId, sessionFile: file } });
+  if (type === "get_state") {
+    output({ type: "response", id, success: true, data: { sessionId, sessionFile: file, model: ctx.model, isStreaming: false } });
+  }
+  if (type === "steer") {
+    // Pi is already idle. An asynchronous extension can delay the settled event past the ACK.
+    output({ type: "response", id, success: true, data: { disposition: "queued" } });
+    setTimeout(() => emit("agent_settled"), 100);
+  }
   if (type === "prompt") {
     if (existsSync(`${cwd}/reject`)) {
       output({ type: "response", id, success: false, error: "no model configured" });
       continue;
     }
-    output({ type: "response", id, success: true });
-    prompt(message);
+    if (message === "handled by RPC hook") {
+      // An input hook can start its own run before reporting that it consumed ours.
+      prompt(message);
+      output({ type: "response", id, success: true, data: { disposition: "handled" } });
+      continue;
+    }
+    if (message === "transform after hook") {
+      prompt("independent run");
+      // Pi shuts down on stdin EOF, including during an async input hook.
+      process.stdin.once("end", () => process.exit(0));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    output({ type: "response", id, success: true, data: { disposition: "started" } });
+    prompt(message === "rewrite me" || message === "transform after hook" ? "immediate follow-up" : message);
   }
 }
 handlers.get("session_shutdown")?.({}, ctx);

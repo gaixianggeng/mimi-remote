@@ -246,6 +246,7 @@
         "config_path": {"type": "string", "minLength": 1},
         "recovery_path": {"type": "string", "minLength": 1},
         "enabled": {"type": "boolean"},
+        "pi_ready": {"const": true},
         "available": {
           "type": ["boolean", "null"]
         },
@@ -260,6 +261,10 @@
         "min_version": {"type": "string", "minLength": 1}
       },
       "allOf": [
+        {
+          "if": {"required": ["pi_ready"]},
+          "then": {"properties": {"id": {"const": "assistant_any"}, "state": {"const": "ok"}}}
+        },
         {
           "if": {"properties": {"state": {"const": "optional"}}},
           "then": {"properties": {"blocking": {"const": false}}}
@@ -505,7 +510,10 @@
           "not": {"contains": {"properties": {"state": {"const": "checking"}}}},
           "allOf": [
             {
-              "if": {"contains": {"properties": {"id": {"const": "assistant_any"}, "state": {"const": "ok"}}}},
+              "if": {"contains": {
+                "properties": {"id": {"const": "assistant_any"}, "state": {"const": "ok"}},
+                "not": {"required": ["pi_ready"]}
+              }},
               "then": {"contains": {"properties": {
                 "id": {"enum": ["assistant_codex", "assistant_claude", "assistant_agy", "assistant_deepseek"]},
                 "state": {"const": "ok"}, "enabled": {"const": true}, "available": {"const": true}
@@ -591,6 +599,7 @@
               "description": "windows",
               "minItems": 13,
               "maxItems": 13,
+              "not": {"contains": {"required": ["pi_ready"]}},
               "items": [
                 {
                   "properties": {
@@ -760,6 +769,10 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"checks": {"contains": {"required": ["pi_ready"]}}}},
+          "then": {"properties": {"stage": {"const": "pair"}, "configured": {"const": true}}}
+        },
         {
           "if": {"properties": {"scan_root_exists": {"const": false}}},
           "then": {"properties": {"checks": {"contains": {"properties": {

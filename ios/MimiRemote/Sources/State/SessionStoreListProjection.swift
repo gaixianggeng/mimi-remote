@@ -319,6 +319,7 @@ extension SessionStore {
             cwdMissing: item.cwdMissing,
             context: item.context
         )
+        projected.piModel = item.piModel
         projected.codexReceipt = item.codexReceipt
         projected.codexStateConnection = item.codexStateConnection
         projected.desktopTurn = item.desktopTurn

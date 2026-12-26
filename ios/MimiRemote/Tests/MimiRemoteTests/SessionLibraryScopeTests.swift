@@ -454,6 +454,25 @@ final class SessionLibraryScopeTests: XCTestCase {
         return (project, first, older, client, store, key, pages)
     }
 
+    func testPiDiscoveryAddsTerminalRowsToBothScopesWithoutReplacingLoadedPages() async throws {
+        let (project, _, older, client, store, key, pages) = try wideDirectoryFixture()
+        await pages.select(key, in: store)
+        await pages.loadMore(key, in: store)
+        store.selectedSessionID = older.id
+        let host = store.appStore.activeHostScope
+        for scope in [project.id, "all"] {
+            let row = disambiguationSession(id: "pi-\(scope)", project: project, title: "Pi", runtime: "pi")
+            client.workspacePageHandler = { _, _ in SessionsPage(sessions: [row]) }
+            await store.refreshDiscoveredPiSessions(cwd: project.path, workspaceID: "other", host: host)
+            XCTAssertNil(store.sessionsByID[row.id])
+            await store.refreshDiscoveredPiSessions(cwd: project.path, workspaceID: scope, host: host)
+            XCTAssertTrue(store.sessionLibrarySessions(workspaceID: scope).contains { $0.id == row.id })
+        }
+        let visible = Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id))
+        XCTAssertTrue(visible.isSuperset(of: [older.id, "pi-\(project.id)", "pi-all"]))
+        XCTAssertEqual(store.selectedSessionID, older.id)
+    }
+
     func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {
         let (project, first, older, client, store, key, pages) = try wideDirectoryFixture()
         await pages.select(key, in: store)

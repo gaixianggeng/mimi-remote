@@ -22,12 +22,33 @@ extension SessionStore {
         appStore.codexReceiptObserver = { [weak self] id, receipt in
             self?.acceptReceipt(receipt, for: id)
         }
+        appStore.piBranchObserver = { [weak self] id in
+            self?.piBranchChanged(sessionID: id)
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
         appStore.a2uiArtifactObserver = { [weak self] event in
             self?.applyA2UIArtifactEvent(event)
         }
+    }
+
+    /// 终端首条消息还没有对应的列表行。只补查询已打开目录的 Pi 首屏，保留其他页和正在浏览的会话。
+    func refreshDiscoveredPiSessions(cwd: String, workspaceID: String, host: HostScope) async {
+        guard appStore.activeHostScope == host, WorkspaceMergedSessionRefreshScope.canLoadPages(in: self),
+              let workspace = recentWorkspaces.first(where: { standardizedSessionListPath($0.path) == cwd }),
+              workspaceID == "all" || workspaceID == workspace.id else { return }
+        let generation = appStore.connectionGeneration
+        let result = await sessionLibraryPage(workspace: workspace, runtimeProvider: "pi", hostScope: host)
+        guard let page = result.page, !Task.isCancelled, !isAppInBackground else { return }
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi", page: page,
+            requestedCursor: result.requestedCursor, requestLineage: result.requestLineage
+        )
+        commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: host, generation: generation, consistency: .fastIndexed,
+            restartsFromFirst: false, settlement: nil
+        )
     }
 
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
@@ -51,6 +72,7 @@ extension SessionStore {
             item.activeTurnID = incoming.activeTurnID
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
             item.claudeOwner = incoming.claudeOwner
+            item.piModel = incoming.piModel
             if let writerHeldElsewhere = incoming.writerHeldElsewhere {
                 item.writerHeldElsewhere = writerHeldElsewhere
             }
@@ -167,10 +189,13 @@ extension AppStore {
         Task { await runtime.setReceiptObserver(receive) }
         if let pi = try? bundle.runtime(for: "pi") {
             Task {
-                await pi.setPiThreadListObserver { [weak self, weak bundle] cwd in
+                await pi.setPiHistoryObserver { [weak self, weak bundle] change in
                     Task { @MainActor in
                         guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                        self.piThreadListChanges.send(cwd)
+                        switch change {
+                        case .list(let cwd): self.piThreadListChanges.send(cwd)
+                        case .branch(let id): self.piBranchObserver?(id)
+                        }
                     }
                 }
             }

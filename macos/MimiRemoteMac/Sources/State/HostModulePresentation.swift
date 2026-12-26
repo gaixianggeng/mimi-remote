@@ -63,8 +63,14 @@ extension HostStore {
         return !availablePairingNetworks.isEmpty
     }
 
+    // Pi 没有安装向导或模块开关，只认当前服务明确报告已启用的运行时。
+    private var enabledPiRuntime: AgentRuntimeStatus? {
+        status?.runtimeStatus?.runtimes.first { $0.id == "pi" && $0.enabled }
+    }
+
     private var hasEnabledAssistantForPairing: Bool {
-        let enabledAgents: [HostModuleID] = [.codex, .claude, .agy, .deepseek].filter { moduleEnabled($0) }
+        if let pi = enabledPiRuntime, pi.state == .available || pi.state == .connected { return true }
+        let enabledAgents = HostModuleGroup.agents.modules.filter { moduleEnabled($0) }
         guard !enabledAgents.isEmpty else { return false }
         guard let runtimes = status?.runtimeStatus?.runtimes, !runtimes.isEmpty else {
             return true
@@ -98,8 +104,11 @@ extension HostStore {
         pairingUnavailableReason(for: .automatic)
     }
     func pairingUnavailableReason(for selection: PairingNetwork) -> String {
-        if !(codexEnabled || claudeEnabled || agyEnabled || deepSeekEnabled) {
-            return "AI 编程代理已全部关闭。请在「代理」中启用至少一个。"
+        if !HostModuleGroup.agents.modules.contains(where: { moduleEnabled($0) }) {
+            guard enabledPiRuntime != nil else {
+                return "AI 编程代理已全部关闭。请在「代理」中启用至少一个。"
+            }
+            if !hasEnabledAssistantForPairing { return "Pi 暂不可用，请检查 Pi 和适配器后重试。" }
         }
         switch selection {
         case .localNetwork:

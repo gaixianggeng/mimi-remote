@@ -6,7 +6,7 @@ import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import type { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import { base, promptStartTimeoutMs } from "./registration.ts";
 import { Driver } from "./driver.ts";
-import { finish, history, inputSignature, lookup, messageItem, newTurn, receipts, textOf, toolItem, updateReceipt, type Receipt, type Wire } from "./history.ts";
+import { finish, history, inputSignature, lookup, messageItem, modelInfo, newTurn, receipts, textOf, toolItem, updateReceipt, type Receipt, type Wire } from "./history.ts";
 
 export class LiveSession {
   readonly subscribers = new Set<Session>();
@@ -14,31 +14,50 @@ export class LiveSession {
   driver?: Driver;
   turn?: Turn;
   leaf?: string | null;
+  selectedBranch?: string;
+  model?: ReturnType<typeof modelInfo>;
   private opening?: Promise<void>;
   private submission?: Promise<Wire>;
   private submittingId?: string;
   private signature?: string;
   private onStart?: (id?: string) => void;
-  private pending = new Map<Receipt, string>();
+  private pending = new Map<Receipt, string | null>();
   private failed = false;
   private assistantId?: string;
   private assistantBytes = 0;
 
   constructor(readonly id: string, private pi: string, private registry: SessionRegistry) {}
 
-  async connect(mobile = false) {
+  async connect(expectedBranch?: string) {
     while (this.opening) await this.opening;
-    if (this.driver || (!mobile && !existsSync(`${base(this.id)}.sock`))) return;
-    this.opening = this.open(mobile).finally(() => { this.opening = undefined; });
+    // A custom entry can commit a /tree selection without emitting a turn.
+    if (this.selectedBranch && this.driver?.terminal && !this.turn && expectedBranch === undefined) {
+      const driver = this.driver;
+      const state = await driver.call("get_state");
+      if (driver === this.driver && !this.turn && this.selectedBranch !== state.selectedBranch) {
+        this.leaf = state.leafId;
+        this.selectedBranch = state.selectedBranch;
+        this.emit("_mimi/pi/branchChanged", {});
+      }
+    }
+    if (this.driver || (expectedBranch === undefined && !existsSync(`${base(this.id)}.sock`))) return;
+    this.opening = this.open(expectedBranch).finally(() => { this.opening = undefined; });
     return this.opening;
   }
 
-  private async open(mobile: boolean) {
+  private async open(expectedBranch?: string) {
     const record = lookup(this.id);
-    const link = await Driver.open(this.pi, record, mobile, (event) => this.event(event), (driver) => {
+    const link = await Driver.open(this.pi, record, expectedBranch, (event) => this.event(event), (driver) => {
       if (driver !== this.driver) return;
       this.driver = undefined;
       this.leaf = undefined;
+      void this.restoreModel();
+      // An uncommitted /tree selection lives only in the TUI. On exit Pi
+      // resumes the last persisted entry, so the phone must do the same.
+      if (this.selectedBranch) {
+        this.selectedBranch = undefined;
+        this.emit("_mimi/pi/branchChanged", {});
+      }
       this.onStart?.();
       if (this.turn) this.settle("failed");
       else this.status();
@@ -46,6 +65,8 @@ export class LiveSession {
     if (!link) return;
     this.driver = link.driver;
     this.leaf = link.state.leafId;
+    this.selectedBranch = link.state.selectedBranch;
+    this.setModel(modelInfo(link.state.model, "live"));
     if (link.driver.terminal && (link.state.running || (this.leaf && record.file && existsSync(record.file)))) this.discover();
     if (link.state.running && !this.turn) {
       const turn = newTurn(link.state.running);
@@ -72,6 +93,18 @@ export class LiveSession {
     this.onDiscover = undefined;
   }
 
+  private setModel(model: typeof this.model) {
+    this.model = model;
+    this.emit("_mimi/pi/modelChanged", { piModel: model ?? null });
+  }
+
+  private async restoreModel() {
+    if (!this.subscribers.size) return;
+    let snapshot;
+    try { snapshot = await history(lookup(this.id)); } catch { /* No confirmed model. */ }
+    if (!this.driver) this.setModel(snapshot?.model);
+  }
+
   private emit(method: string, params: Wire) {
     const frame = notificationFrame(method, { threadId: this.id, ...params });
     for (const subscriber of this.subscribers) subscriber.publish(frame);
@@ -94,26 +127,38 @@ export class LiveSession {
 
   private event(event: Wire) {
     const msg = event.message;
-    if (event.type === "session_tree" || event.type === "agent_settled") this.leaf = event.leafId;
-    if (event.type === "session_tree") this.status();
-    if (event.type === "message_start" && msg.role === "user") {
-      if (!this.turn) {
-        this.turn = newTurn(msg.timestamp);
-        this.emit("turn/started", { turn: { ...this.turn, items: [] } });
+    const committedFork = this.selectedBranch && event.type === "agent_settled";
+    const metadata = event.type === "session_info_changed" || event.type === "model_select";
+    if (event.type === "model_select" || event.type === "session_tree") this.setModel(modelInfo(event.model, "live"));
+    if (event.type === "session_tree" || event.type === "agent_settled" || (metadata && !this.turn)) {
+      const changed = this.selectedBranch !== event.selectedBranch;
+      this.leaf = event.leafId;
+      this.selectedBranch = event.selectedBranch;
+      if (event.type === "session_tree" || (metadata && changed)) {
+        this.emit("_mimi/pi/branchChanged", {});
         this.status();
       }
-      // 终端回执由扩展独占写入；仅在本进程持有 RPC 会话时匹配待处理输入。
-      const text = textOf(msg).trim();
-      const receipt = this.driver?.terminal ? undefined : [...this.pending].find(([, prompt]) => prompt === text)?.[0];
+    }
+    if (event.type === "message_start" && msg.role === "user") {
+      // Only the owning writer can associate a phone request with a turn.
+      // iOS needs that ID on started itself to advance its permission queue.
+      const match = this.turn ? textOf(msg).trim() : null;
+      const receipt = this.driver?.terminal ? undefined : [...this.pending].find(([, prompt]) => prompt === match)?.[0];
+      const clientUserMessageId = event.clientId ?? receipt?.id;
+      if (!this.turn) {
+        this.turn = newTurn(msg.timestamp);
+        this.emit("turn/started", { turn: { ...this.turn, items: [] }, clientUserMessageId });
+        this.status();
+      }
       if (receipt) {
         this.pending.delete(receipt);
         receipt.timestamp = msg.timestamp;
         receipt.turn = this.turn.id;
         updateReceipt(this.id, receipt);
       }
-      this.item(messageItem(msg, event.clientId ?? receipt?.id), true);
+      this.item(messageItem(msg, clientUserMessageId), true);
       this.discover();
-      if (!this.driver?.terminal || event.clientId === this.submittingId) this.onStart?.(this.turn.id);
+      if (clientUserMessageId === this.submittingId) this.onStart?.(this.turn.id);
     }
     const turn = this.turn;
     if (!turn) return;
@@ -153,6 +198,7 @@ export class LiveSession {
         break;
       case "agent_settled":
         this.settle(event.aborted ? "interrupted" : this.failed ? "failed" : "completed");
+        if (committedFork) this.emit("_mimi/pi/branchChanged", {});
         break;
     }
   }
@@ -166,14 +212,15 @@ export class LiveSession {
     this.pending.clear();
     this.failed = false;
     this.status();
-    this.releaseRPC();
+    // An input hook can settle its own turn before acknowledging our prompt.
+    if (!this.submission) this.releaseRPC();
   }
 
   private releaseRPC() {
     if (!this.driver || this.driver.terminal) return;
     // The RPC process is the sole writer until exit, even after agent_settled.
     // A fast follow-up must wait, not write into its closing stdin or socket.
-    this.opening = this.driver.close().finally(() => { this.opening = undefined; });
+    this.opening = this.driver.close().then(() => this.restoreModel()).finally(() => { this.opening = undefined; });
     this.driver = undefined;
     this.leaf = undefined;
   }
@@ -199,12 +246,17 @@ export class LiveSession {
     }
     this.submittingId = clientId;
     this.signature = signature;
-    this.submission = this.send(message, clientId, signature, steer, params.expectedTurnId)
-      .finally(() => { this.submission = undefined; });
+    const branch = steer ? undefined : params.piBranchId ?? "root";
+    this.submission = this.send(message, clientId, signature, branch, params.expectedTurnId)
+      .finally(() => {
+        this.submission = undefined;
+        if (!this.turn) this.releaseRPC();
+      });
     return this.submission;
   }
 
-  private async send(message: string, id: string, signature: string, steer: boolean, expected?: string) {
+  private async send(message: string, id: string, signature: string, branch: string | undefined, expected?: string) {
+    const steer = branch === undefined;
     const prior = receipts(this.id).find((receipt) => receipt.id === id);
     const response = (turnId: string) => steer ? { turnId } : { turn: { ...newTurn(Number(turnId)),
       status: this.turn?.id === turnId ? "inProgress" : "completed" } };
@@ -213,7 +265,7 @@ export class LiveSession {
       if (!prior.turn) throw new RpcError(ErrorCode.internalError, "Pi 消息已提交，请刷新历史确认结果");
       return response(prior.turn);
     }
-    await this.connect(!steer);
+    await this.connect(branch);
     const driver = this.driver;
     if (!driver || (steer ? !this.turn || expected !== this.turn.id : !!this.turn)) {
       throw RpcError.invalidParams("Pi 回合状态已变更，请刷新后重试");
@@ -223,7 +275,7 @@ export class LiveSession {
     const receipt: Receipt = { id, signature, turn: "" };
     if (!driver.terminal) {
       updateReceipt(this.id, receipt);
-      this.pending.set(receipt, message.trim());
+      if (steer) this.pending.set(receipt, message.trim());
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const started = new Promise<string | undefined>((resolve) => {
@@ -233,8 +285,20 @@ export class LiveSession {
     try {
       const result = await driver.call(steer ? "steer" : "prompt", {
         message, turnId: expected, clientId: driver.terminal ? id : undefined,
+        piBranchId: driver.terminal ? branch : undefined,
       });
       if (result.disposition === "handled") throw new RpcError(ErrorCode.internalError, "Pi 扩展已处理输入，未启动回合");
+      // Pi 先停止消费队列，再等扩展完成才通知 agent_settled。处于这段间隙的 RPC
+      // 仍会返回 queued，只有实际投递或仍在运行的原回合能确认接收。
+      if (steer && !driver.terminal && !receipt.turn) {
+        const state = this.turn?.id === expected ? await driver.call("get_state").catch(() => undefined) : undefined;
+        if (!receipt.turn && (state?.isStreaming !== true || driver !== this.driver || this.turn?.id !== expected)) {
+          throw new RpcError(ErrorCode.internalError, "未确认 Pi 追加指令送达，请先检查历史");
+        }
+      }
+      // RPC acknowledges a single new run before its first user event. Input
+      // hooks may rewrite that message or start independent work before ACK.
+      if (!driver.terminal && !steer && result.disposition === "started") this.pending.set(receipt, null);
       // Start waiting after dispatch so the terminal's reservation expires
       // before the caller can submit a new prompt following a timeout.
       if (!steer) timer = setTimeout(() => this.onStart?.(), promptStartTimeoutMs);
@@ -247,15 +311,14 @@ export class LiveSession {
       return response(turnId);
     } catch (error) {
       // 仅 RPC 明确拒绝且尚未观察到执行时，允许原消息修复配置后重试。
-      const pending = this.pending.delete(receipt);
-      if (pending && driver === this.driver && error instanceof RpcError && error.code === ErrorCode.invalidParams) {
+      this.pending.delete(receipt);
+      if (!driver.terminal && !receipt.turn && driver === this.driver && error instanceof RpcError && error.code === ErrorCode.invalidParams) {
         updateReceipt(this.id, receipt, "remove");
       }
       throw error;
     } finally {
       clearTimeout(timer);
       this.onStart = undefined;
-      if (driver === this.driver && !this.turn) this.releaseRPC();
     }
   }
 }

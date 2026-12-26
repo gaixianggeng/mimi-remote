@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,7 +11,7 @@ const extension = resolve(import.meta.dir, "../dist/mimi-pi.js");
 
 test("phone and Pi terminal hand off one native transcript and preserve user IDs across replay", async () => {
   const cwd = realpathSync(mkdtempSync("/tmp/mimi-pi-test-"));
-  const env = { ...process.env, HOME: cwd, TEST_PI_EXTENSION: extension };
+  const env = { ...process.env, HOME: cwd, PI_CODING_AGENT_DIR: cwd, TEST_PI_EXTENSION: extension };
   const pi = `${cwd}/pi`;
   copyFileSync(resolve(import.meta.dir, "fixture.mjs"), pi);
   chmodSync(pi, 0o700);
@@ -47,6 +47,9 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     socket.write(JSON.stringify({ method: "_alleycat/attach", params: { sessionKey: "mobile" } }) + "\n");
     await receive("_alleycat/attached");
     expect((await request("thread/list", { cwd })).data).toEqual([]);
+    expect((await request("model/list", {})).data).toEqual([]);
+    writeFileSync(`${cwd}/settings.json`, JSON.stringify({ defaultModel: "draft", defaultProvider: "fixture" }));
+    expect((await request("model/list", {})).data[0]).toMatchObject({ model: "draft", isDefault: true });
     desktop = spawn(pi, ["--session-id", "native"], { cwd, env });
     await once(desktop.stdout!, "data");
     desktop.stdin!.write("first on desktop\n");
@@ -54,31 +57,72 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect(changed.params).toEqual({ cwd });
     const listed = await request("thread/list", { cwd });
     expect(listed.data.map((row: any) => row.preview)).toEqual(["first on desktop"]);
+    const original = listed.data[0].id;
+    const live = await request("thread/resume", { threadId: original, cwd });
+    expect(live.thread.piModel).toEqual({ id: "initial", name: "Initial model", provider: "fixture", source: "live" });
+    desktop.stdin!.write("/model\n");
+    expect((await receive("_mimi/pi/modelChanged")).params.piModel).toEqual({
+      id: "alternate", name: "Alternate model", provider: "fixture", source: "live",
+    });
     desktop.stdin!.end();
     await once(desktop, "close");
+    expect((await receive("_mimi/pi/modelChanged")).params.piModel).toEqual({
+      id: "alternate", provider: "fixture", source: "history",
+    });
 
-    const threadId = (await request("thread/start", { cwd })).thread.id;
-    const send = (text: string, id: string) => request("turn/start", {
-      threadId, cwd, input: [{ type: "text", text }], clientUserMessageId: id,
+    // Native IDs belong to a project. A second registration cannot retarget a subscription.
+    const other = `${cwd}/other`;
+    mkdirSync(other);
+    desktop = spawn(pi, ["--session-id", "native"], { cwd: other, env });
+    await once(desktop.stdout!, "data");
+    desktop.stdin!.end("second project\n");
+    await once(desktop, "close");
+    const otherId = (await request("thread/list", { cwd: other })).data[0].id;
+    expect(otherId).not.toBe(original);
+    expect((await request("thread/read", { threadId: original })).thread.preview).toBe("first on desktop");
+    await expect(request("thread/resume", { threadId: original, cwd: other })).rejects.toThrow();
+    expect(inbox.some((frame) => frame.method === "item/completed")).toBe(false);
+    desktop = spawn(pi, ["--session-id", "release.1"], { cwd: other, env });
+    desktop.stdin!.end("dotted id\n");
+    expect((await once(desktop, "close"))[0]).toBe(0);
+    expect((await request("thread/list", { cwd: other })).data).toHaveLength(2);
+    inbox.length = 0;
+
+    const draft = (await request("thread/start", { cwd })).thread;
+    expect(draft.piModel).toEqual({ id: "draft", provider: "fixture", source: "default" });
+    const threadId = draft.id;
+    const send = (text: string, id: string, piBranchId = "root") => request("turn/start", {
+      threadId, cwd, input: [{ type: "text", text }], clientUserMessageId: id, piBranchId,
     });
     const history = async () => (await request("thread/turns/list", { threadId, sortDirection: "asc", itemsView: "full" }))
       .data.map((turn: Record<string, any>) => turn.items[0]);
     await expect(send("/quit", "no")).rejects.toThrow();
     await expect(request("thread/resume", { threadId, cwd: "/" })).rejects.toThrow();
+    writeFileSync(`${cwd}/reject`, "");
+    await expect(send("from phone", "mobile-1")).rejects.toMatchObject({ code: -32602 });
+    rmSync(`${cwd}/reject`);
     const first = await send("from phone", "mobile-1");
+    expect((await receive("turn/started")).params.clientUserMessageId).toBe("mobile-1");
     await receive("turn/completed");
     expect((await send("from phone", "mobile-1")).turn.id).toBe(first.turn.id);
     await expect(send("changed", "mobile-1")).rejects.toThrow();
-    await send("immediate follow-up", "mobile-2");
+    const file = `${cwd}/${readdirSync(cwd).find((f) => f.endsWith(".jsonl") && f !== "native.jsonl")}`;
+    desktop = spawn(pi, ["--session", file], { cwd, env: { ...env, TEST_PAUSE_BEFORE_CLAIM: "1" } });
+    await once(desktop.stdout!, "data");
+    await send("rewrite me", "mobile-2");
+    expect((await receive("turn/started")).params.clientUserMessageId).toBe("mobile-2");
     await receive("turn/completed");
+    while (existsSync(`${cwd}/.mimi-pi/${threadId}.sock`)) await Bun.sleep(5);
+    desktop.stdin!.end("continue\n");
+    expect((await once(desktop, "close"))[0]).toBe(4);
     expect((await history()).map((item: any) => item.clientId)).toEqual(["mobile-1", "mobile-2"]);
     inbox.length = 0;
 
-    desktop = spawn(pi, ["--session-id", threadId], { cwd, env });
+    desktop = spawn(pi, ["--session", file], { cwd, env });
     await once(desktop.stdout!, "data");
     await request("thread/resume", { threadId, cwd });
     // A competing TUI cannot take over an occupied session.
-    expect(spawnSync(pi, ["--session-id", threadId], { cwd, env, timeout: 2000 }).status).toBe(4);
+    expect(spawnSync(pi, ["--session", file], { cwd, env, timeout: 2000 }).status).toBe(4);
     desktop.stdin!.write("from desktop\n");
     const user = (await receive("item/completed")).params.item;
     expect(user.content[0].text).toBe("from desktop");
@@ -93,8 +137,14 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     await waiting;
     desktop.stdin!.write("another desktop turn\n");
     const resumed = await next;
+    expect((await receive("turn/started")).params.clientUserMessageId).toBeUndefined();
+    expect((await receive("turn/started")).params.clientUserMessageId).toBeUndefined();
+    expect((await receive("turn/started")).params.clientUserMessageId).toBeUndefined();
+    expect((await receive("turn/started")).params.clientUserMessageId).toBe("mobile-3");
+    expect((await receive("turn/completed")).params.turn.id).not.toBe(resumed.turn.id);
     expect((await receive("turn/completed")).params.turn.id).not.toBe(resumed.turn.id);
     expect((await receive("turn/completed")).params.turn.id).toBe(resumed.turn.id);
+    expect((await send("wait for desktop", "mobile-3")).turn.id).toBe(resumed.turn.id);
     // Another extension queued identical text during settle. Its turn cannot
     // confirm our consumed input, even when the terminal then disconnects.
     const drained = once(desktop.stdout!, "data");
@@ -106,8 +156,9 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     await closed;
     const items = await history();
     expect(items[2]).toEqual(user);
-    expect(items[4].clientId).toBe("mobile-3");
-    expect(items[5].clientId).not.toBe("deferred");
+    expect(items[4].clientId).not.toBe("mobile-3");
+    expect(items[5].clientId).toBe("mobile-3");
+    expect(items[6].clientId).not.toBe("deferred");
     inbox.length = 0;
     // RPC preflight explicitly rejected the prompt. Retrying after fixing the
     // configuration must not be blocked by an unconfirmed submission receipt.
@@ -121,19 +172,79 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     await receive("turn/completed");
     expect((await history()).map((item: any) => item.content[0].text)).toEqual([
       "from phone", "immediate follow-up", "from desktop", "another desktop turn",
-      "transformed by extension", "during settle", "terminal closed 🙂",
+      "transformed by extension", "transformed by extension", "during settle", "terminal closed 🙂",
     ]);
 
     // One Pi transcript may contain several branches. This new leaf forks
     // immediately after the first response, not after the penultimate line.
-    appendFileSync(`${cwd}/${threadId}.jsonl`, JSON.stringify({
+    const branch = async () => (await request("thread/turns/list", { threadId, limit: 1 })).piBranchId;
+    const mainBranch = await branch();
+    appendFileSync(file, JSON.stringify({
       type: "message", id: "branch", parentId: "2",
       message: { role: "user", timestamp: 1700000000100, content: "alternate branch" },
     }) + "\n");
     expect((await history()).map((item: any) => item.content[0].text)).toEqual(["from phone", "alternate branch"]);
+    const alternate = await branch();
+    expect(alternate).not.toBe(mainBranch);
+    desktop = spawn(pi, ["--session", file], { cwd, env: { ...env, TEST_DEFER_UNTIL_TREE: "1" } });
+    await once(desktop.stdout!, "data");
+    await request("thread/resume", { threadId, cwd });
+    // Pi can accept a prompt during agent_settled but dispatch it after /tree.
+    const deferred = once(desktop.stdout!, "data");
+    const delayed = send("transform after hook", "mobile-fork", alternate);
+    await deferred;
+    desktop.stdin!.write("/tree\n");
+    await expect(delayed).rejects.toMatchObject({ code: -32602 });
+    expect((await receive("_mimi/pi/branchChanged")).params).toEqual({ threadId });
+    expect((await history()).map((item: any) => item.content[0].text)).toEqual(["from phone"]);
+    const selected = await branch();
+    expect(selected).not.toBe(alternate);
+    await expect(send("transform after hook", "mobile-fork", alternate)).rejects.toMatchObject({ code: -32602 });
+    desktop.stdin!.end();
+    await once(desktop, "close");
+    // Do not rely on the phone processing the second invalidation before sending.
+    await expect(send("transform after hook", "mobile-fork", selected)).rejects.toMatchObject({ code: -32602 });
+    expect((await receive("_mimi/pi/branchChanged")).params).toEqual({ threadId });
+    expect(await branch()).toBe(alternate);
+    expect((await send("from phone", "mobile-1", selected)).turn.id).toBe(first.turn.id);
+    inbox.length = 0;
+    const transformed = await send("transform after hook", "mobile-fork", alternate);
+    expect((await receive("turn/started")).params.clientUserMessageId).toBeUndefined();
+    expect((await receive("turn/started")).params.clientUserMessageId).toBe("mobile-fork");
+    await receive("turn/completed");
+    expect((await receive("turn/completed")).params.turn.id).toBe(transformed.turn.id);
+    expect((await history()).at(-1).clientId).toBe("mobile-fork");
+    await expect(send("handled by RPC hook", "consumed-rpc", alternate)).rejects.toMatchObject({ code: -32603 });
+    expect((await receive("turn/started")).params.clientUserMessageId).toBeUndefined();
+    await expect(send("handled by RPC hook", "consumed-rpc", alternate)).rejects.toMatchObject({ code: -32603 });
+    while (existsSync(`${cwd}/.mimi-pi/${threadId}.sock`)) await Bun.sleep(5);
+    expect(await history()).toHaveLength(5);
+
+    // After rewind, a rename persists the selection even without a new message.
+    desktop = spawn(pi, ["--session", file], { cwd, env });
+    await once(desktop.stdout!, "data");
+    await request("thread/resume", { threadId, cwd });
+    desktop.stdin!.write("/tree\n");
+    await receive("_mimi/pi/branchChanged");
+    const rewind = await branch();
+    desktop.stdin!.write("/name\n");
+    await receive("_mimi/pi/branchChanged");
+    expect(await branch()).not.toBe(rewind);
+    await send("queued continuation", "queued", rewind);
+    await expect(send("another fork", "abandoned", selected)).rejects.toMatchObject({ code: -32602 });
+    desktop.stdin!.end();
+    await once(desktop, "close");
+    expect((await history()).map((item: any) => item.clientId)).toEqual(["mobile-1", "queued"]);
+
+    const running = await send("wait for steer", "running", await branch());
+    const steer = () => request("turn/steer", { threadId, expectedTurnId: running.turn.id,
+      clientUserMessageId: "late", input: [{ type: "text", text: "too late" }] });
+    await expect(steer()).rejects.toMatchObject({ code: -32603 });
+    await expect(steer()).rejects.toMatchObject({ code: -32603 });
+    while (existsSync(`${cwd}/.mimi-pi/${threadId}.sock`)) await Bun.sleep(5);
     writeFileSync(`${cwd}/.mimi-pi/${threadId}.sock`, "stale socket");
     await expect(send("ambiguous owner", "mobile-5")).rejects.toThrow();
-    expect(await history()).toHaveLength(2);
+    expect(await history()).toHaveLength(3);
   } finally {
     socket?.destroy();
     desktop?.kill();

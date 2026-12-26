@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 // unregistered sessions: their terminal might still be writing without a lease.
 export interface Registration {
   id: string;
+  nativeId: string;
   cwd: string;
   file?: string;
   created: number;
@@ -24,12 +26,20 @@ export function prepareDirectory() {
   }
 }
 
+// Pi resolves --session-id relative to the project. Never expose that name as
+// a global thread handle or use it as a filesystem component (even for locks).
+export function threadId(cwd: string, nativeId: string) {
+  if (typeof nativeId !== "string" || !nativeId) throw new Error("Missing Pi session ID");
+  return "pi-" + createHash("sha256").update(JSON.stringify([realpathSync(cwd), nativeId])).digest("hex").slice(0, 32);
+}
+
 export function base(id: string) {
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error("Invalid Pi session ID");
+  if (!/^pi-[0-9a-f]{32}$/.test(id)) throw new Error("Invalid Pi thread ID");
   return join(directory, id);
 }
 
 export function register(session: Registration) {
+  if (threadId(session.cwd, session.nativeId) !== session.id) throw new Error("Pi workspace changed");
   const name = `${base(session.id)}.json`;
   const tmp = `${name}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify({ ...session, cwd: realpathSync(session.cwd) }), { mode: 0o600 });

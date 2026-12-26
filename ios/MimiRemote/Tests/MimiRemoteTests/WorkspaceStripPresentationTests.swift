@@ -1619,10 +1619,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
     @MainActor
     func testWidePadSidebarSwitchesDirectoryScopeWithoutChangingRuntimePreferences() async throws {
-        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        let (appStore, sessionStore, client) = makeOpenWorkspaceTestStores(runtimeProvider: "pi")
         appStore.connectionStatus = .connected("fixture")
         try await sessionStore.refreshWorkspaceCatalog()
-        await sessionStore.refreshAppServerModelOptions()
         await sessionStore.refreshSessionLibraryIndex()
         let suite = "WorkspaceDirectoryScopeTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1675,6 +1674,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                 && hasVisibleRow(secondSessionID)
         }
         XCTAssertTrue(showsAllSessions)
+        // 同时提供 Codex 和 Pi，避免只有 Pi 时自动选中掩盖筛选失效。
+        sessionStore.retireRuntimeCapabilityRefreshForBackground()
+        client.runtimeChannelAvailability = ["codex": true, "pi": true]
         // proj-1 没有会话，选择它必须隐藏另一个项目的两条记录。
         XCTAssertTrue(activateAccessibilityElement(identifier: directoryID, in: window))
         let showsDirectoryScope = await waitUntil(timeout: .seconds(4)) {
@@ -1684,8 +1686,35 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                 && self.findAccessibilityElement(identifier: "sessions.empty.noMatches", in: window) != nil
         }
         XCTAssertTrue(showsDirectoryScope)
-        // 目录范围与搜索相互独立，切换到「全部」保留查询，仅解除目录筛选。
+        func selected(_ runtime: String) -> Bool {
+            window.layoutIfNeeded()
+            return findAccessibilityElement(identifier: "sessions.runtimeFilter.\(runtime)", in: window)?.accessibilityTraits.contains(.selected) == true
+        }
+        XCTAssertTrue(selected("codex"))
+        XCTAssertTrue(activateAccessibilityElement(identifier: "sessions.runtimeFilter.pi", in: window))
+        let selectedPi = await waitUntil(timeout: .seconds(4)) { selected("pi") }
+        XCTAssertTrue(selectedPi)
+        XCTAssertTrue(activateAccessibilityElement(identifier: "sidebar.workspace.proj-0", in: window))
         sessionStore.sessionSearchQuery = "Session Row 0"
+        let showsPiResult = await waitUntil(timeout: .seconds(4)) {
+            selected("pi") && hasVisibleRow(firstSessionID) && !hasVisibleRow(secondSessionID)
+        }
+        XCTAssertTrue(showsPiResult)
+
+        // 保留查询回前台，网络稍后才恢复。无需退出搜索或先打开新建会话。
+        sessionStore.suspendForBackground()
+        sessionStore.networkReachabilityStatus = .unsatisfied
+        client.runtimeConfigurationRefreshHandler = { throw URLError(.notConnectedToInternet) }
+        await sessionStore.resumeFromForeground()
+        let lostConfirmation = await waitUntil(timeout: .seconds(4)) { selected("codex") && !hasVisibleRow(firstSessionID) }
+        XCTAssertTrue(lostConfirmation)
+        client.runtimeConfigurationRefreshHandler = nil
+        sessionStore.networkReachabilityStatus = .satisfied
+        let restoredPi = await waitUntil(timeout: .seconds(4)) {
+            selected("pi") && hasVisibleRow(firstSessionID) && !hasVisibleRow(secondSessionID)
+        }
+        XCTAssertTrue(restoredPi)
+        // 目录范围与搜索相互独立，切换到「全部」保留查询，仅解除目录筛选。
         XCTAssertTrue(activateAccessibilityElement(identifier: allID, in: window))
         let showsFilteredAllSessions = await waitUntil(timeout: .seconds(4)) {
             window.layoutIfNeeded()

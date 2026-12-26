@@ -588,12 +588,10 @@ extension SessionStore {
             }
         }
         socket.onEvent = { [weak self] event in
-            Task { @MainActor in
-                guard self?.isCurrentQueuedSessionSocket(sessionID: sessionID, generation: generation) == true else {
-                    return
-                }
-                await self?.applyRuntimeEvent(event, lease: eventLease)
-            }
+            guard let self, self.isCurrentQueuedSessionSocket(sessionID: sessionID, generation: generation) else { return }
+            // 后台接续也要串行提交，以免切树清空历史后又落入旧分支的回复。
+            let immediately = self.terminalStreamStore.append(event, lease: eventLease)
+            self.scheduleRuntimeEventFlush(lease: eventLease, immediately: immediately)
         }
         socket.onSendAccepted = { [weak self] clientMessageID in
             Task { @MainActor in

@@ -610,8 +610,10 @@ extension CodexAppServerSessionRuntime {
     }
 
     func performRateLimitRefreshIfAvailable() async -> RateLimitSummary? {
+        let method = "account/rateLimits/read"
         guard let config = try? await ensureConfig(),
-              config.policy.allowedMethods.contains("account/rateLimits/read")
+              config.policy.allowedMethods.contains(method),
+              runtimeSupportsMethod(method, in: config)
         else {
             return accountRateLimit
         }
@@ -839,6 +841,9 @@ extension CodexAppServerSessionRuntime {
                 ?? false,
             context: context
         )
+        if runtimeProvider == "pi" {
+            session.piModel = thread["piModel"].map { PiSessionModel($0) } ?? cached?.piModel
+        }
         if supportsSessionState, let connection {
             session.codexStateConnection = connection.stateID
             if let observation = thread["_mimiReadObservation"],
