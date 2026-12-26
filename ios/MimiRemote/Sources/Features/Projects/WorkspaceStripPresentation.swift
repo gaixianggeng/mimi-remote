@@ -935,8 +935,27 @@ enum WorkspaceSessionLoadFailureDisposition: Equatable {
 }
 
 /// Session 首屏和 catalog/open 使用同一套明确取消分类，避免 URL transport 取消落入用户错误态。
-func workspaceSessionLoadFailureDisposition(_ error: Error) -> WorkspaceSessionLoadFailureDisposition {
-    isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message)
+func workspaceSessionLoadFailureDisposition(
+    _ error: Error,
+    runtimeProvider: String? = nil
+) -> WorkspaceSessionLoadFailureDisposition {
+    guard !isCancellationError(error) else { return .cancelled }
+    let failure = UserFacingError(error)
+    guard runtimeProvider == "agy" else { return .failed(failure.message) }
+    // 只读列表没有重复发送的风险。区分握手与列表读取，但保留电脑返回的登录、版本及权限诊断。
+    switch error as? CodexAppServerConnectionError {
+    case .outcomeUnknown("initialize", _, _)?, .timeout("initialize", _)?, .disconnected?, .notInitialized?:
+        return .failed(L10n.text("ui.workspace_agy_connection_failed"))
+    default:
+        switch failure.category {
+        case .connectionLost:
+            return .failed(L10n.text("ui.workspace_agy_connection_failed"))
+        case .sessionListUnavailable, .outcomeUnknown, .timedOut:
+            return .failed(L10n.text("ui.workspace_agy_list_failed"))
+        default:
+            return .failed(failure.message)
+        }
+    }
 }
 
 struct WorkspaceCatalogRefreshScope: Equatable {

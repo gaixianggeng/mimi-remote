@@ -1095,6 +1095,84 @@ extension ConversationDataFlowTests {
 
 @MainActor
 extension WorkspaceStripPresentationTests {
+    func testAgyWorkspaceFailureWithAndWithoutSavedRows() async throws {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        let suite = "WorkspaceAgyRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let now = Date()
+        let saved = makeSession(
+            id: "agy-example", projectID: "demo", title: "Review workspace changes",
+            status: SessionStatus.completed.rawValue, source: "agy", runtimeProvider: "agy", updatedAt: now
+        )
+        let error = CodexAppServerConnectionError.outcomeUnknown(method: "initialize", id: .int(1), cause: "timeout")
+        guard case .failed(let message) = workspaceSessionLoadFailureDisposition(error, runtimeProvider: "agy") else {
+            return XCTFail("Antigravity handshake failures must be retryable")
+        }
+        for hasRows in [false, true] {
+            var retries = 0
+            let width: CGFloat = hasRows ? 744 : 390
+            let height: CGFloat = 540
+            let view = WorkspaceDetailView(
+                statusLine: EmptyView(), showsStatusLine: false, showsInlineRuntimePicker: false,
+                recentSessions: hasRows ? [saved] : [], unreadHistorySessionIDs: [], sessionLoadState: .failed(message),
+                hasInitialSessionContent: hasRows, canLoadMoreSessions: false, browseScope: .constant(.single(.agy)),
+                confirmedRuntimeProviders: ["agy", "claude"], onRetryUnavailable: { _ in false },
+                currentDate: { now }, onRefreshSessions: { retries += 1 }, onLoadMoreSessions: {},
+                onStartSession: { _ in }, onOpenSession: { _ in }
+            )
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.compactWorkspaceWidth, width)
+            .environment(\.workbenchHasCompactTabBar, width < 600)
+            .environment(\.colorScheme, hasRows ? .dark : .light)
+            .frame(width: width, height: height)
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            func element(_ name: String) -> NSObject? {
+                findAccessibilityElement(identifier: "workspace.\(name)", in: host.view)
+            }
+            let ready = await waitUntil(timeout: .seconds(4)) {
+                window.layoutIfNeeded()
+                host.view.layoutIfNeeded()
+                return element("runtimeRetry")?.accessibilityFrame.isEmpty == false
+                    && (!hasRows || element("session.agy-example")?.accessibilityFrame.isEmpty == false)
+            }
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = hasRows ? "workspace-agy-saved" : "workspace-agy-empty"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertTrue(ready)
+            let retry = try XCTUnwrap(element("runtimeRetry"))
+            XCTAssertEqual(retry.accessibilityLabel, L10n.text("ui.reload"))
+            if hasRows {
+                let firstRow = try XCTUnwrap(element("session.agy-example"))
+                XCTAssertLessThanOrEqual(retry.accessibilityFrame.maxY, firstRow.accessibilityFrame.minY)
+            }
+            XCTAssertTrue(retry.accessibilityActivate())
+            let invoked = await waitUntil(timeout: .seconds(1)) { retries == 1 }
+            XCTAssertTrue(invoked)
+        }
+    }
+
     func testTabletDirectoryScopeAndContinuousRecentSessions() async throws {
         let now = Date(timeIntervalSince1970: 1_785_105_600)
         let sessions = [("整理项目笔记", 2), ("检查界面布局", 14), ("更新工作区设置", 16)].map { title, hours in

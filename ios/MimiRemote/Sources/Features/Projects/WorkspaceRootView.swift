@@ -979,6 +979,9 @@ struct WorkspaceRootView: View {
             cause: .scopeChange
         )
         let cancelledSet = Set(cancelledKeys)
+        for key in cancelledKeys where sessionLoadStates[key]?.isLoading == true {
+            sessionLoadStates[key] = fallbackSessionLoadState(for: key)
+        }
         sessionLoadInvocationTokens.remove {
             cancelledSet.contains($0) || $0.workspaceID == cancelledWorkspaceID
         }
@@ -1209,6 +1212,13 @@ struct WorkspaceRootView: View {
         )
     }
 
+    private func canCommitWorkspaceSessions(for key: WorkspaceSessionPresentationKey) -> Bool {
+        !Task.isCancelled && sessionRefreshOwner.isActive
+            && !appStore.hasNoConfiguredHost && !appStore.isCredentialMemorySuspended
+            && appStore.activeHostScope == key.hostScope
+            && sessionStore.sidebarProjects.contains { $0.id == key.workspaceID && $0.path == key.workspacePath }
+    }
+
     private func loadMoreWorkspaceSessions(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey
@@ -1225,6 +1235,14 @@ struct WorkspaceRootView: View {
             targetVisibleLimit: targetVisibleLimit,
             remoteHasMore: pageState.hasMore
         ) {
+            // 重新加载会替换整个首屏。旧游标请求不得覆盖新首屏或把刚消失的错误横幅写回来。
+            guard !sessionLoadState(for: presentationKey).isLoading,
+                  canCommitWorkspaceSessions(for: presentationKey) else { return }
+            let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
+            let isCurrent = {
+                sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey)
+                    && canCommitWorkspaceSessions(for: presentationKey)
+            }
             do {
                 let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
                     workspaceID: project.id, runtime: presentationKey.runtimeProvider,
@@ -1236,15 +1254,19 @@ struct WorkspaceRootView: View {
                         runtimeProvider: presentationKey.runtimeProvider,
                         cursor: pageState.nextCursor,
                         limit: SessionStore.expandedSessionPageLimit,
-                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id)),
+                        isRequestCurrent: presentationKey.runtimeProvider == "agy" ? isCurrent : nil
                     )
                 }
+                guard isCurrent() else { return }
                 pageState.append(page)
                 runtimeSessionPagesByKey[presentationKey] = pageState
                 sessionLoadStates[presentationKey] = .loaded
             } catch {
-                guard !isCancellationError(error) else { return }
-                sessionLoadStates[presentationKey] = .failed(UserFacingError(error).message)
+                guard isCurrent(), case .failed(let message) = workspaceSessionLoadFailureDisposition(
+                    error, runtimeProvider: presentationKey.runtimeProvider
+                ) else { return }
+                sessionLoadStates[presentationKey] = .failed(message)
             }
         }
 
@@ -1406,6 +1428,10 @@ struct WorkspaceRootView: View {
         defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         // 每个 Runtime 独立占有提交 token；切换筛选不会让旧请求覆盖当前 Runtime 的缓存。
         let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
+        let isCurrent = {
+            sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey)
+                && canCommitWorkspaceSessions(for: presentationKey)
+        }
         let canonicalSessionIDsBeforeLoad = Set<SessionID>(
             sessionStore.directoryScopedSessions(
                 workspaceID: project.id,
@@ -1417,25 +1443,28 @@ struct WorkspaceRootView: View {
             workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, isRetry: false
         )
         do {
+            // 仅在通道配置曾不可用时重读配置。单助手握手失败直接重试该助手，保留其余连接。
+            if restartFromFirst, presentationKey.runtimeProvider == "agy",
+               sessionStore.runtimeChannelDiagnosticsByProvider["agy"] != nil
+                || sessionStore.confirmedUnavailableRuntimeProviders.contains("agy") {
+                _ = await sessionStore.retryRuntimeAvailability("agy")
+                guard isCurrent() else { throw CancellationError() }
+            }
             let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(rpcContext) {
                 try await sessionStore.workspaceRuntimeSessionsPage(
                     projectID: project.id,
                     runtimeProvider: presentationKey.runtimeProvider,
                     cursor: nil,
                     limit: SessionStore.initialSessionPageLimit,
-                    restartFromFirst: restartFromFirst
+                    restartFromFirst: restartFromFirst,
+                    isRequestCurrent: presentationKey.runtimeProvider == "agy" ? isCurrent : nil
                 )
             }
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
                 logicalOutcome = .superseded
                 return
             }
-            guard !Task.isCancelled,
-                  appStore.activeHostScope == presentationKey.hostScope,
-                  sessionStore.sidebarProjects.contains(where: {
-                      $0.id == project.id && $0.path == presentationKey.workspacePath
-                  })
-            else {
+            guard canCommitWorkspaceSessions(for: presentationKey) else {
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
                 logicalOutcome = .cancelled
                 return
@@ -1454,7 +1483,12 @@ struct WorkspaceRootView: View {
                 logicalOutcome = .superseded
                 return
             }
-            switch workspaceSessionLoadFailureDisposition(error) {
+            guard canCommitWorkspaceSessions(for: presentationKey) else {
+                sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
+                return
+            }
+            switch workspaceSessionLoadFailureDisposition(error, runtimeProvider: presentationKey.runtimeProvider) {
             case .cancelled:
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
                 logicalOutcome = .cancelled
