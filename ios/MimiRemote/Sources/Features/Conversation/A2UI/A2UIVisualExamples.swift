@@ -85,6 +85,28 @@ enum A2UIVisualExamples {
         ], data: ["checked": 28])
     }
 
+    #if DEBUG
+    /// 同一 surface 和字段 ID 可在不同卡片里独立选择和配色。
+    static func accentSample(tint: String?, checklistTint: String?) -> String {
+        func ring(_ id: String, source: String, tint: String?) -> Object {
+            var props: Object = ["label": source, "source": source]
+            if let tint { props["tint"] = tint }
+            return visual(id, "ProgressRing", props)
+        }
+        return document("colors", [
+            ["id": "root", "component": "Column", "children": ["dial", "progress", "items", "tasks"]],
+            ring("dial", source: "progress", tint: tint),
+            ["id": "progress", "component": "ChoicePicker", "label": "Progress", "variant": "mutuallyExclusive",
+             "displayStyle": "chips", "value": ["@path": "/percent"],
+             "options": ["25%", "50%", "75%", "100%"].map { ["label": $0, "value": $0] }],
+            ring("items", source: "tasks", tint: checklistTint),
+            ["id": "tasks", "component": "ChoicePicker", "label": "Checklist", "variant": "multipleSelection",
+             "displayStyle": "checkbox", "value": ["@path": "/tasks"],
+             "options": [["label": "Design", "value": "design"], ["label": "Review", "value": "review"]]],
+        ], data: ["percent": ["25%"], "tasks": ["design"]])
+    }
+    #endif
+
     private static func visual(_ id: String, _ name: String, _ properties: Object) -> Object {
         properties.merging(["id": id, "component": name, "@catalogId": A2UIVisualSchema.catalogID]) { _, new in new }
     }

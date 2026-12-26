@@ -46,6 +46,30 @@ final class A2UIFormStateAndReviewTests: XCTestCase, HostedAccessibilityQuerying
         XCTAssertEqual(runtimeMsg2.surfaceViewModel.dataModel.get("/deploy/lane"), .array([.string("staging")]))
     }
 
+    func testReadOnlyVisualReplayUsesOriginalSelectionAndCannotOpenDraftReview() throws {
+        let session = makeStore(writable: false)
+        let scope = A2UICardScope(
+            hostScope: session.appStore.activeHostScope, sessionID: "thread", messageID: "history", blockOrdinal: 0
+        )
+        let forms = A2UIFormSessionStore()
+        let data = Data(A2UIVisualExamples.progress.utf8)
+        forms.load(data: data, for: scope)
+        let live = try XCTUnwrap(forms.runtime(for: scope))
+        live.applyPreset(10, for: "checks")
+        XCTAssertEqual(live.valuesByFieldID["checks"], .number(10))
+        XCTAssertNil(forms.captureReviewSnapshot(for: scope, sessionStore: session))
+
+        forms.evict(scope: scope)
+        forms.load(data: data, for: scope)
+        let replay = try XCTUnwrap(forms.runtime(for: scope))
+        let ring = try XCTUnwrap(replay.visibleRingsByFieldID["checks"])
+        XCTAssertEqual(ring.tint, 0x385BBA)
+        XCTAssertEqual(replay.fraction(for: ring) ?? -1, 0.7, accuracy: 1e-6)
+        XCTAssertFalse(replay.hasUserEdits)
+        XCTAssertNil(forms.captureReviewSnapshot(for: scope, sessionStore: session))
+        XCTAssertTrue(session.composerDraft(for: .session("thread")).text.isEmpty)
+    }
+
     func testThreeWayMergeOptionReorderPreservesSelectionsWithoutConflict() throws {
         let formStore = A2UIFormSessionStore()
         let scope = A2UICardScope(hostScope: hostA, sessionID: "thread", messageID: "m1", blockOrdinal: 0)
