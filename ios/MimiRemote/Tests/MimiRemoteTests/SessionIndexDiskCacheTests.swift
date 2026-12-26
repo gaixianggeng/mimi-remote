@@ -1828,6 +1828,52 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         XCTAssertFalse(encoded.contains("Live codex"))
     }
 
+    func testLiveCodexRowBeforeListEnablesDesktopProbeAndReceiptForCachedPreview() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "live-codex")
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/tmp/ws", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let cached = makeCachedRecord(id: "held", projectID: workspace.id, status: "history", recencyAt: now)
+        XCTAssertTrue(cache.save(profileID: profileID, records: [cached], capturedAt: now))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent,
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: makeIsolatedDefaults()),
+            clientFactory: { MockSessionStoreClient(projects: [workspace.project], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(store.isCachedPreviewSession(cached.id))
+        XCTAssertNil(store.sessionsByID[cached.id]?.codexStateConnection)
+        store.desktopStatusRows.show(cached.id)
+
+        // 横向翻页可暂缓列表提交，运行时刷新额度时已能通过 .session 推送同一行。
+        let connection = UUID()
+        var live = makeSession(
+            id: cached.id, projectID: workspace.id, title: "Live", status: "history",
+            source: "codex", runtimeProvider: "codex", resumeID: cached.id, updatedAt: now
+        )
+        live.codexStateConnection = connection
+        live.writerHeldElsewhere = true
+        live.desktopTurn = .unknown
+        app.sessionIndexObserver?(live)
+        XCTAssertFalse(store.isCachedPreviewSession(cached.id))
+        let row = try XCTUnwrap(store.sessionsByID[cached.id])
+        XCTAssertTrue(row.isWriterHeldElsewhere)
+        XCTAssertEqual(row.codexStateConnection, connection)
+        XCTAssertEqual(row.desktopTurn, .unknown)
+        XCTAssertEqual(store.desktopProbes(now: now, activeConnection: connection).map(\.id), [cached.id])
+
+        let receipt = try XCTUnwrap(CodexReadReceipt(.object([
+            "revision": .string("v2"), "firstUnread": .object(["type": .string("threadStart")])
+        ]), connectionID: connection, observed: 2))
+        app.codexReceiptObserver?(cached.id, receipt)
+        XCTAssertEqual(store.sessionsByID[cached.id]?.codexReceipt, receipt)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(cached.id))
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
     func testDiskPayloadExcludesLocalEchoOptimisticThreadsAndSensitiveFreeText() async throws {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "projection")
