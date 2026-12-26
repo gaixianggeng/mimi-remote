@@ -1183,6 +1183,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .font(themeStore.uiFont(.caption, weight: .semibold))
                     .frame(minWidth: 44, minHeight: 44)
                     .fixedSize()
+                    .contentShape(Rectangle())
             }
             .accessibilityIdentifier("workspace.runtimeRetry")
         }
