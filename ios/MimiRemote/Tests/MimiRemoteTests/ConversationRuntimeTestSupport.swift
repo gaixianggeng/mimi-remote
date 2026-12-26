@@ -1438,14 +1438,15 @@ func assertStabilizedConversationSnapshot<Content: View>(
     if warmUpRenderer { _ = drawSnapshot() }
     var image = drawSnapshot()
     if waitForStableGlass {
-        // 托盘布局完成后，系统玻璃的阴影仍会变化。跨过合成周期比较原始像素，
-        // 不能用连续两次同步绘制判断稳定，也不能拿基线挑选通过的帧。
+        // 首帧和第一次采样可能都早于玻璃阴影的合成。首帧只触发绘制，
+        // 之后跨周期比较原始像素，不用基线挑选通过的帧。
+        var previous: CFData?
         while true {
             try await Task.sleep(for: .milliseconds(300))
-            let previous = try XCTUnwrap(image.cgImage?.dataProvider?.data, file: file, line: line)
             image = drawSnapshot()
             let current = try XCTUnwrap(image.cgImage?.dataProvider?.data, file: file, line: line)
-            if CFEqual(previous, current) { break }
+            if let previous, CFEqual(previous, current) { break }
+            previous = current
             guard ContinuousClock.now < deadline else {
                 return XCTFail("托盘材质未稳定", file: file, line: line)
             }
