@@ -1438,7 +1438,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     if warmUpRenderer { _ = drawSnapshot() }
     var image = drawSnapshot()
     if waitForStableGlass {
-        // 窄屏托盘布局完成后，系统玻璃的阴影仍会变化。跨过合成周期比较原始像素，
+        // 托盘布局完成后，系统玻璃的阴影仍会变化。跨过合成周期比较原始像素，
         // 不能用连续两次同步绘制判断稳定，也不能拿基线挑选通过的帧。
         while true {
             try await Task.sleep(for: .milliseconds(300))

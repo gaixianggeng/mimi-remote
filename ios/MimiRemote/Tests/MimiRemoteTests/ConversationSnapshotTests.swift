@@ -1339,7 +1339,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         // SwiftUI 离屏绘制会跳过材质模糊，必须把文字和托盘放进同一个可见窗口。
         try await assertStabilizedConversationSnapshot(
-            of: view, size: CGSize(width: 760, height: 360), precision: 0.995, scheme: .dark, warmUpRenderer: true
+            of: view, size: CGSize(width: 760, height: 360), precision: 0.995, scheme: .dark, waitForStableGlass: true
         )
     }
 
