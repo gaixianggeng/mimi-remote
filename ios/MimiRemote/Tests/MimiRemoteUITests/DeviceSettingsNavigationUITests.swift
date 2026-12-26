@@ -9,6 +9,10 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         app = XCUIApplication()
+        if name.contains("testQuotaHeader") {
+            try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "展开和收起侧栏需要 iPad")
+            return
+        }
         if name.contains("FirstConnection") {
             app.launchArguments = ["-app.language", "zh-Hans"]
             app.launch()
@@ -70,9 +74,55 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        capture("final")
+        if app.state == .runningForeground { capture("final") }
         XCUIDevice.shared.orientation = .portrait
         app.terminate()
+    }
+
+    func testQuotaHeaderAcrossSidebarWidthsAndTextSizes() {
+        for language in ["en", "zh-Hans"] {
+            for size in [UIContentSizeCategory.accessibilityExtraExtraExtraLarge, .large] {
+                app.launchArguments = [
+                    "--debug-skip-pairing", "--debug-seed-store-ui", "--debug-seed-ui", "--debug-open-me",
+                    "-app.language", language, "-UIPreferredContentSizeCategoryName", size.rawValue
+                ]
+                app.launch()
+                XCTAssertTrue(element("settings.tokenUsage.title").waitForExistence(timeout: 15))
+                let show = element("sidebar.show")
+                if show.exists { show.tap() }
+                let collapse = app.buttons[language == "en" ? "Collapse conversation list" : "收起会话列表"]
+                XCTAssertTrue(collapse.waitForExistence(timeout: 8))
+                assertQuotaHeader(language: language, size: size, sidebar: "expanded")
+                collapse.tap()
+                XCTAssertTrue(show.waitForExistence(timeout: 8))
+                assertQuotaHeader(language: language, size: size, sidebar: "collapsed")
+                show.tap()
+                XCTAssertTrue(collapse.waitForExistence(timeout: 8))
+            }
+        }
+    }
+
+    private func assertQuotaHeader(language: String, size: UIContentSizeCategory, sidebar: String) {
+        let title = element("settings.tokenUsage.title")
+        let computer = element("settings.tokenUsage.computerName")
+        let refresh = app.buttons["settings.tokenUsage.refresh"]
+        XCTAssertEqual(title.label, language == "en" ? "Remaining Quota" : "剩余额度")
+        XCTAssertEqual(computer.label, "Demo Mac Studio")
+        XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 12))
+        // 等侧栏切换时的临时提示消失再检查整行和留图。
+        XCTAssertTrue(element("inAppToast").waitForNonExistence(timeout: 10))
+        XCTAssertTrue(refresh.isHittable)
+        XCTAssertEqual(refresh.label, language == "en" ? "Refresh Token usage" : "刷新 Token 用量")
+        XCTAssertGreaterThanOrEqual(refresh.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(refresh.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(refresh.frame.minX - max(title.frame.maxX, computer.frame.maxX), 7)
+        XCTAssertFalse(title.frame.intersects(computer.frame))
+        if size == .large {
+            XCTAssertEqual(title.frame.midY, computer.frame.midY, accuracy: 1)
+        } else {
+            XCTAssertGreaterThan(title.frame.height, 32, "确认本轮确实以辅助字号启动")
+        }
+        capture("quota-\(language)-\(size.rawValue)-\(sidebar)")
     }
 
     func testCompactMeSheetClosesFromToolbar() {
