@@ -6,7 +6,7 @@ extension GuidanceSendLifecycleTests {
     func testSeededGuidanceAndHistoryInterleavings() async throws {
         // 复现失败时只保留日志中的 seed。包含前台/后台投递、先回显/先 ACK 和迟到的历史首屏。
         for seed: UInt64 in [1, 476, 639, 743, 783] {
-            try await Replay(seed: seed, appStore: makeIsolatedAppStore()).run()
+            try await Replay(seed: seed).run()
         }
     }
 }
@@ -17,25 +17,31 @@ private enum Step: String {
 
     static func schedule(seed: UInt64) -> [Step] {
         // 只规定因果关系。用户导航、旧回合的用量补发、历史读取和发送回执可以互相超越。
-        var pending: [(step: Step, requires: [Step])] = [
+        seededSessionSteps(seed: seed, pending: [
             (.guide, []), (.back, []), (.openHistory, [.back]),
             (.leaveHistory, [.openHistory]), (.historyPage, [.openHistory]), (.previousUsage, [.openHistory]),
             (.fallback, [.guide]), (.ack, [.fallback]), (.notification, [.leaveHistory, .fallback]),
             (.turnStarted, [.notification]), (.echo, [.turnStarted]), (.replayEcho, [.echo]),
             (.interrupt, [.turnStarted]), (.staleCompletion, [.turnStarted])
-        ]
-        var state = seed
-        var result: [Step] = []
-        while !pending.isEmpty {
-            // 固定候选顺序和取样算法，避免依赖 Set 遍历顺序或标准库 shuffle 的实现。
-            let ready = pending.indices.filter { pending[$0].requires.allSatisfy(result.contains) }
-            precondition(!ready.isEmpty, "时序依赖成环")
-            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            let index = ready[Int((state >> 32) % UInt64(ready.count))]
-            result.append(pending.remove(at: index).step)
-        }
-        return result
+        ])
     }
+}
+
+func seededSessionSteps<Operation: Equatable>(
+    seed: UInt64, pending: [(step: Operation, requires: [Operation])]
+) -> [Operation] {
+    var state = seed
+    var pending = pending
+    var result: [Operation] = []
+    while !pending.isEmpty {
+        // 固定候选顺序和取样算法，避免依赖 Set 遍历顺序或标准库 shuffle 的实现。
+        let ready = pending.indices.filter { pending[$0].requires.allSatisfy(result.contains) }
+        precondition(!ready.isEmpty, "时序依赖成环")
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let index = ready[Int((state >> 32) % UInt64(ready.count))]
+        result.append(pending.remove(at: index).step)
+    }
+    return result
 }
 
 @MainActor
@@ -66,7 +72,7 @@ private final class Replay {
         "seed=\(seed) steps=\(trace.map(\.rawValue).joined(separator: " → "))"
     }
 
-    init(seed: UInt64, appStore: AppStore) {
+    init(seed: UInt64) {
         self.seed = seed
         let project = makeProject(id: "replay")
         chat = makeSession(id: "chat", projectID: project.id, title: "对话",
@@ -81,13 +87,11 @@ private final class Replay {
             return await iterator.next() ?? HistoryMessagesPage(messages: [])
         }
 
-        appStore.token = "fixture"
         var createdSockets: [MockWebSocketClient] = []
         sockets = { createdSockets }
-        store = SessionStore(
-            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
-            clientFactory: { client },
-            webSocketFactory: {
+        store = makeSessionReplayStore(
+            clientFactory: { _ in client },
+            webSocketFactory: { _ in
                 let socket = MockWebSocketClient()
                 createdSockets.append(socket)
                 return socket
@@ -133,7 +137,7 @@ private final class Replay {
                 let background = try XCTUnwrap(store.queuedSessionSockets[chat.id] as? MockWebSocketClient, context)
                 background.emitStatus(.connected)
             }
-            try await waitUntil("原会话收到引导") { sockets().contains { !$0.sentGuidance.isEmpty } }
+            try await waitForSessionReplay("原会话收到引导", context) { sockets().contains { !$0.sentGuidance.isEmpty } }
             let socket = try XCTUnwrap(sockets().first { !$0.sentGuidance.isEmpty }, context)
             sender = socket
             clientID = try XCTUnwrap(socket.sentGuidance.first?.clientMessageID, context)
@@ -144,7 +148,7 @@ private final class Replay {
             store.returnToSessionList()
         case .openHistory:
             opening = Task { await store.selectSession(history) }
-            try await waitUntil("历史首屏请求发出") { client.requestedMessageSessionIDs.contains(history.id) }
+            try await waitForSessionReplay("历史首屏请求发出", context) { client.requestedMessageSessionIDs.contains(history.id) }
         case .historyPage:
             page.continuation.yield(HistoryMessagesPage(messages: rows))
             page.continuation.finish()
@@ -156,12 +160,12 @@ private final class Replay {
         case .fallback:
             // #639：服务端发现旧回合已结束，steer 在发 RPC 前改为新 turn。
             sender?.onGuidanceFallbackToTurnStart?(clientID)
-            try await waitUntil("本地引导解除旧回合绑定") {
+            try await waitForSessionReplay("本地引导解除旧回合绑定", context) {
                 chatMessages.first?.userDelivery == nil && chatMessages.first?.turnID == nil
             }
         case .ack:
             sender?.onTurnSendOutcome?(clientID, .accepted(turnID: newTurn))
-            try await waitUntil("原连接的回执完成") { store.pendingGuidanceBySessionID[chat.id] == nil }
+            try await waitForSessionReplay("原连接的回执完成", context) { store.pendingGuidanceBySessionID[chat.id] == nil }
         case .notification:
             let result = await store.openSessionFromNotification(.current(
                 profileID: store.appStore.notificationRoutingProfileID, projectID: chat.projectID, sessionID: chat.id
@@ -211,7 +215,7 @@ private final class Replay {
         let socket = try XCTUnwrap(store.webSocket as? MockWebSocketClient, context)
         XCTAssertEqual(socket.connectedSessionIDs, [chat.id], context)
         socket.emitStatus(.connected)
-        try await waitUntil("会话已连接") { store.webSocketStatus == .connected }
+        try await waitForSessionReplay("会话已连接", context) { store.webSocketStatus == .connected }
     }
 
     private func deliver(_ event: AgentEvent) async {
@@ -263,15 +267,64 @@ private final class Replay {
             XCTAssertEqual(chatMessages.first?.sendStatus, trace.contains(.echo) ? .confirmed : .sent, context)
         }
     }
+}
 
-    private func waitUntil(_ description: String, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition() {
-            guard ContinuousClock.now < deadline else {
-                XCTFail("等待超时：\(description) \(context)")
-                throw MockError.timeout
-            }
-            await Task.yield()
+@MainActor
+func waitForSessionReplay(_ description: String, _ context: String, _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() {
+        guard ContinuousClock.now < deadline else {
+            XCTFail("等待超时：\(description) \(context)")
+            throw MockError.timeout
         }
+        await Task.yield()
     }
+}
+
+// 重放不需要持久化。两组测试都让真实 Store 的读写只落在本轮种子的内存中。
+@MainActor
+func makeSessionReplayStore(
+    clientFactory: @escaping (AppStore) -> any SessionStoreAPIClient,
+    webSocketFactory: @escaping (AppStore) -> MockWebSocketClient
+) -> SessionStore {
+    let defaults = ReplayDefaults()
+    let app = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()))
+    app.token = "fixture"
+    return SessionStore(
+        appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+        recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+        workspaceAppearanceStore: WorkspaceAppearanceStore(defaults: defaults),
+        sessionListPreferenceStore: SessionListPreferenceStore(defaults: defaults),
+        sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults),
+        sessionControlStateStore: SessionControlStateStore(defaults: defaults),
+        sessionReminderStore: SessionReminderStore(defaults: defaults),
+        carStatusSnapshotCoordinator: CarStatusSnapshotCoordinator(
+            selectionDefaults: defaults, sharedDefaults: nil, reloadTimelines: {}
+        ),
+        historySavingsNoticeStore: HistorySavingsNoticeStore(defaults: defaults),
+        queuedTurnStore: ReplayQueue(),
+        clientFactory: { clientFactory(app) }, webSocketFactory: { webSocketFactory(app) }
+    )
+}
+
+private final class ReplayDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+
+    override func object(forKey key: String) -> Any? { lock.withLock { values[key] } }
+    override func string(forKey key: String) -> String? { object(forKey: key) as? String }
+    override func data(forKey key: String) -> Data? { object(forKey: key) as? Data }
+    override func set(_ value: Any?, forKey key: String) { lock.withLock { values[key] = value } }
+    override func removeObject(forKey key: String) { lock.withLock { values[key] = nil } }
+}
+
+private final class ReplayQueue: QueuedTurnPersisting {
+    private var snapshots: [String: QueuedTurnProfileSnapshot] = [:]
+
+    func load(profileID: String) -> QueuedTurnProfileSnapshot {
+        snapshots[profileID] ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
+    }
+
+    func save(_ snapshot: QueuedTurnProfileSnapshot) { snapshots[snapshot.profileID] = snapshot }
+    func remove(profileID: String) { snapshots[profileID] = nil }
 }
