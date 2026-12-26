@@ -2813,6 +2813,9 @@ extension ConversationDataFlowTests {
         let retried = await store.retryFailedUserMessage(failedMessage)
 
         XCTAssertTrue(retried)
+        let repeated = await store.retryFailedUserMessage(failedMessage)
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(store.selectedQueuedTurns.count, 1)
         XCTAssertTrue(sockets[0].sentInputs.isEmpty)
         XCTAssertTrue(sockets[0].sentTurns.isEmpty)
         XCTAssertEqual(store.selectedQueuedTurns.first?.clientMessageID, "client-retry")
@@ -3018,9 +3021,13 @@ extension ConversationDataFlowTests {
             turnPayload: payload
         )
 
-        let retried = await store.retryFailedUserMessage(try XCTUnwrap(conversationStore.messages(for: running.id).first))
+        let failed = try XCTUnwrap(conversationStore.messages(for: running.id).first)
+        let retried = await store.retryFailedUserMessage(failed)
 
         XCTAssertTrue(retried)
+        let repeated = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(sockets[0].sentTurns.count, 1)
         let sent = try XCTUnwrap(sockets[0].sentTurns.first)
         XCTAssertEqual(sent.clientMessageID, "client-rich-retry")
         XCTAssertEqual(sent.payload.input, payload.input)

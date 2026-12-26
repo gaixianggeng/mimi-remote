@@ -1224,6 +1224,7 @@ extension SessionStore {
         runningDelivery: RunningTurnDelivery = .queued,
         queuedIntent: QueuedTurnIntent? = nil,
         permissionSelection: ComposerPermissionSelectionSnapshot? = nil,
+        retryClientMessageID: ClientMessageID? = nil,
         submissionContext suppliedSubmissionContext: TurnSubmissionContext? = nil
     ) async -> Bool {
         let submissionContext = suppliedSubmissionContext ?? captureTurnSubmissionContext()
@@ -1268,13 +1269,15 @@ extension SessionStore {
                 isLoading = false
             }
         }
+        // 重试复用失败行，普通发送（包括内容相同的两次发送）仍各自生成新 ID。
+        let clientMessageID = retryClientMessageID ?? UUID().uuidString
         // 普通首发与目标首发共用 createSession 的草稿锁和模型解析，避免在加锁前等待目录。
         if let localDraft = targetSession, localDraft.isLocalDraft {
             return await createSession(
                 projectID: localDraft.projectID,
                 payload: payload,
                 resume: nil,
-                clientMessageID: UUID().uuidString,
+                clientMessageID: clientMessageID,
                 permissionSelection: permissionSelection,
                 replacingLocalDraft: localDraft,
                 submissionContext: submissionContext,
@@ -1311,8 +1314,11 @@ extension SessionStore {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            let clientMessageID = UUID().uuidString
             if runningDelivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
+                if let retryClientMessageID,
+                   queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == retryClientMessageID }) {
+                    return false
+                }
                 let queueCount = queuedRunningTurnsBySessionID[session.id]?.count ?? 0
                 guard queueCount < Self.queuedTurnLimitPerSession else {
                     setErrorMessage(L10n.format("ui.each_session_retains_a_maximum_of_value_messages", Self.queuedTurnLimitPerSession))
@@ -1344,6 +1350,8 @@ extension SessionStore {
                 }) else {
                     return false
                 }
+                // 解析模型期间也可能出现新队列，此时重试行同样要切到排队态。
+                if retryClientMessageID != nil { showQueuedRetry(item) }
                 // 已经可靠落盘的队列消息就是一次用户活动；无需等待稍后的 WebSocket 派发才更新最近顺序。
                 setSessionRecentActivityProjection(sessionID: session.id, clientMessageID: clientMessageID)
                 // 运行中即使暂时缺 turn ID 也要等当前回复结束（#751），提示不能说「正在准备发送」。
@@ -1423,7 +1431,7 @@ extension SessionStore {
             projectID: projectID,
             payload: payload,
             resume: resume,
-            clientMessageID: UUID().uuidString,
+            clientMessageID: clientMessageID,
             permissionSelection: permissionSelection,
             submissionContext: submissionContext,
             ifCurrent: submissionContext.selectionLease
@@ -1496,22 +1504,28 @@ extension SessionStore {
     }
 
     @discardableResult
-    func retryFailedUserMessage(_ message: ConversationMessage) async -> Bool {
-        guard message.role == .user, message.sendStatus == .failed else {
-            return false
-        }
+    func retryFailedUserMessage(_ snapshot: ConversationMessage) async -> Bool {
+        // 旧按钮的回调可能在首次重试已入队、已发送甚至已切换会话后才执行。
+        guard snapshot.role == .user, snapshot.sendStatus == .failed,
+              let session = selectedSession,
+              let message = conversationStore.failedUserMessage(id: snapshot.id, sessionID: session.id),
+              message.updatedAt == snapshot.updatedAt,
+              retryingUserMessageIDs.insert(message.id).inserted else { return false }
+        defer { retryingUserMessageIDs.remove(message.id) }
+
         let prompt = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            return false
-        }
+        guard !prompt.isEmpty else { return false }
         if let notice = selectedQuotaNotice, notice.blocksSending {
             setErrorMessage(notice.message)
             return false
         }
+        let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
+        let context = captureTurnSubmissionContext()
+        guard let clientMessageID = message.clientMessageID else {
+            return await retryLegacyUserMessage(message.id, sessionID: session.id, payload: payload, context: context)
+        }
 
-        if let session = selectedSession,
-           let clientMessageID = message.clientMessageID,
-           session.isRunning
+        if session.isRunning
             || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
             || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
             || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
@@ -1519,8 +1533,10 @@ extension SessionStore {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
-            let resolvedPayload = await payloadResolvingRequiredModel(payload)
+            let resolvedPayload = await payloadResolvingRequiredModel(payload, submissionContext: context)
+            guard isSubmissionHostCurrent(context),
+                  !queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == clientMessageID }),
+                  conversationStore.failedUserMessage(id: message.id, sessionID: session.id) != nil else { return false }
             if let error = RuntimeFeatureSupport.submissionError(for: resolvedPayload, session: session) {
                 setErrorMessage(error)
                 return false
@@ -1599,14 +1615,7 @@ extension SessionStore {
                 }) else {
                     return false
                 }
-                conversationStore.appendLocalUser(
-                    item.previewText,
-                    sessionID: session.id,
-                    clientMessageID: clientMessageID,
-                    sendStatus: .local,
-                    turnPayload: resolvedPayload,
-                    userDelivery: .queued
-                )
+                showQueuedRetry(item)
                 setSessionListProjection(
                     sessionID: session.id,
                     preview: prompt,
@@ -1664,22 +1673,13 @@ extension SessionStore {
             return true
         }
 
-        // 会话已经结束或失败时，普通发送会生成新 ID。权限重试必须先把旧要求原子迁移成
-        // 这次请求的 pending boundary，并继续复用原 client_message_id 等精确 started。
-        guard let clientMessageID = message.clientMessageID else {
-            return await sendTurn(message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt))
-        }
+        // 权限重试必须先把旧要求原子迁移成这次请求的 pending boundary，等精确 started。
         let persistedRetryRequirement = permissionTurnRetryRequirementsByClientMessageID[clientMessageID]
         let originalPendingLocation = pendingPermissionTurnBoundaryLocation(clientMessageID: clientMessageID)
         guard let retryRequirement = persistedRetryRequirement ?? originalPendingLocation?.boundary else {
-            return await sendTurn(message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt))
+            return await sendTurn(payload, retryClientMessageID: clientMessageID, submissionContext: context)
         }
-        let resume = selectedSession
-        guard let projectID = resume?.projectID ?? selectedProjectID else {
-            setErrorMessage(L10n.text("ui.please_select_the_project_first"))
-            return false
-        }
-        let targetSessionID = resume?.id ?? retryRequirement.sessionID
+        let targetSessionID = session.id
         let reboundBoundary = PendingPermissionTurnBoundary(
             sessionID: targetSessionID,
             clientMessageID: clientMessageID,
@@ -1699,14 +1699,15 @@ extension SessionStore {
         }
 
         let didSend = await createSession(
-            projectID: projectID,
-            payload: message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt),
-            resume: resume,
+            projectID: session.projectID,
+            payload: payload,
+            resume: session,
             clientMessageID: clientMessageID
         )
         guard !didSend else {
             return true
         }
+        guard isSubmissionHostCurrent(context) else { return false }
         _ = mutateAndPersistQueuedTurns {
             if let currentLocation = pendingPermissionTurnBoundaryLocation(clientMessageID: clientMessageID) {
                 _ = removePendingPermissionTurnBoundary(

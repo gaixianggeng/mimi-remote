@@ -1408,6 +1408,151 @@ extension ConversationDataFlowTests {
         }
     }
 
+    func testRetryFailedMessageOnlySubmitsOnceUntilAnotherFailure() async throws {
+        let project = makeProject(id: "retry-once")
+        let session = makeSession(
+            id: "history", projectID: project.id, title: "重试", status: "history", source: "codex"
+        )
+        let delayed = DelayedCreateSessionClient(projects: [project], sessions: [session])
+        let next = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: {
+                if delayed.createPayloads.isEmpty { return delayed }
+                return next
+            },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.refreshSessionLibraryIndex()
+        await store.selectSession(session)
+        let conversation = store.conversationStore
+        conversation.appendLocalUser("重试", sessionID: session.id, clientMessageID: "original", sendStatus: .failed)
+        let failed = try XCTUnwrap(conversation.messages(for: session.id).first)
+
+        let first = Task { await store.retryFailedUserMessage(failed) }
+        await delayed.waitForCreateRequestCount(1)
+        // 两个入口都可能持有点击前的失败快照，此时第一笔请求还没有返回。
+        let duplicate = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(duplicate)
+        XCTAssertTrue(next.createPayloads.isEmpty)
+        XCTAssertEqual(delayed.createPayloads.first?.clientMessageID, "original")
+        XCTAssertEqual(conversation.messages(for: session.id).map(\.sendStatus), [.sending])
+
+        delayed.resolveCreate(with: .failure(URLError(.timedOut)))
+        let accepted = await first.value
+        XCTAssertFalse(accepted)
+        let failedAgain = try XCTUnwrap(conversation.messages(for: session.id).first)
+        XCTAssertEqual(failedAgain.sendStatus, .failed)
+        let staleTap = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(staleTap)
+        XCTAssertTrue(next.createPayloads.isEmpty)
+        next.createSessionResults = [.success(try makeCreateSessionResponse(session: session))]
+        let recovered = await store.retryFailedUserMessage(failedAgain)
+        XCTAssertTrue(recovered)
+        let afterSuccess = await store.retryFailedUserMessage(failedAgain)
+        XCTAssertFalse(afterSuccess)
+        XCTAssertEqual(next.createPayloads.count, 1)
+        XCTAssertEqual(conversation.messages(for: session.id).count, 1)
+    }
+
+    func testRetryDuringModelLookupIsPerMessageAndIgnoresOldButtons() async throws {
+        let project = makeProject(id: "retry-model")
+        let running = makeSession(
+            id: "running", projectID: project.id, title: "重试", status: "running",
+            source: "codex", activeTurnID: "active"
+        )
+        let gate = TurnSubmissionClientGate()
+        let client = TurnSubmissionGateClient(projects: [project], sessions: [running], gate: gate)
+        let conversation = ConversationStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: conversation, logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(running)
+        await store.selectSession(running)
+        conversation.appendLocalUser("相同内容", sessionID: running.id, clientMessageID: "tracked", sendStatus: .failed)
+        conversation.appendLocalUser("相同内容", sessionID: running.id, clientMessageID: nil, sendStatus: .failed)
+        let tracked = try XCTUnwrap(conversation.messages(for: running.id).first)
+        let legacy = try XCTUnwrap(conversation.messages(for: running.id).last)
+        let first = Task { await store.retryFailedUserMessage(tracked) }
+        await gate.waitForModelRequest()
+        let repeated = Task { await store.retryFailedUserMessage(tracked) }
+        let other = Task { await store.retryFailedUserMessage(legacy) }
+        await gate.resolveModels([])
+        let results = await [first.value, repeated.value, other.value]
+        XCTAssertEqual(results, [true, false, true])
+        let oldButton = await store.retryFailedUserMessage(legacy)
+        XCTAssertFalse(oldButton)
+        XCTAssertEqual(store.selectedQueuedTurns.count, 2)
+        XCTAssertEqual(store.selectedQueuedTurns.filter { $0.clientMessageID == "tracked" }.count, 1)
+        XCTAssertFalse(conversation.messages(for: running.id).contains { $0.sendStatus == .failed })
+    }
+
+    func testLegacyMessageRetryTimeoutLeavesOneRetryableMessage() async throws {
+        let project = makeProject(id: "retry-legacy")
+        let session = makeSession(
+            id: "legacy", projectID: project.id, title: "重试", status: "history", source: "codex"
+        )
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session],
+            createSessionResults: [.failure(URLError(.timedOut)), .success(try makeCreateSessionResponse(session: session))],
+            messagesResult: []
+        )
+        let conversation = ConversationStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: conversation, logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.refreshSessionLibraryIndex()
+        await store.selectSession(session)
+        conversation.appendLocalUser("旧消息", sessionID: session.id, clientMessageID: nil, sendStatus: .failed)
+        let legacy = try XCTUnwrap(conversation.messages(for: session.id).first { $0.sendStatus == .failed })
+        let timedOut = await store.retryFailedUserMessage(legacy)
+        XCTAssertFalse(timedOut)
+        let stale = await store.retryFailedUserMessage(legacy)
+        XCTAssertFalse(stale)
+        XCTAssertEqual(client.createPayloads.count, 1)
+        XCTAssertEqual(conversation.messages(for: session.id).map(\.sendStatus), [.failed])
+        let replacement = try XCTUnwrap(conversation.messages(for: session.id).first)
+        XCTAssertNotNil(replacement.clientMessageID)
+        let recovered = await store.retryFailedUserMessage(replacement)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(client.createPayloads.map(\.clientMessageID), [replacement.clientMessageID, replacement.clientMessageID])
+    }
+
+    func testRetrySwitchingToQueueDuringModelLookupUpdatesOriginalRow() async throws {
+        let project = makeProject(id: "retry-queue")
+        let session = makeSession(
+            id: "waiting", projectID: project.id, title: "重试", status: "history", source: "codex"
+        )
+        let gate = TurnSubmissionClientGate()
+        let client = TurnSubmissionGateClient(projects: [project], sessions: [session], gate: gate)
+        let conversation = ConversationStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: conversation, logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.refreshSessionLibraryIndex()
+        store.takeOverSession(session)
+        await store.selectSession(session)
+        conversation.appendLocalUser("重试入队", sessionID: session.id, clientMessageID: "retry", sendStatus: .failed)
+        let failed = try XCTUnwrap(conversation.messages(for: session.id).first)
+        let first = Task { await store.retryFailedUserMessage(failed) }
+        await gate.waitForModelRequest()
+        store.queuedTurnAwaitingStartSessionIDs.insert(session.id)
+        await gate.resolveModels([])
+        let accepted = await first.value
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(conversation.messages(for: session.id).map(\.sendStatus), [.local])
+        let duplicate = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(store.queuedTurns(sessionID: session.id).map(\.clientMessageID), ["retry"])
+    }
+
     func testFailedFirstSendKeepsDraftReconnectGuidanceUntilRetry() async throws {
         let project = makeProject(id: "draft-recovery")
         let created = makeSession(
