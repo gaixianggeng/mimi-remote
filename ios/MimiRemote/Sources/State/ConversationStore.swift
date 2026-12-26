@@ -650,6 +650,7 @@ final class ConversationStore: ObservableObject {
         messageUUIDByStableMessageID[key] = uuid
         applyAssistantDelta(
             text: delta.text,
+            utf8End: delta.utf8End,
             stableID: stableID,
             uuid: uuid,
             clientMessageID: metadata.clientMessageID,
@@ -664,6 +665,7 @@ final class ConversationStore: ObservableObject {
 
     private func applyAssistantDelta(
         text: String,
+        utf8End: Int?,
         stableID: MessageID,
         uuid: UUID,
         clientMessageID: ClientMessageID?,
@@ -681,6 +683,16 @@ final class ConversationStore: ObservableObject {
         }
 
         let index = messageIndex(stableID: stableID, sessionID: sessionID) ?? messageIndex(uuid: uuid, sessionID: sessionID)
+        var text = text
+        if let utf8End {
+            // 重连时快照可能已包含本段的开头；未刷新的增量也占据相同的位置。
+            let visible = index.flatMap { messagesByScopedSessionID[scopedSessionID]?[$0].contentByteCount } ?? 0
+            let covered = visible + (pendingAssistantDeltasBySessionID[scopedSessionID]?.text.utf8.count ?? 0)
+            guard utf8End > covered else { return }
+            if utf8End - covered < text.utf8.count {
+                text = String(decoding: text.utf8.suffix(utf8End - covered), as: UTF8.self)
+            }
+        }
         guard index != nil else {
             appendAssistantMessage(
                 text: text,

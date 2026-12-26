@@ -100,6 +100,7 @@ struct SessionRuntimePresentation: Equatable {
         case claude
         case antigravity = "agy"
         case deepSeek = "deepseek"
+        case pi
     }
 
     let kind: Kind
@@ -141,6 +142,8 @@ struct SessionRuntimePresentation: Equatable {
             return "Antigravity"
         case .deepSeek:
             return "DeepSeek"
+        case .pi:
+            return "Pi"
         }
     }
 
@@ -155,6 +158,8 @@ struct SessionRuntimePresentation: Equatable {
             return "Agy"
         case .deepSeek:
             return "DeepSeek"
+        case .pi:
+            return "Pi"
         }
     }
 
@@ -168,6 +173,8 @@ struct SessionRuntimePresentation: Equatable {
             return .antigravity
         case .deepSeek:
             return .deepSeek
+        case .pi:
+            return .pi
         }
     }
 }

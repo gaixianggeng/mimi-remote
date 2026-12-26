@@ -11,7 +11,7 @@ import (
 func (c CodexConfig) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
 
 func (c Config) HasEnabledAgent() bool {
-	return c.Codex.IsEnabled() || c.Claude.Enabled || c.Agy.Enabled || c.DeepSeek.Enabled
+	return c.Codex.IsEnabled() || c.Claude.Enabled || c.Agy.Enabled || c.DeepSeek.Enabled || c.Pi.Enabled
 }
 
 // Independent ingress controls are opt-in, so upgrading does not change an

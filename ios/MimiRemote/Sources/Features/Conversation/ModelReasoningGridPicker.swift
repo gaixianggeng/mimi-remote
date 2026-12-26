@@ -12,6 +12,7 @@ enum ModelReasoningGridKind: Equatable {
     case claude
     case antigravity
     case deepSeek
+    case pi
 }
 
 enum ModelReasoningGridMetrics {
@@ -677,7 +678,7 @@ enum ModelReasoningGridCatalog {
     private static func preferredEffort(for runtimeProvider: String?) -> CodexAppServerReasoningEffort? {
         switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) {
         case "claude": .high
-        case "deepseek": nil
+        case "deepseek", "pi": nil
         default: .medium
         }
     }
@@ -715,6 +716,9 @@ enum ModelReasoningGridCatalog {
         case "deepseek":
             kind = .deepSeek
             fallbackOptions = []
+        case "pi":
+            kind = .pi
+            fallbackOptions = []
         default:
             kind = .codex
             fallbackOptions = CodexAppServerModelOption.builtInFallback
@@ -739,7 +743,7 @@ enum ModelReasoningGridCatalog {
         switch kind {
         case .codex: codexStandardEfforts
         case .claude: claudeStandardEfforts
-        case .antigravity, .deepSeek: []
+        case .antigravity, .deepSeek, .pi: []
         }
     }
 
@@ -879,8 +883,8 @@ enum ModelReasoningGridCatalog {
             return false
         }
         let normalizedRuntime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(option.runtimeProvider)
-        let requiresDeclaredEfforts = kind == .claude || kind == .deepSeek || kind == .antigravity
-            || normalizedRuntime == "claude" || normalizedRuntime == "deepseek" || normalizedRuntime == "agy"
+        let requiresDeclaredEfforts = (kind != nil && kind != .codex)
+            || (normalizedRuntime != "codex" && RuntimeFeatureSupport.isKnownRuntimeProvider(normalizedRuntime))
         if requiresDeclaredEfforts {
             // 非 Codex runtime 的空数组明确表示该模型不支持原生 reasoning effort。
             return option.supportedReasoningEfforts.contains(effort.rawValue)

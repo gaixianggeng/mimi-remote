@@ -452,7 +452,7 @@ struct SessionContextSidebarView: View {
 
     private var memberSessions: [SessionID: AgentSession] {
         guard let session = sessionStore.selectedSession,
-              ![SessionRuntimePresentation.Kind.claude, .antigravity, .deepSeek].contains(SessionRuntimePresentation(session: session).kind)
+              SessionRuntimePresentation(session: session).kind == .codex
         else { return [:] }
         return sessionStore.sessionsByID
     }

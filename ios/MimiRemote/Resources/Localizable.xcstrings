@@ -12439,6 +12439,54 @@
         }
       }
     },
+    "ui.pi_create_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a new Pi session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Pi 会话"
+          }
+        }
+      }
+    },
+    "ui.pi_requires_full_access": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi runs tools on your computer without a Mimi sandbox or approval prompts. If you trust this session, select Turbo in the permissions menu and send again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 直接在电脑上执行工具，Mimi 不提供沙盒或逐次审批。确认信任此会话后，请在权限菜单选择 Turbo，再重新发送。"
+          }
+        }
+      }
+    },
+    "ui.pi_text_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi currently supports text input only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 当前仅支持文本输入。"
+          }
+        }
+      }
+    },
     "ui.deepseek_requires_full_access": {
       "localizations": {
         "en": {

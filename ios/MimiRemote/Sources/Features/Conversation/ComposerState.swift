@@ -277,6 +277,7 @@ enum DefaultModelRuntime: String, CaseIterable, Hashable, Identifiable {
     case claude
     case agy
     case deepseek
+    case pi
 
     var id: String { rawValue }
 
@@ -333,6 +334,7 @@ enum DefaultModelPreferences {
         case "claude": claudeModelOptionIDKey
         case "agy": agyModelOptionIDKey
         case "deepseek": deepSeekModelOptionIDKey
+        case "pi": "composer.defaultModel.pi.optionID"
         default: codexModelOptionIDKey
         }
     }
@@ -342,6 +344,7 @@ enum DefaultModelPreferences {
         case "claude": claudeReasoningEffortKey
         case "agy": agyReasoningEffortKey
         case "deepseek": deepSeekReasoningEffortKey
+        case "pi": "composer.defaultModel.pi.reasoningEffort"
         default: codexReasoningEffortKey
         }
     }

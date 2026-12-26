@@ -446,7 +446,7 @@ type runtimeMemberProbe struct {
 }
 
 type runtimeProbeWorkers struct {
-	slots [4]sync.Mutex
+	slots [5]sync.Mutex
 	wg    sync.WaitGroup
 }
 
@@ -481,6 +481,7 @@ func (r *Router) refreshRuntimeStatus(ctx context.Context) runtimeStatusResponse
 		"claude":   {claudeRuntimeProbeTimeout, r.probeClaudeRuntime},
 		"agy":      {agyRuntimeProbeTimeout, r.probeAgyRuntime},
 		"deepseek": {4 * time.Second, r.probeDeepSeekRuntime},
+		"pi":       {4 * time.Second, r.probePiRuntime},
 	}
 	return r.runtimeWorkers.collect(ctx, r.runtimeStatusPlaceholder(), probes)
 }
@@ -562,6 +563,12 @@ func (r *Router) runtimeStatusPlaceholder() runtimeStatusResponse {
 	if r.cfg.DeepSeek.Enabled {
 		response.Runtimes = append(response.Runtimes, runtimeAccountStatus{
 			ID: "deepseek", Title: "DeepSeek Harness", Enabled: true,
+			State: runtimeStateUnavailable, Reason: "refresh_in_progress",
+		})
+	}
+	if r.cfg.Pi.Enabled {
+		response.Runtimes = append(response.Runtimes, runtimeAccountStatus{
+			ID: appServerRuntimePiID, Title: "Pi", Enabled: true,
 			State: runtimeStateUnavailable, Reason: "refresh_in_progress",
 		})
 	}

@@ -68,6 +68,7 @@ extension WorkspaceSessionRuntimeChoice: SettingsChoiceOption {
         case .claude: L10n.text("ui.runtime_optional")
         case .agy: "Antigravity"
         case .deepseek: "DeepSeek"
+        case .pi: "Pi"
         }
     }
 }

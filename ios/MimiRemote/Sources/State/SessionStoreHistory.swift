@@ -1245,7 +1245,7 @@ extension SessionStore {
     func reconcileSessionStateAfterHistoryRefresh(_ session: AgentSession, selection: SessionSelectionLease) async {
         guard selection.sessionID == session.id, isSelectionLeaseCurrent(selection), !Task.isCancelled else { return }
         let provider = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
-        if session.isRunning || provider == "agy" || provider == "claude" {
+        if session.isRunning || provider == "agy" || provider == "claude" || provider == "pi" {
             do {
                 let client = try clientFactory()
                 let response = try await client.session(id: session.id, afterSeq: logStore.lastSeq(for: session.id))

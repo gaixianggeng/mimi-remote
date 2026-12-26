@@ -342,7 +342,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		// 离线期间的观察连接必须先让位，避免两条连接同时读同一个会话。
 		observerEpoch = r.stopClaudeApprovalObserver(sessionKey)
 		clientCursor, hasClientCursor := claudeGatewayLastSeen(req)
-		attachResult, err := r.attachClaudeBridgeSession(
+		attachResult, err := r.claudeBridge.attachSession(
 			reader,
 			upstream,
 			&upstreamWriteMu,
@@ -500,7 +500,7 @@ type claudeBridgeAttachResult struct {
 	resetClientCursor bool
 }
 
-func (r *Router) attachClaudeBridgeSession(
+func (s *claudeBridgeSupervisor) attachSession(
 	reader *bufio.Reader,
 	upstream io.Writer,
 	mu *sync.Mutex,
@@ -510,7 +510,7 @@ func (r *Router) attachClaudeBridgeSession(
 ) (claudeBridgeAttachResult, error) {
 	result := claudeBridgeAttachResult{}
 	params := map[string]any{"sessionKey": sessionKey}
-	serverCursor, bridgeInstanceKnown := r.claudeBridge.resumeCursor(sessionKey)
+	serverCursor, bridgeInstanceKnown := s.resumeCursor(sessionKey)
 	cursor, trustedClientCursor := uint64(0), false
 	switch {
 	case bridgeInstanceKnown && hasClientCursor && clientCursor <= serverCursor:
@@ -576,7 +576,7 @@ func (r *Router) attachClaudeBridgeSession(
 	if (bridgeInstanceKnown || trustedClientCursor) && renumbered {
 		log.Printf("claude bridge session renumbered; dropping resume cursor session=%s kind=%s cursor=%d current=%d",
 			sanitizeGatewayDiagnostic(sessionKey), sanitizeGatewayDiagnostic(ack.Params.Kind), cursor, ack.Params.CurrentSeq)
-		r.claudeBridge.forgetCursor(sessionKey)
+		s.forgetCursor(sessionKey)
 	}
 	return result, nil
 }

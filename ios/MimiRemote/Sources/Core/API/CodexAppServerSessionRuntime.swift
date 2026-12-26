@@ -278,6 +278,7 @@ actor CodexAppServerSessionRuntime {
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var receiptObserver: (@Sendable (SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
+    var piThreadListObserver: (@Sendable (String) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
     var a2uiClock: @Sendable () -> Date = Date.init
@@ -3639,7 +3640,7 @@ actor CodexAppServerSessionRuntime {
         }
         // Go 写 WebSocket 成功不等于 App 已经投影完该帧。由客户端带回最后
         // 处理完成的 turn 边界，bridge 才能从真正安全的 cursor 继续回放。
-        if runtime == "claude", let gatewaySession, let lastSeen = gatewayLastSeenSequence(
+        if runtime == "claude" || runtime == "pi", let gatewaySession, let lastSeen = gatewayLastSeenSequence(
             endpoint: validatedEndpoint,
             gatewaySession: gatewaySession,
             runtimeProvider: runtime,
@@ -4114,6 +4115,12 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
+        if notification.method == "_mimi/pi/threadListChanged" {
+            if runtimeProvider == "pi", let cwd = notification.params?["cwd"]?.stringValue {
+                piThreadListObserver?(cwd)
+            }
+            return
+        }
         if notification.method == "thread/readState/changed" {
             receiveReadReceipt(notification.params)
             return
@@ -4128,7 +4135,7 @@ actor CodexAppServerSessionRuntime {
             return
         }
         if notification.method == "_mimi/claudeReplayCursor/reset",
-           runtimeProvider == "claude",
+           runtimeProvider == "claude" || runtimeProvider == "pi",
            let rawSequence = notification.params?.objectValue?["sequence"]?.intValue,
            rawSequence >= 0 {
             replayCursorEpoch &+= 1
@@ -4286,7 +4293,7 @@ actor CodexAppServerSessionRuntime {
     /// 由 MainActor 在 Conversation/Session 投影全部落地后调用。单调提交避免并行订阅
     /// 的迟到完成事件把 cursor 倒退；scope 隔离不同 Mac、安装会话与 runtime。
     func acknowledgeAppliedReplayBoundary(_ sequence: UInt64, epoch: UInt64?) {
-        guard runtimeProvider == "claude",
+        guard runtimeProvider == "claude" || runtimeProvider == "pi",
               epoch == replayCursorEpoch else {
             return
         }
