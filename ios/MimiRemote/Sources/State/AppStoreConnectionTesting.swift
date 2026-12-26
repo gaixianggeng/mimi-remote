@@ -147,7 +147,7 @@ extension AppStore {
         timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
         scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
-    ) async throws -> HostCapabilityNegotiation? {
+    ) async throws -> (negotiation: HostCapabilityNegotiation?, agyStartFailed: Bool) {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
             ? versionProbe : nil
@@ -160,13 +160,30 @@ extension AppStore {
             guard scope.canVerify(self) else { throw CancellationError() }
             // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
             async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
-            try await probe(endpoint, token, timeout)
+            var agyStartFailed = false
+            do {
+                try await probe(endpoint, token, timeout)
+            } catch {
+                // 仅网关明确返回的适配器启动失败可与主机故障分开。不能跳过身份和协议校验，
+                // 也不能把未验证的本机候选当作已配对的电脑。
+                guard AgyListObservation.isStartFailure(error), route != .local,
+                      versionProbe != nil else { throw error }
+                agyStartFailed = true
+            }
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
             if let version, let profile {
+                if agyStartFailed { try version.requireCompatible() }
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
-                return version.capabilityNegotiation
+                return (version.capabilityNegotiation, agyStartFailed)
+            }
+            if agyStartFailed, let versionProbe {
+                let verified = try await versionProbe(endpoint, token, identityTimeout)
+                try verified.requireCompatible()
+                try Task.checkCancellation()
+                guard scope.canVerify(self) else { throw CancellationError() }
+                return (verified.capabilityNegotiation, true)
             }
             // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
             if identityProbe == nil,
@@ -174,9 +191,9 @@ extension AppStore {
                let bestEffortVersion = try? await versionProbe(endpoint, token, min(identityTimeout, 2)),
                (try? bestEffortVersion.requireCompatible()) != nil,
                scope.canVerify(self) {
-                return bestEffortVersion.capabilityNegotiation
+                return (bestEffortVersion.capabilityNegotiation, false)
             }
-            return nil
+            return (nil, false)
         }
     }
 
@@ -330,5 +347,41 @@ struct ConnectionProbeScope: Equatable {
         let current = Self(store)
         return host == current.host && credentialGeneration == current.credentialGeneration
             && tokenFingerprint == current.tokenFingerprint && current.canVerify(store)
+    }
+}
+
+/// 配置标为可用后，常驻适配器仍可能启动失败。只用实际列表请求的结果撤销该提示。
+struct AgyListObservation {
+    let scope: ConnectionProbeScope
+    let revision: UInt64
+
+    static func isStartFailure(_ error: Error) -> Bool {
+        guard case CodexAppServerConnectionError.appServer(let rpc) = error else { return false }
+        return rpc.code == -32081 && rpc.data?.objectValue?["code"]?.stringValue == "AGY_ADAPTER_START_FAILED"
+    }
+
+    struct Failure: Equatable {
+        let scope: ConnectionProbeScope
+        let message: String
+    }
+}
+
+extension AppStore {
+    func beginAgyListObservation() -> AgyListObservation {
+        agyObservationRevision &+= 1
+        return AgyListObservation(scope: ConnectionProbeScope(self), revision: agyObservationRevision)
+    }
+
+    func finishAgyListObservation(_ observation: AgyListObservation, message: String?) {
+        guard !Task.isCancelled, observation.scope.canVerify(self),
+              observation.revision > agySettledRevision else { return }
+        agySettledRevision = observation.revision
+        let next = message.map { AgyListObservation.Failure(scope: observation.scope, message: $0) }
+        if agyListFailure != next { agyListFailure = next }
+    }
+
+    var currentAgyListError: String? {
+        guard let agyListFailure, agyListFailure.scope.canVerify(self) else { return nil }
+        return agyListFailure.message
     }
 }

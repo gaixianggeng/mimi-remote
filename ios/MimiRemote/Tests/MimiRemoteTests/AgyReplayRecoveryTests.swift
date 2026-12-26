@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -241,5 +242,118 @@ extension AgyReplayRecoveryTests {
             await connection.releaseOrderedResponse(resume.id)
             await connection.disconnect()
         }
+    }
+}
+
+private func agyAdapterStartError() -> CodexAppServerConnectionError {
+    .appServer(CodexAppServerError(
+        code: -32081, message: "adapter error", data: .object(["code": .string("AGY_ADAPTER_START_FAILED")])
+    ))
+}
+
+extension AgyReplayRecoveryTests {
+    @MainActor
+    func testStartupFailureRequiresACompatibleVerifiedComputer() async throws {
+        let suite = "AgyGateway.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "test-profile", displayName: "Local test", endpoint: "https://host.example.test",
+            lastSuccessfulAt: nil, installationID: "expected-host"
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let vault = TokenStore(keychain: TestKeychainOperations())
+        try vault.save(UUID().uuidString, profileID: profile.id)
+        for (identity, revision, expected) in [("expected-host", 2, true), ("wrong-host", 2, false), ("expected-host", 0, false)] {
+            let app = AppStore(
+                defaults: defaults, tokenStore: vault, prefersLocalConnection: false,
+                routeProbe: { _, _, _ in throw agyAdapterStartError() },
+                routeVersionProbe: { _, _, _ in
+                    VersionResponse(name: "test", version: "1", installationID: identity, protocolRevision: revision)
+                }
+            )
+            let connected = await app.preflightConnection(force: true)
+            XCTAssertEqual(connected, expected)
+            XCTAssertEqual(app.connectionStatus.isConnected, expected)
+            XCTAssertEqual(app.currentAgyListError != nil, expected)
+        }
+    }
+
+    @MainActor
+    func testWideListRetriesOnlyAgyAndClearsFailureOnlyOnLiveListSuccess() async throws {
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [],
+            runtimeChannelAvailability: ["codex": true, "claude": true, "agy": true],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let app = makeIsolatedAppStore()
+        app.endpoint = endpoint
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        let pages = WideWorkspaceSessionPages()
+        func context(_ selection: WorkspaceSessionBrowseScope) -> WideSessionListContext {
+            WideSessionListContext(
+                selectedWorkspaceID: "all", selectedProject: nil, projectIcon: nil,
+                browseScope: .constant(selection), enabledRuntimes: [.codex, .claude, .agy],
+                onOpenGitChanges: nil, onCustomizeWorkspaceIcon: nil, onRemoveWorkspace: nil,
+                onSelectWorkspace: { _ in }
+            )
+        }
+        let early = app.beginAgyListObservation()
+        do {
+            _ = try await store.requestSessionListPage(scope: app.activeHostScope, workspace: nil, runtime: "agy") {
+                throw agyAdapterStartError()
+            }
+            XCTFail("Unexpectedly loaded")
+        } catch {}
+        let agy = context(.single(.agy))
+        let message = L10n.text("ui.workspace_agy_adapter_start_failed")
+        XCTAssertEqual(agy.agyListNotice(store: store, pages: pages, directory: nil)?.message, message)
+        XCTAssertNotNil(context(.all).agyListNotice(store: store, pages: pages, directory: nil))
+        XCTAssertNil(context(.single(.claude)).agyListNotice(store: store, pages: pages, directory: nil))
+        app.connectionStatus = .failed("offline")
+        XCTAssertNil(agy.agyListNotice(store: store, pages: pages, directory: nil))
+        app.connectionStatus = .connected("test")
+        _ = try await store.requestSessionListPage(scope: app.activeHostScope, workspace: nil, runtime: "claude") {
+            SessionsPage(sessions: [])
+        }
+        _ = await store.retryRuntimeAvailability("agy")
+        XCTAssertEqual(app.currentAgyListError, message)
+        await agy.retryAgyList(store: store, pages: pages, directory: nil)
+        XCTAssertEqual(client.requestedControlledGlobalRuntimes, ["agy"])
+        XCTAssertNil(app.currentAgyListError)
+        app.finishAgyListObservation(early, message: message)
+        XCTAssertNil(app.currentAgyListError)
+        XCTAssertNil(store.lastSessionLibraryIndexRefreshAt)
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testAgyScopedRetrySkipsUnrelatedWorkspaceAndGlobalChannels() async {
+        let workspace = AgentWorkspace(project: makeProject(id: "stage-four"))
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [],
+            runtimeChannelAvailability: ["codex": true, "claude": true, "agy": true],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+        client.workspacePageHandler = { _, _ in throw agyAdapterStartError() }
+        await store.refreshSessionLibraryIndex(authoritative: true, onlyRuntime: "agy")
+        XCTAssertNotNil(store.appStore.currentAgyListError)
+        XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        await store.refreshSessionLibraryIndex(authoritative: true, onlyRuntime: "agy")
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["agy", "agy"])
+        XCTAssertEqual(client.requestedControlledGlobalRuntimes, ["agy"])
+        XCTAssertNil(store.appStore.currentAgyListError)
     }
 }

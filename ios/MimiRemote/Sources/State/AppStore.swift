@@ -22,6 +22,9 @@ final class AppStore: ObservableObject {
     // 每次写入都递增，被取消的探测据此判断期间是否有更新的结论（见 AppStoreConnectionTesting）。
     @Published var connectionStatus: ConnectionStatus = .idle { didSet { connectionStatusRevision &+= 1 } }
     private(set) var connectionStatusRevision: UInt64 = 0
+    var agyObservationRevision: UInt64 = 0
+    var agySettledRevision: UInt64 = 0
+    @Published var agyListFailure: AgyListObservation.Failure?
     @Published private(set) var connectionTermination: ConnectionTerminationStatus?
     @Published var lastError: String?
     @Published var lastConnectionTestDurationMillis: Int?
@@ -257,20 +260,6 @@ final class AppStore: ObservableObject {
         defaults.removeObject(forKey: retiredConnectionModeKey)
         hasPendingKeychainRecovery = initialPendingKeychainRecovery
         hasLoadedLocalHostState = true
-    }
-
-    var isConfigured: Bool {
-        let hasCredentials = !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasCredentials else { return false }
-#if DEBUG
-        if debugLaunchConfiguration.endpoint != nil || debugLaunchConfiguration.token != nil {
-            return true
-        }
-#endif
-        // 迁移失败且尚无档案时继续允许旧单连接工作；一旦已经有档案，只有成功读取
-        // 当前档案专属 Token 才能进入工作台，不能把残留 legacy Token 当成 active 凭据。
-        return connectionProfiles.isEmpty || activeConnectionProfile != nil
     }
 
     /// 模式开关与代理端点分开保存。代理启动失败时仍保持 Tailcat-only，禁止隐式回退。
@@ -1379,7 +1368,8 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                let negotiation = try await verifyPreflightCandidate(
+                let observation = beginAgyListObservation()
+                let verified = try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
                     timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
                     retryTransient: usesTailcatExperiment && !force,
@@ -1388,7 +1378,10 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
-                if let negotiation {
+                if verified.agyStartFailed {
+                    finishAgyListObservation(observation, message: L10n.text("ui.workspace_agy_adapter_start_failed"))
+                }
+                if let negotiation = verified.negotiation {
                     replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
                     needsCapabilityRefreshAfterDisconnect = false
                 }

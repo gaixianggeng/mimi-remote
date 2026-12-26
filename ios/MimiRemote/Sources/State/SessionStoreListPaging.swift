@@ -1,7 +1,28 @@
 import Foundation
 
 // 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
+struct SessionLibraryIndexRefreshJob {
+    let id: UUID
+    let hostScope: HostScope
+    let authoritative: Bool
+    let onlyRuntime: String?
+    let task: Task<Void, Never>
+}
+
 extension SessionStore {
+    static func isAgyListConnectionFailure(_ error: Error) -> Bool {
+        guard !isCancellationError(error) else { return false }
+        switch error as? CodexAppServerConnectionError {
+        case .timeout("initialize", _)?, .outcomeUnknown("initialize", _, _)?:
+            return true
+        case .appServer(let rpc)?:
+            guard rpc.code == -32081, let code = rpc.data?.objectValue?["code"]?.stringValue else { return false }
+            return code == "AGY_ADAPTER_START_FAILED" || code == "AGY_ADAPTER_UNAVAILABLE"
+        default:
+            return false
+        }
+    }
+
     func refreshSessionListQuietlyIfStillSelected(projectID: String) async {
         guard selectedProjectID == projectID else {
             return

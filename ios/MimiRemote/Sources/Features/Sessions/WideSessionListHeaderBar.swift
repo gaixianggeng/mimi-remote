@@ -501,6 +501,7 @@ struct WideWorkspacePageFooter: View {
     @EnvironmentObject private var sessionStore: SessionStore
     let pages: WideWorkspaceSessionPages
     let key: WorkspaceMergedPresentationKey
+    var showsFailure = true
 
     var body: some View {
         let status = pages.status(for: key)
@@ -509,7 +510,7 @@ struct WideWorkspacePageFooter: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("workspace.sessions.loading")
         } else {
-            if let message = pages.failure(for: key, in: sessionStore) {
+            if showsFailure, let message = pages.failure(for: key, in: sessionStore) {
                 VStack(spacing: 8) {
                     Text(message)
                         .font(.footnote)
@@ -530,5 +531,134 @@ struct WideWorkspacePageFooter: View {
                 .accessibilityIdentifier("workspace.sessions.loadMore")
             }
         }
+    }
+}
+
+extension WideSessionListContext {
+    /// 区分助手不可用和目录筛选没有命中。断网、认证失效等整机故障仍由原有连接入口处理。
+    @MainActor
+    func agyListNotice(
+        store: SessionStore,
+        pages: WideWorkspaceSessionPages,
+        directory: WorkspaceMergedPresentationKey?
+    ) -> WorkspaceRuntimeListNotice? {
+        let scope = browseScope.wrappedValue
+        let app = store.appStore
+        guard scope.isAll || scope == .single(.agy), enabledRuntimes.contains(.agy),
+              app.connectionStatus.isConnected, !app.hasNoConfiguredHost, !app.requiresRePairing,
+              app.connectionTermination == nil, store.connectionTermination == nil,
+              store.canCheckRuntimeAvailability, !store.isNetworkUnavailable,
+              !store.isSessionSearchActive else { return nil }
+        let diagnostic = store.runtimeChannelDiagnosticsByProvider["agy"]
+        // “全部”只报告确实尝试启动过的通道，避免未启用的助手长期占据列表。
+        if scope.isAll, app.currentAgyListError == nil { return nil }
+        var message = app.currentAgyListError
+        if message == nil, let directory, directory.enabledRuntimes == [.agy] {
+            message = pages.failure(for: directory, in: store)
+        }
+        return WorkspaceRuntimeListNotice.resolve(
+            scope: .single(.agy), state: message.map(WorkspaceSessionLoadState.failed) ?? .idle,
+            diagnostic: diagnostic
+        )
+    }
+
+    @MainActor
+    func retryAgyList(
+        store: SessionStore,
+        pages: WideWorkspaceSessionPages,
+        directory: WorkspaceMergedPresentationKey?
+    ) async {
+        let selection = browseScope.wrappedValue
+        let scope = ConnectionProbeScope(store.appStore)
+        guard selection == .all || selection == .single(.agy),
+              agyListNotice(store: store, pages: pages, directory: directory) != nil,
+              pages.activeKey == directory else { return }
+        if let directory, directory.enabledRuntimes == [.agy] {
+            // 目录协调器已经限定为单助手，并在失败后重探配置和重新拉取首页。
+            await pages.reload(directory, in: store)
+            return
+        }
+        guard await store.retryRuntimeAvailability("agy"), scope.canVerify(store.appStore),
+              selection == browseScope.wrappedValue, pages.activeKey == directory,
+              !store.isSessionSearchActive, !store.isNetworkUnavailable else { return }
+        await store.refreshSessionLibraryIndex(authoritative: true, onlyRuntime: "agy")
+    }
+}
+
+struct WideAgyListNoticeRow: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var retrying = false
+
+    let notice: WorkspaceRuntimeListNotice
+    let context: WideSessionListContext
+    let pages: WideWorkspaceSessionPages
+    let directory: WorkspaceMergedPresentationKey?
+    let hasContent: Bool
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        if hasContent {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    explanation(tokens: tokens).fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    retryButton
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    explanation(tokens: tokens)
+                    retryButton
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tokens.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sessions.agy.notice")
+        } else {
+            ContentUnavailableView {
+                Label(notice.title, systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(notice.message)
+            } actions: {
+                retryButton
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sessions.agy.failure")
+        }
+    }
+
+    private func explanation(tokens: ThemeTokens) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(notice.title, systemImage: "exclamationmark.triangle")
+                .font(themeStore.uiFont(.footnote, weight: .semibold))
+                .foregroundStyle(tokens.primaryText)
+            Text(notice.message)
+                .font(themeStore.uiFont(.footnote))
+                .foregroundStyle(tokens.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var retryButton: some View {
+        Button {
+            guard !retrying else { return }
+            retrying = true
+            Task { @MainActor in
+                defer { retrying = false }
+                await context.retryAgyList(store: sessionStore, pages: pages, directory: directory)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if retrying { ProgressView().controlSize(.small) }
+                Text(L10n.text("ui.workspace_agy_retry"))
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(retrying)
+        .accessibilityIdentifier("sessions.agy.retry")
     }
 }

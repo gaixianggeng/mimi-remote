@@ -1147,7 +1147,7 @@ extension SessionStore {
     }
 
     /// 为单一全局侧栏加载跨工作区轻量索引。只取 thread/list 首屏，不读取任何消息历史。
-    func refreshSessionLibraryIndex(authoritative: Bool = false) async {
+    func refreshSessionLibraryIndex(authoritative: Bool = false, onlyRuntime: String? = nil) async {
         let hostScope = appStore.activeHostScope
         while !Task.isCancelled {
             if let existing = sessionLibraryIndexRefreshJob {
@@ -1160,7 +1160,7 @@ extension SessionStore {
                 await existing.task.value
                 retireSessionLibraryIndexRefreshJob(id: existing.id)
                 guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return }
-                if authoritative, !existing.authoritative {
+                if existing.onlyRuntime != onlyRuntime || (authoritative && !existing.authoritative) {
                     // 手动权威刷新可以等待正在执行的弱刷新，但不能被它冒充完成。
                     continue
                 }
@@ -1171,6 +1171,7 @@ extension SessionStore {
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.performSessionLibraryIndexRefresh(
+                    onlyRuntime: onlyRuntime,
                     authoritative: authoritative,
                     hostScope: hostScope
                 )
@@ -1179,6 +1180,7 @@ extension SessionStore {
                 id: jobID,
                 hostScope: hostScope,
                 authoritative: authoritative,
+                onlyRuntime: onlyRuntime,
                 task: task
             )
             await task.value
@@ -1193,6 +1195,7 @@ extension SessionStore {
     }
 
     private func performSessionLibraryIndexRefresh(
+        onlyRuntime: String?,
         authoritative: Bool,
         hostScope: HostScope
     ) async {
@@ -1205,7 +1208,7 @@ extension SessionStore {
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
         defer {
-            if appStore.activeHostScope == hostScope, !Task.isCancelled, succeededRequestCount > 0 {
+            if onlyRuntime == nil, appStore.activeHostScope == hostScope, !Task.isCancelled, succeededRequestCount > 0 {
                 lastSessionLibraryIndexRefreshAt = sessionListNow()
             }
         }
@@ -1217,8 +1220,11 @@ extension SessionStore {
             return
         }
 
-        scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
-        let primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        var primaryRuntimeProvider: String?
+        if onlyRuntime == nil {
+            scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
+            primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        }
 
         // 所有工作区先确认目录归属，浏览来源优先；只移动原有补查，不重复请求。
         let priorityScope = sessionLibraryPriorityScope
@@ -1238,7 +1244,9 @@ extension SessionStore {
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
         // 只在同一轮后台索引内合并握手失败。下一轮、手动重试和其他助手不共用此状态。
-        var failedHandshakeRuntimes: Set<String> = []
+        var skippedRuntimes = Set(RuntimeFeatureSupport.runtimeProviders.filter {
+            onlyRuntime != nil && $0 != onlyRuntime
+        })
         var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
@@ -1254,7 +1262,7 @@ extension SessionStore {
                 client: client,
                 hostScope: hostScope,
                 generation: generation,
-                skippingRuntimes: failedHandshakeRuntimes
+                skippingRuntimes: skippedRuntimes
             ) { entry in
                 collectedDirectoryEntries.append(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
@@ -1276,14 +1284,14 @@ extension SessionStore {
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: authoritative,
-                    settlement: .firstUsablePage
+                    settlement: onlyRuntime == nil ? .firstUsablePage : nil
                 )
                 collectedDirectoryEntries.removeAll(keepingCapacity: true)
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
-            failedHandshakeRuntimes.formUnion(outcome.failedHandshakeRuntimes)
+            skippedRuntimes.formUnion(outcome.failedHandshakeRuntimes)
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
@@ -1296,7 +1304,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: authoritative,
-            settlement: succeededRequestCount > 0 ? .completedDirectoryPhase : nil
+            settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
         )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
@@ -1327,7 +1335,7 @@ extension SessionStore {
             var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
-                !failedHandshakeRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
+                !skippedRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
             }
             var round = 0
             while !pendingRuntimes.isEmpty {
@@ -1772,9 +1780,16 @@ extension SessionStore {
               sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtime) == nil else {
             throw CancellationError()
         }
+        let observation = runtime == "agy" ? appStore.beginAgyListObservation() : nil
         do {
-            return try await request()
+            let page = try await request()
+            if let observation { appStore.finishAgyListObservation(observation, message: nil) }
+            return page
         } catch {
+            if let observation, Self.isAgyListConnectionFailure(error),
+               case .failed(let message) = workspaceSessionLoadFailureDisposition(error, runtimeProvider: runtime) {
+                appStore.finishAgyListObservation(observation, message: message)
+            }
             if scope == appStore.activeHostScope, let failure = sessionListPolicyFailure(from: error),
                !recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds) {
                 recordSessionListCooldown(

@@ -3,6 +3,20 @@ import Foundation
 import Security
 
 extension AppStore {
+    var isConfigured: Bool {
+        let hasCredentials = !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasCredentials else { return false }
+#if DEBUG
+        if debugLaunchConfiguration.endpoint != nil || debugLaunchConfiguration.token != nil {
+            return true
+        }
+#endif
+        // 迁移失败且尚无档案时继续允许旧单连接工作；一旦已经有档案，只有成功读取
+        // 当前档案专属 Token 才能进入工作台，不能把残留 legacy Token 当成 active 凭据。
+        return connectionProfiles.isEmpty || activeConnectionProfile != nil
+    }
+
     func runtimeIdentity(endpoint: String, token: String) -> String {
         "\(endpoint)\n\(token)"
     }

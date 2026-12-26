@@ -2566,6 +2566,8 @@ extension SessionStore {
         if terminateConnectionIfCredentialsInvalid(error) {
             return
         }
+        // 网关已明确指向 AGY 适配器，目录和其余助手仍可用。
+        if AgyListObservation.isStartFailure(error) { return }
         if let policyFailure = sessionListPolicyFailure(from: error) {
             // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(

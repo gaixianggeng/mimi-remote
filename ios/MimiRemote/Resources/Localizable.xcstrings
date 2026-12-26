@@ -57581,6 +57581,42 @@
         }
       }
     },
+    "ui.workspace_agy_adapter_start_failed": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The computer was reached, but its Antigravity adapter could not start. Check Antigravity on the computer and retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑已连接，但 Antigravity 适配器启动失败。请检查电脑上的 Antigravity 后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_retry": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Antigravity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 Antigravity"
+          }
+        }
+      }
+    },
     "ui.workspace_agy_connection_failed": {
       "comment": "Workspace failure while establishing the Antigravity connection.",
       "extractionState": "manual",

@@ -236,6 +236,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/AgyReplayReadConnectionTests \
   -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testAgyWorkspaceFailureWithAndWithoutSavedRows \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyHandshakeFailureIsSharedOnlyWithinOneLibraryTraversal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyScopedRetrySkipsUnrelatedWorkspaceAndGlobalChannels \
   -only-testing:MimiRemoteTests/CodexHistoryStreamingTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCodexAppServerFakeSmokeCoversThreadTurnAndApproval \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCLIUnmaterializedThreadHasEmptyFirstHistoryPage \

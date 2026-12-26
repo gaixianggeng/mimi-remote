@@ -292,6 +292,9 @@ struct SessionListView: View {
         let visibleSessions = projection.visibleSessions
         let lifecycleInput = projection.lifecycleInput
         let directoryKey = wideDirectoryKey
+        let agyNotice = wideContext?.agyListNotice(
+            store: sessionStore, pages: workspacePages, directory: directoryKey
+        )
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
         let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
@@ -356,14 +359,30 @@ struct SessionListView: View {
                         }
                     } else {
                         List {
-                            sessionListItems(
-                                presentationState: presentationState,
-                                projection: projection,
-                                tokens: tokens,
-                                isEmbeddedCompactScroll: false
-                            )
+                            if let agyNotice, let wideContext {
+                                WideAgyListNoticeRow(
+                                    notice: agyNotice,
+                                    context: wideContext,
+                                    pages: workspacePages,
+                                    directory: directoryKey,
+                                    hasContent: !visibleSessions.isEmpty
+                                )
+                                .listRowInsets(.init(top: 6, leading: 20, bottom: 6, trailing: 20))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                            }
+                            if agyNotice == nil || !visibleSessions.isEmpty {
+                                sessionListItems(
+                                    presentationState: presentationState,
+                                    projection: projection,
+                                    tokens: tokens,
+                                    isEmbeddedCompactScroll: false
+                                )
+                            }
                             if let directoryKey, !presentationState.showsCenteredLoading {
-                                WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
+                                WideWorkspacePageFooter(
+                                    pages: workspacePages, key: directoryKey, showsFailure: agyNotice == nil
+                                )
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                             }
@@ -478,7 +497,7 @@ struct SessionListView: View {
         }
         // 挂在 safeAreaInset 之后：居中范围包含顶部搜索框，与工作区页（含胶囊行）同一块区域。
         .overlay {
-            sessionListCenteredLoading(state: presentationState)
+            if agyNotice == nil { sessionListCenteredLoading(state: presentationState) }
         }
         .toolbar {
             if !hidesNavigationBar {

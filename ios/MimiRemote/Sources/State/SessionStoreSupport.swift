@@ -222,13 +222,6 @@ struct SessionListFirstPageCacheEntry {
     let loadedAt: Date
 }
 
-struct SessionLibraryIndexRefreshJob {
-    let id: UUID
-    let hostScope: HostScope
-    let authoritative: Bool
-    let task: Task<Void, Never>
-}
-
 struct HistoryFirstPageInFlight {
     let token: Int
     let task: Task<HistoryMessagesPage, Error>
