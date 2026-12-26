@@ -792,10 +792,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let view = makeComposerStatusTrayCrowdedView(
             width: size.width, height: size.height, goalExpanded: expanded, keyboardVisible: true
         )
-        // 短屏上额度重置提示紧贴可滚动详情的底边，整图差异可能漏掉被裁掉的单词。
+        // 在「Est. reset:」与日期之间分开比对；整行共用差异额度时，分钟少一位也可能通过。
         let resetLine = CGRect(x: 44, y: size.height - 132, width: 160, height: 24)
+            .divided(atDistance: 70, from: .minXEdge)
         try await assertStabilizedConversationSnapshot(
-            of: view, size: size, precision: 0.995, checking: expanded ? [resetLine] : [],
+            of: view, size: size, precision: 0.995, checking: expanded ? [resetLine.slice, resetLine.remainder] : [],
             warmUpRenderer: true, testName: testName
         )
     }
