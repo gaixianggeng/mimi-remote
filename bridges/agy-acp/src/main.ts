@@ -49,6 +49,7 @@ function connectionDeps(app: App, registry: SessionRegistry) {
   return {
     registry,
     router: app.router,
+    prioritizeStartupRPC: true,
     log,
     onClientResponse: (session: Session, generation: number, frame: Record<string, unknown>) =>
       app.manager.handleClientResponse(session, generation, frame),
