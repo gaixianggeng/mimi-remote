@@ -100,13 +100,16 @@ struct ComposerView: View {
     @State var composerLayoutBaseTier: ComposerLayoutTier?
 
     var availableWidth: CGFloat?
+    private let onPadEditingChange: ((Bool) -> Void)?
 
     init(
         availableWidth: CGFloat? = nil,
         initialGoalStatusExpanded: Bool = false,
-        initialComposerCollapsed: Bool? = nil
+        initialComposerCollapsed: Bool? = nil,
+        onPadEditingChange: ((Bool) -> Void)? = nil
     ) {
         self.availableWidth = availableWidth
+        self.onPadEditingChange = onPadEditingChange
         _isGoalStatusExpanded = State(initialValue: initialGoalStatusExpanded)
         _isComposerCollapsed = State(initialValue: initialComposerCollapsed ?? false)
     }
@@ -217,6 +220,7 @@ struct ComposerView: View {
             }
             composerLayoutHandoff?.unregister(composerInstanceID)
             isComposerTextEditing = false
+            onPadEditingChange?(false)
             synchronizeComposerTextBeforeDraftScopeChange()
             sessionStore.saveObservedComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
             sessionStore.saveComposerModelSelection(
@@ -1290,7 +1294,7 @@ struct ComposerView: View {
                     activeSkillQuery = nil
                 },
                 onPasteImages: composerPasteImagesHandler,
-                onEditingStateChange: phoneKeyboardVisible == nil ? nil : { isComposerTextEditing = $0 }
+                onEditingStateChange: phoneKeyboardVisible == nil ? onPadEditingChange : { isComposerTextEditing = $0 }
             )
             .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
 

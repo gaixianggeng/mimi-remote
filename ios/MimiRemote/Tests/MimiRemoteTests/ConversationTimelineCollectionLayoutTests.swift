@@ -273,6 +273,24 @@ extension ConversationScrollStabilityTests {
         XCTAssertGreaterThan(corrected, 40, "前插正文后应按原阅读句给出正向位移补偿")
     }
 
+    func testDockedPadTimelineEndsAtComposerAcrossNavigationFrameChanges() {
+        let window = CGRect(x: 0, y: 0, width: 1158, height: 756)
+        func inset(_ frame: CGRect, requested: CGFloat, bottom: CGFloat) -> CGFloat {
+            ConversationTimelineCollectionInsets.resolvedBottom(
+                requested: requested, viewFrameInWindow: frame, windowBounds: window, visibleBottomInWindow: bottom
+            )
+        }
+        // 首次聚焦、导航已经在键盘处截止、回横导航越界时，时间线都要停在输入卡上方 12pt。
+        let initial = CGRect(x: 300, y: 0, width: 858, height: 736)
+        let shortened = CGRect(x: 300, y: 0, width: 858, height: 386)
+        let rotated = CGRect(x: 300, y: 96, width: 858, height: 800)
+        XCTAssertEqual(inset(initial, requested: 546, bottom: 210), 526)
+        XCTAssertEqual(inset(shortened, requested: 176, bottom: 210), 176)
+        XCTAssertEqual(inset(rotated, requested: 706, bottom: 210), 686)
+        XCTAssertEqual(inset(rotated, requested: 767, bottom: 149), 747, "长草稿也不重复扣底部安全区")
+        XCTAssertEqual(inset(shortened, requested: 0, bottom: 400), 0)
+    }
+
     func testBottomContentInsetDropsKeyboardAreaAlreadyRemovedFromViewFrame() {
         let window = CGRect(x: 0, y: 0, width: 402, height: 874)
 

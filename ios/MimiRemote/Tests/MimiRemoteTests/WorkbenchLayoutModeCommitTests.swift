@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 import XCTest
@@ -7,6 +8,214 @@ import XCTest
 @MainActor
 final class WorkbenchLayoutModeCommitTests: XCTestCase {
     private var scheduled: [@MainActor () -> Void] = []
+
+    func testRetiringComposerCannotReleaseReplacementKeyboard() {
+        let keyboard = PadComposerKeyboard()
+        let old = UUID()
+        let next = UUID()
+        keyboard.setEditing(true, for: old)
+        keyboard.updateDockedTop(386)
+        keyboard.setEditing(true, for: next)
+        keyboard.setEditing(false, for: old)
+        XCTAssertEqual(keyboard.owner, next)
+        XCTAssertEqual(keyboard.dockedTop, 386)
+        keyboard.setEditing(false, for: next)
+        XCTAssertNil(keyboard.owner)
+    }
+
+    func testFloatingLayoutUsesVisibleHeightOnlyForDockedComposerKeyboard() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        keyboard.updateDockedTop(386)
+        XCTAssertNil(keyboard.visibleHeight(from: 32), "搜索框等其他焦点继续由系统避让")
+        keyboard.setEditing(true, for: id)
+        XCTAssertEqual(keyboard.visibleHeight(from: 32), 354)
+        XCTAssertEqual(keyboard.visibleHeight(from: 80), 306, "窗口顶部有提示条")
+        keyboard.updateDockedTop(nil)
+        XCTAssertNil(keyboard.visibleHeight(from: 32))
+        keyboard.updateDockedTop(386)
+        keyboard.setEditing(false, for: id)
+        XCTAssertNil(keyboard.visibleHeight(from: 32))
+    }
+
+    func testDockedKeyboardSizesFloatingSidebarWithoutShorteningDetail() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        var sidebar = CGRect.zero
+        var detail = CGRect.zero
+        func root(_ height: CGFloat) -> some View {
+            Color.clear.overlay(alignment: .top) {
+                FloatingSidebarAnimatedScene(sidebarWidth: 120) {
+                    Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { detail = $0 }
+                } sidebar: {
+                    Color.clear
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { sidebar = $0 }
+                        .modifier(FloatingSidebarKeyboardHeight(top: 32))
+                }
+                .environment(\.padComposerKeyboard, keyboard)
+                .frame(height: height)
+                .padding(.top, 32)
+            }
+        }
+        let hosted = makeHostedView(root(704))
+        defer { hosted.teardown() }
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        XCTAssertEqual(sidebar.maxY, 736, accuracy: 1)
+        keyboard.setEditing(true, for: id)
+        keyboard.updateDockedTop(386)
+        // 首次聚焦只缩短了快捷栏、正常避让和转屏后导航栈溢出三种提案都不能同时裁小详情。
+        for height: CGFloat in [649, 354, 864, 704] {
+            hosted.host.rootView = root(height)
+            hosted.pump()
+            XCTAssertEqual(sidebar.minY, 32, accuracy: 1)
+            XCTAssertEqual(sidebar.maxY, 386, accuracy: 1)
+            XCTAssertEqual(detail.height, height, accuracy: 1)
+        }
+        keyboard.setEditing(false, for: id)
+        hosted.pump()
+        XCTAssertEqual(sidebar.maxY, 736, accuracy: 1)
+    }
+
+    func testDuplicateKeyboardFrameAndFocusDoNotInvalidateLayout() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        keyboard.setEditing(true, for: id)
+        keyboard.updateDockedTop(386)
+        withObservationTracking {
+            _ = keyboard.visibleHeight(from: 32)
+            _ = keyboard.padding(detailBottom: 896)
+        } onChange: {
+            XCTFail("同一帧的 will/did 两次通知不应反复刷新布局")
+        }
+        keyboard.setEditing(true, for: id)
+        keyboard.setEditing(false, for: UUID())
+        keyboard.updateDockedTop(386)
+    }
+
+    func testPadComposerUsesDetailBottomEvenWhenNavigationExtendsPastTheWindow() {
+        let keyboard = PadComposerKeyboard()
+        keyboard.updateDockedTop(386)
+        XCTAssertEqual(keyboard.padding(detailBottom: 736), 350)
+        keyboard.updateDockedTop(803)
+        XCTAssertEqual(keyboard.padding(detailBottom: 1138), 335)
+        keyboard.updateDockedTop(386)
+        XCTAssertEqual(keyboard.padding(detailBottom: 896), 510, "转回横屏时导航栈比窗口有效底边低 160pt")
+        XCTAssertEqual(keyboard.padding(detailBottom: 386), 0, "系统已避开键盘")
+        XCTAssertEqual(keyboard.padding(detailBottom: 370), 0)
+        keyboard.updateDockedTop(nil)
+        XCTAssertEqual(keyboard.padding(detailBottom: 736), 0)
+    }
+
+    func testPadConversationKeepsEditorAtKeyboardWhenNavigationBottomMoves() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "pad-keyboard", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let keyboard = PadComposerKeyboard()
+        func root(_ height: CGFloat) -> some View {
+            Color.clear.overlay(alignment: .top) {
+                ConversationView()
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environmentObject(theme)
+                    .environment(\.padComposerKeyboard, keyboard)
+                    .defaultAppStorage(defaults)
+                    .frame(height: height)
+            }
+        }
+
+        let hosted = makeHostedView(root(736))
+        defer { hosted.teardown() }
+        // 固定输入给详情的可用高度，独立模拟旋转造成的导航栈越界，避免依赖模拟器是否连接硬件键盘。
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        let list = try XCTUnwrap(timeline(in: hosted.host.view))
+        func editorY() -> CGFloat { input.convert(input.bounds, to: hosted.window).minY }
+        func visibleBottom() -> CGFloat {
+            list.convert(list.bounds, to: hosted.window).maxY - list.adjustedContentInset.bottom
+        }
+        let restingY = editorY()
+        XCTAssertTrue(input.becomeFirstResponder())
+        keyboard.updateDockedTop(386)
+        hosted.pump()
+        let editingY = editorY()
+        let readingBottom = visibleBottom()
+        XCTAssertEqual(restingY - editingY, 350, accuracy: 1)
+        XCTAssertLessThan(readingBottom, editingY)
+
+        for height: CGFloat in [896, 736, 896, 736] {
+            hosted.host.rootView = root(height)
+            hosted.pump()
+            XCTAssertTrue(input.isFirstResponder)
+            XCTAssertEqual(editorY(), editingY, accuracy: 1)
+            XCTAssertEqual(visibleBottom(), readingBottom, accuracy: 1)
+        }
+        XCTAssertTrue(input.resignFirstResponder())
+        hosted.pump()
+        XCTAssertEqual(editorY(), restingY, accuracy: 1, "失焦时即使键盘仍属于另一个输入框，也不再推高详情")
+    }
+
+    func testPadComposerOwnsKeyboardOnlyDuringEditingAcrossLayoutHandoff() {
+        let pad = ConversationKeyboardAvoidance.resolve(isPad: true, usesPhoneChrome: false, hasDesktopQueue: false)
+        XCTAssertEqual(pad, .padComposer)
+        XCTAssertFalse(pad.handlesKeyboard(editing: false))
+        XCTAssertTrue(pad.handlesKeyboard(editing: true))
+
+        let queue = ConversationKeyboardAvoidance.resolve(isPad: true, usesPhoneChrome: false, hasDesktopQueue: true)
+        XCTAssertEqual(queue, .desktopQueue)
+        XCTAssertTrue(queue.handlesKeyboard(editing: false), "电脑模式继续由队列自己的输入框避让")
+        for hasQueue in [true, false] {
+            let phone = ConversationKeyboardAvoidance.resolve(
+                isPad: false, usesPhoneChrome: true, hasDesktopQueue: hasQueue
+            )
+            XCTAssertEqual(phone, .system)
+            XCTAssertFalse(phone.handlesKeyboard(editing: true))
+        }
+        XCTAssertEqual(
+            ConversationKeyboardAvoidance.resolve(isPad: false, usesPhoneChrome: false, hasDesktopQueue: false),
+            .system
+        )
+    }
+
+    func testPadComposerDockedKeyboardUsesCurrentWindowAfterRotation() {
+        let landscape = CGRect(x: 0, y: 0, width: 1158, height: 756)
+        let portrait = CGRect(x: 0, y: 0, width: 756, height: 1158)
+        let horizontal = CGRect(x: 0, y: 386, width: 1158, height: 370)
+        let vertical = CGRect(x: 0, y: 803, width: 756, height: 355)
+        func inset(_ bounds: CGRect, _ keyboard: CGRect) -> CGFloat {
+            DesktopKeyboardInset.height(window: bounds, bottomSafeArea: 20, keyboard: keyboard)
+        }
+        XCTAssertEqual(inset(landscape, horizontal), 350)
+        XCTAssertEqual(inset(portrait, horizontal), 0, "上一方向的键盘没有贴住新窗口底边")
+        XCTAssertEqual(inset(portrait, vertical), 335)
+        XCTAssertEqual(inset(landscape, vertical), 0)
+        XCTAssertEqual(inset(landscape, horizontal), 350)
+        XCTAssertEqual(inset(landscape, .zero), 0)
+    }
+
+    func testPadComposerIgnoresOtherWindowsAndUndockedKeyboards() {
+        let window = CGRect(x: 0, y: 0, width: 812, height: 1050)
+        let keyboard = CGRect(x: -50, y: 730, width: 940, height: 390)
+        func inset(_ frame: CGRect, active: Bool = true, local: Bool = true) -> CGFloat {
+            DesktopKeyboardInset.height(
+                window: window, bottomSafeArea: 24, keyboard: frame, isActiveWindow: active, isLocal: local
+            )
+        }
+        XCTAssertEqual(inset(keyboard), 296, "只取当前窗口与停靠键盘的重叠，扣一次安全区")
+        XCTAssertEqual(inset(keyboard, active: false), 0)
+        XCTAssertEqual(inset(keyboard, local: false), 0)
+        XCTAssertEqual(inset(CGRect(x: 390, y: 800, width: 330, height: 250)), 0, "浮动键盘")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 390, width: 812, height: 260)), 0, "未停靠的分离键盘")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 1026, width: 812, height: 24)), 0, "只有底部安全区")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 984, width: 812, height: 66)), 42, "外接键盘只避让实际快捷栏")
+    }
 
     private func makeGate() -> WorkbenchLayoutModeCommitGate {
         WorkbenchLayoutModeCommitGate { [unowned self] action in
@@ -748,6 +957,16 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         )
         store.recentWorkspaces = [AgentWorkspace(project: AgentProject(id: "project-a", name: "Demo", path: "/tmp/demo"))]
         return store
+    }
+
+    private func timeline(in view: UIView) -> UICollectionView? {
+        if let list = view as? UICollectionView, list.collectionViewLayout is ConversationTimelineCollectionLayout {
+            return list
+        }
+        for child in view.subviews {
+            if let list = timeline(in: child) { return list }
+        }
+        return nil
     }
 
     private func editor(in view: UIView) -> CommandSubmitTextView? {

@@ -312,9 +312,11 @@ struct DesktopQueueComposer: View {
         .animation(stateMotion, value: recovery != nil)
         .background {
             if !usesPhoneChrome {
-                DesktopKeyboardReader(inset: $keyboardInset)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                ConversationKeyboardReader { inset, _ in
+                    if keyboardInset != inset { keyboardInset = inset }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
         .padding(.bottom, focused && !usesPhoneChrome && !collapsed ? keyboardInset : 0)
@@ -1061,23 +1063,24 @@ private extension DesktopQueueSettings.Access {
 }
 
 /// 在所属窗口的坐标系内计算底部遮挡。浮动键盘和已收起的键盘不会推高会话。
-private struct DesktopKeyboardReader: UIViewRepresentable {
-    @Binding var inset: CGFloat
+struct ConversationKeyboardReader: UIViewRepresentable {
+    let onChange: (_ inset: CGFloat, _ dockedTop: CGFloat?) -> Void
 
     func makeUIView(context: Context) -> Reader { Reader() }
 
     func updateUIView(_ view: Reader, context: Context) {
-        view.onChange = { inset = $0 }
+        view.onChange = onChange
     }
 
     final class Reader: UIView {
-        var onChange: ((CGFloat) -> Void)?
+        var onChange: ((CGFloat, CGFloat?) -> Void)?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             let center = NotificationCenter.default
             center.removeObserver(self)
-            guard window != nil else { return }
+            guard let window else { return }
+            center.addObserver(self, selector: #selector(keyboardChanged), name: UIWindow.didResignKeyNotification, object: window)
             for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification,
                          UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification] {
                 center.addObserver(self, selector: #selector(keyboardChanged), name: name, object: nil)
@@ -1087,23 +1090,30 @@ private struct DesktopKeyboardReader: UIViewRepresentable {
         @objc private func keyboardChanged(_ notification: Notification) {
             guard let window, let screen = window.windowScene?.screen else { return }
             if let source = notification.object as? UIScreen, source !== screen { return }
-            guard notification.name != UIResponder.keyboardWillHideNotification,
+            guard notification.name != UIWindow.didResignKeyNotification,
+                  notification.name != UIResponder.keyboardWillHideNotification,
                   notification.name != UIResponder.keyboardDidHideNotification,
                   let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
-                onChange?(0)
+                onChange?(0, nil)
                 return
             }
             let endFrame = window.convert(frame, from: screen.coordinateSpace)
             let height = DesktopKeyboardInset.height(
-                window: window.bounds, bottomSafeArea: window.safeAreaInsets.bottom, keyboard: endFrame
+                window: window.bounds, bottomSafeArea: window.safeAreaInsets.bottom, keyboard: endFrame,
+                isActiveWindow: window.isKeyWindow && window.windowScene?.activationState == .foregroundActive,
+                isLocal: notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool ?? true
             )
-            onChange?(height)
+            onChange?(height, height > 0 ? max(window.bounds.minY, endFrame.minY) : nil)
         }
     }
 }
 
 enum DesktopKeyboardInset {
-    static func height(window: CGRect, bottomSafeArea: CGFloat, keyboard: CGRect) -> CGFloat {
+    static func height(
+        window: CGRect, bottomSafeArea: CGFloat, keyboard: CGRect,
+        isActiveWindow: Bool = true, isLocal: Bool = true
+    ) -> CGFloat {
+        guard isActiveWindow, isLocal, !window.isEmpty, !keyboard.isEmpty else { return 0 }
         let overlap = window.intersection(keyboard)
         guard !overlap.isNull, overlap.maxY >= window.maxY - 1, overlap.width >= window.width - 1 else { return 0 }
         return max(0, overlap.height - bottomSafeArea)

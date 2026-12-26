@@ -14,8 +14,14 @@ enum ConversationTimelineCollectionInsets {
     static func resolvedBottom(
         requested: CGFloat,
         viewFrameInWindow: CGRect,
-        windowBounds: CGRect
+        windowBounds: CGRect,
+        visibleBottomInWindow: CGFloat? = nil
     ) -> CGFloat {
+        // iPad 编辑时回底按钮所在的视口已经止于输入区上沿。导航栈旋转后可能越出窗口，
+        // 直接从列表底边量到该视口，避免再次扣掉系统残留的底部安全区。
+        if let visibleBottomInWindow {
+            return max(0, viewFrameInWindow.maxY - visibleBottomInWindow)
+        }
         guard requested > 0 else { return 0 }
         let gapBelowView = max(0, windowBounds.maxY - viewFrameInWindow.maxY)
         return max(0, requested - min(requested, gapBelowView))
@@ -103,6 +109,7 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
     let rows: [ConversationTimelineCollectionRow]
     let tailSentinelHeight: CGFloat
     let contentInsets: UIEdgeInsets
+    let visibleBottomInWindow: CGFloat?
     let environment: ConversationTimelineEnvironmentBridge
     let environmentToken: Int
     let canvasColor: UIColor
@@ -127,6 +134,7 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
             rows: rows,
             tailSentinelHeight: tailSentinelHeight,
             contentInsets: contentInsets,
+            visibleBottomInWindow: visibleBottomInWindow,
             environment: environment,
             environmentToken: environmentToken,
             canvasColor: canvasColor,
@@ -197,6 +205,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var panTrackingActive = false
     private weak var scrollController: ConversationTimelineScrollController?
     private var requestedContentInsets: UIEdgeInsets = .zero
+    private var visibleBottomInWindow: CGFloat?
 
     private struct DeferredRowUpdate {
         let rows: [ConversationTimelineCollectionRow]
@@ -266,6 +275,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         rows: [ConversationTimelineCollectionRow],
         tailSentinelHeight: CGFloat,
         contentInsets: UIEdgeInsets,
+        visibleBottomInWindow: CGFloat?,
         environment: ConversationTimelineEnvironmentBridge,
         environmentToken: Int,
         canvasColor: UIColor,
@@ -290,6 +300,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         view.backgroundColor = canvasColor
         collectionView.keyboardDismissMode = keyboardDismissMode
         requestedContentInsets = contentInsets
+        self.visibleBottomInWindow = visibleBottomInWindow
         applyContentInsetsIfNeeded(resolvedContentInsets(), scrollController: scrollController)
         configureScrollEdges(
             allowsTopUnderlap: allowsTopUnderlap,
@@ -723,11 +734,12 @@ final class ConversationTimelineCollectionViewController: UIViewController,
 
     private func resolvedContentInsets() -> UIEdgeInsets {
         var insets = requestedContentInsets
-        guard insets.bottom > 0, let window = view.window else { return insets }
+        guard insets.bottom > 0 || visibleBottomInWindow != nil, let window = view.window else { return insets }
         insets.bottom = ConversationTimelineCollectionInsets.resolvedBottom(
             requested: insets.bottom,
             viewFrameInWindow: view.convert(view.bounds, to: window),
-            windowBounds: window.bounds
+            windowBounds: window.bounds,
+            visibleBottomInWindow: visibleBottomInWindow
         )
         return insets
     }

@@ -114,6 +114,7 @@ struct UnifiedWorkbenchShell: View {
                     floatingLayoutBox(
                         layout: layout,
                         tokens: tokens,
+                        top: proxy.frame(in: .global).minY,
                         bottomSafeAreaInset: proxy.safeAreaInsets.bottom
                     )
                 } else {
@@ -267,6 +268,7 @@ struct UnifiedWorkbenchShell: View {
                 networkUnavailableBanner(tokens: tokens)
             }
         }
+        .modifier(PadComposerKeyboardScope())
     }
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
@@ -435,6 +437,7 @@ struct UnifiedWorkbenchShell: View {
     func floatingLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
+        top: CGFloat,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
         let sidebarWidth = WorkbenchSidebarSurfaceMetrics.overlayWidth
@@ -488,6 +491,7 @@ struct UnifiedWorkbenchShell: View {
                         )
                 }
             }
+            .modifier(FloatingSidebarKeyboardHeight(top: top))
         }
         .modifier(
             FloatingSidebarProgressModifier(

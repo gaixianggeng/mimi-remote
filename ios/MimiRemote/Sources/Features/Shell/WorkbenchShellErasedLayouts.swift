@@ -27,9 +27,10 @@ extension UnifiedWorkbenchShell {
     func floatingLayoutBox(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
+        top: CGFloat,
         bottomSafeAreaInset: CGFloat
     ) -> AnyView {
-        AnyView(floatingLayout(layout: layout, tokens: tokens, bottomSafeAreaInset: bottomSafeAreaInset))
+        AnyView(floatingLayout(layout: layout, tokens: tokens, top: top, bottomSafeAreaInset: bottomSafeAreaInset))
     }
 
     @inline(never)
@@ -152,5 +153,18 @@ extension UnifiedWorkbenchShell {
                 layout: layout
             )
         )
+    }
+}
+
+// 转屏时系统可能只避开快捷栏，也可能把可用高度压到零。
+// 仅约束侧栏。详情列需要独立测量导航栈底边，以免时间线重复扣除键盘高度。
+struct FloatingSidebarKeyboardHeight: ViewModifier {
+    @Environment(\.padComposerKeyboard) private var keyboard
+    let top: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .frame(height: keyboard?.visibleHeight(from: top))
+            .frame(maxHeight: .infinity, alignment: .top)
     }
 }
