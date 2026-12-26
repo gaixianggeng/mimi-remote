@@ -737,7 +737,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         let firstPresented = await waitUntil(timeout: .seconds(3)) {
             recorder.createdModels.count == 1
                 && !recorder.callbackProbes.isEmpty
-                && window.rootViewController?.presentedViewController?.view != nil
+                && testWindow.sheetIsPresented
                 && recorder.createdModels.first?.value?.browsePath == "/Users/me"
         }
         guard firstPresented else { return XCTFail("首次 OpenWorkspaceSheet 应当完成呈现并加载根目录") }
@@ -748,7 +748,11 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         temporarilyRetainedFirstModel?.isManualPathExpanded = true
         temporarilyRetainedFirstModel?.updateManualPath("/Users/me/finance")
         sessionStore.objectWillChange.send()
-        try? await Task.sleep(for: .milliseconds(200))
+        let pathRendered = await waitUntil(timeout: .seconds(3)) {
+            self.scrollPresentedSheetToBottom(in: window)
+            return self.findLiveManualPathTextField(in: window)?.text == "/Users/me/finance"
+        }
+        guard pathRendered else { return XCTFail("取消前应显示刷新后保留的手动路径") }
 
         XCTAssertTrue(
             activateAccessibilityElement(
@@ -785,7 +789,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
 
         let secondPresented = await waitUntil(timeout: .seconds(3)) {
             recorder.createdModels.count == 2
-                && window.rootViewController?.presentedViewController?.view != nil
+                && testWindow.sheetIsPresented
                 && recorder.createdModels.dropFirst().first?.value?.browsePath == "/Users/me"
         }
         guard secondPresented else { return XCTFail("再次打开的 OpenWorkspaceSheet 应当完成呈现") }
@@ -1350,7 +1354,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
     func testOpenWorkspaceManualPathTextFieldUpdateGuardPreservesActiveText() async throws {
         final class ManualPathFieldHostState: ObservableObject {
             @Published var text = ""
-            @Published var placeholder = "/Users/me/finance"
+            @Published var placeholder = ""
             @Published var isMounted = true
             @Published var remountID = UUID()
         }
@@ -1367,7 +1371,9 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                             font: .monospacedSystemFont(ofSize: 13, weight: .regular),
                             textColor: .label,
                             placeholderColor: .secondaryLabel,
-                            onFocusChange: { _ in },
+                            onFocusChange: { focused in
+                                if focused { state.placeholder = "focused" }
+                            },
                             onSubmit: {}
                         )
                         .id(state.remountID)
@@ -1383,10 +1389,14 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         defer { testWindow.tearDown() }
         let window = testWindow.window
 
-        let mounted = await waitUntil(timeout: .seconds(2)) {
-            self.findLiveManualPathTextField(in: window, searchRoot: window) != nil
+        // 首次唤起键盘时，输入框已经挂载不代表焦点回调和 SwiftUI 重绘已完成。
+        let ready = await waitUntil(timeout: .seconds(2)) {
+            guard window.isKeyWindow,
+                  let field = self.findLiveManualPathTextField(in: window, searchRoot: window),
+                  field.isFirstResponder || field.becomeFirstResponder() else { return false }
+            return field.isEditing && field.attributedPlaceholder?.string == "focused"
         }
-        XCTAssertTrue(mounted, "托管的 OpenWorkspaceManualPathTextField 应当完成挂载")
+        guard ready else { return XCTFail("首次粘贴前输入框应获得焦点并完成重绘") }
 
         let textField = try XCTUnwrap(findLiveManualPathTextField(in: window, searchRoot: window))
 
@@ -2044,6 +2054,13 @@ extension WorkspaceStripPresentationTests {
         let window: UIWindow
         let host: UIViewController
         weak var previousKeyWindow: UIWindow?
+
+        // SwiftUI 会在呈现动画结束前就挂载目录和提交按钮。
+        @MainActor
+        var sheetIsPresented: Bool {
+            guard let sheet = host.presentedViewController else { return false }
+            return sheet.viewIfLoaded?.window === window && !sheet.isBeingPresented && sheet.transitionCoordinator == nil
+        }
 
         @MainActor
         func enforcePhoneBoundsAndLayout() {
