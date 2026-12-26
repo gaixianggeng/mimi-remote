@@ -142,6 +142,85 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
     }
 
+    func testExpiringDesktopEvidenceDoesNotRevealAnEarlyReceiptForTheOpenTurn() throws {
+        store.upsert(session(receipt("read", 1), held: true))
+        store.updateSession("s") { $0.desktopTurn = .running("early") }
+        store.acceptReceipt(receipt("new", 2, first: unread), for: "s")
+        store.codexSessionSync.lastSuccess["s"] = now
+        store.expireDesktopEvidence(now: now.addingTimeInterval(11))
+
+        let waiting = try XCTUnwrap(store.sessionsByID["s"])
+        XCTAssertEqual(waiting.desktopTurn, .unknown)
+        XCTAssertEqual(waiting.codexReceipt?.position, .turn("early"))
+        XCTAssertFalse(store.isHistorySessionUnread(waiting))
+        XCTAssertFalse(store.canChangeHistoryReadState(waiting))
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
+
+        store.updateSession("s") { $0.desktopTurn = .ended("early") }
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        XCTAssertNotNil(store.historyCompletionObservedAtBySessionID["s"])
+    }
+
+    func testExpiredDesktopTurnDoesNotHideManualOrEarlierUnreadMarks() {
+        store.upsert(session(receipt("earlier", 1, first: unread), held: true))
+        store.updateSession("s") { $0.desktopTurn = .running("later") }
+        store.codexSessionSync.lastSuccess["s"] = now
+        store.expireDesktopEvidence(now: now.addingTimeInterval(11))
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        store.acceptReceipt(receipt("manual", 2, first: manual), for: "s")
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        store.acceptReceipt(receipt("read", 3), for: "s")
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+    }
+
+    func testLocalFallbackTracksConfirmedDesktopTurnAcrossTimestampOnlyRefreshes() {
+        var row = session(nil, held: true)
+        row.updatedAt = now
+        row.recencyAt = now
+        store.upsert(row)
+        store.updateSession("s") { $0.desktopTurn = .ended("first") }
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+
+        row.updatedAt = now.addingTimeInterval(15)
+        row.recencyAt = row.updatedAt
+        store.upsert(row)
+        XCTAssertEqual(store.sessionsByID["s"]?.desktopTurn, .ended("first"))
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+
+        // 两次探测之间完成了另一轮。即使时间戳相同，明确的新终态也要亮点。
+        store.updateSession("s") { $0.desktopTurn = .ended("second") }
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        store.markHistorySessionRead("s")
+        store.upsert(row)
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+    }
+
+    func testRetainedEndDoesNotConsumeNextResultBeforeWriterRelease() {
+        var row = session(nil, held: true)
+        row.updatedAt = now
+        row.recencyAt = now
+        store.upsert(row)
+        store.updateSession("s") { $0.desktopTurn = .ended("first") }
+
+        row.updatedAt = now.addingTimeInterval(15)
+        row.recencyAt = row.updatedAt
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:500:2",
+            transcriptUpdatedAt: row.updatedAt,
+            lastSyncReason: .transcriptGrowth
+        )
+        store.upsert(row)
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
+        XCTAssertEqual(store.historyReadStateBySessionID["s"]?.latestCompletion?.recencyAt, now)
+
+        row.writerHeldElsewhere = false
+        row.externalSyncState = nil
+        store.upsert(row)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["s"])
+    }
+
     func testLatePageDoesNotUndoPushAndMissingEntryDoesNotClearMark() {
         store.upsert(session(receipt("z", 1)))
         store.acceptReceipt(receipt("a", 4, first: unread), for: "s")
@@ -518,19 +597,36 @@ final class CodexSessionStateTests: XCTestCase {
 
     func testRenderDesktopStateRows() throws {
         let theme = ThemeStore(defaults: defaults)
-        let rows = [CodexDesktopTurn.running("t"), .ended("t"), .ended("t")].enumerated().map { index, state in
-            var row = session(receipt("v", 1, first: index == 2 ? .null : unread), held: true)
-            row.title = ["正在执行", "已完成，未读", "已完成，已读"][index]
-            row.desktopTurn = state
-            return row
+        let examples: [(String, CodexDesktopTurn, CodexAppServerJSONValue)] = [
+            ("正在执行", .running("early"), unread),
+            ("等待确认", .unknown, unread),
+            ("已完成，未读", .ended("early"), unread),
+            ("已完成，已读", .ended("early"), .null)
+        ]
+        let rows = try examples.enumerated().map { index, example in
+            let (title, state, first) = example
+            let id = "row-\(index)"
+            var row = session(receipt("v", 1, first: first), held: true, id: id)
+            row.title = title
+            store.upsert(row)
+            if state == .unknown {
+                store.updateSession(id) { $0.desktopTurn = .running("early") }
+                store.codexSessionSync.lastSuccess[id] = now
+                store.expireDesktopEvidence(now: now.addingTimeInterval(11))
+            } else {
+                store.updateSession(id) { $0.desktopTurn = state }
+            }
+            return try XCTUnwrap(store.sessionsByID[id])
         }
+        let unreadIDs = store.unreadHistorySessionIDs
+        XCTAssertEqual(unreadIDs, ["row-2"])
         let view = VStack(spacing: 6) {
             ForEach(rows.indices, id: \.self) { index in
                 let row = rows[index]
                 SessionIndexRow(
                     session: row, foregroundActivity: nil, isSelected: false, isPinned: false,
                     isArchived: false, reminder: nil, isObserving: false,
-                    isUnread: !row.blocksHistoryRead && row.codexReceipt?.unread == true,
+                    isUnread: unreadIDs.contains(row.id),
                     density: .compact, leadingSlot: .geometricGlyph, currentDate: { Date(timeIntervalSince1970: 1_000) }
                 )
             }
