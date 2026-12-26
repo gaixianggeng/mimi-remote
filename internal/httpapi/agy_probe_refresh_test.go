@@ -1180,3 +1180,188 @@ exit 0
 		t.Fatalf("explicit refreshClaudeBridgeProbe must force a new version check, got %d (%q)", count, string(callsAfterForce))
 	}
 }
+
+func TestAgyBackgroundRefreshRediscoveryDeadlinePublishesUnknownForNewGeneration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	oldAuthTimeout := agyAuthProbeTimeout
+	oldOverhead := agyBackgroundRefreshOverhead
+	agyAuthProbeTimeout = 450 * time.Millisecond
+	agyBackgroundRefreshOverhead = 250 * time.Millisecond
+	t.Cleanup(func() {
+		agyAuthProbeTimeout = oldAuthTimeout
+		agyBackgroundRefreshOverhead = oldOverhead
+	})
+	t.Setenv(agybridge.AgyBinaryEnvKey, "")
+
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	slowMarker := filepath.Join(dir, "slow")
+	modelsStarted := filepath.Join(dir, "models.started")
+
+	var dirs []string
+	allowed := map[string]bool{}
+	var upgradedPath string
+	for i := range 2 {
+		d := t.TempDir()
+		path := filepath.Join(d, "agy")
+		dirs = append(dirs, d)
+		allowed[path] = true
+		if i == 1 {
+			upgradedPath = path
+			if err := os.WriteFile(path+".upgraded", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -f "` + slowMarker + `" ]; then
+    /bin/sleep 0.2
+    if [ -f "$0.upgraded" ]; then echo 1.5.15; exit 0; fi
+  fi
+  echo 1.5.14
+  exit 0
+fi
+if [ -f "` + slowMarker + `" ]; then
+  : > "` + modelsStarted + `"
+  /bin/sleep 5
+  exit 0
+fi
+echo gemini-4-carbon
+exit 0
+`
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": strings.Join(dirs, string(os.PathListSeparator))}
+	})
+	t.Cleanup(router.Shutdown)
+
+	discovery := setup.NewRuntimeDiscovery()
+	discovery.Home = ""
+	discovery.LookPath = func(p string, _ []string) (string, error) {
+		if allowed[p] {
+			return p, nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	warm := router.currentAgyAdapterProbeWithDiscovery(discovery)
+	if !warm.Healthy || warm.generation == 0 {
+		t.Fatalf("expected warm healthy probe with positive generation, got %+v", warm)
+	}
+
+	if err := os.WriteFile(slowMarker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = expired
+	router.agyAuth.checkedAt = expired
+	router.agyMu.Unlock()
+
+	if stale := router.currentAgyAdapterProbeWithDiscovery(discovery); !stale.Healthy {
+		t.Fatalf("expected stale healthy probe while triggering background refresh, got %+v", stale)
+	}
+	waitForCondition(t, "rediscovered CLI models start", 3*time.Second, func() bool {
+		_, err := os.Stat(modelsStarted)
+		return err == nil
+	})
+	waitForCondition(t, "rediscovery background deadline completion", 3*time.Second, func() bool {
+		router.agyMu.Lock()
+		defer router.agyMu.Unlock()
+		return !router.agyBgRefreshRunning
+	})
+
+	snap := router.agyAdapterProbeSnapshot()
+	router.agyMu.Lock()
+	auth := router.agyAuth
+	router.agyMu.Unlock()
+	if snap.Healthy || snap.Status != "agy_auth_unknown" {
+		t.Fatalf("rediscovery background deadline must publish agy_auth_unknown, got %+v", snap)
+	}
+	if snap.cliPath != upgradedPath || snap.account != auth.account || snap.generation != auth.generation || snap.generation <= warm.generation {
+		t.Fatalf("timed-out probe must stay aligned with newly discovered CLI and generation: snap=%+v auth=%+v warmGen=%d", snap, auth, warm.generation)
+	}
+
+	// 停止后台调度后通过只读 HTTP 验证最新配置响应不会漏报为 ready。
+	router.cancelAgyBackgroundRefreshForShutdown()
+	afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_auth_unknown" {
+		t.Fatalf("config after rediscovery background deadline must report agy_auth_unknown, got %+v", afterCh)
+	}
+}
+
+func TestClaudeSlowColdProbeBeyondTTLSharedByConcurrentWaiters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "claude.calls")
+	bridgePath := filepath.Join(dir, "fake-claude-bridge")
+	// 总耗时约 5.2s（超过 5s claudeBridgeProbeCacheTTL），但单步均在各自时限内完成。
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo version >> "` + callsFile + `"
+  /bin/sleep 0.3
+  echo "mimi-claude-adapter ` + claudebridge.MinimumVersion + `"
+  exit 0
+fi
+if [ "$1" = "--capabilities" ]; then
+  /bin/sleep 4.9
+  echo '{"methods":["initialize"]}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(bridgePath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Claude.Enabled = true
+		cfg.Claude.BridgeBin = bridgePath
+		configureTestClaudeCLI(t, &cfg.Claude)
+	})
+	t.Cleanup(router.Shutdown)
+
+	const callers = 3
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	channels := make([]appServerChannel, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			channels[idx] = fetchAppServerConfigChannel(t, handler, appServerRuntimeClaudeID)
+		}(i)
+	}
+	begin := time.Now()
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(begin)
+
+	for i, ch := range channels {
+		if !ch.GatewayAvailable || ch.Bridge == nil || ch.Bridge.Status != "ready" {
+			t.Fatalf("caller %d expected ready claude channel, got %+v", i, ch)
+		}
+	}
+	if elapsed > 9*time.Second {
+		t.Fatalf("concurrent cold callers serialized instead of sharing slow claude probe: elapsed=%s", elapsed)
+	}
+	callsRaw, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(string(callsRaw), "version\n"); count != 1 {
+		t.Fatalf("concurrent cold callers beyond TTL must share a single claude probe, got %d (%q)", count, string(callsRaw))
+	}
+}

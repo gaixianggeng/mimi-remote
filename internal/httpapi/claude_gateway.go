@@ -107,6 +107,12 @@ func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context, force bool
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var startGen uint64
+	if !force {
+		r.claudeMu.Lock()
+		startGen = r.claudeProbeGen
+		r.claudeMu.Unlock()
+	}
 	r.claudeInspectMu.Lock()
 	defer r.claudeInspectMu.Unlock()
 	if ctx.Err() != nil {
@@ -115,14 +121,14 @@ func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context, force bool
 	if !force {
 		r.claudeMu.Lock()
 		current := r.claudeProbe
+		currentGen := r.claudeProbeGen
 		r.claudeMu.Unlock()
-		if !current.CheckedAt.IsZero() && time.Since(current.CheckedAt) < claudeBridgeProbeCacheTTL {
+		if currentGen != startGen || (!current.CheckedAt.IsZero() && time.Since(current.CheckedAt) < claudeBridgeProbeCacheTTL) {
 			return current
 		}
 	}
 	probe := appServerBridgeProbe{
-		Status:    "disabled",
-		CheckedAt: time.Now().UTC(),
+		Status: "disabled",
 	}
 	if !r.cfg.Claude.Enabled {
 		r.setClaudeBridgeProbe(probe)
@@ -199,8 +205,10 @@ func (r *Router) refreshClaudeBridgeProbeContext(ctx context.Context, force bool
 }
 
 func (r *Router) setClaudeBridgeProbe(probe appServerBridgeProbe) {
+	probe.CheckedAt = time.Now().UTC()
 	r.claudeMu.Lock()
 	r.claudeProbe = probe
+	r.claudeProbeGen++
 	r.claudeMu.Unlock()
 	if debuglog.Enabled() {
 		methods := -1

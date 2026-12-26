@@ -824,7 +824,12 @@ func (r *Router) runAgyBackgroundRefresh(runCtx context.Context, discovery setup
 		return
 	}
 	if errors.Is(refreshCtx.Err(), context.DeadlineExceeded) {
-		r.publishAgyBackgroundTimeout(probe, missingEpoch)
+		target := probe
+		if inspected.account != (agyAccountKey{}) && inspected.generation != 0 {
+			// 已选定新 CLI 并完成鉴权换代时，使用本轮选中的 CLI 与代次发布不可用诊断，避免快照滞留在旧代次。
+			target = inspected
+		}
+		r.publishAgyBackgroundTimeout(target, missingEpoch)
 		return
 	}
 	if refreshCtx.Err() != nil {
@@ -833,17 +838,17 @@ func (r *Router) runAgyBackgroundRefresh(runCtx context.Context, discovery setup
 	r.setAgyAdapterProbeIfEpoch(inspected, missingEpoch, true)
 }
 
-func (r *Router) publishAgyBackgroundTimeout(previous agyAdapterProbe, expectedMissingEpoch uint64) {
+func (r *Router) publishAgyBackgroundTimeout(target agyAdapterProbe, expectedMissingEpoch uint64) {
 	now := time.Now().UTC()
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
 	if r.agyBgClosed || r.agyManualWaiting > 0 || r.agyMissingEpoch != expectedMissingEpoch {
 		return
 	}
-	if previous.account != (agyAccountKey{}) && r.agyAuth.account != previous.account {
+	if target.account != (agyAccountKey{}) && r.agyAuth.account != target.account {
 		return
 	}
-	if previous.generation != 0 && r.agyAuth.generation != previous.generation {
+	if target.generation != 0 && r.agyAuth.generation != target.generation {
 		return
 	}
 	if r.agyAuth.suspended {
@@ -853,7 +858,7 @@ func (r *Router) publishAgyBackgroundTimeout(previous agyAdapterProbe, expectedM
 	r.agyAuth.message = agyAuthProbeTimeoutMessage
 	r.agyAuth.checkedAt = now
 
-	timedOut := previous
+	timedOut := target
 	timedOut.Status = "agy_auth_unknown"
 	timedOut.Healthy = false
 	timedOut.Error = agyAuthProbeTimeoutMessage

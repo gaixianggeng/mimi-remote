@@ -148,6 +148,7 @@ type Router struct {
 	claudeMu                   sync.Mutex
 	claudeInspectMu            sync.Mutex
 	claudeProbe                appServerBridgeProbe
+	claudeProbeGen             uint64
 	claudeCode                 claudeCodeVersionCache
 	claudeBgRefreshRunning     bool
 	claudeBgClosed             bool
