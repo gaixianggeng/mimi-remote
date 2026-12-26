@@ -47,16 +47,22 @@ extension SessionStore {
         SessionIndexStore.replacingSessions(current, with: fresh, projectID: projectID)
     }
 
-    func replaceSessionsIfChanged(with fresh: [AgentSession], projectID: String?, runtimeProvider: String? = nil) {
+    func replaceSessionsIfChanged(
+        with fresh: [AgentSession],
+        projectID: String?,
+        runtimeProvider: String? = nil,
+        liveIDs: Set<SessionID>? = nil
+    ) {
         let nextFresh = fresh.map(sessionPreparedForStorage)
         let next = SessionIndexStore.replacingSessions(
             sessions, with: nextFresh, projectID: projectID, runtimeProvider: runtimeProvider
         )
         ingestSessionContexts(next)
-        guard next != sessions else {
-            return
+        if let liveIDs {
+            commitLiveSessionIndex(next, liveIDs: liveIDs)
+        } else if next != sessions {
+            sessions = next
         }
-        sessions = next
     }
 
     func pageSessionsPreservingSelection(_ fresh: [AgentSession], projectID: String) -> [AgentSession] {
@@ -89,7 +95,8 @@ extension SessionStore {
         _ fresh: [AgentSession],
         projectID: String,
         runtimeProvider: String? = nil,
-        preserveAllLoaded: Bool = false
+        preserveAllLoaded: Bool = false,
+        preserveCachedPreviews: Bool = true
     ) -> [AgentSession] {
         acknowledgeRecentActivityProjections(in: fresh)
         let freshIDs = Set(fresh.map(\.id))
@@ -149,6 +156,12 @@ extension SessionStore {
         // 已由 agentd 全局裁剪授权的 ID；下一次完整全局遍历会负责清除已消失项。
         result.append(contentsOf: controlledGlobalSessions)
 
+        if preserveCachedPreviews, !cachedPreviewSessionIDs.isEmpty {
+            result.append(contentsOf: canonicalProjectSessions.filter {
+                cachedPreviewSessionIDs.contains($0.id) && knownIDs.insert($0.id).inserted
+            })
+        }
+
         guard preserveAllLoaded
                 || sessionProjectsWithAdditionalPages.contains(projectID)
                 || isShowingAllSessions(projectID: projectID) else {
@@ -157,6 +170,7 @@ extension SessionStore {
 
         let olderLoadedSessions = canonicalProjectSessions.filter { session in
             guard shouldRetainSessionMissingFromFreshPage(session),
+                  !cachedPreviewSessionIDs.contains(session.id),
                   !knownIDs.contains(session.id) else {
                 return false
             }
@@ -371,10 +385,11 @@ extension SessionStore {
         path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).count
     }
 
-    func mergeSessionPage(_ pageSessions: [AgentSession]) {
-        guard !pageSessions.isEmpty else {
-            return
-        }
+    func mergeSessionPage(
+        _ pageSessions: [AgentSession],
+        isLivePage: Bool = true,
+        completedScope: WorkspaceDirectorySessionScopeKey? = nil
+    ) {
         let pageSessions = pageSessions.map(sessionPreparedForStorage)
         ingestSessionContexts(pageSessions)
         var next = sessions
@@ -387,10 +402,16 @@ extension SessionStore {
                 next.append(session)
             }
         }
-        guard next != sessions else {
+        guard isLivePage else {
+            if next != sessions { sessions = next }
             return
         }
-        sessions = next
+        let liveIDs = Set(pageSessions.map(\.id))
+        if let completedScope {
+            let stale = staleCachedPreviewSessionIDs(in: next, scope: completedScope, keepingLiveIDs: liveIDs)
+            if !stale.isEmpty { next.removeAll { stale.contains($0.id) } }
+        }
+        commitLiveSessionIndex(next, liveIDs: liveIDs)
     }
 
     /// fastIndexed 可能晚于 authoritative 返回，或在翻页边界重复同一 ID。
@@ -409,7 +430,8 @@ extension SessionStore {
             return
         }
         let qualitySafeSessions = pageSessions.map { incoming in
-            guard let existing = sessionsByID[incoming.id] else {
+            guard !cachedPreviewSessionIDs.contains(incoming.id),
+                  let existing = sessionsByID[incoming.id] else {
                 return incoming
             }
             return preservingScannedContent(existing, refreshing: incoming)
@@ -446,7 +468,7 @@ extension SessionStore {
         let projection = SessionListProjection(
             preview: preview,
             updatedAt: Date(),
-            baseRemoteUpdatedAt: existingProjection?.baseRemoteUpdatedAt ?? existingSession?.updatedAt,
+            baseRemoteUpdatedAt: existingProjection.map(\.baseRemoteUpdatedAt) ?? existingSession?.updatedAt,
             basePreview: existingProjection?.basePreview ?? existingSession?.preview,
             source: source,
             clientMessageID: clientMessageID
@@ -904,6 +926,7 @@ extension SessionStore {
     }
 
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
+        pruneCachedPreviewSessionIDs(validSessionIDs: validSessionIDs)
         codexSessionSync.prune(validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity
         // 继续留在字典里没有业务价值，长时间浏览大量历史时还会慢慢堆内存。

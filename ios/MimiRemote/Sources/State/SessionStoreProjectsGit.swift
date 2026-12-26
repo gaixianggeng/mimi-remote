@@ -460,6 +460,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -489,6 +490,7 @@ extension SessionStore {
         }
         saveSessionListPreferences()
         rebuildSessionIndexes(trigger: "pin_toggle")
+        scheduleSessionIndexDiskCachePersist()
     }
 
     func toggleSessionArchived(_ session: AgentSession) {
@@ -583,6 +585,11 @@ extension SessionStore {
             // 同步写入指定 Profile 后 defer 才释放 pending；这样任何通用偏好保存都仍会
             // 过滤其他未确认事务，同时旧 Profile 的成功不会污染当前 Profile 内存。
             persistSessionArchivePreferenceState(target, key: key)
+            if shouldArchive {
+                removeArchivedSessionFromDiskCache(sessionID: session.id, profileID: hostScope.profileID)
+            } else {
+                scheduleSessionIndexDiskCachePersist()
+            }
             // 归档/取消归档成功后立即失效该 Profile 对应工作区的 2s 首屏短缓存，避免短时间内切回看到归档前旧页。
             sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { entry in
                 guard entry.key.profileID == hostScope.profileID else { return true }
@@ -641,6 +648,11 @@ extension SessionStore {
             return
         }
         applySessionArchivePreferenceState(target, sessionID: session.id)
+        if archived {
+            removeArchivedSessionFromDiskCache(sessionID: session.id)
+        } else {
+            scheduleSessionIndexDiskCachePersist()
+        }
         if archived && clearProjections {
             listProjectionBySessionID.removeValue(forKey: session.id)
             recentActivityProjectionBySessionID.removeValue(forKey: session.id)
@@ -1229,12 +1241,12 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
-        var needsFirstLibraryContent = !sessions.contains(where: isListableSession)
+        var needsFirstLibraryContent = !sessions.contains(where: isListableLiveSession)
         let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
             !directoryScopedSessionsUnsorted(
                 workspaceID: workspace.id,
                 runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-            ).contains(where: isListableSession)
+            ).contains(where: isListableLiveSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
         var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
@@ -1257,13 +1269,13 @@ extension SessionStore {
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
-                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableLiveSession) {
                     needsFirstLibraryContent = false
                 }
                 if needsPriorityContent, self.directoryScopedSessionsUnsorted(
                     workspaceID: workspace.id,
                     runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-                ).contains(where: self.isListableSession) {
+                ).contains(where: self.isListableLiveSession) {
                     needsPriorityContent = false
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }

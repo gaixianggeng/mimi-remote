@@ -967,6 +967,7 @@ extension SessionStore {
                let primaryRuntimeProvider,
                Self.normalizedRuntimeProvider(runtimeProvider) == Self.normalizedRuntimeProvider(primaryRuntimeProvider) {
                 let cached = directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: runtimeProvider)
+                    .filter { !cachedPreviewSessionIDs.contains($0.id) }
                 if !cached.isEmpty {
                     // 复用也是本轮目录依据；否则后续全局撤权会误删这些仍有效的行。
                     outcome.fetchedSessionIDs.formUnion(cached.map(\.id))
@@ -1218,6 +1219,8 @@ extension SessionStore {
         var allPreparedSessions: [AgentSession] = []
         var acceptedEntries: [(entry: SessionLibraryDirectoryBatchEntry, normalizedRuntime: String)] = []
         var acceptedFirstPageIDs: Set<SessionID> = []
+        var acceptedLiveIDs = Set<SessionID>()
+        var staleCachedIDsToPrune = Set<SessionID>()
 
         for entry in entries {
             guard isCurrentWorkspaceIdentity(entry.workspace) else { continue }
@@ -1267,10 +1270,25 @@ extension SessionStore {
                     runtimeProvider: normalizedRuntime
                 )
             let pageSessions = sessions(entry.page, in: entry.workspace)
+            let entryLiveIDs = Set(pageSessions.map(\.id))
+            acceptedLiveIDs.formUnion(entryLiveIDs)
+            if let scope = completedSessionIndexScope(
+                for: entry.workspace, runtimeProvider: normalizedRuntime, page: entry.page,
+                consistency: consistency, requestedCursor: entry.requestedCursor
+            ) {
+                staleCachedIDsToPrune.formUnion(
+                    staleCachedPreviewSessionIDs(
+                        in: nextSessions,
+                        scope: scope,
+                        keepingLiveIDs: entryLiveIDs
+                    )
+                )
+            }
             let resolvedPageSessions: [AgentSession]
             if protectAuthoritative {
                 resolvedPageSessions = pageSessions.map { incoming in
-                    guard let existingIndex = nextIndexByID[incoming.id],
+                    guard !cachedPreviewSessionIDs.contains(incoming.id),
+                          let existingIndex = nextIndexByID[incoming.id],
                           nextSessions.indices.contains(existingIndex) else {
                         return incoming
                     }
@@ -1305,11 +1323,17 @@ extension SessionStore {
         if nextDirectoryIDs != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = nextDirectoryIDs
         }
+        if !acceptedEntries.isEmpty {
+            let prunedStale = staleCachedIDsToPrune.subtracting(acceptedLiveIDs)
+            if !prunedStale.isEmpty {
+                nextSessions.removeAll { prunedStale.contains($0.id) }
+            }
+        }
         if !allPreparedSessions.isEmpty {
             ingestSessionContexts(allPreparedSessions)
         }
-        if nextSessions != sessions {
-            sessions = nextSessions
+        if !acceptedEntries.isEmpty {
+            commitLiveSessionIndex(nextSessions, liveIDs: acceptedLiveIDs)
         }
         for (entry, normalizedRuntime) in acceptedEntries {
             if normalizedRuntime == "codex" {
@@ -1439,9 +1463,12 @@ extension SessionStore {
         }
         if !revokedSessionIDs.isEmpty {
             next.removeAll { revokedSessionIDs.contains($0.id) }
+            sessionIndexDiskCache.removeSessions(
+                ids: revokedSessionIDs, profileID: hostScope.profileID, now: sessionListNow()
+            )
         }
-        if next != sessions {
-            sessions = next
+        if !preparedDiscovered.isEmpty || !revokedSessionIDs.isEmpty {
+            commitLiveSessionIndex(next, liveIDs: Set(preparedDiscovered.map(\.id)).subtracting(revokedSessionIDs))
         }
     }
 
@@ -1595,7 +1622,13 @@ extension SessionStore {
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
-            mergeSessionPage(prepared)
+            mergeSessionPage(
+                prepared,
+                completedScope: completedSessionIndexScope(
+                    for: workspace, runtimeProvider: normalizedRuntime, page: page,
+                    consistency: .authoritative, requestedCursor: cursor
+                )
+            )
             clearWorkspaceUnavailable(workspace.id)
         }
 

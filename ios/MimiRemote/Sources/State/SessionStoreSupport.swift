@@ -1951,7 +1951,8 @@ extension SessionStore {
     }
 
     func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        guard let existing = sessionsByID[incoming.id],
+        guard !cachedPreviewSessionIDs.contains(incoming.id),
+              let existing = sessionsByID[incoming.id],
               let existingRecency = existing.recencyAt,
               existingRecency > (incoming.recencyAt ?? .distantPast) else {
             return incoming

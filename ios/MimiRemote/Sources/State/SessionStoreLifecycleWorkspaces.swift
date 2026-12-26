@@ -93,7 +93,7 @@ extension SessionStore {
 
         let restored = sessionsByID[snapshot.session.id] ?? session(snapshot.session, in: workspace)
         guard restored.projectID == workspace.id else { return nil }
-        mergeSessionPage([restored])
+        mergeSessionPage([restored], isLivePage: false)
         return restored
     }
 
@@ -284,6 +284,7 @@ extension SessionStore {
         }
 
         isLoading = false
+        clearCachedSessionIndexPreviewState()
         setErrorMessage(nil)
         setStatusMessage(L10n.text("ui.debug_ui_sample_loaded"))
         setProjectsIfChanged([mimiDemo.project, sampleApp.project])
@@ -826,6 +827,9 @@ extension SessionStore {
                 }
             }
             guard let projectID else {
+                if sidebarProjects.isEmpty {
+                    commitLiveSessionIndex(sessions.filter { !isCachedPreviewSession($0.id) }, liveIDs: [])
+                }
                 if isSelectionLeaseCurrent(foregroundLease) {
                     if selectedSessionID != nil, !keepsUnassignedDraft {
                         _ = commitSelection(

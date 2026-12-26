@@ -1202,6 +1202,13 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
+            if !sessionStore.cachedPreviewSessionIDs.isEmpty,
+               projection.visibleSessions.contains(where: { sessionStore.isCachedPreviewSession($0.id) }) {
+                SessionIndexCacheStatusBannerRow(
+                    tokens: tokens,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
             let familyPartition = projection.familyPartition
             let hasAttention = !familyPartition.attention.isEmpty
             let hasActive = !familyPartition.active.isEmpty

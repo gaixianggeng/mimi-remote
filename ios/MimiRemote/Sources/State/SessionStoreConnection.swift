@@ -656,6 +656,7 @@ extension SessionStore {
         // 网络连接并取消重试。新凭据提交成功后 commitPreparedConnection 会显式解除该状态。
         connectionTermination = reason
         cancelRemoteSessionSearchRequestsPreservingResults()
+        // AppStore 的同步观察者同时处理这里与预检直接报告的凭据失效。
         appStore.markCredentialsInvalid()
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
@@ -2027,6 +2028,10 @@ extension SessionStore {
 
     func saveSessionListPreferences() {
         let profileID = appStore.notificationRoutingProfileID
+        sessionListPreferenceStore.save(committedSessionListPreferences(profileID: profileID), profileID: profileID)
+    }
+
+    func committedSessionListPreferences(profileID: String) -> SessionListPreferences {
         var preferences = SessionListPreferences(
             pinnedSessionIDs: pinnedSessionIDs,
             archivedSessionIDs: archivedSessionIDs,
@@ -2046,10 +2051,7 @@ extension SessionStore {
                 preferences.archivedSessionIDs.remove(key.sessionID)
             }
         }
-        sessionListPreferenceStore.save(
-            preferences,
-            profileID: profileID
-        )
+        return preferences
     }
 
     func reloadHistoryReadStates() {
@@ -2075,7 +2077,7 @@ extension SessionStore {
         // 同一份 sessions 快照里的完成共享观察时间，避免循环顺序制造虚假的先后关系。
         lazy var snapshotCompletionObservedAt = sessionListNow()
 
-        for session in sessions where !session.isLocalDraft {
+        for session in sessions where !session.isLocalDraft && !cachedPreviewSessionIDs.contains(session.id) {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
@@ -2464,6 +2466,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -2578,10 +2581,10 @@ extension SessionStore {
     }
 
     func markWorkspaceUnavailable(_ id: String) {
-        guard !unavailableWorkspaceIDs.contains(id) else {
-            return
+        if !unavailableWorkspaceIDs.contains(id) {
+            unavailableWorkspaceIDs.insert(id)
         }
-        unavailableWorkspaceIDs.insert(id)
+        handleWorkspaceMarkedUnavailableForSessionIndexCache(projectID: id)
     }
 
     func clearWorkspaceUnavailable(_ id: String) {
@@ -2944,6 +2947,7 @@ extension SessionStore {
         isCreatingPullRequest = false
         isRefreshingPullRequestStatus = false
         unavailableWorkspaceIDs = []
+        clearCachedSessionIndexPreviewState()
         sessions = []
         setExpandedProjectIDs([])
         setShowingAllSessionProjectIDs([])

@@ -274,7 +274,13 @@ extension SessionStore {
                 )
             } else {
                 // 新一轮权威刷新必须能修正旧权威数据；只有弱一致性页需要降级保护。
-                mergeSessionPage(pageSessions)
+                mergeSessionPage(
+                    pageSessions,
+                    completedScope: completedSessionIndexScope(
+                        for: result.workspace, runtimeProvider: normalizedRuntime, page: page,
+                        consistency: consistency, requestedCursor: result.requestedCursor
+                    )
+                )
             }
             if normalizedRuntime == "codex" {
                 updateWorkspaceSessionFirstPageState(
@@ -656,6 +662,10 @@ extension SessionStore {
             page: page,
             limit: Self.initialSessionPageLimit
         )
+        let completedScope = completedSessionIndexScope(
+            for: workspace, runtimeProvider: runtimeProvider, page: page,
+            consistency: consistency, requestedCursor: requestedCursor
+        )
         if shouldProtectAuthoritativeWorkspaceSessionFirstPage(
             workspace: workspace,
             incomingConsistency: consistency,
@@ -678,10 +688,12 @@ extension SessionStore {
                     pageSessions,
                     projectID: workspace.id,
                     runtimeProvider: runtimeProvider,
-                    preserveAllLoaded: preserveAllLoaded
+                    preserveAllLoaded: preserveAllLoaded,
+                    preserveCachedPreviews: completedScope == nil
                 ),
                 projectID: workspace.id,
-                runtimeProvider: runtimeProvider
+                runtimeProvider: runtimeProvider,
+                liveIDs: Set(pageSessions.map(\.id))
             )
         }
         updateWorkspaceSessionFirstPageState(

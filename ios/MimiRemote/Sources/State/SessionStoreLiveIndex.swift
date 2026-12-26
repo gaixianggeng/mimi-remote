@@ -42,11 +42,23 @@ extension SessionStore {
         }
         let previousSession = existing
         let wasRunning = existing.isRunning
+        let wasPreview = isCachedPreviewSession(incoming.id)
+        clearCachedPreviewMarkers(for: [incoming.id])
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
         updateSession(incoming.id) { item in
             let previous = item
+            if wasPreview {
+                // 实时索引可能早于列表响应。撤下缓存标记时也要替换离线占位文案。
+                if !incoming.title.isEmpty { item.title = incoming.title }
+                if listProjectionBySessionID[incoming.id] == nil {
+                    item.preview = incoming.preview
+                }
+                if recentActivityProjectionBySessionID[incoming.id] == nil {
+                    item.recencyAt = incoming.recencyAt ?? item.recencyAt
+                }
+            }
             item.status = incoming.status
             item.activeTurnID = incoming.activeTurnID
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
@@ -102,6 +114,11 @@ extension SessionStore {
                 codexSessionSync.changed.remove(incoming.id)
             }
         }
+        if wasPreview, !isCachedPreviewSession(incoming.id), !didChange {
+            // 真实状态恰好等于回放值时，updateSession 不会触发 sessions.didSet。
+            synchronizeHistoryReadStates()
+            scheduleSessionIndexDiskCachePersist()
+        }
         guard didChange || hasExternalSyncSignal else {
             return
         }
@@ -142,6 +159,7 @@ extension SessionStore {
                 // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
                 scheduleSessionListReconciliation(projectID: existing.projectID)
             }
+            scheduleSessionIndexDiskCachePersist()
         }
         if let updated = sessionsByID[incoming.id] {
             handleExternalSessionStatusUpdate(
