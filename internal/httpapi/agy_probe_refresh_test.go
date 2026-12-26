@@ -663,3 +663,114 @@ exit 0
 		t.Fatal("Router.Shutdown did not cancel and drain background agy refresh in time")
 	}
 }
+
+func TestAgyManualRefreshDoesNotOverwriteConcurrentCLIRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+
+	cases := []struct {
+		name         string
+		modelsResult string
+	}{
+		{
+			name:         "healthy_models_result",
+			modelsResult: "echo \"gemini-4-carbon\"\nexit 0",
+		},
+		{
+			name:         "unknown_models_error",
+			modelsResult: "echo \"temporary failure\" >&2\nexit 1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			adapterPath := writeFakeAgyAdapterScript(t, dir)
+			agyPath := filepath.Join(dir, "agy")
+			startedFile := filepath.Join(dir, "models.started")
+			releaseFile := filepath.Join(dir, "models.release")
+
+			fastScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+echo "gemini-4-carbon"
+exit 0
+`
+			if err := os.WriteFile(agyPath, []byte(fastScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+			handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+				cfg.Agy.Enabled = true
+				cfg.Agy.AdapterBin = adapterPath
+				cfg.Agy.Env = map[string]string{
+					"PATH":                    dir,
+					agybridge.AgyBinaryEnvKey: agyPath,
+				}
+			})
+			t.Cleanup(router.Shutdown)
+
+			// 1) 预置健康缓存。
+			if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable || ch.Bridge == nil || ch.Bridge.Status != "ready" {
+				t.Fatalf("expected warm ready channel, got %+v", ch)
+			}
+
+			// 2) 切换为阻塞 models 查询的脚本并启动并发手动刷新。
+			blockedScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+: > "` + startedFile + `"
+while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
+` + tc.modelsResult + `
+`
+			if err := os.WriteFile(agyPath, []byte(blockedScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			manualProbeCh := make(chan agyAdapterProbe, 1)
+			go func() {
+				manualProbeCh <- router.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+			}()
+			waitForCondition(t, "manual refresh models probe start", 3*time.Second, func() bool {
+				_, err := os.Stat(startedFile)
+				return err == nil
+			})
+
+			// 3) 移走 CLI，普通配置请求立即失效缓存并返回 agy_missing。
+			if err := os.Remove(agyPath); err != nil {
+				t.Fatal(err)
+			}
+			missingCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+			if missingCh.GatewayAvailable || missingCh.Bridge == nil || missingCh.Bridge.Status != "agy_missing" {
+				t.Fatalf("expected regular config request to report agy_missing immediately, got %+v", missingCh)
+			}
+
+			// 4) 释放手动刷新的 models 查询，断言手动响应和缓存均保持 agy_missing。
+			if err := os.WriteFile(releaseFile, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var manualProbe agyAdapterProbe
+			select {
+			case manualProbe = <-manualProbeCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for manual refresh to finish")
+			}
+			if manualProbe.Healthy || manualProbe.Status != "agy_missing" {
+				t.Fatalf("manual refresh response must remain agy_missing after concurrent CLI removal, got %+v", manualProbe)
+			}
+			if snap := router.agyAdapterProbeSnapshot(); snap.Healthy || snap.Status != "agy_missing" {
+				t.Fatalf("cached probe must remain agy_missing after manual refresh finishes, got %+v", snap)
+			}
+			router.agyMu.Lock()
+			authCheckedAt := router.agyAuth.checkedAt
+			router.agyMu.Unlock()
+			if !authCheckedAt.IsZero() {
+				t.Fatalf("manual refresh after concurrent CLI removal must not repopulate agyAuth cache, got checkedAt=%v", authCheckedAt)
+			}
+			afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+			if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_missing" {
+				t.Fatalf("subsequent config request must remain agy_missing, got %+v", afterCh)
+			}
+		})
+	}
+}

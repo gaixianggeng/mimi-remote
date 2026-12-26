@@ -229,6 +229,11 @@ func (r *Router) checkAgyAuthStatusCached(ctx context.Context, probe *agyAdapter
 		r.agyMu.Unlock()
 		syncedGen, ok := r.updateRunningAgyAdapterAccount(ctx, *probe, nextGen, 0, false)
 		r.agyMu.Lock()
+		if r.agyMissingEpoch != startMissingEpoch {
+			current := r.agyAuth
+			r.agyMu.Unlock()
+			return current.state, current.message, current.suspended
+		}
 		if probe.account != r.agyAuth.account || r.agyAuth.generation != prevGen {
 			current := r.agyAuth
 			r.agyMu.Unlock()
@@ -286,6 +291,11 @@ func (r *Router) checkAgyAuthStatusCached(ctx context.Context, probe *agyAdapter
 		r.agyMu.Unlock()
 		syncedGen, ok := r.updateRunningAgyAdapterAccount(ctx, *probe, syncGen, prevGen+1, false)
 		r.agyMu.Lock()
+		if r.agyMissingEpoch != startMissingEpoch {
+			current := r.agyAuth
+			r.agyMu.Unlock()
+			return current.state, current.message, current.suspended
+		}
 		if probe.account != r.agyAuth.account || r.agyAuth.generation != prevGen {
 			current := r.agyAuth
 			r.agyMu.Unlock()
@@ -508,11 +518,23 @@ func (r *Router) callRunningAgyAdapterAccount(ctx context.Context, probe agyAdap
 	return &response, nil
 }
 
+func (r *Router) agyMissingEpochSnapshot() uint64 {
+	r.agyMu.Lock()
+	epoch := r.agyMissingEpoch
+	r.agyMu.Unlock()
+	return epoch
+}
+
 func (r *Router) refreshAgyAdapterProbe() agyAdapterProbe {
 	r.agyInspectMu.Lock()
 	defer r.agyInspectMu.Unlock()
 	env := agybridge.BuildEnv(r.cfg.Agy.Env)
-	return r.setAgyAdapterProbe(r.inspectAgyAdapter(context.Background(), setup.NewRuntimeDiscovery(), env, agyAccountConfigKey(r.cfg.Agy, env), agyProbeCached))
+	startMissingEpoch := r.agyMissingEpochSnapshot()
+	return r.setAgyAdapterProbeIfEpoch(
+		r.inspectAgyAdapter(context.Background(), setup.NewRuntimeDiscovery(), env, agyAccountConfigKey(r.cfg.Agy, env), agyProbeCached),
+		startMissingEpoch,
+		true,
+	)
 }
 
 func (r *Router) inspectAgyAdapter(ctx context.Context, discovery setup.RuntimeDiscovery, env []string, configKey string, mode agyProbeMode) agyAdapterProbe {
@@ -865,11 +887,12 @@ func (r *Router) currentAgyAdapterProbeFor(ctx context.Context, discovery setup.
 		if ctx.Err() != nil {
 			return r.agyAdapterProbeSnapshot()
 		}
+		startMissingEpoch := r.agyMissingEpochSnapshot()
 		inspected := r.inspectAgyAdapter(ctx, discovery, env, configKey, mode)
 		if ctx.Err() != nil {
 			return r.agyAdapterProbeSnapshot()
 		}
-		return r.setAgyAdapterProbe(inspected)
+		return r.setAgyAdapterProbeIfEpoch(inspected, startMissingEpoch, true)
 	}
 	if probe.account.path != "" && probe.account.config != configKey {
 		return refresh()
@@ -927,11 +950,12 @@ func (r *Router) currentAgyAdapterProbeFor(ctx context.Context, discovery setup.
 		}
 	}
 	if suspended && mode == agyProbeManual {
+		startMissingEpoch := r.agyMissingEpochSnapshot()
 		rechecked := r.probeAgyAccount(ctx, probe, env, mode)
 		if ctx.Err() != nil {
 			return r.agyAdapterProbeSnapshot()
 		}
-		return r.setAgyAdapterProbe(rechecked)
+		return r.setAgyAdapterProbeIfEpoch(rechecked, startMissingEpoch, true)
 	}
 	return r.agyAdapterProbeSnapshot()
 }
