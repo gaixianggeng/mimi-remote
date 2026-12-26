@@ -57581,6 +57581,60 @@
         }
       }
     },
+    "ui.workspace_agy_connection_failed": {
+      "comment": "Workspace failure while establishing the Antigravity connection.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to Antigravity. Check that it’s available on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时连不上 Antigravity，请检查它在电脑上是否可用。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_list_failed": {
+      "comment": "Workspace failure reading the latest Antigravity session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read the latest session list. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能读取最新会话列表，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_refresh_failed_title": {
+      "comment": "Title for a failed Antigravity list refresh, with or without saved rows.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t refresh Antigravity sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 会话未更新"
+          }
+        }
+      }
+    },
     "ui.workspace_album_21": {
       "comment": "Built-in Classic Albums workspace icon.",
       "extractionState": "manual",

@@ -19,6 +19,61 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await assertPullRefresh(runtimeProvider: "claude")
     }
 
+    func testAgyPullRefreshPublishesSessionsWithoutRequestingWorkspaceGitSummaries() async throws {
+        try await assertPullRefresh(runtimeProvider: "agy")
+    }
+
+    func testAgyWorkspaceReadFailuresDistinguishHandshakeFromListAndPreserveKnownReasons() {
+        let handshake = CodexAppServerConnectionError.outcomeUnknown(
+            method: "initialize", id: .int(1), cause: "transport closed"
+        )
+        let list = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/list", id: .int(2), cause: "transport closed"
+        )
+        let signedOut = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32081, message: "AGY_ADAPTER_UNAVAILABLE",
+            data: .object(["bridgeStatus": .string("agy_signed_out")])
+        ))
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(handshake, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.workspace_agy_connection_failed"))
+        )
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(list, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.workspace_agy_list_failed"))
+        )
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(signedOut, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.runtime_diagnostic_agy_signed_out_message"))
+        )
+        XCTAssertEqual(workspaceSessionLoadFailureDisposition(CancellationError(), runtimeProvider: "agy"), .cancelled)
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(handshake, runtimeProvider: "claude"),
+            .failed(UserFacingError(handshake).message)
+        )
+    }
+
+    func testAgyListFailureNoticeSurvivesWithSavedRowsAndClearsOnRetry() throws {
+        let scope = WorkspaceSessionBrowseScope.single(.agy)
+        let message = L10n.text("ui.workspace_agy_connection_failed")
+        let failure = WorkspaceSessionLoadState.failed(message)
+        let notice = try XCTUnwrap(WorkspaceRuntimeListNotice.resolve(scope: scope, state: failure, diagnostic: nil))
+        XCTAssertEqual(notice.title, L10n.text("ui.workspace_agy_refresh_failed_title"))
+        XCTAssertEqual(notice.message, message)
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: .single(.claude), state: failure, diagnostic: nil))
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: .all, state: failure, diagnostic: nil))
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: scope, state: .loaded, diagnostic: nil))
+        let diagnostic = RuntimeChannelDiagnostic(
+            provider: "agy", status: "agy_signed_out", cliVersion: nil, minimumCLIVersion: nil,
+            lastProbeError: nil, fix: nil
+        )
+        XCTAssertEqual(
+            WorkspaceRuntimeListNotice.resolve(scope: scope, state: failure, diagnostic: diagnostic)?.message,
+            diagnostic.localizedMessage
+        )
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: scope, state: .loading, diagnostic: diagnostic))
+    }
+
     func testRefreshOwnerSurvivesWaiterCancellationForBothRuntimes() async throws {
         try await assertRefreshOwnerCancellation(cancelsOwner: false)
     }
@@ -746,7 +801,7 @@ final class WorkspacePullRefreshTests: XCTestCase {
         defer { themeDefaults.removePersistentDomain(forName: themeSuite) }
         let catalogProbe = PullRefreshCatalogProbe()
         let view = WorkspaceRootView(
-            selectedSessionRuntime: .constant(runtimeProvider == "claude" ? .claude : .codex), onStartSession: { _, _ in },
+            selectedSessionRuntime: .constant(.stored(runtimeProvider)), onStartSession: { _, _ in },
             embedsNavigationStack: false, initialWorkspaceID: project.id,
             onCatalogRefreshEvent: catalogProbe.record
         )
@@ -1063,6 +1118,7 @@ private final class PullRefreshClient: SessionStoreAPIClient {
             throw URLError(.cannotConnectToHost)
         }
         return runtimeProvider == "codex" || runtimeProvider == "claude"
+            || (runtimeProvider == "agy" && lock.withLock { currentPageStorage.sessions.first?.runtimeProvider == "agy" })
     }
 
     func projects() async throws -> [AgentProject] {

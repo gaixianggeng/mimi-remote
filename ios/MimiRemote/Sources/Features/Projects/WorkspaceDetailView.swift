@@ -28,6 +28,26 @@ enum WorkspaceSessionLoadState: Equatable {
     }
 }
 
+/// 电脑在线不代表当前助手可用。有上次加载的会话时保留列表，把同一条诊断放到行首。
+struct WorkspaceRuntimeListNotice: Equatable {
+    let title: String
+    let message: String
+
+    static func resolve(
+        scope: WorkspaceSessionBrowseScope,
+        state: WorkspaceSessionLoadState,
+        diagnostic: RuntimeChannelDiagnostic?
+    ) -> Self? {
+        guard let runtime = scope.singleRuntimeChoice else { return nil }
+        if runtime == .agy, state.isLoading { return nil }
+        if let diagnostic {
+            return Self(title: diagnostic.localizedTitle, message: diagnostic.localizedMessage)
+        }
+        guard runtime == .agy, case .failed(let message) = state else { return nil }
+        return Self(title: L10n.text("ui.workspace_agy_refresh_failed_title"), message: message)
+    }
+}
+
 enum WorkspaceDetailRowDensityPolicy {
     /// 仅在容器宽度为正时解析是否满足宽表阈值，避免 0 宽首帧或微小抖动反复写回 `@State`。
     static func measuredPrefersTable(forContainerWidth width: CGFloat) -> Bool? {
@@ -539,6 +559,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         )
         let sections = grouping.sections
         WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
+        let runtimeNotice = WorkspaceRuntimeListNotice.resolve(
+            scope: browseScope, state: sessionLoadState, diagnostic: runtimeDiagnostic
+        )
+        let loadingAgy = browseScope.singleRuntimeChoice == .agy && sessionLoadState.isLoading
+        let needsPlaceholders = loadingAgy ? recentSessions.isEmpty : !hasInitialSessionContent
 
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
@@ -564,11 +589,15 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
                 mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
-            } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
-                runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
+            } else if let runtimeNotice, !recentSessions.isEmpty {
+                runtimeDiagnosticBanner(runtimeNotice, tokens: tokens)
+            } else if loadingAgy, !recentSessions.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel(L10n.text("ui.loading_recent_conversations"))
             }
 
-            if sessionLoadState.isLoading, !hasInitialSessionContent {
+            if sessionLoadState.isLoading, needsPlaceholders {
                 // 首屏窗口还没凑满：稳定显示骨架屏，避免切换时先渲染欠填的半截列表再逐批变多。
                 recentSessionPlaceholders(rowDensity: rowDensity, tokens: tokens)
             } else if browseScope.isAll, recentSessions.isEmpty, mergedCompleteness == .allUnavailable {
@@ -617,15 +646,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
                 .accessibilityIdentifier("workspace.mergedPartialEmpty")
-            } else if !browseScope.isAll, recentSessions.isEmpty, let runtimeDiagnostic {
+            } else if recentSessions.isEmpty, let runtimeNotice {
                 ContentUnavailableView {
-                    Label(runtimeDiagnostic.localizedTitle, systemImage: "exclamationmark.triangle")
+                    Label(runtimeNotice.title, systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(runtimeDiagnostic.localizedMessage)
+                    Text(runtimeNotice.message)
                 } actions: {
                     Button(L10n.text("ui.reload"), action: onRefreshSessions)
+                        .accessibilityIdentifier("workspace.runtimeRetry")
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace.runtimeDiagnostic")
             } else if recentSessions.isEmpty, case .failed(let message) = sessionLoadState {
                 ContentUnavailableView {
@@ -1129,7 +1160,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func runtimeDiagnosticBanner(
-        _ diagnostic: RuntimeChannelDiagnostic,
+        _ notice: WorkspaceRuntimeListNotice,
         tokens: ThemeTokens
     ) -> some View {
         HStack(alignment: .top, spacing: 10) {
@@ -1138,17 +1169,22 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .foregroundStyle(tokens.warning)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
-                Text(diagnostic.localizedTitle)
+                Text(notice.title)
                     .font(themeStore.uiFont(.footnote, weight: .semibold))
                     .foregroundStyle(tokens.primaryText)
-                Text(diagnostic.localizedMessage)
+                Text(notice.message)
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(L10n.text("ui.reload"), action: onRefreshSessions)
-                .font(themeStore.uiFont(.caption, weight: .semibold))
+            Button(action: onRefreshSessions) {
+                Text(L10n.text("ui.reload"))
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .fixedSize()
+            }
+            .accessibilityIdentifier("workspace.runtimeRetry")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -1157,6 +1193,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(tokens.warning.opacity(0.35), lineWidth: 1)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.runtimeDiagnosticBanner")
     }
 }
