@@ -1,14 +1,32 @@
 import SwiftUI
 
 struct UserMessageFooterPresentation: Equatable {
-    let statusText: String?
-    let isFailure: Bool
+    enum Status: Equatable {
+        case sending, delivered, queued, unconfirmed, failed
+        case text(String)
+
+        var label: String {
+            switch self {
+            case .sending: L10n.text("ui.sending")
+            case .delivered: L10n.text("ui.message_status_sent")
+            case .queued: L10n.text("ui.message_status_queued")
+            case .unconfirmed: L10n.text("ui.message_status_unconfirmed")
+            case .failed: L10n.text("ui.sending_failed")
+            case .text(let text): text
+            }
+        }
+    }
+
+    let status: Status?
     let timestampText: String?
     let isTimestampFallback: Bool
     let timestampDetails: String
 
+    var statusText: String? { status?.label }
+    var isFailure: Bool { status == .failed }
+
     var isEmpty: Bool {
-        statusText == nil && timestampText == nil
+        status == nil && timestampText == nil
     }
 
     var timestampAccessibilityLabel: String? {
@@ -37,10 +55,8 @@ struct UserMessageFooterPresentation: Equatable {
         showsActiveDeliveryStatus: Bool,
         showsTimestamp: Bool
     ) -> Self {
-        let (statusText, isFailure) = status(for: message, showsActiveDeliveryStatus: showsActiveDeliveryStatus)
-        return Self(
-            statusText: statusText,
-            isFailure: isFailure,
+        Self(
+            status: status(for: message, showsActiveDeliveryStatus: showsActiveDeliveryStatus),
             timestampText: showsTimestamp ? message.displayTimestampText : nil,
             isTimestampFallback: message.isTimestampFallback,
             timestampDetails: message.timestampCaptionText
@@ -50,41 +66,34 @@ struct UserMessageFooterPresentation: Equatable {
     private static func status(
         for message: ConversationMessage,
         showsActiveDeliveryStatus: Bool
-    ) -> (String?, Bool) {
+    ) -> Status? {
+        let ordinary = message.role == .user && message.kind == .message
+            && (message.userDelivery == nil || message.userDelivery == .queued)
         switch message.sendStatus {
         case .failed:
-            return (L10n.text("ui.sending_failed"), true)
+            return .failed
         case .sending:
-            switch message.userDelivery {
-            case .guided, .injected:
-                return (L10n.text("ui.message_status_steering"), false)
-            case .desktopQueued, .queued, nil:
-                return (L10n.text("ui.sending"), false)
+            if ordinary { return .sending }
+            if message.userDelivery == .guided || message.userDelivery == .injected {
+                return .text(L10n.text("ui.message_status_steering"))
             }
+            return .text(L10n.text("ui.sending"))
         case .uncertain:
-            if message.userDelivery == .desktopQueued {
-                return (nil, false)
+            return message.userDelivery == .desktopQueued ? nil : .unconfirmed
+        case .sent, .confirmed:
+            // 回显和历史合并保留本次提交的 clientMessageID。回复出现后仍显示送达，
+            // 不给没有投递标识的旧历史、提问答复或电脑排队占位补勾。
+            if ordinary && (message.clientMessageID != nil || showsActiveDeliveryStatus) {
+                return .delivered
             }
-            return (L10n.text("ui.message_status_unconfirmed"), false)
-        case .sent:
             if message.userDelivery == .injected {
-                return (L10n.text("ui.message_status_steered"), false)
+                return .text(L10n.text("ui.message_status_steered"))
             }
-            guard showsActiveDeliveryStatus else {
-                return (nil, false)
-            }
-            if message.userDelivery == .desktopQueued {
-                return (L10n.text("ui.message_status_desktop_queued"), false)
-            }
-            return (L10n.text("ui.message_status_sent"), false)
-        case .confirmed:
-            if message.userDelivery == .injected {
-                return (L10n.text("ui.message_status_steered"), false)
-            }
-            return (nil, false)
+            guard message.sendStatus == .sent, showsActiveDeliveryStatus else { return nil }
+            let key = message.userDelivery == .desktopQueued ? "ui.message_status_desktop_queued" : "ui.message_status_sent"
+            return .text(L10n.text(key))
         case .local:
-            let key = message.userDelivery == .queued ? "ui.message_status_queued" : "ui.to_be_sent"
-            return (L10n.text(key), false)
+            return message.userDelivery == .queued ? .queued : .text(L10n.text("ui.to_be_sent"))
         }
     }
 }
@@ -111,6 +120,7 @@ struct MessageRow: View, Equatable {
     // 只有内容 fingerprint / 状态变化时才重绘；长消息内容本身不参与这里的逐行比较。
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message.id == rhs.message.id
+            && lhs.message.clientMessageID == rhs.message.clientMessageID
             && lhs.message.role == rhs.message.role
             && lhs.message.kind == rhs.message.kind
             && lhs.message.sendStatus == rhs.message.sendStatus
@@ -224,8 +234,7 @@ struct MessageRow: View, Equatable {
         timestampPlacement.showsInline(voiceOver: voiceOverEnabled)
     }
 
-    // 所有用户气泡（纯文本、图片、Skill/文件、提问答复）共用这一行贴右元信息，
-    // 平时仅显示时间，有投递态时收成“状态 · 时间”单行，避免状态与时间分两行堆叠。
+    // 普通发送的图标固定在时间右侧；时间折叠时仍保留图标。
     @ViewBuilder
     private var userFooterCaption: some View {
         let footer = UserMessageFooterPresentation.make(
@@ -239,32 +248,57 @@ struct MessageRow: View, Equatable {
         let resolvedTimestampForeground = footer.isTimestampFallback
             ? tokens.conversationTertiaryText
             : timestampForeground
-        let statusForeground: Color = footer.isFailure ? .red : tokens.conversationSecondaryText
-
-        if let statusText = footer.statusText {
-            Group {
-                if let timestampText = footer.timestampText {
-                    (
-                        Text(statusText)
-                            .foregroundStyle(statusForeground)
-                        + Text(verbatim: " · ")
-                            .foregroundStyle(resolvedTimestampForeground)
-                        + Text(timestampText)
-                            .monospacedDigit()
-                            .foregroundStyle(resolvedTimestampForeground)
-                    )
-                    .font(themeStore.uiFont(size: timestampSize))
-                    .accessibilityLabel(footer.accessibilityLabel)
-                    .accessibilityValue(footer.timestampDetails)
-                    .help(footer.timestampDetails)
-                } else {
-                    Text(statusText)
-                        .font(themeStore.uiFont(size: timestampSize))
-                        .foregroundStyle(statusForeground)
+        if footer.isFailure {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.circle")
+                    .accessibilityHidden(true)
+                Text(L10n.text("ui.sending_failed"))
+                // 队列发送可能还在核对回执，只通过队列自己的入口重试。
+                if message.kind == .message, message.userDelivery == nil {
+                    Button(L10n.text("ui.retry")) { retry(message) }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(tokens.primaryAction)
+                        .fontWeight(.medium)
+                }
+                if let time = footer.timestampText {
+                    Text(verbatim: "· " + time)
+                        .monospacedDigit()
+                        .foregroundStyle(resolvedTimestampForeground)
+                        .accessibilityLabel(footer.timestampAccessibilityLabel ?? time)
+                        .accessibilityValue(footer.timestampDetails)
                 }
             }
+            .font(themeStore.uiFont(size: timestampSize))
+            .foregroundStyle(.red)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if let status = footer.status {
+            let iconOnly = status == .sending || status == .delivered
+            HStack(spacing: 5) {
+                if !iconOnly {
+                    if status == .unconfirmed {
+                        Image(systemName: "questionmark.circle")
+                    } else if status == .queued {
+                        Image(systemName: "clock")
+                    }
+                    Text(status.label)
+                }
+                if let time = footer.timestampText {
+                    Text(verbatim: (iconOnly ? "" : "· ") + time)
+                        .monospacedDigit()
+                        .foregroundStyle(resolvedTimestampForeground)
+                }
+                if iconOnly {
+                    MessageDeliveryMark(sending: status == .sending, size: timestampSize)
+                }
+            }
+            .font(themeStore.uiFont(size: timestampSize))
+            .foregroundStyle(tokens.conversationSecondaryText)
             .multilineTextAlignment(.trailing)
             .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(footer.accessibilityLabel)
+            .accessibilityValue(footer.timestampText == nil ? "" : footer.timestampDetails)
+            .help(footer.accessibilityLabel)
         } else if let timestampText = footer.timestampText {
             MessageTimestampCaption(
                 text: timestampText,
@@ -284,5 +318,34 @@ struct MessageRow: View, Equatable {
         case .system:
             return isCenteredSystemNotice ? .center : .leading
         }
+    }
+}
+
+private struct MessageDeliveryMark: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let sending: Bool
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if sending {
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+                    let phase = (context.date.timeIntervalSinceReferenceDate / 0.9).truncatingRemainder(dividingBy: 1)
+                    let stroke = StrokeStyle(lineWidth: size / 8, lineCap: .round)
+                    ZStack {
+                        Circle().stroke(style: stroke).opacity(0.24)
+                        Circle()
+                            .trim(from: 0, to: 0.3)
+                            .stroke(style: stroke)
+                            .rotationEffect(.degrees(reduceMotion ? -90 : phase * 360))
+                    }
+                }
+            } else {
+                Image(systemName: "checkmark")
+                    .font(.system(size: size, weight: .semibold))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

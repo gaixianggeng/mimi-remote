@@ -517,7 +517,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
             ),
             (
                 ConversationMessage(
-                    role: .user, content: "检查这次改动",
+                    clientMessageID: "confirmed-input", role: .user, content: "检查这次改动",
                     createdAt: time, sendStatus: .confirmed,
                     turnPayload: CodexAppServerTurnPayload(input: [
                         .text("检查这次改动"),
@@ -590,6 +590,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
                     stop: {},
                     previewFile: { URL(fileURLWithPath: $0) }
                 )
+                .environment(\.conversationTimestampPlacement, entry.0.sendStatus == .sending ? .repeated : .inline)
             }
         }
         .padding(16)

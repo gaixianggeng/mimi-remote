@@ -16,12 +16,15 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
             XCTAssertTrue(element("settings.devices.page").waitForExistence(timeout: 15))
             return
         }
-        let opensMeSheet = name.contains("CompactMeSheetClosesFromToolbar")
+        let opensMeSheet = name.contains("CompactMeSheet")
         app.launchArguments = [
             "--debug-skip-pairing", "--debug-seed-store-ui",
             opensMeSheet ? "--debug-open-compact-me-sheet" : "--debug-open-devices",
             "-app.language", "zh-Hans"
         ]
+        if name.contains("CompactMeSheetDirectSwitch") {
+            app.launchArguments.append("--debug-store-short-host-name")
+        }
         if name.contains("RepairPairingBanner") {
             app.launchArguments.append("--debug-show-repair-banner")
         }
@@ -50,6 +53,38 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         XCTAssertTrue(card.waitForNonExistence(timeout: 8))
         let root = expectsCompactNavigation ? "compact.dock.me" : "sidebar.me"
         XCTAssertTrue(element(root).waitForExistence(timeout: 8))
+    }
+
+    func testCompactMeSheetDirectSwitchKeepsOriginalHostOnFailure() {
+        let action = element("settings.deviceCard.switchDirect")
+        XCTAssertTrue(action.waitForExistence(timeout: 8))
+        XCTAssertTrue(action.label.contains("Mac Studio"))
+        XCTAssertLessThanOrEqual(action.frame.width, 152)
+        XCTAssertGreaterThanOrEqual(action.frame.height, 44)
+        let details = element("settings.deviceCard")
+        XCTAssertLessThanOrEqual(details.frame.maxX, action.frame.minX)
+        capture("direct-switch")
+        action.tap()
+        let failure = app.alerts.firstMatch
+        XCTAssertTrue(failure.waitForExistence(timeout: 15))
+        XCTAssertTrue(failure.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Mac Studio")).firstMatch.exists)
+        failure.buttons["知道了"].tap()
+        XCTAssertTrue(details.label.contains("Demo Mac Studio"))
+        XCTAssertTrue(action.isHittable)
+        details.tap()
+        XCTAssertTrue(element("settings.profile.debug-store-primary").waitForExistence(timeout: 8))
+    }
+
+    func testCompactMeSheetLongNameUsesSwitchMenu() {
+        let menu = element("settings.deviceCard.switchMenu")
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        XCTAssertFalse(element("settings.deviceCard.switchDirect").exists)
+        XCTAssertLessThanOrEqual(menu.frame.width, 152)
+        menu.tap()
+        let target = element("hostSwitcher.profile.debug-store-secondary")
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        XCTAssertTrue(target.label.contains("Travel MacBook"))
+        capture("switch-menu")
     }
 
     func testNavigationUsesAvailableWidthAcrossRotation() throws {
