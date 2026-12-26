@@ -1772,6 +1772,7 @@ extension SessionStore {
 #endif
         invalidatePreparedConnectionChange()
         cancelAllTurnCompletionReconciliations()
+        clearResumingTurnWait()
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
         clearAllA2UIArtifacts()
@@ -1844,16 +1845,12 @@ extension SessionStore {
             resumeMissingAssistantReplyBackfillIfNeeded()
             reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
-        guard appStore.isConfigured else {
-            return
-        }
-        guard connectionTermination == nil, !appStore.requiresRePairing else {
-            return
-        }
+        guard appStore.isConfigured, connectionTermination == nil, !appStore.requiresRePairing else { return }
 
         let foregroundSelectionLease = currentSelectionLease()
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
+        markResumingTurnWaitStarted(for: reconnectSessionID)
         let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
         guard !isNetworkUnavailable, !waitingForTailcat else {
             // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
@@ -1871,11 +1868,10 @@ extension SessionStore {
             return
         }
         resumeNativeHarnessHostEvents()
-        await refreshHostCapabilitiesIfApplicable()
+        let capabilityRefreshTask = await beginForegroundCapabilityRefreshIfNeeded()
+        defer { capabilityRefreshTask?.cancel() }
         guard !Task.isCancelled, !isAppInBackground,
-              connectionTermination == nil, !appStore.requiresRePairing else {
-            return
-        }
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
         // 凭据、线路和主机能力已经就绪。旧会话历史和列表仍由本代恢复任务负责。
         await onConnectionReady()
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == foregroundSelectionLease.hostScope,
@@ -1929,6 +1925,7 @@ extension SessionStore {
             await reconcileSessionStateAfterHistoryRefresh(session, selection: foregroundSelectionLease)
         }
         guard !Task.isCancelled, !isAppInBackground else { return }
+        await capabilityRefreshTask?.value
         ensureAllQueuedSessionMonitoring()
 
         guard recoveryGeneration == recoveryHistoryGeneration,
