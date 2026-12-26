@@ -81,7 +81,21 @@ struct ExternalSessionLiveSyncTracker {
     var paginatedHistoryUnavailable = false
 }
 
+/// AGY 的重放环可能带回同一轮占用期间的多次释放状态。列表应用释放后会清空行内
+/// externalSyncState，所以在当前选择的租约上单独保留最后一次对账的版本。
+@MainActor
+final class AgyReleaseAlignment {
+    let lease: HostSessionLease
+    var latest: ExternalSessionSyncState?
+    var completed: ExternalSessionSyncState?
+    var nextRead = Date.distantPast
+    var reconnect = false
+
+    init(lease: HostSessionLease) { self.lease = lease }
+}
+
 struct ExternalSessionLiveSyncRuntimeState {
+    var agyRelease: AgyReleaseAlignment?
     var configuration = ExternalSessionLiveSyncConfiguration()
     var nowProvider: () -> Date = { Date() }
     var generationCounter: UInt64 = 0
@@ -130,14 +144,32 @@ extension SessionStore {
     }
 
     func stopExternalLiveSync(sessionID: SessionID) {
+        if externalLiveSyncState.agyRelease?.lease.sessionID == sessionID {
+            externalLiveSyncState.agyRelease = nil
+        }
+        stopExternalPolling(sessionID: sessionID)
+        externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)?.cancel()
+    }
+
+    private func stopExternalPolling(sessionID: SessionID) {
         if let tracker = externalLiveSyncState.trackersBySessionID.removeValue(forKey: sessionID) {
             tracker.inFlightTask?.cancel()
             tracker.scheduledTask?.cancel()
         }
-        externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)?.cancel()
+    }
+
+    private func stopPollingPreservingAgyRelease(sessionID: SessionID, hostScope: HostScope) {
+        if externalLiveSyncState.agyRelease?.lease == HostSessionLease(hostScope: hostScope, sessionID: sessionID) {
+            stopExternalPolling(sessionID: sessionID)
+        } else {
+            stopExternalLiveSync(sessionID: sessionID)
+        }
     }
 
     func stopExternalLiveSync(exceptSessionID retainedSessionID: SessionID?) {
+        if let alignment = externalLiveSyncState.agyRelease, alignment.lease.sessionID != retainedSessionID {
+            stopExternalLiveSync(sessionID: alignment.lease.sessionID)
+        }
         let staleTrackerIDs = externalLiveSyncState.trackersBySessionID.keys.filter { $0 != retainedSessionID }
         for id in staleTrackerIDs {
             if let tracker = externalLiveSyncState.trackersBySessionID.removeValue(forKey: id) {
@@ -152,6 +184,7 @@ extension SessionStore {
     }
 
     func stopAllExternalLiveSync() {
+        externalLiveSyncState.agyRelease = nil
         for tracker in externalLiveSyncState.trackersBySessionID.values {
             tracker.inFlightTask?.cancel()
             tracker.scheduledTask?.cancel()
@@ -173,7 +206,7 @@ extension SessionStore {
         }
         let hostScope = appStore.activeHostScope
         guard isEligibleForExternalLiveSync(session: session, hostScope: hostScope) else {
-            stopExternalLiveSync(sessionID: sessionID)
+            stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
             return
         }
         var tracker = ensureExternalLiveSyncTracker(sessionID: sessionID, hostScope: hostScope)
@@ -211,6 +244,9 @@ extension SessionStore {
         let hadWriterConflict = hasActiveWriterConflict(sessionID: sessionID)
         let wasHeld = previous?.isExternallyHeldOnComputer == true || hadWriterConflict
         let isNowHeld = updated.isExternallyHeldOnComputer
+        if isNowHeld, externalLiveSyncState.agyRelease?.lease.sessionID == sessionID {
+            stopExternalLiveSync(sessionID: sessionID)
+        }
         let isExplicitRelease = syncState?.lastSyncReason == .released
         let didRelease = (isExplicitRelease && !isNowHeld) || (wasHeld && !isNowHeld)
 
@@ -219,6 +255,7 @@ extension SessionStore {
                 sessionID: sessionID,
                 previous: previous,
                 updated: updated,
+                signal: syncState,
                 hadWriterConflict: hadWriterConflict,
                 hostScope: hostScope
             )
@@ -226,7 +263,7 @@ extension SessionStore {
         }
 
         guard isEligibleForExternalLiveSync(session: updated, hostScope: hostScope) else {
-            stopExternalLiveSync(sessionID: sessionID)
+            stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
             return
         }
 
@@ -268,6 +305,7 @@ extension SessionStore {
         sessionID: SessionID,
         previous: AgentSession?,
         updated: AgentSession,
+        signal: ExternalSessionSyncState?,
         hadWriterConflict: Bool,
         hostScope: HostScope
     ) {
@@ -285,7 +323,8 @@ extension SessionStore {
         }
         let hadUnavailablePagination = externalLiveSyncState.trackersBySessionID[sessionID]?.paginatedHistoryUnavailable == true
         let existingBackoffUntil = externalLiveSyncState.trackersBySessionID[sessionID]?.backoffUntil
-        stopExternalLiveSync(sessionID: sessionID)
+        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+        stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
 
         guard selectedSessionID == sessionID,
               appStore.activeHostScope == hostScope,
@@ -303,9 +342,32 @@ extension SessionStore {
             && !updated.isExternallyHeldOnComputer
             && !updated.isWriterHeldElsewhere
 
+        let alignment: AgyReleaseAlignment?
+        if updated.runtimeProvider == "agy" {
+            let state = externalLiveSyncState.agyRelease.flatMap { $0.lease == lease ? $0 : nil }
+                ?? AgyReleaseAlignment(lease: lease)
+            state.reconnect = state.reconnect || shouldReconnectForClaudeOrAgy
+            state.latest = signal
+            externalLiveSyncState.agyRelease = state
+            if externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
+            if previous?.isExternallyHeldOnComputer != true, !hadWriterConflict,
+               let signal, signal == state.completed,
+               signal.transcriptRevision != nil || signal.transcriptUpdatedAt != nil {
+                return
+            }
+            alignment = state
+        } else {
+            alignment = nil
+        }
+
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID) }
+            defer {
+                if !Task.isCancelled {
+                    self.externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)
+                }
+            }
+            guard !Task.isCancelled else { return }
             if let existingBackoffUntil {
                 let remaining = existingBackoffUntil.timeIntervalSince(self.externalLiveSyncState.nowProvider())
                 if remaining > 0 {
@@ -334,6 +396,8 @@ extension SessionStore {
                         reason: .automatic
                     )
                 }
+            } else if let alignment {
+                await self.alignAgyRelease(alignment)
             } else {
                 await self.performReleaseAlignmentSync(sessionID: sessionID, hostScope: hostScope)
             }
@@ -348,11 +412,47 @@ extension SessionStore {
             else {
                 return
             }
-            if shouldReconnectForClaudeOrAgy, self.connectedSessionID != sessionID {
+            let shouldReconnect = alignment?.reconnect ?? shouldReconnectForClaudeOrAgy
+            alignment?.reconnect = false
+            if shouldReconnect, self.connectedSessionID != sessionID {
                 self.connectWebSocket(latest, replayBufferedEvents: false, allowNonRunning: true)
             }
         }
         externalLiveSyncState.releaseTasksBySessionID[sessionID] = task
+    }
+
+    /// 同一时间只读一次。等待期间若有新版本，只补最新版本，沿用旁观同步间隔及网关退避。
+    private func alignAgyRelease(_ state: AgyReleaseAlignment) async {
+        let lease = state.lease
+        let minimum = externalLiveSyncState.configuration.minEventSyncIntervalNanoseconds
+        var retried = false
+        while !Task.isCancelled {
+            let delay = state.nextRead.timeIntervalSince(externalLiveSyncState.nowProvider())
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard externalLiveSyncState.agyRelease === state, appStore.activeHostScope == lease.hostScope,
+                  selectedSessionID == lease.sessionID, !isAppInBackground, !isNetworkUnavailable,
+                  connectionTermination == nil, !appStore.requiresRePairing,
+                  sessionsByID[lease.sessionID]?.isExternallyHeldOnComputer == false else { return }
+            let requested = state.latest
+            let outcome = await performReleaseAlignmentSync(sessionID: lease.sessionID, hostScope: lease.hostScope)
+            guard !Task.isCancelled, externalLiveSyncState.agyRelease === state else { return }
+            var interval = minimum
+            switch outcome {
+            case .complete:
+                state.completed = requested
+            case .retry(let backoff):
+                interval = max(minimum, backoff ?? minimum)
+            }
+            state.nextRead = externalLiveSyncState.nowProvider().addingTimeInterval(Double(interval) / 1_000_000_000)
+            if requested == state.latest {
+                guard case .retry(let backoff) = outcome, backoff != nil, !retried else { return }
+                retried = true
+            } else {
+                retried = false
+            }
+        }
     }
 
     private func ensureExternalLiveSyncTracker(

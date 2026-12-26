@@ -2136,6 +2136,89 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAgyRepeatedReleaseAlignsOncePerRevisionAndResetsOnReacquire() async throws {
+        let (store, box, project) = makeTestStore()
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        var row = makeSession(
+            id: "agy-replay", projectID: project.id, title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        var reads = 0
+        box.handler = { _ in
+            reads += 1
+            try await Task.sleep(nanoseconds: 30_000_000)
+            return HistoryMessagesPage(messages: [])
+        }
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "release-1", lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { reads == 1 }
+        for _ in 0..<64 {
+            store.applyLiveSessionIndexUpdate(row)
+            await Task.yield()
+        }
+        try await waitUntil { store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        XCTAssertEqual(reads, 1, "同一批回放只需一次终态对账")
+        store.applyLiveSessionIndexUpdate(row)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(reads, 1, "行内清除持有信息后仍能识别重复释放")
+        row.externalSyncState?.transcriptRevision = "release-2"
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { reads >= 2 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        XCTAssertEqual(reads, 2)
+        var held = row
+        held.canAcceptDirectInput = false
+        held.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: 42)
+        held.externalSyncState = ExternalSessionSyncState(activity: .busy, lastSyncReason: .ownership)
+        store.applyLiveSessionIndexUpdate(held)
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { reads >= 3 }
+        XCTAssertEqual(reads, 3, "重新占用后，即使版本不变也必须重新确认终态")
+        store.stopAllExternalLiveSync()
+    }
+
+    @MainActor
+    func testAgyReleaseSharesBackoffAndCancelsOnSelectionChange() async throws {
+        let (store, box, project) = makeTestStore()
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        var row = makeSession(
+            id: "agy-backoff", projectID: project.id, title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        var reads: [Date] = []
+        box.handler = { _ in
+            reads.append(Date())
+            throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                code: -32080, message: "history budget limited",
+                data: .object(["reason": .string("history_budget_limited"), "retryAfterMs": .int(200)])
+            ))
+        }
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "r1", lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { !reads.isEmpty }
+        for index in 2...100 {
+            row.externalSyncState?.transcriptRevision = "r" + String(index)
+            store.applyLiveSessionIndexUpdate(row)
+        }
+        try await waitUntil { reads.count >= 2 }
+        XCTAssertGreaterThanOrEqual(reads[1].timeIntervalSince(reads[0]), 0.19)
+        store.setSelectedSessionID(nil)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(reads.count, 2)
+        XCTAssertNil(store.externalLiveSyncState.agyRelease)
+        XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+    }
+
     // MARK: - Helpers
 
     private final class LatestTurnHandlerBox: @unchecked Sendable {
