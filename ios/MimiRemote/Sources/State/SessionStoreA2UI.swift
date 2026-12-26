@@ -231,6 +231,19 @@ extension SessionStore {
         await appStore.refreshCapabilitiesForCurrentHostIfReachable()
     }
 
+    /// 已有已协商能力且未发生断线失效时，将 `/api/version` 刷新放到后台并行执行，
+    /// 不阻塞回前台后的当前会话首屏恢复；尚未协商或断线后脏标记仍先串行核实。
+    func beginForegroundCapabilityRefreshIfNeeded() async -> Task<Void, Never>? {
+        if appStore.activeHostState.capabilityNegotiation.wasNegotiated,
+           !appStore.needsCapabilityRefreshAfterDisconnect {
+            return Task { [weak self] in
+                await self?.refreshHostCapabilitiesIfApplicable()
+            }
+        }
+        await refreshHostCapabilitiesIfApplicable()
+        return nil
+    }
+
     /// 严格经由当前已协商连接的 `POST /api/artifacts/read` 读取 A2UI 工件，
     /// 绝不回退 `/api/files/read`，并在读取前后双重校验主机、会话、连接与吊销边界。
     func readA2UIArtifact(
