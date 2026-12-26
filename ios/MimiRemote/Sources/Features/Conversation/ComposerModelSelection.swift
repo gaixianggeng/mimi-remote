@@ -75,7 +75,8 @@ extension ComposerView {
     }
 
     var unavailableModelControl: some View {
-        Menu {
+        let tokens = themeStore.tokens(for: colorScheme)
+        return Menu {
             Section {
                 Button(action: {}) {
                     Label(L10n.text("ui.model"), systemImage: "cpu")
@@ -85,21 +86,54 @@ extension ComposerView {
                 Text(ComposerTurnSettingsPolicy.unavailableMenuNotice)
             }
         } label: {
-            ViewThatFits(in: .horizontal) {
-                Label(L10n.text("ui.model"), systemImage: "lock.fill")
-                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-                    .fixedSize()
-                Image(systemName: "lock.fill")
+            if usesIntegratedPhoneComposer {
+                phoneUnavailableModelLabel(tokens: tokens)
+                    .contentShape(Rectangle())
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Label(L10n.text("ui.model"), systemImage: "lock.fill")
+                        .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                        .fixedSize()
+                    Image(systemName: "lock.fill")
+                }
+                .composerCapsule()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .composerCapsule()
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.model"))
         .accessibilityValue(ComposerTurnSettingsPolicy.unavailableMenuNotice)
         .accessibilityIdentifier("composer.model.unavailable")
+        #if DEBUG
+        // 仅读取锁定入口的实际位置，不注册打开模型选择器的动作。
+        .modifier(ComposerModelEntryTriggerRegistration(action: nil))
+        #endif
         .help(ComposerTurnSettingsPolicy.unavailableMenuNotice)
+    }
+
+    // 手机工具栏里的 Menu 会隐藏 Label 标题却仍为其占位。显式排列锁和标题，窄宽度下再退为圆钮。
+    private func phoneUnavailableModelLabel(tokens: ThemeTokens) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                Image(systemName: "lock.fill")
+                    .font(themeStore.uiFont(size: 12, weight: .semibold))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                Text(L10n.text("ui.model"))
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .foregroundStyle(tokens.conversationPrimaryText)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .composerCapsule()
+            .frame(minWidth: 44, minHeight: 44)
+
+            Image(systemName: "lock.fill")
+                .font(themeStore.uiFont(size: 14, weight: .medium))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .composerCircle()
+                .frame(width: 44, height: 44)
+        }
     }
 
     @ViewBuilder
@@ -760,7 +794,7 @@ final class ComposerModelEntryTriggerBridge {
         toggleAction != nil && triggerFrameInGlobal.width > 0 && triggerFrameInGlobal.height > 0
     }
 
-    func register(frame: CGRect, action: @escaping () -> Void) {
+    func register(frame: CGRect, action: (() -> Void)?) {
         triggerFrameInGlobal = frame
         toggleAction = action
     }
@@ -811,7 +845,7 @@ struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
 
 private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     @Environment(\.composerModelEntryTriggerBridge) private var bridge
-    let action: () -> Void
+    let action: (() -> Void)?
 
     func body(content: Content) -> some View {
         if let bridge {

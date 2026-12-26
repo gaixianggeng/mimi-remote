@@ -79,7 +79,10 @@ struct DebugDesktopQueueFixture: View {
     }
 
     var body: some View {
+        let phone = ProcessInfo.processInfo.arguments.contains("--debug-desktop-phone")
         ConversationView()
+            .frame(width: phone ? 402 : nil)
+            .environment(\.phoneConversationKeyboardVisible, phone ? false : nil)
             .sheet(item: $preview) { DesktopContinuationSheet(presentation: $0) }
             .environmentObject(store)
             .environmentObject(store.conversationStore)

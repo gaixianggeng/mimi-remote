@@ -774,7 +774,7 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
             )
         }
 
-        // 常规已确认消息只保留时间，不叠加额外状态；估算时间仍保留无障碍估算语义。
+        // 无投递标识的历史只保留时间；估算时间仍保留无障碍估算语义。
         let confirmedFallback = UserMessageFooterPresentation.make(
             for: makeMessage(sendStatus: .confirmed, isFallback: true),
             showsActiveDeliveryStatus: false,
@@ -797,13 +797,14 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         )
         XCTAssertTrue(hidden.isEmpty)
 
-        // 活跃已送达与电脑排队统一使用简短状态词，并可在折叠时间时仅显示状态词。
+        // 送达图标仍保留完整的无障碍状态词，电脑排队继续显示明确的提示。
         let activeSent = UserMessageFooterPresentation.make(
             for: makeMessage(sendStatus: .sent),
             showsActiveDeliveryStatus: true,
             showsTimestamp: true
         )
         XCTAssertEqual(activeSent.statusText, L10n.text("ui.message_status_sent"))
+        XCTAssertEqual(activeSent.status, .delivered)
         XCTAssertNotNil(activeSent.timestampText)
 
         let inactiveSent = UserMessageFooterPresentation.make(
@@ -819,9 +820,10 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
             showsTimestamp: false
         )
         XCTAssertEqual(desktopQueued.statusText, L10n.text("ui.message_status_desktop_queued"))
+        XCTAssertNotEqual(desktopQueued.status, .delivered)
         XCTAssertNil(desktopQueued.timestampText)
 
-        // 发送中与排队态收口为简短一致的动词/状态短语。
+        // 发送中和排队的状态文案也用于 VoiceOver。
         XCTAssertEqual(
             UserMessageFooterPresentation.make(
                 for: makeMessage(sendStatus: .sending),
@@ -894,6 +896,72 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         )
         XCTAssertEqual(failed.statusText, L10n.text("ui.sending_failed"))
         XCTAssertTrue(failed.isFailure)
+    }
+
+    func testDeliveryMarkSurvivesReplyAndEchoInEitherAcknowledgementOrder() throws {
+        for echoFirst in [false, true] {
+            let store = ConversationStore()
+            let session = "thread"
+            let client = "local-input"
+            store.appendLocalUser("继续", sessionID: session, clientMessageID: client)
+            func footer() throws -> UserMessageFooterPresentation {
+                let inputs = store.messages(for: session).filter { $0.role == .user }
+                XCTAssertEqual(inputs.count, 1)
+                return .make(
+                    for: try XCTUnwrap(inputs.first),
+                    showsActiveDeliveryStatus: false, showsTimestamp: false
+                )
+            }
+            XCTAssertEqual(try footer().status, .sending)
+            XCTAssertEqual(try footer().accessibilityLabel, L10n.text("ui.sending"))
+            let echo = AgentMessage(
+                id: "echo", sessionID: session, clientMessageID: client, turnID: "turn",
+                itemID: "prompt", role: .user, content: "继续"
+            )
+            if echoFirst {
+                store.completeMessage(echo, metadata: .empty, fallbackSessionID: session)
+                XCTAssertEqual(try footer().status, .delivered)
+            }
+            store.updateSendStatus(clientMessageID: client, sessionID: session, status: .sent)
+            XCTAssertEqual(try footer().status, .delivered)
+            store.completeMessage(
+                AgentMessage(id: "answer", sessionID: session, turnID: "turn", role: .assistant, content: "好的"),
+                metadata: .empty, fallbackSessionID: session
+            )
+            XCTAssertEqual(try footer().status, .delivered)
+            if !echoFirst {
+                store.completeMessage(echo, metadata: .empty, fallbackSessionID: session)
+            }
+            let confirmed = try footer()
+            XCTAssertEqual(confirmed.status, .delivered)
+            XCTAssertEqual(confirmed.accessibilityLabel, L10n.text("ui.message_status_sent"))
+            XCTAssertFalse(confirmed.isEmpty, "同分钟隐藏时间时，单勾仍需可见")
+        }
+    }
+
+    func testDeliveryMarkExcludesNonDeliveryAndSpecialMessages() {
+        func status(_ send: MessageSendStatus, _ delivery: UserMessageDelivery? = nil,
+                    kind: MessageKind = .message) -> UserMessageFooterPresentation.Status? {
+            UserMessageFooterPresentation.make(
+                for: ConversationMessage(
+                    clientMessageID: "input", role: .user, kind: kind, content: "测试",
+                    sendStatus: send, userDelivery: delivery
+                ),
+                showsActiveDeliveryStatus: true, showsTimestamp: true
+            ).status
+        }
+        XCTAssertEqual(status(.sending, .queued), .sending)
+        XCTAssertEqual(status(.sent, .queued), .delivered)
+        XCTAssertEqual(status(.local, .queued), .queued)
+        XCTAssertEqual(status(.uncertain), .unconfirmed)
+        XCTAssertEqual(status(.failed), .failed)
+        XCTAssertNil(status(.uncertain, .desktopQueued))
+        for state in [MessageSendStatus.sent, .confirmed] {
+            XCTAssertNotEqual(status(state, .desktopQueued), .delivered)
+            XCTAssertNotEqual(status(state, .guided), .delivered)
+            XCTAssertNotEqual(status(state, .injected), .delivered)
+            XCTAssertNotEqual(status(state, kind: .questionReply), .delivered)
+        }
     }
 
     private static func history(

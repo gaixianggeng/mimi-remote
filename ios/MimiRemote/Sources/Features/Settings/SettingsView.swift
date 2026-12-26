@@ -108,6 +108,7 @@ struct SettingsView: View {
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @EnvironmentObject private var themeStore: ThemeStore
     /// 只在托管入口可见时读取；测试与快照不注入它，入口也不会显示。
     @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
@@ -283,7 +284,7 @@ struct SettingsView: View {
                         isUnpaired: appStore.hasNoConfiguredHost,
                         deviceName: settingsDeviceCardName,
                         statusSummary: compactHeroStatusSummary,
-                        statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
+                        statusTint: devicePresentation.dotColor(tokens: tokens),
                         hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
                         codexDisplay: codexUsage,
                         claudeDisplay: claudeUsage,
@@ -293,7 +294,11 @@ struct SettingsView: View {
                         includesAgy: sessionStore.hasAgyRuntimeChannel,
                         isRefreshingQuota: isRefreshingQuota,
                         onOpenDevices: openDevices,
-                        onRefreshQuota: refreshAccountUsage
+                        onRefreshQuota: refreshAccountUsage,
+                        showsHostSwitcher: appStore.activeConnectionProfile != nil && appStore.connectionProfiles.count > 1,
+                        switchingToName: appStore.connectionProfiles.first {
+                            $0.id == sessionStore.connectionSwitchTargetProfileID
+                        }?.displayName
                     )
                     .listRowInsets(
                         appStore.hasNoConfiguredHost
@@ -330,7 +335,7 @@ struct SettingsView: View {
                                 deviceName: settingsDeviceCardName,
                                 status: compactConnectionStatusText,
                                 savedDeviceCount: max(appStore.connectionProfiles.count, 1),
-                                statusTint: Self.connectionStatusTone(sessionStore: sessionStore, tokens: tokens),
+                                statusTint: devicePresentation.dotColor(tokens: tokens),
                                 warningText: connectionWarningText,
                                 hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile)
                             )
@@ -433,12 +438,29 @@ struct SettingsView: View {
         }
     }
 
+    private var devicePresentation: DeviceConnectionPresentation {
+        DeviceConnectionPresentation(
+            appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase,
+            lanRouteProbe: navigation.connectionDraft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+        )
+    }
+
     private var compactHeroStatusSummary: CompactMeHeroStatusSummary {
-        CompactMeHeroStatusSummary.resolve(sessionStore: sessionStore, probeDetail: activeProfileSucceededProbeDetail)
+        CompactMeHeroStatusSummary.resolve(
+            sessionStore: sessionStore, presentation: devicePresentation,
+            probeDetail: activeProfileSucceededProbeDetail
+        )
     }
 
     private var activeProfileSucceededProbeDetail: String? {
-        guard navigation.connectionDraft.routeProbeProfileID == appStore.activeConnectionProfileID else {
+        let draft = navigation.connectionDraft
+        if DeviceLANRouteProbeTarget(appStore) != nil {
+            guard let sample = draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore),
+                  sample.succeeded else { return nil }
+            return ConnectionRouteFormatting.inlineProbeDetail(sample)
+        }
+        guard draft.routeProbeProfileID != nil, draft.routeProbeProfileID == appStore.activeConnectionProfileID,
+              draft.measuredRouteGeneration == appStore.connectionGeneration else {
             return nil
         }
         if appStore.isTailcatExperimentModeEnabled {
@@ -465,14 +487,10 @@ struct SettingsView: View {
         guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
             return
         }
+        let scope = appStore.activeHostScope
         let preflightSucceeded = await appStore.preflightConnection()
-        let hasConnectedStatus: Bool
-        if case .connected = appStore.connectionStatus {
-            hasConnectedStatus = true
-        } else {
-            hasConnectedStatus = false
-        }
-        guard (preflightSucceeded || hasConnectedStatus), appStore.isConfigured else {
+        guard !Task.isCancelled, scope == appStore.activeHostScope,
+              preflightSucceeded || appStore.connectionStatus.isConnected, appStore.isConfigured else {
             return
         }
         // 完整连接测速可能持续数秒。账号概览与它并行刷新，Token 活动才能及时命中
@@ -480,6 +498,9 @@ struct SettingsView: View {
         async let connectionTest: Bool = appStore.testConnectionOnFirstSettingsAppearanceIfNeeded()
         async let accountOverview: Void = sessionStore.refreshSettingsAccountOverview()
         _ = await (connectionTest, accountOverview)
+        // 切换入口已经负责新电脑的首屏恢复。旧弹窗任务不能补刷另一台电脑。
+        guard !Task.isCancelled, scope == appStore.activeHostScope,
+              !sessionStore.isConnectionSwitchInProgress, !sessionStore.isLoading else { return }
         let hasNotLoadedInitialData = sessionStore.projects.isEmpty
             && sessionStore.statusMessage == nil
         guard sessionStore.errorMessage != nil || hasNotLoadedInitialData else {
@@ -616,10 +637,7 @@ struct SettingsView: View {
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.network_is_unavailable")
         }
-        if sessionStore.isEstablishingConnection {
-            return L10n.text("ui.connecting")
-        }
-        switch sessionStore.connectionStatusForDisplay {
+        switch devicePresentation.status {
         case .connected:
             return L10n.text("ui.connected")
         case .failed:
@@ -627,7 +645,7 @@ struct SettingsView: View {
         case .testing:
             return L10n.text("ui.connecting")
         case .idle:
-            return sessionStore.connectionStatusForDisplay.title
+            return devicePresentation.title
         }
     }
 
@@ -638,33 +656,11 @@ struct SettingsView: View {
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been")
         }
-        if !sessionStore.isEstablishingConnection,
-           case .failed(let message) = sessionStore.connectionStatusForDisplay {
+        if case .failed(let message) = devicePresentation.status {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? L10n.text("ui.connection_failed") : trimmed
         }
         return nil
-    }
-
-    static func connectionStatusTone(sessionStore: SessionStore, tokens: ThemeTokens) -> Color {
-        if sessionStore.appStore.connectionTermination != nil
-            || sessionStore.connectionTermination != nil
-            || sessionStore.isNetworkUnavailable {
-            return tokens.warning
-        }
-        if sessionStore.isEstablishingConnection {
-            return tokens.warning
-        }
-        switch sessionStore.connectionStatusForDisplay {
-        case .connected:
-            return tokens.success
-        case .testing:
-            return tokens.accent
-        case .failed:
-            return tokens.warning
-        case .idle:
-            return tokens.secondaryText
-        }
     }
 
     /// 「剩余额度」分组标题右侧仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
@@ -795,6 +791,8 @@ struct SettingsValueLabel: View {
     let title: String
     var value: String? = nil
     let systemImage: String
+    /// 用途说明始终跟在标题下方，避免宽屏把它误排成右对齐的当前值。
+    var valueBelowTitle = false
     var valueTint: Color? = nil
     /// 动作行（点了就执行，不导航）用强调色标题区分于导航行，与列表里的按钮惯例一致。
     var titleTint: Color? = nil
@@ -825,7 +823,7 @@ struct SettingsValueLabel: View {
                     valueText(value, tokens: tokens)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if dynamicTypeSize.isAccessibilitySize {
+                if valueBelowTitle || dynamicTypeSize.isAccessibilitySize {
                     stacked
                 } else {
                     ViewThatFits(in: .horizontal) {
@@ -864,7 +862,7 @@ struct SettingsValueLabel: View {
         Text(value)
             .settingsDetailFont()
             .monospacedDigit()
-            .foregroundStyle(valueTint ?? tokens.secondaryText)
+            .foregroundStyle(valueTint ?? (valueBelowTitle ? tokens.settingsIconTint : tokens.secondaryText))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -1281,7 +1279,9 @@ struct DiagnosticsAndSupportSettingsView: View {
                 NavigationLink(value: SettingsDestination.appDiagnostics) {
                     SettingsValueLabel(
                         title: L10n.text("ui.app_diagnostics"),
-                        systemImage: "waveform.badge.magnifyingglass"
+                        value: L10n.text("ui.app_diagnostics_summary"),
+                        systemImage: "waveform.badge.magnifyingglass",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
@@ -1289,13 +1289,20 @@ struct DiagnosticsAndSupportSettingsView: View {
 
                 NavigationLink(value: SettingsDestination.doctor) {
                     SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
+                        title: L10n.text("ui.computer_diagnostics"),
+                        value: L10n.text("ui.computer_diagnostics_summary"),
+                        systemImage: "stethoscope",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.doctor")
+            } header: {
+                SettingsGroupHeader(showsDivider: false)
+            }
+            .settingsGroupRowStyle()
 
+            Section {
                 NavigationLink(value: SettingsDestination.support) {
                     SettingsValueLabel(
                         title: L10n.text("ui.support_and_contact"),
@@ -1305,7 +1312,7 @@ struct DiagnosticsAndSupportSettingsView: View {
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.support")
             } header: {
-                SettingsGroupHeader(showsDivider: false)
+                SettingsGroupHeader()
             }
             .settingsGroupRowStyle()
         }

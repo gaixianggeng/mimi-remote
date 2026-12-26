@@ -18,7 +18,15 @@ final class DesktopQueueUITests: XCTestCase {
         app.terminate()
     }
 
-    func testDesktopConversationOffersSendAndForkAndKeepsRejectedText() {
+    // UI 门禁按方法名核对结果，不能让只测平板的旧测试包代签手机场景。
+    func testDesktopSendAndForkKeepRejectedTextOnPadAndPhone() {
+        assertDesktopSendAndDetails(phone: false)
+        app.terminate()
+        app.launchArguments.append("--debug-desktop-phone")
+        assertDesktopSendAndDetails(phone: true)
+    }
+
+    private func assertDesktopSendAndDetails(phone: Bool) {
         app.launch()
         let send = app.buttons["desktopQueue.send"]
         XCTAssertTrue(send.waitForExistence(timeout: 15))
@@ -26,13 +34,32 @@ final class DesktopQueueUITests: XCTestCase {
         let status = app.staticTexts["desktopQueue.status"]
         let destination = app.descendants(matching: .any)["desktopQueue.computer"].firstMatch
         XCTAssertTrue(destination.waitForExistence(timeout: 4))
-        XCTAssertTrue(destination.label.contains("发到"))
-        XCTAssertTrue(destination.label.contains("仅文字"))
+        if phone {
+            XCTAssertTrue(destination.label.contains("处理中"))
+            XCTAssertEqual(send.label, "排到下一轮")
+            waitUntilHittable(destination)
+            destination.tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            let details = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined()
+            XCTAssertTrue(details.contains("停止本轮请在电脑上操作"))
+            XCTAssertTrue(details.contains("只发送文字"))
+            alert.buttons["完成"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        } else {
+            XCTAssertTrue(destination.label.contains("发到"))
+            XCTAssertTrue(destination.label.contains("仅文字"))
+        }
         let model = app.buttons["desktopQueue.model"]
         let permission = app.buttons["desktopQueue.access"]
         XCTAssertTrue(model.waitForExistence(timeout: 4))
         XCTAssertTrue(model.label.contains("GPT-6 · Medium"))
-        XCTAssertEqual(permission.label, "完全文件访问")
+        if phone {
+            XCTAssertTrue(permission.label.contains("完全文件访问"))
+            XCTAssertTrue(permission.label.contains("免审批"))
+        } else {
+            XCTAssertEqual(permission.label, "完全文件访问")
+        }
         XCTAssertLessThan(model.frame.maxX, permission.frame.minX)
         XCTAssertLessThanOrEqual(permission.frame.maxX, send.frame.minX)
         for control in [model, permission, send] {
@@ -42,7 +69,7 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertFalse(app.buttons["desktopQueue.retry"].exists)
         XCTAssertFalse(app.staticTexts["暂时无法发送消息，请检查与电脑的连接后重试。"].exists)
         assertNoConflictActions()
-        assertReadOnlyDesktopSettingsPreserveDraft(model: model, permission: permission)
+        assertReadOnlyDesktopSettingsPreserveDraft(model: model, permission: permission, phone: phone)
 
         send.tap()
         let rejected = NSPredicate(format: "label CONTAINS %@", "未发送")
@@ -53,7 +80,7 @@ final class DesktopQueueUITests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
     }
 
-    private func assertReadOnlyDesktopSettingsPreserveDraft(model: XCUIElement, permission: XCUIElement) {
+    private func assertReadOnlyDesktopSettingsPreserveDraft(model: XCUIElement, permission: XCUIElement, phone: Bool) {
         for control in [model, permission] {
             waitUntilHittable(control)
             control.tap()
@@ -63,6 +90,10 @@ final class DesktopQueueUITests: XCTestCase {
             XCTAssertTrue(details.contains("GPT-6 · Medium"))
             XCTAssertTrue(details.contains("完全文件访问"))
             XCTAssertTrue(details.contains("沿用电脑当前设置"))
+            if phone {
+                XCTAssertTrue(details.contains("免审批"))
+                XCTAssertTrue(details.contains("如需更改模型或权限，请在电脑上操作"))
+            }
             XCTAssertEqual(alert.buttons.count, 1)
             alert.buttons["完成"].tap()
             XCTAssertTrue(alert.waitForNonExistence(timeout: 4))

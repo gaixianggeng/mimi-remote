@@ -17,7 +17,7 @@ spec.loader.exec_module(proof)
 BASE, HEAD, TREE, MERGE = (s * 40 for s in "abcd")
 OWNER = 12345
 REPO = {"full_name": "gaixianggeng/mimi-remote", "id": 98765, "owner": {"id": OWNER}}
-DIGEST = "v1 897e811d2b74cd52396b18098398ece7492782678a25c78b7ded64762ecf9ae4"
+DIGEST = "v1 75b414974a7fb74224441f665bd7b3d056ae9f2fec5b61d0d6017487c859ae2e"
 
 
 class AppleProofTests(unittest.TestCase):
@@ -84,6 +84,8 @@ class AppleProofTests(unittest.TestCase):
             proof.main(["--digest", BASE, HEAD, TREE, "ios"])
         self.assertEqual(out.getvalue(), DIGEST + "\n")
         command.assert_not_called()
+        self.status["description"] = "v1 897e811d2b74cd52396b18098398ece7492782678a25c78b7ded64762ecf9ae4"
+        self.expect("hosted")
         for bad in [(BASE.upper(), HEAD, TREE, "ios"), (BASE, HEAD, TREE, "windows")]:
             with self.assertRaises(ValueError):
                 proof.description(*bad)

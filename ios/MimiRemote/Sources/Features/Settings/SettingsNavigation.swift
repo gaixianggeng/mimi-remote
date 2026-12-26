@@ -192,6 +192,14 @@ struct DeviceConnectionPresentation {
     let title: String
     let blockingDiagnosis: ConnectionFailureDiagnosis?
 
+    func dotColor(tokens: ThemeTokens) -> Color {
+        switch status {
+        case .connected: return tokens.success
+        case .testing, .failed: return tokens.warning
+        case .idle: return tokens.tertiaryText
+        }
+    }
+
     var terminalExplanation: String? { blockingDiagnosis?.summary }
     var isConnecting: Bool { status == .testing }
     var pendingRouteTitle: String? { isConnecting ? L10n.text("ui.waiting") : nil }

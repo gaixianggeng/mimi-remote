@@ -47,7 +47,8 @@ struct DebugLaunchConfiguration {
         )
         let secondaryProfile = ConnectionProfile(
             id: "debug-store-secondary",
-            displayName: "Travel MacBook",
+            displayName: ProcessInfo.processInfo.arguments.contains("--debug-store-short-host-name")
+                ? "Mac Studio" : "Travel MacBook",
             endpoint: "http://100.64.0.11:8787",
             tailscaleDNSName: "travel-mac.example.ts.net",
             tailscaleDeviceName: "travel-mac",
@@ -62,15 +63,15 @@ struct DebugLaunchConfiguration {
         token = "debug-store-placeholder-token"
     }
 
+    private var screenshotConnectionStatus: ConnectionStatus { .connected("Demo Mac Studio") }
+
     /// 截图模式下的连接检查始终发布稳定成功态，禁止把演示地址发到真实网络。
-    @discardableResult
-    func applyStoreScreenshotConnectionState(
-        status: inout ConnectionStatus,
-        lastError: inout String?
-    ) -> Bool {
+    @MainActor
+    func applyStoreScreenshotConnectionState(to store: AppStore) -> Bool {
+        // 不把 @Published 状态当 inout 传入，否则非截图模式也会写回，误增连接版本。
         guard seedsStoreScreenshotUI else { return false }
-        status = .connected("Demo Mac Studio")
-        lastError = nil
+        store.connectionStatus = screenshotConnectionStatus
+        store.lastError = nil
         return true
     }
 
@@ -85,7 +86,8 @@ struct DebugLaunchConfiguration {
         guard seedsStoreScreenshotUI else { return false }
         token = "debug-store-placeholder-token"
         isCredentialMemorySuspended = false
-        _ = applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError)
+        connectionStatus = screenshotConnectionStatus
+        lastError = nil
         return true
     }
 

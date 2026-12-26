@@ -142,8 +142,8 @@ extension ComposerView {
     }
 
     @inline(never)
-    func addContentControlBox() -> AnyView {
-        AnyView(addContentButton)
+    func addContentControlBox(standalone: Bool = false) -> AnyView {
+        AnyView(addContentButton(standalone: standalone))
     }
 
     @inline(never)

@@ -71,6 +71,44 @@ final class HostStatusStoreTests: XCTestCase {
         )
     }
 
+    func testCompactSwitchMenuOnlyHidesSharedConnectionMethods() {
+        func profile(_ id: String, route: ConnectionProfileRoute) -> ConnectionProfile {
+            ConnectionProfile(
+                id: id, displayName: id, endpoint: "https://host.example.invalid",
+                lastSuccessfulAt: nil, connectionRoute: route
+            )
+        }
+        let relay = [profile("one", route: .managedTailcat), profile("two", route: .managedTailcat)]
+        XCTAssertFalse(HostSwitchMenuOption.hasDifferentMethods(relay))
+        XCTAssertTrue(HostSwitchMenuOption.hasDifferentMethods(relay + [profile("three", route: .https)]))
+
+        let current = HostSwitchMenuOption(
+            isCurrent: true, isSwitching: false, networkUnavailable: false, probe: .unknown
+        )
+        let selected = current.menuDetail(compact: true, method: nil)
+        XCTAssertEqual(selected.symbol, "checkmark")
+        XCTAssertNil(selected.subtitle)
+        XCTAssertEqual(current.menuDetail(compact: true, method: "HTTPS").subtitle, "HTTPS")
+        XCTAssertEqual(
+            current.menuDetail(compact: false, method: "HTTPS").subtitle,
+            L10n.text("ui.current_label") + " · HTTPS"
+        )
+    }
+
+    func testCompactSwitchMenuKeepsUsefulStatusWhenMethodIsHidden() {
+        func detail(_ state: HostProbeState, offline: Bool = false, pending: Bool = false) -> (symbol: String?, subtitle: String?) {
+            HostSwitchMenuOption(
+                isCurrent: false, isSwitching: pending, networkUnavailable: offline, probe: state
+            ).menuDetail(compact: true, method: nil)
+        }
+        XCTAssertNil(detail(.unknown).symbol)
+        XCTAssertNil(detail(.unknown).subtitle)
+        XCTAssertEqual(detail(.unknown, pending: true).subtitle, L10n.text("ui.connecting"))
+        XCTAssertEqual(detail(.available, offline: true).subtitle, L10n.text("ui.offline"))
+        XCTAssertEqual(detail(.unavailable).subtitle, L10n.text("ui.connection_check_detail_unreachable"))
+        XCTAssertEqual(detail(.identityMismatch).symbol, "exclamationmark.shield")
+    }
+
     func testLoadingOrbitArcRevolvesAndBreathesWithinBounds() {
         let origin = LoadingOrbit.arc(time: 0, animates: true)
         XCTAssertEqual(origin.start, 0, accuracy: 0.0001, "零时刻从正上方起步")

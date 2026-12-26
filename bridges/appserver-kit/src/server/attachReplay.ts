@@ -38,16 +38,16 @@ export class AttachReplay implements DeliveryQueue {
   readonly done: Promise<void>;
   private resolve!: () => void;
 
-  constructor(private readonly output: Writable) {
+  constructor(private readonly output: Writable, private readonly detach: () => void) {
     this.done = new Promise((resolve) => { this.resolve = resolve; });
-    this.output.once("close", this.cancel);
+    this.output.once("close", this.disconnect);
     this.arm(HANDSHAKE_GRACE_MS);
   }
 
   enqueue(bytes: number, send: () => void): void {
     if (this.phase === "done") return send();
     if (this.pending.length >= MAX_PENDING_FRAMES || this.bytes + bytes > MAX_PENDING_BYTES) {
-      this.cancel();
+      this.disconnect();
       this.output.destroy();
       return;
     }
@@ -94,10 +94,17 @@ export class AttachReplay implements DeliveryQueue {
     return this.done;
   }
 
+  // 输出失效时立即退休这一代，避免同一轮的后续通知推进未投递的游标。
+  private disconnect = (): void => {
+    this.cancel();
+    this.detach();
+  };
+
   cancel = (): void => {
+    if (this.phase === "done") return;
     this.phase = "done";
     clearTimeout(this.timer);
-    this.output.off("close", this.cancel);
+    this.output.off("close", this.disconnect);
     this.output.off("drain", this.flush);
     this.pending.length = 0;
     this.resolve();
@@ -114,7 +121,7 @@ export class AttachReplay implements DeliveryQueue {
     let written = 0;
     let count = 0;
     while (this.pending.length > 0) {
-      if (this.output.destroyed || this.output.writableEnded) return this.cancel();
+      if (this.output.destroyed || this.output.writableEnded) return this.disconnect();
       if (this.output.writableNeedDrain) {
         this.output.once("drain", this.flush);
         return;

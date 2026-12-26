@@ -151,6 +151,8 @@ struct DesktopQueueComposer: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .footnote) private var destinationSize: CGFloat = 13
     @FocusState private var focused: Bool
+    @ScaledMetric(relativeTo: .body) private var phoneInputSize: CGFloat = 17
+    @State private var showsComputerDetails = false
     @State private var reviewingQueue = false
     @State private var collapsed = false
     @State private var keyboardInset: CGFloat = 0
@@ -197,9 +199,24 @@ struct DesktopQueueComposer: View {
         self.present = present
     }
 
-    private var destination: String {
+    private var computerTitle: String {
         let name = computerName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return L10n.format("ui.desktop_queue_destination", name.isEmpty ? L10n.text("ui.current_mac") : name)
+        return name.isEmpty ? L10n.text("ui.current_mac") : name
+    }
+
+    private var destination: String {
+        L10n.format("ui.desktop_queue_destination", computerTitle)
+    }
+
+    private var computerDetails: String {
+        if offline { return L10n.text("ui.desktop_offline") }
+        var lines = [
+            L10n.text("ui.desktop_controller"), L10n.text("ui.desktop_queue_placeholder"),
+            L10n.text("ui.desktop_queue_hint")
+        ]
+        if showsSync { lines.append(L10n.text("ui.desktop_queue_sync_progress")) }
+        if running && state.interruptedTurnID == nil { lines.append(L10n.text("ui.desktop_controls_detail")) }
+        return lines.joined(separator: "\n")
     }
 
     private var status: String {
@@ -254,7 +271,7 @@ struct DesktopQueueComposer: View {
     }
 
     private var showsInlineDestination: Bool {
-        !offline && !collapsed && !usesPhoneChrome && !showsSync && !dynamicTypeSize.isAccessibilitySize
+        !offline && !collapsed && !showsSync && !dynamicTypeSize.isAccessibilitySize
     }
 
     private var chromeUnderlay: ConversationComposerChromeUnderlay {
@@ -284,17 +301,41 @@ struct DesktopQueueComposer: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        VStack(spacing: 2) {
+            if usesPhoneChrome {
+                phoneHeader(tokens: tokens)
+            }
+            inputCard(tokens: tokens)
+        }
+        .padding(.horizontal, usesPhoneChrome ? 4 : 0)
+        .tint(tokens.accent)
+        .animation(stateMotion, value: recovery != nil)
+        .background {
+            if !usesPhoneChrome {
+                DesktopKeyboardReader(inset: $keyboardInset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.bottom, focused && !usesPhoneChrome && !collapsed ? keyboardInset : 0)
+        .sheet(isPresented: $reviewingQueue) {
+            receiptList
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { focused = false }
+        }
+    }
 
-        VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
-            VStack(alignment: .leading, spacing: 2) {
-                ownerRow(tokens: tokens)
-                if !offline && !collapsed && !showsInlineDestination {
-                    destinationRow(tokens: tokens)
-                }
+    private func inputCard(tokens: ThemeTokens) -> some View {
+        let shape = RoundedRectangle(cornerRadius: usesPhoneChrome ? 24 : 26, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: usesPhoneChrome ? 0 : ConversationMetrics.composerSpacing) {
+            if !usesPhoneChrome {
+                padHeader(tokens: tokens)
             }
             if !state.receipts.isEmpty {
                 receiptRow(tokens: tokens)
+                    .padding(.vertical, usesPhoneChrome ? 5 : 0)
             }
             if !offline {
                 if state.interruptedTurnID != nil {
@@ -323,24 +364,13 @@ struct DesktopQueueComposer: View {
                 collapsedInput(tokens: tokens)
             } else {
                 inputRow(tokens: tokens)
-                HStack(spacing: 4) {
-                    DesktopQueueSettingsBar(
-                        destination: destination,
-                        settings: state.settings,
-                        modelOptions: modelOptions,
-                        tokens: tokens,
-                        usesPhoneChrome: usesPhoneChrome,
-                        showStopHint: running && !offline && state.interruptedTurnID == nil
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if !usesPhoneChrome {
-                        sendButton(tokens: tokens)
-                    }
-                }
+                settingsAndSend(tokens: tokens)
             }
         }
-        .padding(.horizontal, usesPhoneChrome ? 8 : 10)
-        .padding(.vertical, 6)
+        .padding(.leading, usesPhoneChrome ? 14 : 10)
+        .padding(.trailing, 10)
+        .padding(.vertical, usesPhoneChrome ? (dynamicTypeSize.isAccessibilitySize ? 10 : 3) : 6)
+        .fixedSize(horizontal: false, vertical: usesPhoneChrome)
         .frame(maxWidth: .infinity)
         .modifier(
             ComposerCardSurfaceModifier(
@@ -353,25 +383,29 @@ struct DesktopQueueComposer: View {
                 voiceAccentBorderColor: nil,
                 solidBorderColor: cardBorderColor(tokens),
                 borderWidth: cardBorderWidth,
+                explicitResolvedSurface: usesPhoneChrome ? .solidCard : nil,
                 // 折叠后只剩一个按钮。iPad 横屏下分组玻璃会让它的辅助功能坐标偏离实际位置。
                 presentsInGlassContainer: !collapsed && chromeUnderlay.groupsLiquidGlass
             )
         )
-        .tint(tokens.accent)
-        .animation(stateMotion, value: recovery != nil)
-        .background {
-            if !usesPhoneChrome {
-                DesktopKeyboardReader(inset: $keyboardInset)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .padding(.bottom, focused && !usesPhoneChrome && !collapsed ? keyboardInset : 0)
-        .sheet(isPresented: $reviewingQueue) {
-            receiptList
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background { focused = false }
+    }
+
+    private func settingsAndSend(tokens: ThemeTokens) -> some View {
+        let layout = usesPhoneChrome && dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: usesPhoneChrome ? 6 : 4))
+        return layout {
+            DesktopQueueSettingsBar(
+                destination: destination,
+                settings: state.settings,
+                modelOptions: modelOptions,
+                tokens: tokens,
+                usesPhoneChrome: usesPhoneChrome,
+                showStopHint: running && !offline && state.interruptedTurnID == nil
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            sendButton(tokens: tokens)
+                .layoutPriority(1)
         }
     }
 
@@ -417,6 +451,70 @@ struct DesktopQueueComposer: View {
         .padding(.leading, 10)
     }
 
+    private func phoneHeader(tokens: ThemeTokens) -> some View {
+        let processing = running && state.interruptedTurnID == nil && !offline
+        let activity = processing ? L10n.text("ui.processing") : L10n.text("ui.desktop_in_control")
+        let status = offline ? L10n.text("ui.desktop_offline") : activity
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 4))
+        return layout {
+            Button { showsComputerDetails = true } label: {
+                let nameLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                    : AnyLayout(HStackLayout(spacing: 5))
+                nameLayout {
+                    HStack(spacing: 5) {
+                        Image(systemName: offline ? "wifi.slash" : "laptopcomputer")
+                            .font(themeStore.uiFont(size: 16))
+                        Text(computerTitle)
+                            .font(themeStore.uiFont(size: destinationSize + 1, weight: .semibold))
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            .truncationMode(.middle)
+                    }
+                    HStack(spacing: 5) {
+                        if processing { ProgressView().controlSize(.mini) }
+                        Text(status)
+                            .foregroundStyle(offline ? tokens.warning : tokens.conversationSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .layoutPriority(1)
+                }
+                .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel("\(computerTitle) · \(status)")
+            .accessibilityIdentifier("desktopQueue.computer")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .alert(computerTitle, isPresented: $showsComputerDetails) {
+                Button(L10n.text("ui.done"), role: .cancel) {}
+            } message: {
+                Text(verbatim: computerDetails)
+            }
+            if !offline {
+                HStack(spacing: 12) {
+                    desktopActions
+                }
+                .font(themeStore.uiFont(size: destinationSize, weight: .medium))
+                .layoutPriority(1)
+            }
+        }
+        .font(themeStore.uiFont(size: destinationSize))
+        .foregroundStyle(tokens.conversationPrimaryText)
+        .padding(.leading, 7)
+        .padding(.trailing, 4)
+    }
+
+    private func padHeader(tokens: ThemeTokens) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ownerRow(tokens: tokens)
+            if !offline && !collapsed && !showsInlineDestination {
+                destinationRow(tokens: tokens)
+            }
+        }
+    }
+
     private func ownerRow(tokens: ThemeTokens) -> some View {
         HStack(spacing: 6) {
             Label(
@@ -434,56 +532,62 @@ struct DesktopQueueComposer: View {
             }
             Spacer(minLength: 0)
             if !offline {
-                Menu {
-                    if running {
-                        Text(L10n.text("ui.desktop_controls_detail"))
-                    }
-                    Button(L10n.text("ui.desktop_fork_title"), systemImage: "arrow.triangle.branch") {
-                        dismissInput()
-                        present(.fork)
-                    }
-                    if hasRecovery {
-                        Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
-                            dismissInput()
-                            present(.recovery)
-                        }
-                        .accessibilityIdentifier("desktopQueue.recovery")
-                    }
-                    Section {
-                        Button(L10n.text("ui.desktop_quit_preview"), systemImage: "power") {
-                            dismissInput()
-                            present(.handoff)
-                        }
-                        .accessibilityIdentifier("desktopQueue.handoff")
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(L10n.text("ui.desktop_options"))
-                        Image(systemName: "chevron.down").imageScale(.small)
-                    }
-                    .frame(minHeight: ConversationMetrics.hitTarget)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("desktopQueue.more")
-                .disabled(state.isSending)
-                Button {
-                    dismissInput()
-                    present(.fork)
-                } label: {
-                    Label(L10n.text("ui.desktop_branch"), systemImage: "arrow.triangle.branch")
-                        .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
-                        .padding(.horizontal, 6)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(L10n.text("ui.desktop_fork_title"))
-                .accessibilityIdentifier("desktopQueue.fork")
-                .disabled(state.isSending)
+                desktopActions
             }
         }
         .font(themeStore.uiFont(.footnote, weight: .semibold))
         .padding(.leading, 10)
         .frame(minHeight: ConversationMetrics.hitTarget)
+    }
+
+    @ViewBuilder
+    private var desktopActions: some View {
+        Menu {
+            if running {
+                Text(L10n.text("ui.desktop_controls_detail"))
+            }
+            Button(L10n.text("ui.desktop_fork_title"), systemImage: "arrow.triangle.branch") {
+                dismissInput()
+                present(.fork)
+            }
+            if hasRecovery {
+                Button(L10n.text("ui.desktop_recovery_reopen"), systemImage: "checklist") {
+                    dismissInput()
+                    present(.recovery)
+                }
+                .accessibilityIdentifier("desktopQueue.recovery")
+            }
+            Section {
+                Button(L10n.text("ui.desktop_quit_preview"), systemImage: "power") {
+                    dismissInput()
+                    present(.handoff)
+                }
+                .accessibilityIdentifier("desktopQueue.handoff")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(usesPhoneChrome ? L10n.text("ui.desktop_take_back") : L10n.text("ui.desktop_options"))
+                Image(systemName: "chevron.down").imageScale(.small)
+            }
+            .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L10n.text("ui.desktop_options"))
+        .accessibilityIdentifier("desktopQueue.more")
+        .disabled(state.isSending)
+        Button {
+            dismissInput()
+            present(.fork)
+        } label: {
+            Label(L10n.text("ui.desktop_branch"), systemImage: "arrow.triangle.branch")
+                .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
+                .padding(.horizontal, usesPhoneChrome ? 0 : 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityLabel(L10n.text("ui.desktop_fork_title"))
+        .accessibilityIdentifier("desktopQueue.fork")
+        .disabled(state.isSending)
     }
 
     private func destinationTarget(tokens: ThemeTokens) -> some View {
@@ -634,27 +738,32 @@ struct DesktopQueueComposer: View {
         .presentationDetents([.medium, .large])
     }
 
+    private var messagePrompt: String {
+        if offline || state.interruptedTurnID != nil || state.delivery == .unconfirmed {
+            return L10n.text("ui.desktop_text_review")
+        }
+        return usesPhoneChrome ? L10n.text("ui.desktop_phone_prompt") : L10n.text("ui.desktop_queue_message_prompt")
+    }
+
     private func inputRow(tokens: ThemeTokens) -> some View {
         HStack(alignment: .bottom, spacing: 8) {
             TextField(
                 "",
                 text: Binding(get: { state.text }, set: onEdit),
-                prompt: Text(offline || state.interruptedTurnID != nil || state.delivery == .unconfirmed
-                    ? L10n.text("ui.desktop_text_review") : L10n.text("ui.desktop_queue_message_prompt"))
+                prompt: Text(messagePrompt)
                     .foregroundStyle(tokens.conversationTertiaryText),
                 axis: .vertical
             )
-            .font(themeStore.uiFont(size: typography.composerSize(phone: usesPhoneChrome)))
+            .font(themeStore.uiFont(size: usesPhoneChrome ? phoneInputSize : typography.bodySize))
             .foregroundStyle(tokens.conversationPrimaryText)
             .focused($focused)
             .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 2 : 5))
-            .padding(.leading, 10)
+            .fixedSize(horizontal: false, vertical: usesPhoneChrome)
+            .padding(.leading, usesPhoneChrome ? 2 : 10)
             .frame(minHeight: ConversationMetrics.hitTarget, alignment: .center)
             .disabled(state.isSending)
             .accessibilityIdentifier("desktopQueue.input")
-            if usesPhoneChrome {
-                sendButton(tokens: tokens)
-            } else {
+            if !usesPhoneChrome {
                 Button {
                     dismissInput()
                     collapsed = true
@@ -719,12 +828,15 @@ struct DesktopQueueComposer: View {
             }
         } label: {
             Text(title)
-                .font(themeStore.uiFont(.footnote, weight: .semibold))
+                .font(usesPhoneChrome
+                    ? themeStore.uiFont(size: destinationSize, weight: .semibold)
+                    : themeStore.uiFont(.footnote, weight: .semibold))
                 .lineLimit(2)
                 .foregroundStyle(foreground)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, usesPhoneChrome ? (dynamicTypeSize.isAccessibilitySize ? 18 : 11) : 14)
+                .padding(.vertical, usesPhoneChrome && dynamicTypeSize.isAccessibilitySize ? 12 : 0)
                 .frame(minHeight: ConversationMetrics.hitTarget)
-                .background(Capsule().fill(fill).padding(.vertical, 3))
+                .background(Capsule().fill(fill).padding(.vertical, usesPhoneChrome ? 5 : 3))
                 .contentShape(Capsule())
                 .layoutPriority(1)
         }
@@ -737,12 +849,14 @@ struct DesktopQueueComposer: View {
     }
 }
 
-/// 电脑持有写入权。两枚胶囊只展示电脑端的完整设置，不进入手机的模型或权限选择器。
+/// 电脑持有写入权。手机和 iPad 只显示电脑端的设置，不进入本机选择器。
 private struct DesktopQueueSettingsBar: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsDetails = false
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .footnote) private var labelSize: CGFloat = 13
     let destination: String
     let settings: DesktopQueueSettings?
     let modelOptions: [CodexAppServerModelOption]
@@ -763,23 +877,31 @@ private struct DesktopQueueSettingsBar: View {
         return ModelReasoningGridCatalog.effortTitle(effort)
     }
 
+    private var modelAndEffort: String {
+        effort.map { "\(modelTitle) · \($0)" } ?? modelTitle
+    }
+
     private var modelAccessibilityLabel: String {
         guard settings?.model != nil else { return modelTitle }
-        let title = effort.map { "\(modelTitle) · \($0)" } ?? modelTitle
-        return L10n.format("ui.desktop_queue_last_model", title)
+        return L10n.format("ui.desktop_queue_last_model", modelAndEffort)
     }
 
     private var accessTitle: String {
         settings?.access?.title ?? L10n.text("ui.desktop_queue_access_unknown")
     }
 
-    private var accessCapsuleTitle: String {
+    private var shortAccessTitle: String {
         // 电脑端只有沙箱关闭且审批策略为 never 才会回报 fullAccess。
         switch settings?.access {
         case .fullAccess: ComposerPermissionMode.fullAccess.shortTitle(for: "codex")
         case .readOnly: ComposerPermissionMode.readOnly.shortTitle(for: "codex")
         default: accessTitle
         }
+    }
+
+    private var accessDescription: String {
+        guard usesPhoneChrome, settings?.access == .fullAccess else { return accessTitle }
+        return "\(accessTitle) · \(L10n.text("ui.composer_turbo_option"))"
     }
 
     private var risk: Bool {
@@ -793,7 +915,8 @@ private struct DesktopQueueSettingsBar: View {
     }
 
     private var detailsMessage: String {
-        var lines = [modelAccessibilityLabel, accessTitle, "", L10n.text("ui.desktop_queue_hint")]
+        var lines = [modelAccessibilityLabel, accessDescription, "", L10n.text("ui.desktop_queue_hint")]
+        if usesPhoneChrome { lines.append(L10n.text("ui.desktop_settings_read_only")) }
         if showStopHint {
             lines.append(L10n.text("ui.desktop_controls_detail"))
         }
@@ -814,7 +937,18 @@ private struct DesktopQueueSettingsBar: View {
 
     private var modelButton: some View {
         Button { showsDetails = true } label: {
-            ComposerModelCapsule(title: modelTitle, effort: effort)
+            if usesPhoneChrome {
+                Text(verbatim: modelAndEffort)
+                    .tracking(-0.15)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+            } else {
+                ComposerModelCapsule(title: modelTitle, effort: effort)
+            }
         }
         .accessibilityLabel(modelAccessibilityLabel)
         .accessibilityHint(L10n.text("ui.desktop_queue_on_computer"))
@@ -823,10 +957,22 @@ private struct DesktopQueueSettingsBar: View {
 
     private var permissionButton: some View {
         Button { showsDetails = true } label: {
-            ComposerPermissionCapsule(title: accessCapsuleTitle, systemImage: accessIcon, risk: risk, wrapsTitle: true)
+            if usesPhoneChrome {
+                HStack(spacing: 3) {
+                    Image(systemName: accessIcon)
+                        .foregroundStyle(risk ? Color(rgb: colorScheme == .dark ? 0xFFAA98 : 0xB73418) : tokens.conversationSecondaryText)
+                    Text(shortAccessTitle)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "info.circle")
+                }
+                .frame(minWidth: 44, minHeight: ConversationMetrics.hitTarget)
+                .contentShape(Rectangle())
+            } else {
+                ComposerPermissionCapsule(title: shortAccessTitle, systemImage: accessIcon, risk: risk, wrapsTitle: true)
+            }
         }
         .layoutPriority(1)
-        .accessibilityLabel(accessTitle)
+        .accessibilityLabel(accessDescription)
         .accessibilityHint(L10n.text("ui.desktop_queue_on_computer"))
         .accessibilityIdentifier("desktopQueue.access")
     }
@@ -839,17 +985,38 @@ private struct DesktopQueueSettingsBar: View {
             .padding(.horizontal, 8)
     }
 
-    private var controls: some View {
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
+    @ViewBuilder
+    private var phoneControls: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                modelButton
+                permissionButton
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 9) {
                     modelButton
                     permissionButton
                 }
-            } else if usesPhoneChrome {
-                HStack(spacing: 0) {
+                .fixedSize()
+                HStack(spacing: 5) {
                     modelButton
-                    Spacer(minLength: 6)
+                    permissionButton
+                }
+                .font(themeStore.uiFont(size: labelSize - 1, weight: .medium))
+            }
+        }
+    }
+
+    private var controls: some View {
+        Group {
+            if usesPhoneChrome {
+                phoneControls
+                    .font(themeStore.uiFont(size: labelSize, weight: .medium))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+            } else if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    modelButton
                     permissionButton
                 }
             } else {

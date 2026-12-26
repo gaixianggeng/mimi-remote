@@ -20,6 +20,14 @@ function transport() {
     stdout,
     calls,
     async close() { stdout.end(); stdin.end(); },
+    async initialize(client: AcpClient, resume: unknown = {}) {
+      const ready = client.initialize();
+      write({
+        jsonrpc: "2.0", id: calls.at(-1)!.id,
+        result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume } } },
+      });
+      await ready;
+    },
     reply(call: LoadCommand) { write({ jsonrpc: "2.0", id: call.id, result: { sessionId: call.params.sessionId } }); },
     update(sessionId: string, text: string) {
       write({
@@ -233,6 +241,113 @@ test("a prompt waiting on a timed-out load rejects without writing to ACP", asyn
     const outcomes = await Promise.allSettled([history, prompt]);
     expect(outcomes.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
     expect(wire.calls.map((call) => call.method)).toEqual(["session/load"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("only a negotiated ACP v1 capability object enables resume", async () => {
+  for (const resume of [false, true, "true", null, [], 1]) {
+    const wire = transport();
+    const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" } });
+    try {
+      await wire.initialize(client, resume);
+      expect(client.supportsSessionResume).toBe(false);
+      expect(await client.sessionResume("thread", "/project")).toBeUndefined();
+      expect(wire.calls.map(({ method }) => method)).toEqual(["initialize"]);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+test("resume waits for a draining load and close, but has no replay window of its own", async () => {
+  const wire = transport();
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" }, replaySettleMs: 50 });
+  const live: string[] = [];
+  client.onSession("thread", (event) => live.push(messageText(event) ?? ""));
+  try {
+    await wire.initialize(client);
+    const history = client.sessionLoadWithReplay("thread", "/project", [], 1000, () => true);
+    await settle();
+    wire.reply(wire.calls[1]!);
+    const resume = client.sessionResume("thread", "/project");
+    wire.update("thread", "delayed replay");
+    for (let i = 0; i < 100 && wire.calls.length < 3; i++) await Bun.sleep(5);
+    expect(wire.calls.map(({ method }) => method)).toEqual(["initialize", "session/load", "session/close"]);
+    wire.reply(wire.calls[2]!);
+    expect((await history).updates.map(messageText)).toEqual(["delayed replay"]);
+    await settle();
+    expect(wire.calls[3]?.method).toBe("session/resume");
+    const prompt = client.sessionPrompt("thread", []);
+    await settle();
+    expect(wire.calls).toHaveLength(4);
+    wire.reply(wire.calls[3]!);
+    await settle();
+    expect(wire.calls[4]?.method).toBe("session/prompt");
+    wire.update("thread", "new reply");
+    wire.reply(wire.calls[4]!);
+    await Promise.all([resume, prompt]);
+    expect(live).toEqual(["new reply"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("a history request during resume needs its own capture, never the empty resume response", async () => {
+  const wire = transport();
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" }, replaySettleMs: 0 });
+  try {
+    await wire.initialize(client);
+    const resume = client.sessionResume("thread", "/project");
+    const history = client.sessionLoadWithReplay("thread", "/project");
+    await settle();
+    expect(wire.calls.map(({ method }) => method)).toEqual(["initialize", "session/resume"]);
+    wire.reply(wire.calls[1]!);
+    await resume;
+    await settle();
+    expect(wire.calls[2]?.method).toBe("session/load");
+    wire.update("thread", "full history");
+    wire.reply(wire.calls[2]!);
+    expect((await history).updates.map(messageText)).toEqual(["full history"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("a resume timeout blocks the waiting prompt and quarantines late frames", async () => {
+  const wire = transport();
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" } });
+  const live: string[] = [];
+  client.onSession("thread", (event) => live.push(messageText(event) ?? ""));
+  try {
+    await wire.initialize(client);
+    const results = await Promise.allSettled([
+      client.sessionResume("thread", "/project", [], 10), client.sessionPrompt("thread", []),
+    ]);
+    expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+    wire.reply(wire.calls[1]!);
+    wire.update("thread", "stale");
+    await settle();
+    await expect(client.sessionResume("thread", "/project")).rejects.toThrow("reconnect");
+    expect(live).toEqual([]);
+    expect(wire.calls.map(({ method }) => method)).toEqual(["initialize", "session/resume"]);
+    expect(client.hasPendingWork).toBe(false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("resume checks the current account immediately before writing to ACP", async () => {
+  const wire = transport();
+  const client = new AcpClient(wire, {
+    clientInfo: { name: "test", version: "1" },
+    assertAccountAvailable: () => { throw new Error("account unavailable"); },
+  });
+  try {
+    await wire.initialize(client);
+    await expect(client.sessionResume("thread", "/project")).rejects.toThrow("account unavailable");
+    expect(wire.calls.map(({ method }) => method)).toEqual(["initialize"]);
   } finally {
     await client.close();
   }

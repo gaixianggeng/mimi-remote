@@ -72,6 +72,16 @@ class ApplePublishTests(unittest.TestCase):
             self.assertEqual(publisher.validate(trial(names), BASE, HEAD, TREE), lanes)
         self.gh.assert_not_called()
 
+    def test_paired_ios_requires_build_and_both_results(self):
+        paired = ["localization", "preflight", "ios_build", "core", "image"]
+        self.assertEqual(publisher.validate(trial(paired + ["linux"]), BASE, HEAD, TREE), ["ios", "linux_go"])
+        for names in (paired[:-1], paired[:3] + ["image"], paired + ["full"], IOS + ["ios_build"]):
+            self.reject(trial(names))
+        for i in (2, 3, 4):
+            report = trial(paired)
+            report["stages"][i]["exit"] = 65
+            self.reject(report)
+
     def test_full_projection_cannot_publish_ordinary_ios_success(self):
         ui = ["localization", "preflight", "image"]
         for extra in ([], ["full"], ["full", "tailcat"], ["tailcat"]):

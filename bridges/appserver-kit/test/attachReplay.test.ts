@@ -128,7 +128,7 @@ test("backpressure pauses replay and resumes exactly once after drain", async ()
   await c.close();
 });
 
-test("overflow closes the stream rather than sending a gap; reattach reports drift and restores pending decisions", async () => {
+test.each(["missing", "zero"])("overflow with %s cursor reports drift and restores pending decisions", async (cursor) => {
   const registry = new SessionRegistry();
   const { session } = registry.resolve(sessionKey);
   session.publish(notification(0, large));
@@ -137,8 +137,10 @@ test("overflow closes the stream rather than sending a gap; reattach reports dri
   session.publishRequest("open", "test/approval", {});
   for (let i = 0; i < 4_096; i++) session.publish(notification(i));
   expect(c.output.destroyed).toBe(true);
+  // 断开后同一轮仍可能有新事件，不能把已销毁的输出当成已尝试投递。
+  session.publish(notification(4_096));
   await c.close();
-  const again = connect(registry, { cursor: 0 });
+  const again = connect(registry, { cursor: cursor === "zero" ? 0 : undefined });
   await until(() => again.frames.length >= 2);
   expect(again.frames[0]).toMatchObject({ params: { kind: "driftReload" } });
   expect(again.frames[1]?.method).toBe("serverRequest/replay");

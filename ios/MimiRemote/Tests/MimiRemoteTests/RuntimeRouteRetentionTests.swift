@@ -173,4 +173,312 @@ final class RuntimeRouteRetentionTests: XCTestCase {
         withExtendedLifetime(bundle) {}
         await codex.shutdownForHostSwitch()
     }
+
+    func testSessionCWDSurvivesBundleRebuildAndRememberMissingFillsMissingCWD() async throws {
+        let suiteName = "RuntimeRouteRetentionTests.CWD.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = ConnectionProfile(
+            id: "mac-a",
+            displayName: "当前 Mac",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v1")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        defaults.set(profile.endpoint, forKey: "agentd.endpoint")
+        let keychain = TestKeychainOperations()
+        keychain.setData(Data("token-a".utf8), account: "agentd-profile.mac-a")
+        let store = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+
+        let beforeBackground = store.runtimeBundle(endpoint: store.connectionEndpoint, token: store.token)
+        // 先只记住 runtime，再通过会话缓存补齐缺失的 cwd（不能因 runtime 已有而跳过 cwd）。
+        beforeBackground.routes.remember("agy", for: "agy-selected")
+        let cachedSession = AgentSession(
+            id: "agy-selected",
+            projectID: "proj-a",
+            project: "Project A",
+            dir: "/tmp/proj-a",
+            title: "Selected",
+            status: "running",
+            source: "agy",
+            runtimeProvider: "agy",
+            resumeID: nil,
+            createdAt: nil,
+            updatedAt: nil
+        )
+        beforeBackground.routes.rememberMissing([cachedSession])
+
+        store.suspendCredentialsForBackground()
+        try await store.restoreCredentialsForForeground()
+        let afterForeground = store.runtimeBundle(endpoint: store.connectionEndpoint, token: store.token)
+
+        XCTAssertFalse(beforeBackground === afterForeground)
+        XCTAssertEqual(afterForeground.routes.cwd(for: "agy-selected"), "/tmp/proj-a")
+        // 新 bundle 构造即同步注入查询闭包，不依赖异步 Task 抢跑。
+        let agyRuntime = try afterForeground.runtime(for: "agy")
+        let ownerLookupInstalled = await agyRuntime.threadRuntimeOwnerLookup != nil
+        let cwdLookupInstalled = await agyRuntime.threadCWDLookup != nil
+        XCTAssertTrue(ownerLookupInstalled)
+        XCTAssertTrue(cwdLookupInstalled)
+
+        // rememberMissing(from:) 搬运缺失 cwd 且不覆盖已有 cwd；remove / removeAll 同步清理。
+        let carried = AppServerRuntimeRouteStore()
+        carried.remember(cwd: "/tmp/keep", for: "conflict")
+        beforeBackground.routes.remember(cwd: "/tmp/other", for: "conflict")
+        carried.rememberMissing(from: beforeBackground.routes)
+        XCTAssertEqual(carried.cwd(for: "agy-selected"), "/tmp/proj-a")
+        XCTAssertEqual(carried.cwd(for: "conflict"), "/tmp/keep")
+        carried.remove(sessionID: "agy-selected")
+        XCTAssertNil(carried.cwd(for: "agy-selected"))
+        carried.removeAll()
+        XCTAssertNil(carried.cwd(for: "conflict"))
+    }
+
+    func testReauthorizationAfterBundleRebuildUsesRememberedCWDInsteadOfGlobalList() async throws {
+        let project = AgentProject(id: "proj_reauth_cwd", name: "ReauthCWD", path: "/tmp/proj_reauth_cwd")
+        let transport = FakeCodexAppServerTransport()
+        let methods = ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list"]
+        let config = makeDirectAppServerConfig(
+            project: project,
+            allowedMethods: methods,
+            channels: [
+                CodexAppServerChannelMetadata(
+                    id: "codex",
+                    runtimeID: "codex",
+                    title: "Codex",
+                    provider: "codex",
+                    type: "app_server",
+                    protocolName: nil,
+                    enabled: true,
+                    gatewayWSURL: "ws://127.0.0.1:7777/api/codex/app-server/ws",
+                    gatewayAvailable: true,
+                    managed: true,
+                    experimental: nil,
+                    lifecycle: nil,
+                    bridge: nil,
+                    methods: methods,
+                    capabilities: nil
+                ),
+                CodexAppServerChannelMetadata(
+                    id: "agy",
+                    runtimeID: "agy",
+                    title: "Antigravity",
+                    provider: "agy",
+                    type: "app_server",
+                    protocolName: nil,
+                    enabled: true,
+                    gatewayWSURL: "ws://127.0.0.1:7777/api/agy/app-server/ws",
+                    gatewayAvailable: true,
+                    managed: true,
+                    experimental: nil,
+                    lifecycle: nil,
+                    bridge: nil,
+                    methods: methods,
+                    capabilities: nil
+                )
+            ]
+        )
+        let routes = AppServerRuntimeRouteStore()
+        routes.remember(AgentSession(
+            id: "agy_reauth_target",
+            projectID: project.id,
+            project: project.name,
+            dir: project.path,
+            title: "Reauth Target",
+            status: "running",
+            source: "agy",
+            runtimeProvider: "agy",
+            resumeID: nil,
+            createdAt: nil,
+            updatedAt: nil
+        ))
+        // 模拟回后台清凭据后重建的新 bundle：runtime 内 contextsBySessionID 为空，但 routes 保留了 cwd。
+        let bundle = AppServerRuntimeBundle(
+            endpoint: "http://localhost:8787",
+            token: "test-token",
+            preparedConfig: config,
+            routes: routes,
+            transportFactory: { transport }
+        )
+        let agy = try bundle.runtime(for: "agy")
+
+        let pageTask = Task {
+            try await agy.messagesPageFromTurnPages(
+                sessionID: "agy_reauth_target",
+                before: nil,
+                limit: 20,
+                loadMode: .economy,
+                projects: [project],
+                canHydrateTurnItems: false,
+                canRefreshThreadMetadata: true,
+                recoveringInterruptedTurnID: nil
+            )
+        }
+
+        let initReq = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initReq.id, result: #"{"userAgent":"fake","platformFamily":"macos"}"#)
+
+        let readReq1 = try await waitForFakeAppServerRequest(transport, method: "thread/read")
+        let afterFirstRead = await transport.sentMessages().count
+        transportErrorResponse(
+            transport,
+            id: readReq1.id,
+            code: -32080,
+            message: "thread/read.threadId 未由当前 gateway 连接授权"
+        )
+
+        let listReq = try await waitForFakeAppServerRequest(transport, method: "thread/list", after: afterFirstRead)
+        XCTAssertEqual(
+            listReq.params?.objectValue?["cwd"]?.stringValue,
+            project.path,
+            "回前台重建 bundle 后重授权应按记住的 cwd 走目录列表，不能退化为无 cwd 全局扫描"
+        )
+        XCTAssertNil(
+            listReq.params?.objectValue?["sourceKinds"],
+            "目录作用域重授权不应退化为 controlledGlobalThreadList"
+        )
+        let afterList = await transport.sentMessages().count
+        transportResponse(transport, id: listReq.id, result: """
+        {"data":[{"id":"agy_reauth_target","cwd":"\(project.path)","name":"Reauth Target","updatedAt":1700000010,"status":{"type":"idle"}}],"nextCursor":null}
+        """)
+
+        let readReq2 = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: afterList)
+        transportResponse(transport, id: readReq2.id, result: """
+        {"thread":{"id":"agy_reauth_target","cwd":"\(project.path)","name":"Reauth Target","updatedAt":1700000010,"status":{"type":"idle"}}}
+        """)
+
+        let turnsReq = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: afterList)
+        transportResponse(transport, id: turnsReq.id, result: """
+        {"data":[{"id":"turn-done","status":"completed","items":[{"id":"msg-1","type":"agentMessage","text":"DONE"}]}],"nextCursor":null}
+        """)
+
+        let page = try await pageTask.value
+        XCTAssertEqual(page.messages.last?.content, "DONE")
+        XCTAssertEqual(page.turnStates.last?.lifecycle, .completed)
+        withExtendedLifetime(bundle) {}
+        await bundle.shutdownForHostSwitch()
+    }
+
+    func testReauthorizationFallsBackToGlobalListWhenRememberedCWDIsOutsideAllowlist() async throws {
+        let project = AgentProject(id: "proj_reauth_main", name: "Main", path: "/tmp/proj_reauth_main")
+        let worktreePath = "/tmp/proj_reauth_main-wt"
+        let transport = FakeCodexAppServerTransport()
+        let methods = ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list"]
+        let config = makeDirectAppServerConfig(
+            project: project,
+            allowedMethods: methods,
+            channels: [
+                CodexAppServerChannelMetadata(
+                    id: "codex",
+                    runtimeID: "codex",
+                    title: "Codex",
+                    provider: "codex",
+                    type: "app_server",
+                    protocolName: nil,
+                    enabled: true,
+                    gatewayWSURL: "ws://127.0.0.1:7777/api/codex/app-server/ws",
+                    gatewayAvailable: true,
+                    managed: true,
+                    experimental: nil,
+                    lifecycle: nil,
+                    bridge: nil,
+                    methods: methods,
+                    capabilities: nil
+                ),
+                CodexAppServerChannelMetadata(
+                    id: "agy",
+                    runtimeID: "agy",
+                    title: "Antigravity",
+                    provider: "agy",
+                    type: "app_server",
+                    protocolName: nil,
+                    enabled: true,
+                    gatewayWSURL: "ws://127.0.0.1:7777/api/agy/app-server/ws",
+                    gatewayAvailable: true,
+                    managed: true,
+                    experimental: nil,
+                    lifecycle: nil,
+                    bridge: nil,
+                    methods: methods,
+                    capabilities: nil
+                )
+            ]
+        )
+        let routes = AppServerRuntimeRouteStore()
+        routes.remember(AgentSession(
+            id: "agy_wt_target",
+            projectID: project.id,
+            project: project.name,
+            dir: worktreePath,
+            title: "Worktree Target",
+            status: "running",
+            source: "agy",
+            runtimeProvider: "agy",
+            resumeID: nil,
+            createdAt: nil,
+            updatedAt: nil
+        ))
+        let bundle = AppServerRuntimeBundle(
+            endpoint: "http://localhost:8787",
+            token: "test-token",
+            preparedConfig: config,
+            routes: routes,
+            transportFactory: { transport }
+        )
+        let agy = try bundle.runtime(for: "agy")
+
+        let pageTask = Task {
+            try await agy.messagesPageFromTurnPages(
+                sessionID: "agy_wt_target",
+                before: nil,
+                limit: 20,
+                loadMode: .economy,
+                projects: [project],
+                canHydrateTurnItems: false,
+                canRefreshThreadMetadata: true,
+                recoveringInterruptedTurnID: nil
+            )
+        }
+
+        let initReq = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initReq.id, result: #"{"userAgent":"fake","platformFamily":"macos"}"#)
+
+        let readReq1 = try await waitForFakeAppServerRequest(transport, method: "thread/read")
+        let afterFirstRead = await transport.sentMessages().count
+        transportErrorResponse(
+            transport,
+            id: readReq1.id,
+            code: -32080,
+            message: "thread/read.threadId 未由当前 gateway 连接授权"
+        )
+
+        let listReq = try await waitForFakeAppServerRequest(transport, method: "thread/list", after: afterFirstRead)
+        XCTAssertNil(
+            listReq.params?.objectValue?["cwd"],
+            "不在项目白名单内的 worktree 目录应继续安全回退到受控全局列表"
+        )
+        XCTAssertNotNil(listReq.params?.objectValue?["sourceKinds"])
+        let afterList = await transport.sentMessages().count
+        transportResponse(transport, id: listReq.id, result: """
+        {"data":[{"id":"agy_wt_target","cwd":"\(worktreePath)","name":"Worktree Target","updatedAt":1700000010,"status":{"type":"idle"}}],"nextCursor":null}
+        """)
+
+        let readReq2 = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: afterList)
+        transportResponse(transport, id: readReq2.id, result: """
+        {"thread":{"id":"agy_wt_target","cwd":"\(worktreePath)","name":"Worktree Target","updatedAt":1700000010,"status":{"type":"idle"}}}
+        """)
+
+        let turnsReq = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: afterList)
+        transportResponse(transport, id: turnsReq.id, result: """
+        {"data":[{"id":"turn-wt","status":"completed","items":[{"id":"msg-wt","type":"agentMessage","text":"WT_DONE"}]}],"nextCursor":null}
+        """)
+
+        let page = try await pageTask.value
+        XCTAssertEqual(page.messages.last?.content, "WT_DONE")
+        XCTAssertEqual(page.turnStates.last?.lifecycle, .completed)
+        withExtendedLifetime(bundle) {}
+        await bundle.shutdownForHostSwitch()
+    }
 }

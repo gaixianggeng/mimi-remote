@@ -194,6 +194,8 @@ extension SessionStore {
                 availableDecisions: ["accept", "acceptForSession", "acceptAlways", "decline"]
             )
             : nil
+        // 配合 --debug-seed-ui 在离线工作台复现 AGY 电脑持有，不依赖真实会话。
+        let agyDesktop = ProcessInfo.processInfo.arguments.contains("--debug-seed-agy-desktop")
         let sessions = [
             AgentSession(
                 id: selectedSessionID,
@@ -204,8 +206,8 @@ extension SessionStore {
                 status: mcpApproval == nil
                     ? SessionStatus.completed.rawValue
                     : SessionStatus.waitingForApproval.rawValue,
-                source: "debug",
-                runtimeProvider: "codex",
+                source: agyDesktop ? "agy" : "debug",
+                runtimeProvider: agyDesktop ? "agy" : "codex",
                 resumeID: selectedSessionID,
                 createdAt: now.addingTimeInterval(-60 * 40),
                 updatedAt: now.addingTimeInterval(-60 * 3),
@@ -263,6 +265,13 @@ extension SessionStore {
         var seededSessions: [AgentSession] = (appStore.shouldSeedDebugDenseWorkspaceUI
             ? sessions + debugDenseWorkspaceSessions(workspace: mimiDemo, now: now)
             : sessions) + debugSpawnedSessions(parentID: claudeSessionID, workspace: mimiDemo, now: now)
+        if agyDesktop, let index = seededSessions.firstIndex(where: { $0.id == selectedSessionID }) {
+            seededSessions[index].status = SessionStatus.running.rawValue
+            seededSessions[index].canAcceptDirectInput = false
+            seededSessions[index].claudeOwner = ClaudeSessionOwner(
+                entrypoint: "desktop", kind: "desktop", status: "busy", pid: nil
+            )
+        }
         if appStore.shouldSeedDebugQuietSidebarUI {
             // 值班表全空的验收截图（#547）：没有运行、等待中的会话，「最近」照常有内容。
             seededSessions = seededSessions.map { session in

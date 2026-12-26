@@ -197,6 +197,11 @@ extension SessionStore {
         guard page.turnStates.dropFirst(turnIndex + 1).allSatisfy({ $0.lifecycle.isTerminal }) else {
             return
         }
+        let completedUpdatedAt = authoritativeTurnUpdatedAt(
+            in: page,
+            turnID: turnID,
+            fallback: sessionsByID[sessionID]?.updatedAt
+        )
         await applyRuntimeEvent(
             .turnCompleted(AgentEventMetadata(
                 seq: page.snapshotSeq,
@@ -212,6 +217,65 @@ extension SessionStore {
             lease: HostSessionLease(hostScope: hostScope, sessionID: sessionID),
             sendsNotification: false
         )
+        if sessionsByID[sessionID]?.isRunning == false {
+            markSessionLocallyCompleted(
+                sessionID,
+                completedTurnIDs: [turnID],
+                updatedAt: completedUpdatedAt
+            )
+            clearResumingTurnWait(for: sessionID)
+        }
+    }
+
+    /// 回合确认进入终态后解除绑定到该回合的排队等待项及 accepted-but-not-started 门闩，并推进 FIFO。
+    /// `applyRuntimeEvent(.turnCompleted)` 与权威历史首屏收敛共用此逻辑，避免队列项永久卡在旧 `expectedTurnID`。
+    func reconcileQueuedTurnsAfterTurnCompletion(
+        sessionID id: SessionID,
+        completedTurnID: TurnID
+    ) {
+        let hasPersistedAcceptedTurnBarrier = queuedRunningTurnsBySessionID[id]?.contains(where: {
+            $0.dispatchState == .waiting
+                && $0.waitsForAcceptedTurnStart == true
+                && $0.blockedCompletionID == completedTurnID
+        }) == true
+        let isRepeatedCompletionWhileAwaitingStart = hasPersistedAcceptedTurnBarrier
+            || (queuedTurnAwaitingStartSessionIDs.contains(id)
+                && queuedTurnBlockedCompletionIDBySessionID[id] == completedTurnID)
+        guard !isRepeatedCompletionWhileAwaitingStart else { return }
+
+        let completedBeforeObservedStart = queuedTurnAwaitingStartSessionIDs.remove(id) != nil
+        queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: id)
+        // 只解除明确绑定到本次完成 turn 的等待项。dispatching / needsConfirmation
+        // 绝不能被完成事件自动重放，否则断线窗口会制造重复消息。
+        _ = mutateAndPersistQueuedTurns {
+            guard var queue = queuedRunningTurnsBySessionID[id] else { return }
+            if completedBeforeObservedStart {
+                for index in queue.indices where queue[index].dispatchState == .waiting {
+                    queue[index].expectedTurnID = completedTurnID
+                }
+            }
+            for index in queue.indices
+            where queue[index].dispatchState == .waiting
+                && queue[index].waitsForAcceptedTurnStart == true {
+                queue[index].waitsForAcceptedTurnStart = nil
+                queue[index].blockedCompletionID = nil
+                queue[index].expectedTurnID = completedTurnID
+            }
+            for index in queue.indices
+            where queue[index].dispatchState == .waiting
+                && queue[index].expectedTurnID == completedTurnID {
+                queue[index].expectedTurnID = nil
+            }
+            queuedRunningTurnsBySessionID[id] = queue
+        }
+        queuedTurnStartedIDBySessionID.removeValue(forKey: id)
+        if queuedRunningTurnsBySessionID[id]?.first?.dispatchState == .waiting,
+           queuedRunningTurnsBySessionID[id]?.first?.waitsForAcceptedTurnStart != true,
+           queuedRunningTurnsBySessionID[id]?.first?.expectedTurnID == nil {
+            queuedTurnBlockedCompletionIDBySessionID[id] = completedTurnID
+        }
+        dispatchNextQueuedRunningTurnIfIdle(sessionID: id)
+        stopQueuedSessionMonitoringIfIdle(sessionID: id)
     }
 
     func cancelTurnCompletionReconciliation(sessionID: SessionID) {

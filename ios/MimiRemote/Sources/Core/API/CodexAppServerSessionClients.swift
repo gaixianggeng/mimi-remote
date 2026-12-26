@@ -1186,6 +1186,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
             bundle.routes.remember(session)
         case .sessionRow(let row, _):
             bundle.routes.remember(runtimeProvider: row.runtimeProvider, source: row.source, for: row.id)
+            bundle.routes.remember(cwd: row.projectPath, for: row.id)
         default:
             break
         }

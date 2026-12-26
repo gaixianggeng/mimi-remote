@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Offline checks of Apple trial scope and evidence handling."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -22,6 +25,81 @@ class AppleTrialTests(unittest.TestCase):
                      {trial.RUNTIME: [{**device, "isAvailable": False}]}):
             with self.assertRaises(ValueError):
                 trial.select_device(data)
+
+    def test_only_an_unambiguous_free_matching_shard_can_run_ui(self):
+        main = {"name": trial.M5, "isAvailable": True, "udid": "primary", "deviceTypeIdentifier": trial.M5_TYPE}
+        shard = dict(main, name="Mimi Full Shard 2", udid="secondary")
+        with tempfile.TemporaryDirectory() as leases, patch.dict(trial.os.environ, {
+            "IOS_TEST_DESTINATION": "platform=iOS Simulator,id=primary", "IOS_DEVICE_LEASE_ROOT": leases,
+        }):
+            def select(*extra):
+                listing = {trial.RUNTIME: [main, *extra], "other-runtime": [shard]}
+                with patch.object(trial, "read", return_value=json.dumps({"devices": listing})):
+                    return trial.ios_pair(allow_shard=True)
+
+            self.assertEqual(select(shard), {"core": "primary", "image": "secondary"})
+            for extra in ([], [shard, shard], [dict(shard, udid="primary")], [dict(shard, isAvailable=False)],
+                          [dict(shard, deviceTypeIdentifier="phone")], [dict(shard, name="personal iPad")]):
+                self.assertFalse(select(*extra))
+            (Path(leases) / "secondary.lease").mkdir()
+            self.assertFalse(select(shard))
+            with self.assertRaises(ValueError):
+                select(main, shard)
+            main["deviceTypeIdentifier"] = "phone"
+            with self.assertRaises(ValueError):
+                select(shard)
+
+    def test_changed_test_entry_points_keep_the_original_serial_plan(self):
+        base, head, merge = (c * 40 for c in "abc")
+        args = ["trial", "--plan", "--base", base, "--head", head, "--merge", merge]
+        jobs = trial.ios_jobs(release=False)
+        read = trial.read
+        self.addCleanup(trial.os.umask, trial.os.umask(0o077))
+
+        def query(*cmd):
+            if cmd[:2] == ("git", "diff"):
+                return changed if changed in cmd and base in cmd and merge in cmd else ""
+            if cmd[:2] == ("xcrun", "simctl"):
+                phone = {"name": trial.M5, "isAvailable": True, "udid": "primary", "deviceTypeIdentifier": "phone"}
+                return json.dumps({"devices": {trial.RUNTIME: [phone]}})
+            if cmd[0] == "sw_vers":
+                return "27.3"
+            return read(*cmd)
+
+        for changed in ("scripts/ios-dev.sh", "scripts/test-conversation-regressions.sh", "ios/App.swift"):
+            with patch.object(trial.sys, "argv", args), patch.object(trial, "verify_checkout"), \
+                    patch.object(trial, "plan", return_value=jobs), patch.object(trial, "proof_module"), \
+                    patch.object(trial, "read", query), patch.object(trial.sys, "stdout", io.StringIO()) as output, \
+                    patch.dict(trial.os.environ):
+                self.assertEqual(trial.main(), 0)
+                self.assertEqual("ios_build" in output.getvalue(), changed == "ios/App.swift")
+                trial.os.environ["IOS_TEST_DESTINATION"] = "platform=iOS Simulator,id=primary"
+                with tempfile.TemporaryDirectory() as tmp, patch.object(trial, "configure", return_value={}), \
+                        patch.object(trial, "run_stages", return_value=[]), \
+                        patch.object(trial.sys, "argv", ["trial", "--state", tmp, *args[2:]]):
+                    with self.assertRaises(ValueError):
+                        trial.main()
+
+    def test_build_cannot_reuse_a_previous_test_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            products = root / "cache/Build/Products"
+            products.mkdir(parents=True)
+            # A successful but misdirected build leaves the previous recipes untouched.
+            (scripts / "ios-dev.sh").write_text('exit 0\n')
+            for scheme in ("MimiRemote", "MimiRemotePhysicalUITests"):
+                (products / f"{scheme}_iphonesimulator27.3-arm64.xctestrun").touch()
+            jobs = trial.paired_ios_jobs(trial.ios_jobs(release=False), {"core": "a", "image": "b"}, root)
+            build = next(cmd for name, _, cmd in jobs if name == "ios_build")
+            # Linux does not have APFS clonefile; keep all other behavior of the copy.
+            script = 'cp() { [[ "$1" != -cR ]] || shift; command cp -R "$@"; }\n' + build
+            env = dict(trial.os.environ, IOS_DERIVED_DATA_PATH=str(root / "cache"))
+            self.assertNotEqual(subprocess.call(["bash", "-ec", script], cwd=root, env=env), 0)
+            (scripts / "ios-dev.sh").write_text(
+                'touch "$IOS_DERIVED_DATA_PATH/Build/Products/${SCHEME}_iphonesimulator27.3-arm64.xctestrun"\n')
+            self.assertEqual(subprocess.call(["bash", "-ec", script], cwd=root, env=env), 0)
 
     def test_identity(self):
         m, b, h = "a" * 40, "b" * 40, "c" * 40
@@ -99,9 +177,11 @@ class AppleTrialTests(unittest.TestCase):
                 trial.counts(Path(directory), "core")
             good = {"result": "Passed", "passedTests": 11, "totalTestCount": 11,
                     "skippedTests": 0, "failedTests": 0,
-                    "devicesAndConfigurations": [{"device": {"osVersion": "26.2"}}]}
+                    "devicesAndConfigurations": [{"device": {"osVersion": "26.2", "deviceId": "secondary"}}]}
             with patch.object(trial, "read", return_value=json.dumps(good)):
-                self.assertEqual(trial.counts(Path(directory), "image")[0]["passedTests"], 11)
+                self.assertEqual(trial.counts(Path(directory), "image", "secondary")[0]["passedTests"], 11)
+                with self.assertRaises(ValueError):
+                    trial.counts(Path(directory), "image", "primary")
             for overrides in [{"passedTests": 0}, {"failedTests": 1}, {"result": "Failed"},
                               {"passedTests": 8, "totalTestCount": 8},
                               {"passedTests": 10, "skippedTests": 1},
@@ -116,7 +196,7 @@ class AppleTrialTests(unittest.TestCase):
         with patch.dict(trial.os.environ, {"GH_TOKEN": "fixture", "DEVELOPER_DIR": "test"}, clear=True):
             for stage in ("preflight", "localization", "darwin"):
                 self.assertNotIn(helper, trial.command_line(stage, "true"))
-            for stage in ("image", "core", "full", "mac"):
+            for stage in ("ios_build", "image", "core", "full", "mac"):
                 cmd = trial.command_line(stage, "true")
                 self.assertIn(helper, cmd)
                 self.assertIn("DEVELOPER_DIR=test", cmd)
@@ -171,6 +251,51 @@ class AppleTrialTests(unittest.TestCase):
         with patch.object(trial, "verify_checkout"), patch.object(trial, "execute", return_value=1) as failed:
             self.assertEqual(len(trial.run_stages(jobs, None, ())), 1)
             failed.assert_called_once()
+
+    def test_paired_regressions_overlap_go_after_build_and_cancel_siblings(self):
+        pair = {"core": "primary", "image": "secondary"}
+        original = trial.ios_jobs(release=False) + [(k, 3, "true") for k in ("mac", "darwin", "linux")]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trial, "verify_checkout"):
+            out = Path(tmp)
+            jobs = trial.paired_ios_jobs(original, pair, out)
+            for failure in (None, "ios_build", "image"):
+                built = threading.Event()
+                overlap = threading.Barrier(4, timeout=5)
+
+                def execute(cmd, timeout, name, *, cancelled):
+                    if name == "ios_build":
+                        if failure == name:
+                            return 65
+                        built.set()
+                    if name in pair:
+                        self.assertTrue(built.is_set())
+                    if name in (*pair, "darwin", "linux") and failure != "ios_build":
+                        overlap.wait()
+                        if name == failure:
+                            return 65
+                        if failure:
+                            for _ in range(500):
+                                if cancelled():
+                                    return 130
+                                time.sleep(0.01)
+                            self.fail("sibling was not cancelled")
+                    return 0
+
+                with patch.object(trial, "execute", side_effect=execute), patch.object(trial, "counts", return_value=[]):
+                    stages = trial.run_stages(jobs, out, (), out, pair)
+                results = {stage["name"]: stage for stage in stages}
+                self.assertEqual(json.loads((out / "progress.json").read_text())["active"], [])
+                if failure:
+                    self.assertEqual(results[failure]["exit"], 65)
+                    self.assertNotIn("mac", results)
+                    if failure == "ios_build":
+                        self.assertTrue(results.keys().isdisjoint(pair))
+                    else:
+                        for name in ("core", "linux", "darwin"):
+                            self.assertTrue(results[name]["cancelled"])
+                else:
+                    self.assertEqual(list(results), ["localization", "preflight", "ios_build", "core", "image",
+                                                     "mac", "darwin", "linux"])
 
     def test_cancel_waits_for_child_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:

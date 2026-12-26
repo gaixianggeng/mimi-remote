@@ -191,6 +191,67 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         try await assertRuntimeTimelineUserResults(provider: .deepseek)
     }
 
+    func testDeliveryMarkStaysOnTheVisibleMessageAfterSyncAndReply() async throws {
+        let fixture = try makeFixture(provider: .codex)
+        defer {
+            fixture.tearDown()
+            ConversationTimelineViewport.testingViewObserver = nil
+        }
+        let root = try XCTUnwrap(fixture.host.view)
+        let scroll = try await waitForFirstReadableTail(in: root, provider: .codex)
+        let list = try XCTUnwrap(scroll as? UICollectionView)
+        let store = fixture.conversationStore
+        let session = fixture.primarySessionID
+        let client = "user-input"
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let prompt = "按相关度排序，记住上次的选择。"
+        store.appendLocalUser(prompt, sessionID: session, clientMessageID: client, createdAt: date)
+        let input = try XCTUnwrap(store.messages(for: session).last)
+        let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        var previousHash: Int?
+
+        // 同一行会复用宿主。等内容变更真正提交到列表后再量高、截取当前屏幕。
+        func captureVisibleInput(_ stage: String) async throws -> CGFloat {
+            let deadline = ContinuousClock.now + .seconds(3)
+            repeat {
+                try await Task.sleep(for: .milliseconds(25))
+                root.layoutIfNeeded()
+                if let index = layout.items.firstIndex(where: { $0.anchorMessageIDs.contains(input.id) }),
+                   layout.items[index].contentHash != previousHash,
+                   let cell = list.cellForItem(at: IndexPath(item: index, section: 0)),
+                   list.visibleCells.contains(cell) {
+                    previousHash = layout.items[index].contentHash
+                    let image = UIGraphicsImageRenderer(bounds: root.bounds).image { _ in
+                        root.drawHierarchy(in: root.bounds, afterScreenUpdates: true)
+                    }
+                    let attachment = XCTAttachment(image: image)
+                    attachment.name = stage
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                    return cell.bounds.height
+                }
+            } while ContinuousClock.now < deadline
+            XCTFail("消息未在可见行中刷新 \(stage)")
+            return 0
+        }
+        let sendingHeight = try await captureVisibleInput("Sending")
+        store.updateSendStatus(clientMessageID: client, sessionID: session, status: .sent)
+        let sentHeight = try await captureVisibleInput("Delivered")
+        XCTAssertEqual(sentHeight, sendingHeight, accuracy: 1)
+        store.completeMessage(
+            AgentMessage(id: "user", sessionID: session, clientMessageID: client, turnID: "new",
+                         itemID: "input", role: .user, content: prompt, createdAt: date),
+            metadata: .empty, fallbackSessionID: session
+        )
+        store.completeMessage(
+            AgentMessage(id: "reply", sessionID: session, turnID: "new",
+                         itemID: "result", role: .assistant, content: "好，下次搜索会沿用你的选择。", createdAt: date),
+            metadata: .empty, fallbackSessionID: session
+        )
+        let confirmedHeight = try await captureVisibleInput("After reply")
+        XCTAssertEqual(confirmedHeight, sendingHeight, accuracy: 1)
+    }
+
     func testMissingDetailsCanBeRetriedInPlace() async throws {
         let fixture = try makeFixture(provider: .codex)
         defer {

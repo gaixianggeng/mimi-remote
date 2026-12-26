@@ -550,7 +550,7 @@ func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request
 		response.ConfigScope = appServerRuntimeCodexID
 		response.Channels = []appServerChannel{r.codexAppServerChannel(req, true)}
 	} else {
-		r.refreshClaudeBridgeProbeIfStale()
+		r.refreshClaudeBridgeProbeForConfig()
 		response.Channels = r.appServerChannels(req)
 	}
 	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(response.Projects), response.Runtime.Transport, response.Runtime.GatewayAvailable)

@@ -20,6 +20,22 @@ final class WideIPadSidebarAndGlyphTests: XCTestCase {
         XCTAssertEqual(seenPalettes.count, SessionGeometricGlyphResolver.normalPaletteCount)
     }
 
+    func testRunningGlyphsBreatheSmoothlyWithoutDisappearingOrPulsingInUnison() {
+        let start: TimeInterval = 800_000_000
+        let glyph = SessionGeometricGlyphResolver.spec(for: "session-alpha-001")
+        let samples = (0...72).map { glyph.runningOpacity(at: start + Double($0) / 24) }
+
+        XCTAssertTrue(samples.allSatisfy { (0.5...1).contains($0) })
+        XCTAssertTrue(samples.contains { $0 < 0.6 })
+        XCTAssertTrue(samples.contains { $0 > 0.95 })
+        XCTAssertTrue(zip(samples, samples.dropFirst()).allSatisfy { abs($0 - $1) < 0.05 })
+
+        let simultaneous = (0..<16).map {
+            SessionGeometricGlyphResolver.spec(for: "session-\($0)").runningOpacity(at: start)
+        }
+        XCTAssertTrue(simultaneous.contains { abs($0 - samples[0]) > 0.15 })
+    }
+
     func testGeometricGlyphVisualStatePrioritizesSidebarKindAndSessionStatus() {
         let activeSession = makeSession(id: "s-run", projectID: "p-1", status: "running", runtimeProvider: "codex")
         let failedSession = makeSession(id: "s-fail", projectID: "p-1", status: "failed", runtimeProvider: "agy")

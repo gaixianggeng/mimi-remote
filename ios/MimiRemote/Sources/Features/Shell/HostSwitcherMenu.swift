@@ -146,17 +146,20 @@ struct HostSwitcherMenu: View {
     }
 }
 
-/// 两个入口共享切换、取消与失败恢复，紧凑模式保留「我的」原生轻点行为。
+/// 侧栏、底部「我的」长按菜单和弹窗快捷按钮共用同一条切换、取消和失败恢复路径。
 struct HostSwitchMenuModifier: ViewModifier {
     enum Placement {
         case sidebar
         case compactDock
+        case compactSheet
     }
 
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var hostStatusStore: HostStatusStore
     @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var switchFailure: HostSwitchFailure?
 
     let placement: Placement
@@ -186,14 +189,20 @@ struct HostSwitchMenuModifier: ViewModifier {
         // 原生菜单不等待网络；沿用已有的按需探测和缓存，轻点「我的」不触发探测。
         switch placement {
         case .sidebar:
-            Menu {
-                menuItems
-            } label: {
-                content
+            hostMenu(content)
+        case .compactSheet:
+            CompactHostSwitchControl(
+                model: appStore.connectionProfileSettingsModel,
+                switchingID: sessionStore.connectionSwitchTargetProfileID,
+                switchToProfile: switchToProfile,
+                cancel: sessionStore.cancelConnectionSwitch
+            ) {
+                hostMenu(content)
+                    .menuOrder(.fixed)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.deviceCard.switchMenu")
             }
-            .simultaneousGesture(TapGesture().onEnded {
-                hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
-            })
         case .compactDock:
             content
                 .contentShape(.contextMenuPreview, Circle())
@@ -205,8 +214,26 @@ struct HostSwitchMenuModifier: ViewModifier {
         }
     }
 
+    private func hostMenu(_ content: Content) -> some View {
+        Menu {
+            menuItems
+        } label: {
+            content
+        }
+        .simultaneousGesture(TapGesture().onEnded {
+            hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
+        })
+    }
+
+    // 辅助功能字号下系统菜单会隐藏图标，保留完整的「当前」文字和线路供阅读、朗读。
+    private var usesCompactMenu: Bool {
+        placement == .compactSheet && !dynamicTypeSize.isAccessibilitySize && !voiceOverEnabled
+    }
+
     @ViewBuilder
     private var menuItems: some View {
+        let compact = usesCompactMenu
+        let showsMethod = !compact || HostSwitchMenuOption.hasDifferentMethods(appStore.connectionProfiles)
         ForEach(appStore.connectionProfiles) { profile in
             let option = HostSwitchMenuOption(
                 isCurrent: profile.id == appStore.activeConnectionProfileID,
@@ -214,15 +241,23 @@ struct HostSwitchMenuModifier: ViewModifier {
                 networkUnavailable: sessionStore.isNetworkUnavailable,
                 probe: hostStatusStore.status(for: profile).state
             )
+            let method = showsMethod ? HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle : nil
+            let detail = option.menuDetail(compact: compact, method: method)
             Button {
                 switchToProfile(profile.id)
             } label: {
                 Text(profile.displayName)
-                Text(option.subtitle(method: HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle))
-                Image(systemName: option.systemImage)
+                if let subtitle = detail.subtitle {
+                    Text(subtitle)
+                }
+                if let symbol = detail.symbol {
+                    Image(systemName: symbol)
+                }
             }
             // 一台电脑握手慢时仍可改选其他电脑（#801）；只禁用当前电脑和正在切过去的那台。
             .disabled(option.isDisabled)
+            .accessibilityAddTraits(option.isCurrent ? .isSelected : [])
+            .accessibilityIdentifier("hostSwitcher.profile.\(profile.id)")
         }
 
         if !appStore.connectionProfiles.isEmpty {
@@ -237,15 +272,33 @@ struct HostSwitchMenuModifier: ViewModifier {
             }
         }
 
+        if compact {
+            ControlGroup {
+                connectionActions
+            }
+            .controlGroupStyle(.menu)
+        } else {
+            connectionActions
+        }
+    }
+
+    @ViewBuilder
+    private var connectionActions: some View {
         Button {
             hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
         } label: {
-            Label(L10n.text("ui.check_host_status"), systemImage: "arrow.clockwise")
+            Label(
+                usesCompactMenu ? L10n.text("ui.refresh_status") : L10n.text("ui.check_host_status"),
+                systemImage: "arrow.clockwise"
+            )
         }
         .disabled(sessionStore.isConnectionSwitchInProgress || sessionStore.isNetworkUnavailable)
 
         Button(action: manageConnections) {
-            Label(L10n.text("ui.manage_connections"), systemImage: "gearshape")
+            Label(
+                usesCompactMenu ? L10n.text("ui.host_switch_manage") : L10n.text("ui.manage_connections"),
+                systemImage: "gearshape"
+            )
         }
     }
 
@@ -325,6 +378,18 @@ struct HostSwitchMenuOption {
     }
 
     var systemImage: String { display.icon }
+
+    static func hasDifferentMethods(_ profiles: [ConnectionProfile]) -> Bool {
+        guard let first = profiles.first else { return false }
+        let method = HostSwitchConnectionMethod.forHostSwitch(profile: first)
+        return profiles.dropFirst().contains { HostSwitchConnectionMethod.forHostSwitch(profile: $0) != method }
+    }
+
+    func menuDetail(compact: Bool, method: String?) -> (symbol: String?, subtitle: String?) {
+        if compact && isCurrent { return ("checkmark", method) }
+        if compact && !networkUnavailable && !isSwitching && probe == .unknown { return (nil, method) }
+        return (systemImage, method.map(subtitle) ?? display.status)
+    }
 
     func subtitle(method: String) -> String {
         [display.status, method].compactMap { $0 }.joined(separator: " · ")
