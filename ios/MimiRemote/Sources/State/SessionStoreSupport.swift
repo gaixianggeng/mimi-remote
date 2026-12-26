@@ -137,6 +137,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
 
 struct SessionListFirstPageResult {
     var isStale = false
+    var isFromCache = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?

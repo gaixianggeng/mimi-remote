@@ -439,6 +439,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/HostSwitchSlowHandshakeTests \
   -only-testing:MimiRemoteTests/TailcatExperimentRoutingTests \
   -only-testing:MimiRemoteTests/TailcatLocalEndpointProbeTests \
+  -only-testing:MimiRemoteTests/TransportStabilityRecoveryTests \
   -only-testing:MimiRemoteTests/DoctorDiagnosticsTests \
   -only-testing:MimiRemoteTests/ProtocolContractTests \
   -only-testing:MimiRemoteTests/ManagedNodeOwnershipTests \

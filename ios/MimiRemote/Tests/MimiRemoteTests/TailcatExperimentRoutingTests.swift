@@ -2451,7 +2451,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
     }
 
-    /// 前台探活使用较短超时，避免久置后台后死等 10 秒才重建隧道（#1687）。
+    /// 前台探活使用较短超时，后续诊断仍允许引擎原地恢复（#1687、#1691）。
     func testForegroundRecoveryUsesShortDiscoPingTimeout() async throws {
         let fixture = try makeControllerFixture(startResults: [.success("http://127.0.0.1:49152")])
         defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
@@ -2464,9 +2464,10 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             refreshPathDiagnosticAfterPreparation: false
         )
         XCTAssertTrue(recovered)
+        let diagnostic = await fixture.controller.refreshPathDiagnostic()
+        XCTAssertNotNil(diagnostic)
         let timeouts = await fixture.runtime.recordedDiscoPingTimeouts()
-        XCTAssertEqual(timeouts.last, TailcatExperimentController.foregroundDiscoPingTimeoutSeconds)
-        XCTAssertLessThan(TailcatExperimentController.foregroundDiscoPingTimeoutSeconds, 10)
+        XCTAssertEqual(Array(timeouts.suffix(2)), [3, 18])
     }
 
 }

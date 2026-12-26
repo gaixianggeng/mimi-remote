@@ -95,6 +95,9 @@ extension SessionStore {
             // refreshSessions 是可见页面的周期 Host API；成功即续期在线证据，
             // 即使会话 payload 未变化，也允许 Widget 在 TTL 中点做有界 heartbeat。
             recordCarStatusHostObservation(at: sessionListNow())
+            if !result.isFromCache && !result.isStale {
+                reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
+            }
             // 仅定时轮询可缓交。不要持有加载状态等手势结束，也不能让它覆盖后来的刷新或翻页。
             if isBackgroundPoll, consistency == .fastIndexed, !scrollingSessionListOwners.isEmpty,
                errorMessageOrigin != .connectionProbe, sessionListRecovery?.projectID != projectID, let requestToken,
@@ -170,6 +173,7 @@ extension SessionStore {
         requestLineage: UUID?
     ) {
         let hostRequestStartedAt = sessionListNow()
+        let effectiveHostScope = hostScope ?? appStore.activeHostScope
         do {
             let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
             let result: SessionListFirstPageResult
@@ -182,7 +186,7 @@ extension SessionStore {
                     source: .libraryIndex,
                     restartFromFirst: restartFromFirst,
                     client: client,
-                    hostScope: hostScope,
+                    hostScope: effectiveHostScope,
                     runtimeProvider: normalizedRuntime
                 )
             } else {
@@ -200,7 +204,7 @@ extension SessionStore {
                     limit: Self.initialSessionPageLimit,
                     consistency: consistency,
                     source: .libraryIndex,
-                    expectedHostScope: hostScope ?? appStore.activeHostScope
+                    expectedHostScope: effectiveHostScope
                 )
                 result = SessionListFirstPageResult(
                     page: page,
@@ -210,6 +214,9 @@ extension SessionStore {
                 )
             }
             recordCarStatusHostObservation(at: sessionListNow())
+            if !result.isFromCache && !result.isStale {
+                reconcileConnectionStatusAfterBusinessSuccess(hostScope: effectiveHostScope)
+            }
             return (workspace, result.page, result.requestedCursor, result.requestLineage)
         } catch {
             if !isCancellationError(error) {
@@ -943,6 +950,7 @@ extension SessionStore {
                     delivery: .cache
                 )
                 return SessionListFirstPageResult(
+                    isFromCache: true,
                     page: cached.page,
                     runtimeProvider: key.runtimeProvider,
                     requestedCursor: key.cursor,
@@ -973,6 +981,7 @@ extension SessionStore {
                     )
                     return SessionListFirstPageResult(
                         isStale: true,
+                        isFromCache: true,
                         page: stale,
                         runtimeProvider: key.runtimeProvider,
                         requestedCursor: key.cursor,

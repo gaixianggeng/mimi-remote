@@ -251,8 +251,12 @@ actor TailcatExperimentRuntime: TailcatExperimentRuntimeProtocol {
         proxy?.localEndpoint
     }
 
+    /// 覆盖 Go forwarder 3s 对冲探测 + 最长 15s 原地 `recoverClient` 握手预算，
+    /// 避免在 10s 处提前截断并触发整条本地代理重建。
+    static let defaultDiscoPingTimeoutSeconds = 18
+
     func discoPing() throws -> TailcatDiscoPingPayload {
-        try discoPing(timeoutSeconds: 10)
+        try discoPing(timeoutSeconds: Self.defaultDiscoPingTimeoutSeconds)
     }
 
     func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
@@ -717,11 +721,10 @@ final class TailcatExperimentController: ObservableObject {
         return true
     }
 
-    /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
-    /// 前台恢复探活超时：健康隧道通常数百毫秒内响应；久置后台后 NAT/DERP 映射失效时
-    /// 无需死等 10 秒，快速判定失败并触发隧道重建，减少黑箱等待（#1687）。
+    /// 前台恢复只等一轮对冲探测。探测失败时由控制器重建线路，常规诊断仍可等待引擎原地恢复。
     static let foregroundDiscoPingTimeoutSeconds = 3
 
+    /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
     /// DiscoPing 不经过 loopback 监听，不能单独证明 App 仍能连接本地代理。
     @discardableResult
     func recoverRouteFromForeground(

@@ -42,22 +42,23 @@ final class AppStore: ObservableObject {
     private let defaults: UserDefaults
     private let tokenStore: TokenStore
     let credentialVault: HostCredentialVault
-    private let routeProbeTimeout: TimeInterval
+    let routeProbeTimeout: TimeInterval
     private let prefersLocalConnection: Bool
     private let allowsEphemeralLocalCredentialFallback: Bool
     private let localAgentProbe: LocalAgentProbe
     private let localAgentPairingClaim: LocalAgentPairingClaim
-    private let routeProbe: ConnectionRouteProbe
+    let routeProbe: ConnectionRouteProbe
     private let routeVersionProbe: ConnectionRouteVersionProbe?
     private let agentAPISession: URLSession
     private let gatewayProbeTransportFactory: () -> CodexAppServerTransport
     /// 切换预热的候选 Bundle 使用的网关传输；nil 时走 Runtime 默认的 URLSession 传输。
     private let gatewayTransportFactory: (() -> CodexAppServerTransport)?
     private let hostSwitchPreparationTimeout: TimeInterval
-    private let usesDefaultRouteProbe: Bool
+    let usesDefaultRouteProbe: Bool
     let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
     private var runningPreflight: ConnectionProbeScope?
+    var nonCalibratablePreflightFailureScope: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
     var onTailcatPreflightFailure: ((Error) -> Void)?
     private var automaticSettingsConnectionTestState: AutomaticSettingsConnectionTestState = .pending
@@ -84,7 +85,7 @@ final class AppStore: ObservableObject {
             }
         }
     }
-    private var activeRuntimeIdentity: String?
+    var activeRuntimeIdentity: String?
     let nativeHarnessFactory: HarnessSessionClientFactory
     /// 会话 → Runtime 路由按连接档案（Profile + Mac 安装身份）保留，同一档案的 bundle 重建沿用：
     /// 回后台清凭据也会丢弃 bundle，表若随之清空，回前台后 Claude 会话的请求会默认落到 Codex（#784）。
@@ -1370,21 +1371,23 @@ final class AppStore: ObservableObject {
         } else {
             configuredEndpoints = preferredProfileRoute == nil ? [normalizedEndpoint] : []
         }
+        let effectiveProbeTimeout = preflightProbeTimeout(usesTailcatExperiment: usesTailcatExperiment)
         for configuredEndpoint in configuredEndpoints {
             let route: ActiveConnectionRoute = usesTailcatExperiment
                 ? .tailcat
                 : (HostConnectionEndpointPolicy.isLoopbackEndpoint(configuredEndpoint) ? .local : .configured)
-            candidates.append((endpoint: configuredEndpoint, route: route, timeout: routeProbeTimeout))
+            candidates.append((endpoint: configuredEndpoint, route: route, timeout: effectiveProbeTimeout))
         }
 
+        let effectiveRouteProbe = preflightRouteProbe(force: force)
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
                 let negotiation = try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
-                    timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
+                    timeout: candidate.timeout, identityTimeout: effectiveProbeTimeout,
                     retryTransient: usesTailcatExperiment && !force,
-                    scope: scope, snapshot: probeSnapshot, probe: routeProbe, versionProbe: routeVersionProbe
+                    scope: scope, snapshot: probeSnapshot, probe: effectiveRouteProbe, versionProbe: routeVersionProbe
                 )
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
@@ -1394,6 +1397,7 @@ final class AppStore: ObservableObject {
                     needsCapabilityRefreshAfterDisconnect = false
                 }
                 rememberVerifiedTailcatRoute()
+                nonCalibratablePreflightFailureScope = nil
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
                 lastError = nil

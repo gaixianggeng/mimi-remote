@@ -424,6 +424,8 @@ final class SessionStore: ObservableObject {
     let webSocketReconnectDelayNanoseconds: (Int) -> UInt64
     let webSocketReconnectSleep: (UInt64) async throws -> Void
     let networkPathStatusSource: any NetworkPathStatusSource
+    let networkPathChangeDebounceNanoseconds: UInt64
+    let networkPathChangeSleep: (UInt64) async throws -> Void
     let sessionListNow: () -> Date
     let sessionListSleep: (UInt64) async -> Void
     let sessionSearchDebounceNanoseconds: UInt64
@@ -472,6 +474,7 @@ final class SessionStore: ObservableObject {
     var webSocketReconnectTask: Task<Void, Never>?
     var webSocketReconnectAttemptBySessionID: [SessionID: Int] = [:]
     var lastAppliedNetworkPathSequence: UInt64 = 0
+    var lastNetworkPathSignature: NetworkPathSignature?
     var networkPathGeneration = 0
     /// 前台/网络恢复各自推进一次代次；同一代次对当前会话只做一次强制历史对账。
     var recoveryHistoryGeneration: UInt64 = 0 {
@@ -785,6 +788,10 @@ final class SessionStore: ObservableObject {
             try await Task.sleep(nanoseconds: nanoseconds)
         },
         networkPathStatusSource: (any NetworkPathStatusSource)? = nil,
+        networkPathChangeDebounceNanoseconds: UInt64 = 400_000_000,
+        networkPathChangeSleep: @escaping (UInt64) async throws -> Void = { nanoseconds in
+            try await Task.sleep(nanoseconds: nanoseconds)
+        },
         sessionListNow: @escaping () -> Date = Date.init,
         sessionListSleep: @escaping (UInt64) async -> Void = { nanoseconds in
             try? await Task.sleep(nanoseconds: nanoseconds)
@@ -943,6 +950,8 @@ final class SessionStore: ObservableObject {
         } else {
             self.networkPathStatusSource = StaticNetworkPathStatusSource(.satisfied)
         }
+        self.networkPathChangeDebounceNanoseconds = networkPathChangeDebounceNanoseconds
+        self.networkPathChangeSleep = networkPathChangeSleep
         self.sessionListNow = sessionListNow
         self.sessionListSleep = sessionListSleep
         self.sessionSearchDebounceNanoseconds = sessionSearchDebounceNanoseconds
@@ -955,6 +964,7 @@ final class SessionStore: ObservableObject {
         reloadQueuedTurns()
         installSessionIndexObserver()
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
+        self.lastNetworkPathSignature = self.networkPathStatusSource.currentPathSignature
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in
                 self?.applyNetworkReachabilityStatus(update)

@@ -632,4 +632,27 @@ final class AppServerRuntimeBundle {
         }
         await harness?.shutdownForHostSwitch()
     }
+
+    func hasVerifiedLiveConnection(freshWindow: TimeInterval = 5, pingTimeout: TimeInterval = 3) async -> Bool {
+        guard configLock.withLock({ !isRetired }) else { return false }
+        for provider in appServerRuntimeOrder {
+            if let runtime = appServerRuntimes[provider],
+               await runtime.hasVerifiedLiveConnection(freshWindow: freshWindow, pingTimeout: pingTimeout) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func probeActiveConnections(timeout: TimeInterval = 3) async {
+        guard configLock.withLock({ !isRetired }) else { return }
+        let runtimes = appServerRuntimeOrder.compactMap { appServerRuntimes[$0] }
+        await withTaskGroup(of: Void.self) { group in
+            for runtime in runtimes {
+                group.addTask {
+                    await runtime.probeLiveConnectionIfReady(timeout: timeout)
+                }
+            }
+        }
+    }
 }

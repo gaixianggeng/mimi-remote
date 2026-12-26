@@ -121,7 +121,7 @@ func (f *Forwarder) DiscoPing(ctx context.Context) (PathDiagnostic, error) {
 	if err != nil {
 		return PathDiagnostic{}, err
 	}
-	result, err := probeClientWithRetry(ctx, client, forwarderAttemptTimeout)
+	result, err := hedgedDiscoPing(ctx, client, forwarderAttemptTimeout)
 	if err != nil && ctx.Err() == nil {
 		client, err = f.recoverClient(ctx, client)
 		if err == nil {

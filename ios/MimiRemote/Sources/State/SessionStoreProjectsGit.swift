@@ -1358,6 +1358,7 @@ extension SessionStore {
                               !Task.isCancelled else { return }
                         reconcileArchivedSessions(page.sessions, snapshot: archiveSnapshot)
                         recordCarStatusHostObservation(at: sessionListNow())
+                        reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
                         let pageSessionIDs = Set(page.sessions.map(\.id))
                         discoveredSessionIDs.formUnion(pageSessionIDs)
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
@@ -1491,10 +1492,34 @@ extension SessionStore {
         }
         lastAppliedNetworkPathSequence = update.sequence
         let status = update.status
-        guard status != networkReachabilityStatus else {
+        let previousStatus = networkReachabilityStatus
+        let previousSignature = lastNetworkPathSignature
+        if let signature = update.pathSignature {
+            lastNetworkPathSignature = signature
+        } else if status == .unsatisfied {
+            lastNetworkPathSignature = nil
+        }
+
+        if status == previousStatus {
+            guard status == .satisfied,
+                  let previousSignature,
+                  let nextSignature = update.pathSignature,
+                  previousSignature.hasMeaningfulRouteChange(to: nextSignature) else {
+                return
+            }
+            networkPathGeneration += 1
+            networkRecoveryTask?.cancel()
+            networkRecoveryTask = nil
+            guard !isAppInBackground,
+                  connectionTermination == nil,
+                  !appStore.requiresRePairing,
+                  appStore.isConfigured else {
+                return
+            }
+            scheduleNetworkPathChangeRecovery()
             return
         }
-        let previousStatus = networkReachabilityStatus
+
         networkReachabilityStatus = status
         networkPathGeneration += 1
         networkRecoveryTask?.cancel()
@@ -1545,6 +1570,108 @@ extension SessionStore {
                 pathGeneration: generation,
                 hostScope: hostScope
             )
+        }
+    }
+
+    func scheduleNetworkPathChangeRecovery() {
+        networkRecoveryTask?.cancel()
+        let generation = networkPathGeneration
+        let hostScope = appStore.activeHostScope
+        networkRecoveryTask = Task { [weak self] in
+            await self?.recoverAfterNetworkPathChange(
+                pathGeneration: generation,
+                hostScope: hostScope
+            )
+        }
+    }
+
+    /// 在 `status` 持续 `.satisfied` 但发生网卡/VPN/网关切换时执行防抖轻恢复：
+    /// 验证或重建 Tailcat 隧道、主动探活淘汰半开 WebSocket，并补刷当前工作区会话列表。
+    func recoverAfterNetworkPathChange(
+        pathGeneration: Int,
+        hostScope: HostScope
+    ) async {
+        if networkPathChangeDebounceNanoseconds > 0 {
+            do {
+                try await networkPathChangeSleep(networkPathChangeDebounceNanoseconds)
+            } catch {
+                return
+            }
+        }
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pathGeneration == networkPathGeneration
+                && hostScope == appStore.activeHostScope && networkReachabilityStatus == .satisfied
+                && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
+                && appStore.isConfigured
+        }
+        guard isCurrent() else { return }
+
+        var rebuiltTailcatRoute = false
+        if appStore.isTailcatExperimentModeEnabled,
+           inFlightConnectionChangeGeneration == nil,
+           let controller = tailcatExperimentController {
+            let previousEndpoint = appStore.tailcatExperimentEndpoint
+            let ready: Bool
+            if previousEndpoint == nil {
+                ready = await controller.recoverMissingRouteAfterNetworkChange(appStore: appStore)
+            } else {
+                ready = await controller.recoverRouteFromForeground(
+                    appStore: appStore,
+                    refreshPathDiagnosticAfterPreparation: false
+                )
+            }
+            guard ready, isCurrent() else { return }
+            rebuiltTailcatRoute = previousEndpoint == nil || appStore.tailcatExperimentEndpoint != previousEndpoint
+        }
+
+        await appStore.probeActiveRuntimeConnections(timeout: 3)
+        guard isCurrent() else { return }
+
+        resumeNativeHarnessHostEvents()
+        let isConnectionFailed: Bool
+        if case .failed = appStore.connectionStatus {
+            isConnectionFailed = true
+        } else {
+            isConnectionFailed = false
+        }
+        let shouldVerifyTailcatRoute = rebuiltTailcatRoute
+        let shouldVerifyRoute = rebuiltTailcatRoute || isConnectionFailed
+        async let verified: Void = verifyRecoveredTailcatRoute(ifNeeded: shouldVerifyRoute)
+        if networkSuspendedSessionID != nil || appLifecycleSuspendedSessionID != nil {
+            await resumeNetworkTraffic(reloadWorkspaceCatalog: shouldVerifyTailcatRoute) { isCurrent() }
+        } else {
+            if let session = selectedSession,
+               !session.isLocalDraft,
+               canControlSession(session),
+               session.isRunning,
+               webSocketStatus != .connected || webSocketReconnectTask != nil {
+                cancelWebSocketReconnect(resetAttempts: false)
+                connectWebSocket(
+                    session,
+                    isReconnectAttempt: true,
+                    replayBufferedEvents: true,
+                    allowNonRunning: false
+                )
+            }
+            await reconcilePersistedQueuedTurns()
+            guard isCurrent() else { return }
+            ensureAllQueuedSessionMonitoring()
+            if loadedWorkspaceCatalogScope != appStore.activeHostScope {
+                await refreshUntilLoaded(maxWait: 10, autoAttach: true)
+            } else if let selectedProjectID {
+                await refreshSessions(
+                    forProjectID: selectedProjectID,
+                    showLoading: false,
+                    reuseRecent: false,
+                    consistency: .fastIndexed
+                )
+            } else {
+                await refreshSessionLibraryIndex()
+            }
+        }
+        await verified
+        if isCurrent() {
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
     }
 

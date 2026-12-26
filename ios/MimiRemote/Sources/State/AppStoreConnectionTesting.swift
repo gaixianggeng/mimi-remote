@@ -13,6 +13,60 @@ enum ConnectionTestStatusPolicy {
 }
 
 extension AppStore {
+    static let defaultRouteProbeTimeout: TimeInterval = 5
+    static let tailcatDefaultRouteProbeTimeout: TimeInterval = 12
+
+    /// Tailcat 模式下扩展默认探测预算，覆盖隧道内部 3s 对冲探测与原地恢复窗口；
+    /// 同时完整保留单元测试注入的更小自定义超时。
+    func preflightProbeTimeout(usesTailcatExperiment: Bool) -> TimeInterval {
+        guard usesTailcatExperiment else { return routeProbeTimeout }
+        guard routeProbeTimeout >= Self.defaultRouteProbeTimeout else {
+            return routeProbeTimeout
+        }
+        return max(routeProbeTimeout, Self.tailcatDefaultRouteProbeTimeout)
+    }
+
+    /// 非强制预检在当前 `activeRuntimeBundle` 已经持有匹配端点与凭据的健康长连接时，
+    /// 直接复用既有连接（必要时仅发轻量 Ping）而不额外创建一次性探测 WebSocket；
+    /// `versionProbe` 身份核验与能力协商仍由 `verifyPreflightCandidate` 原样执行。
+    func preflightRouteProbe(force: Bool) -> ConnectionRouteProbe {
+        guard !force, usesDefaultRouteProbe else {
+            return routeProbe
+        }
+        return { [weak self] probeEndpoint, probeToken, probeTimeout in
+            guard let self else { throw CancellationError() }
+            if await self.canReuseLiveRuntimeConnectionForPreflight(
+                endpoint: probeEndpoint,
+                token: probeToken,
+                timeout: probeTimeout
+            ) {
+                return
+            }
+            try await self.routeProbe(probeEndpoint, probeToken, probeTimeout)
+        }
+    }
+
+    func canReuseLiveRuntimeConnectionForPreflight(
+        endpoint: String,
+        token: String,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let normalized = AgentAPIClient.normalizedEndpoint(endpoint)
+        guard activeRuntimeIdentity == runtimeIdentity(endpoint: normalized, token: token),
+              let bundle = activeRuntimeBundle else {
+            return false
+        }
+        return await bundle.hasVerifiedLiveConnection(
+            freshWindow: 5,
+            pingTimeout: min(max(timeout, 0.2), 3)
+        )
+    }
+
+    func probeActiveRuntimeConnections(timeout: TimeInterval = 3) async {
+        guard let bundle = activeRuntimeBundle else { return }
+        await bundle.probeActiveConnections(timeout: timeout)
+    }
+
     var hasVerifiedActiveTailcatRoute: Bool {
         guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
               let endpoint = tailcatExperimentEndpoint, activeRouteEndpoint == endpoint,
@@ -132,12 +186,43 @@ extension AppStore {
             markCredentialsInvalid()
             return false
         }
+        preserveDefinitiveProbeFailure(error)
         if usesTailcatExperiment {
             onTailcatPreflightFailure?(error)
         }
         connectionStatus = .failed(error.localizedDescription)
         lastError = error.localizedDescription
         return false
+    }
+
+    /// 轻量预检和设置页测速都可能先于在途列表返回。只有当前凭据的明确拒绝、
+    /// 安装身份或协议错误才禁止用列表成功校正，普通业务 403 和暂时不可达仍可恢复。
+    private func preserveDefinitiveProbeFailure(_ error: Error) {
+        if acceptsCredentialInvalidation(error) || Self.blocksBusinessSuccessConnectionCalibration(error) {
+            nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
+        }
+    }
+
+    static func blocksBusinessSuccessConnectionCalibration(_ error: Error) -> Bool {
+        if isInstallationIdentityError(error) || error is ProtocolCompatibilityError {
+            return true
+        }
+        if case AgentAPIError.server(let status, _) = error, status == 426 {
+            return true
+        }
+        if case CodexAppServerConnectionError.transport(let underlying) = error {
+            return blocksBusinessSuccessConnectionCalibration(underlying)
+        }
+        return false
+    }
+
+    static func isInstallationIdentityError(_ error: Error) -> Bool {
+        switch error as? ConnectionProfileError {
+        case .installationIdentityRequired?, .installationIdentityMismatch?:
+            return true
+        default:
+            return false
+        }
     }
 
     static func isTransientGatewayProbeFailure(_ error: Error) -> Bool {
@@ -226,6 +311,7 @@ extension AppStore {
             let confirmedRejection = statusPolicy == .automatic
                 && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
             if ownsTestingStatus || confirmedRejection {
+                preserveDefinitiveProbeFailure(error)
                 connectionStatus = .failed(error.localizedDescription)
                 lastError = error.localizedDescription
             }
@@ -241,6 +327,27 @@ extension AppStore {
         if case .connected = connectionStatus { return }
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
+    }
+
+    /// 真实鉴权业务请求（如工作区与会话列表）已从当前主机成功返回时，校正残留的 `.failed`
+    /// 状态，避免侧栏在数据已实时可用时仍停留红点「连接失败」。
+    /// 凭据失效、安装身份校验拒绝、后台凭据挂起、缺失 Tailcat 端点或正在主动探测时绝不改写。
+    func reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: HostScope) {
+        guard activeHostScope == expectedHostScope,
+              connectionTermination == nil,
+              !requiresRePairing,
+              !isCredentialMemorySuspended,
+              authenticatedCredentialFingerprint != nil,
+              nonCalibratablePreflightFailureScope != ConnectionProbeScope(self) else {
+            return
+        }
+        if isTailcatExperimentModeEnabled, tailcatExperimentEndpoint == nil {
+            return
+        }
+        guard case .failed = connectionStatus else {
+            return
+        }
+        markLiveConnectionEstablished()
     }
 
     /// 进入探测态前记住原状态。探测被取消只说明这次没做完，不是「未连接」的结论；

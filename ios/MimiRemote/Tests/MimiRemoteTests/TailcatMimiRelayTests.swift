@@ -716,6 +716,8 @@ extension TailcatExperimentRoutingTests {
         XCTAssertTrue(recovered)
         let starts = await fixture.runtime.startCallCount()
         XCTAssertEqual(starts, 1, "隧道健康时不打断连接")
+        let timeouts = await fixture.runtime.recordedDiscoPingTimeouts()
+        XCTAssertEqual(timeouts.last, 3, "临时线路回前台也只等一轮探测")
         XCTAssertEqual(fixture.store.connectionEndpoint, "http://127.0.0.1:49152")
     }
 
