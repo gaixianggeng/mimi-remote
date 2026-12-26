@@ -101,7 +101,8 @@ struct UnifiedWorkbenchShell: View {
                     : makeLayout(committed)
             } ?? proposedLayout
 
-            Group {
+            // 分开推断展示层与生命周期修饰器，避免 Xcode 26 在整条链上类型检查超时。
+            let presentedWorkbench = Group {
                 // 三种布局各自擦除类型，见 WorkbenchShellErasedLayouts.swift（#865）。
                 if layout.usesCompactNavigation {
                     compactLayoutBox(
@@ -157,7 +158,8 @@ struct UnifiedWorkbenchShell: View {
                 )
                 .environmentObject(themeStore)
             }
-            .onAppear {
+
+            presentedWorkbench.onAppear {
                 lastCompactNavigation = layout.usesCompactNavigation
                 restoreFloatingSidebarVisibilityIfNeeded()
                 synchronizeNavigation(for: layout, restoresCompactTab: true)
