@@ -1373,6 +1373,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     named: String? = nil,
     checking regions: [CGRect] = [],
     warmUpRenderer: Bool = false,
+    waitForStableGlass: Bool = false,
     file: StaticString = #filePath,
     testName: String = #function,
     line: UInt = #line
@@ -1431,7 +1432,21 @@ func assertStabilizedConversationSnapshot<Content: View>(
         }
     }
     if warmUpRenderer { _ = drawSnapshot() }
-    let image = drawSnapshot()
+    var image = drawSnapshot()
+    if waitForStableGlass {
+        // 窄屏托盘布局完成后，系统玻璃的阴影仍会变化。跨过合成周期比较原始像素，
+        // 不能用连续两次同步绘制判断稳定，也不能拿基线挑选通过的帧。
+        while true {
+            try await Task.sleep(for: .milliseconds(300))
+            let previous = try XCTUnwrap(image.cgImage?.dataProvider?.data, file: file, line: line)
+            image = drawSnapshot()
+            let current = try XCTUnwrap(image.cgImage?.dataProvider?.data, file: file, line: line)
+            if CFEqual(previous, current) { break }
+            guard ContinuousClock.now < deadline else {
+                return XCTFail("托盘材质未稳定", file: file, line: line)
+            }
+        }
+    }
     assertSnapshot(
         of: image,
         as: .image(precision: precision).checkingRegions(regions),

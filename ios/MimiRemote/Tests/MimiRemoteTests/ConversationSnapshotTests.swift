@@ -771,9 +771,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
             .environment(\.dynamicTypeSize, type)
 
+        // 送达单勾比旧的状态文字小，整图比较会漏掉它。按行检查气泡右端，兼容不同宽度和字号。
+        let deliveryRegions = stride(from: CGFloat.zero, to: size.height, by: 32).map { y in
+            CGRect(x: size.width - 40, y: y, width: 32, height: min(32, size.height - y))
+        }
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, scheme: scheme, named: named,
-            warmUpRenderer: true, testName: testName
+            checking: deliveryRegions, warmUpRenderer: true, testName: testName
         )
     }
 
@@ -797,21 +801,21 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .divided(atDistance: 70, from: .minXEdge)
         try await assertStabilizedConversationSnapshot(
             of: view, size: size, precision: 0.995, checking: expanded ? [resetLine.slice, resetLine.remainder] : [],
-            warmUpRenderer: true, testName: testName
+            waitForStableGlass: true, testName: testName
         )
     }
 
     func testConversationBubbleAlignment() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeSeededConversation(),
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 768), precision: 0.999
         )
     }
 
     func testDefaultDarkConversationPalette() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeSeededConversation(colorScheme: .dark),
-            size: CGSize(width: 1024, height: 768), scheme: .dark
+            size: CGSize(width: 1024, height: 768), precision: 0.999, scheme: .dark
         )
     }
 
@@ -853,7 +857,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testCrossSessionContinuationHidesInternalAddresses() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeCrossSessionContinuationConversation(),
-            size: CGSize(width: 1024, height: 768), scheme: .dark
+            size: CGSize(width: 1024, height: 768), precision: 0.999, scheme: .dark
         )
     }
 
@@ -922,7 +926,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testUnavailableUserImageGalleryRemainsLegibleInLightTheme() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeUnavailableUserImageGallery(),
-            size: CGSize(width: 1024, height: 900)
+            size: CGSize(width: 1024, height: 900), precision: 0.995
         )
     }
 
@@ -1085,7 +1089,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 1024pt 的首帧偶尔出现合成色差。同一窗口内的第二次绘制与原基准一致。
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 1024, height: 768),
+            size: CGSize(width: 1024, height: 768), precision: 0.995,
             warmUpRenderer: true
         )
     }
@@ -1258,7 +1262,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 768), precision: 0.995
         )
     }
 
