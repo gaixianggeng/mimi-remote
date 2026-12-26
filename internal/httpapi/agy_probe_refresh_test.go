@@ -774,3 +774,257 @@ while [ ! -f "` + releaseFile + `" ]; do /bin/sleep 0.02; done
 		})
 	}
 }
+
+func TestAgyRemoveCLIDuringVersionProbeDoesNotPolluteAuthCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+
+	if err := os.WriteFile(agyPath, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.14; else echo gemini-4-carbon; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+	t.Cleanup(router.Shutdown)
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected warm ready channel, got %+v", ch)
+	}
+
+	versionBlockedScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  : > "$0.started"
+  while [ ! -f "$0.release" ]; do /bin/sleep 0.01; done
+  echo 1.5.14
+else
+  echo gemini-4-carbon
+fi
+`
+	if err := os.WriteFile(agyPath, []byte(versionBlockedScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manualCh := make(chan agyAdapterProbe, 1)
+	go func() {
+		manualCh <- router.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+	}()
+	waitForCondition(t, "version probe start", 2*time.Second, func() bool {
+		_, err := os.Stat(agyPath + ".started")
+		return err == nil
+	})
+
+	// 在 --version 阻塞期间移走 CLI，普通配置请求立即失效为 agy_missing。
+	if err := os.Rename(agyPath, agyPath+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); ch.GatewayAvailable || ch.Bridge == nil || ch.Bridge.Status != "agy_missing" {
+		t.Fatalf("expected immediate agy_missing after removing CLI during --version, got %+v", ch)
+	}
+
+	if err := os.WriteFile(agyPath+".release", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manualProbe := <-manualCh
+	if manualProbe.Healthy || manualProbe.Status != "agy_missing" {
+		t.Fatalf("manual refresh after CLI removal during --version must stay agy_missing, got %+v", manualProbe)
+	}
+	router.agyMu.Lock()
+	auth := router.agyAuth
+	router.agyMu.Unlock()
+	if !auth.checkedAt.IsZero() {
+		t.Fatalf("removing CLI during --version must leave agyAuth.checkedAt empty, got %+v", auth)
+	}
+
+	// 恢复同一 CLI 后，首次配置请求必须重新鉴权并立即恢复 ready。
+	if err := os.Rename(agyPath+".gone", agyPath); err != nil {
+		t.Fatal(err)
+	}
+	restoredCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if !restoredCh.GatewayAvailable || restoredCh.Bridge == nil || restoredCh.Bridge.Status != "ready" {
+		t.Fatalf("restoring CLI after --version removal must recover ready on first config read, got %+v", restoredCh)
+	}
+}
+
+func TestAgyManualRefreshPreemptsSlowBackgroundProbeAndReportsSignOut(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	if err := os.WriteFile(agyPath, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.14; else echo gemini-4-carbon; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+	t.Cleanup(router.Shutdown)
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected warm ready channel, got %+v", ch)
+	}
+
+	// 首次（后台）models 探测挂起 15 秒；第二次（手动）models 探测在 150ms 后返回明确登出。
+	slowBgThenSignOut := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi
+if [ ! -f "$0.bg_started" ]; then
+  : > "$0.bg_started"
+  exec /bin/sleep 15
+fi
+: > "$0.manual_started"
+/bin/sleep 0.15
+echo "Please sign in to view available models" >&2
+exit 1
+`
+	if err := os.WriteFile(agyPath, []byte(slowBgThenSignOut), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected stale ready channel while starting background refresh, got %+v", ch)
+	}
+	waitForCondition(t, "slow background models probe start", 3*time.Second, func() bool {
+		_, err := os.Stat(agyPath + ".bg_started")
+		return err == nil
+	})
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	req := authedRequest(t, http.MethodGet, "/api/runtime/status?refresh=wait", nil)
+	req.RemoteAddr = "127.0.0.1:44123"
+	handler.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manual runtime status failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("manual refresh waited on slow background probe instead of preempting it: elapsed=%s", elapsed)
+	}
+	var resp runtimeStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode runtime status: %v", err)
+	}
+	var agyStatus *runtimeAccountStatus
+	for i := range resp.Runtimes {
+		if resp.Runtimes[i].ID == appServerRuntimeAgyID {
+			agyStatus = &resp.Runtimes[i]
+			break
+		}
+	}
+	if agyStatus == nil || agyStatus.State != runtimeStateSignedOut || agyStatus.Reason != "agy_signed_out" {
+		t.Fatalf("manual refresh must preempt background probe and report agy_signed_out, got %+v", agyStatus)
+	}
+	if _, err := os.Stat(agyPath + ".manual_started"); err != nil {
+		t.Fatalf("expected manual models probe to execute after preempting background probe: %v", err)
+	}
+	afterCh := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID)
+	if afterCh.GatewayAvailable || afterCh.Bridge == nil || afterCh.Bridge.Status != "agy_signed_out" {
+		t.Fatalf("subsequent config request must reflect agy_signed_out, got %+v", afterCh)
+	}
+}
+
+func TestAgyShutdownCancelsBackgroundProbeBeforeWaitingWorkers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapterPath := writeFakeAgyAdapterScript(t, dir)
+	agyPath := filepath.Join(dir, "agy")
+	if err := os.WriteFile(agyPath, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.14; else echo gemini-4-carbon; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	upstreamURL, _, _ := fakeAppServerUpstream(t, runtimeStatusCodexResponder(t))
+	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
+		cfg.Agy.Enabled = true
+		cfg.Agy.AdapterBin = adapterPath
+		cfg.Agy.Env = map[string]string{"PATH": dir, agybridge.AgyBinaryEnvKey: agyPath}
+	})
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected warm ready channel, got %+v", ch)
+	}
+
+	slowScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi
+: > "$0.bg_started"
+exec /bin/sleep 10
+`
+	if err := os.WriteFile(agyPath, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-agyAuthSignedInCacheTTL - time.Minute)
+	router.agyMu.Lock()
+	router.agyProbe.CheckedAt = staleAt
+	router.agyAuth.checkedAt = staleAt
+	router.agyMu.Unlock()
+
+	if ch := fetchAppServerConfigChannel(t, handler, appServerRuntimeAgyID); !ch.GatewayAvailable {
+		t.Fatalf("expected stale ready channel, got %+v", ch)
+	}
+	waitForCondition(t, "background probe start", 3*time.Second, func() bool {
+		_, err := os.Stat(agyPath + ".bg_started")
+		return err == nil
+	})
+
+	// 并发触发 pairing worker（它不会取消后台刷新，而是阻塞在 agyInspectMu 上）和 manual runtime worker，
+	// 验证 Shutdown 先取消后台刷新再等待 worker，不会阻塞等待 10 秒后台查询。
+	pairingDone := make(chan struct{})
+	go func() {
+		defer close(pairingDone)
+		_ = router.pairingStatus.Refresh(t.Context())
+	}()
+	manualDone := make(chan struct{})
+	go func() {
+		defer close(manualDone)
+		rec := httptest.NewRecorder()
+		req := authedRequest(t, http.MethodGet, "/api/runtime/status?refresh=wait", nil)
+		req.RemoteAddr = "127.0.0.1:44123"
+		handler.ServeHTTP(rec, req)
+	}()
+
+	// 等待至少一个 worker 占有 slot 后调用 Shutdown。
+	agyIndex := -1
+	for i, row := range router.runtimeStatusPlaceholder().Runtimes {
+		if row.ID == appServerRuntimeAgyID {
+			agyIndex = i
+			break
+		}
+	}
+	if agyIndex < 0 {
+		t.Fatal("missing agy row in runtimeStatusPlaceholder")
+	}
+	waitForCondition(t, "runtime agy worker active", 2*time.Second, func() bool {
+		slot := &router.runtimeWorkers.slots[agyIndex]
+		if !slot.TryLock() {
+			return true
+		}
+		slot.Unlock()
+		return false
+	})
+
+	start := time.Now()
+	router.Shutdown()
+	elapsed := time.Since(start)
+	<-manualDone
+	<-pairingDone
+	if elapsed > 2*time.Second {
+		t.Fatalf("Router.Shutdown blocked waiting for slow background agy probe: elapsed=%s", elapsed)
+	}
+}

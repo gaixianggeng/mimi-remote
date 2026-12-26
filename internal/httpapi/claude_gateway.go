@@ -216,7 +216,7 @@ func (r *Router) claudeBridgeProbe() appServerBridgeProbe {
 	return r.claudeProbe
 }
 
-func (r *Router) shutdownClaudeBridgeBackgroundRefresh() {
+func (r *Router) cancelClaudeBridgeBackgroundRefreshForShutdown() {
 	r.claudeMu.Lock()
 	r.claudeBgClosed = true
 	cancel := r.claudeBgCancel
@@ -224,6 +224,9 @@ func (r *Router) shutdownClaudeBridgeBackgroundRefresh() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (r *Router) waitClaudeBridgeBackgroundRefresh() {
 	r.claudeBgWG.Wait()
 }
 

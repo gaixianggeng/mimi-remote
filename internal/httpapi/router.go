@@ -165,10 +165,12 @@ type Router struct {
 	agyProbe            agyAdapterProbe
 	agyAuth             agyAuthProbeCache
 	agyMissingEpoch     uint64 // agyMu
+	agyManualWaiting    int    // agyMu
 	agyBgRefreshRunning bool   // agyMu
 	agyBgClosed         bool   // agyMu
 	agyBgCtx            context.Context
 	agyBgCancel         context.CancelFunc
+	agyBgRunCancel      context.CancelFunc // agyMu
 	agyBgWG             sync.WaitGroup
 	activeAgySessions   int
 	agyForeground       map[string]*claudeForegroundLease
@@ -487,6 +489,9 @@ func (r *Router) Shutdown() {
 		if r.autoThreadTitles != nil {
 			r.autoThreadTitles.Close()
 		}
+		// 先停止后台刷新调度并取消在途后台探测，避免正在等锁的 runtime/pairing worker 卡住关闭流程。
+		r.cancelClaudeBridgeBackgroundRefreshForShutdown()
+		r.cancelAgyBackgroundRefreshForShutdown()
 		if r.runtimeStatus != nil {
 			r.runtimeStatus.Close()
 			r.runtimeWorkers.wg.Wait()
@@ -495,8 +500,8 @@ func (r *Router) Shutdown() {
 			r.pairingStatus.Close()
 			r.pairingWorkers.wg.Wait()
 		}
-		r.shutdownClaudeBridgeBackgroundRefresh()
-		r.shutdownAgyBackgroundRefresh()
+		r.waitClaudeBridgeBackgroundRefresh()
+		r.waitAgyBackgroundRefresh()
 		if r.claudeBridge != nil {
 			r.claudeBridge.shutdown()
 		}
