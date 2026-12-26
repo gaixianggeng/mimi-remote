@@ -61,12 +61,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
                     leadingSlot: .geometricGlyph,
                     currentDate: { snapshotDate }
                 )
-                .sessionHierarchyRow(
-                    row,
-                    expansion: expansion,
-                    guideX: density.horizontalPadding + density.stateGutterWidth / 2,
-                    contentInset: density.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-                )
+                .sessionHierarchyRow(row, expansion: expansion, density: density)
             }
             Spacer(minLength: 0)
         }

@@ -1435,12 +1435,7 @@ struct SessionListView: View {
                 hostScope: sessionStore.appStore.activeHostScope,
                 onAction: handleSessionRowAction
             )
-            .sessionHierarchyRow(
-                row,
-                expansion: sessionStore.sessionHierarchyExpansion,
-                guideX: rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2,
-                contentInset: rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-            )
+            .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, density: rowDensity)
             .sessionListReadingWidth()
 
             if isEmbeddedCompactScroll {
