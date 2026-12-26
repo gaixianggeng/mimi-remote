@@ -133,6 +133,7 @@ export interface AgySessionBackend {
     running: boolean,
     holderActive: boolean,
     members?: readonly AgySwarmMember[],
+    requireComplete?: boolean,
   ): Promise<Turn[]>;
   readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
@@ -441,8 +442,8 @@ export function createAcpSessionBackend(
       return readAgySwarmRoster({ rootSessionId: sessionId, origin, env: env() });
     },
 
-    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members) {
-      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members);
+    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete) {
+      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete);
     },
 
     readTranscriptFirstUserPreview(transcriptPath: string) {
@@ -836,20 +837,32 @@ export class AgyCatalog {
 
 const HISTORY_CACHE_LIMIT = 8;
 
+export interface ResumeHistory {
+  turns: Turn[];
+  origins: CursorOrigins;
+  nativeTurnCount: number;
+  maxTurnOrdinal: number;
+}
+
+function turnOrdinals(sessionId: string, nativeTurnCount: number, turns: Turn[]) {
+  let maxTurnOrdinal = nativeTurnCount;
+  for (const turn of turns) {
+    maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
+  }
+  return { nativeTurnCount, maxTurnOrdinal };
+}
+
 export class AgyHistoryStore {
   readonly cursorOrigin = cursorOrigin;
   private readonly cache = new Map<
     string,
-    {
+    ResumeHistory & {
       revision: string;
       membership: string;
       rosterRevision: string;
       swarmHistory?: Turn[];
       running: boolean;
       holderActive: boolean;
-      nativeTurnCount: number;
-      maxTurnOrdinal: number;
-      turns: Turn[];
     }
   >();
 
@@ -872,6 +885,28 @@ export class AgyHistoryStore {
     this.cache.delete(sessionId);
   }
 
+  /** 续聊已持有共享 ACP，只读同来源的本地历史，不能重入目录查询或另开一次回放。 */
+  async historyForResume(
+    sessionId: string, cwd: string, origin: AgySessionOrigin, roster: SwarmSnapshot,
+  ): Promise<ResumeHistory | undefined> {
+    const disk = await this.backend.diskRevision?.(sessionId, origin);
+    if (!disk) return undefined;
+    if (disk.transcriptPath && this.backend.loadTranscriptTurns) {
+      const native = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false, roster.members, true);
+      if (!native.length) return undefined;
+      const projected = this.projectHistory(sessionId, native);
+      return { ...projected, ...turnOrdinals(sessionId, native.length, projected.turns) };
+    }
+    // 只有数据库时，历史来自此前的 session/load。不能把过期、运行中或其他目录的快照当成完整历史。
+    const cached = this.cache.get(sessionId);
+    const revision = JSON.stringify([origin, cwd, disk.signature]);
+    const rosterRevision = roster.availability === "available" ? JSON.stringify(roster.members) : "unavailable";
+    if (!cached || cached.running || cached.holderActive || cached.revision !== revision || cached.rosterRevision !== rosterRevision) {
+      return undefined;
+    }
+    return { ...cached, origins: new Map(cached.origins) };
+  }
+
   /**
    * 查询已落盘历史的回合数，用于在发起新回合时生成与历史快照一致的确定性 `turnId`。
    * 仅优先读取内存缓存或 transcript 文件，避免在活跃会话上额外触发 `session/load`。
@@ -887,12 +922,7 @@ export class AgyHistoryStore {
     const disk = await this.backend.diskRevision?.(sessionId, origin);
     if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
       const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false);
-      const merged = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-      let maxOrd = nativeTurns.length;
-      for (const turn of merged) {
-        maxOrd = Math.max(maxOrd, parseTurnOrdinal(sessionId, turn.id));
-      }
-      return { nativeTurnCount: nativeTurns.length, maxTurnOrdinal: maxOrd };
+      return turnOrdinals(sessionId, nativeTurns.length, this.applyKnownTurnOutcomes(sessionId, nativeTurns));
     }
     return {
       nativeTurnCount: cached?.nativeTurnCount ?? 0,
@@ -929,18 +959,13 @@ export class AgyHistoryStore {
       const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
       nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
     }
-    const nativeTurnCount = nativeTurns.length;
     const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
     registerOrigins(turns, origins);
 
-    let maxTurnOrdinal = nativeTurnCount;
-    for (const turn of turns) {
-      maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
-    }
-
     this.cache.delete(sessionId);
     this.cache.set(sessionId, {
-      revision, membership, rosterRevision, running, holderActive, nativeTurnCount, maxTurnOrdinal, turns,
+      revision, membership, rosterRevision, running, holderActive, turns, origins,
+      ...turnOrdinals(sessionId, nativeTurns.length, turns),
       swarmHistory: members.length || previous ? nativeTurns : undefined,
     });
     while (this.cache.size > HISTORY_CACHE_LIMIT) {
