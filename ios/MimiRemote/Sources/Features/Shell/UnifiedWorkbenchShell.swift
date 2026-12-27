@@ -78,9 +78,9 @@ struct UnifiedWorkbenchShell: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let scope = sessionScopeSync
+        let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
 
         GeometryReader { proxy in
-            let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
             let makeLayout = { (keepsCompactNavigation: Bool?) in
                 WorkbenchLayout(
                     containerWidth: proxy.size.width,
@@ -113,6 +113,7 @@ struct UnifiedWorkbenchShell: View {
                     floatingLayoutBox(
                         layout: layout,
                         tokens: tokens,
+                        top: proxy.frame(in: .global).minY,
                         bottomSafeAreaInset: proxy.safeAreaInsets.bottom
                     )
                 } else {
@@ -244,6 +245,7 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .environment(\.composerLayoutHandoff, layoutModeCommitGate.composerHandoff)
+        .environment(\.timelineLayoutHandoff, interfaceIdiom == .pad ? layoutModeCommitGate.timelineHandoff : nil)
         .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
@@ -266,6 +268,7 @@ struct UnifiedWorkbenchShell: View {
                 networkUnavailableBanner(tokens: tokens)
             }
         }
+        .modifier(PadComposerKeyboardScope())
     }
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
@@ -435,6 +438,7 @@ struct UnifiedWorkbenchShell: View {
     func floatingLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
+        top: CGFloat,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
         let sidebarWidth = WorkbenchSidebarSurfaceMetrics.overlayWidth
@@ -488,6 +492,7 @@ struct UnifiedWorkbenchShell: View {
                         )
                 }
             }
+            .modifier(FloatingSidebarKeyboardHeight(top: top))
         }
         .modifier(
             FloatingSidebarProgressModifier(
@@ -1573,6 +1578,7 @@ struct UnifiedWorkbenchShell: View {
     private func commitLayoutMode(_ layout: WorkbenchLayout) {
         guard layout.usesCompactNavigation != lastCompactNavigation else { return }
         layoutModeCommitGate.composerHandoff.capture()
+        layoutModeCommitGate.timelineHandoff.capture(lease: sessionStore.currentSelectionLease())
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
