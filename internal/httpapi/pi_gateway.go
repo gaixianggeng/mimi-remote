@@ -39,7 +39,9 @@ func (r *Router) probePiRuntime(ctx context.Context) runtimeAccountStatus {
 		return status
 	}
 	out, err := cliinspect.Stdout(ctx, adapter, os.Environ(), "--pi", pi, "--check")
-	if err == nil && strings.TrimSpace(string(out)) == "ready" {
+	if result := strings.TrimSpace(string(out)); result == "socket_path_too_long" {
+		status.Reason = result
+	} else if err == nil && result == "ready" {
 		status.State, status.Reason = runtimeStateAvailable, "ready"
 	}
 	return status
@@ -55,6 +57,9 @@ func (r *Router) piChannelConfig(req *http.Request) appServerChannel {
 		if probe.State != runtimeStateAvailable {
 			bridge.Healthy, bridge.Status = false, probe.Reason
 			bridge.Fix = "请检查电脑上的 Pi 1.10+、Node.js 和 mimi-pi-adapter，以及 pi.bin 与 pi.adapter_bin"
+			if probe.Reason == "socket_path_too_long" {
+				bridge.Fix = "Pi 的本地连接路径过长，请确保 Pi 与 Mimi 使用同一较短的用户主目录"
+			}
 		}
 	}
 	return appServerChannel{

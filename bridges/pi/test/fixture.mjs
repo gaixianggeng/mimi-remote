@@ -25,7 +25,7 @@ let resumeInput;
 let deferredInput;
 let afterTree;
 const ctx = {
-  mode: "tui", cwd, isIdle: () => true, shutdown: () => process.exit(4), ui: { notify() {} },
+  mode: "tui", cwd, isIdle: () => true, shutdown: () => process.exit(4), ui: { notify(message) { console.error(message); } },
   model: { id: "initial", name: "Initial model", provider: "fixture", baseUrl: "local-only" },
   sessionManager: {
     getSessionId: () => sessionId, getSessionFile: () => file, getHeader: () => entries[0], getLeafId: () => leaf,

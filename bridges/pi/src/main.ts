@@ -12,7 +12,7 @@ import { Router, type Handler } from "@mimi/appserver-kit/server/router.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { decodeCursor, encodeCursor, readDirection, readLimit } from "@mimi/appserver-kit/util/cursor.ts";
-import { base, directory, prepareDirectory, register, threadId } from "./registration.ts";
+import { base, directory, prepareDirectory, SocketPathTooLong, register, threadId } from "./registration.ts";
 import { defaultModel, history, lookup, type Wire } from "./history.ts";
 import { LiveSession } from "./live.ts";
 
@@ -22,7 +22,14 @@ if (!pi) throw new Error("Missing --pi executable");
 const version = execFileSync(pi, ["--version"], { encoding: "utf8", timeout: 3000 }).trim();
 const [major, minor] = version.split(".").map(Number);
 if (major !== 1 || !(minor! >= 10)) throw new Error("Requires Pi 1.10 or later (1.x)");
-prepareDirectory();
+try {
+  prepareDirectory();
+} catch (error) {
+  if (!(error instanceof SocketPathTooLong)) throw error;
+  if (args.includes("--check")) console.log("socket_path_too_long");
+  console.error(error.message);
+  process.exit(1);
+}
 if (args.includes("--check")) {
   console.log("ready");
   process.exit(0);

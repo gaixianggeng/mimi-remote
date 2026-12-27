@@ -22,6 +22,22 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
   try {
     const tooOld = spawnSync(adapter, ["--pi", pi, "--check"], { cwd, env: { ...env, TEST_PI_VERSION: "1.9.0" } });
     expect(tooOld.status).not.toBe(0);
+    // Include multibyte characters. Both entry points must reject a HOME
+    // where the per-thread socket cannot be bound, even before the first turn.
+    const socketSuffix = "/.mimi-pi/pi-" + "0".repeat(32) + ".sock";
+    const fit = cwd + "/测" + "a".repeat(102 - Buffer.byteLength(cwd + "/测" + socketSuffix));
+    const long = fit + "a";
+    const check = (home: string) => spawnSync(adapter, ["--pi", pi, "--check"], { cwd, env: { ...env, HOME: home } });
+    expect(check(fit).stdout.toString().trim()).toBe("ready");
+    const unavailable = check(long);
+    expect(unavailable.status).not.toBe(0);
+    expect(unavailable.stdout.toString().trim()).toBe("socket_path_too_long");
+    expect(unavailable.stderr.toString()).toContain("home directory");
+    expect(existsSync(long)).toBe(false);
+    const terminal = spawnSync(pi, ["--session-id", "too-long"], { cwd, env: { ...env, HOME: long }, timeout: 3000 });
+    expect(terminal.status).toBe(4);
+    expect(terminal.stderr.toString()).toContain("home directory");
+    expect(terminal.stderr.toString()).not.toContain(long);
     while (!existsSync(socketPath) && server.exitCode === null) await Bun.sleep(10);
     socket = createConnection(socketPath);
     await once(socket, "connect");

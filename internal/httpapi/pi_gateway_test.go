@@ -2,8 +2,11 @@ package httpapi
 
 import (
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -65,6 +68,25 @@ func TestPiChannelIsOptInAndNeverFallsBackToCodex(t *testing.T) {
 		return
 	}
 	t.Fatal("enabled Pi should report its unavailable adapter")
+}
+
+func TestPiChannelReportsSocketPathLimit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Pi requires Unix sockets")
+	}
+	cfg, projects, _, _ := appServerGatewayBaseFixture(t)
+	adapter := filepath.Join(t.TempDir(), "adapter")
+	if err := os.WriteFile(adapter, []byte("#!/bin/sh\necho socket_path_too_long\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Pi.Enabled = true
+	cfg.Pi.Bin, cfg.Pi.AdapterBin = adapter, adapter
+	router := &Router{cfg: cfg, projects: projects}
+	ch := router.piChannelConfig(httptest.NewRequest("GET", "/api/app-server/config", nil))
+	if ch.GatewayAvailable || ch.Bridge.Healthy || ch.Bridge.Status != "socket_path_too_long" ||
+		!strings.Contains(ch.Bridge.Fix, "主目录") {
+		t.Fatalf("unexpected Pi path diagnostic: %+v", ch.Bridge)
+	}
 }
 
 func TestPiRequiresExplicitFullAccessForWritesOnly(t *testing.T) {

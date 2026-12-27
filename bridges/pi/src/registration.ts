@@ -18,7 +18,22 @@ export interface Registration {
 export const directory = join(homedir(), ".mimi-pi");
 export const promptStartTimeoutMs = 15_000;
 
+// All thread handles have the same byte length. Detect an unusable socket
+// namespace at startup so a successful preflight can never lead to a dead draft.
+export class SocketPathTooLong extends Error {
+  constructor() {
+    super("Pi socket path too long. Use a shorter home directory shared by Pi and Mimi.");
+  }
+}
+
+function socketPath(id: string) {
+  const path = `${base(id)}.sock`;
+  if (Buffer.byteLength(path) > 102) throw new SocketPathTooLong();
+  return path;
+}
+
 export function prepareDirectory() {
+  socketPath("pi-" + "0".repeat(32));
   mkdirSync(directory, { mode: 0o700, recursive: true });
   const stat = lstatSync(directory);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) {
@@ -49,8 +64,7 @@ export function register(session: Registration) {
 // bind(2) elects exactly one writer across the TUI, RPC and multiple agentd
 // processes. Never unlink an occupied endpoint to make a new writer fit.
 export async function claim(id: string, accept: (socket: Socket) => void) {
-  const path = `${base(id)}.sock`;
-  if (Buffer.byteLength(path) > 102) throw new Error("Pi socket path is too long");
+  const path = socketPath(id);
   const server = createServer(accept);
   server.listen(path);
   await once(server, "listening");

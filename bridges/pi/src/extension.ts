@@ -3,7 +3,7 @@ import type { Server, Socket } from "node:net";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
 import { branchIdentity, inputSignature, lookup, modelInfo, receipts, selectedBranch, textOf, updateReceipt, type Receipt } from "./history.ts";
-import { base, claim, prepareDirectory, promptStartTimeoutMs, register, threadId } from "./registration.ts";
+import { base, claim, prepareDirectory, SocketPathTooLong, promptStartTimeoutMs, register, threadId } from "./registration.ts";
 
 // Structural subset of Pi's extension API. The extension is loaded by the
 // user's installed Pi; it must not ship another copy of the agent or SDK.
@@ -180,10 +180,12 @@ export default function mimi(pi: Api) {
       } else if (entries.some((entry) => entry.type === "message")) throw new Error("Missing transcript");
       register({ id, nativeId, file, cwd: ctx.cwd, created: Date.parse(header.timestamp) });
       activeId = id;
-    } catch {
+    } catch (error) {
       server?.close();
       server = undefined;
-      ctx.ui.notify("Mimi: Pi session is busy, changed or unavailable. Reopen it to load the latest history.", "error");
+      const message = error instanceof SocketPathTooLong ? error.message
+        : "Pi session is busy, changed or unavailable. Reopen it to load the latest history.";
+      ctx.ui.notify("Mimi: " + message, "error");
       ctx.shutdown();
     }
   });

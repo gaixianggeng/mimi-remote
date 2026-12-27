@@ -9,7 +9,7 @@
 ## 在电脑上启用
 
 1. 用运行 `agentd` 的同一用户安装并登录 [Pi Coding Agent](https://pi.dev/)，选好默认模型。需要 Pi 1.x（至少 1.10，已验证 1.10.0）、Node.js 22.19+ 和构建用的 Bun（版本见 `.bun-version`）。确认 `agentd` 的 PATH 能找到 `node`。如果自定义了 Pi 配置或会话目录，终端和后台服务应使用相同的设置。
-2. 在本目录执行以下命令。`--check` 检查程序和版本，不发送模型请求，也不验证余额或登录状态。
+2. 在本目录执行以下命令。`--check` 检查程序、版本和本地连接路径。若报告 `socket_path_too_long`，请确保 Pi 与 Mimi 使用同一较短的用户主目录。不要只改一端的路径，否则可能看不到同一份记录。预检不发送模型请求，也不验证余额或登录状态。
 
    ```bash
    bun install --frozen-lockfile --omit optional
