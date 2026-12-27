@@ -13,6 +13,92 @@ final class TokenUsageCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
     /// iPad detail 列下卡片的宽屏展示宽度。
     private let regularCardWidth: CGFloat = 700
 
+    func testCompactQuotaFollowsDynamicTypeAndKeepsRefreshSeparate() async throws {
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            let standard = try await renderCompactQuota(language, size: .large)
+            let large = try await renderCompactQuota(language, size: .accessibility5)
+            let busy = try await renderCompactQuota(language, size: .accessibility5, refreshing: true)
+            XCTAssertGreaterThan(large.title.height, standard.title.height * 1.5, "额度标题要跟随辅助字号")
+            XCTAssertGreaterThan(large.content.height, standard.content.height * 1.5, "单个窗口的比例和重置说明也应放大")
+            XCTAssertEqual(large.refresh, busy.refresh)
+            XCTAssertEqual(large.content, busy.content)
+        }
+    }
+
+    func testCompactQuotaAdaptsMultipleWindowsAndEmptyState() async throws {
+        let standard = try await renderCompactQuota(.english, size: .large, sources: .all)
+        let large = try await renderCompactQuota(.english, size: .accessibility5, sources: .all)
+        XCTAssertGreaterThan(large.content.height, standard.content.height * 3, "多来源卡片逐行排布且文字放大")
+        let empty = try await renderCompactQuota(.simplifiedChinese, size: .large, sources: .empty)
+        let emptyLarge = try await renderCompactQuota(.simplifiedChinese, size: .accessibility5, sources: .empty)
+        XCTAssertGreaterThan(emptyLarge.content.height, empty.content.height * 1.5, "没有用量时的提示也应放大")
+    }
+
+    private enum QuotaSources: String {
+        case single, all, empty
+    }
+
+    private func renderCompactQuota(
+        _ language: AppLanguage, size: DynamicTypeSize, sources: QuotaSources = .single, refreshing: Bool = false
+    ) async throws -> (title: CGRect, refresh: CGRect, content: CGRect) {
+        AppLanguage.store(language)
+        defer { AppLanguage.store(.simplifiedChinese) }
+        let suite = "CompactQuota.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        func usage(_ provider: String, used: Double, reset: String) -> CodexUsageWindowsDisplay {
+            let window = Self.window(
+                kind: .secondary, durationMinutes: 10_080, label: "7d", progress: used,
+                providerName: provider, resetText: L10n.format("ui.value_reset", reset)
+            )
+            return CodexUsageWindowsDisplay(displayName: provider, creditText: "", windows: [window], hasLiveData: true)
+        }
+        let longDate = language == .english ? "December 30, 2026 at 06:00" : "2026 年 12 月 30 日 06:00"
+        let primary = sources == .empty ? Self.emptyDisplay(name: "Codex") : usage("Codex", used: 0.27, reset: longDate)
+        var refreshCount = 0
+        let card = CompactMeHeroCard(
+            isUnpaired: false, deviceName: "Demo Mac Studio",
+            statusSummary: CompactMeHeroStatusSummary(text: L10n.text("ui.connected"), isWarning: false, isConnecting: false),
+            statusTint: theme.tokens(for: .light).success, hostPlatform: .apple,
+            codexDisplay: primary, claudeDisplay: usage("Claude", used: 0.01, reset: "12/31 08:30"),
+            includesCodex: true, includesClaude: sources == .all,
+            agyDisplay: usage("Gemini", used: 0.29, reset: "01/02 19:00"), includesAgy: sources == .all,
+            isRefreshingQuota: refreshing, onOpenDevices: {}, onRefreshQuota: { refreshCount += 1 }
+        )
+        .environmentObject(theme)
+        .dynamicTypeSize(size)
+        // 实际卡片位于可滚动的表单中。按内容高度排版，避免固定视口压缩上方电脑名。
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: .infinity, alignment: .top)
+        let ids = ["settings.tokenUsage.title", "settings.tokenUsage.refresh", "settings.tokenUsage.quota"]
+        var activated = false
+        let snapshot = try await renderVisibleSnapshot(
+            of: card, size: CGSize(width: 320, height: sources == .all && size.isAccessibilitySize ? 1340 : 720), scheme: .light, sizeClass: .compact, visible: ids
+        ) { root, _ in
+            let elements = self.findAccessibilityElements(identifiers: Set(ids), in: root)
+            guard let button = elements[ids[1]] else { return false }
+            XCTAssertEqual(elements[ids[0]]?.accessibilityLabel, L10n.text("ui.remaining_quota"))
+            XCTAssertEqual(button.accessibilityTraits.contains(.notEnabled), refreshing)
+            let key = refreshing ? "ui.refreshing_value_usage" : "ui.refresh_value_usage"
+            XCTAssertEqual(button.accessibilityLabel, L10n.format(key, "Token"))
+            if !refreshing && !activated { activated = button.accessibilityActivate() }
+            return true
+        }
+        let image = XCTAttachment(image: snapshot.image)
+        image.name = "quota-compact-\(language.rawValue)-\(sources.rawValue)-\(size.isAccessibilitySize ? "AX5" : "default")-\(refreshing ? "busy" : "idle")"
+        image.lifetime = .keepAlways
+        add(image)
+        XCTAssertEqual(refreshCount, refreshing ? 0 : 1)
+        let (title, refresh, content) = (snapshot.frames[0], snapshot.frames[1], snapshot.frames[2])
+        // 在系统半高浮层中观测到约 96% 的整体缩放，不能只按展开时的 44 pt 留位。
+        XCTAssertGreaterThanOrEqual(refresh.width, 48)
+        XCTAssertGreaterThanOrEqual(refresh.height, 48)
+        XCTAssertGreaterThanOrEqual(refresh.minX - title.maxX, 7)
+        XCTAssertLessThanOrEqual(title.maxY, content.minY)
+        return (title, refresh, content)
+    }
+
     func testQuotaHeaderKeepsSingleRowAndRefreshTargetAtDefaultSize() async throws {
         for language in [AppLanguage.english, .simplifiedChinese] {
             let frames = try await renderQuotaHeader(
