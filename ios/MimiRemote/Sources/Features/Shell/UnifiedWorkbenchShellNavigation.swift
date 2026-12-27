@@ -808,6 +808,93 @@ enum WorkbenchShellSidebarComputationPolicy {
     }
 }
 
+/// 交互返回和点击的副作用可能在下一轮主线程才执行，不能越过更新的点击、通知或切机。
+@MainActor
+struct WorkbenchNavigationLease {
+    let selection: SessionSelectionLease
+    private let revision: UInt64
+
+    init(_ store: SessionStore) {
+        selection = store.currentSelectionLease()
+        revision = store.notificationNavigation.navigationRevision
+    }
+
+    func isCurrent(in store: SessionStore) -> Bool {
+        selection.hostScope == store.appStore.activeHostScope
+            && revision == store.notificationNavigation.navigationRevision
+    }
+
+    static func observe(
+        _ event: WorkbenchNavigationEvent, origin: WorkbenchNavigationOrigin,
+        from previous: WorkbenchNavigationState, commit: WorkbenchNavigationCommit, store: SessionStore
+    ) {
+        // 再点当前行也是一次明确选择。只忽略系统对未改变的 path/tab 的回写。
+        if commit.state == previous, commit.effect == nil {
+            guard case .open = event else { return }
+        }
+        store.notificationNavigation.observe(event, origin: origin)
+        if origin == .user, case .open = event, case .selectSession = commit.effect {
+            // 先预留点击意图，避免启动时晚到的默认工作区抢在选择任务之前提交。
+            _ = store.reserveSelectionIntent()
+        }
+    }
+}
+
+/// 列表行可能在点击后被权威页替换或移除。所有直接打开请求按同一顺序核验，
+/// 只有目标仍可选择时才同时发布详情和恢复路由。
+@MainActor
+struct WorkbenchSessionOpen {
+    private let id: SessionID
+    private let preferred: AgentSession?
+    private let preview: AgentSession?
+    private let navigation: WorkbenchNavigationState
+    private let lease: WorkbenchNavigationLease
+
+    init?(
+        effect: WorkbenchNavigationEffect?, preferred: AgentSession?,
+        navigation: WorkbenchNavigationState, store: SessionStore
+    ) {
+        guard case let .selectSession(id) = effect else { return nil }
+        self.id = id
+        self.preferred = preferred?.id == id ? preferred : nil
+        let row = self.preferred ?? store.sessionsByID[id]
+        preview = row?.sessionIndexPreviewOrigin != nil ? row : nil
+        self.navigation = navigation
+        lease = WorkbenchNavigationLease(store)
+    }
+
+    /// 已返回列表但返回副作用尚未执行时，新点的行也可能消失。此时仍须结束旧详情。
+    func unfinishedReturn(from saved: WorkbenchRestorationRoute) -> WorkbenchNavigationCommit? {
+        guard navigation.route.detailSessionID == nil, let id = saved.detailSessionID,
+              id == lease.selection.sessionID else { return nil }
+        return WorkbenchNavigationCommit(state: navigation, effect: .returnToSessionList)
+    }
+
+    func perform(
+        in store: SessionStore, navigation current: WorkbenchNavigationState,
+        missing: () -> Void = {}, present: () -> Void
+    ) async {
+        // 之前选择的回调可能刚清掉 pending，不应丢掉紧接着的新点击。
+        guard lease.isCurrent(in: store), store.isSelectionLeaseCurrent(lease.selection),
+              current.route == navigation.route, current.selection == navigation.selection,
+              current.compactSelectedTab == navigation.compactSelectedTab,
+              current.compactSessionPath == navigation.compactSessionPath,
+              current.compactWorkspacePath == navigation.compactWorkspacePath else { return }
+        // 侧栏只传 ID，远端搜索结果也可能仅存在于当前投影中。
+        guard let row = preferred ?? store.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == id }) else {
+            missing()
+            return
+        }
+        let candidate = preview ?? row
+        if candidate.sessionIndexPreviewOrigin != nil, store.sessionForExplicitSelection(candidate) == nil {
+            missing()
+            return
+        }
+        present()
+        await store.selectSession(candidate, ifCurrent: lease.selection)
+    }
+}
+
 extension UnifiedWorkbenchShell {
     /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
     func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
@@ -869,17 +956,26 @@ extension UnifiedWorkbenchShell {
         origin: WorkbenchNavigationOrigin = .user
     ) {
         let commit = makeNavigationCommit(event, layout: layout, origin: origin)
+        if let attempt = WorkbenchSessionOpen(
+            effect: commit.effect, preferred: preferredSession, navigation: navigationState, store: sessionStore
+        ) {
+            Task {
+                await attempt.perform(in: sessionStore, navigation: navigationState, missing: {
+                    if let back = attempt.unfinishedReturn(from: restorationRoute) {
+                        commitNonSelectionNavigation(back, layout: layout)
+                    }
+                }) {
+                    commitVisualNavigation(commit)
+                    persistNavigation(commit, layout: layout)
+                }
+            }
+            return
+        }
         commitVisualNavigation(commit)
-        commitNavigationSideEffects(
-            commit,
-            layout: layout,
-            preferredSession: preferredSession
-        )
+        commitNonSelectionNavigation(commit, layout: layout)
     }
 
-    /// TabView / NavigationStack 的 selection/path 必须在 Binding setter 所在事务内更新，
-    /// 否则系统高亮或返回手势会先走一帧，内容下一轮才跳到目标页。外部副作用继续延后，
-    /// 并以完整导航快照校验，避免快速连点或恢复事件执行已经过期的网络操作。
+    /// 交互栈的视觉状态须在 Binding setter 内提交。返回等副作用延后到本轮事务结束。
     func applyInteractiveNavigation(
         _ event: WorkbenchNavigationEvent,
         lane: WorkbenchNavigationBindingScheduler.Lane,
@@ -890,11 +986,27 @@ extension UnifiedWorkbenchShell {
             visualUpdate: {
                 let commit = makeNavigationCommit(event, layout: layout)
                 commitVisualNavigation(commit)
-                return commit
+                let attempt = WorkbenchSessionOpen(
+                    effect: commit.effect, preferred: nil, navigation: commit.state, store: sessionStore
+                )
+                return (commit, WorkbenchNavigationLease(sessionStore), attempt)
             },
-            deferredSideEffect: { commit in
-                guard navigationState == commit.state else { return }
-                commitNavigationSideEffects(commit, layout: layout)
+            deferredSideEffect: { pending in
+                let (commit, lease, attempt) = pending
+                guard navigationState == commit.state, lease.isCurrent(in: sessionStore) else { return }
+                guard let attempt else {
+                    commitNonSelectionNavigation(commit, layout: layout)
+                    return
+                }
+                Task {
+                    await attempt.perform(in: sessionStore, navigation: navigationState, missing: {
+                        // 栈已由系统先行提交；目标失效时回到来源页，不能留下空白详情。
+                        let root: AppDestination = commit.state.route.rootPage == .sessions ? .sessions : .workspaces
+                        applyNavigation(.open(root, source: nil), layout: layout)
+                    }) {
+                        persistNavigation(commit, layout: layout)
+                    }
+                }
             }
         )
     }
@@ -911,11 +1023,9 @@ extension UnifiedWorkbenchShell {
             selectedSessionID: sessionStore.selectedSessionID,
             usesPhoneIntegratedBottomChrome: layout.usesPhoneIntegratedBottomChrome
         )
-        // 忽略 SwiftUI 对相同 path/tab 的回写；真实交互在视觉事务内撤销旧通知。
-        if nextState != navigationState || effect != nil {
-            sessionStore.notificationNavigation.observe(event, origin: origin)
-        }
-        return WorkbenchNavigationCommit(state: nextState, effect: effect)
+        let commit = WorkbenchNavigationCommit(state: nextState, effect: effect)
+        WorkbenchNavigationLease.observe(event, origin: origin, from: navigationState, commit: commit, store: sessionStore)
+        return commit
     }
 
     private func commitVisualNavigation(_ commit: WorkbenchNavigationCommit) {
@@ -925,36 +1035,19 @@ extension UnifiedWorkbenchShell {
         }
     }
 
-    private func commitNavigationSideEffects(
-        _ commit: WorkbenchNavigationCommit,
-        layout: WorkbenchLayout,
-        preferredSession: AgentSession? = nil
-    ) {
+    private func persistNavigation(_ commit: WorkbenchNavigationCommit, layout: WorkbenchLayout) {
         if restorationRoute != commit.state.route {
             restorationRoute = commit.state.route
         }
         if layout.usesCompactNavigation {
             compactSelectedTabStorage.record(commit.state.compactCanvasMode.compactTab)
         }
+    }
 
-        switch commit.effect {
-        case .returnToSessionList:
+    private func commitNonSelectionNavigation(_ commit: WorkbenchNavigationCommit, layout: WorkbenchLayout) {
+        persistNavigation(commit, layout: layout)
+        if commit.effect == .returnToSessionList {
             sessionStore.returnToSessionList()
-        case .selectSession(let sessionID):
-            let host = appStore.activeHostScope
-            Task {
-                guard appStore.activeHostScope == host else { return }
-                // 侧栏只传 ID。点击与异步选择之间可能已收到终态，不能把旧行写回索引。
-                let session = preferredSession?.id == sessionID
-                    ? preferredSession
-                    : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
-                if let session {
-                    await sessionStore.selectSession(session)
-                }
-                applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
-            }
-        case nil:
-            break
         }
     }
 
