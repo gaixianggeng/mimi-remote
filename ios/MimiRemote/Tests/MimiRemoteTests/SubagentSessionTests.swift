@@ -1932,3 +1932,263 @@ extension ConversationDataFlowTests {
         }
     }
 }
+
+extension ConversationDataFlowTests {
+    func testSelectedMixedMemberHistoryKeepsDuplicateNamesAcrossEvictionAndReplay() throws {
+        for key in ["root", "codex_root"] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            store.replaceSessionsIfChanged(with: [historyRow(key)], projectID: "sample")
+            store.selectedSessionID = key
+            var completed = SessionContextSubagent(
+                id: "earlier", parentThreadID: "root", nickname: "Review", status: "completed"
+            )
+            completed.isHistory = true
+            var running = SessionContextSubagent(
+                id: "current", parentThreadID: "root", nickname: "Review", status: "running"
+            )
+            running.isHistory = true
+            let page = SessionContextSnapshot(sessionID: key, threadID: "root", subagents: [completed, running])
+            let copies = ["root", "codex_root"]
+            func checkDirectory(_ stage: String) {
+                for id in copies {
+                    let rows = contexts.context(for: id)?.subagents ?? []
+                    XCTAssertEqual(rows.map(\.id), ["earlier", "current"], "\(key) \(id) \(stage)")
+                    XCTAssertEqual(rows.map(\.status), ["completed", "running"], "\(key) \(id) \(stage)")
+                    let labels = MemberDirectoryNames.makeLabels(rows)
+                    if id == key {
+                        XCTAssertEqual(contexts.memberNames(parent: id), labels, "\(id) \(stage)")
+                    }
+                    XCTAssertEqual(labels["earlier"], "Review #1", "\(key) \(id) \(stage)")
+                    XCTAssertEqual(labels["current"], "Review #2", "\(key) \(id) \(stage)")
+                }
+            }
+            store.ingestMemberHistory(page, sessionID: key, earlier: false)
+            store.conversationStore.appendSystem("Sample", sessionID: key, createdAt: Date(timeIntervalSince1970: 1))
+            checkDirectory("initial")
+            for index in 0..<ConversationStore.retainedSessionLimit {
+                replayMemberPage(store, parent: "inactive-\(index)")
+            }
+            XCTAssertTrue(store.conversationStore.messages(for: key).isEmpty)
+            checkDirectory("evicted")
+            store.ingestMemberHistory(page, sessionID: key, earlier: false)
+            checkDirectory("replayed")
+        }
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testReplayingUnchangedSelectedHistoryRestoresItsCompatibleParent() {
+        for key in ["root", "codex_root"] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            store.replaceSessionsIfChanged(with: [historyRow(key)], projectID: "sample")
+            store.selectedSessionID = key
+            replayMemberPage(store, parent: "root", key: key)
+            for index in 0..<ConversationStore.retainedSessionLimit {
+                replayMemberPage(store, parent: "other-\(index)")
+            }
+            XCTAssertTrue(store.conversationStore.messages(for: key).isEmpty)
+            XCTAssertEqual(contexts.context(for: key)?.subagents.map(\.id), ["member-root"])
+            replayMemberPage(store, parent: "root", key: key)
+            for id in ["root", "codex_root"] {
+                XCTAssertEqual(contexts.context(for: id)?.subagents.map(\.id), ["member-root"], id)
+            }
+        }
+    }
+
+    func testMemberAliasNeverOverwritesAnotherRuntimeOrThread() throws {
+        for (provider, thread) in [("claude", "root"), ("deepseek", "root"), ("codex", "different")] {
+            for independentFirst in [true, false] {
+                let store = makeBatchContextStore()
+                let contexts = store.contextStore
+                let alias = "codex_root"
+                let foreign = SessionContextSnapshot(
+                    sessionID: alias, threadID: thread,
+                    environment: .init(runtimeProvider: provider),
+                    subagents: [.init(id: "independent", parentThreadID: alias, nickname: "Member", status: "running")]
+                )
+                if independentFirst { contexts.upsert(foreign, fallbackSessionID: nil) }
+                replayMemberPage(store, parent: "root")
+                if !independentFirst { contexts.upsert(foreign, fallbackSessionID: nil) }
+                let own = try XCTUnwrap(contexts.context(for: alias))
+                XCTAssertEqual(own.threadID, thread)
+                XCTAssertEqual(own.environment?.runtimeProvider, provider)
+                XCTAssertEqual(own.subagents.map(\.id), ["independent"])
+                XCTAssertEqual(contexts.context(for: "root")?.subagents.map(\.id), ["member-root"])
+                for index in 0..<ConversationStore.retainedSessionLimit {
+                    replayMemberPage(store, parent: "other-\(index)")
+                }
+                XCTAssertEqual(contexts.context(for: alias)?.subagents.map(\.id), ["independent"])
+            }
+        }
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testActiveMemberRetainsSiblingOrderOutsideTranscriptUntilHistoryRebuilds() throws {
+        for waiting in [true, false] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            var first = SessionContextSubagent(id: "first", parentThreadID: "root", nickname: "Same", status: "completed")
+            first.isHistory = true
+            let page = SessionContextSnapshot(sessionID: "root", threadID: "root", subagents: [first])
+            store.ingestMemberHistory(page, sessionID: "root", earlier: false)
+            store.conversationStore.appendSystem("Fixture", sessionID: "root", createdAt: Date(timeIntervalSince1970: 1))
+            var live = SessionContextSubagent(id: "second", parentThreadID: "root", nickname: "Same", status: "running")
+            if waiting { live.liveInputCount = 1 }
+            contexts.upsert(.init(sessionID: "root", subagents: [live]), fallbackSessionID: nil)
+            for index in 0..<ConversationStore.retainedSessionLimit {
+                replayMemberPage(store, parent: "other-\(index)")
+            }
+            store.trimListContexts(keeping: [])
+            for id in ["root", "codex_root"] {
+                let rows = try XCTUnwrap(contexts.context(for: id)).subagents
+                XCTAssertEqual(rows.map(\.id), ["first", "second"])
+                XCTAssertEqual(contexts.memberNames(parent: id)["second"], "Same #2")
+                XCTAssertEqual(rows.last?.liveInputCount, waiting ? 1 : nil)
+            }
+        }
+    }
+
+    func testProjectedMembersDoNotSurviveALateIncompatibleIdentity() throws {
+        for (source, target) in [("root", "codex_root"), ("codex_root", "root")] {
+            for viaPage in [true, false] {
+                let store = makeBatchContextStore()
+                let contexts = store.contextStore
+                replayMemberPage(store, parent: "root", key: source)
+                XCTAssertEqual(contexts.context(for: target)?.subagents.count, 1)
+                contexts.upsert(.init(sessionID: target, tasks: [
+                    .init(id: "keep", kind: "task", title: "Task")
+                ]), fallbackSessionID: nil)
+                let own = SessionContextSnapshot(
+                    sessionID: target, threadID: "own", environment: .init(runtimeProvider: "claude"),
+                    subagents: [.init(id: "actual", parentThreadID: target, nickname: "Name", status: "running")]
+                )
+                if viaPage {
+                    store.ingestMemberHistory(own, sessionID: target, earlier: false)
+                } else {
+                    contexts.upsert(own, fallbackSessionID: nil)
+                }
+                let actual = try XCTUnwrap(contexts.context(for: target))
+                XCTAssertEqual(actual.tasks.map(\.id), ["keep"])
+                XCTAssertEqual(actual.subagents.map(\.id), ["actual"])
+                XCTAssertEqual(actual.threadID, "own")
+                XCTAssertEqual(contexts.context(for: source)?.subagents.map(\.id), ["member-root"])
+                XCTAssertNil(contexts.memberNames(parent: target)["member-root"])
+            }
+        }
+    }
+
+    func testSessionRuntimeProtectsAliasWhenListContextIsSparse() throws {
+        for first in [true, false] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            let own = AgentSession(
+                id: "codex_root", projectID: "sample", project: "Sample", dir: "/sample", title: "Own",
+                status: "history", source: "claude", runtimeProvider: "claude", resumeID: "other",
+                createdAt: nil, updatedAt: nil, context: .init(sessionID: "codex_root", status: .init(type: "idle"))
+            )
+            if first { contexts.upsertSessions([own]) }
+            replayMemberPage(store, parent: "root")
+            if !first { contexts.upsertSessions([own]) }
+            let snapshot = try XCTUnwrap(contexts.context(for: own.id))
+            XCTAssertTrue(snapshot.subagents.isEmpty)
+            XCTAssertNotEqual(snapshot.threadID, "root")
+            XCTAssertEqual(contexts.context(for: "root")?.subagents.map(\.id), ["member-root"])
+        }
+    }
+
+    func testRebuildingCompatibleParentRestoresAllRetainedHistoryPages() throws {
+        for source in ["root", "codex_root"] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            store.replaceSessionsIfChanged(with: [historyRow(source)], projectID: "sample")
+            store.selectedSessionID = source
+            func add(_ member: String, earlier: Bool) {
+                var row = SessionContextSubagent(id: member, parentThreadID: "root", nickname: "Same", status: "completed")
+                row.isHistory = true
+                let page = SessionContextSnapshot(sessionID: source, threadID: "root", subagents: [row])
+                store.ingestMemberHistory(page, sessionID: source, earlier: earlier)
+            }
+            add("newer", earlier: false)
+            add("older", earlier: true)
+            store.conversationStore.appendSystem("Fixture", sessionID: source, createdAt: Date(timeIntervalSince1970: 1))
+            for index in 0..<ConversationStore.retainedSessionLimit {
+                replayMemberPage(store, parent: "other-\(index)")
+            }
+            add("newer", earlier: false)
+            for id in ["root", "codex_root"] {
+                let rows = try XCTUnwrap(contexts.context(for: id)).subagents
+                XCTAssertEqual(rows.map(\.id), ["newer", "older"])
+                XCTAssertEqual(contexts.memberNames(parent: id)["newer"], "Same #1")
+                XCTAssertEqual(contexts.memberNames(parent: id)["older"], "Same #2")
+            }
+        }
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testProjectedDirectoryWaitsForDirectIdentityAcrossLiveUpdates() throws {
+        for directFirst in [false, true] {
+            for live in [false, true] {
+                let store = makeBatchContextStore()
+                let contexts = store.contextStore
+                let alias = "codex_root"
+                let sparse = SessionContextSnapshot(
+                    sessionID: alias, tasks: [.init(id: "keep", kind: "task", title: "Independent state")]
+                )
+                if directFirst { contexts.upsert(sparse, fallbackSessionID: nil) }
+                replayMemberPage(store, parent: "root")
+                if live {
+                    let child = SessionContextSubagent(
+                        id: "current", parentThreadID: "root", nickname: "Active", status: "running"
+                    )
+                    contexts.upsert(.init(sessionID: "root", subagents: [child]), fallbackSessionID: nil)
+                }
+                if !directFirst { contexts.upsert(sparse, fallbackSessionID: nil) }
+                let ids = live ? ["member-root", "current"] : ["member-root"]
+                XCTAssertEqual(contexts.context(for: alias)?.subagents.map(\.id), ids)
+                contexts.upsert(.init(
+                    sessionID: alias, threadID: "independent", environment: .init(runtimeProvider: "claude")
+                ), fallbackSessionID: nil)
+                let actual = try XCTUnwrap(contexts.context(for: alias))
+                XCTAssertEqual(actual.tasks.map(\.id), ["keep"])
+                XCTAssertTrue(actual.subagents.isEmpty)
+                XCTAssertTrue(contexts.memberNames(parent: alias).isEmpty)
+                XCTAssertEqual(contexts.context(for: "root")?.subagents.map(\.id), ids)
+            }
+        }
+    }
+
+    func testReclaimedParentCannotTakeRowsFromAnotherProviderOrOtherThreadOnRefresh() throws {
+        for (runtime, thread) in [("claude", "root"), ("codex", "independent")] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            store.replaceSessionsIfChanged(with: [historyRow("root")], projectID: "sample")
+            store.selectedSessionID = "root"
+            replayMemberPage(store, parent: "root")
+            for index in 0..<ConversationStore.retainedSessionLimit {
+                replayMemberPage(store, parent: "other-\(index)")
+            }
+            let alias = "codex_root"
+            contexts.upsert(.init(
+                sessionID: alias, threadID: thread, environment: .init(runtimeProvider: runtime),
+                subagents: [.init(id: "actual", parentThreadID: alias, status: "running")]
+            ), fallbackSessionID: nil)
+            contexts.upsert(.init(sessionID: alias, environment: .init(cwd: "/example")), fallbackSessionID: nil)
+            replayMemberPage(store, parent: "root")
+            replayMemberPage(store, parent: "root", status: "running")
+            // A historical update alone cannot restart a completed execution.
+            XCTAssertEqual(contexts.context(for: "root")?.subagents.first?.status, "completed")
+            var fresh = SessionContextSubagent(id: "member-root", parentThreadID: "root", status: "running")
+            fresh.startsExecution = true
+            contexts.upsert(.init(sessionID: "root", subagents: [fresh]), fallbackSessionID: nil)
+            let own = try XCTUnwrap(contexts.context(for: alias))
+            XCTAssertEqual(own.threadID, thread)
+            XCTAssertEqual(own.environment?.runtimeProvider, runtime)
+            XCTAssertEqual(own.subagents.map(\.id), ["actual"])
+            XCTAssertEqual(contexts.context(for: "root")?.subagents.first?.status, "running")
+        }
+    }
+}
