@@ -508,6 +508,43 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertNil(app.lastError)
     }
 
+    func testNewExternalLinkSupersedesNotificationAlreadySwitchingHosts() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        var blockNextProbe = false
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in
+            if blockNextProbe {
+                blockNextProbe = false
+                try await gate.wait()
+            }
+        })
+        await store.openPairingLink(Self.tokenLink)
+        let destination = try XCTUnwrap(app.activeConnectionProfile)
+        let olderTarget = try await saveProfile(UUID().uuidString, in: app)
+        _ = try await saveProfile(UUID().uuidString, in: app)
+
+        let older = store.notificationNavigation.accept()
+        blockNextProbe = true
+        let switching = Task {
+            try await store.switchConnectionProfile(id: olderTarget.id, notificationIntent: older)
+        }
+        defer { switching.cancel() }
+        try await waitUntil { gate.isWaiting }
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        defer { opening.cancel() }
+        try await waitUntil { !store.notificationNavigation.isCurrent(older) }
+        gate.pass()
+        let outcome = await switching.result
+        await opening.value
+
+        XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfileID, destination.id)
+        XCTAssertEqual(app.connectionProfiles.count, 3)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == olderTarget.id }, olderTarget)
+        XCTAssertTrue(store.connectionSwitchSupersession.idleWaiters.isEmpty)
+    }
+
     func testNotificationSwitchCannotSupersedeExplicitPairing() async throws {
         let gate = RouteProbeGate()
         defer { gate.fail(CancellationError()) }
@@ -699,6 +736,80 @@ final class ExternalPairingLinkTests: XCTestCase {
         let reopened = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
         XCTAssertEqual(reopened.activeConnectionProfileID, target.id)
         XCTAssertTrue(reopened.token == prior)
+    }
+
+    func testInAppScanRepairsQuarantinedInstallationAfterRelaunch() async throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let (initial, original, keychain) = makeIdentityStores(defaults: defaults)
+        _ = try await initial.applyPairingURL(Self.tokenLink)
+        let saved = try XCTUnwrap(original.activeConnectionProfile)
+        // 模拟写入后、档案提交前进程退出，保留隔离标记和未提交的候选凭据。
+        _ = try await original.credentialVault.save(UUID().uuidString, for: saved.id)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingIdentityURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let (scanner, reopened) = makeStores(
+            routeProbe: nil, agentAPISession: session, keychain: keychain, defaults: defaults
+        )
+        XCTAssertNil(reopened.activeConnectionProfile)
+        XCTAssertFalse(reopened.isConfigured)
+        await XCTAssertThrowsErrorAsync(try await scanner.switchConnectionProfile(id: saved.id)) {
+            XCTAssertEqual($0 as? HostCredentialRecoveryRequired, .blockedRead)
+        }
+
+        // 设置页未选中电脑时，扫描和粘贴都会走此入口。
+        _ = try await scanner.applyPairingURL(Self.tokenLink)
+
+        XCTAssertEqual(reopened.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(reopened.connectionProfiles.count, 1)
+        let restored = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false
+        )
+        XCTAssertEqual(restored.activeConnectionProfileID, saved.id)
+        XCTAssertTrue(restored.isConfigured)
+        XCTAssertTrue(restored.token == original.token)
+    }
+
+    func testInAppScanStillRejectsOrdinaryDuplicateWithoutCurrentHost() async throws {
+        let (store, app, _) = makeIdentityStores()
+        _ = try await store.applyPairingURL(Self.tokenLink)
+        let saved = try XCTUnwrap(app.activeConnectionProfile)
+        _ = try await saveProfile(UUID().uuidString, in: app)
+        try await store.clearCurrentConnectionProfile()
+        XCTAssertNil(app.activeConnectionProfile)
+
+        await XCTAssertThrowsErrorAsync(try await store.applyPairingURL(Self.tokenLink)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .duplicateInstallation(profileName: saved.displayName))
+        }
+        XCTAssertNil(app.activeConnectionProfile)
+        XCTAssertEqual(app.connectionProfiles, [saved])
+    }
+
+    func testQuarantinedHostDoesNotAllowTakingOverAnotherSavedInstallation() async throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let (store, app, keychain) = makeIdentityStores(defaults: defaults)
+        _ = try await store.applyPairingURL(Self.tokenLink)
+        let healthy = try XCTUnwrap(app.activeConnectionProfile)
+        let interrupted = try await saveProfile(UUID().uuidString, in: app)
+        _ = try await app.credentialVault.save(UUID().uuidString, for: interrupted.id)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingIdentityURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let (scanner, reopened) = makeStores(
+            routeProbe: nil, agentAPISession: session, keychain: keychain, defaults: defaults
+        )
+        XCTAssertNil(reopened.activeConnectionProfile)
+        let original = reopened.connectionProfiles
+        await XCTAssertThrowsErrorAsync(try await scanner.applyPairingURL(Self.tokenLink)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .duplicateInstallation(profileName: healthy.displayName))
+        }
+        XCTAssertEqual(reopened.connectionProfiles, original)
+        XCTAssertNil(reopened.activeConnectionProfile)
+        XCTAssertTrue(reopened.needsCredentialRepair(for: interrupted.id))
+        XCTAssertFalse(reopened.needsCredentialRepair(for: healthy.id))
     }
 
     func testInvalidCredentialRollbackStaysBlockedOnRelaunchUntilVerifiedCommit() async throws {

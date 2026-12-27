@@ -317,15 +317,34 @@ final class TailcatExperimentController: ObservableObject {
     private var activeSessionFailureProfileID: String?
     private var deferredRouteHost: HostScope?
 
+    /// 托管默认值与用户当前仅使用一次的线路可能不同。失败时要一起恢复。
+    private struct PreviousPairingRoute {
+        let enabled: Bool
+        let address: String
+        let legacyAddress: String?
+        let temporary: ConnectionProfileRoute?
+    }
+
+    private func routeBeforePairing(_ appStore: AppStore, legacyAddress: String?) -> PreviousPairingRoute {
+        let temporary: ConnectionProfileRoute?
+        if case .usingTemporaryRoute(let route) = state,
+           route.usesTailcat == appStore.isTailcatExperimentModeEnabled {
+            temporary = route
+        } else {
+            temporary = nil
+        }
+        return PreviousPairingRoute(
+            enabled: isEnabled, address: address, legacyAddress: legacyAddress, temporary: temporary
+        )
+    }
+
     private struct PendingPairing {
         let generation: UInt64
         let previousActiveProfileID: String?
         let stableAddress: String
         let localEndpoint: String
         let connectionStartedAt: Date
-        let previousEnabled: Bool
-        let previousAddress: String
-        let previousLegacyAddress: String?
+        let previousRoute: PreviousPairingRoute
         var targetProfileID: String?
         var previousProfileAddress: String?
         var freeAddress: String? = nil
@@ -934,10 +953,10 @@ final class TailcatExperimentController: ObservableObject {
             stableSelection = selection
         }
         let nodeProofClient = try? appStore.client()
-        let previousEnabled = isEnabled
-        let previousAddress = address
+        let previousRoute = routeBeforePairing(
+            appStore, legacyAddress: (try? tokenStore.loadTailcatExperimentAddress()) ?? ""
+        )
         let previousActiveProfileID = appStore.activeConnectionProfileID
-        let previousLegacyAddress = (try? tokenStore.loadTailcatExperimentAddress()) ?? ""
         var candidateEndpoint: String?
         var claimedManaged = false
         var preparedFreeAddress: String?
@@ -1042,9 +1061,7 @@ final class TailcatExperimentController: ObservableObject {
                 stableAddress: stableAddress,
                 localEndpoint: stableEndpoint,
                 connectionStartedAt: connectionStartedAt,
-                previousEnabled: previousEnabled,
-                previousAddress: previousAddress,
-                previousLegacyAddress: previousLegacyAddress,
+                previousRoute: previousRoute,
                 targetProfileID: nil,
                 previousProfileAddress: nil
             )
@@ -1056,9 +1073,7 @@ final class TailcatExperimentController: ObservableObject {
                 try? await runtime.discardPrepared(endpoint: candidateEndpoint)
             }
             await restoreAfterPairingFailure(
-                previousEnabled: previousEnabled,
-                previousAddress: previousAddress,
-                previousLegacyAddress: previousLegacyAddress,
+                previousRoute: previousRoute,
                 expectedGeneration: operationGeneration,
                 expectedActiveProfileID: previousActiveProfileID,
                 appStore: appStore
@@ -1249,8 +1264,7 @@ final class TailcatExperimentController: ObservableObject {
         guard !targetAddress.isEmpty else {
             throw PairingLinkError.missingTailcatAddress
         }
-        let previousEnabled = isEnabled
-        let previousAddress = address
+        let previousRoute = routeBeforePairing(appStore, legacyAddress: nil)
         let previousActiveProfileID = appStore.activeConnectionProfileID
         var candidateEndpoint: String?
         generation &+= 1
@@ -1277,9 +1291,7 @@ final class TailcatExperimentController: ObservableObject {
                 stableAddress: targetAddress,
                 localEndpoint: endpoint,
                 connectionStartedAt: now(),
-                previousEnabled: previousEnabled,
-                previousAddress: previousAddress,
-                previousLegacyAddress: nil,
+                previousRoute: previousRoute,
                 targetProfileID: nil,
                 previousProfileAddress: nil
             )
@@ -1289,9 +1301,7 @@ final class TailcatExperimentController: ObservableObject {
                 try? await runtime.discardPrepared(endpoint: candidateEndpoint)
             }
             await restoreAfterPairingFailure(
-                previousEnabled: previousEnabled,
-                previousAddress: previousAddress,
-                previousLegacyAddress: nil,
+                previousRoute: previousRoute,
                 expectedGeneration: operationGeneration,
                 expectedActiveProfileID: previousActiveProfileID,
                 appStore: appStore
@@ -1352,9 +1362,7 @@ final class TailcatExperimentController: ObservableObject {
             }
             self.pendingPairing = nil
             await restoreAfterPairingFailure(
-                previousEnabled: pendingPairing.previousEnabled,
-                previousAddress: pendingPairing.previousAddress,
-                previousLegacyAddress: pendingPairing.previousLegacyAddress,
+                previousRoute: pendingPairing.previousRoute,
                 expectedGeneration: pendingPairing.generation,
                 expectedActiveProfileID: pendingPairing.previousActiveProfileID,
                 appStore: appStore
@@ -1426,7 +1434,7 @@ final class TailcatExperimentController: ObservableObject {
             try? await runtime.stop(ifCurrentEndpoint: pendingPairing.localEndpoint)
             return
         }
-        let legacyWasAssigned = pendingPairing.previousLegacyAddress == pendingPairing.stableAddress
+        let legacyWasAssigned = pendingPairing.previousRoute.legacyAddress == pendingPairing.stableAddress
         if pendingPairing.targetProfileID != nil,
            appStore.connectionProfiles.count == 1 || legacyWasAssigned {
             try? tokenStore.deleteTailcatExperimentAddress()
@@ -1474,9 +1482,7 @@ final class TailcatExperimentController: ObservableObject {
             }
         }
         await restoreAfterPairingFailure(
-            previousEnabled: pendingPairing.previousEnabled,
-            previousAddress: pendingPairing.previousAddress,
-            previousLegacyAddress: pendingPairing.previousLegacyAddress,
+            previousRoute: pendingPairing.previousRoute,
             expectedGeneration: pendingPairing.generation,
             expectedActiveProfileID: pendingPairing.previousActiveProfileID,
             appStore: appStore
@@ -1804,9 +1810,7 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     private func restoreAfterPairingFailure(
-        previousEnabled: Bool,
-        previousAddress: String,
-        previousLegacyAddress: String?,
+        previousRoute: PreviousPairingRoute,
         expectedGeneration: UInt64,
         expectedActiveProfileID: String?,
         appStore: AppStore
@@ -1816,21 +1820,27 @@ final class TailcatExperimentController: ObservableObject {
         let restoredEndpoint = await runtime.currentEndpoint()
         guard expectedGeneration == generation,
               expectedActiveProfileID == appStore.activeConnectionProfileID else { return }
-        if let previousLegacyAddress {
+        if let previousLegacyAddress = previousRoute.legacyAddress {
             if previousLegacyAddress.isEmpty {
                 try? tokenStore.deleteTailcatExperimentAddress()
             } else {
                 try? tokenStore.saveTailcatExperimentAddress(previousLegacyAddress)
             }
         }
-        address = previousAddress
-        isEnabled = previousEnabled
-        if previousLegacyAddress != nil {
-            defaults.set(previousEnabled, forKey: Self.enabledKey)
+        address = previousRoute.address
+        isEnabled = previousRoute.enabled
+        if previousRoute.legacyAddress != nil {
+            defaults.set(previousRoute.enabled, forKey: Self.enabledKey)
         } else {
             defaults.removeObject(forKey: Self.enabledKey)
         }
-        guard previousEnabled, !previousAddress.isEmpty else {
+        if let route = previousRoute.temporary {
+            appStore.setTailcatExperimentModeEnabled(route.usesTailcat)
+            appStore.setTailcatExperimentEndpoint(route.usesTailcat ? restoredEndpoint : nil)
+            state = .usingTemporaryRoute(route)
+            return
+        }
+        guard previousRoute.enabled, !previousRoute.address.isEmpty else {
             appStore.setTailcatExperimentEndpoint(nil)
             appStore.setTailcatExperimentModeEnabled(false)
             state = isAvailable ? .disabled : .unavailable

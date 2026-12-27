@@ -621,6 +621,31 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertFalse(fixture.store.isTailcatExperimentModeEnabled)
     }
 
+    func testFailedExternalPairingPreservesTemporaryDirectRoute() async throws {
+        let fixture = try makeControllerFixture(startResults: [.failure(.startFailed)], managedProfile: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let app = fixture.store
+        let controller = fixture.controller
+        let usedFallback = await controller.useSavedRouteOnce(.tailscale, appStore: app)
+        XCTAssertTrue(usedFallback)
+        let previous = app.connectionEndpoint
+        let saved = app.activeConnectionProfile
+        let client = MockSessionStoreClient(projects: [], sessions: [], messagesResult: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: controller, clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+
+        await store.openPairingLink(try XCTUnwrap(URL(string: Self.freeTailcatPairingURL)))
+
+        XCTAssertNotNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfile, saved)
+        XCTAssertEqual(controller.state, .usingTemporaryRoute(.tailscale))
+        XCTAssertFalse(app.isTailcatExperimentModeEnabled)
+        XCTAssertTrue(app.connectionEndpoint == previous)
+    }
+
     func testForegroundRecoveryPreservesTemporaryManagedFallback() async throws {
         let fixture = try makeControllerFixture(
             startResults: [.success("http://127.0.0.1:49152")],

@@ -552,6 +552,10 @@ final class AppStore: ObservableObject {
         }
     }
 
+    func needsCredentialRepair(for profileID: String) -> Bool {
+        PendingHostCredential(profileID, in: defaults).isPending
+    }
+
     func prepareConnectionSettings(
         endpoint: String,
         token: String,
@@ -562,7 +566,7 @@ final class AppStore: ObservableObject {
         adoptsHostDeviceName: Bool = true,
         preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
-        if case .externalPairing = selection, token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if selection.requiresVerifiedTarget, token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw PairingLinkError.missingToken
         }
         let normalizedEndpoint = try Self.validatedEndpoint(endpoint)
@@ -600,7 +604,7 @@ final class AppStore: ObservableObject {
                 switch selection {
                 case .specified(let requested):
                     target = requested
-                case .externalPairing:
+                case .externalPairing, .recoverPending:
                     guard let routeVersionProbe else { throw ConnectionProfileError.installationIdentityRequired }
                     let response = try await routeVersionProbe(candidate, token, routeProbeTimeout)
                     try Task.checkCancellation()

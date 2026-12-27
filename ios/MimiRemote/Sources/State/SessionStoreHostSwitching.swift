@@ -39,6 +39,8 @@ struct ConnectionSwitchSupersession {
     var latestRequestID: UUID?
     /// 在途的换电脑可被改选；外部配对由后续导航撤销。
     var inFlightIsSwitch = false
+    /// 仅通知发起的切机受通知导航归属约束。保留意图直到回滚和隧道清理完成。
+    var notificationIntent: UUID?
     /// 等在途变更回收的请求，变更结束时统一唤醒。
     var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 }
@@ -221,7 +223,8 @@ extension SessionStore {
         try await performPreparedConnectionChange {
             try await self.appStore.prepareConnectionSettings(
                 endpoint: endpoint,
-                token: token
+                token: token,
+                selection: self.appStore.inAppPairingSelection()
             )
         }
     }
@@ -274,6 +277,7 @@ extension SessionStore {
         var committedActiveEndpoint: String?
         let didSwitch = try await performPreparedConnectionChange(
             switchTargetProfileID: id,
+            notificationIntent: notificationIntent,
             isNavigationCurrent: { notificationIntent.map(self.notificationNavigation.isCurrent) ?? true }
         ) {
             let prepared: PreparedConnectionSettings
@@ -590,11 +594,19 @@ extension SessionStore {
     func waitForRetiredPairingPreparation(
         waiterID: UUID = UUID(), isCurrent: () -> Bool
     ) async throws {
-        // 新链接和通知定位只等待已撤销外链的清理，不排到其它连接操作后面。
-        if let generation = externalPairingPreparationGeneration,
-           generation == inFlightConnectionChangeGeneration,
-           generation != connectionChangeGeneration {
-            await waitForConnectionChange(generation, waiterID: waiterID, isCurrent: isCurrent)
+        // 旧通知可能已经开始切机。只等待已撤销的通知或外链清理，显式操作仍然互斥。
+        if let generation = inFlightConnectionChangeGeneration {
+            let retiredLink = generation == externalPairingPreparationGeneration
+                && generation != connectionChangeGeneration
+            let retiredNotification = connectionSwitchSupersession.notificationIntent.map {
+                !notificationNavigation.isCurrent($0)
+            } ?? false
+            if retiredNotification, generation == connectionChangeGeneration {
+                invalidatePreparedConnectionChange()
+            }
+            if retiredLink || retiredNotification {
+                await waitForConnectionChange(generation, waiterID: waiterID, isCurrent: isCurrent)
+            }
         }
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
@@ -638,7 +650,7 @@ extension SessionStore {
         ) {
             let link = try TailcatPairingLink.parse(url)
             let selection: ConnectionProfileSelection = pairingLinkAttempt == nil
-                ? .specified(.currentOrNew(displayName: nil))
+                ? self.appStore.inAppPairingSelection(for: link)
                 : .externalPairing(expectedInstallationID: link?.managedMacInstallationID)
             if link != nil {
                 guard let controller = self.tailcatExperimentController else {
@@ -666,14 +678,14 @@ extension SessionStore {
         ) {
             try context?.checkCurrent(in: self.appStore)
             guard let controller = self.tailcatExperimentController,
-                  try TailcatPairingLink.parse(url) != nil else {
+                  let link = try TailcatPairingLink.parse(url) else {
                 throw ManagedConnectionDeviceStoreError.managedQRCodeRequired
             }
             return try await controller.preparePairingURL(
                 url,
                 appStore: self.appStore,
-                selection: .specified(context.map { .existingProfile(id: $0.profile.id) }
-                    ?? .currentOrNew(displayName: nil)),
+                selection: context.map { .specified(.existingProfile(id: $0.profile.id)) }
+                    ?? self.appStore.inAppPairingSelection(for: link),
                 requiresManagedAuthorization: true,
                 preservingEndpoint: context?.profile.endpoint
             )
@@ -724,6 +736,7 @@ extension SessionStore {
     @discardableResult
     func performPreparedConnectionChange(
         switchTargetProfileID: String? = nil,
+        notificationIntent: UUID? = nil,
         isNavigationCurrent: @escaping () -> Bool = { true },
         pairingLinkAttemptID: UUID? = nil,
         _ prepare: @escaping () async throws -> PreparedConnectionSettings
@@ -736,6 +749,7 @@ extension SessionStore {
             externalPairingPreparationGeneration = operationGeneration
         }
         if let switchTargetProfileID {
+            connectionSwitchSupersession.notificationIntent = notificationIntent
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
         }
@@ -835,6 +849,7 @@ extension SessionStore {
         inFlightConnectionChangeGeneration = nil
         externalPairingPreparationGeneration = nil
         connectionSwitchSupersession.inFlightIsSwitch = false
+        connectionSwitchSupersession.notificationIntent = nil
         let waiters = connectionSwitchSupersession.idleWaiters.values
         connectionSwitchSupersession.idleWaiters.removeAll()
         waiters.forEach { $0.resume() }

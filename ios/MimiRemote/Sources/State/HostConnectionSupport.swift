@@ -403,11 +403,17 @@ typealias ConnectionRouteVersionProbe = (_ endpoint: String, _ token: String, _ 
 typealias LocalAgentProbe = (_ endpoint: String, _ timeout: TimeInterval) async throws -> Void
 typealias LocalAgentPairingClaim = (_ endpoint: String, _ timeout: TimeInterval) async throws -> String
 
-/// 显式添加、修复、切换都要遵守指定目标。只有系统外链在认证后才决定目标。
+/// 显式添加、修复和切换遵守指定目标。系统外链与首次连接页的中断恢复先认证再选定档案。
 /// 选定后下游只接受 PreparedConnectionProfileTarget，提交阶段不再重新选择。
 enum ConnectionProfileSelection {
     case specified(PreparedConnectionProfileTarget)
     case externalPairing(expectedInstallationID: String?)
+    case recoverPending(expectedInstallationID: String?)
+
+    var requiresVerifiedTarget: Bool {
+        if case .specified = self { return false }
+        return true
+    }
 }
 
 extension AppStore {
@@ -431,6 +437,14 @@ extension AppStore {
             .version(timeout: min(timeout, 2))
     }
 
+    func inAppPairingSelection(for link: TailcatPairingLink? = nil) -> ConnectionProfileSelection {
+        guard activeConnectionProfileID == nil,
+              connectionProfiles.contains(where: { needsCredentialRepair(for: $0.id) }) else {
+            return .specified(.currentOrNew(displayName: nil))
+        }
+        return .recoverPending(expectedInstallationID: link?.managedMacInstallationID)
+    }
+
     func resolveProfileTarget(
         _ selection: ConnectionProfileSelection, version: VersionResponse
     ) throws -> (target: PreparedConnectionProfileTarget, installationID: String) {
@@ -441,7 +455,10 @@ extension AppStore {
         switch selection {
         case .specified(let requested):
             target = requested
-        case .externalPairing(let expected):
+        case .externalPairing(let expected), .recoverPending(let expected):
+            if case .recoverPending = selection, activeConnectionProfileID != nil {
+                throw CancellationError()
+            }
             // unbound 是本地尚未绑定的缓存标识，不能认作远端的安装身份。
             guard !installationID.hasPrefix("unbound:") else {
                 throw ConnectionProfileError.installationIdentityRequired
@@ -453,6 +470,10 @@ extension AppStore {
             if let saved = connectionProfiles.first(where: {
                 Self.normalizedInstallationID($0.installationID) == installationID
             }) {
+                // 首次连接页只有遇到上次写入中断的同一台电脑才能复用。普通重复仍拒绝。
+                if case .recoverPending = selection, !needsCredentialRepair(for: saved.id) {
+                    throw ConnectionProfileError.duplicateInstallation(profileName: saved.displayName)
+                }
                 target = .existingProfile(id: saved.id)
             } else {
                 // 未绑定身份的旧档案留给用户显式修复，重名或同址都不能认领。
