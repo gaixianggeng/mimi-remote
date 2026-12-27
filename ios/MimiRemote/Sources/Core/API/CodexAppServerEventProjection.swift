@@ -47,12 +47,14 @@ extension CodexAppServerSessionRuntime {
         return Date().timeIntervalSince(at) < historyDowngradeGraceInterval
     }
 
-    func emit(_ event: AgentEvent) {
+    func emit(_ event: AgentEvent, updatesSessionIndexes: Bool = true) {
         let sessionID = sessionID(from: event)
         guard let sessionID else {
             return
         }
-        publishMemberActivity(event, sessionID: sessionID)
+        if updatesSessionIndexes {
+            publishMemberActivity(event, sessionID: sessionID)
+        }
         if let mailboxes = eventMailboxesBySessionID[sessionID], !mailboxes.isEmpty {
             var hasDeferredStateReplay = false
             for (token, mailbox) in mailboxes {
@@ -69,7 +71,9 @@ extension CodexAppServerSessionRuntime {
             // 建议只给当前可见会话，不缓冲到下一次打开，也不影响会话列表。
             if case .promptSuggestion = event { return }
             // 没有页面订阅的会话：状态变化仍要让列表看到，缓冲区照旧保留，供随后打开详情时回放。
-            notifySessionIndex(for: event, sessionID: sessionID)
+            if updatesSessionIndexes {
+                notifySessionIndex(for: event, sessionID: sessionID)
+            }
             var events = bufferedEventsBySessionID[sessionID] ?? []
             let generation = bufferedEventGenerationBySessionID[sessionID, default: 0]
             if let previous = events.last,
@@ -690,10 +694,10 @@ extension CodexAppServerSessionRuntime {
     func applyAccountRateLimit(_ summary: RateLimitSummary) {
         accountRateLimit = summary
         for sessionID in Array(contextsBySessionID.keys) {
-            if let session = withUpdatedSession(sessionID, update: { item in
-                item.rateLimit = summary
-            }) {
-                emit(.session(session))
+            // 额度是账号信息。点读的详情可以更新额度和回放缓冲，不能据此确认目录里的待同步行。
+            contextsBySessionID[sessionID]?.session.rateLimit = summary
+            if let session = contextsBySessionID[sessionID]?.session {
+                emit(.session(session), updatesSessionIndexes: false)
             }
         }
     }

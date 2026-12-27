@@ -1564,6 +1564,71 @@ extension SessionIndexDiskCacheTests {
         await store.sessionIndexDiskCachePersistTask?.value
     }
 
+    func testMixedHostRoundTripKeepsLiveSelectionAndOnlyRehydratesUnconfirmedWorkspaceAsPreview() async throws {
+        let (app, host) = try await makeConfiguredAppStore(profileID: "mixed-a")
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let captured = now.addingTimeInterval(-300)
+        let x = AgentWorkspace(id: "work-x", name: "X", path: "/work/x", lastOpenedAt: now)
+        let y = AgentWorkspace(id: "work-y", name: "Y", path: "/work/y", lastOpenedAt: captured)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([x, y], profileID: host)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        XCTAssertTrue(disk.save(profileID: host, records: [
+            makeCachedRecord(id: "live-x", projectID: x.id, recencyAt: captured),
+            makeCachedRecord(id: "waiting-y", projectID: y.id, status: "running", recencyAt: captured)
+        ], capturedAt: captured))
+        let live = cachedWorkspaceRow("live-x", in: x)
+        let client = MockSessionStoreClient(
+            projects: [x.project, y.project], sessions: [],
+            workspaceSessionsError: [y.id: URLError(.timedOut)]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["live-x", "waiting-y"])
+        store.reloadRecentWorkspaces()
+        let current = try XCTUnwrap(store.workspacesByID[x.id])
+        store.setSelectedProjectID(current.id)
+        XCTAssertTrue(store.applyWorkspaceSessionFirstPage(
+            workspace: current, page: SessionsPage(sessions: [live], nextCursor: "older-x", hasMore: true),
+            consistency: .authoritative
+        ))
+        let timeout = await store.sessionLibraryPage(workspace: y, consistency: .authoritative)
+        XCTAssertNil(timeout.page)
+        store.commitSelection(projectID: x.id, sessionID: live.id, reason: .userOpen)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(store.selectedSessionID, live.id)
+        XCTAssertEqual(store.sessionPageCursorByProjectID[x.id], "older-x")
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["waiting-y"])
+        XCTAssertEqual(store.sessionsByID[live.id]?.title, live.title)
+
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8788", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "mixed-b", displayName: "B"), installationID: "install-mixed-b"
+        ))
+        XCTAssertNil(store.sessionsByID[live.id])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.hostWarmSnapshotCache.snapshot(for: host) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.hostWarmSnapshotCache.snapshot(for: host)?.sessions.map(\.id), [live.id])
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .existingProfile(id: host), installationID: "install-mixed-a"
+        ))
+        XCTAssertEqual(store.selectedProjectID, x.id)
+        XCTAssertEqual(store.selectedSessionID, live.id)
+        XCTAssertEqual(store.sessionsByID[live.id]?.title, live.title)
+        XCTAssertEqual(store.sessionPageCursorByProjectID[x.id], "older-x")
+        XCTAssertEqual(store.sessionHasMoreByProjectID[x.id], true)
+        XCTAssertEqual(store.cachedPreviewSessionIDs, ["waiting-y"])
+        XCTAssertEqual(store.sessionIndexConfirmedAtByID["waiting-y"], captured)
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID["waiting-y"])
+    }
+
     func testHostSwitchDuringHorizontalScrollExcludesDeferredGlobalRevocationFromWarmAndDiskSnapshots() async throws {
         let (store, profileID) = try await makeStoreWithDeferredGlobalRevocation()
         _ = try await store.commitPreparedConnection(PreparedConnectionSettings(

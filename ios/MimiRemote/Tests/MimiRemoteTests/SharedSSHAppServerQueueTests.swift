@@ -2047,3 +2047,96 @@ private func prepareEmptySharedThread(
     _ = try await createTask.value
     return transport
 }
+
+extension SessionIndexDiskCacheTests {
+    func testPreviewQueueIgnoresAccountQuotaUntilThreadStatusPush() async throws {
+        // 走真实 bundle、列表观察者与恢复流程，只替换 RPC 传输。
+        let app = makeIsolatedAppStore()
+        let project = makeProject(id: "quota-root")
+        let workspace = AgentWorkspace(project: project)
+        let profile = "quota-host"
+        let id = "quota-preview"
+        let endpoint = "https://preview.example.test"
+        let credential = UUID().uuidString
+        let target = PreparedConnectionProfileTarget.newProfile(id: profile, displayName: "Fixture")
+        let transport = FakeCodexAppServerTransport()
+        let bundle = AppServerRuntimeBundle(
+            endpoint: endpoint, token: credential,
+            preparedConfig: makeDirectAppServerConfig(project: project, allowedMethods: [
+                "initialize", "initialized", "thread/list", "thread/read", "thread/resume", "account/rateLimits/read", "turn/start"
+            ]),
+            transportFactory: { transport }
+        )
+        let lease = PreparedHostLease(
+            endpoint: endpoint, installationID: profile, profileTarget: target,
+            profileRevision: nil, tokenFingerprint: connectionCredentialFingerprint(credential)
+        )
+        try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: endpoint, activeEndpoint: endpoint, token: credential, profileTarget: target,
+            installationID: profile,
+            hostContext: PreparedHostContext(lease: lease, runtimeBundle: bundle, expiresAt: Date().addingTimeInterval(60)),
+            capabilityNegotiation: .init(wasNegotiated: true, declared: [], statuses: [])
+        ))
+        addTeardownBlock { await bundle.shutdownForHostSwitch() }
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profile)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        XCTAssertTrue(cache.save(profileID: profile, records: [
+            makeCachedRecord(id: id, projectID: workspace.id, status: "running", recencyAt: Date())
+        ], capturedAt: Date()))
+        let disk = FileQueuedTurnStore(directoryURL: makeTempDirectory())
+        let waiting = QueuedTurnEntry(
+            sessionID: id, projectID: workspace.id, payload: CodexAppServerTurnPayload(prompt: "next"),
+            clientMessageID: "queued", intent: .standard, expectedTurnID: "prior"
+        )
+        try disk.save(.init(profileID: app.notificationRoutingProfileID, queuesBySessionID: [id: [waiting]]))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, queuedTurnStore: disk,
+            clientFactory: { CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle) },
+            webSocketFactory: { MultiRuntimeSessionWebSocketClient(bundle: bundle) },
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(app.activeRuntimeBundle === bundle)
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        let recovery = Task { @MainActor in await store.reconcilePersistedQueuedTurns() }
+        try await initializeFakeTransport(transport)
+        let read = try await waitForFakeAppServerRequest(transport, method: "thread/read")
+        let thread = appServerThreadJSON(id: id, cwd: project.path, source: "appServer", updatedAt: 1_780_490_700)
+        transportResponse(transport, id: read.id, result: #"{"thread":\#(thread)}"#)
+        let quota = try await waitForFakeAppServerRequest(transport, method: "account/rateLimits/read")
+        await recovery.value
+        let observer = await bundle.codex.sessionIndexObserver
+        XCTAssertNotNil(observer)
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        XCTAssertNil(store.queuedSessionSockets[id])
+        let refresh = await bundle.codex.rateLimitRefreshTask
+        transportResponse(transport, id: quota.id, result: #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}}"#)
+        let summary = await refresh?.value
+        XCTAssertEqual(summary?.primaryUsedPercent, 42)
+        // 额度任务已经返回，等它此前投递的主线程列表回调执行，再打开真正的状态推送。
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        // 只在额度没有误唤醒队列时补发真正的线程状态，否则一路观察是否已经发出 turn/start。
+        let stillPreview = store.isCachedPreviewSession(id)
+        if stillPreview {
+            XCTAssertNil(store.queuedSessionSockets[id])
+            XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+            transport.enqueue(#"{"method":"thread/status/changed","params":{"threadId":"\#(id)","status":{"type":"idle"}}}"#)
+        }
+        let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+        transportResponse(transport, id: resume.id, result: #"{"thread":\#(thread)}"#)
+        let turn = try await waitForFakeAppServerRequest(transport, method: "turn/start")
+        XCTAssertEqual(turn.params?["threadId"]?.stringValue, id)
+        XCTAssertEqual(turn.params?["clientUserMessageId"]?.stringValue, waiting.clientMessageID)
+        transportResponse(transport, id: turn.id, result: #"{"turn":{"id":"next-turn","status":"inProgress","items":[]}}"#)
+        try await waitForSessionReplay("恢复项已收到发送回执", id) { store.queuedTurns(sessionID: id).isEmpty }
+        let requests = await appServerRequests(transport)
+        XCTAssertEqual(requests.filter { $0.method == "turn/start" }.count, 1)
+        XCTAssertFalse(requests.contains { $0.method == "thread/list" })
+        XCTAssertTrue(stillPreview, "仅收到账号额度、还没有线程状态推送时已触发 turn/start")
+        XCTAssertFalse(store.isCachedPreviewSession(id))
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+}

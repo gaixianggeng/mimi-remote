@@ -912,8 +912,10 @@ extension SessionStore {
             if !replacedInstallationForSameProfile && !mustDiscardPreviousIndex {
                 flushPendingSessionIndexDiskCachePersist(for: previousHostScope)
             }
-            if replacedInstallationForSameProfile || mustDiscardPreviousIndex || !cachedPreviewSessionIDs.isEmpty {
-                // 尚未联机替换的预览不能晋升为暖快照，否则切回时会丢失标记并误判为刚完成。
+            // 暖快照已过滤尚未确认的预览。保留其他目录的联机会话、当前选择和翻页位置。
+            // 纯预览主机切回时仍走磁盘回放，以恢复只读标记和上次确认时间。
+            let onlyPreviews = !cachedPreviewSessionIDs.isEmpty && previousWarmSnapshot.sessions.isEmpty
+            if replacedInstallationForSameProfile || mustDiscardPreviousIndex || onlyPreviews {
                 hostWarmSnapshotCache.remove(profileID: previousProfileID)
             } else {
                 Task {
