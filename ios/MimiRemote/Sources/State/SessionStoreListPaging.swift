@@ -30,7 +30,8 @@ extension SessionStore {
         isBackgroundPoll: Bool = false
     ) async {
         let canReportForeground: () -> Bool = {
-            foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
+            (foregroundLease.map(self.isSelectionLeaseCurrent) ?? true)
+                && (clearErrorOnSuccess || self.errorMessage == nil)
         }
         var projectID = projectID
         guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
@@ -150,7 +151,8 @@ extension SessionStore {
                     error: error,
                     runtime: runtime,
                     consistency: consistency,
-                    reportForeground: canReportForeground()
+                    reportForeground: canReportForeground(),
+                    canApplyAfterAvailabilityCheck: { clearErrorOnSuccess || canReportForeground() }
                 )
             }
         }

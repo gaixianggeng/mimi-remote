@@ -373,6 +373,33 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         }
     }
 
+    /// 手动重试还会等待旧探测退出，必须在第一次挂起前记住原来的选择和错误。
+    struct RecoveryRequest {
+        let selection: SessionSelectionLease
+        let hostErrorRevision: UInt64?
+
+        @MainActor
+        init(_ store: SessionStore) {
+            selection = store.currentSelectionLease()
+            guard let message = store.errorMessage, store.errorMessageOrigin != .writerConflict,
+                  store.errorPresentation?.category != .policyRejected else {
+                hostErrorRevision = nil
+                return
+            }
+            // 早期连接路径也会以默认来源写入本地化的超时说明。
+            if store.errorMessageOrigin == .connectionProbe || store.appStore.lastError == message
+                || store.appStore.connectionStatus == .failed(message) {
+                hostErrorRevision = store.errorMessageRevision
+            } else if selection.sessionID == nil, case .failed(let reason) = store.appStore.connectionStatus,
+                      UserFacingError.category(forRawMessage: reason) == .timedOut,
+                      UserFacingError.category(forRawMessage: message) == .timedOut {
+                hostErrorRevision = store.errorMessageRevision
+            } else {
+                hostErrorRevision = nil
+            }
+        }
+    }
+
     @discardableResult
     func performManualRetry(
         appStore: AppStore,
@@ -403,6 +430,8 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             manualRetryTask = nil
         }
 
+        let request = RecoveryRequest(sessionStore)
+        let errorRevisionAtTap = sessionStore.errorMessageRevision
         isManualRetryInFlight = true
         let task = Task<Bool, Never> { @MainActor in
             // 取消不是同步释放。旧自动预检未退出前，同一主机的强制预检会被拒绝。
@@ -410,11 +439,16 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             guard !Task.isCancelled, scope.canVerifyAfterRouteChange(appStore),
                   sessionStore.connectionChangeGeneration == changeGeneration,
                   !sessionStore.isConnectionChangeInProgress else { return false }
+            // 自动预检会暂时把原机错误换成 .testing。取消后只重新识别点击时的同一条错误。
+            let canRecheck = draining != nil && request.hostErrorRevision == nil
+                && errorRevisionAtTap == sessionStore.errorMessageRevision
+                && sessionStore.isSelectionLeaseCurrent(request.selection)
             return await Self.performUnifiedRecovery(
                 mode: .manual,
                 appStore: appStore,
                 sessionStore: sessionStore,
                 tailcatController: tailcatController,
+                request: canRecheck ? RecoveryRequest(sessionStore) : request,
                 refreshActiveWorkspace: refreshActiveWorkspace
             )
         }
@@ -434,6 +468,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         appStore: AppStore,
         sessionStore: SessionStore,
         tailcatController: TailcatExperimentController?,
+        request: RecoveryRequest? = nil,
         refreshActiveWorkspace: (@MainActor () async -> Void)? = nil
     ) async -> Bool {
         guard !Task.isCancelled,
@@ -467,7 +502,8 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         let probe = ConnectionProbeScope(appStore)
         let scope = probe.host
         let changeGeneration = sessionStore.connectionChangeGeneration
-        let selection = sessionStore.currentSelectionLease()
+        let request = request ?? RecoveryRequest(sessionStore)
+        let selection = request.selection
         let pathGeneration = sessionStore.networkPathGeneration
 
         func isStillValid() -> Bool {
@@ -479,7 +515,10 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 && sessionStore.connectionChangeGeneration == changeGeneration
                 && !sessionStore.isConnectionChangeInProgress
                 && !sessionStore.isAppInBackground
-                && (mode == .manual || !sessionStore.isNetworkUnavailable)
+                // 终态通知可能早于目录返回，SwiftUI 的 onChange 还没来得及取消本轮。
+                && (mode == .manual || (!sessionStore.isNetworkUnavailable
+                    && sessionStore.errorPresentation?.category != .policyRejected
+                    && sessionStore.errorPresentation?.category != .authenticationExpired))
         }
 
         let warmUpToken = mode == .manual
@@ -532,9 +571,11 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             automaticCoordinator?.attemptPhase = .refreshing
         }
 
-        // 预检已确认当前主机恢复连通；先清掉恢复前遗留的旧错误，避免无 selectedProjectID 或
-        // 静默刷新走 refreshWorkspaceCatalog 时把陈旧错误留在列表状态里。后续刷新若产生新错误会重新写入。
-        sessionStore.setErrorMessage(nil)
+        // 主机预检只能确认本次重试前的连接失败已经恢复，不能替会话确认新错误已解决。
+        if request.hostErrorRevision == sessionStore.errorMessageRevision,
+           sessionStore.isSelectionLeaseCurrent(selection) {
+            sessionStore.setErrorMessage(nil)
+        }
 
         let hasVisibleSessions = !sessionStore.sessions.isEmpty
         let needsWorkspaceCatalog = sessionStore.loadedWorkspaceCatalogScope != scope
@@ -546,7 +587,9 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                     sessionStore.loadedWorkspaceCatalogScope = scope
                 }
             } else {
-                _ = await sessionStore.refreshAll(autoAttach: sessionStore.selectedProjectID == nil)
+                _ = await sessionStore.refreshAll(
+                    autoAttach: selection.projectID == nil, recoverySelection: selection, preserveSessionErrors: true
+                )
             }
             guard isStillValid() else { return false }
         }
@@ -559,8 +602,12 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             await refreshActiveWorkspace()
             guard isStillValid() else { return false }
         }
-        if mode == .automatic || !needsWorkspaceCatalog {
-            await sessionStore.refreshSelectedProjectSessions(showLoading: false)
+        if mode == .automatic || !needsWorkspaceCatalog,
+           let projectID = selection.projectID, sessionStore.isSelectionLeaseCurrent(selection) {
+            await sessionStore.refreshSessions(
+                forProjectID: projectID, showLoading: false, clearErrorOnSuccess: false,
+                activatesProject: false, foregroundLease: selection
+            )
             guard isStillValid() else { return false }
         }
         await sessionStore.refreshSessionLibraryIndex(authoritative: mode == .manual)

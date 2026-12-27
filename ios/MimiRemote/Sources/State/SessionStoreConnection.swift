@@ -2806,6 +2806,7 @@ extension SessionStore {
         }
         // 后台提交的业务错误属于原会话，不能借当前选择误禁用另一个会话或覆盖其提示。
         guard sessionID == nil || sessionID == selectedSessionID else { return }
+        if value != nil { errorMessageRevision &+= 1 }
         let userFacingValue: String?
         if activeWriterConflict {
             userFacingValue = L10n.text("ui.codex_active_writer_conflict")

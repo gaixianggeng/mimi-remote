@@ -711,7 +711,8 @@ extension SessionStore {
     func refreshAll(
         autoAttach: Bool = false,
         preparesForegroundRuntime: Bool = false,
-        recoverySelection: SessionSelectionLease? = nil
+        recoverySelection: SessionSelectionLease? = nil,
+        preserveSessionErrors: Bool = false
     ) async -> ConnectionFirstLoadOutcome {
         guard !Task.isCancelled else { return .cancelled }
 #if DEBUG
@@ -733,6 +734,10 @@ extension SessionStore {
         let hostScope = probeScope.host
         func isCurrent() -> Bool {
             !Task.isCancelled && probeScope == ConnectionProbeScope(appStore)
+        }
+        // 主机恢复已清理自己的旧错误。目录请求返回时不能清掉会话拒绝或重建被拒绝的订阅。
+        func canUpdateForeground(_ lease: SessionSelectionLease) -> Bool {
+            isSelectionLeaseCurrent(lease) && (!preserveSessionErrors || errorMessage == nil)
         }
         var didObserveHost = false
         var shouldRefreshSessionLibrary = false
@@ -810,7 +815,7 @@ extension SessionStore {
             let projectID = requestedProjectID.flatMap { id in
                 sidebarProjectsByID[id] == nil ? nil : id
             } ?? (autoAttach && !keepsUnassignedDraft ? sidebarProjects.first?.id : nil)
-            if isSelectionLeaseCurrent(requestedSelectionLease),
+            if canUpdateForeground(requestedSelectionLease),
                selectedProjectID != projectID {
                 // 启动时可以补齐默认工作区，但只能在用户尚未产生新导航时提交。
                 if selectedSessionID != nil {
@@ -826,7 +831,7 @@ extension SessionStore {
                 }
             }
             guard let projectID else {
-                if isSelectionLeaseCurrent(foregroundLease) {
+                if canUpdateForeground(foregroundLease) {
                     if selectedSessionID != nil, !keepsUnassignedDraft {
                         _ = commitSelection(
                             projectID: nil,
@@ -855,7 +860,7 @@ extension SessionStore {
             )
             defer { finishSessionFirstPageRequest(projectID: projectID, token: requestToken ?? 0) }
             guard let workspace = workspacesByID[projectID] else {
-                if isSelectionLeaseCurrent(foregroundLease) {
+                if canUpdateForeground(foregroundLease) {
                     _ = commitSelection(
                         projectID: nil,
                         sessionID: nil,
@@ -908,7 +913,7 @@ extension SessionStore {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
             }
 
-            if isSelectionLeaseCurrent(foregroundLease),
+            if canUpdateForeground(foregroundLease),
                let selectedSessionID = foregroundLease.sessionID,
                let session = sessionsByID[selectedSessionID],
                session.projectID == foregroundLease.projectID {
@@ -924,7 +929,7 @@ extension SessionStore {
             await reconcilePersistedQueuedTurns()
             guard isCurrent() else { return .cancelled }
             ensureAllQueuedSessionMonitoring()
-            if isSelectionLeaseCurrent(foregroundLease) {
+            if canUpdateForeground(foregroundLease) {
                 setStatusMessage(L10n.format(
                     "ui.counts_joined",
                     L10n.plural("ui.recent_workspaces_loaded_count", count: sidebarProjects.count),
@@ -959,10 +964,12 @@ extension SessionStore {
                     error: error,
                     runtime: activeRuntime,
                     consistency: consistency,
-                    reportForeground: isSelectionLeaseCurrent(foregroundLease),
-                    canApplyAfterAvailabilityCheck: isCurrent
+                    reportForeground: canUpdateForeground(foregroundLease),
+                    canApplyAfterAvailabilityCheck: {
+                        isCurrent() && (!preserveSessionErrors || canUpdateForeground(foregroundLease))
+                    }
                 )
-            } else if isSelectionLeaseCurrent(foregroundLease) {
+            } else if canUpdateForeground(foregroundLease) {
                 setErrorMessage(for: error, origin: .connectionProbe)
             }
         }

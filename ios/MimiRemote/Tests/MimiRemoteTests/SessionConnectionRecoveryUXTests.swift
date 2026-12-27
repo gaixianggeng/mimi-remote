@@ -681,6 +681,123 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         XCTAssertEqual(coordinator.lastAutoRecoverySuccessRevision, 1)
     }
 
+    func testFailedAddDoesNotStealStatusFromCancellingAutoPreflight() async throws {
+        let suite = "SessionRecovery.AddWhileTesting.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let probe = AsyncStepGate()
+        let candidate = AsyncStepGate()
+        let target = "https://candidate.example.invalid"
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { endpoint, _, _ in
+                if endpoint == target {
+                    await candidate.wait()
+                    throw URLError(.cannotConnectToHost)
+                }
+                await probe.wait()
+                try Task.checkCancellation()
+            }
+        )
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://current.example.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "current", displayName: "Current")
+        ))
+        app.connectionStatus = .failed("timeout")
+        app.lastError = "timeout"
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+        func input() -> SessionConnectionAutoRecoveryInput {
+            .make(isSceneActive: true, appStore: app, sessionStore: store, tailcatController: nil)
+        }
+        var finished = false
+        coordinator.reconcile(input: input(), currentInput: { input() }) {
+            defer { finished = true }
+            return await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                mode: .automatic, automaticCoordinator: coordinator,
+                appStore: app, sessionStore: store, tailcatController: nil
+            )
+        }
+        await probe.waitUntilEntered()
+        let revision = app.connectionStatusRevision
+        XCTAssertEqual(app.connectionStatus, .testing)
+        let adding = Task {
+            try await store.addConnectionProfile(endpoint: target, token: UUID().uuidString, displayName: "Candidate")
+        }
+        await candidate.waitUntilEntered()
+        XCTAssertTrue(input().isConnectionChangeInProgress)
+        coordinator.reconcile(input: input(), currentInput: { input() }, attemptRecovery: { false })
+        await candidate.release()
+        do {
+            _ = try await adding.value
+            XCTFail("不可达的候选不应提交")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cannotConnectToHost)
+        }
+        XCTAssertEqual(app.connectionStatusRevision, revision, "失败的新增候选不能重写原机的检测中状态")
+        await probe.release()
+        await waitUntilCondition { finished }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(app.connectionStatus, .failed("timeout"))
+        XCTAssertTrue(input().canScheduleAutoRecovery)
+    }
+
+    func testManualTakeoverClearsOnlyTheOriginalLocalizedTimeout() async throws {
+        for newCallback in [false, true] {
+            let suite = "SessionRecovery.Handoff.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let gate = AsyncStepGate()
+            var probes = 0
+            let app = AppStore(
+                defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false, routeProbe: { _, _, _ in
+                    probes += 1
+                    if probes == 1 {
+                        await gate.wait()
+                        try Task.checkCancellation()
+                    }
+                }
+            )
+            app.endpoint = "https://recovery.example.invalid"
+            app.token = UUID().uuidString
+            app.connectionStatus = .failed("request timed out")
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+                clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.loadedWorkspaceCatalogScope = app.activeHostScope
+            store.setErrorMessage("请求超时。")
+            let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+            let input = makeAutoRecoveryInput(hostScope: app.activeHostScope)
+            coordinator.reconcile(input: input, currentInput: { input }) {
+                await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                    mode: .automatic, automaticCoordinator: coordinator,
+                    appStore: app, sessionStore: store, tailcatController: nil
+                )
+            }
+            await waitUntilCondition { probes == 1 }
+            XCTAssertEqual(app.connectionStatus, .testing)
+            let retry = Task { @MainActor in
+                await coordinator.performManualRetry(appStore: app, sessionStore: store, tailcatController: nil)
+            }
+            await waitUntilCondition { coordinator.isManualRetryInFlight }
+            XCTAssertTrue(coordinator.isManualRetryInFlight)
+            if newCallback { store.setErrorMessage("请求超时。") }
+            await gate.release()
+            let recovered = await retry.value
+            XCTAssertTrue(recovered)
+            XCTAssertEqual(probes, 2)
+            XCTAssertEqual(store.errorMessage, newCallback ? "请求超时。" : nil)
+        }
+    }
+
     func testManualRetryWaitsForAutomaticPreflightAndRejectsReplacedCredentials() async throws {
         enum Handoff { case unchanged, replacedCredentials, background }
         for handoff in [Handoff.unchanged, .replacedCredentials, .background] {
@@ -1078,6 +1195,179 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             coordinator.isScheduled
         }
         XCTAssertTrue(coordinator.isScheduled, "凭据解锁并退出后台态后必须自动开始调度恢复")
+    }
+
+    func testSuccessfulHostRetryKeepsNewSessionRejectionReceivedDuringPreflight() async throws {
+        let suite = "SessionRecovery.NewRejection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = AsyncStepGate()
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in await gate.wait() }
+        )
+        app.endpoint = "https://recovery.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("timeout")
+        let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+        let session = makeSession(id: "selected", project: project)
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { MockSessionStoreClient(projects: [project], sessions: [session]) },
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        defer { store.disconnectWebSocket() }
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.connectWebSocket(session, allowNonRunning: true)
+        store.setErrorMessage("timeout", origin: .connectionProbe)
+        let retry = Task { @MainActor in
+            await SessionConnectionAutoRecovery().performManualRetry(
+                appStore: app, sessionStore: store, tailcatController: nil
+            )
+        }
+        await gate.waitUntilEntered()
+        let policy = "-32080: gateway policy rejected thread/resume"
+        socket.emitStatus(.failed(policy))
+        await waitUntilCondition { store.errorPresentation?.category == .policyRejected }
+        let rejection = store.errorPresentation
+        XCTAssertEqual(rejection?.category, .policyRejected)
+        await gate.release()
+        _ = await retry.value
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertEqual(store.webSocketStatus, .failed(policy))
+        XCTAssertEqual(store.errorPresentation, rejection, "主机预检成功不能抹掉在途会话明确拒绝")
+    }
+
+    func testHostRetryKeepsIdenticalCallbackThroughSelectedProjectRefresh() async throws {
+        let suite = "SessionRecovery.IdenticalCallback.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = AsyncStepGate()
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in await gate.wait() }
+        )
+        app.endpoint = "https://recovery.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("timeout")
+        let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        store.setErrorMessage("timeout")
+        let retry = Task { @MainActor in
+            await SessionConnectionAutoRecovery().performManualRetry(
+                appStore: app, sessionStore: store, tailcatController: nil
+            )
+        }
+        await gate.waitUntilEntered()
+        store.setErrorMessage("timeout")
+        await gate.release()
+        let recovered = await retry.value
+        XCTAssertTrue(recovered)
+        XCTAssertTrue(client.requestedWorkspaceIDs.contains(project.id))
+        XCTAssertEqual(store.errorMessage, "timeout", "相同来源和相同文案的第二次写入仍属于新操作")
+    }
+
+    func testAutomaticRecoveryStopsWhenSelectedSessionRejectsDuringCatalogLoad() async throws {
+        let suite = "SessionRecovery.AutoPolicy.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = AsyncStepGate()
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        app.endpoint = "https://recovery.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("timeout")
+        let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+        let session = makeSession(id: "selected", project: project)
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], projectsHandler: {
+            await gate.wait()
+            return [project]
+        })
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults), clientFactory: { client },
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        defer { store.disconnectWebSocket() }
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        store.selectedSessionID = session.id
+        store.connectWebSocket(session, allowNonRunning: true)
+        let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(1)], sleep: { _ in })
+        func input() -> SessionConnectionAutoRecoveryInput {
+            .make(isSceneActive: true, appStore: app, sessionStore: store, tailcatController: nil)
+        }
+        coordinator.reconcile(input: input(), currentInput: { input() }) {
+            await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                mode: .automatic, automaticCoordinator: coordinator,
+                appStore: app, sessionStore: store, tailcatController: nil
+            )
+        }
+        await gate.waitUntilEntered()
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        socket.emitStatus(.failed("-32080: gateway policy rejected thread/resume"))
+        await waitUntilCondition { input().isPolicyRejected }
+        XCTAssertTrue(input().isPolicyRejected)
+        // 目录先于下一次 SwiftUI onChange 返回，自动恢复仍需自行识别新终态。
+        await gate.release()
+        await waitUntilCondition { !coordinator.isScheduled }
+        XCTAssertFalse(coordinator.isScheduled)
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
+        XCTAssertEqual(coordinator.lastAutoRecoverySuccessRevision, 0)
+        XCTAssertEqual(store.errorPresentation?.category, .policyRejected)
+    }
+
+    func testHostRetryKeepsWriterConflictArrivingWhileCatalogLoads() async throws {
+        let suite = "SessionRecovery.WriterDuringCatalog.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = AsyncStepGate()
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        app.endpoint = "https://recovery.example.invalid"
+        app.token = UUID().uuidString
+        app.connectionStatus = .failed("timeout")
+        let client = MockSessionStoreClient(projects: [], sessions: [], projectsHandler: {
+            await gate.wait()
+            return []
+        })
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.setErrorMessage("timeout", origin: .connectionProbe)
+        let retry = Task { @MainActor in
+            await SessionConnectionAutoRecovery().performManualRetry(
+                appStore: app, sessionStore: store, tailcatController: nil
+            )
+        }
+        await gate.waitUntilEntered()
+        XCTAssertNil(store.errorMessage, "已恢复的主机错误应在补目录前清掉")
+        store.setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
+        await gate.release()
+        let recovered = await retry.value
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(store.loadedWorkspaceCatalogScope, app.activeHostScope)
+        XCTAssertEqual(store.errorMessageOrigin, .writerConflict)
     }
 
     func testSuccessfulManualAndSilentRecoveryClearsStaleSessionStoreErrorMessage() async throws {

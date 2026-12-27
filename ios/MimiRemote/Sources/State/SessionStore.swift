@@ -169,6 +169,8 @@ final class SessionStore: ObservableObject {
     /// `statusMessage` 的可见呈现，见 `SessionStoreOperationFeedback.swift`（#508）。
     @Published var operationFeedback: OperationFeedback?
     @Published var errorMessage: String?
+    /// 记录每次有效错误写入，即使文案和分类完全相同也要让旧请求失去清除权。
+    var errorMessageRevision: UInt64 = 0
     /// `errorMessage` 的用户文案与技术详情；界面只读这一份，原始描述留给逻辑判断与诊断。
     @Published var errorPresentation: UserFacingError?
     /// `errorMessage` 当前这条的来源，由 `setErrorMessage` 维护。预热窗口只压探测失败，
