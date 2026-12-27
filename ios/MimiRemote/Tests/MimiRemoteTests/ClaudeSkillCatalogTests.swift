@@ -29,6 +29,36 @@ final class ClaudeSkillCatalogTests: XCTestCase {
         XCTAssertNil(store.capabilityErrorMessage)
     }
 
+    func testFailedRefreshRetainsVerifiedSkillsUntilRetrySucceeds() async throws {
+        let client = SkillCatalogClient()
+        let store = makeStore(client)
+        let claude = session("claude")
+        store.upsert(claude)
+        select(claude, in: store)
+        let current = try request(store, for: claude)
+        await store.refreshClaudeSkills(current)
+        let paths = store.conversationSkills(for: current).map(\.path)
+        XCTAssertEqual(paths.count, 1)
+
+        let started = expectation(description: "forced refresh started")
+        client.holdFirstRPC = started
+        let pending = Task { await store.refreshClaudeSkills(current, forceReload: true) }
+        await fulfillment(of: [started], timeout: 4)
+        let key = current.catalogKey
+        XCTAssertNotNil(store.claudeSkillCatalogs[key]?.requestID)
+        XCTAssertNil(store.claudeSkillCatalogs[key]?.errorMessage)
+        try XCTUnwrap(client.firstRPC).resume(throwing: URLError(.timedOut))
+        await pending.value
+
+        XCTAssertEqual(store.conversationSkills(for: current).map(\.path), paths)
+        XCTAssertNil(store.claudeSkillCatalogs[key]?.requestID)
+        XCTAssertFalse(try XCTUnwrap(store.claudeSkillCatalogs[key]?.errorMessage).isEmpty)
+        await store.refreshClaudeSkills(current, forceReload: true)
+        XCTAssertEqual(client.rpcPaths.count, 3)
+        XCTAssertNil(store.claudeSkillCatalogs[key]?.errorMessage)
+        XCTAssertEqual(store.conversationSkills(for: current).map(\.path), paths)
+    }
+
     func testLateClaudeFailureCannotFinishNewSelectionAtSamePath() async throws {
         let client = SkillCatalogClient()
         let store = makeStore(client)

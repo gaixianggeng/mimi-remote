@@ -97,6 +97,15 @@ struct SkillSelectionContent: View {
                 searchField(tokens: tokens)
             }
 
+            if !skills.isEmpty, !isRefreshing,
+               let errorMessage, !errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(L10n.text("ui.capabilities_last_result"))
+                    .font(themeStore.uiFont(.caption))
+                    .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("composer.skillPicker.cachedResult")
+            }
+
             Group {
                 if filteredSkills.isEmpty {
                     emptyState(tokens: tokens)
