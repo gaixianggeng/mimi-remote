@@ -23,6 +23,52 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         XCTAssertEqual(WorkspacePathIdentity.normalizedPath(" \t\n"), "")
     }
 
+    func testDirectoryTrailKeepsWhitespaceRootAndDirectParent() async throws {
+        for suffix in [" ", "\t", "\u{200b}", "\u{3000}"] {
+            let root = "/demo/Team" + suffix
+            for listed in [root, root + "/"] {
+                try await checkDirectoryTrail(initial: listed, parent: listed, expected: root)
+            }
+        }
+    }
+
+    func testDirectoryTrailReturnsToExactParentOutsideDefaultRoot() async throws {
+        for suffix in [" ", "\u{200b}"] {
+            let parent = "/allowed/Team" + suffix
+            try await checkDirectoryTrail(initial: "/other", parent: parent + "/", expected: parent)
+        }
+        try await checkDirectoryTrail(initial: "/", parent: "/", expected: "/")
+    }
+
+    private func checkDirectoryTrail(initial: String, parent: String, expected: String) async throws {
+        let requested = expected == "/" ? "/" : expected + "/"
+        let child = requested + "Nested"
+        let root = DirectoryListResponse(path: initial, parentPath: nil, entries: [], truncated: false)
+        let nested = DirectoryListResponse(path: child, parentPath: parent, entries: [], truncated: false)
+        let direct = DirectoryListResponse(path: requested, parentPath: nil, entries: [], truncated: false)
+        let client = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .success(root), child: .success(nested), requested: .success(direct),
+        ])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertEqual(model.browseRootPath, initial == parent ? expected : initial)
+        XCTAssertEqual(model.browsePath, initial == parent ? requested : initial)
+        XCTAssertNil(model.browseParentPath)
+        await model.browse(to: child)
+        XCTAssertEqual(model.browsePath, child)
+        let target = try XCTUnwrap(model.browseParentPath)
+        XCTAssertEqual(target, expected)
+        await model.browse(to: target)
+        XCTAssertEqual(client.requestedDirectoryPaths, ["", child, requested])
+        XCTAssertEqual(model.browsePath, requested)
+        XCTAssertNil(model.browseParentPath)
+    }
+
     func testBrowseReopenKeepsWhitespaceDirectoryAndSiblingSeparate() async throws {
         let suite = "WorkspacePathTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
