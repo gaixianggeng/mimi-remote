@@ -201,16 +201,21 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(keyboard.padding(detailBottom: 736), 0)
     }
 
-    func testLongDraftKeepsTimelineAndCaretAboveDockedKeyboard() throws {
-        let suite = "ConversationKeyboard.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let theme = ThemeStore(defaults: defaults)
-        let store = makeShortcutStore()
-        let session = makeSampleSession(id: "pad-long-draft", title: "Rotation")
-        store.sessionsByID[session.id] = session
-        store.selectedSessionID = session.id
-        store.sessionControlStateByID[session.id] = .takenOver
+    private struct MiniComposer {
+        let input: CommandSubmitTextView
+        let list: UICollectionView
+        let keyboard: PadComposerKeyboard
+        let pump: () -> Void
+        let gap: (CGFloat) -> CGFloat
+        let toolbar: CGFloat
+        let teardown: () -> Void
+    }
+
+    private func makeMiniComposer(
+        store: SessionStore,
+        theme: ThemeStore,
+        defaults: UserDefaults
+    ) throws -> MiniComposer {
         let keyboard = PadComposerKeyboard()
         let hosted = makeHostedView(
             Color.clear.overlay(alignment: .top) {
@@ -227,7 +232,10 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
                     .transaction { $0.disablesAnimations = true }
             }
         )
-        defer { hosted.teardown() }
+        var ready = false
+        defer {
+            if !ready { hosted.teardown() }
+        }
         hosted.host.safeAreaRegions = []
         hosted.pump()
         let input = try XCTUnwrap(editor(in: hosted.host.view))
@@ -240,15 +248,74 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         }
         let toolbar = gap(386)
         XCTAssertGreaterThanOrEqual(toolbar, ConversationMetrics.hitTarget)
+        ready = true
+        return MiniComposer(
+            input: input, list: list, keyboard: keyboard, pump: hosted.pump,
+            gap: gap, toolbar: toolbar, teardown: hosted.teardown
+        )
+    }
+
+    func testMiniRunningComposerShowsThirdLineWithoutCoveringHistory() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1133))
+        let session = AgentSession(
+            id: "pad-running", projectID: "project-a", project: "Demo", dir: "/demo",
+            title: "Running", status: "running", source: "claude", runtimeProvider: "claude",
+            resumeID: nil, createdAt: nil, updatedAt: nil, activeTurnID: "current",
+            rateLimit: RateLimitSummary(limitName: "Codex", primaryUsedPercent: 85, primaryResetsAt: 1_799_999_999)
+        )
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults)
+        defer { mini.teardown() }
+        let input = mini.input
+        let list = mini.list
+        input.insertText("Olive garden\nRiver bank")
+        mini.pump()
+        mini.pump()
+        let twoLines = input.bounds.height
+        input.insertText("\n")
+        mini.pump()
+        mini.pump()
+        let line = try XCTUnwrap(input.font).lineHeight
+        XCTAssertGreaterThanOrEqual(input.bounds.height - twoLines, line * 0.5)
+        XCTAssertGreaterThanOrEqual(input.bounds.height + 1, input.contentSize.height, "三行草稿还有空间时不裁首行")
+        input.insertText(String(repeating: "olive river garden ", count: 60))
+        mini.pump()
+        mini.pump()
+        let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
+        XCTAssertGreaterThanOrEqual(available, 80)
+        XCTAssertEqual(mini.gap(386), mini.toolbar, accuracy: 1)
+    }
+
+    func testLongDraftKeepsTimelineAndCaretAboveDockedKeyboard() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "pad-long-draft", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults)
+        defer { mini.teardown() }
+        let input = mini.input
+        let list = mini.list
         let draft = String(repeating: "olive river garden ", count: 96)
         input.insertText(draft)
         // mini 横屏仅余 300pt。收起、恢复及改变键盘高度时，编辑框本身的宽度不变。
         for top: CGFloat? in [386, nil, 534, 386] {
-            keyboard.updateDockedTop(top)
-            hosted.pump()
+            mini.keyboard.updateDockedTop(top)
+            mini.pump()
             let deadline = ProcessInfo.processInfo.systemUptime + 1
             repeat {
-                hosted.pump()
+                mini.pump()
             } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
             XCTAssertTrue(input.isFirstResponder)
             XCTAssertEqual(input.text, draft)
@@ -258,22 +325,42 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
             }
             let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
             XCTAssertGreaterThanOrEqual(available, 87, "键盘上方必须还看得见两行消息及时间")
-            XCTAssertEqual(gap(top), toolbar, accuracy: 1)
+            XCTAssertEqual(mini.gap(top), mini.toolbar, accuracy: 1)
             let end = try XCTUnwrap(input.selectedTextRange?.end)
             let caret = input.caretRect(for: end)
             XCTAssertGreaterThanOrEqual(caret.minY, input.bounds.minY - 1)
             XCTAssertLessThanOrEqual(caret.maxY, input.bounds.maxY + 1)
         }
 
-        keyboard.updateDockedTop(534)
-        hosted.pump()
+        func settleScroll() {
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            repeat {
+                mini.pump()
+            } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertFalse(input.isScrollAnimating)
+        }
+
+        mini.keyboard.updateDockedTop(534)
+        mini.pump()
+        settleScroll()
+        // 像用户开始拖动一样，先结束前一次键盘过渡的滚动，再建立可核对的阅读位置。
+        input.stopScrollingAndZooming()
         input.setContentOffset(CGPoint(x: 0, y: 42), animated: false)
-        hosted.pump()
+        mini.pump()
         XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1)
-        keyboard.updateDockedTop(386)
-        hosted.pump()
-        hosted.pump()
+        mini.keyboard.updateDockedTop(386)
+        mini.pump()
+        mini.pump()
         XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1, "正在回看草稿时不能强行拉到文末光标")
+        // 键盘完成过渡后才来的一次自动滚动不应破坏阅读。用户另移选区仍能正常滚动。
+        let bottom = CGPoint(x: 0, y: input.contentSize.height - input.bounds.height)
+        input.setContentOffset(bottom, animated: true)
+        settleScroll()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1)
+        input.selectedRange = NSRange(location: 0, length: 0)
+        input.setContentOffset(.zero, animated: true)
+        settleScroll()
+        XCTAssertEqual(input.contentOffset.y, 0, accuracy: 1)
     }
 
     func testPadConversationKeepsEditorAtKeyboardWhenNavigationBottomMoves() throws {

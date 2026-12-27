@@ -101,9 +101,11 @@ private struct PadComposerKeyboardPadding: ViewModifier {
         let padding = detailBottom.flatMap { keyboard?.padding(detailBottom: $0) }
         let editorLimit = detailBottom.flatMap { _ in
             keyboard?.visibleHeight(from: timelineTop).map { available in
-                // 给两行消息及时间保留阅读区。正文再长也只在编辑器内滚动。
-                let readingHeight = 2 * ConversationMetrics.hitTarget + 12
-                return max(0, available - controlsHeight - readingHeight)
+                // 通常给两行消息和时间留出空间。mini 横屏显示额度行时，两区平分剩余高度，
+                // 让第三行草稿仍能完整显示，继续输入才在编辑器内滚动。
+                let remaining = max(0, available - controlsHeight)
+                let readingHeight = min(remaining / 2, 2 * ConversationMetrics.hitTarget + 12)
+                return remaining - readingHeight
             }
         }
         content

@@ -791,6 +791,11 @@ final class CommandSubmitTextView: UITextView {
            viewport.wasEditing == isFirstResponder, canRestoreViewport {
             restoreViewport(readingAnchor: viewport.readingAnchor)
             if viewport.wasEditing, let anchor = viewport.readingAnchor {
+                if !widthChanged {
+                    // 键盘动画结束时，系统可能再次请求显示原光标。沿用换树时的选区和段落校验，
+                    // 用户已移动光标、滚动或继续输入时不再拦截。
+                    rememberReadingAfterHandoff()
+                }
                 // 系统在窗口过渡结束时可能才开始把文末光标滚回视野。
                 // 仅在本轮重排且选区、阅读位置和编辑状态仍一致时制止这次自动滚动。
                 DispatchQueue.main.async { [weak self] in
