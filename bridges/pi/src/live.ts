@@ -258,8 +258,16 @@ export class LiveSession {
   private async send(message: string, id: string, signature: string, branch: string | undefined, expected?: string) {
     const steer = branch === undefined;
     const prior = receipts(this.id).find((receipt) => receipt.id === id);
-    const response = (turnId: string) => steer ? { turnId } : { turn: { ...newTurn(Number(turnId)),
-      status: this.turn?.id === turnId ? "inProgress" : "completed" } };
+    const response = async (turnId: string) => {
+      if (steer) return { turnId };
+      // A receipt confirms dispatch, not a successful completion. A retry can
+      // arrive after reconnecting, after another turn, or on a different leaf.
+      const turn = this.turn?.id === turnId ? this.turn
+        : (await history(lookup(this.id), this.selectedBranch ? this.leaf : undefined))
+          .turns.find((item) => item.id === turnId);
+      if (!turn) throw new RpcError(ErrorCode.internalError, "Pi 已接收消息，请在电脑上核对原分支的回合状态");
+      return { turn: { ...turn, items: [] } };
+    };
     if (prior) {
       if (prior.signature !== signature) throw RpcError.invalidParams("Pi 消息 ID 已用于其他输入");
       if (!prior.turn) throw new RpcError(ErrorCode.internalError, "Pi 消息已提交，请刷新历史确认结果");

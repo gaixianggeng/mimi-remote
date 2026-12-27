@@ -261,6 +261,23 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     writeFileSync(`${cwd}/.mimi-pi/${threadId}.sock`, "stale socket");
     await expect(send("ambiguous owner", "mobile-5")).rejects.toThrow();
     expect(await history()).toHaveLength(3);
+
+    // Reusing a confirmed message ID must preserve the native terminal status.
+    const retryThread = (await request("thread/start", { cwd })).thread.id;
+    for (const status of ["interrupted", "failed"]) {
+      inbox.length = 0;
+      const repeat = () => request("turn/start", {
+        threadId: retryThread, cwd, input: [{ type: "text", text: status + " turn" }],
+        clientUserMessageId: "repeat-" + status,
+      });
+      const initial = await repeat();
+      const result = (await receive("turn/completed")).params.turn;
+      expect(result).toMatchObject({ id: initial.turn.id, status });
+      const replay = await repeat();
+      expect(replay.turn).toMatchObject({ id: result.id, status, error: result.error, items: [] });
+    }
+    const outcomes = (await request("thread/turns/list", { threadId: retryThread, sortDirection: "asc" })).data;
+    expect(outcomes.map((turn: { status: string }) => turn.status)).toEqual(["interrupted", "failed"]);
   } finally {
     socket?.destroy();
     desktop?.kill();

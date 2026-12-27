@@ -44,6 +44,8 @@ function prompt(text, images) {
   for (const role of ["user", "assistant"]) {
     const message = { role, timestamp: 1700000000000 + counter, content: role === "user" ? text : `reply ${text}` };
     if (role === "assistant") Object.assign(message, { model: ctx.model.id, provider: ctx.model.provider });
+    if (role === "assistant" && text === "interrupted turn") message.stopReason = "aborted";
+    if (role === "assistant" && text === "failed turn") message.stopReason = "error";
     emit("message_start", { message });
     if (role === "assistant") {
       for (const delta of ["reply ", text]) {
@@ -56,7 +58,7 @@ function prompt(text, images) {
     appendFileSync(file, JSON.stringify(entry) + "\n");
     emit("message_end", { message });
   }
-  if (text !== "wait for steer") emit("agent_settled");
+  if (text !== "wait for steer") emit("agent_settled", { aborted: text === "interrupted turn" });
 }
 if (!rpc) {
   const { default: extension } = await import(pathToFileURL(process.env.TEST_PI_EXTENSION));
