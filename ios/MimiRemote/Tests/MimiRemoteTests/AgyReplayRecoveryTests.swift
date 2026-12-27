@@ -124,6 +124,21 @@ extension ConversationDataFlowTests {
         await store.refreshSessionLibraryIndex()
         XCTAssertEqual(client.requestedWorkspaceRuntimes.filter { $0 == "agy" }.count, 4)
         XCTAssertTrue(client.requestedControlledGlobalRuntimes.contains("agy"))
+
+        // 同文标志不能覆盖另一类 RPC 错误。单个目录失败不应阻断其他目录。
+        for (number, detail) in [(-32602, "AGY_ADAPTER_LIMIT_EXCEEDED"), (-32081, "AGY_ADAPTER_OTHER")] {
+            let before = client.requestedWorkspaceRuntimes.filter { $0 == "agy" }.count
+            client.workspacePageHandler = { _, provider in
+                if provider == "agy" {
+                    throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                        code: number, message: "request error", data: .object(["code": .string(detail)])
+                    ))
+                }
+                return SessionsPage(sessions: [])
+            }
+            await store.refreshSessionLibraryIndex()
+            XCTAssertEqual(client.requestedWorkspaceRuntimes.filter { $0 == "agy" }.count - before, 3, detail)
+        }
     }
 }
 
@@ -507,6 +522,101 @@ extension AgyReplayRecoveryTests {
         await pages.reload(key, in: store)
         XCTAssertNotNil(context.agyListNotice(store: store, pages: pages, directory: key))
         XCTAssertNil(pages.failure(for: key, in: store, excludingAgy: true))
+    }
+
+    @MainActor
+    func testAgyRecoveryInSingleFilterUpdatesFailedMixedStreamWithoutLosingClaudePages() async throws {
+        try await verifyMixedAgyRecovery(fromSingle: true)
+    }
+
+    @MainActor
+    func testRetryFromMixedBannerKeepsExpandedClaudePagesAndOnlyReloadsAgy() async throws {
+        try await verifyMixedAgyRecovery(fromSingle: false)
+    }
+
+    @MainActor
+    private func verifyMixedAgyRecovery(fromSingle: Bool) async throws {
+        let project = makeProject(id: "filter-recovery")
+        let workspace = AgentWorkspace(project: project)
+        func rows(_ runtime: String, count: Int) -> [AgentSession] {
+            (0..<count).map {
+                let id = "\(runtime)-\($0)"
+                return makeSession(
+                    id: id, projectID: project.id, title: id, status: SessionStatus.history.rawValue,
+                    source: runtime, runtimeProvider: runtime, resumeID: id
+                )
+            }
+        }
+        let claude = rows("claude", count: SessionStore.initialSessionPageLimit + 1)
+        let agy = rows("agy", count: 1)
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["claude": true, "agy": true]
+        )
+        var claudeCount = 0
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { throw agyAdapterStartError() }
+            claudeCount += 1
+            if claudeCount == 1 {
+                return SessionsPage(sessions: Array(claude.dropLast()), nextCursor: "older", hasMore: true)
+            }
+            return SessionsPage(sessions: Array(claude.suffix(1)))
+        }
+        let app = makeIsolatedAppStore()
+        app.endpoint = endpoint
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.recentWorkspaces = [workspace]
+        store.availableRuntimeProviders = ["claude", "agy"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let mixed = WorkspaceMergedPresentationKey(
+            hostScope: app.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.claude, .agy]
+        )
+        func projection() -> WorkspaceMergedProjection {
+            coordinator.projection(for: mixed, sessionStore: store)
+        }
+        await coordinator.refresh(project: project, key: mixed, sessionStore: store)
+        await coordinator.loadMore(project: project, key: mixed, sessionStore: store)
+        XCTAssertEqual(projection().partialNotice?.unavailableRuntimes, [.agy])
+        XCTAssertEqual(projection().visibleSessions.count, claude.count)
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { return SessionsPage(sessions: agy) }
+            return SessionsPage(sessions: Array(claude.dropLast()), nextCursor: "older", hasMore: true)
+        }
+        if !fromSingle {
+            let start = client.requestedWorkspaceRuntimes.count
+            await coordinator.reloadAfterFailure(project: project, key: mixed, sessionStore: store)
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(start)), ["agy"])
+            XCTAssertFalse(projection().partialNotice?.unavailableRuntimes.contains(.agy) == true)
+            XCTAssertEqual(Set(projection().visibleSessions.map(\.id)), Set((claude + agy).map(\.id)))
+            return
+        }
+        let page = try await store.workspaceRuntimeSessionsPage(
+            projectID: project.id, runtimeProvider: "agy", cursor: nil,
+            limit: SessionStore.initialSessionPageLimit, restartFromFirst: true
+        )
+        XCTAssertNil(app.currentAgyListError)
+        let before = client.requestedWorkspaceRuntimes
+        func apply(_ path: String, runtime: String = "agy") {
+            let single = WorkspaceSessionPresentationKey(
+                hostScope: app.activeHostScope, workspaceID: project.id, workspacePath: path, runtimeProvider: runtime
+            )
+            coordinator.applyRecoveredAgyPage(page, for: single, to: mixed, sessionStore: store)
+        }
+        apply(project.path + "/other")
+        apply(project.path, runtime: "claude")
+        XCTAssertEqual(projection().partialNotice?.unavailableRuntimes, [.agy])
+        apply(project.path)
+        await coordinator.reconcileAvailableRuntimeProviders(project: project, key: mixed, sessionStore: store)
+        XCTAssertFalse(projection().partialNotice?.unavailableRuntimes.contains(.agy) == true)
+        XCTAssertEqual(Set(projection().visibleSessions.map(\.id)), Set((claude + agy).map(\.id)))
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, before)
     }
 
     @MainActor

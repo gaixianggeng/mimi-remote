@@ -239,17 +239,8 @@ extension SessionStore {
                 }
             }
             // 初始化失败影响整个通道。单个目录的拒绝、列表限流及取消都不能影响下一目录。
-            if let failure = error as? CodexAppServerConnectionError, !isCancellationError(error) {
-                switch failure {
-                case .timeout("initialize", _), .outcomeUnknown("initialize", _, _):
-                    onHandshakeFailure()
-                case .appServer(let gateway):
-                    if gateway.data?.objectValue?["code"]?.stringValue?.hasPrefix("AGY_ADAPTER_") == true {
-                        onHandshakeFailure()
-                    }
-                default:
-                    break
-                }
+            if Self.isAgyListConnectionFailure(error) {
+                onHandshakeFailure()
             }
             // 某个最近工作区失效不能阻断整个会话库；该项目仍可在工作区页单独重试。
             return (workspace, nil, nil, nil)

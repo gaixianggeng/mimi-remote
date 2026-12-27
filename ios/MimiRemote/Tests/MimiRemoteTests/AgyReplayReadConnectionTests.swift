@@ -179,6 +179,39 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         await runtime.shutdownForHostSwitch()
     }
 
+    func testUnrelatedReaderErrorWithLimitDetailCannotMoveListToResident() async throws {
+        let (runtime, pool) = fixture()
+        let list = Task { try await runtime.controlledGlobalSessionsPage(cursor: nil, limit: 20) }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 80)
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        let request = try await waitForFakeAppServerRequest(reader, method: "initialize")
+        let encoded = try jsonFragment(for: request.id)
+        reader.enqueue(#"{"id":\#(encoded),"error":{"code":-32602,"message":"busy","data":{"code":"AGY_ADAPTER_LIMIT_EXCEEDED"}}}"#)
+        try await initialize(resident)
+        let reply = Task {
+            while !Task.isCancelled {
+                for text in await resident.sentMessages() {
+                    guard let request = try? decodeAppServerRequest(text), request.method == "thread/list" else { continue }
+                    transportResponse(resident, id: request.id, result: appServerThreadListResult([], nextCursor: nil))
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { reply.cancel() }
+        do {
+            _ = try await list.value
+            XCTFail("不同类型的错误不应切换连接")
+        } catch CodexAppServerConnectionError.appServer(let rejection) {
+            XCTAssertEqual(rejection.code, -32602)
+        }
+        let sent = await resident.sentMessages()
+        XCTAssertFalse(sent.contains { (try? decodeAppServerRequest($0))?.method == "thread/list" })
+        await runtime.shutdownForHostSwitch()
+    }
+
     func testSamePageSearchRetryKeepsReaderBusyUntilItCompletes() async throws {
         let (runtime, pool) = fixture()
         addTeardownBlock { await runtime.shutdownForHostSwitch() }

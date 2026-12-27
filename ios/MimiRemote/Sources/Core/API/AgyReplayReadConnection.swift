@@ -105,6 +105,7 @@ extension CodexAppServerSessionRuntime {
             // 适配器自身的明确错误仍然交给调用者，不在另一条连接上规避。
             try checkConnectionLifetime()
             guard case CodexAppServerConnectionError.appServer(let rejection) = error,
+                  rejection.code == -32081,
                   rejection.data?.objectValue?["code"]?.stringValue == "AGY_ADAPTER_LIMIT_EXCEEDED"
             else { throw error }
             if let connection, await connection.isReadyForRequests() { return connection }

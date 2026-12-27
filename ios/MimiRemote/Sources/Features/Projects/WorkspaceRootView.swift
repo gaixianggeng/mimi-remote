@@ -1475,6 +1475,11 @@ struct WorkspaceRootView: View {
                 canonicalSessionIDsBeforeLoad: canonicalSessionIDsBeforeLoad
             )
             runtimeSessionPagesByKey[presentationKey] = nextState
+            if presentationKey.runtimeProvider == "agy" {
+                mergedCoordinator.applyRecoveredAgyPage(
+                    page, for: presentationKey, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+                )
+            }
             workspaceSessionVisibleLimitByKey[presentationKey] = SessionStore.initialSessionPageLimit
             sessionLoadStates[presentationKey] = .loaded
             logicalOutcome = .ok

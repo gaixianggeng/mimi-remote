@@ -529,6 +529,63 @@ final class WorkspaceMergedSessionCoordinator {
         storeSlot(updated, for: key)
     }
 
+    func reloadAfterFailure(
+        project: AgentProject,
+        key: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore
+    ) async {
+        guard !Task.isCancelled, key.hostScope == sessionStore.appStore.activeHostScope else { return }
+        if let notice = projection(for: key, sessionStore: sessionStore).partialNotice,
+           notice.unavailableRuntimes == [.agy], notice.degradedRuntimes.isEmpty {
+            _ = await retryUnavailable(runtime: .agy, project: project, key: key, sessionStore: sessionStore)
+        } else {
+            await refresh(project: project, key: key, sessionStore: sessionStore, restartFromFirst: true, reason: .manual)
+        }
+    }
+
+    // 从单助手页重试成功后，复用已校验的首屏，避免「全部」继续显示旧故障。
+    // 只接替同一目录下失败的 AGY 流；翻页中的其他助手保留原游标和可见条数。
+    func applyRecoveredAgyPage(
+        _ page: SessionsPage,
+        for key: WorkspaceSessionPresentationKey,
+        to mixed: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore
+    ) {
+        guard !Task.isCancelled, key.runtimeProvider == "agy",
+              key.hostScope == mixed.hostScope, key.hostScope == sessionStore.appStore.activeHostScope,
+              key.workspaceID == mixed.workspaceID, key.workspacePath == mixed.workspacePath,
+              !sessionStore.confirmedUnavailableRuntimeProviders.contains("agy"),
+              sessionStore.appStore.currentAgyListError == nil,
+              var slot = slots[mixed], slot.activeInvocationID == nil,
+              let status = slot.engine.streams[.agy]?.status,
+              status.isUnavailableOrFailed || status.isHostDisabled else { return }
+        let previousCount = slot.engine.streams[.agy]?.displayEntries.count ?? 0
+        slot.engine.ingestPage(
+            runtime: .agy,
+            page: page,
+            knownOwnership: sessionStore.knownSubagentOwnershipByCanonicalKey(hostScope: key.hostScope),
+            isRefresh: true
+        )
+        storeSlot(slot, for: mixed)
+        preserveExpandedWindow(afterRecoveringAgyIn: mixed, previousCount: previousCount, sessionStore: sessionStore)
+    }
+
+    // 短尾页的可见上限可能刚好等于已加载条数。让新增的 AGY 行占用自己的空间，
+    // 避免把已经展开的其他助手挤回「显示更多」；普通首屏仍遵守初始条数。
+    private func preserveExpandedWindow(
+        afterRecoveringAgyIn key: WorkspaceMergedPresentationKey,
+        previousCount: Int,
+        sessionStore: SessionStore
+    ) {
+        guard var slot = slots[key], slot.visibleLimit > SessionStore.initialSessionPageLimit,
+              let count = slot.engine.streams[.agy]?.displayEntries.count, count > previousCount else { return }
+        let loaded = projection(for: key, sessionStore: sessionStore).displayableCount
+        let next = min(loaded, slot.visibleLimit + (count - previousCount))
+        guard next > slot.visibleLimit else { return }
+        slot.visibleLimit = next
+        storeSlot(slot, for: key)
+    }
+
     func retryUnavailable(
         runtime: WorkspaceSessionRuntimeChoice,
         project: AgentProject,
@@ -550,6 +607,7 @@ final class WorkspaceMergedSessionCoordinator {
         guard await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider),
               !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
               var current = slots[key], current.activeInvocationID == invocationID else { return false }
+        let previousCount = current.engine.streams[runtime]?.displayEntries.count ?? 0
         current.previousRefreshStreams[runtime] = current.engine.streams[runtime]
         current.engine.resetStreamToIdle(runtime)
         current.budget = SessionListRPCBudgetLedger()
@@ -562,6 +620,9 @@ final class WorkspaceMergedSessionCoordinator {
             restartFromFirst: true,
             onlyRuntime: runtime
         )
+        if runtime == .agy, result.succeededCount > 0, slots[key]?.activeInvocationID == invocationID {
+            preserveExpandedWindow(afterRecoveringAgyIn: key, previousCount: previousCount, sessionStore: sessionStore)
+        }
         return result.succeededCount > 0
     }
 

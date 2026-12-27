@@ -1327,12 +1327,8 @@ struct WorkspaceMergedDetailPageView: View {
             currentDate: currentDate,
             onRefreshSessions: {
                 Task {
-                    await mergedCoordinator.refresh(
-                        project: project,
-                        key: mergedKey,
-                        sessionStore: sessionStore,
-                        restartFromFirst: true,
-                        reason: .manual
+                    await mergedCoordinator.reloadAfterFailure(
+                        project: project, key: mergedKey, sessionStore: sessionStore
                     )
                 }
             },
