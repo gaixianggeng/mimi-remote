@@ -966,6 +966,9 @@ final class AppStore: ObservableObject {
         )
         if let candidateRuntime {
             adoptRuntimeRoutes(candidateRuntime.routes)
+            if let message = prepared.hostContext?.agyFailureMessage {
+                finishAgyListObservation(beginAgyListObservation(), message: message)
+            }
         }
         // prepare 已对这组凭据验证过 version、config 和 gateway 初始化，提交成功就是「已连接」。
         // 不在这里改写的话，上一轮配对失败留下的 .failed 会被新连接继承，会话页整页报旧错误（#730）。
@@ -1111,6 +1114,7 @@ final class AppStore: ObservableObject {
         token: String,
         route: ConnectionTestRoute = .tailscale,
         affectsConnectionStatus: Bool = true,
+        onVerifiedAgyFailure: ((String) -> Void)? = nil,
         onReport: ((ConnectionTestReport) -> Void)? = nil
     ) async throws -> String {
         try Task.checkCancellation()
@@ -1232,6 +1236,14 @@ final class AppStore: ObservableObject {
                 await captureTailscaleNetworkPath(client: client)
             }
             try publishReport()
+            if let onVerifiedAgyFailure,
+               AppServerRuntimeBundle.preferredAvailableRuntimeProvider(in: config) == "agy",
+               CodexAppServerConnectionError.isAgyAdapterFailure(error),
+               (try? version.requireCompatible()) != nil,
+               let identity = Self.normalizedInstallationID(version.installationID),
+               identity == Self.normalizedInstallationID(activeConnectionProfile?.installationID) {
+                onVerifiedAgyFailure(UserFacingError(error).message)
+            }
             throw error
         }
 
@@ -1787,7 +1799,7 @@ final class AppStore: ObservableObject {
             )
             do {
                 // 不给 initialize 人为增加最小超时，保证整个快速链路不会突破预热总时限。
-                try await bundle.prepareForHostActivation(handshakeTimeout: remaining)
+                let agyFailureMessage = try await bundle.prepareForHostActivation(handshakeTimeout: remaining)
                 try Task.checkCancellation()
                 guard deadline.timeIntervalSinceNow > 0 else {
                     throw URLError(.timedOut)
@@ -1819,7 +1831,8 @@ final class AppStore: ObservableObject {
                             tokenFingerprint: Self.tokenFingerprint(token)
                         ),
                         runtimeBundle: bundle,
-                        expiresAt: deadline
+                        expiresAt: deadline,
+                        agyFailureMessage: agyFailureMessage
                     ),
                     capabilityNegotiation: version.capabilityNegotiation
                 )

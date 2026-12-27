@@ -222,6 +222,11 @@ extension AppStore {
         let scope = ConnectionProbeScope(self)
         let affectsConnectionStatus = statusPolicy == .update
             || (statusPolicy == .automatic && !probeSnapshot.status.isConnected)
+        // 只保留已连接且身份一致的当前电脑。其他目标或凭据的诊断不能改写它的 AGY 状态。
+        let observesCurrent = affectsConnectionStatus && probeSnapshot.status.isConnected &&
+            endpoint == connectionEndpoint && isCurrentCredentialFingerprint(connectionCredentialFingerprint(token))
+        let observation = observesCurrent ? beginAgyListObservation() : nil
+        var agyMessage: String?
         var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
@@ -229,6 +234,7 @@ extension AppStore {
                 token: token,
                 route: route,
                 affectsConnectionStatus: affectsConnectionStatus,
+                onVerifiedAgyFailure: { agyMessage = $0 },
                 onReport: { report = $0 }
             )
         } catch {
@@ -242,7 +248,10 @@ extension AppStore {
             let ownsTestingStatus = affectsConnectionStatus && connectionStatusRevision == probeSnapshot.revision &+ 1
             let confirmedRejection = statusPolicy == .automatic
                 && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
-            if ownsTestingStatus || confirmedRejection {
+            if ownsTestingStatus, let observation, let agyMessage {
+                restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                finishAgyListObservation(observation, message: agyMessage)
+            } else if ownsTestingStatus || confirmedRejection {
                 connectionStatus = .failed(error.localizedDescription)
                 lastError = error.localizedDescription
             }

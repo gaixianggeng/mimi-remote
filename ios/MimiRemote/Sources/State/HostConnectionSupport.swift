@@ -785,6 +785,7 @@ actor HostCredentialVault {
 final class PreparedHostContext {
     let lease: PreparedHostLease
     let expiresAt: Date
+    let agyFailureMessage: String?
 
     private var runtimeBundle: AppServerRuntimeBundle?
     private var expirationTask: Task<Void, Never>?
@@ -792,9 +793,11 @@ final class PreparedHostContext {
     init(
         lease: PreparedHostLease,
         runtimeBundle: AppServerRuntimeBundle,
-        expiresAt: Date
+        expiresAt: Date,
+        agyFailureMessage: String? = nil
     ) {
         self.lease = lease
+        self.agyFailureMessage = agyFailureMessage
         self.runtimeBundle = runtimeBundle
         self.expiresAt = expiresAt
         // Task 强持有 context 到 deadline；即使调用方直接丢弃 PreparedConnectionSettings，
