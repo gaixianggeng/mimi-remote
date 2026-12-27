@@ -503,6 +503,7 @@ extension SessionStore {
               appStore.isConfigured,
               !isAppInBackground,
               !isNetworkUnavailable,
+              appStore.allowsAutomaticSessionTraffic,
               !hasRejectedSessionConnection(sessionID: sessionID),
               let session = sessionsByID[sessionID]
         else {
@@ -755,6 +756,7 @@ extension SessionStore {
         retireQueuedSessionSocket(sessionID: sessionID, generation: generation)
         let delay = webSocketReconnectDelayNanoseconds(attempt)
         let reconnectSleep = webSocketReconnectSleep
+        let hostScope = appStore.activeHostScope
         // 用户在看别的页面；中间重试不弹提示，只在停止重连时说明一次。
         queuedSessionReconnectTasks[sessionID] = Task { @MainActor [weak self] in
             do {
@@ -764,6 +766,8 @@ extension SessionStore {
             }
             guard !Task.isCancelled, let self else { return }
             self.queuedSessionReconnectTasks.removeValue(forKey: sessionID)
+            guard self.appStore.activeHostScope == hostScope else { return }
+            // 验证未通过时仅退役定时器。队列和已接受的回合由验明后的统一恢复接续。
             self.ensureQueuedSessionMonitoring(sessionID: sessionID)
         }
     }

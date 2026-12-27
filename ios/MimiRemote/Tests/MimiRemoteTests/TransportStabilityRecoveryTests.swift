@@ -554,9 +554,17 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         try await checkTailcatRecovery(rebuiltPort: 49242, rejection: .installation, reconnectAfterRejection: true)
     }
 
+    func testExistingReconnectTimersCannotResumeRejectedTailcatRoute() async throws {
+        for phase in [ReconnectPhase.verifying, .rejected] {
+            try await checkTailcatRecovery(rebuiltPort: 49242, rejection: .installation, reconnectPhase: phase)
+        }
+    }
+
     func testPathChangeKeepsHealthyVerifiedTailcatWithoutNewHandshake() async throws {
         try await checkTailcatRecovery(rebuiltPort: nil)
     }
+
+    private enum ReconnectPhase { case verifying, rejected }
 
     private enum RebuiltRouteRejection: Equatable {
         case none
@@ -568,7 +576,8 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         rebuiltPort: Int?,
         rejection: RebuiltRouteRejection = .none,
         repeatAfterRejection: Bool = false,
-        reconnectAfterRejection: Bool = false
+        reconnectAfterRejection: Bool = false,
+        reconnectPhase: ReconnectPhase? = nil
     ) async throws {
         let suite = "TransportStability.RebuiltRoute.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -590,6 +599,7 @@ final class TransportStabilityRecoveryTests: XCTestCase {
 
         let gateways = TailcatRouteRecorder()
         let versions = TailcatRouteRecorder()
+        let allowIdentityResult = AsyncGate()
         let app = AppStore(
             defaults: defaults,
             tokenStore: tokenStore,
@@ -605,7 +615,8 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             routeVersionProbe: { endpoint, _, _ in
                 await versions.record(endpoint)
                 let attempt = await versions.endpoints.count
-                let wrongHost = attempt > 1 && rejection == .installation
+                if reconnectPhase == .verifying, attempt == 2 { await allowIdentityResult.wait() }
+                let wrongHost = attempt > 1 && rejection == .installation && (reconnectPhase == nil || attempt == 2)
                 return VersionResponse(
                     name: "agentd", version: "1.0.0",
                     installationID: wrongHost ? "unexpected-installation" : installation
@@ -652,6 +663,8 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             await pages.increment()
             return SessionsPage(sessions: [])
         }
+        let releaseTimers = AsyncGate()
+        var sockets: [MockWebSocketClient] = []
         let store = SessionStore(
             appStore: app,
             conversationStore: ConversationStore(),
@@ -659,13 +672,42 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             recentWorkspaceStore: workspaces,
             tailcatExperimentController: controller,
             clientFactory: { client },
-            webSocketFactory: { MockWebSocketClient() },
+            webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            },
+            webSocketReconnectSleep: { _ in await releaseTimers.wait() },
             networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
             networkPathChangeDebounceNanoseconds: 0
         )
         store.reloadRecentWorkspaces()
         store.loadedWorkspaceCatalogScope = app.activeHostScope
         store.selectedProjectID = project.id
+        var timers: [Task<Void, Never>] = []
+        if reconnectPhase != nil {
+            let selected = makeSession(
+                id: "main", projectID: project.id, title: "前台", status: "running", source: "codex"
+            )
+            let queued = makeSession(
+                id: "queue", projectID: project.id, title: "排队", status: "running", source: "codex"
+            )
+            store.upsert(selected)
+            store.upsert(queued)
+            store.setSelectedSessionID(selected.id)
+            store.connectWebSocket(selected)
+            store.queuedTurnAwaitingStartSessionIDs.insert(queued.id)
+            store.ensureQueuedSessionMonitoring(sessionID: queued.id)
+            XCTAssertEqual(sockets.count, 2)
+            for socket in sockets { socket.emitStatus(.disconnected) }
+            try await waitUntil {
+                store.webSocketReconnectTask != nil && store.queuedSessionReconnectTasks[queued.id] != nil
+            }
+            timers = try [
+                XCTUnwrap(store.webSocketReconnectTask),
+                XCTUnwrap(store.queuedSessionReconnectTasks[queued.id])
+            ]
+        }
         store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
             sequence: 1, status: .satisfied,
             pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
@@ -675,6 +717,18 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             pathSignature: NetworkPathSignature(status: .satisfied, usesCellular: true)
         ))
         let recovery = try XCTUnwrap(store.networkRecoveryTask)
+        if let reconnectPhase {
+            if reconnectPhase == .verifying {
+                try await waitUntil { await versions.endpoints.count == 2 }
+            } else {
+                await recovery.value
+            }
+            await releaseTimers.releaseAll()
+            for timer in timers { await timer.value }
+            XCTAssertTrue(client.requestedSessionIDs.isEmpty, "旧重连不得向未验明的线路读取会话")
+            XCTAssertEqual(sockets.count, 2, "前台与队列都不能在验明前建立新订阅")
+            await allowIdentityResult.releaseAll()
+        }
         await recovery.value
 
         let starts = await runtime.startCallCount()
@@ -698,6 +752,19 @@ final class TransportStabilityRecoveryTests: XCTestCase {
                 return XCTFail("明确拒绝不能被旧连接迟到的成功覆盖")
             }
             XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        }
+        if reconnectPhase != nil {
+            XCTAssertEqual(store.networkSuspendedSessionID, "main")
+            await previousRejection.increment()
+            store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+                sequence: 3, status: .satisfied,
+                pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+            ))
+            let retry = try XCTUnwrap(store.networkRecoveryTask)
+            await retry.value
+            XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+            XCTAssertNil(store.networkSuspendedSessionID)
+            XCTAssertEqual(sockets.dropFirst(2).flatMap(\.connectedSessionIDs).sorted(), ["main", "queue"])
         }
         if reconnectAfterRejection {
             await previousRejection.increment()
@@ -1037,6 +1104,30 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             await probeTransportCounter.value() == 1
         }
         await liveBundle.shutdownForHostSwitch()
+    }
+
+    func testFirstAutomaticSettingsProbeDoesNotHideGatewayUpgradeRejection() async throws {
+        for status in [426, 503] {
+            let (app, live, gateway) = try await makeGatewayRetestFixture()
+            await gateway.respondWithStatus(status)
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            let started = await app.testConnectionOnFirstSettingsAppearanceIfNeeded()
+            XCTAssertTrue(started)
+            XCTAssertEqual(app.lastConnectionTestReport?.failedStage?.kind, .appServerGateway)
+            app.markLiveConnectionEstablished()
+            XCTAssertEqual(app.connectionStatus.isConnected, status == 503)
+            if status == 426 {
+                let rechecked = await app.preflightConnection()
+                XCTAssertFalse(rechecked, "旧连接仍可用也必须重新握手")
+                let rejectedAttempts = await gateway.attempts
+                XCTAssertGreaterThan(rejectedAttempts, 1)
+                await gateway.respondWithStatus(nil)
+                let restored = await app.preflightConnection(force: true)
+                XCTAssertTrue(restored)
+                XCTAssertTrue(app.connectionStatus.isConnected)
+            }
+            await live.shutdownForHostSwitch()
+        }
     }
 
     func testAutomaticPreflightCannotClearUpgradeRejectionUsingOldRuntime() async throws {
@@ -1811,16 +1902,72 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         try await checkTailcatPreflightHandoff(newerFailure: true)
     }
 
+    func testRetiredHostTimersReleaseTheirHandlesWithoutStartingSubscriptions() async throws {
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "old",
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "old")
+            }
+        )
+        let project = makeProject(id: "retired-timers")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let release = AsyncGate()
+        var sockets: [MockWebSocketClient] = []
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            },
+            webSocketReconnectSleep: { _ in await release.wait() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let active = makeSession(id: "watch", projectID: project.id, title: "前台", status: "running", source: "codex")
+        let queued = makeSession(id: "later", projectID: project.id, title: "排队", status: "running", source: "codex")
+        _ = store.ensureWorkspace(for: project)
+        store.selectedProjectID = project.id
+        store.upsert(active)
+        store.upsert(queued)
+        store.setSelectedSessionID(active.id)
+        store.connectWebSocket(active)
+        store.queuedTurnAwaitingStartSessionIDs.insert(queued.id)
+        store.ensureQueuedSessionMonitoring(sessionID: queued.id)
+        XCTAssertEqual(sockets.count, 2)
+        for socket in sockets { socket.emitStatus(.disconnected) }
+        try await waitUntil {
+            store.webSocketReconnectTask != nil && store.queuedSessionReconnectTasks[queued.id] != nil
+        }
+        let activeTimer = try XCTUnwrap(store.webSocketReconnectTask)
+        let queuedTimer = try XCTUnwrap(store.queuedSessionReconnectTasks[queued.id])
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://new.example.invalid", token: "fixture",
+            profileTarget: .newProfile(id: "new", displayName: "New"), installationID: "new"
+        ))
+        await release.releaseAll()
+        await activeTimer.value
+        await queuedTimer.value
+        XCTAssertNil(store.webSocketReconnectTask)
+        XCTAssertNil(store.queuedSessionReconnectTasks[queued.id])
+        XCTAssertTrue(client.requestedSessionIDs.isEmpty)
+        XCTAssertEqual(sockets.count, 2)
+    }
+
     func testTailcatPreflightFailureDuringCancellationNeverTriggersReplacement() async throws {
-        let failures: [Error] = [
-            URLError(.timedOut),
-            AgentAPIError.server(status: 403, message: "forbidden"),
-            AgentAPIError.credentialsInvalid(status: 401),
-            CodexAppServerConnectionError.transport(AgentAPIError.server(status: 426, message: "upgrade")),
-            ConnectionProfileError.installationIdentityMismatch(profileName: "test")
+        let cases: [(Error, Bool)] = [
+            (URLError(.timedOut), false),
+            (AgentAPIError.server(status: 403, message: "workspace denied"), false),
+            (AgentAPIError.server(status: 403, message: "forbidden"), true),
+            (AgentAPIError.credentialsInvalid(status: 401), true),
+            (AgentAPIError.server(status: 426, message: "upgrade"), true),
+            (CodexAppServerConnectionError.transport(AgentAPIError.server(status: 426, message: "upgrade")), true),
+            (ProtocolCompatibilityError.serverTooOld(serverRevision: 1, minimumServerRevision: 2), true),
+            (ConnectionProfileError.installationIdentityMismatch(profileName: "test"), true)
         ]
-        for failure in failures {
-            try await checkTailcatPreflightHandoff(failure: failure)
+        for (failure, mustKeepRejection) in cases {
+            try await checkTailcatPreflightHandoff(failure: failure, mustKeepRejection: mustKeepRejection)
         }
     }
 
@@ -1892,7 +2039,8 @@ final class TransportStabilityRecoveryTests: XCTestCase {
     }
 
     private func checkTailcatPreflightHandoff(
-        failure: Error? = nil, cancelSuccessor: Bool = false, newerFailure: Bool = false
+        failure: Error? = nil, mustKeepRejection: Bool = false,
+        cancelSuccessor: Bool = false, newerFailure: Bool = false
     ) async throws {
         let started = AsyncGate()
         let releaseProbe = AsyncGate()
@@ -1973,6 +2121,17 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         XCTAssertEqual(count, shouldResume ? 2 : 1)
         XCTAssertEqual(fetched, shouldResume ? 1 : 0)
         XCTAssertEqual(app.hasVerifiedActiveTailcatRoute, shouldResume)
+        if let failure {
+            if mustKeepRejection {
+                let rejected = app.connectionStatus
+                guard case .failed = rejected else { return XCTFail("取消时丢失明确拒绝 \(failure)") }
+                app.markLiveConnectionEstablished()
+                XCTAssertEqual(app.connectionStatus, rejected, "旧连接不能解除拒绝")
+            } else {
+                XCTAssertEqual(app.connectionStatus, .idle)
+                XCTAssertNil(app.lastError)
+            }
+        }
         if newerFailure {
             XCTAssertEqual(app.connectionStatus, .failed("newer"))
             XCTAssertEqual(app.lastError, "newer")
@@ -2292,65 +2451,6 @@ private final class SignatureNetworkPathStatusSource: NetworkPathStatusSource {
             pathSignature: signature
         ))
     }
-}
-
-private actor TailcatDiscoSpyRuntime: TailcatExperimentRuntimeProtocol {
-    private var endpoint: String?
-    private let configuredEndpoint: String
-    private var pingCount = 0
-
-    init(endpoint: String) {
-        self.configuredEndpoint = endpoint
-    }
-
-    func start(address: String, privateKey: String) async throws -> String {
-        endpoint = configuredEndpoint
-        return configuredEndpoint
-    }
-
-    func prepare(address: String, privateKey: String) async throws -> String {
-        endpoint = configuredEndpoint
-        return configuredEndpoint
-    }
-
-    func activatePrepared(endpoint: String) throws {}
-    func discardPrepared(endpoint: String) async throws -> String? { nil }
-    func hasPrepared(endpoint: String) async -> Bool { false }
-    func currentEndpoint() async -> String? { endpoint }
-
-    func discoPing() throws -> TailcatDiscoPingPayload {
-        pingCount += 1
-        return TailcatDiscoPingPayload(path: "direct", latencyMillis: 12, derpRegionCode: nil)
-    }
-
-    func stop() async throws { endpoint = nil }
-    func stop(ifCurrentEndpoint endpoint: String) throws {
-        if self.endpoint == endpoint { self.endpoint = nil }
-    }
-
-    func discoPingCount() -> Int { pingCount }
-    func resetCounters() { pingCount = 0 }
-}
-
-private final class RecordingTailcatProxy: TailcatProxyProtocol, @unchecked Sendable {
-    let localEndpoint: String
-    private let lock = NSLock()
-    private var timeouts: [Int] = []
-
-    init(localEndpoint: String) {
-        self.localEndpoint = localEndpoint
-    }
-
-    var recordedDiscoPingTimeouts: [Int] {
-        lock.withLock { timeouts }
-    }
-
-    func discoPing(timeoutSeconds: Int) throws -> String {
-        lock.withLock { timeouts.append(timeoutSeconds) }
-        return #"{"path":"direct","latency_millis":17}"#
-    }
-
-    func close() throws {}
 }
 
 private actor TimeoutRecorder {

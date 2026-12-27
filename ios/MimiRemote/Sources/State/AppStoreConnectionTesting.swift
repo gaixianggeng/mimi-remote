@@ -8,7 +8,7 @@ enum ConnectionTestOutcome {
 enum ConnectionTestStatusPolicy {
     case update
     case reportOnly
-    /// 已验证的连接只接受明确的身份或凭据拒绝，不让后台测速覆盖其可用状态。
+    /// 后台测速只有遇到明确的协议、身份或凭据拒绝时才改写已连接状态。
     case automatic
 }
 
@@ -140,8 +140,9 @@ extension AppStore {
         connectionStatus.isConnected && hasVerifiedTailcatIdentity
     }
 
-    // 同一条已验明的线路即使刚刚超时，仍允许列表校正状态。换代或明确拒绝须先重新握手。
-    var allowsAutomaticSessionListRequests: Bool {
+    // 列表、前台订阅和后台队列共用同一条线路判断。换代或明确拒绝后须重新握手。
+    // 已验明的线路仅遇到短暂超时时，仍允许业务成功校正状态。
+    var allowsAutomaticSessionTraffic: Bool {
         guard !isCredentialMemorySuspended, connectionTermination == nil, !hasUnresolvedProbeRejection else {
             return false
         }
@@ -244,7 +245,7 @@ extension AppStore {
         return false
     }
 
-    /// 探测被取消时只保留已收到的鉴权或安装身份错误。新的连接结论始终优先。
+    /// 探测被取消时仍保留已收到的协议、鉴权或安装身份错误。新的连接结论始终优先。
     func retainedConfiguredPreflightFailure(
         current: Error?, previous: Error?, snapshot: ConnectionProbeSnapshot
     ) -> Error? {
@@ -253,13 +254,7 @@ extension AppStore {
     }
 
     private func isDefinitiveConnectionRejection(_ error: Error) -> Bool {
-        if acceptsCredentialInvalidation(error) { return true }
-        switch error as? ConnectionProfileError {
-        case .installationIdentityRequired?, .installationIdentityMismatch?:
-            return true
-        default:
-            return false
-        }
+        acceptsCredentialInvalidation(error) || Self.blocksBusinessSuccessConnectionCalibration(error)
     }
 
     func finishConnectionPreflight(with error: Error, usesTailcatExperiment: Bool) -> Bool {
@@ -283,13 +278,13 @@ extension AppStore {
     /// 轻量预检和设置页测速都可能先于在途列表返回。只有当前凭据的明确拒绝、
     /// 安装身份或协议错误才禁止用列表成功校正，普通业务 403 和暂时不可达仍可恢复。
     private func preserveDefinitiveProbeFailure(_ error: Error) {
-        if acceptsCredentialInvalidation(error) || Self.blocksBusinessSuccessConnectionCalibration(error) {
+        if isDefinitiveConnectionRejection(error) {
             nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
         }
     }
 
     private var hasUnresolvedProbeRejection: Bool {
-        nonCalibratablePreflightFailureScope == ConnectionProbeScope(self)
+        nonCalibratablePreflightFailureScope?.matchesRejectedTarget(ConnectionProbeScope(self)) == true
     }
 
     /// 设置页只有核对当前目标并完成新握手后才能解除拒绝。临时本地代理仍需核对远端安装身份。
@@ -581,6 +576,12 @@ struct ConnectionProbeScope: Equatable {
         routeGeneration = store.connectionGeneration
         credentialGeneration = store.credentialLifecycleGeneration
         tokenFingerprint = store.authenticatedCredentialFingerprint
+    }
+
+    // 仅已确认的拒绝按目标保留。跨前后台的异步操作仍须通过下方完整代次检查。
+    func matchesRejectedTarget(_ current: Self) -> Bool {
+        host == current.host && routeGeneration == current.routeGeneration
+            && tokenFingerprint != nil && tokenFingerprint == current.tokenFingerprint
     }
 
     @MainActor func canVerify(_ store: AppStore) -> Bool {

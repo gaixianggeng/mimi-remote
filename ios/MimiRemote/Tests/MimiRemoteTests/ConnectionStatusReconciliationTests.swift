@@ -863,6 +863,42 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertNil(appStore.lastError)
     }
 
+    func testForegroundSameCredentialKeepsRejectedGatewayUntilNewHandshake() async throws {
+        let fixture = try makeConfiguredDNSPreflight(
+            versionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "test-installation")
+            },
+            probe: { _, _, _ in }
+        )
+        let app = fixture.store
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint(Self.optionalLoopbackEndpoint)
+        let initial = await app.preflightConnection(force: true)
+        XCTAssertTrue(initial)
+        let oldScope = ConnectionProbeScope(app)
+        let rejection = CodexAppServerConnectionError.transport(
+            AgentAPIError.server(status: 426, message: "upgrade")
+        )
+        XCTAssertFalse(app.finishConnectionPreflight(with: rejection, usesTailcatExperiment: true))
+        let failed = app.connectionStatus
+
+        app.suspendCredentialsForBackground()
+        try await app.restoreCredentialsForForeground()
+        XCTAssertFalse(oldScope.canVerify(app), "旧任务必须退役")
+        XCTAssertEqual(oldScope.host, app.activeHostScope)
+        XCTAssertEqual(oldScope.routeGeneration, app.connectionGeneration)
+        app.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: app.activeHostScope)
+        app.markLiveConnectionEstablished()
+        XCTAssertEqual(app.connectionStatus, failed, "同一凭据恢复后，业务回包不能替代握手")
+        XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+
+        let rechecked = await app.preflightConnection()
+        let attempts = await fixture.recorder.endpoints()
+        XCTAssertTrue(rechecked)
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+    }
+
     func testLiveConnectionDoesNotOverrideCredentialTermination() {
         let store = makeIsolatedAppStore()
         store.markCredentialsInvalid()

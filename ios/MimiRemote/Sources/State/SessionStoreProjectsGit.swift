@@ -1535,13 +1535,14 @@ extension SessionStore {
         if status == .unsatisfied {
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
-            cancelWebSocketReconnect(resetAttempts: false)
             stopAllExternalLiveSync()
             // 访问码失效是更高优先级的确定性终态，离线提示不能覆盖重新配对指引。
             guard connectionTermination == nil, !appStore.requiresRePairing else {
+                cancelWebSocketReconnect(resetAttempts: false)
                 return
             }
             stopAllQueuedSessionMonitoring(preservingReconnectBudget: true)
+            // 重连退避中的空闲会话没有活动 socket，先接管它的订阅意图，再由挂起逻辑取消定时器。
             suspendWebSocketForNetworkLoss()
             setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
             return
@@ -1796,7 +1797,7 @@ extension SessionStore {
 
     var canAutomaticallyRefreshSessionList: Bool {
         !Task.isCancelled && !isAppInBackground && !isNetworkUnavailable
-            && connectionTermination == nil && appStore.allowsAutomaticSessionListRequests
+            && connectionTermination == nil && appStore.allowsAutomaticSessionTraffic
     }
 
     func pollSelectedProjectSessionsWhileVisible() async {

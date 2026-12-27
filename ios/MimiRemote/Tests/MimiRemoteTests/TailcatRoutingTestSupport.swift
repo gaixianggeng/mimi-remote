@@ -322,6 +322,65 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 }
 
+actor TailcatDiscoSpyRuntime: TailcatExperimentRuntimeProtocol {
+    private var endpoint: String?
+    private let configuredEndpoint: String
+    private var pingCount = 0
+
+    init(endpoint: String) {
+        self.configuredEndpoint = endpoint
+    }
+
+    func start(address: String, privateKey: String) async throws -> String {
+        endpoint = configuredEndpoint
+        return configuredEndpoint
+    }
+
+    func prepare(address: String, privateKey: String) async throws -> String {
+        endpoint = configuredEndpoint
+        return configuredEndpoint
+    }
+
+    func activatePrepared(endpoint: String) throws {}
+    func discardPrepared(endpoint: String) async throws -> String? { nil }
+    func hasPrepared(endpoint: String) async -> Bool { false }
+    func currentEndpoint() async -> String? { endpoint }
+
+    func discoPing() throws -> TailcatDiscoPingPayload {
+        pingCount += 1
+        return TailcatDiscoPingPayload(path: "direct", latencyMillis: 12, derpRegionCode: nil)
+    }
+
+    func stop() async throws { endpoint = nil }
+    func stop(ifCurrentEndpoint endpoint: String) throws {
+        if self.endpoint == endpoint { self.endpoint = nil }
+    }
+
+    func discoPingCount() -> Int { pingCount }
+    func resetCounters() { pingCount = 0 }
+}
+
+final class RecordingTailcatProxy: TailcatProxyProtocol, @unchecked Sendable {
+    let localEndpoint: String
+    private let lock = NSLock()
+    private var timeouts: [Int] = []
+
+    init(localEndpoint: String) {
+        self.localEndpoint = localEndpoint
+    }
+
+    var recordedDiscoPingTimeouts: [Int] {
+        lock.withLock { timeouts }
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> String {
+        lock.withLock { timeouts.append(timeoutSeconds) }
+        return #"{"path":"direct","latency_millis":17}"#
+    }
+
+    func close() throws {}
+}
+
 final class TailcatProxyFactoryRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var results: [Result<String, TailcatRuntimeStubError>]
