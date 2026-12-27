@@ -181,7 +181,7 @@ export async function history(record: Registration, leaf?: string | null) {
     if (entry.message?.role === "assistant") {
       model ??= modelInfo({ id: entry.message.model, provider: entry.message.provider }, "history");
     }
-    if (entry.type === "message" && entry.message) branch.push(entry.message);
+    if (entry.type === "message" && entry.message) branch.push(entry);
     id = entry.parentId;
   }
   const continued = continuations(record.id);
@@ -195,9 +195,14 @@ export async function history(record: Registration, leaf?: string | null) {
     const turn = turns.at(-1);
     if (turn) finish(turn, terminal ?? "failed", lastStep, terminal ? undefined : unconfirmedReply);
   }
-  for (const msg of branch.reverse()) {
+  for (const entry of branch.reverse()) {
+    const msg = entry.message;
     if (!Number.isFinite(msg.timestamp)) continue;
-    updated = Math.max(updated, msg.timestamp);
+    // Pi timestamps a message at start, then appends the entry when it
+    // finishes. Keep message IDs stable while replaying the actual end time.
+    const recorded = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+    const step = Number.isFinite(recorded) && recorded >= msg.timestamp ? recorded : msg.timestamp;
+    updated = Math.max(updated, step);
     const client = msg.role === "user" ? submitted.get(msg.timestamp) : undefined;
     if (msg.role === "user") {
       preview ||= textOf(msg).slice(0, 240);
@@ -221,7 +226,7 @@ export async function history(record: Registration, leaf?: string | null) {
         terminal = undefined;
       } else terminal = "completed";
     } else continue;
-    lastStep = msg.timestamp;
+    lastStep = step;
   }
   closeTurn();
   return { turns, preview, name, updated, branch: selected, model };

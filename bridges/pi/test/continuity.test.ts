@@ -359,9 +359,9 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     const last = JSON.parse(readFileSync(transcript, "utf8").trimEnd().split("\n").at(-1)!);
     let parentId = last.id;
     let timestamp = last.message.timestamp;
-    function appendStep(id: string, message: Record<string, unknown>) {
+    function appendStep(id: string, message: Record<string, unknown>, recordedAt?: string) {
       appendFileSync(transcript, JSON.stringify({
-        type: "message", id, parentId, message: { ...message, timestamp: ++timestamp },
+        type: "message", id, parentId, timestamp: recordedAt, message: { ...message, timestamp: ++timestamp },
       }) + "\n");
       parentId = id;
     }
@@ -371,10 +371,14 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect((await pending()).turn.status).toBe("failed");
     appendStep("next", { role: "user", content: "continue" });
     appendStep("next-call", { role: "assistant", stopReason: "toolUse", content: [] });
-    appendStep("next-reply", { role: "assistant", stopReason: "stop", content: "finished" });
+    // Pi records the assistant message when streaming begins. The outer
+    // session entry records when the final message was appended.
+    const end = timestamp + 3501;
+    appendStep("next-reply", { role: "assistant", stopReason: "stop", content: "finished" }, new Date(end).toISOString());
     const finalPage = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
     expect(finalPage.data.slice(-2).map((t: { status: string }) => t.status)).toEqual(["failed", "completed"]);
     expect(finalPage.data.at(-1).error).toBeNull();
+    expect(finalPage.data.at(-1)).toMatchObject({ durationMs: 3502, completedAt: Math.floor(end / 1000) });
 
     // A second Pi can append --name before loading extensions, but its
     // initial prompt must never run after the writer has been refused.
