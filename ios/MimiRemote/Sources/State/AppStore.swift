@@ -720,11 +720,7 @@ final class AppStore: ObservableObject {
         case .currentOrNew(let displayName):
             if let activeConnectionProfileID,
                let current = connectionProfiles.first(where: { $0.id == activeConnectionProfileID }) {
-                try Self.validateInstallationIdentity(
-                    actual: installationID,
-                    expected: current.installationID,
-                    profileName: current.displayName
-                )
+                try self.validateInstallationIdentity(actual: installationID, for: current)
                 try rejectDuplicateInstallation(
                     installationID,
                     excludingProfileID: current.id
@@ -802,11 +798,7 @@ final class AppStore: ObservableObject {
             guard let existing = connectionProfiles.first(where: { $0.id == id }) else {
                 throw ConnectionProfileError.notFound
             }
-            try Self.validateInstallationIdentity(
-                actual: installationID,
-                expected: existing.installationID,
-                profileName: existing.displayName
-            )
+            try self.validateInstallationIdentity(actual: installationID, for: existing)
             try rejectDuplicateInstallation(
                 installationID,
                 excludingProfileID: existing.id
@@ -1884,19 +1876,6 @@ final class AppStore: ObservableObject {
 
     private static func tokenFingerprint(_ token: String) -> String {
         connectionCredentialFingerprint(token)
-    }
-
-    static func validateInstallationIdentity(
-        actual: String?,
-        expected: String?,
-        profileName: String
-    ) throws {
-        guard let expected = normalizedInstallationID(expected) else {
-            return
-        }
-        guard normalizedInstallationID(actual) == expected else {
-            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName)
-        }
     }
 
     private func connectToLocalAgentWithAutomaticPairing(scope: ConnectionProbeScope) async throws {

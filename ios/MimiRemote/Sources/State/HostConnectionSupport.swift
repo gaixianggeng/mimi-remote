@@ -472,7 +472,7 @@ extension AppStore {
             }) {
                 // 首次连接页只有遇到上次写入中断的同一台电脑才能复用。普通重复仍拒绝。
                 if case .recoverPending = selection, !needsCredentialRepair(for: saved.id) {
-                    throw ConnectionProfileError.duplicateInstallation(profileName: saved.displayName)
+                    throw ConnectionProfileError.duplicateInstallation(profileName: identityErrorName(for: saved))
                 }
                 target = .existingProfile(id: saved.id)
             } else {
@@ -484,6 +484,18 @@ extension AppStore {
         return (target, installationID)
     }
 
+    // 身份校验仍只比较安装 ID。报错时才按涉事档案解析用户现在看到的名称。
+    private func identityErrorName(for profile: ConnectionProfile) -> String {
+        ConnectionProfileDisplayNames(connectionProfiles)[profile.id] ?? profile.displayName
+    }
+
+    func validateInstallationIdentity(actual: String?, for profile: ConnectionProfile) throws {
+        guard let expected = Self.normalizedInstallationID(profile.installationID) else { return }
+        guard Self.normalizedInstallationID(actual) == expected else {
+            throw ConnectionProfileError.installationIdentityMismatch(profileName: identityErrorName(for: profile))
+        }
+    }
+
     private func validateCandidateInstallationIdentity(
         _ installationID: String,
         target: PreparedConnectionProfileTarget
@@ -493,11 +505,7 @@ extension AppStore {
             guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
                 throw ConnectionProfileError.notFound
             }
-            try Self.validateInstallationIdentity(
-                actual: installationID,
-                expected: profile.installationID,
-                profileName: profile.displayName
-            )
+            try self.validateInstallationIdentity(actual: installationID, for: profile)
             try rejectDuplicateInstallation(
                 installationID,
                 excludingProfileID: profile.id
@@ -506,11 +514,7 @@ extension AppStore {
             try rejectDuplicateInstallation(installationID, excludingProfileID: id)
         case .currentOrNew:
             if let activeConnectionProfile {
-                try Self.validateInstallationIdentity(
-                    actual: installationID,
-                    expected: activeConnectionProfile.installationID,
-                    profileName: activeConnectionProfile.displayName
-                )
+                try self.validateInstallationIdentity(actual: installationID, for: activeConnectionProfile)
                 try rejectDuplicateInstallation(
                     installationID,
                     excludingProfileID: activeConnectionProfile.id
@@ -531,7 +535,7 @@ extension AppStore {
               }) else {
             return
         }
-        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
+        throw ConnectionProfileError.duplicateInstallation(profileName: identityErrorName(for: duplicate))
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
@@ -540,9 +544,7 @@ extension AppStore {
         guard let actualID = Self.normalizedInstallationID(version.installationID) else {
             throw ConnectionProfileError.installationIdentityRequired
         }
-        try Self.validateInstallationIdentity(
-            actual: actualID, expected: profile.installationID, profileName: profile.displayName
-        )
+        try self.validateInstallationIdentity(actual: actualID, for: profile)
         _ = refreshConnectionProfileHostMetadata(
             profileID: profile.id, expectedRevision: profile.revision, version: version
         )

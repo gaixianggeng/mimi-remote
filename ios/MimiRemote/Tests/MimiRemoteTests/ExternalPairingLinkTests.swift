@@ -1592,6 +1592,26 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
     }
 
+    func testDuplicateAndWrongComputerErrorsUseTheSavedProfileOrdinal() async throws {
+        let (store, app, _) = makeIdentityStores()
+        _ = try await saveProfile("a", in: app)
+        let saved = try await saveProfile("b", in: app)
+        let active = try await saveProfile("c", in: app)
+        let profiles = app.connectionProfiles
+
+        await XCTAssertThrowsErrorAsync(try await store.applyPairingURL(Self.tokenLink)) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .installationIdentityMismatch(profileName: "Studio (3)"))
+        }
+        await XCTAssertThrowsErrorAsync(
+            try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New")
+        ) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .duplicateInstallation(profileName: "Studio (2)"))
+        }
+        XCTAssertEqual(saved.displayName, "Studio")
+        XCTAssertEqual(app.activeConnectionProfileID, active.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+    }
+
     func testExplicitRepairAndAddStillRejectWrongOrDuplicateInstallation() async throws {
         let (store, app, _) = makeIdentityStores()
         let saved = try await saveProfile("b", in: app, displayName: "Personal name")
