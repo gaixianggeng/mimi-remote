@@ -8,6 +8,7 @@ struct TaskNotificationOffer {
 extension EnvironmentValues {
     @Entry var taskNotificationOffer: TaskNotificationOffer? = nil
     @Entry var padComposerKeyboard: PadComposerKeyboard? = nil
+    @Entry var padComposerEditorLimit: CGFloat? = nil
 }
 
 enum ConversationKeyboardAvoidance {
@@ -74,14 +75,54 @@ struct PadComposerKeyboardScope: ViewModifier {
     }
 }
 
+// 同一轮布局内测量底栏和编辑区，差值包含额度、工具行、间距和可选的额外操作。
+// 不能把上轮的文本高度从本轮底栏里减掉，否则会在换行时反复撑开和收缩。
+struct PadComposerHeights: PreferenceKey, Equatable {
+    var bar: CGFloat = 0
+    var editor: CGFloat = 0
+
+    static let defaultValue = Self()
+
+    static func reduce(value: inout Self, nextValue: () -> Self) {
+        let next = nextValue()
+        value.bar = max(value.bar, next.bar)
+        value.editor = max(value.editor, next.editor)
+    }
+}
+
 // 在底栏内读取键盘位置，交互拖动时不反复计算整棵会话树。
 private struct PadComposerKeyboardPadding: ViewModifier {
     @Environment(\.padComposerKeyboard) private var keyboard
+    @State private var controlsHeight: CGFloat = 0
+    let timelineTop: CGFloat
     let detailBottom: CGFloat?
 
     func body(content: Content) -> some View {
         let padding = detailBottom.flatMap { keyboard?.padding(detailBottom: $0) }
-        content.padding(.bottom, padding ?? 0)
+        let editorLimit = detailBottom.flatMap { _ in
+            keyboard?.visibleHeight(from: timelineTop).map { available in
+                // 给两行消息及时间保留阅读区。正文再长也只在编辑器内滚动。
+                let readingHeight = 2 * ConversationMetrics.hitTarget + 12
+                return max(0, available - controlsHeight - readingHeight)
+            }
+        }
+        content
+            .environment(\.padComposerEditorLimit, editorLimit)
+            .background {
+                if keyboard != nil {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: PadComposerHeights.self, value: .init(bar: proxy.size.height))
+                    }
+                }
+            }
+            .onPreferenceChange(PadComposerHeights.self) { heights in
+                guard heights.editor > 0, heights.bar >= heights.editor else { return }
+                let controls = heights.bar - heights.editor
+                if abs(controlsHeight - controls) > 0.5 {
+                    controlsHeight = controls
+                }
+            }
+            .padding(.bottom, padding ?? 0)
     }
 }
 
@@ -291,6 +332,7 @@ struct ConversationView: View {
                 }
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
                 .modifier(PadComposerKeyboardPadding(
+                    timelineTop: proxy.frame(in: .global).minY + (hasTopStatusStrip ? measuredTopStatusHeight : 0),
                     detailBottom: isPadComposerEditing ? proxy.frame(in: .global).maxY : nil
                 ))
             }

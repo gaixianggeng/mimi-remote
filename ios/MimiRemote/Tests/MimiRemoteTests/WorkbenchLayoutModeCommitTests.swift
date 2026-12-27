@@ -201,6 +201,81 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(keyboard.padding(detailBottom: 736), 0)
     }
 
+    func testLongDraftKeepsTimelineAndCaretAboveDockedKeyboard() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "pad-long-draft", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let keyboard = PadComposerKeyboard()
+        let hosted = makeHostedView(
+            Color.clear.overlay(alignment: .top) {
+                ConversationView()
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environmentObject(theme)
+                    .environment(\.padComposerKeyboard, keyboard)
+                    .defaultAppStorage(defaults)
+                    .environment(\.horizontalSizeClass, .regular)
+                    .dynamicTypeSize(.large)
+                    .frame(width: 858, height: 650)
+                    .padding(.top, 86)
+                    .transaction { $0.disablesAnimations = true }
+            }
+        )
+        defer { hosted.teardown() }
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        let list = try XCTUnwrap(timeline(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        keyboard.updateDockedTop(386)
+        hosted.pump()
+        func gap(_ top: CGFloat) -> CGFloat {
+            top - input.convert(input.bounds, to: hosted.window).maxY
+        }
+        let toolbar = gap(386)
+        XCTAssertGreaterThanOrEqual(toolbar, ConversationMetrics.hitTarget)
+        let draft = String(repeating: "olive river garden ", count: 96)
+        input.insertText(draft)
+        // mini 横屏仅余 300pt。收起、恢复及改变键盘高度时，编辑框本身的宽度不变。
+        for top: CGFloat? in [386, nil, 534, 386] {
+            keyboard.updateDockedTop(top)
+            hosted.pump()
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            repeat {
+                hosted.pump()
+            } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertTrue(input.isFirstResponder)
+            XCTAssertEqual(input.text, draft)
+            guard let top else {
+                XCTAssertEqual(input.bounds.height, 300, accuracy: 1, "浮动或收起键盘时释放编辑区限高")
+                continue
+            }
+            let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
+            XCTAssertGreaterThanOrEqual(available, 87, "键盘上方必须还看得见两行消息及时间")
+            XCTAssertEqual(gap(top), toolbar, accuracy: 1)
+            let end = try XCTUnwrap(input.selectedTextRange?.end)
+            let caret = input.caretRect(for: end)
+            XCTAssertGreaterThanOrEqual(caret.minY, input.bounds.minY - 1)
+            XCTAssertLessThanOrEqual(caret.maxY, input.bounds.maxY + 1)
+        }
+
+        keyboard.updateDockedTop(534)
+        hosted.pump()
+        input.setContentOffset(CGPoint(x: 0, y: 42), animated: false)
+        hosted.pump()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1)
+        keyboard.updateDockedTop(386)
+        hosted.pump()
+        hosted.pump()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1, "正在回看草稿时不能强行拉到文末光标")
+    }
+
     func testPadConversationKeepsEditorAtKeyboardWhenNavigationBottomMoves() throws {
         let suite = "ConversationKeyboard.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -41,6 +41,7 @@ struct ComposerView: View {
     @Environment(\.phoneConversationKeyboardVisible) var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) var isPhoneDetailActive
     @Environment(\.phoneConversationAvailableHeight) var phoneConversationAvailableHeight
+    @Environment(\.padComposerEditorLimit) private var padEditorLimit
     var typography = ConversationTypography()
     @ScaledMetric(relativeTo: .subheadline) var modelLabelSize: CGFloat = ConversationMetrics.metadataSize
     @State var composerState = ComposerState()
@@ -1245,6 +1246,9 @@ struct ComposerView: View {
     }
 
     func composerTextArea(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
+        // 只约束显示高度，继续按原上限测量正文。键盘收起时不需要再等一次输入事件。
+        let editorHeight = singleLine ? singleLinePhoneEditorHeight
+            : min(composerTextHeight, max(composerMinHeight, padEditorLimit ?? .infinity))
         let topInset = singleLine
             ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
             : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
@@ -1315,7 +1319,11 @@ struct ComposerView: View {
                     }
                 }
             )
-            .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
+            .frame(height: editorHeight)
+            .preference(
+                key: PadComposerHeights.self,
+                value: .init(editor: onPadEditingChange == nil ? 0 : editorHeight)
+            )
 
             if composerState.draft.isEmpty && !isComposerTextComposing {
                 // 占位文案和 TextKit 使用相同的上边距，保持首行基线。

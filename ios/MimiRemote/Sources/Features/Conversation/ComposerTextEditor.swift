@@ -664,7 +664,7 @@ final class CommandSubmitTextView: UITextView {
     var isSkillAutocompleteActive = false
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
-    private var lastReportedLayoutWidth: CGFloat = 0
+    private var lastReportedLayoutSize: CGSize = .zero
     private struct Viewport {
         let selection: NSRange
         let readingAnchor: ComposerReadingAnchor?
@@ -696,11 +696,11 @@ final class CommandSubmitTextView: UITextView {
     }
 
     override var frame: CGRect {
-        willSet { captureViewportBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.size) }
     }
 
     override var bounds: CGRect {
-        willSet { captureViewportBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.size) }
     }
 
     fileprivate var canRestoreViewport: Bool {
@@ -754,9 +754,14 @@ final class CommandSubmitTextView: UITextView {
 
     // 手动翻阅时保留正在阅读的段落，其余情况跟随原本可见的选区末端。
     // 组词时也只滚动视口，不改候选文本、选区或焦点。
-    private func captureViewportBeforeResize(to width: CGFloat) {
-        guard abs(width - bounds.width) > 0.5, bounds.width > 0,
-              abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
+    private func captureViewportBeforeResize(to size: CGSize) {
+        let changesWidth = abs(size.width - bounds.width) > 0.5
+        // iPad 键盘升高也会单独压缩编辑区。只在缩小时交接视口，逐行增高仍由 UIKit 跟随输入。
+        let shrinksEditor = size.height < bounds.height - 0.5 && isFirstResponder
+            && traitCollection.userInterfaceIdiom == .pad
+        guard changesWidth || shrinksEditor, bounds.width > 0,
+              abs(bounds.width - lastReportedLayoutSize.width) <= 0.5,
+              abs(bounds.height - lastReportedLayoutSize.height) <= 0.5 else { return }
         viewportBeforeResize = nil
         guard canRestoreViewport, !bounds.isEmpty else { return }
         // iPad 收起键盘后仍能在展开的输入区翻阅长稿。此时仅保存视口，不恢复焦点。
@@ -777,10 +782,9 @@ final class CommandSubmitTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard abs(bounds.width - lastReportedLayoutWidth) > 0.5 else {
-            return
-        }
-        lastReportedLayoutWidth = bounds.width
+        let widthChanged = abs(bounds.width - lastReportedLayoutSize.width) > 0.5
+        lastReportedLayoutSize = bounds.size
+        guard widthChanged || viewportBeforeResize != nil else { return }
         let viewport = viewportBeforeResize
         viewportBeforeResize = nil
         if let viewport, viewport.selection == selectedRange,
@@ -796,7 +800,9 @@ final class CommandSubmitTextView: UITextView {
                 }
             }
         }
-        onContentLayoutChanged?(self)
+        if widthChanged {
+            onContentLayoutChanged?(self)
+        }
     }
 
     override var keyCommands: [UIKeyCommand]? {
