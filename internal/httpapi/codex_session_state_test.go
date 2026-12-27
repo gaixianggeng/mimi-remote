@@ -81,9 +81,53 @@ func TestCodexReadStateEdits(t *testing.T) {
 	}
 }
 
+func TestCodexReceiptBatchIncludesAllModelProviders(t *testing.T) {
+	p, dir := newCodexInboundPolicyForTest(t)
+	p.allowThread(appServerGatewayAllowedThread{
+		id: "second", runtimeID: "codex", cwd: dir, scopeID: "project",
+	})
+	const request = `{"id":1,"method":"thread/list","params":{"mimiAppServerOnly":true,"useStateDbOnly":true,"limit":2,"includedThreadIds":["allowed","second"]}}`
+	out, err := p.validateClientFrame(websocket.TextMessage, []byte(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := decodeGatewayParamsForTest(t, out)
+	if providers, ok := params["modelProviders"].([]any); !ok || len(providers) != 0 {
+		t.Fatal("authorized receipt batch must send an explicit empty modelProviders array")
+	}
+	assertGatewayParamsOnly(t, params, "modelProviders", "includedThreadIds", "limit", "useStateDbOnly")
+	if string(mustRawMessageForGatewayTest(t, params["includedThreadIds"])) != `["allowed","second"]` ||
+		params["limit"] != float64(2) || params["useStateDbOnly"] != true {
+		t.Fatal("changed the authorized receipt batch")
+	}
+}
+
+func TestReceiptProviderFilterDoesNotAffectOtherLists(t *testing.T) {
+	for _, tc := range []struct {
+		runtime string
+		params  string
+	}{
+		{"codex", `{"limit":1}`},
+		{"codex", `{"mimiAppServerOnly":true,"useStateDbOnly":true,"limit":1}`},
+		{"codex", `{"cwd":%q,"limit":1,"cursor":"next","modelProviders":[]}`},
+		{"claude", `{"limit":1,"modelProviders":["other"]}`},
+	} {
+		p, dir := newInboundPolicyForTest(t, tc.runtime)
+		params := strings.Replace(tc.params, "%q", fmt.Sprintf("%q", dir), 1)
+		request := `{"id":1,"method":"thread/list","params":` + params + `}`
+		out, err := p.validateClientFrame(websocket.TextMessage, []byte(request))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGatewayParamAbsent(t, decodeGatewayParamsForTest(t, out), "modelProviders", "includedThreadIds", "mimiAppServerOnly")
+	}
+}
+
 func TestCodexVisibleReceiptBatch(t *testing.T) {
 	const request = `{"id":1,"method":"thread/list","params":{"mimiAppServerOnly":true,"useStateDbOnly":true,"limit":1,"includedThreadIds":["allowed"]}}`
 	for _, invalid := range []string{
+		strings.Replace(request, `"limit"`, `"modelProviders":[],"limit"`, 1),
+		strings.Replace(request, `"limit"`, `"modelProviders":["other"],"limit"`, 1),
 		strings.Replace(request, "allowed", "unlisted", 1),
 		strings.Replace(request, "true", "false", 1),
 		strings.Replace(request, "1,\"included", "2,\"included", 1),
@@ -92,6 +136,22 @@ func TestCodexVisibleReceiptBatch(t *testing.T) {
 		p, _ := newCodexInboundPolicyForTest(t)
 		if _, err := p.validateClientFrame(websocket.TextMessage, []byte(invalid)); err == nil {
 			t.Fatal("accepted invalid receipt batch")
+		}
+	}
+	for _, reason := range []string{"cursor", "revoked"} {
+		p, dir := newCodexInboundPolicyForTest(t)
+		if _, err := p.validateClientFrame(websocket.TextMessage, []byte(request)); err != nil {
+			t.Fatal(err)
+		}
+		cursor := "null"
+		if reason == "cursor" {
+			cursor = `"next"`
+		} else {
+			delete(p.allowedThreads, "allowed")
+		}
+		payload := fmt.Sprintf(`{"id":1,"result":{"data":[{"id":"allowed","cwd":%q}],"nextCursor":%s,"readStates":{"allowed":{"revision":"v"}}}}`, dir, cursor)
+		if _, forward, err := p.observeUpstreamFrame(websocket.TextMessage, []byte(payload)); forward || err == nil {
+			t.Fatalf("accepted invalid batch response: %s", reason)
 		}
 	}
 	for _, returned := range []string{"allowed", "other"} {
