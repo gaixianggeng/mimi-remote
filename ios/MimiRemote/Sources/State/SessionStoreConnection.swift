@@ -2066,7 +2066,7 @@ extension SessionStore {
 
     /// 把会话快照归并到本机已读水位。初次见到的旧历史直接建立已读基线，避免升级后
     /// 所有旧会话一起亮点；只有观察到运行结束或稳定完成版本前进时才产生未读。
-    func synchronizeHistoryReadStates(reconfirmedDesktopEnd: SessionID? = nil) {
+    func synchronizeHistoryReadStates(releasedDesktopEnd: (id: SessionID, turnID: TurnID)? = nil) {
         #if DEBUG
         historyReadSyncCountForTesting += 1
         #endif
@@ -2093,11 +2093,12 @@ extension SessionStore {
                 }
             } else {
                 let readOnSelection = readsHistoryOnSelection(session)
-                let desktopEnd = session.completedDesktopTurnID
+                let releasedTurn = releasedDesktopEnd?.id == session.id ? releasedDesktopEnd?.turnID : nil
+                let desktopEnd = releasedTurn ?? session.completedDesktopTurnID
                 // 列表可能先带回下一轮的时间，仍沿用上次探测的终态。保留上轮水位，
                 // 以便下一次直接释放占用而没探测到新终态时，仍能比较到这次进展。
                 if let desktopEnd, desktopEnd == state.latestCompletion?.turnID,
-                   !state.observedRunning, reconfirmedDesktopEnd != session.id {
+                   !state.observedRunning, releasedTurn == nil {
                     continue
                 }
                 let completedAfterObservedRunning = state.observedRunning

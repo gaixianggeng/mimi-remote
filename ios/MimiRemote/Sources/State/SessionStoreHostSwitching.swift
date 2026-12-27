@@ -911,7 +911,12 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
-        sessions = snapshot.sessions
+        // 旧连接的运行证据没有随快照恢复的过期计时，等待新连接复核。
+        var restored = snapshot.sessions
+        for index in restored.indices {
+            if case .running = restored[index].desktopTurn { restored[index].desktopTurn = .unknown }
+        }
+        sessions = restored
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

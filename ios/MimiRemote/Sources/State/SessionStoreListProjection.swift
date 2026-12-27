@@ -320,6 +320,7 @@ extension SessionStore {
             context: item.context
         )
         projected.codexReceipt = item.codexReceipt
+        projected.codexPageNotices = item.codexPageNotices
         projected.copyCodexConnection(from: item)
         projected.desktopTurn = item.desktopTurn
         return projected
@@ -371,22 +372,34 @@ extension SessionStore {
         path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).count
     }
 
+    // 同批内重复行必须接着前一次已合并的状态处理，尤其是前一行刚消费的推送。
+    func mergeSessionIntoBatch(
+        _ incoming: AgentSession, preservingScan: Bool = false,
+        sessions next: inout [AgentSession], indexByID: inout [SessionID: Int]
+    ) -> AgentSession {
+        if let index = indexByID[incoming.id], next.indices.contains(index) {
+            let previous = next[index]
+            let row = preservingScan ? preservingScannedContent(previous, refreshing: incoming) : incoming
+            let prepared = sessionPreparedForStorage(row, previousCodexRow: previous)
+            next[index] = prepared
+            return prepared
+        }
+        let prepared = sessionPreparedForStorage(incoming)
+        indexByID[incoming.id] = next.count
+        next.append(prepared)
+        return prepared
+    }
+
     func mergeSessionPage(_ pageSessions: [AgentSession]) {
         guard !pageSessions.isEmpty else {
             return
         }
-        let pageSessions = pageSessions.map { sessionPreparedForStorage($0) }
-        ingestSessionContexts(pageSessions)
         var next = sessions
         var indexByID = sessionIndexByID
-        for session in pageSessions {
-            if let index = indexByID[session.id], next.indices.contains(index) {
-                next[index] = session
-            } else {
-                indexByID[session.id] = next.count
-                next.append(session)
-            }
+        let prepared = pageSessions.map {
+            mergeSessionIntoBatch($0, sessions: &next, indexByID: &indexByID)
         }
+        ingestSessionContexts(prepared)
         guard next != sessions else {
             return
         }

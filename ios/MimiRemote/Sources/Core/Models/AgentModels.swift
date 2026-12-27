@@ -121,6 +121,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     var codexStateConnection: UUID?
     var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?
+    // 补页期间随已返回的行传递，只有实际落库时才按通知处理。不会写入历史或跨连接复用。
+    var codexPageNotices: [CodexReadReceipt] = []
     var desktopTurn: CodexDesktopTurn?
     /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
     var externalSyncState: ExternalSessionSyncState? = nil

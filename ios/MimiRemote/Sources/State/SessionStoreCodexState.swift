@@ -64,7 +64,9 @@ struct CodexReceiptOrder {
 struct CodexSessionSync {
     var scope: HostScope?
     var receiptOrder: [SessionID: CodexReceiptOrder] = [:]
+    static let noticeLimit = 64
     var deferredNotices: [(id: SessionID, value: CodexReadReceipt)] = []
+    var collectingPages: [UUID: @MainActor (SessionID, CodexReadReceipt) -> Void] = [:]
     var lastBatch: Date = .distantPast
     var pendingEdits: Set<SessionID> = []
     var manualUnread: [SessionID: SessionSelectionLease] = [:]
@@ -124,15 +126,17 @@ extension SessionStore {
         guard incoming.codexStateConnection != nil else { return base }
         base.copyCodexConnection(from: incoming)
         base.codexReceipt = incoming.codexReceipt
+        base.codexPageNotices = incoming.codexPageNotices
         base.writerHeldElsewhere = incoming.writerHeldElsewhere ?? existing.writerHeldElsewhere
         return base
     }
 
-    func reconcileCodexState(_ session: inout AgentSession) {
+    func reconcileCodexState(_ session: inout AgentSession, after previous: AgentSession?) {
         guard session.codexStateConnection != nil || session.runtimeProvider == "codex" || session.source == "codex" else { return }
         prepareCodexSyncScope()
         let id = session.id
-        let previous = sessionsByID[id]
+        var notices = session.codexPageNotices
+        session.codexPageNotices = []
         if session.codexStateConnection == nil, let previous, previous.runtimeProvider == session.runtimeProvider {
             session.copyCodexConnection(from: previous)
         }
@@ -171,14 +175,19 @@ extension SessionStore {
             codexSessionSync.changed.remove(id)
         }
         reconcileReceipt(&session, after: previous?.codexReceipt, source: .snapshot)
-        guard codexSessionSync.deferredNotices.contains(where: { $0.id == id && $0.value.connectionID == connection }),
+        codexSessionSync.deferredNotices.removeAll { notice in
+            guard notice.id == id, notice.value.connectionID == connection else { return false }
+            notices.append(notice.value)
+            return true
+        }
+        guard !notices.isEmpty,
               appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { return }
-        for notice in codexSessionSync.deferredNotices where notice.id == id && notice.value.connectionID == connection {
+        // 同一行可同时出现在补页请求和滚动队列中。按实际收到的顺序回放一次。
+        for notice in Set(notices).sorted(by: { $0.observed < $1.observed }) where notice.connectionID == connection {
             let prior = session.codexReceipt
-            session.codexReceipt = notice.value
+            session.codexReceipt = notice
             reconcileReceipt(&session, after: prior, source: .notification)
         }
-        codexSessionSync.deferredNotices.removeAll { $0.id == id && $0.value.connectionID == connection }
     }
 
     private func reconcileReceipt(_ session: inout AgentSession, after prior: CodexReadReceipt?, source: CodexReceiptSource) {
@@ -201,11 +210,11 @@ extension SessionStore {
         }
     }
 
-    // 只保留滚动期间已收到、尚未入库的同连接列表行的推送。页被丢弃时一并清空，
-    // 未知会话的推送既不建行，也不会在以后的列表中生效。
+    // 仅接受当前连接已返回但尚未入库的行；撤销补页或丢弃滚动队列时一并丢弃。
     private func deferReceiptForQueuedPage(_ value: CodexReadReceipt, id: SessionID) {
-        guard !deferredSessionLibraryCommits.isEmpty,
-              appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(value.connectionID) == true else { return }
+        guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(value.connectionID) == true else { return }
+        for collect in codexSessionSync.collectingPages.values { collect(id, value) }
+        guard !deferredSessionLibraryCommits.isEmpty else { return }
         let host = appStore.activeHostScope
         let generation = appStore.connectionGeneration
         func containsRow(_ page: SessionsPage) -> Bool {
@@ -221,7 +230,9 @@ extension SessionStore {
                 return scope == host && gen == generation && pages.contains { containsRow($0) }
             }
         }) else { return }
-        if codexSessionSync.deferredNotices.count >= 64 { codexSessionSync.deferredNotices.removeFirst() }
+        if codexSessionSync.deferredNotices.count >= CodexSessionSync.noticeLimit {
+            codexSessionSync.deferredNotices.removeFirst()
+        }
         codexSessionSync.deferredNotices.append((id, value))
     }
 
@@ -305,6 +316,9 @@ extension SessionStore {
                 checkedHistory = true
                 continue
             }
+            // 连接已建立但还没有共享回执时，本机已知的新终态不能由旧回复代读。
+            if session.codexReceipt == nil, let turn = historyReadStateBySessionID[id]?.latestCompletion?.turnID,
+               turn != target.turnID { return nil }
             if !codexSessionSync.pendingEdits.contains(id) { return session }
             guard ContinuousClock.now < deadline else { return nil }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }

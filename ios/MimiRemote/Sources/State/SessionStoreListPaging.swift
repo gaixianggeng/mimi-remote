@@ -1126,6 +1126,11 @@ extension SessionStore {
         var collectedIndexBySessionID: [SessionID: Int] = [:]
         var listableSessionIDs = Set<SessionID>()
         var collectedSessions: [AgentSession] = []
+        var collectorID: UUID?
+        var notices: [(SessionID, CodexReadReceipt)] = []
+        defer {
+            if let collectorID { codexSessionSync.collectingPages[collectorID] = nil }
+        }
         for rawSession in initialSessions {
             let session = sessionForPageScan(rawSession, in: workspace)
             guard collectedIndexBySessionID[session.id] == nil else { continue }
@@ -1246,11 +1251,13 @@ extension SessionStore {
                 // 否则 child 会被误计成 root 并让 authoritative completion 提前成立。
                 let session = sessionForPageScan(rawSession, in: workspace)
                 if let index = collectedIndexBySessionID[session.id] {
-                    // later-wins 更新普通字段，但 child ownership 必须跨页单调保留。
-                    let merged = sessionPreservingSubagentOwnership(
-                        session,
-                        withKnown: collectedSessions[index]
-                    )
+                    // 普通字段以后页为准。只在同一连接内保留较新的显式回执，扫描不更新落库水位。
+                    let previous = collectedSessions[index]
+                    var merged = sessionPreservingSubagentOwnership(session, withKnown: previous)
+                    if let prior = previous.codexReceipt, prior.connectionID == merged.codexStateConnection,
+                       prior.observed > (merged.codexReceipt?.observed ?? 0) {
+                        merged.codexReceipt = prior
+                    }
                     collectedSessions[index] = merged
                     if isListableSession(merged),
                        !excludingListableSessionIDs.contains(merged.id) {
@@ -1293,6 +1300,23 @@ extension SessionStore {
             }
             guard pagesScanned < Self.maximumSessionPresentationFillPageCount else { break }
             requestedCursor = nextCursor
+            if runtimeProvider == "codex", collectorID == nil {
+                // 仅在还有下一页时借用本次去重索引。通知不能新增成员，失败或取消也不会污染其他请求。
+                prepareCodexSyncScope()
+                let id = UUID()
+                collectorID = id
+                codexSessionSync.collectingPages[id] = { sessionID, value in
+                    guard let index = collectedIndexBySessionID[sessionID],
+                          collectedSessions[index].codexStateConnection == value.connectionID else { return }
+                    if notices.count >= CodexSessionSync.noticeLimit { notices.removeFirst() }
+                    notices.append((sessionID, value))
+                }
+            }
+        }
+        for (id, value) in notices {
+            guard let index = collectedIndexBySessionID[id],
+                  collectedSessions[index].codexStateConnection == value.connectionID else { continue }
+            collectedSessions[index].codexPageNotices.append(value)
         }
 
         let effectiveListMeta: SessionListMeta?
