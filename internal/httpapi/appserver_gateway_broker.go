@@ -479,33 +479,33 @@ func (b *codexGatewayBroker) interceptClientFrame(payload []byte) (bool, []byte)
 
 // rewriteInitializeResponse 捕获首次 initialize 结果，并在重连发生于响应飞行期间时
 // 把响应 id 改成最新 sink 使用的 id。结果内容保持上游原样。
-func (b *codexGatewayBroker) rewriteInitializeResponse(payload []byte) []byte {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || len(frame.Result) == 0 {
-		return payload
+func (b *codexGatewayBroker) rewriteInitializeResponse(inbound decodedGatewayFrame) decodedGatewayFrame {
+	frame := inbound.rpc
+	if frame == nil || frame.ID == nil || len(frame.Result) == 0 {
+		return inbound
 	}
 	key := gatewayRequestIDKey(frame.ID)
 	b.mu.Lock()
 	if key == "" || key != b.initializeRequestID || len(b.initializeResult) > 0 {
 		b.mu.Unlock()
-		return payload
+		return inbound
 	}
 	b.initializeResult = append(json.RawMessage(nil), frame.Result...)
 	responseID := b.initializeResponseID
 	b.mu.Unlock()
 	if responseID == "" || responseID == key {
-		return payload
+		return inbound
 	}
 	var object map[string]json.RawMessage
-	if json.Unmarshal(payload, &object) != nil {
-		return payload
+	if json.Unmarshal(inbound.payload, &object) != nil {
+		return inbound
 	}
 	object["id"] = json.RawMessage(responseID)
 	rewritten, err := json.Marshal(object)
 	if err != nil {
-		return payload
+		return inbound
 	}
-	return rewritten
+	return decodeGatewayFrame(rewritten)
 }
 
 // replayFramesLocked 只重放 policy 仍认为待处理的请求。policy 已经实现了
@@ -712,9 +712,6 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 			b.close(gatewayCloseReason("upstream_read", err))
 			return
 		}
-		if b.consumeSubscriptionReleaseResponse(payload) {
-			continue
-		}
 		if b.handleUpstreamFrame(messageType, payload) {
 			return
 		}
@@ -722,16 +719,25 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 }
 
 func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte) bool {
+	decodeStart := time.Now()
+	inbound := decodeGatewayUpstreamFrame(payload)
+	decodeDuration := time.Since(decodeStart)
+	if b.consumeSubscriptionReleaseResponse(inbound.rpc) {
+		return false
+	}
 	// 回执可能超过客户端等待时间。先处理上游回执，再由 policy 决定是否下发。
-	queueRejected := b.observeQueuedResponse(messageType, payload)
-	turnSettled := b.observeTurnResponse(messageType, payload)
+	queueRejected := b.observeQueuedReply(messageType, inbound.rpc)
+	turnSettled := b.observeTurnReply(messageType, inbound.rpc)
 	policyStart := time.Now()
-	decision := b.policy.observeUpstreamFrameDecision(messageType, payload)
+	decision := b.policy.observeDecodedUpstreamFrame(messageType, inbound)
 	if queueRejected || turnSettled {
 		// 即使客户端已离开或回执被下行策略丢弃，也要重新核对退订。
 		go b.releaseIdleThreadSubscriptions()
 	}
 	policyDuration := time.Since(policyStart)
+	if messageType == websocket.TextMessage {
+		policyDuration += decodeDuration
+	}
 	pinGrace := time.Duration(0)
 	defer func() {
 		if decision.releasePins != nil {
@@ -782,10 +788,10 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 		sink.monitorOrNil().recordDropped("upstream_to_client", len(payload), policyDuration)
 		return false
 	}
-	forwardPayload := b.rewriteInitializeResponse(decision.forwardPayload)
-	b.observeLifecycle(messageType, forwardPayload)
+	forwarded := b.rewriteInitializeResponse(inbound.forPayload(decision.forwardPayload))
+	b.observeLifecycleFrame(messageType, forwarded)
 	b.closeIfFinished()
-	pendingKey := serverRequestFrameKey(forwardPayload)
+	pendingKey := serverRequestFrameKey(forwarded.rpc)
 	// 接管途中（旧 sink 已断开、新 sink 未发布）读到的帧会写给旧 sink 并失败，与离线
 	// 期间一样丢弃：新连接的请求要等接管完成才会发出，会话内容由重连后的权威历史
 	// 补齐，待审批帧则由 attach 重放。这里不能等接管落定：旧 handler 可能握着
@@ -809,7 +815,7 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 	b.mu.Unlock()
 	// 不持有 b.mu 写客户端。切网后旧连接收不到 FIN，大帧写入最长要等 75 秒；
 	// 持锁写会让同名会话的新连接卡在 attach 上，连 initialize 都得不到应答。
-	forwardPayload, finishArtifacts := b.policy.prepareHTMLDelivery(sink.conn, sink.gen, forwardPayload, decision.artifactHistory)
+	forwardPayload, finishArtifacts := b.policy.prepareHTMLDelivery(sink.conn, sink.gen, forwarded.payload, decision.artifactHistory)
 	writeStart := time.Now()
 	if err := writeWebSocketFrame(sink.conn, sink.writeMu, messageType, forwardPayload); err != nil {
 		if finishArtifacts != nil {
@@ -823,7 +829,7 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 		finishArtifacts(b.activeSinkGen.Load() == sink.gen)
 	}
 	pinGrace = appServerHistoryMediaReadGrace
-	sink.monitor.recordForward("upstream_to_client", len(payload), len(forwardPayload), policyDuration, time.Since(writeStart), forwardPayload)
+	sink.monitor.recordUpstreamForward(len(payload), forwarded, forwardPayload, policyDuration, time.Since(writeStart))
 	return false
 }
 
@@ -900,36 +906,31 @@ func (b *codexGatewayBroker) sweepCloseReasonLocked(now time.Time) string {
 	return ""
 }
 
-// observeLifecycle 记录重放所需的最小状态：待审批请求原帧与活跃 turn。
-func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
-	if messageType != websocket.TextMessage {
-		return
-	}
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
+// observeLifecycleFrame 记录重放所需的最小状态：待审批请求原帧与活跃 turn。
+func (b *codexGatewayBroker) observeLifecycleFrame(messageType int, forwarded decodedGatewayFrame) {
+	frame := forwarded.rpc
+	if messageType != websocket.TextMessage || frame == nil {
 		return
 	}
 	method := strings.TrimSpace(frame.Method)
-	b.observeQueuedTurn(&frame)
+	b.observeQueuedTurn(frame)
 	// 收尾独立于上游 reader。新页面等待退订 ACK 时，reader 仍须能消费该 ACK。
 	if method == "turn/completed" || method == "thread/closed" || method == "error" || method == "serverRequest/resolved" {
 		defer func() { go b.releaseIdleThreadSubscriptions() }()
 	}
 	if method != "" && frame.ID != nil {
-		created := b.rememberServerRequestFrame(frame.ID, payload)
+		created := b.rememberServerRequestFrame(frame.ID, forwarded.payload)
 		if created {
 			// 只在客户端确实离线时提醒。App 在前台时审批卡片本来就会实时出现，
 			// 再推一条只是重复打扰。
-			b.notifyPendingApprovalIfDetached(frame)
+			b.notifyPendingApprovalIfDetached(*frame)
 		}
 		return
 	}
-	if method == "" {
-		return
-	}
-	threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
+	// 增量通知不改变活跃回合，避免为了无用的 scope 解码整段正文。
 	switch method {
 	case "turn/started":
+		threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
 		if threadID != "" {
 			b.mu.Lock()
 			if !b.closed {
@@ -939,9 +940,10 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 			b.mu.Unlock()
 		}
 	case "turn/completed", "thread/closed", "error":
-		if gatewayErrorWillRetry(&frame) || (method == "error" && b.router != nil && b.router.codexNotifications != nil) {
+		if gatewayErrorWillRetry(frame) || (method == "error" && b.router != nil && b.router.codexNotifications != nil) {
 			return
 		}
+		threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
 		b.mu.Lock()
 		if b.closed {
 			b.mu.Unlock()
@@ -1074,9 +1076,8 @@ func (b *codexGatewayBroker) removePendingLocked(key string) {
 	delete(b.pendingDelivered, key)
 }
 
-func serverRequestFrameKey(payload []byte) string {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || strings.TrimSpace(frame.Method) == "" {
+func serverRequestFrameKey(frame *appServerGatewayFrame) string {
+	if frame == nil || frame.ID == nil || strings.TrimSpace(frame.Method) == "" {
 		return ""
 	}
 	return gatewayRequestIDKey(frame.ID)

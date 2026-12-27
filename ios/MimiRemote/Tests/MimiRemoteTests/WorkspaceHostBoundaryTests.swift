@@ -4,6 +4,121 @@ import XCTest
 
 @MainActor
 final class WorkspaceHostBoundaryTests: XCTestCase {
+    func testWorkspaceNormalizationKeepsProtectedDirectoryNamesDistinct() {
+        for suffix in [" ", "  ", "\t", "\r\n", "\u{00a0}", "\u{200b}", "\u{3000}", " \u{200b}"] {
+            for (base, separator) in [("/demo/Project", "/"), (#"C:\demo\Project"#, #"\"#),
+                                       (#"\\host\share\Project"#, #"\"#), ("D:/demo/Project", "/")] {
+                let protected = base + suffix + separator
+                var path = protected
+                for _ in 0..<3 {
+                    path = WorkspacePathIdentity.normalizedPath(path)
+                    XCTAssertEqual(path, protected)
+                }
+                XCTAssertEqual(WorkspacePathIdentity.normalizedPath(base + suffix), protected)
+                XCTAssertEqual(WorkspacePathIdentity.normalizedPath(base + separator), base)
+            }
+        }
+        XCTAssertEqual(WorkspacePathIdentity.normalizedPath("/tmp/a/./b /x/../"), "/private/tmp/a/b /")
+        XCTAssertEqual(WorkspacePathIdentity.normalizedPath("  /demo/Project/  "), "/demo/Project")
+        XCTAssertEqual(WorkspacePathIdentity.normalizedPath(" \t\n"), "")
+    }
+
+    func testDirectoryTrailKeepsWhitespaceRootAndDirectParent() async throws {
+        for suffix in [" ", "\t", "\u{200b}", "\u{3000}"] {
+            let root = "/demo/Team" + suffix
+            for listed in [root, root + "/"] {
+                try await checkDirectoryTrail(initial: listed, parent: listed, expected: root)
+            }
+        }
+    }
+
+    func testDirectoryTrailReturnsToExactParentOutsideDefaultRoot() async throws {
+        for suffix in [" ", "\u{200b}"] {
+            let parent = "/allowed/Team" + suffix
+            try await checkDirectoryTrail(initial: "/other", parent: parent + "/", expected: parent)
+        }
+        try await checkDirectoryTrail(initial: "/", parent: "/", expected: "/")
+    }
+
+    private func checkDirectoryTrail(initial: String, parent: String, expected: String) async throws {
+        let requested = expected == "/" ? "/" : expected + "/"
+        let child = requested + "Nested"
+        let root = DirectoryListResponse(path: initial, parentPath: nil, entries: [], truncated: false)
+        let nested = DirectoryListResponse(path: child, parentPath: parent, entries: [], truncated: false)
+        let direct = DirectoryListResponse(path: requested, parentPath: nil, entries: [], truncated: false)
+        let client = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .success(root), child: .success(nested), requested: .success(direct),
+        ])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertEqual(model.browseRootPath, initial == parent ? expected : initial)
+        XCTAssertEqual(model.browsePath, initial == parent ? requested : initial)
+        XCTAssertNil(model.browseParentPath)
+        await model.browse(to: child)
+        XCTAssertEqual(model.browsePath, child)
+        let target = try XCTUnwrap(model.browseParentPath)
+        XCTAssertEqual(target, expected)
+        await model.browse(to: target)
+        XCTAssertEqual(client.requestedDirectoryPaths, ["", child, requested])
+        XCTAssertEqual(model.browsePath, requested)
+        XCTAssertNil(model.browseParentPath)
+    }
+
+    func testBrowseReopenKeepsWhitespaceDirectoryAndSiblingSeparate() async throws {
+        let suite = "WorkspacePathTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = makeIsolatedAppStore()
+        let plain = AgentWorkspace(id: "ws_plain", name: "Project", path: "/demo/Project")
+        let target = AgentWorkspace(
+            id: "ws_space", name: "Project ", path: "/demo/Project /",
+            rootProjectID: "space-root", rootProjectPath: "/demo/Project /"
+        )
+        let listing = DirectoryListResponse(path: target.path, parentPath: "/demo", entries: [], truncated: false)
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [],
+            resolveResults: [plain.path: .success(plain), target.path: .success(target)],
+            directoryListResults: [target.path: .success(listing)]
+        )
+        let recent = RecentWorkspaceStore(defaults: defaults)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }
+        )
+        _ = store.rememberWorkspace(plain)
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        await model.browse(to: target.path)
+        let opened = await model.openCurrentBrowsePath()
+        XCTAssertEqual(opened, target.id)
+        XCTAssertEqual(store.selectedProject?.path, target.path)
+        XCTAssertEqual(store.workspaceForPath("/demo/Project ")?.id, target.id)
+        XCTAssertEqual(store.workspaceForPath("/demo/Project /src")?.id, target.id)
+        XCTAssertEqual(store.workspaceForPath(plain.path)?.id, plain.id)
+        XCTAssertEqual(store.standardizedSessionListPath("/demo/Project "), target.path)
+        XCTAssertEqual(
+            store.notificationProjectID(threadID: "unknown", cwd: "/demo/Project ", scopeID: nil, projectID: ""),
+            target.id
+        )
+
+        let reloaded = RecentWorkspaceStore(defaults: defaults)
+        let restored = reloaded.loadReconciled(profileID: app.notificationRoutingProfileID)
+        XCTAssertTrue(restored.replacedWorkspaceIDs.isEmpty)
+        XCTAssertEqual(Set(restored.workspaces.map(\.id)), [plain.id, target.id])
+        let saved = try XCTUnwrap(restored.workspaces.first { $0.id == target.id })
+        XCTAssertEqual(saved.path, target.path)
+        XCTAssertEqual(saved.rootProjectPath, target.rootProjectPath)
+        let reopened = await store.openWorkspace(project: saved.project)
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(client.requestedResolvePaths, [target.path, target.path])
+        XCTAssertEqual(store.selectedProjectID, target.id)
+    }
+
     func testOpenWorkspaceSheetHidesRequestDetailsButKeepsAuthorizationHint() async {
         let requestPath = "/tmp/request-failure"
         let authorizationPath = "/tmp/outside-scope"

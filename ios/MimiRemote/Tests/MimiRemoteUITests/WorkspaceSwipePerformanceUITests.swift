@@ -172,7 +172,10 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapshot.intervalDurationsByKind?["workspace_session_refresh_logical"]?.count ?? 0, 1, "首次进入 snapshot 应包含 workspace_session_refresh_logical 耗时统计")
         XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshCount, 1, "冷页首次进入应触发至少 1 次逻辑刷新")
         XCTAssertGreaterThanOrEqual(snapshot.rpcSentCount, 1, "冷页首次进入应在真实发送点产生至少 1 次实发 RPC")
-        XCTAssertGreaterThanOrEqual(snapshot.gitSummaryBatchCount, 1, "首次进入基线应观测到 Git 摘要批量刷新")
+        for sample in snapshots {
+            XCTAssertEqual(sample.gitSummaryBatchCount, 0, "D5：进入工作区不应批量探测 Git 摘要")
+            XCTAssertEqual(sample.gitSummaryFetchedCount, 0, "Git 摘要只在用户主动检查时读取")
+        }
         XCTAssertEqual(snapshot.activeIntervalCount, 0, "静置后所有并发 signpost interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
@@ -641,13 +644,45 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertTrue(descendant(identifier: "composer.textInput").waitForExistence(timeout: 10))
     }
 
+    func testWideWorkspaceSwitchDuringStreaming() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+        launchFixture(
+            mode: "all", pageState: "warm", pageDelayMs: 35,
+            extraArguments: ["--debug-perf-bg-stream"], wideLayout: true
+        )
+        let all = descendant(identifier: "sidebar.sessions")
+        let stream = descendant(identifier: "sessions.row.perf-bg-stream-session")
+        XCTAssertTrue(stream.waitForExistence(timeout: 10))
+        let initial = readSnapshot(attachmentName: "wide_before_switching")
+        var previous = stream
+        for id in ["perf-ws-01", "perf-ws-02", "perf-ws-01"] {
+            let workspace = descendant(identifier: "sidebar.workspace.\(id)")
+            XCTAssertTrue(workspace.waitForExistence(timeout: 5))
+            workspace.tap()
+            let row = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "identifier BEGINSWITH %@", "sessions.row.\(id)-"))
+                .firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            XCTAssertTrue(previous.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(workspace.isSelected)
+            previous = row
+        }
+        all.tap()
+        XCTAssertTrue(stream.waitForExistence(timeout: 10))
+        XCTAssertTrue(all.isSelected)
+        let returned = readSnapshot(attachmentName: "wide_after_switching")
+        XCTAssertGreaterThan(returned.backgroundStreamEventsEmitted, initial.backgroundStreamEventsEmitted,
+                             "切换工作区期间后台事件流必须继续推进")
+    }
+
     // MARK: - 辅助方法
 
     private func launchFixture(
         mode: String,
         pageState: String,
         pageDelayMs: Int,
-        extraArguments: [String] = []
+        extraArguments: [String] = [],
+        wideLayout: Bool = false
     ) {
         app = XCUIApplication()
         app.launchArguments = [
@@ -661,10 +696,14 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             "-workspace.preferredRuntime", "codex",
             "-app.language", "zh-Hans",
         ] + extraArguments
+        if !wideLayout {
+            app.launchArguments.append("--debug-perf-narrow-workspace")
+        }
+        let readyIdentifier = wideLayout ? "sidebar.sessions" : "workspace.browser"
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 25), "离线性能夹具应成功启动到前台")
-        let browser = descendant(identifier: "workspace.browser")
-        XCTAssertTrue(browser.waitForExistence(timeout: 15), "应直接进入工作区浏览页")
+        let browser = descendant(identifier: readyIdentifier)
+        XCTAssertTrue(browser.waitForExistence(timeout: 15), "工作区入口未出现：\(readyIdentifier)")
     }
 
     private func measureSingleSwipe(
