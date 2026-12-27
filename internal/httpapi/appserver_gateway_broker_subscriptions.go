@@ -134,9 +134,8 @@ func (b *codexGatewayBroker) reserveDeferredSubscriptionRelease(threadID string)
 	return release
 }
 
-func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(payload []byte) bool {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || frame.Method != "" {
+func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(frame *appServerGatewayFrame) bool {
+	if frame == nil || frame.ID == nil || frame.Method != "" {
 		return false
 	}
 	var id string
