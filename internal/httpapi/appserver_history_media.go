@@ -282,12 +282,15 @@ func (s *appServerHistoryMediaStore) totalBytesForTest() int64 {
 
 func (s *appServerHistoryMediaStore) pruneLocked(now time.Time) {
 	for id, entry := range s.entries {
+		before := len(entry.gracePinExpiries)
 		entry.pruneExpiredGracePins(now)
 		if s.ttl > 0 && now.Sub(entry.createdAt) > s.ttl && !entry.isEffectivelyPinned(now) {
 			s.deleteEntryLocked(id, entry)
 			continue
 		}
-		s.entries[id] = entry
+		if len(entry.gracePinExpiries) != before {
+			s.entries[id] = entry
+		}
 	}
 	if s.totalBytes < 0 {
 		s.totalBytes = 0
@@ -445,12 +448,10 @@ func historyMediaOriginalRequested(req *http.Request) bool {
 
 func (r *Router) historyMediaValueForDefaultRead(id string) (appServerHistoryMediaEntry, appServerHistoryMediaVariant, bool) {
 	const key = "1600"
-	if entry, variant, ok := r.historyMedia.getDerived(id, key); ok {
-		return entry, variant, true
-	}
-	entry, ok := r.historyMedia.get(id)
-	if !ok {
-		return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
+	// 派生图未命中时 getDerived 仍返回并刷新原图，无需再次加锁和清理缓存。
+	entry, variant, ok := r.historyMedia.getDerived(id, key)
+	if ok || entry.id == "" {
+		return entry, variant, ok
 	}
 	variant, changed := deriveHistoryMediaVariant(entry)
 	if !changed {
@@ -463,13 +464,13 @@ func (r *Router) historyMediaValueForDefaultRead(id string) (appServerHistoryMed
 	return storedEntry, storedVariant, true
 }
 
-func historyMediaFileReadResponse(id string, contentType string, data []byte, originalByteCount int64) fileReadResponse {
-	return fileReadResponse{
+func historyMediaFileReadResponse(id string, contentType string, data []byte, originalByteCount int64) fileReadPayload {
+	return fileReadPayload{
 		Path:              appServerHistoryMediaURLPrefix + id,
 		Name:              historyMediaFilename(id, contentType),
 		ContentType:       contentType,
 		Size:              int64(len(data)),
-		ContentBase64:     base64.StdEncoding.EncodeToString(data),
+		Content:           fileReadContent(data),
 		OriginalByteCount: originalByteCount,
 	}
 }
@@ -611,32 +612,56 @@ func historyMediaIsPNG(contentType string, format string) bool {
 }
 
 func (r *Router) redactInlineHistoryImagesInGatewayResponse(payload []byte) ([]byte, bool) {
-	if r == nil || r.historyMedia == nil {
-		return payload, false
-	}
-	// app-server 的历史协议里图片存在多种形态：image.url、image.data、
-	// 工具字段，以及嵌套在 _meta 中的 screenshot.url。先做廉价筛选，避免普通通知反复解析整段 JSON。
-	if !bytes.Contains(payload, []byte("data:image/")) &&
-		!bytes.Contains(payload, []byte(`"image"`)) &&
-		!bytes.Contains(payload, []byte(`"imageGeneration"`)) &&
-		!bytes.Contains(payload, []byte(`"mcpToolCall"`)) &&
-		!bytes.Contains(payload, []byte(`"dynamicToolCall"`)) {
-		return payload, false
+	rewritten, _, changed := r.redactHistoryImages(payload)
+	return rewritten, changed
+}
+
+func (r *Router) redactHistoryImages(payload []byte) ([]byte, any, bool) {
+	if r == nil || r.historyMedia == nil || !historyMayContainImages(payload) {
+		return payload, nil, false
 	}
 	var root any
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.UseNumber()
 	if err := decoder.Decode(&root); err != nil {
-		return payload, false
+		return payload, nil, false
 	}
 	if !r.redactInlineHistoryImagesValue(root) {
-		return payload, false
+		return payload, root, false
 	}
 	rewritten, err := json.Marshal(root)
 	if err != nil {
-		return payload, false
+		return payload, nil, false
 	}
-	return rewritten, true
+	return rewritten, root, true
+}
+
+// 仍匹配原有带双引号的完整类型名。一次定位相邻引号，避免对长正文逐个查找每种类型。
+// 这里只做预筛，字段的实际含义由解码后的对象决定。
+func historyHasItemType(payload []byte, types ...string) bool {
+	first := bytes.IndexByte(payload, '"')
+	if first < 0 {
+		return false
+	}
+	for payload = payload[first+1:]; len(payload) != 0; {
+		end := bytes.IndexByte(payload, '"')
+		if end < 0 {
+			return false
+		}
+		for _, name := range types {
+			if string(payload[:end]) == name {
+				return true
+			}
+		}
+		payload = payload[end+1:]
+	}
+	return false
+}
+
+func historyMayContainImages(payload []byte) bool {
+	// screenshot.url 也可能出现在没有 type 的 _meta 内。
+	return bytes.Contains(payload, []byte("data:image/")) ||
+		historyHasItemType(payload, "image", "imageGeneration", "mcpToolCall", "dynamicToolCall")
 }
 
 func (r *Router) redactInlineHistoryImagesValue(value any) bool {
@@ -800,11 +825,9 @@ func decodeHistoryRawBase64Image(value string) (string, []byte, bool) {
 
 func decodeHistoryImageDataURL(value string) (string, []byte, bool) {
 	trimmed := strings.TrimSpace(value)
-	if !strings.HasPrefix(strings.ToLower(trimmed), "data:image/") {
-		return "", nil, false
-	}
-	comma := strings.Index(trimmed, ",")
-	if comma <= len("data:") {
+	// 大小写转换只需覆盖元数据，避免复制和转换整段 base64。
+	comma := strings.IndexByte(trimmed, ',')
+	if comma <= len("data:") || !strings.HasPrefix(strings.ToLower(trimmed[:comma]), "data:image/") {
 		return "", nil, false
 	}
 	metadata := trimmed[len("data:"):comma]

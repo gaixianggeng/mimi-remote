@@ -362,7 +362,7 @@ func makeBenchHistoryResponse(b *testing.B, targetBytes int) ([]byte, int) {
 	return raw, idx
 }
 
-func resetAndRegisterBenchClaudeHistoryRequest(b *testing.B, router *Router, policy *appServerGatewayPolicy, reqPayload []byte) {
+func resetAndRegisterBenchHistoryRequest(b *testing.B, router *Router, policy *appServerGatewayPolicy, reqPayload []byte) {
 	b.Helper()
 	policy.mu.Lock()
 	clear(policy.historyBudgets)
@@ -372,7 +372,7 @@ func resetAndRegisterBenchClaudeHistoryRequest(b *testing.B, router *Router, pol
 	router.gatewayHistoryGlobalBudget = appServerGatewayHistoryBudget{}
 	router.gatewayHistoryBudgetMu.Unlock()
 	if _, policyErr := policy.validateClientFrame(websocket.TextMessage, reqPayload); policyErr != nil {
-		b.Fatalf("register claude history request failed: %s", policyErr.message)
+		b.Fatalf("register history request failed: %s", policyErr.message)
 	}
 }
 
@@ -538,6 +538,9 @@ func BenchmarkCodexBrokerInboundDelta(b *testing.B) {
 				sink.gen = 1
 				broker.sink = sink
 				broker.activeSinkGen.Store(1)
+			} else {
+				// 离线增量属于尚未结束的回合，否则 broker 会按空闲会话关闭上游。
+				broker.activeTurns[brokerTurnKey{threadID: benchGatewayThreadID, turnID: "turn-bench-001"}] = struct{}{}
 			}
 			payload := makeBenchDeltaNotification(b, tc.deltaBytes, 0)
 
@@ -570,6 +573,49 @@ func BenchmarkCodexBrokerInboundDelta(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkCodexBrokerHistoryPage 覆盖已授权历史页从响应认领到客户端写入的路径。
+func BenchmarkCodexBrokerHistoryPage(b *testing.B) {
+	router, policy, monitor := newBenchGatewayRouterAndPolicy(b, appServerRuntimeCodexID)
+	router.historyMedia = newAppServerHistoryMediaStore()
+	router.historyOutput = newAppServerHistoryOutputStore()
+	pair := newBenchWSPair(b)
+	sink := newCodexGatewaySink(pair.server, &sync.Mutex{}, monitor)
+	sink.gen = 1
+	broker := &codexGatewayBroker{router: router, policy: policy, sink: sink}
+	broker.activeSinkGen.Store(sink.gen)
+
+	request := []byte(`{"id":42,"method":"thread/turns/list","params":{"threadId":"` + benchGatewayThreadID + `","limit":20,"itemsView":"full"}}`)
+	payload := []byte(`{"id":42,"result":{"data":[{"id":"turn-bench-001","status":"completed","items":[{"type":"agentMessage","id":"msg","text":"` +
+		strings.Repeat("message ", 1<<17) + `"}]}],"nextCursor":"older"}}`)
+	resetAndRegisterBenchHistoryRequest(b, router, policy, request)
+	received := startBenchWSReadOne(pair.client, benchWSReadTimeout)
+	if broker.handleUpstreamFrame(websocket.TextMessage, payload) {
+		b.Fatal("unexpected stop on preflight")
+	}
+	if got := <-received; got.err != nil || !bytes.Equal(got.data, payload) {
+		b.Fatalf("unexpected preflight page, bytes=%d err=%v", len(got.data), got.err)
+	}
+	assertBenchPolicyPendingEmpty(b, policy)
+	assertBenchPolicyContinuationState(b, policy, "older")
+	drain := startBenchWSDrain(b, pair.client)
+	var sent int64
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		resetAndRegisterBenchHistoryRequest(b, router, policy, request)
+		b.StartTimer()
+		if broker.handleUpstreamFrame(websocket.TextMessage, payload) || drain.failed.Load() {
+			b.Fatalf("history forwarding interrupted: %v", drain.err())
+		}
+		sent++
+	}
+	drain.waitAndVerify(b, sent)
+	assertBenchPolicyPendingEmpty(b, policy)
+	assertBenchPolicyContinuationState(b, policy, "older")
+	drain.stop()
 }
 
 // BenchmarkCodexProxyCopyFrame 测量 1:1 代理 copyWebSocketFrames 转发路径（含 3 次 logSessionListStage）。
@@ -639,7 +685,7 @@ func BenchmarkCodexProxyCopyFrame(b *testing.B) {
 	}
 }
 
-// BenchmarkClaudeBridgeForwardFrame 测量 forwardClaudeBridgeFrame（含 M1.5 待消除的整帧 slice 拷贝）。
+// BenchmarkClaudeBridgeForwardFrame 测量 forwardClaudeBridgeFrame。
 func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 	historyRequestPayload := func(b *testing.B, limit int) []byte {
 		b.Helper()
@@ -735,7 +781,7 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 				router.historyMedia = newAppServerHistoryMediaStore()
 				router.historyOutput = newAppServerHistoryOutputStore()
 				reqPayload = historyRequestPayload(b, tc.requestLimit)
-				resetAndRegisterBenchClaudeHistoryRequest(b, router, policy, reqPayload)
+				resetAndRegisterBenchHistoryRequest(b, router, policy, reqPayload)
 			}
 			pair := newBenchWSPair(b)
 			var writeMu sync.Mutex
@@ -763,7 +809,7 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 			for b.Loop() {
 				if tc.historyRequest {
 					b.StopTimer()
-					resetAndRegisterBenchClaudeHistoryRequest(b, router, policy, reqPayload)
+					resetAndRegisterBenchHistoryRequest(b, router, policy, reqPayload)
 					b.StartTimer()
 				}
 				reason, stop := forwardClaudeBridgeFrame(payload, pair.server, &writeMu, policy, connMonitor, nil)
@@ -820,7 +866,7 @@ func BenchmarkCompactJSONLine(b *testing.B) {
 	}
 }
 
-// BenchmarkHistoryResponseRewrite 测量历史响应首次改写（空缓存下内联图片脱敏与不同正文大工具输出脱水连续两遍改写）。
+// BenchmarkHistoryResponseRewrite 测量历史响应首次改写（空缓存下内联图片脱敏与不同正文大工具输出脱水）。
 func BenchmarkHistoryResponseRewrite(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
@@ -844,6 +890,10 @@ func BenchmarkHistoryResponseRewrite(b *testing.B) {
 			if !dehydratedChanged || len(dehydrated) >= len(redacted) {
 				b.Fatalf("expected commandExecution output to be dehydrated (before=%d after=%d)", len(redacted), len(dehydrated))
 			}
+			// 同一缓存会复用引用 ID，先验证合并路径和分步改写逐字节一致。
+			if got := router.rewriteHistoryResponse(payload, false); !bytes.Equal(got, dehydrated) {
+				b.Fatal("combined history rewrite differs from separate rewrites")
+			}
 			if got := len(router.historyMedia.entries); got != 1 {
 				b.Fatalf("expected 1 distinct history media entry, got %d", got)
 			}
@@ -859,12 +909,8 @@ func BenchmarkHistoryResponseRewrite(b *testing.B) {
 				router.historyOutput = newAppServerHistoryOutputStore()
 				b.StartTimer()
 
-				step1, ok1 := router.redactInlineHistoryImagesInGatewayResponse(payload)
-				if !ok1 {
-					b.Fatal("redactInlineHistoryImagesInGatewayResponse did not redact")
-				}
-				if _, ok2 := router.dehydrateHistoryOutputs(step1, appServerHistoryInlineOutputBytes); !ok2 {
-					b.Fatal("dehydrateHistoryOutputs did not dehydrate")
+				if got := router.rewriteHistoryResponse(payload, false); len(got) != len(dehydrated) {
+					b.Fatalf("unexpected rewritten page length: got %d want %d", len(got), len(dehydrated))
 				}
 			}
 			if got := len(router.historyMedia.entries); got != 1 {
