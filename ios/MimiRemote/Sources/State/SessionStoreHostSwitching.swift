@@ -116,6 +116,11 @@ extension SessionStore {
         connectionSwitchTargetProfileID != nil
     }
 
+    /// 新增电脑、重新配对和更改线路也会独占代理，但没有切换目标。
+    var isConnectionChangeInProgress: Bool {
+        isConnectionSwitchInProgress || inFlightConnectionChangeGeneration != nil
+    }
+
     func resetConnectionForSettingsChange(clearData: Bool = false) {
         invalidatePreparedConnectionChange()
         if let attemptID = activePairingLinkAttempt?.id {

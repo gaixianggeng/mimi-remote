@@ -5,26 +5,29 @@ import XCTest
 
 @MainActor
 final class SessionConnectionRecoveryUXTests: XCTestCase {
-    // MARK: - 1. 宽屏目录页脚仅在 .content 展示
+    // MARK: - 1. 宽屏目录保留翻页和重试入口，避免重复错误提示
 
-    func testWideWorkspacePageFooterIsSuppressedInAllNonContentStates() {
-        XCTAssertTrue(SessionListPresentationState.content.showsWideWorkspacePageFooter)
+    func testWideWorkspacePageFooterPreservesActionsWithoutDuplicatingFailures() {
+        XCTAssertTrue(SessionListPresentationState.content.showsWideWorkspacePageFooter(hasMore: false, hasFailure: false))
+        for state in [SessionListPresentationState.noSessions, .noMatches] {
+            XCTAssertFalse(state.showsWideWorkspacePageFooter(hasMore: false, hasFailure: false))
+            XCTAssertTrue(state.showsWideWorkspacePageFooter(hasMore: true, hasFailure: false))
+            XCTAssertTrue(state.showsWideWorkspacePageFooter(hasMore: false, hasFailure: true))
+        }
 
-        let nonContentStates: [SessionListPresentationState] = [
+        let suppressedStates: [SessionListPresentationState] = [
             .noHostConfigured,
             .loading,
             .connecting,
             .searching,
             .needsWorkspace,
-            .noSessions,
-            .noMatches,
             .networkUnavailable,
             .runtimeUnavailable("请求超时。"),
             .loadFailed("加载失败"),
         ]
-        for state in nonContentStates {
+        for state in suppressedStates {
             XCTAssertFalse(
-                state.showsWideWorkspacePageFooter,
+                state.showsWideWorkspacePageFooter(hasMore: true, hasFailure: true),
                 "\(state) 下不应再叠加 WideWorkspacePageFooter"
             )
         }
@@ -857,6 +860,7 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             makeAutoRecoveryInput(hostScope: host, isSceneActive: false),
             makeAutoRecoveryInput(hostScope: host, isNetworkUnavailable: true),
             makeAutoRecoveryInput(hostScope: host, isEstablishingConnection: true),
+            makeAutoRecoveryInput(hostScope: host, isConnectionChangeInProgress: true),
             makeAutoRecoveryInput(hostScope: host, isConfigured: false),
             makeAutoRecoveryInput(hostScope: host, hasNoConfiguredHost: true),
             makeAutoRecoveryInput(hostScope: host, connectionStatus: .connected("LAN")),
@@ -1348,7 +1352,7 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         connectionStatus: ConnectionStatus = .failed("request timed out"),
         isMissingTailcatEndpoint: Bool = false,
         isEstablishingConnection: Bool = false,
-        isConnectionSwitchInProgress: Bool = false,
+        isConnectionChangeInProgress: Bool = false,
         hasConnectionTermination: Bool = false,
         requiresRePairing: Bool = false,
         isPolicyRejected: Bool = false,
@@ -1364,7 +1368,7 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             connectionStatus: connectionStatus,
             isMissingTailcatEndpoint: isMissingTailcatEndpoint,
             isEstablishingConnection: isEstablishingConnection,
-            isConnectionSwitchInProgress: isConnectionSwitchInProgress,
+            isConnectionChangeInProgress: isConnectionChangeInProgress,
             hasConnectionTermination: hasConnectionTermination,
             requiresRePairing: requiresRePairing,
             isPolicyRejected: isPolicyRejected,
@@ -1399,6 +1403,142 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(5))
         }
     }
+}
+
+@MainActor
+extension TailcatExperimentRoutingTests {
+    func testSessionRecoveryResumesSuspendedSocketWithoutNetworkPathChange() async throws {
+        URLProtocol.registerClass(SessionRecoveryHealthProtocol.self)
+        defer { URLProtocol.unregisterClass(SessionRecoveryHealthProtocol.self) }
+        for mode in [SessionConnectionRecoveryMode.automatic, .manual] {
+            let previousEndpoint = "https://session-recovery.invalid:9443"
+            let endpoint = "https://session-recovery.invalid"
+            let fixture = try makeControllerFixture(
+                startResults: [.success(previousEndpoint), .failure(.relayUnreachable), .success(endpoint)],
+                localEndpointProbe: { $0 == endpoint }, managedProfile: true
+            )
+            defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+            let app = fixture.store
+            let controller = fixture.controller
+            defer { app.setTailcatExperimentModeEnabled(false) }
+            let ready = await controller.recoverRouteFromForeground(
+                appStore: app, refreshPathDiagnosticAfterPreparation: false
+            )
+            XCTAssertTrue(ready)
+            let project = makeProject(id: "recovery")
+            let running = makeSession(
+                id: "running", projectID: project.id, title: "Running", status: "running", source: "codex"
+            )
+            let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+            let socket = MockWebSocketClient()
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                tailcatExperimentController: controller, clientFactory: { client }, webSocketFactory: { socket },
+                networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+            )
+            defer { store.disconnectWebSocket() }
+            store.selectedProjectID = project.id
+            await store.refreshAll()
+            store.takeOverSession(running)
+            await store.selectSession(running)
+            socket.emitStatus(.connected)
+            try await waitForWebSocketStatus(.connected, store: store)
+            XCTAssertEqual(socket.connectedSessionIDs, [running.id])
+            XCTAssertEqual(store.loadedWorkspaceCatalogScope, app.activeHostScope)
+
+            store.suspendForBackground()
+            app.suspendCredentialsForBackground()
+            try await app.restoreCredentialsForForeground()
+            let path = store.networkPathGeneration
+            let restored = await controller.recoverRouteFromForeground(appStore: app)
+            XCTAssertFalse(restored)
+            XCTAssertNil(app.tailcatExperimentEndpoint)
+            app.connectionStatus = .failed("relay_unreachable")
+            await store.resumeFromForeground(failedTailcatPathGeneration: path)
+            XCTAssertNil(store.networkRecoveryTask)
+            XCTAssertEqual(store.networkSuspendedSessionID, running.id)
+            let historyReads = client.requestedMessageSessionIDs.count
+
+            let recovered = await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                mode: mode, appStore: app, sessionStore: store, tailcatController: controller
+            )
+            XCTAssertTrue(recovered, "\(mode)")
+            XCTAssertEqual(store.networkPathGeneration, path)
+            XCTAssertEqual(app.tailcatExperimentEndpoint, endpoint)
+            XCTAssertGreaterThan(client.requestedMessageSessionIDs.count, historyReads, "\(mode)")
+            XCTAssertNil(store.networkSuspendedSessionID, "\(mode)")
+            XCTAssertEqual(socket.connectedSessionIDs, [running.id, running.id], "\(mode)")
+            XCTAssertEqual(store.connectedSessionID, running.id, "\(mode)")
+
+            // 重试按钮的迟到点击只能刷新列表，不能再次消费同一条挂起订阅。
+            let resumedReads = client.requestedMessageSessionIDs.count
+            let repeated = await SessionConnectionAutoRecovery().performManualRetry(
+                appStore: app, sessionStore: store, tailcatController: controller
+            )
+            XCTAssertTrue(repeated)
+            XCTAssertEqual(client.requestedMessageSessionIDs.count, resumedReads)
+            XCTAssertEqual(socket.connectedSessionIDs, [running.id, running.id])
+        }
+    }
+
+    func testSessionRecoveryWaitsForAddComputerPairingToFinish() async throws {
+        // 所有启动都停在模拟隧道层，确保配对不会进入领票请求。
+        let fixture = try makeControllerFixture(
+            startResults: [.failure(.startFailed), .failure(.startFailed), .failure(.startFailed)],
+            blockedStartCall: 1, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let app = fixture.store
+        app.connectionStatus = .failed("timeout")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        let coordinator = SessionConnectionAutoRecovery()
+        func input() -> SessionConnectionAutoRecoveryInput {
+            .make(isSceneActive: true, appStore: app, sessionStore: store, tailcatController: fixture.controller)
+        }
+        XCTAssertTrue(input().canScheduleAutoRecovery)
+        let url = try XCTUnwrap(URL(string: Self.freeTailcatPairingURL))
+        let pairing = Task { try await store.addConnectionProfile(pairingURL: url, displayName: "New Mac") }
+        await fixture.runtime.waitForBlockedStart()
+        XCTAssertNotNil(store.inFlightConnectionChangeGeneration)
+        XCTAssertFalse(input().canScheduleAutoRecovery, "添加电脑占用隧道时必须暂停自动恢复")
+        _ = await coordinator.performManualRetry(appStore: app, sessionStore: store, tailcatController: fixture.controller)
+        let startsDuringPairing = await fixture.runtime.startCallCount()
+        XCTAssertEqual(startsDuringPairing, 1, "手动重试不得并发重建原电脑隧道")
+
+        await fixture.runtime.releaseBlockedStart()
+        await XCTAssertThrowsErrorAsync(try await pairing.value) { error in
+            XCTAssertEqual(error as? TailcatPairingError, .pairNodeUnreachable(managed: false))
+        }
+        XCTAssertNil(store.inFlightConnectionChangeGeneration)
+        XCTAssertTrue(input().canScheduleAutoRecovery)
+        _ = await coordinator.performManualRetry(appStore: app, sessionStore: store, tailcatController: fixture.controller)
+        let startsAfterPairing = await fixture.runtime.startCallCount()
+        XCTAssertEqual(startsAfterPairing, startsDuringPairing + 1, "配对结束后原电脑可以再次重试")
+    }
+}
+
+/// 控制器会在建好隧道后从共享会话探测健康状态，只接管本测试的模拟地址。
+private final class SessionRecoveryHealthProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "session-recovery.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.path == "/healthz",
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"version":"test"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private actor AsyncStepGate {

@@ -17,7 +17,7 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
     let connectionStatus: ConnectionStatus
     let isMissingTailcatEndpoint: Bool
     let isEstablishingConnection: Bool
-    let isConnectionSwitchInProgress: Bool
+    let isConnectionChangeInProgress: Bool
     let hasConnectionTermination: Bool
     let requiresRePairing: Bool
     let isPolicyRejected: Bool
@@ -48,7 +48,7 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
             || isAppInBackground
             || isNetworkUnavailable
             || isEstablishingConnection
-            || isConnectionSwitchInProgress
+            || isConnectionChangeInProgress
             || hasConnectionTermination
             || requiresRePairing
             || isPolicyRejected
@@ -187,7 +187,7 @@ struct SessionConnectionAutoRecoveryInput: Equatable {
             connectionStatus: appStore.connectionStatus,
             isMissingTailcatEndpoint: sessionStore.isMissingTailcatEndpoint,
             isEstablishingConnection: sessionStore.isEstablishingConnection,
-            isConnectionSwitchInProgress: sessionStore.isConnectionSwitchInProgress,
+            isConnectionChangeInProgress: sessionStore.isConnectionChangeInProgress,
             hasConnectionTermination: appStore.connectionTermination != nil || sessionStore.connectionTermination != nil,
             requiresRePairing: appStore.requiresRePairing,
             isPolicyRejected: classified.isPolicy,
@@ -228,7 +228,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
     private var episodeHostScope: HostScope?
     private var scheduleGeneration: UInt64 = 0
     private var scheduledTask: Task<Void, Never>?
-    private var manualRetryTask: (scope: ConnectionProbeScope, task: Task<Bool, Never>)?
+    private var manualRetryTask: (scope: ConnectionProbeScope, changeGeneration: Int, task: Task<Bool, Never>)?
 
     var isScheduled: Bool {
         scheduledTask != nil
@@ -271,7 +271,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         if let episodeHostScope, episodeHostScope != input.hostScope {
             resetEpisode()
         }
-        if let manualRetryTask, manualRetryTask.scope.host != input.hostScope {
+        if let manualRetryTask, manualRetryTask.scope.host != input.hostScope || input.isConnectionChangeInProgress {
             manualRetryTask.task.cancel()
             self.manualRetryTask = nil
             isManualRetryInFlight = false
@@ -390,12 +390,13 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         }
 
         let scope = ConnectionProbeScope(appStore)
-        guard !sessionStore.isConnectionSwitchInProgress, !Task.isCancelled else { return false }
+        guard !sessionStore.isConnectionChangeInProgress, !Task.isCancelled else { return false }
+        let changeGeneration = sessionStore.connectionChangeGeneration
         let draining = isAttemptInFlight && episodeHostScope == scope.host ? scheduledTask : nil
         resetEpisode()
 
         if let existing = manualRetryTask {
-            if existing.scope.canVerifyAfterRouteChange(appStore) {
+            if existing.changeGeneration == changeGeneration, existing.scope.canVerifyAfterRouteChange(appStore) {
                 return await existing.task.value
             }
             existing.task.cancel()
@@ -407,7 +408,8 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             // 取消不是同步释放。旧自动预检未退出前，同一主机的强制预检会被拒绝。
             await draining?.value
             guard !Task.isCancelled, scope.canVerifyAfterRouteChange(appStore),
-                  !sessionStore.isConnectionSwitchInProgress else { return false }
+                  sessionStore.connectionChangeGeneration == changeGeneration,
+                  !sessionStore.isConnectionChangeInProgress else { return false }
             return await Self.performUnifiedRecovery(
                 mode: .manual,
                 appStore: appStore,
@@ -416,7 +418,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 refreshActiveWorkspace: refreshActiveWorkspace
             )
         }
-        manualRetryTask = (scope: scope, task: task)
+        manualRetryTask = (scope: scope, changeGeneration: changeGeneration, task: task)
         let result = await task.value
         if manualRetryTask?.task == task {
             manualRetryTask = nil
@@ -436,7 +438,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
     ) async -> Bool {
         guard !Task.isCancelled,
               !sessionStore.isAppInBackground,
-              !sessionStore.isConnectionSwitchInProgress,
+              !sessionStore.isConnectionChangeInProgress,
               !appStore.hasNoConfiguredHost,
               appStore.isConfigured,
               !appStore.isCredentialMemorySuspended,
@@ -462,19 +464,20 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             }
         }
 
-        let scope = appStore.activeHostScope
-        let credentialGeneration = appStore.credentialLifecycleGeneration
+        let probe = ConnectionProbeScope(appStore)
+        let scope = probe.host
+        let changeGeneration = sessionStore.connectionChangeGeneration
+        let selection = sessionStore.currentSelectionLease()
+        let pathGeneration = sessionStore.networkPathGeneration
 
         func isStillValid() -> Bool {
             !Task.isCancelled
-                && appStore.activeHostScope == scope
-                && appStore.credentialLifecycleGeneration == credentialGeneration
+                && probe.canVerifyAfterRouteChange(appStore)
                 && !appStore.hasNoConfiguredHost
-                && !appStore.isCredentialMemorySuspended
-                && appStore.connectionTermination == nil
                 && sessionStore.connectionTermination == nil
                 && !appStore.requiresRePairing
-                && !sessionStore.isConnectionSwitchInProgress
+                && sessionStore.connectionChangeGeneration == changeGeneration
+                && !sessionStore.isConnectionChangeInProgress
                 && !sessionStore.isAppInBackground
                 && (mode == .manual || !sessionStore.isNetworkUnavailable)
         }
@@ -536,40 +539,31 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         let hasVisibleSessions = !sessionStore.sessions.isEmpty
         let needsWorkspaceCatalog = sessionStore.loadedWorkspaceCatalogScope != scope
 
-        if mode == .manual {
-            if needsWorkspaceCatalog {
-                _ = await sessionStore.refreshAll(autoAttach: sessionStore.selectedProjectID == nil)
-                guard isStillValid() else { return false }
-            }
-            if let refreshActiveWorkspace {
-                await refreshActiveWorkspace()
-                guard isStillValid() else { return false }
-            }
-            if !needsWorkspaceCatalog {
-                await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-                guard isStillValid() else { return false }
-            }
-            await sessionStore.refreshSessionLibraryIndex(authoritative: true)
-        } else {
-            // 静默自动恢复在已有可见会话时避免触碰 `sessionStore.isLoading`，不引起整页加载闪烁。
-            if needsWorkspaceCatalog {
-                if hasVisibleSessions {
-                    if (try? await sessionStore.refreshWorkspaceCatalog()) != nil, isStillValid() {
-                        sessionStore.loadedWorkspaceCatalogScope = scope
-                    }
-                } else {
-                    _ = await sessionStore.refreshAll(autoAttach: sessionStore.selectedProjectID == nil)
+        if needsWorkspaceCatalog {
+            // 静默恢复已有会话时只补目录，避免整页进入加载态。
+            if mode == .automatic, hasVisibleSessions {
+                if (try? await sessionStore.refreshWorkspaceCatalog()) != nil, isStillValid() {
+                    sessionStore.loadedWorkspaceCatalogScope = scope
                 }
-                guard isStillValid() else { return false }
+            } else {
+                _ = await sessionStore.refreshAll(autoAttach: sessionStore.selectedProjectID == nil)
             }
-            if let refreshActiveWorkspace {
-                await refreshActiveWorkspace()
-                guard isStillValid() else { return false }
-            }
+            guard isStillValid() else { return false }
+        }
+
+        await sessionStore.resumeSuspendedSessionAfterPreflight(
+            selection: selection, pathGeneration: pathGeneration, isCurrent: isStillValid
+        )
+        guard isStillValid() else { return false }
+        if let refreshActiveWorkspace {
+            await refreshActiveWorkspace()
+            guard isStillValid() else { return false }
+        }
+        if mode == .automatic || !needsWorkspaceCatalog {
             await sessionStore.refreshSelectedProjectSessions(showLoading: false)
             guard isStillValid() else { return false }
-            await sessionStore.refreshSessionLibraryIndex(authoritative: false)
         }
+        await sessionStore.refreshSessionLibraryIndex(authoritative: mode == .manual)
 
         return isStillValid()
             && appStore.connectionStatus.isConnected

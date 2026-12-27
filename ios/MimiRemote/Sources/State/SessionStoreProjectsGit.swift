@@ -1624,7 +1624,31 @@ extension SessionStore {
         return true
     }
 
-    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+    /// 回前台时若隧道重建失败，路径可能一直在线，不会再有联网回调消费挂起的订阅。
+    /// 只补本次预检前的选择。路径恢复已有任务时先让它完成，避免重复读取历史和建连。
+    func resumeSuspendedSessionAfterPreflight(
+        selection: SessionSelectionLease,
+        pathGeneration: Int,
+        isCurrent: () -> Bool
+    ) async {
+        guard let sessionID = selection.sessionID, networkSuspendedSessionID == sessionID else { return }
+        let routeGeneration = appStore.connectionGeneration
+        func canResume() -> Bool {
+            isCurrent() && isSelectionLeaseCurrent(selection)
+                && pathGeneration == networkPathGeneration && !isNetworkUnavailable
+                && routeGeneration == appStore.connectionGeneration
+                && appStore.connectionStatus.isConnected && !isMissingTailcatEndpoint
+        }
+        guard canResume() else { return }
+        await networkRecoveryTask?.value
+        guard canResume(), networkSuspendedSessionID == sessionID, connectedSessionID == nil else { return }
+        resumeNativeHarnessHostEvents()
+        if await resumeNetworkSessions(isCurrent: canResume) {
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
+    }
+
+    private func resumeNetworkSessions(isCurrent: () -> Bool) async -> Bool {
         let selection = currentSelectionLease()
         let reconnectSessionID = networkSuspendedSessionID ?? appLifecycleSuspendedSessionID
         let recoveryGeneration = beginRecoveryHistoryGeneration()
@@ -1635,7 +1659,7 @@ extension SessionStore {
                 sessionID: reconnectSessionID,
                 generation: recoveryGeneration
             )
-            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
+            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return false }
             if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
                 let latest = sessionsByID[reconnectSessionID] ?? session
                 if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latest, refreshInBackground: true) {
@@ -1651,9 +1675,13 @@ extension SessionStore {
         }
 
         await reconcilePersistedQueuedTurns()
-        guard isCurrent() else { return }
+        guard isCurrent() else { return false }
         ensureAllQueuedSessionMonitoring()
+        return true
+    }
 
+    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+        guard await resumeNetworkSessions(isCurrent: isCurrent) else { return }
         if reloadWorkspaceCatalog, loadedWorkspaceCatalogScope != appStore.activeHostScope {
             // 离线启动尚未加载工作区。连接恢复后补齐首屏和会话库。
             await refreshUntilLoaded(maxWait: 10, autoAttach: true)

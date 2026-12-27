@@ -114,9 +114,16 @@ enum SessionListPresentationState: Equatable {
     case runtimeUnavailable(String)
     case loadFailed(String)
 
-    /// 宽屏目录分页页脚仅在列表有真实会话内容时展示，避免在错误/空态下方纵向叠加第二套错误文案。
-    var showsWideWorkspacePageFooter: Bool {
-        self == .content
+    /// 当前页没有命中时仍可翻页或重试目录请求。整页错误态已有恢复入口，不叠加目录错误。
+    func showsWideWorkspacePageFooter(hasMore: Bool, hasFailure: @autoclosure () -> Bool) -> Bool {
+        switch self {
+        case .content:
+            return true
+        case .noMatches, .noSessions:
+            return hasMore || hasFailure()
+        default:
+            return false
+        }
     }
 
     /// 连接字标、会话加载和搜索的圆环都在整页居中显示。
@@ -368,7 +375,10 @@ struct SessionListView: View {
                                 tokens: tokens,
                                 isEmbeddedCompactScroll: false
                             )
-                            if let directoryKey, presentationState.showsWideWorkspacePageFooter {
+                            if let directoryKey, presentationState.showsWideWorkspacePageFooter(
+                                hasMore: workspacePages.status(for: directoryKey).hasMore,
+                                hasFailure: workspacePages.failure(for: directoryKey, in: sessionStore) != nil
+                            ) {
                                 WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
@@ -451,7 +461,7 @@ struct SessionListView: View {
                     let scope = ConnectionProbeScope(appStore)
                     Task {
                         guard scope.canVerifyAfterRouteChange(appStore),
-                              !sessionStore.isConnectionSwitchInProgress else { return }
+                              !sessionStore.isConnectionChangeInProgress else { return }
                         await workspacePages.reload(key, in: sessionStore)
                     }
                 }
@@ -1161,7 +1171,7 @@ struct SessionListView: View {
         }
         Task {
             guard scope.canVerifyAfterRouteChange(appStore),
-                  !sessionStore.isConnectionSwitchInProgress else { return }
+                  !sessionStore.isConnectionChangeInProgress else { return }
             if let connectionAutoRecovery {
                 await connectionAutoRecovery.performManualRetry(
                     appStore: appStore,

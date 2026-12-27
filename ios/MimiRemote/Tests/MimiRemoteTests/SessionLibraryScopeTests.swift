@@ -424,7 +424,7 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(snapshot(makeWideContext(project: second)).visibleSessions.map(\.id), [other.id])
     }
 
-    private func wideDirectoryFixture() throws -> (
+    private func wideDirectoryFixture(olderStatus: SessionStatus = .history) throws -> (
         project: AgentProject, first: [AgentSession], older: AgentSession, client: MockSessionStoreClient,
         store: SessionStore, key: WorkspaceMergedPresentationKey, pages: WideWorkspaceSessionPages
     ) {
@@ -432,7 +432,8 @@ final class SessionLibraryScopeTests: XCTestCase {
         let first = (0..<SessionStore.initialSessionPageLimit).map {
             session("first-\($0)", project: project, dir: project.path)
         }
-        let older = session("older", project: project, dir: project.path)
+        var older = session("older", project: project, dir: project.path)
+        older.status = olderStatus.rawValue
         let client = MockSessionStoreClient(
             projects: [project],
             sessions: [],
@@ -471,6 +472,38 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex", "codex"])
         let visible = store.sessionLibrarySessions(workspaceID: project.id)
         XCTAssertEqual(Set(visible.map(\.id)), Set((first + [older]).map(\.id)))
+    }
+
+    func testWideWorkspaceKeepsLoadMoreWhenOnlyNextPageMatchesStatusFilter() async throws {
+        let (project, _, older, client, store, key, pages) = try wideDirectoryFixture(olderStatus: .running)
+        let cache = SessionListProjectionCache()
+        func matchingSessions() -> [AgentSession] {
+            cache.snapshot(
+                sessionStore: store, selectedWorkspaceID: project.id, selectedStatus: .active,
+                runtimeFilter: .single(.codex), directoryRuntimes: [.codex], usesWideIPadRow: true,
+                visibleSessionID: nil, coordinatorMembership: nil, now: Date(), calendar: .current
+            ).visibleSessions
+        }
+
+        await pages.select(key, in: store)
+        let status = pages.status(for: key)
+        XCTAssertTrue(status.hasMore)
+        XCTAssertFalse(status.isBusy)
+        let state = SessionListPresentationState.resolve(
+            hasVisibleSessions: !matchingSessions().isEmpty, hasOpenedWorkspace: true,
+            isLoading: status.isBusy, isSearching: false, isFiltering: true, isNetworkUnavailable: false,
+            errorMessage: store.userFacingErrorMessage, connectionStatus: .connected("LAN")
+        )
+        XCTAssertEqual(state, .noMatches)
+        XCTAssertTrue(
+            state.showsWideWorkspacePageFooter(hasMore: status.hasMore, hasFailure: pages.failure(for: key, in: store) != nil),
+            "首屏无匹配项时仍要允许用户继续翻页"
+        )
+
+        await pages.loadMore(key, in: store)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older"])
+        XCTAssertEqual(matchingSessions().map(\.id), [older.id])
+        XCTAssertFalse(pages.status(for: key).hasMore)
     }
 
     func testWideWorkspaceRestoresPaginationAfterAuthoritativeRefreshDuringSearch() async throws {
