@@ -50,6 +50,7 @@ final class HostStatusStore: ObservableObject {
     private let jitter: () -> Double
     private var refreshTask: Task<Void, Never>?
     private var epoch: UInt64 = 0
+    private var refreshScope: ConnectionProbeScope?
     private var roundRobinOffset = 0
 
     init(
@@ -88,6 +89,12 @@ final class HostStatusStore: ObservableObject {
     }
 
     func refreshIfNeeded(appStore: AppStore, sessionStore: SessionStore) {
+        let currentScope = ConnectionProbeScope(appStore)
+        if refreshScope != currentScope {
+            cancel()
+            statusesByProfileID.removeAll()
+            refreshScope = currentScope
+        }
         guard refreshTask == nil,
               !appStore.hasNoConfiguredHost,
               !sessionStore.isAppInBackground,
@@ -132,10 +139,14 @@ final class HostStatusStore: ObservableObject {
         sessionStore: SessionStore,
         requestedEpoch: UInt64
     ) async {
-        // 非当前主机始终需要探活；当前主机仅在旧 Profile 还没有平台元数据时补探一次。
+        let scope = ConnectionProbeScope(appStore)
+        guard scope == refreshScope else { return }
+        // 仅探活能独立访问的主机。当前主机仅在旧 Profile 没有平台元数据时补探一次。
         // 这样升级后无需用户先切走再切回，入口也能自动获得正确系统图标。
         let profiles = appStore.connectionProfiles.filter {
-            $0.id != appStore.activeConnectionProfileID || $0.hostPlatform == .unknown
+            if $0.id != appStore.activeConnectionProfileID { return !$0.connectionRoute.usesTailcat }
+            return $0.hostPlatform == .unknown
+                && (!appStore.isTailcatExperimentModeEnabled || appStore.tailcatExperimentEndpoint != nil)
         }
         guard !profiles.isEmpty else { return }
         let currentDate = now()
@@ -163,7 +174,13 @@ final class HostStatusStore: ObservableObject {
         for profile in targets {
             guard !Task.isCancelled, epoch == requestedEpoch else { return }
             do {
-                descriptors.append(try await appStore.hostProbeDescriptor(profileID: profile.id))
+                let descriptor = try await appStore.hostProbeDescriptor(profileID: profile.id)
+                guard epoch == requestedEpoch, scope == ConnectionProbeScope(appStore) else { return }
+                if descriptor.endpoints.isEmpty {
+                    applyTerminal(.identityMismatch, profile: profile)
+                } else {
+                    descriptors.append(descriptor)
+                }
             } catch {
                 apply(error: error, profile: profile, requestedEpoch: requestedEpoch)
             }
@@ -183,6 +200,10 @@ final class HostStatusStore: ObservableObject {
                     group.addTask { [session] in
                         var finalError: Error?
                         for endpoint in descriptor.endpoints {
+                            // 收集描述符、等待前一批或 DNS 回退期间都可能刚完成一次外链配对。
+                            guard !Task.isCancelled, await ConnectionProbeScope(appStore) == scope else {
+                                return HostProbeResult(descriptor: descriptor, version: nil, error: CancellationError())
+                            }
                             do {
                                 let version = try await AgentAPIClient(
                                     endpoint: endpoint,
@@ -232,7 +253,7 @@ final class HostStatusStore: ObservableObject {
                 }
                 return values
             }
-            guard !Task.isCancelled, epoch == requestedEpoch else { return }
+            guard !Task.isCancelled, epoch == requestedEpoch, scope == ConnectionProbeScope(appStore) else { return }
             for result in results {
                 apply(result: result, appStore: appStore, requestedEpoch: requestedEpoch)
             }
