@@ -25,8 +25,11 @@ let shutdownRequested = false;
 let resumeInput;
 let deferredInput;
 let afterTree;
+let running = false;
+const queued = [];
 const ctx = {
-  mode: "tui", cwd, isIdle: () => true, shutdown: () => { shutdownRequested = true; },
+  mode: "tui", cwd, isIdle: () => !running, shutdown: () => { shutdownRequested = true; },
+  hasPendingMessages: () => queued.length > 0,
   ui: { notify(message) { console.error(message); } },
   model: { id: "initial", name: "Initial model", provider: "fixture", baseUrl: "local-only" },
   sessionManager: {
@@ -40,7 +43,7 @@ const emit = (type, fields = {}) => {
   if (rpc) output(event);
   else return handlers.get(type)?.(event, ctx);
 };
-function prompt(text, images) {
+function prompt(text, images, more = false) {
   if (!rpc) emit("before_agent_start", { messageType: "user", prompt: text, images });
   if (!existsSync(file)) writeFileSync(file, JSON.stringify(header) + "\n");
   for (const role of ["user", "assistant"]) {
@@ -65,7 +68,8 @@ function prompt(text, images) {
     emit("message_end", { message });
     if (role === "user" && text === "wait for crash") return;
   }
-  if (text !== "wait for steer") emit("agent_settled", { aborted: text === "interrupted turn" });
+  running = text === "wait for steer" || more;
+  if (!running) emit("agent_settled", { aborted: text === "interrupted turn" });
 }
 if (!rpc) {
   const { default: extension } = await import(pathToFileURL(process.env.TEST_PI_EXTENSION));
@@ -86,7 +90,11 @@ if (!rpc) {
         const [name, args] = text.slice(1).split(" ");
         if (commands.has(name)) return void commands.get(name).handler(args, ctx);
       }
-      const input = emit("input", { text, source: "extension" });
+      const input = emit("input", { text, source: "extension", streamingBehavior: options?.deliverAs });
+      if (options?.deliverAs === "steer") {
+        queued.push(text);
+        return;
+      }
       // Pi returns void and emits no turn events when an input hook handles the prompt.
       if (text === "handled by extension" || text === "during settle") return;
       if (text === "wait for desktop") {
@@ -127,6 +135,25 @@ if (!rpc) {
 }
 for await (const line of createInterface({ input: process.stdin })) {
   if (!rpc) {
+    if (line === "/restore") {
+      queued.length = 0;
+      continue;
+    }
+    if (line.startsWith("/enqueue ")) {
+      const text = line.slice("/enqueue ".length);
+      emit("input", { text, source: "interactive", streamingBehavior: "steer" });
+      queued.push(text);
+      console.log("enqueued");
+      continue;
+    }
+    if (line === "/drain") {
+      while (queued.length) {
+        const text = queued.shift();
+        if (text === "interrupted turn") queued.length = 0;
+        prompt(text, undefined, queued.length > 0);
+      }
+      continue;
+    }
     if (line === "/tree") {
       leaf = entries[2].id;
       emit("session_tree");
@@ -155,6 +182,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     output({ type: "response", id, success: true, data: { sessionId, sessionFile: file, model: ctx.model, isStreaming: false } });
   }
   if (type === "steer") {
+    if (message === "remember the train") {
+      prompt(message);
+      output({ type: "response", id, success: true, data: { disposition: "queued" } });
+      continue;
+    }
     // Pi is already idle. An asynchronous extension can delay the settled event past the ACK.
     output({ type: "response", id, success: true, data: { disposition: "queued" } });
     setTimeout(() => emit("agent_settled"), 100);

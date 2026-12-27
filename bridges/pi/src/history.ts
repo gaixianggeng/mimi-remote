@@ -53,8 +53,8 @@ export function updateReceipt(id: string, receipt: Receipt, action: "save" | "re
   renameSync(tmp, path);
 }
 
-// A native terminal steer has no phone receipt. Store just the two native
-// timestamps, without evicting mobile retry IDs or changing Pi's transcript.
+// Continuations outlive the rolling retry window. Store only the two
+// native timestamps, without retaining input or changing Pi's transcript.
 export function recordContinuation(id: string, timestamp: number, turn: number) {
   if (!Number.isSafeInteger(timestamp) || !Number.isSafeInteger(turn) || timestamp === turn) return;
   // Start a fresh line even if the previous process stopped during its last append.

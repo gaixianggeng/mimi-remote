@@ -6,7 +6,7 @@ import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import type { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import { base, promptStartTimeoutMs } from "./registration.ts";
 import { Driver } from "./driver.ts";
-import { finish, history, inputSignature, lookup, messageItem, modelInfo, newTurn, receipts, textOf, toolItem, unconfirmedReply, updateReceipt, type Receipt, type Wire } from "./history.ts";
+import { finish, history, inputSignature, lookup, messageItem, modelInfo, newTurn, receipts, recordContinuation, textOf, toolItem, unconfirmedReply, updateReceipt, type Receipt, type Wire } from "./history.ts";
 
 export class LiveSession {
   readonly subscribers = new Set<Session>();
@@ -162,6 +162,10 @@ export class LiveSession {
         this.turn = newTurn(msg.timestamp);
         this.emit("turn/started", { turn: { ...this.turn, items: [] }, clientUserMessageId });
         this.status(msg.timestamp);
+      } else if (!this.driver?.terminal) {
+        // The retry window is finite. Keep RPC steers with their turn
+        // after older client IDs have rotated out, as the TUI writer does.
+        recordContinuation(this.id, msg.timestamp, Number(this.turn.id));
       }
       if (receipt) {
         this.pending.delete(receipt);
@@ -329,7 +333,7 @@ export class LiveSession {
       if (!steer) timer = setTimeout(() => this.onStart?.(), promptStartTimeoutMs);
       const turnId = await started;
       if (!turnId) throw new RpcError(ErrorCode.internalError, "未确认 Pi 是否开始回复，请先检查电脑端状态");
-      if (!driver.terminal && !receipt.turn) {
+      if (!driver.terminal && !steer && !receipt.turn) {
         receipt.turn = turnId;
         updateReceipt(this.id, receipt);
       }

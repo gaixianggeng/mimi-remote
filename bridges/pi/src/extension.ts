@@ -12,6 +12,7 @@ interface Context {
   cwd: string;
   model?: { id: string; name: string; provider: string };
   isIdle(): boolean;
+  hasPendingMessages(): boolean;
   abort(): void;
   shutdown(): void;
   ui: { notify(message: string, type: string): void };
@@ -50,6 +51,10 @@ export default function mimi(pi: Api) {
   let partial: unknown;
   let dispatching: Receipt | undefined;
   let runReceipt: Receipt | undefined;
+  // Pi delivers steers in order, without a before_agent_start callback.
+  // Count desktop occurrences too: matching a pending receipt by text alone
+  // would acknowledge a phone copy before it leaves the queue.
+  const steers: { signature: string; receipt?: Receipt }[] = [];
   let inputs = new WeakMap<object, Receipt>();
   let starting: {
     receipt: Receipt;
@@ -61,10 +66,20 @@ export default function mimi(pi: Api) {
   // before_agent_start. An empty array identifies this text-only preflight
   // without adding anything to the prompt or transcript. Never tag a later
   // callback: another input hook can submit even identical text recursively.
-  pi.on("input", (event) => {
+  pi.on("input", (event, ctx) => {
     // shutdown() requests an exit. Pi can still dispatch the CLI prompt
     // before it finishes closing the TUI.
     if (refused) return { action: "handled" };
+    if (running && event.streamingBehavior === "steer") {
+      // Editing all queued messages empties Pi's queue without settling
+      // the turn. A resubmitted draft is a new input, even if unchanged.
+      if (!ctx.hasPendingMessages()) steers.length = 0;
+      const signature = inputSignature(true, event.text, String(running));
+      const receipt = event.source === "extension" && dispatching?.signature === signature ? dispatching : undefined;
+      steers.push({ signature, receipt });
+      dispatching = undefined;
+      return;
+    }
     if (!dispatching || event.source !== "extension" || event.images) return;
     const images: never[] = [];
     inputs.set(images, dispatching);
@@ -147,14 +162,19 @@ export default function mimi(pi: Api) {
               try {
                 // 多个适配器可以同时监听，只有终端持有写入权。先登记再提交，断线也不重发。
                 const signature = inputSignature(steer, cmd.message, cmd.turnId);
-                const receipt: Receipt = { id: cmd.clientId, signature, turn: steer ? cmd.turnId : "" };
+                const receipt: Receipt = { id: cmd.clientId, signature, turn: "" };
                 if (steer) {
                   if (receipts(id).some((entry) => entry.id === receipt.id)) {
                     reply(false);
                     continue;
                   }
                   updateReceipt(id, receipt);
-                  pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
+                  dispatching = receipt;
+                  try {
+                    pi.sendUserMessage(cmd.message, { deliverAs: "steer" });
+                  } finally {
+                    dispatching = undefined;
+                  }
                   reply(true, { disposition: "queued" });
                 } else if (pi.getCommands().some((c) => c.source === "extension" && c.name === command)) {
                   const ticket = randomUUID();
@@ -215,7 +235,11 @@ export default function mimi(pi: Api) {
         } else {
           recordContinuation(id, event.message.timestamp, running);
           const signature = inputSignature(true, textOf(event.message), String(running));
-          receipt = receipts(id).find((entry) => entry.timestamp === undefined && entry.turn === String(running) && entry.signature === signature);
+          const next = steers.shift();
+          // If an extension rewrote or consumed input, do not guess at a
+          // later copy with the same text.
+          if (next?.signature === signature) receipt = next.receipt;
+          else steers.length = 0;
         }
         if (receipt) {
           if (receipt === starting?.receipt) starting = undefined;
@@ -231,6 +255,7 @@ export default function mimi(pi: Api) {
       if (type === "message_end") partial = undefined;
       if (type === "agent_settled") {
         running = undefined;
+        steers.length = 0;
         user = undefined;
         partial = undefined;
       }
@@ -253,6 +278,7 @@ export default function mimi(pi: Api) {
     running = undefined;
     user = undefined;
     partial = undefined;
+    steers.length = 0;
     inputs = new WeakMap();
     runReceipt = undefined;
     starting = undefined;

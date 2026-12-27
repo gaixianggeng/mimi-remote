@@ -289,6 +289,31 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     await expect(send("ambiguous owner", "mobile-5")).rejects.toThrow();
     expect(await history()).toHaveLength(3);
 
+    // RPC steers remain in their original turn even after the retry
+    // window rotates. Simulate expiration without starting 128 agents.
+    inbox.length = 0;
+    const rpc = (await request("thread/start", { cwd })).thread;
+    const initialRPC = await request("turn/start", {
+      threadId: rpc.id, cwd, piBranchId: rpc.piBranchId, clientUserMessageId: "trip",
+      input: [{ type: "text", text: "wait for steer" }],
+    });
+    const trip = initialRPC.turn.id;
+    await request("turn/steer", {
+      threadId: rpc.id, expectedTurnId: trip, clientUserMessageId: "train",
+      input: [{ type: "text", text: "remember the train" }],
+    });
+    expect((await receive("turn/completed")).params.turn.id).toBe(trip);
+    const rpcHistory = async () => (await request("thread/turns/list", { threadId: rpc.id, sortDirection: "asc" })).data;
+    const beforeExpiry = await rpcHistory();
+    expect(beforeExpiry).toHaveLength(1);
+    expect(beforeExpiry[0].items[2].clientId).toBe("train");
+    writeFileSync(`${cwd}/.mimi-pi/${rpc.id}.receipts`, "[]");
+    const afterExpiry = await rpcHistory();
+    expect(afterExpiry).toHaveLength(1);
+    expect(afterExpiry[0].id).toBe(trip);
+    expect(afterExpiry[0].items.map((item: { id: string }) => item.id))
+      .toEqual(beforeExpiry[0].items.map((item: { id: string }) => item.id));
+
     // Reusing a confirmed message ID must preserve the native terminal status.
     const retryThread = (await request("thread/start", { cwd })).thread.id;
     for (const status of ["interrupted", "failed"]) {
@@ -454,6 +479,43 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
       });
       expect((await receive("turn/completed")).params.turn.status).toBe("completed");
     }
+    // A local steer may have exactly the same text as a later phone
+    // submission. Interruption after the first copy must not confirm both.
+    for (const first of ["interrupted turn", "use map", "restored draft"]) {
+      inbox.length = 0;
+      const { turn } = await request("turn/start", {
+        threadId: original, cwd, piBranchId: beforeTitle, clientUserMessageId: "open-" + first,
+        input: [{ type: "text", text: "wait for steer" }],
+      });
+      const restore = first === "restored draft";
+      for (const text of restore ? [] : [first, "check hours"]) {
+        const queued = once(desktop.stdout!, "data");
+        desktop.stdin!.write("/enqueue " + text + "\n");
+        await queued;
+      }
+      const clientId = "steer-" + first;
+      const steer = () => request("turn/steer", {
+        threadId: original, expectedTurnId: turn.id, clientUserMessageId: clientId,
+        input: [{ type: "text", text: first }],
+      });
+      expect(await steer()).toMatchObject({ turnId: turn.id });
+      // The terminal can restore its queue to the editor without
+      // stopping the active run. Resubmitting that draft is a local input.
+      if (restore) desktop.stdin!.write("/restore\n/enqueue " + first + "\n");
+      desktop.stdin!.write("/drain\n");
+      const finished = (await receive("turn/completed")).params.turn;
+      const stopped = first === "interrupted turn";
+      expect(finished).toMatchObject({ id: turn.id, status: stopped ? "interrupted" : "completed" });
+      const native = expect.stringMatching(/^pi-native-/);
+      const expected = stopped || restore ? [native] : [native, native, clientId];
+      const owners = (items: { type: string; clientId: string }[]) =>
+        items.filter(item => item.type === "userMessage").slice(1).map(item => item.clientId);
+      expect(owners(inbox.filter(frame => frame.method === "item/completed").map(frame => frame.params.item))).toEqual(expected);
+      const history = await request("thread/turns/list", { threadId: original, sortDirection: "asc", limit: 100 });
+      expect(owners(history.data.at(-1).items)).toEqual(expected);
+      if (stopped || restore) await expect(steer()).rejects.toThrow();
+      else expect(await steer()).toMatchObject({ turnId: turn.id });
+    }
     const startSteeredTurn = () => request("turn/start", {
       threadId: original, cwd, piBranchId: beforeTitle, clientUserMessageId: "before-native-steer",
       input: [{ type: "text", text: "wait for steer" }],
@@ -464,8 +526,8 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect((await startSteeredTurn()).turn).toMatchObject({ id: steered.turn.id, status: "interrupted" });
     desktop.stdin!.end();
     await once(desktop, "close");
-    const reopened = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
-    expect(reopened.data).toHaveLength(finalPage.data.length + 3);
+    const reopened = await request("thread/turns/list", { threadId: original, sortDirection: "asc", limit: 100 });
+    expect(reopened.data).toHaveLength(finalPage.data.length + 6);
     const final = reopened.data.at(-1);
     expect(final).toMatchObject({ id: steered.turn.id, status: "interrupted" });
     expect(final.items[2]).toMatchObject({ type: "userMessage", clientId: expect.stringMatching(/^pi-native-/) });
