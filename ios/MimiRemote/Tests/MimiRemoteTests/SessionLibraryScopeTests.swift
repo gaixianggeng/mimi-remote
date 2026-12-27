@@ -4,6 +4,63 @@ import SwiftUI
 
 @MainActor
 final class SessionLibraryScopeTests: XCTestCase {
+    func testOpenedLibraryProjectionAcrossManyDirectories() {
+        let projects = (0..<12).map { makeProject(id: "scope-\($0)") }
+        let workspaces = projects.map { AgentWorkspace(project: $0) }
+        let store = makeStore(workspace: workspaces[0], sessions: [])
+        store.recentWorkspaces = workspaces
+        var rows = [AgentSession]()
+        for workspace in workspaces {
+            for runtime in ["codex", "claude"] {
+                let page = (0..<30).map { index in
+                    let id = "\(workspace.id)-\(runtime)-\(index)"
+                    return disambiguationSession(
+                        id: id, project: projects[0], dir: "/alias/\(id)", title: id, runtime: runtime
+                    )
+                }
+                rows.append(contentsOf: page)
+                store.recordWorkspaceDirectorySessionPage(page, in: workspace, runtimeProvider: runtime, replacing: true)
+            }
+        }
+        // 两个目录都报告同一会话时，最近的工作区优先。
+        store.recordWorkspaceDirectorySessionPage([rows[0]], in: workspaces[1], runtimeProvider: "codex", replacing: false)
+        let missing = session("unconfirmed", project: projects[0], dir: projects[0].path)
+        let local = session("local", project: projects[1], dir: projects[1].path)
+        store.controlledGlobalSessionIDs = Set(rows.map(\.id) + [missing.id])
+        store.sessions = rows + [missing, local]
+
+        var samples = [TimeInterval]()
+        for _ in 0..<7 {
+            store.recentWorkspaces.reverse()
+            let library = store.sessionLibrarySessions
+            let start = ProcessInfo.processInfo.systemUptime
+            let actual = store.openedWorkspaceSessionLibrarySessions
+            samples.append(ProcessInfo.processInfo.systemUptime - start)
+            XCTAssertEqual(actual.count, rows.count + 1)
+            XCTAssertEqual(actual, library.compactMap(store.sessionAlignedToOpenedWorkspace))
+            XCTAssertFalse(actual.contains { $0.id == missing.id })
+            XCTAssertEqual(actual.first { $0.id == local.id }?.projectID, local.projectID)
+            XCTAssertEqual(actual.first { $0.id == rows[0].id }?.dir, rows[0].dir)
+        }
+        print("opened-library 12x2x30 median_ms=\(samples.sorted()[3] * 1000)")
+    }
+
+    func testSmallOpenedLibraryChecksRuntimeAndCurrentDirectory() {
+        let project = makeProject(id: "scope")
+        let workspace = AgentWorkspace(project: project)
+        let first = session("first", project: project, dir: project.path)
+        let second = session("second", project: project, dir: project.path)
+        let store = makeStore(workspace: workspace, sessions: [first, second])
+        let other = disambiguationSession(id: first.id, project: project, title: "other", runtime: "claude")
+        store.recordWorkspaceDirectorySessionPage([other], in: workspace, runtimeProvider: "claude", replacing: true)
+        store.recordWorkspaceDirectorySessionPage([second], in: workspace, runtimeProvider: "codex", replacing: true)
+        XCTAssertEqual(store.openedWorkspaceSessionLibrarySessions.map(\.id), [second.id])
+
+        let moved = AgentProject(id: project.id, name: project.name, path: "/changed")
+        store.recentWorkspaces = [AgentWorkspace(project: moved)]
+        XCTAssertTrue(store.openedWorkspaceSessionLibrarySessions.isEmpty)
+    }
+
     func testAllScopeIncludesGlobalWorktreesWithoutDirectoryConfirmation() {
         let project = makeProject(id: "cli-scope")
         let workspace = AgentWorkspace(project: project)

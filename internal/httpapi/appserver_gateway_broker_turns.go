@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/gorilla/websocket"
 )
@@ -51,19 +50,8 @@ func (b *codexGatewayBroker) trackTurnRequest(frame *appServerGatewayFrame, meth
 	}, nil
 }
 
-func (b *codexGatewayBroker) observeTurnResponse(messageType int, payload []byte) bool {
-	if messageType != websocket.TextMessage {
-		return false
-	}
-	b.mu.Lock()
-	inFlight := len(b.startingTurns) != 0 && !b.closed
-	b.mu.Unlock()
-	if !inFlight {
-		return false
-	}
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || strings.TrimSpace(frame.Method) != "" ||
-		(len(frame.Result) == 0 && len(frame.Error) == 0) {
+func (b *codexGatewayBroker) observeTurnReply(messageType int, frame *appServerGatewayFrame) bool {
+	if messageType != websocket.TextMessage || !gatewayFrameIsResponse(frame) {
 		return false
 	}
 	requestID := gatewayRequestIDKey(frame.ID)

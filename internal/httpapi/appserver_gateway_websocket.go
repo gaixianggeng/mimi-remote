@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -203,6 +205,64 @@ func (r *Router) processClientFrameToAppServerForSink(ctx context.Context, clien
 	return "", false
 }
 
+// 上游原帧只读。策略、broker 和诊断共用信封，解码失败不能使用部分填充的字段。
+type decodedGatewayFrame struct {
+	payload           []byte
+	rpc               *appServerGatewayFrame
+	exactResponseKeys bool
+}
+
+func decodeGatewayUpstreamFrame(payload []byte) decodedGatewayFrame {
+	// 大历史页的 result 通常占整帧绝大部分。先按精确键名解码，供响应认领复用。
+	if len(payload) > appServerHistoryInlinePageBytes {
+		// 只用开头的字段提示选择解码方式，避免把工具通知正文中的 result 当作大响应。
+		header := payload[:512]
+		if bytes.Contains(header, []byte(`"result"`)) && !bytes.Contains(header, []byte(`"method"`)) {
+			if rpc := decodeGatewayResponse(payload); rpc != nil {
+				return decodedGatewayFrame{payload: payload, rpc: rpc, exactResponseKeys: true}
+			}
+		}
+	}
+	return decodeGatewayFrame(payload)
+}
+
+func decodeGatewayFrame(payload []byte) decodedGatewayFrame {
+	var rpc appServerGatewayFrame
+	if json.Unmarshal(payload, &rpc) != nil {
+		return decodedGatewayFrame{payload: payload}
+	}
+	return decodedGatewayFrame{payload: payload, rpc: &rpc}
+}
+
+// 只接受标准响应的字段。混合大小写、method 以及扩展字段交回原结构体处理，
+// 保留 encoding/json 对别名、重复键和错误类型的处理。RawMessage 保留显式 null。
+func decodeGatewayResponse(payload []byte) *appServerGatewayFrame {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil {
+		return nil
+	}
+	for key := range fields {
+		switch key {
+		case "jsonrpc", "id", "result", "error", claudeBridgeSeqField:
+		default:
+			return nil
+		}
+	}
+	id := rawMessagePointer(fields["id"])
+	if id == nil || fields["result"] == nil {
+		return nil
+	}
+	return &appServerGatewayFrame{ID: id, Result: fields["result"], Error: fields["error"]}
+}
+
+// 策略裁剪、握手换 ID 和展示投影都会返回新切片，即使长度未变也要按实际下发内容判断。
+func (f decodedGatewayFrame) forPayload(payload []byte) decodedGatewayFrame {
+	if len(payload) == len(f.payload) && (len(payload) == 0 || &payload[0] == &f.payload[0]) {
+		return f
+	}
+	return decodeGatewayFrame(payload)
+}
+
 func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocket.Conn, fromWriteMu *sync.Mutex, toWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor) string {
 	for {
 		select {
@@ -214,11 +274,19 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 		if err != nil {
 			return gatewayCloseReason("upstream_read", err)
 		}
-		monitor.logSessionListStage(payload, "upstream_received", 0)
+		decodeStart := time.Now()
+		inbound := decodeGatewayUpstreamFrame(payload)
+		decodeDuration := time.Since(decodeStart)
+		meta := inbound.relayMeta()
+		monitor.logSessionListStageMeta(meta, len(payload), "upstream_received", 0)
 		policyStart := time.Now()
-		decision := policy.observeUpstreamFrameDecision(messageType, payload)
+		decision := policy.observeDecodedUpstreamFrame(messageType, inbound)
 		policyDuration := time.Since(policyStart)
-		monitor.logSessionListStage(payload, "response_policy", policyDuration)
+		if messageType == websocket.TextMessage {
+			// 原策略耗时包含信封解码，但不包含 upstream_received 日志。
+			policyDuration += decodeDuration
+		}
+		monitor.logSessionListStageMeta(meta, len(payload), "response_policy", policyDuration)
 		if decision.policyErr != nil {
 			if decision.releasePins != nil {
 				decision.releasePins(0)
@@ -263,8 +331,8 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 			decision.releasePins(appServerHistoryMediaReadGrace)
 		}
 		writeDuration := time.Since(writeStart)
-		monitor.logSessionListStage(payload, "client_written", writeDuration)
-		monitor.recordForward("upstream_to_client", len(payload), len(frame), policyDuration, writeDuration, frame)
+		monitor.logSessionListStageMeta(meta, len(payload), "client_written", writeDuration)
+		monitor.recordUpstreamForward(len(payload), inbound, frame, policyDuration, writeDuration)
 	}
 }
 

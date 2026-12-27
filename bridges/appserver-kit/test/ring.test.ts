@@ -264,6 +264,29 @@ describe("ReplayRing", () => {
     expect(ring.replayFrom(999)).toEqual({ ok: true, frames: [] });
   });
 
+  test("replay keeps the original cursor semantics across gaps and evictions", () => {
+    const ring = new ReplayRing(3);
+    ring.push(note(1));
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => ring.push(notificationFrame("invalid", circular))).toThrow();
+    ring.push(note(3));
+    ring.push(note(4));
+
+    for (const cursor of [1, 1.5, 2, 2.5, 3, Number.NaN]) {
+      const replay = ring.replayFrom(cursor);
+      expect(replay.ok && replay.frames.map((frame) => frame.seq)).toEqual(
+        [1, 3, 4].filter((seq) => seq > cursor),
+      );
+    }
+    ring.push(note(5));
+    expect(ring.replayFrom(1)).toEqual({ ok: false, drift: true });
+    const tail = ring.replayFrom(3);
+    if (tail.ok) tail.frames.pop();
+    const repeat = ring.replayFrom(3);
+    expect(repeat.ok && repeat.frames.map((frame) => frame.seq)).toEqual([4, 5]);
+  });
+
   test("R11: replays tail, mid, and large slices on both unwrapped (2048) and wrapped (2053) rings", () => {
     const unwrapped = new ReplayRing();
     for (let i = 1; i <= 2048; i += 1) unwrapped.push(note(i));
