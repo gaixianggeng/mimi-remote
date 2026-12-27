@@ -1280,7 +1280,7 @@ extension SessionStore {
             } else {
                 resolvedPageSessions = pageSessions
             }
-            let prepared = resolvedPageSessions.map(sessionPreparedForStorage)
+            let prepared = resolvedPageSessions.map { sessionPreparedForStorage($0) }
             if settlement == .firstUsablePage {
                 acceptedFirstPageIDs.formUnion(pageIDs)
             }
@@ -1569,7 +1569,6 @@ extension SessionStore {
             throw error
         }
 
-        let prepared = sessions(page, in: workspace).map(sessionPreparedForStorage)
         if cursor == nil {
             sessionLibraryDirectoryResets[directoryKey]?.recordPagerFirstPage(page)
         }
@@ -1596,11 +1595,12 @@ extension SessionStore {
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
-            mergeSessionPage(prepared)
+            mergeSessionPage(sessions(page, in: workspace))
             clearWorkspaceUnavailable(workspace.id)
         }
 
-        let listable = prepared.filter { session in
+        // 沿用本页顺序，只返回实际落库的行，避免为返回值先消费一次暂存推送。
+        let listable = page.sessions.compactMap { sessionsByID[$0.id] }.filter { session in
             isListableSession(session)
                 && !excludingListableSessionIDs.contains(session.id)
                 && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == normalizedRuntime

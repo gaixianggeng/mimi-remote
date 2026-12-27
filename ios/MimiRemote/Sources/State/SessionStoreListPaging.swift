@@ -586,6 +586,11 @@ extension SessionStore {
         )
     }
 
+    // 扫描和计数可能重复，页面也可能被丢弃。回执顺序和暂存推送只在实际合并时更新。
+    private func sessionForPageScan(_ row: AgentSession, in workspace: AgentWorkspace) -> AgentSession {
+        sessionPreparedForStorage(session(row, in: workspace), commitCodexState: false)
+    }
+
     func isWorkspaceSessionPresentationWindowComplete(
         workspace: AgentWorkspace,
         page: SessionsPage,
@@ -594,7 +599,7 @@ extension SessionStore {
         guard page.hasMore else { return true }
         var listableIDs = Set<SessionID>()
         for rawSession in page.sessions {
-            let session = sessionPreparedForStorage(self.session(rawSession, in: workspace))
+            let session = sessionForPageScan(rawSession, in: workspace)
             if isListableSession(session) {
                 listableIDs.insert(session.id)
             }
@@ -1122,7 +1127,7 @@ extension SessionStore {
         var listableSessionIDs = Set<SessionID>()
         var collectedSessions: [AgentSession] = []
         for rawSession in initialSessions {
-            let session = sessionPreparedForStorage(self.session(rawSession, in: workspace))
+            let session = sessionForPageScan(rawSession, in: workspace)
             guard collectedIndexBySessionID[session.id] == nil else { continue }
             collectedIndexBySessionID[session.id] = collectedSessions.count
             collectedSessions.append(session)
@@ -1239,7 +1244,7 @@ extension SessionStore {
             for rawSession in page.sessions {
                 // 稀疏列表可能暂时丢 parent/source；先恢复 Store 已知的 sticky ownership，
                 // 否则 child 会被误计成 root 并让 authoritative completion 提前成立。
-                let session = sessionPreparedForStorage(self.session(rawSession, in: workspace))
+                let session = sessionForPageScan(rawSession, in: workspace)
                 if let index = collectedIndexBySessionID[session.id] {
                     // later-wins 更新普通字段，但 child ownership 必须跨页单调保留。
                     let merged = sessionPreservingSubagentOwnership(

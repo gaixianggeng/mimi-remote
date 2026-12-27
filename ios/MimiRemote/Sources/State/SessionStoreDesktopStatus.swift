@@ -74,6 +74,7 @@ extension SessionStore {
         let connection: UUID
         let previous: CodexDesktopTurn?
         let revision: String?
+        let version: SessionCompletionVersion
         let lastCheck: Date
     }
 
@@ -198,9 +199,30 @@ extension SessionStore {
             let last = codexSessionSync.lastCheck[id] ?? .distantPast
             guard now.timeIntervalSince(last) >= (active || codexSessionSync.changed.contains(id) ? 5 : 15) else { return nil }
             return Probe(id: id, connection: connection, previous: session.desktopTurn,
-                         revision: session.externalSyncState?.transcriptRevision, lastCheck: last)
+                         revision: session.externalSyncState?.transcriptRevision,
+                         version: SessionCompletionVersion(session: session), lastCheck: last)
         }
         return Array(candidates.sorted { $0.lastCheck < $1.lastCheck }.prefix(8))
+    }
+
+    // 释放写入占用时，电脑可能同时给出最后一个回合。只在旧终态再次得到明确确认，
+    // 列表仅更新时间前移且探测期间没变时合并水位。任何实际活动仍按新结果处理。
+    private func reconfirmsSparseDesktopEnd(
+        _ probe: Probe, session: AgentSession, result: CodexAppServerJSONValue
+    ) -> Bool {
+        guard let turnID = session.completedDesktopTurnID,
+              session.codexReceipt == nil, session.externalSyncState == nil,
+              !session.blocksHistoryRead, session.activeTurnID == nil,
+              probe.version == SessionCompletionVersion(session: session),
+              probe.version.recencyAt == nil, probe.version.revision == nil, probe.version.lastSeq == nil,
+              let latest = historyReadStateBySessionID[probe.id]?.latestCompletion,
+              latest.turnID == turnID, let oldDate = latest.updatedAt,
+              let date = probe.version.updatedAt, date > oldDate,
+              let last = result["data"]?.arrayValue?.first,
+              last["id"]?.stringValue == turnID, let status = last["status"]?.stringValue,
+              ["completed", "failed", "interrupted"].contains(status),
+              let completed = last["completedAt"]?.intValue, completed > 0 else { return false }
+        return true
     }
 
     func applyDesktopProbe(_ probe: Probe, result: CodexAppServerJSONValue?) {
@@ -213,6 +235,9 @@ extension SessionStore {
         guard let held = result["writerHeldElsewhere"]?.boolValue else { return }
         guard held else {
             guard !revisionChanged else { return }
+            if reconfirmsSparseDesktopEnd(probe, session: current, result: result) {
+                synchronizeHistoryReadStates(reconfirmedDesktopEnd: probe.id)
+            }
             codexSessionSync.unconfirmed[probe.id] = nil
             codexSessionSync.lastSuccess[probe.id] = nil
             codexSessionSync.confirmedRunning[probe.id] = nil

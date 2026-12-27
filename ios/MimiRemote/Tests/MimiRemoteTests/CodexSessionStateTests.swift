@@ -198,6 +198,82 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
     }
 
+    func testReconfirmedDesktopEndDoesNotBecomeUnreadWhenWriterReleases() throws {
+        func result(held: Bool) -> CodexAppServerJSONValue {
+            .object([
+                "writerHeldElsewhere": .bool(held),
+                "data": .array([.object([
+                    "id": .string("first"), "status": .string("completed"),
+                    "startedAt": .int(990), "completedAt": .int(999)
+                ])])
+            ])
+        }
+        var row = session(nil, held: true)
+        row.updatedAt = now
+        store.upsert(row)
+        store.desktopStatusRows.show(row.id)
+        let initial = try XCTUnwrap(store.desktopProbes(now: now, activeConnection: connection).first)
+        store.applyDesktopProbe(initial, result: result(held: true))
+        XCTAssertEqual(store.historyReadStateBySessionID[row.id]?.readCompletion?.turnID, "first")
+
+        // 稀疏列表只有 updatedAt 前移。后发的探测和释放时的最新回合均明确为原终态。
+        row.updatedAt = now.addingTimeInterval(15)
+        store.upsert(row)
+        let recheck = try XCTUnwrap(store.desktopProbes(now: now.addingTimeInterval(16), activeConnection: connection).first)
+        XCTAssertEqual(recheck.previous, .ended("first"))
+        store.applyDesktopProbe(recheck, result: result(held: true))
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains(row.id))
+
+        let release = try XCTUnwrap(store.desktopProbes(now: now.addingTimeInterval(32), activeConnection: connection).first)
+        store.applyDesktopProbe(release, result: result(held: false))
+        let released = try XCTUnwrap(store.sessionsByID[row.id])
+        XCTAssertEqual(released.writerHeldElsewhere, false)
+        XCTAssertNil(released.desktopTurn)
+        XCTAssertNil(released.codexReceipt)
+        XCTAssertNil(store.historyCompletionObservedAtBySessionID[row.id])
+        XCTAssertFalse(store.isHistorySessionUnread(released), "同一条已读结果不应因释放占用而重新亮点")
+    }
+
+    func testReleaseProbePreservesManualUnreadAndCannotConsumeUnconfirmedActivity() throws {
+        enum Scenario: CaseIterable { case manual, staleProbe, otherTurn, missingEnd, newTranscript }
+        for scenario in Scenario.allCases {
+            let id = String(describing: scenario)
+            var row = session(nil, held: true, id: id)
+            row.updatedAt = now
+            store.upsert(row)
+            store.updateSession(id) { $0.desktopTurn = .ended("first") }
+            store.desktopStatusRows.show(id)
+            if scenario == .manual { store.markHistorySessionUnread(id) }
+            row.updatedAt = now.addingTimeInterval(15)
+            if scenario == .newTranscript {
+                row.externalSyncState = ExternalSessionSyncState(
+                    activity: .busy, transcriptRevision: "v1:500:2",
+                    transcriptUpdatedAt: row.updatedAt, lastSyncReason: .transcriptGrowth
+                )
+            }
+            store.upsert(row)
+            let probe = try XCTUnwrap(store.desktopProbes(now: now.addingTimeInterval(16)).first { $0.id == id })
+            if scenario == .staleProbe {
+                row.updatedAt = now.addingTimeInterval(30)
+                store.upsert(row)
+            }
+            store.applyDesktopProbe(probe, result: .object([
+                "writerHeldElsewhere": .bool(false),
+                "data": .array([.object([
+                    "id": .string(scenario == .otherTurn ? "second" : "first"),
+                    "status": .string("completed"),
+                    "completedAt": scenario == .missingEnd ? .null : .int(999)
+                ])])
+            ]))
+            let released = try XCTUnwrap(store.sessionsByID[id])
+            XCTAssertEqual(released.writerHeldElsewhere, false, id)
+            XCTAssertTrue(store.isHistorySessionUnread(released), id)
+            if scenario == .manual {
+                XCTAssertEqual(store.historyReadStateBySessionID[id]?.manualUnreadCompletion?.turnID, "first")
+            }
+        }
+    }
+
     func testRetainedEndDoesNotConsumeNextResultBeforeWriterRelease() {
         var row = session(nil, held: true)
         row.updatedAt = now
@@ -379,6 +455,85 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertEqual(row.codexReceipt?.connectionID, active)
         XCTAssertEqual(row.codexReceipt?.revision, "new")
         XCTAssertTrue(store.isHistorySessionUnread(row))
+    }
+
+    func testDeferredProjectPollPreservesPushWhenCountingPaginatedRows() async throws {
+        let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
+        let workspace = AgentWorkspace(project: makeProject(id: "work"))
+        let page = SessionsPage(sessions: [first], nextCursor: "next", hasMore: true)
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [], workspacePages: [workspace.id: page]
+        )
+        store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+        store.setSelectedProjectID(workspace.id)
+        store.upsert(session(nil, id: "existing"))
+        let owner = UUID()
+        store.setSessionListScrollActive(true, owner: owner)
+        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, isBackgroundPoll: true)
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+        try await pushReceipt(#"{"revision":"new","firstUnread":{"type":"turn","turnId":"latest"}}"#, over: transport)
+        XCTAssertNil(store.sessionsByID["s"])
+
+        // 有下一页时先统计首屏行数，再合并页面。计数不应先取走未入库行的通知。
+        store.setSessionListScrollActive(false, owner: owner)
+        let row = try XCTUnwrap(store.sessionsByID["s"])
+        XCTAssertEqual(row.codexReceipt?.position, .turn("latest"))
+        XCTAssertTrue(store.isHistorySessionUnread(row))
+        XCTAssertTrue(store.codexSessionSync.deferredNotices.isEmpty)
+    }
+
+    func testDiscardedPageScanDoesNotConsumePendingDirectoryReceipt() async throws {
+        let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: false)
+        let owner = deferFirstDirectoryPage(first)
+        try await pushReceipt(#"{"revision":"new","firstUnread":{"type":"threadStart"}}"#, over: transport)
+
+        // 另一条分页链只收集相同会话，尚未提交就失效。原有目录页仍应能消费推送。
+        let workspace = try XCTUnwrap(store.recentWorkspaces.first)
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [], workspacePages: [workspace.id: SessionsPage(sessions: [first])]
+        )
+        let scanned = try await store.sessionListPageFillingPresentationWindow(
+            client: client, workspace: workspace, runtimeProvider: "codex", cursor: nil, limit: 1,
+            consistency: .authoritative, source: .selectedProject, expectedHostScope: app.activeHostScope
+        )
+        XCTAssertEqual(scanned.sessions.map(\.id), ["s"])
+        XCTAssertNil(store.sessionsByID["s"])
+        store.setSessionListScrollActive(false, owner: owner)
+        let row = try XCTUnwrap(store.sessionsByID["s"])
+        XCTAssertEqual(row.codexReceipt?.position, .manual)
+        XCTAssertTrue(store.isHistorySessionUnread(row))
+    }
+
+    func testCachedWorkspacePagePublishesPendingReceiptInStoreAndResult() async throws {
+        let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
+        let workspace = AgentWorkspace(project: makeProject(id: "work"))
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [], workspacePages: [workspace.id: SessionsPage(sessions: [first])]
+        )
+        let clock = now
+        store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListNow: { clock }
+        )
+        store.recentWorkspaces = [workspace]
+        _ = try await store.sessionListFirstPage(
+            workspace: workspace, limit: 1, reuseRecent: false, consistency: .authoritative,
+            source: .workspaceForeground, runtimeProvider: "codex"
+        )
+        let owner = deferFirstDirectoryPage(first)
+        try await pushReceipt(#"{"revision":"new","firstUnread":{"type":"threadStart"}}"#, over: transport)
+
+        let page = try await store.workspaceRuntimeSessionsPage(
+            projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 1
+        )
+        XCTAssertEqual(client.requestedWorkspaceIDs, [workspace.id])
+        XCTAssertEqual(page.sessions.first?.codexReceipt?.position, .manual)
+        XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt, page.sessions.first?.codexReceipt)
+        store.setSessionListScrollActive(false, owner: owner)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
     }
 
     func testRetiredConnectionCannotDeliverDeferredNotice() async throws {

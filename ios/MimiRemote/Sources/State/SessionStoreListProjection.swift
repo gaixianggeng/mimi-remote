@@ -48,7 +48,7 @@ extension SessionStore {
     }
 
     func replaceSessionsIfChanged(with fresh: [AgentSession], projectID: String?, runtimeProvider: String? = nil) {
-        let nextFresh = fresh.map(sessionPreparedForStorage)
+        let nextFresh = fresh.map { sessionPreparedForStorage($0) }
         let next = SessionIndexStore.replacingSessions(
             sessions, with: nextFresh, projectID: projectID, runtimeProvider: runtimeProvider
         )
@@ -375,7 +375,7 @@ extension SessionStore {
         guard !pageSessions.isEmpty else {
             return
         }
-        let pageSessions = pageSessions.map(sessionPreparedForStorage)
+        let pageSessions = pageSessions.map { sessionPreparedForStorage($0) }
         ingestSessionContexts(pageSessions)
         var next = sessions
         var indexByID = sessionIndexByID
