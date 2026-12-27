@@ -738,7 +738,7 @@ final class SessionContextStore: ObservableObject {
         if let context, context.sessionID == nil || context.sessionID == parent {
             checkProjectedMembers(for: key, incoming: context)
         }
-        memberOrigins[key] = nil
+        // A page without members supplies no new directory ownership.
         if earlier {
             historyOrdinals[key, default: 0] -= 1
         } else {
@@ -775,7 +775,13 @@ final class SessionContextStore: ObservableObject {
                 changed = true
             }
         }
-        if changed { setContext(context, for: key) }
+        if changed {
+            // Resetting page ordinals or retiring a connection changes only
+            // local bookkeeping. Keep the source of an existing projection.
+            let origin = memberOrigins[key]
+            setContext(context, for: key)
+            memberOrigins[key] = origin
+        }
     }
 
     func clearLiveApprovals(parent: SessionID) {

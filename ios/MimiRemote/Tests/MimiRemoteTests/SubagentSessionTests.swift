@@ -2192,3 +2192,40 @@ extension ConversationDataFlowTests {
         }
     }
 }
+
+extension ConversationDataFlowTests {
+    func testSparseHistoryDoesNotTakeOwnershipOfProjectedMembers() throws {
+        for (source, target) in [("root", "codex_root"), ("codex_root", "root")] {
+            for earlier in [false, true] {
+                for hasContext in [false, true] {
+                    let store = makeBatchContextStore()
+                    let contexts = store.contextStore
+                    var row = SessionContextSubagent(
+                        id: "projected", parentThreadID: "root", nickname: "Same", status: "running"
+                    )
+                    row.isHistory = true
+                    row.historyPosition = MemberHistoryPosition(page: 0, turn: 1, offset: 1)
+                    let page = SessionContextSnapshot(sessionID: source, threadID: "root", subagents: [row])
+                    store.ingestMemberHistory(page, sessionID: source, earlier: false)
+                    let task = SessionContextSnapshot(
+                        sessionID: target, tasks: [.init(id: "own", kind: "task", title: "Own task")]
+                    )
+                    contexts.upsert(task, fallbackSessionID: nil)
+                    store.ingestMemberHistory(hasContext ? task : nil, sessionID: target, earlier: earlier)
+                    XCTAssertEqual(contexts.context(for: target)?.subagents.map(\.id), ["projected"])
+                    let own = SessionContextSnapshot(
+                        sessionID: target, threadID: "different", environment: .init(runtimeProvider: "claude"),
+                        subagents: [.init(id: "actual", parentThreadID: target, nickname: "Same", status: "running")]
+                    )
+                    contexts.upsert(own, fallbackSessionID: nil)
+                    let actual = try XCTUnwrap(contexts.context(for: target))
+                    XCTAssertEqual(actual.tasks.map(\.id), ["own"])
+                    XCTAssertEqual(actual.threadID, "different")
+                    XCTAssertEqual(actual.subagents.map(\.id), ["actual"])
+                    XCTAssertEqual(contexts.memberNames(parent: target)["actual"], "Same")
+                    XCTAssertEqual(contexts.context(for: source)?.subagents.map(\.id), ["projected"])
+                }
+            }
+        }
+    }
+}
