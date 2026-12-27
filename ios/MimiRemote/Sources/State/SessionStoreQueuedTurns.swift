@@ -227,6 +227,97 @@ extension SessionStore {
         }
     }
 
+    @discardableResult
+    func updateQueuedTurn(
+        clientMessageID: ClientMessageID,
+        payload: CodexAppServerTurnPayload
+    ) -> Bool {
+        guard !payload.isEmpty,
+              let location = queuedTurnLocation(clientMessageID: clientMessageID),
+              let queuedTurn = queuedRunningTurnsBySessionID[location.sessionID]?[location.index],
+              queuedTurn.dispatchState != .dispatching,
+              !queuedTurn.intent.startsGoal || !payload.textPrompt.isEmpty
+        else {
+            return false
+        }
+        // Saving an unchanged plain-text edit need not re-encode unrelated images.
+        // Compare UTF-8 so different normalizations of the user's input survive.
+        if queuedTurn.lastError == nil, !queuedTurn.intent.startsGoal,
+           queuedTurn.payload.options == payload.options,
+           queuedTurn.payload.input.count == 1, payload.input.count == 1,
+           case .text(let old, let oldElements) = queuedTurn.payload.input[0], oldElements.isEmpty,
+           case .text(let text, let elements) = payload.input[0], elements.isEmpty,
+           old.utf8.elementsEqual(text.utf8) {
+            return true
+        }
+        return mutateAndPersistQueuedTurns {
+            guard var queue = queuedRunningTurnsBySessionID[location.sessionID],
+                  queue.indices.contains(location.index) else { return }
+            queue[location.index].payload = payload
+            if case .goal(_, let tokenBudget) = queue[location.index].intent {
+                queue[location.index].intent = .goal(
+                    objective: payload.textPrompt,
+                    tokenBudget: tokenBudget
+                )
+            }
+            queue[location.index].lastError = nil
+            queuedRunningTurnsBySessionID[location.sessionID] = queue
+        }
+    }
+
+    @discardableResult
+    func deleteQueuedTurn(clientMessageID: ClientMessageID) -> Bool {
+        guard let location = queuedTurnLocation(clientMessageID: clientMessageID),
+              queuedRunningTurnsBySessionID[location.sessionID]?[location.index].dispatchState != .dispatching
+        else {
+            return false
+        }
+        let didPersist = mutateAndPersistQueuedTurns {
+            guard var queue = queuedRunningTurnsBySessionID[location.sessionID],
+                  queue.indices.contains(location.index) else { return }
+            let removed = queue.remove(at: location.index)
+            if removed.dispatchState == .waiting,
+               removePendingPermissionTurnBoundary(
+                   sessionID: location.sessionID,
+                   clientMessageID: removed.clientMessageID
+               ) != nil {
+                // 删除尚未开始的边界项后，后续等待项不能永久继承 accepted-but-not-started 门闩。
+                for index in queue.indices where queue[index].waitsForAcceptedTurnStart == true {
+                    queue[index].waitsForAcceptedTurnStart = nil
+                    queue[index].blockedCompletionID = nil
+                    queue[index].expectedTurnID = sessionsByID[location.sessionID]?.activeTurnID
+                }
+            }
+            setQueuedTurns(queue, sessionID: location.sessionID)
+        }
+        if didPersist {
+            stopQueuedSessionMonitoringIfIdle(sessionID: location.sessionID)
+        }
+        return didPersist
+    }
+
+    @discardableResult
+    func retryQueuedTurn(clientMessageID: ClientMessageID) -> Bool {
+        guard let location = queuedTurnLocation(clientMessageID: clientMessageID),
+              queuedRunningTurnsBySessionID[location.sessionID]?[location.index].dispatchState == .needsConfirmation
+        else {
+            return false
+        }
+        let didPersist = mutateAndPersistQueuedTurns {
+            guard var queue = queuedRunningTurnsBySessionID[location.sessionID],
+                  queue.indices.contains(location.index) else { return }
+            queue[location.index].dispatchState = .waiting
+            queue[location.index].expectedTurnID = sessionsByID[location.sessionID]?.activeTurnID
+            queue[location.index].lastError = nil
+            queuedRunningTurnsBySessionID[location.sessionID] = queue
+        }
+        if didPersist {
+            ensureQueuedSessionMonitoring(sessionID: location.sessionID)
+            dispatchNextQueuedRunningTurnIfIdle(sessionID: location.sessionID)
+        }
+        return didPersist
+    }
+
     enum QueuedTurnBindingEvent {
         case started(TurnID)
         case completed(TurnID, beforeObservedStart: Bool)
@@ -1346,6 +1437,7 @@ extension SessionStore {
         }
         let hostScope = appStore.activeHostScope
         let queueProfileID = currentQueuedTurnProfileID
+        let pathGeneration = networkPathGeneration
         func isCurrentRecovery() -> Bool {
             !Task.isCancelled && appStore.activeHostScope == hostScope
                 && currentQueuedTurnProfileID == queueProfileID
@@ -1360,15 +1452,17 @@ extension SessionStore {
         // 每个有待发项的 thread 只做一次有界快照/历史核对。这里宁可要求用户确认重试，
         // 也不在 client_message_id 是否已落库不明确时盲目重放。
         for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
-            guard isCurrentRecovery() else { return }
-            var authoritativeSession = sessionsByID[sessionID]
-            if authoritativeSession == nil {
+            guard isCurrentRecovery(), pathGeneration == networkPathGeneration else { return }
+            guard queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false else { continue }
+            if sessionsByID[sessionID] == nil {
                 do {
                     let response = try await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
-                    guard isCurrentRecovery() else { return }
-                    let aligned = session(response.session, in: nil)
-                    upsert(aligned)
-                    authoritativeSession = aligned
+                    guard isCurrentRecovery(), pathGeneration == networkPathGeneration else { return }
+                    guard queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false else { continue }
+                    // A newer session event or list refresh can arrive while the request is pending.
+                    if sessionsByID[sessionID] == nil {
+                        upsert(session(response.session, in: nil))
+                    }
                 } catch {
                     continue
                 }
@@ -1416,6 +1510,9 @@ extension SessionStore {
                     deliveredIDs.formUnion(
                         Set(page.messages.compactMap(\.clientMessageID)).intersection(reconcilableIDs)
                     )
+                    // A receipt for this exact message still counts on the same host.
+                    // A previous network path cannot release a barrier or start a new send.
+                    guard pathGeneration == networkPathGeneration else { break }
                     startedTurnIDs.formUnion(page.messages.compactMap { message -> TurnID? in
                         guard let turnID = message.turnID?
                             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1423,10 +1520,6 @@ extension SessionStore {
                         return turnID
                     })
                     permissionStartIDs.formUnion(Self.permissionStartClientMessageIDs(in: page.messages))
-                    reconcilePendingPermissionTurnBoundaries(
-                        sessionID: sessionID,
-                        startedClientMessageIDs: permissionStartIDs
-                    )
 
                     // 早期收据、权限 started 和已接受回合都可能早于最近一页。
                     // 最新页上先见到的证明也要保留，等 FIFO 头部成立再逐条应用。
@@ -1450,7 +1543,8 @@ extension SessionStore {
                     queue.removeAll { deliveredIDs.contains($0.clientMessageID) }
                     var changed = queue.count != oldCount
                     for index in queue.indices
-                    where queue[index].dispatchState == .waiting
+                    where pathGeneration == networkPathGeneration
+                        && queue[index].dispatchState == .waiting
                         && queue[index].waitsForAcceptedTurnStart == true
                         && queue[index].expectedTurnID.map(startedTurnIDs.contains) == true {
                         queue[index].waitsForAcceptedTurnStart = nil
@@ -1458,12 +1552,21 @@ extension SessionStore {
                         changed = true
                     }
                     if changed {
-                        mutateAndPersistQueuedTurns { setQueuedTurns(queue, sessionID: sessionID) }
+                        guard mutateAndPersistQueuedTurns({ setQueuedTurns(queue, sessionID: sessionID) }) else { continue }
                     }
                 }
+                guard pathGeneration == networkPathGeneration else { return }
+                // Releasing the first permission can synchronously dispatch the next
+                // item. First retire proven deliveries from every page, durably.
+                reconcilePendingPermissionTurnBoundaries(
+                    sessionID: sessionID,
+                    startedClientMessageIDs: permissionStartIDs
+                )
             }
 
-            guard let authoritativeSession,
+            // The active turn may have changed during any of the history requests,
+            // including the last one timing out. Bind only to the current session.
+            guard let authoritativeSession = sessionsByID[sessionID],
                   queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else {
                 ensureQueuedSessionMonitoring(sessionID: sessionID)
                 continue

@@ -95,6 +95,76 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(disk.savedQueues.last, [dispatching, uncertain, blocked, unrelated])
     }
 
+    func testQueueHistoryTimeoutCannotRebindRetryToEarlierTurn() async {
+        await checkQueueHistoryDuringRetry(delivered: false, changeRoute: false)
+    }
+
+    func testQueueHistoryTimeoutAfterReachabilityChangeCannotRebindRetryToEarlierTurn() async {
+        await checkQueueHistoryDuringRetry(delivered: false, changeRoute: true)
+    }
+
+    func testQueueHistoryConfirmedMessageRetiresRetryWithoutResending() async {
+        await checkQueueHistoryDuringRetry(delivered: true, changeRoute: false)
+    }
+
+    private func checkQueueHistoryDuringRetry(delivered: Bool, changeRoute: Bool) async {
+        let previous = makeSession(
+            id: "active", projectID: "project", title: "Queue", status: "running",
+            source: "codex", activeTurnID: "older"
+        )
+        let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [previous]))
+        let socket = MockWebSocketClient()
+        let disk = QueueWriteRecorder()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.sessions = [previous]
+        store.sessionControlStateByID["active"] = .takenOver
+        store.queuedSessionSockets["active"] = socket
+        store.queuedSessionReadyIDs.insert("active")
+        var item = waitingEntry()
+        item.dispatchState = .needsConfirmation
+        item.expectedTurnID = "older"
+        store.queuedRunningTurnsBySessionID["active"] = [item]
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+
+        let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+        await history.waitForHistoryRequestCount(1)
+        if changeRoute {
+            store.applyNetworkReachabilityStatus(.init(sequence: 101, status: .unknown))
+            let generation = store.networkPathGeneration
+            store.applyNetworkReachabilityStatus(.init(sequence: 102, status: .satisfied))
+            XCTAssertGreaterThan(store.networkPathGeneration, generation)
+            XCTAssertEqual(store.appStore.activeHostScope, lease.hostScope)
+        }
+        XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.clientMessageID))
+        await store.applyRuntimeEvent(.turnStarted(queueEventMetadata(1)), lease: lease, sendsNotification: false)
+        XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.expectedTurnID, "current")
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+
+        if delivered {
+            history.resolveHistoryRequest(at: 0, with: HistoryMessagesPage(messages: [
+                CodexHistoryMessage(
+                    role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                    clientMessageID: item.clientMessageID, turnID: "older"
+                )
+            ]))
+        } else {
+            history.failHistoryRequest(at: 0, with: URLError(.timedOut))
+        }
+        await recovery.value
+        if delivered {
+            XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
+        } else {
+            XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.expectedTurnID, "current")
+            XCTAssertEqual(disk.savedQueues.last?.first?.expectedTurnID, "current")
+        }
+        await store.applyRuntimeEvent(.turnCompleted(queueEventMetadata(2)), lease: lease, sendsNotification: false)
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), delivered ? [] : [item.clientMessageID])
+    }
+
     func testQueueWritesRollbackAndRetryBeforeSending() {
         let (store, disk) = makeQueueWriteFixture()
         let socket = MockWebSocketClient()
@@ -1041,6 +1111,127 @@ extension ConversationDataFlowTests {
             XCTAssertEqual(queue.map(\.previewText), ["older", "newer"])
             XCTAssertEqual(queue.map(\.dispatchState), [.needsConfirmation, .waiting])
             XCTAssertEqual(queue.last?.intent, goal ? .goal(objective: "keep order", tokenBudget: nil) : .standard)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testHistoryRetiresProvenRetryBeforeReleasingPermissionWait() async {
+        for order in ["one", "two", "offline", "rejected", "unrelated"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: "permission",
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            store.pendingPermissionTurnBoundariesBySessionID["active"] = [boundary]
+            let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id))
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            if order == "offline" {
+                store.applyNetworkReachabilityStatus(.init(sequence: 101, status: .unknown))
+                store.applyNetworkReachabilityStatus(.init(sequence: 102, status: .satisfied))
+            }
+            if order == "rejected" { disk.failOnAttempt = disk.attempts + 1 }
+            func proof(_ id: String) -> CodexHistoryMessage {
+                .init(role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                      clientMessageID: id, turnID: "older")
+            }
+            let message = proof(order == "unrelated" ? "other" : item.id)
+            if order == "two" {
+                history.resolveHistoryRequest(at: 0, with: .init(
+                    messages: [proof("permission")], previousCursor: "earlier", hasMoreBefore: true
+                ))
+                await history.waitForHistoryRequestCount(2)
+                XCTAssertTrue(socket.sentTurns.isEmpty)
+                history.resolveHistoryRequest(at: 1, with: .init(messages: [message]))
+            } else {
+                history.resolveHistoryRequest(at: 0, with: .init(messages: [proof("permission"), message]))
+            }
+            await recovery.value
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), order == "unrelated" ? [item.id] : [], order)
+            if order == "rejected" {
+                XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .waiting)
+            } else if order != "unrelated" {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, order)
+                XCTAssertEqual(disk.savedQueues.last, [], order)
+            }
+            if order == "offline" || order == "rejected" {
+                XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary], order)
+            } else {
+                XCTAssertNil(store.pendingPermissionTurnBoundariesBySessionID["active"], order)
+            }
+        }
+    }
+
+    func testMissingQueueSessionResponseDoesNotOverwriteNewerStateOrRestoreDeletedWork() async {
+        for path in ["existing", "removed", "route", "missing"] {
+            let gate = PreparedConnectionGate()
+            let previous = makeSession(
+                id: "active", projectID: "project", title: "Earlier", status: "running",
+                source: "codex", activeTurnID: "older"
+            )
+            let client = MockSessionStoreClient(
+                projects: [], sessions: [], sessionHandler: { _, _ in
+                    await gate.wait()
+                    return SessionResponse(session: previous)
+                }
+            )
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { client }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let item = waitingEntry()
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+            await gate.waitUntilStarted()
+            if path == "existing" {
+                store.sessions = [makeSession(
+                    id: "active", projectID: "project", title: "Latest", status: "running",
+                    source: "codex", activeTurnID: "current"
+                )]
+            } else if path == "removed" {
+                XCTAssertTrue(store.deleteQueuedTurn(clientMessageID: item.id))
+            } else if path == "route" {
+                store.applyNetworkReachabilityStatus(.init(sequence: 103, status: .unknown))
+                store.applyNetworkReachabilityStatus(.init(sequence: 104, status: .satisfied))
+            }
+            await gate.release()
+            await recovery.value
+            if path == "removed" || path == "route" {
+                XCTAssertNil(store.sessionsByID["active"], path)
+            } else {
+                XCTAssertEqual(store.sessionsByID["active"]?.activeTurnID, path == "missing" ? "older" : "current", path)
+            }
+            if path == "removed" {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
+            } else {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.expectedTurnID, path == "missing" ? "older" : "current", path)
+            }
+            XCTAssertTrue(socket.sentTurns.isEmpty)
         }
     }
 }
