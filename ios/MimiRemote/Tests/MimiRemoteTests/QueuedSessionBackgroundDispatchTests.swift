@@ -6,11 +6,128 @@ import XCTest
 @MainActor
 final class QueuedSessionBackgroundDispatchTests: XCTestCase {
     private let writerConflict = "-32600: thread already has an active writer"
+    private let policyRejection = "-32080: gateway policy rejected thread/resume"
+
+    // MARK: - #1691 切换网络不能重新发起已明确拒绝的连接
+
+    func testNetworkPathChangePreservesForegroundPolicyRejection() async throws {
+        for hasQueue in [false, true] {
+            let fixture = try await makeLeftQueueFixture(
+                suffix: "path-foreground-\(hasQueue)",
+                leaveTo: nil,
+                enqueue: hasQueue,
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let store = fixture.store
+            let sessionID = fixture.original.id
+            let foreground = try XCTUnwrap(fixture.log.latest(connectedTo: sessionID))
+            foreground.emitStatus(.failed(policyRejection))
+            try await waitForWebSocketStatus(.failed(policyRejection), store: store)
+            let rejection = try XCTUnwrap(store.errorPresentation)
+            XCTAssertEqual(rejection.category, .policyRejected)
+            XCTAssertNil(store.webSocketReconnectTask)
+            let socketCount = fixture.log.sockets.count
+            let queue = store.queuedTurns(sessionID: sessionID)
+            XCTAssertEqual(queue.count, hasQueue ? 1 : 0)
+
+            try await switchFromWiFiToCellular(store)
+
+            XCTAssertEqual(fixture.log.sockets.count, socketCount, "策略拒绝后切网不能重新订阅")
+            XCTAssertNil(store.webSocketReconnectTask)
+            XCTAssertNil(store.queuedSessionSockets[sessionID])
+            XCTAssertEqual(store.webSocketStatus, .failed(policyRejection))
+            XCTAssertEqual(store.errorPresentation, rejection, "自动刷新成功也不能清除策略错误")
+            XCTAssertEqual(store.queuedTurns(sessionID: sessionID).map(\.clientMessageID), queue.map(\.clientMessageID))
+            XCTAssertTrue(fixture.log.sockets.allSatisfy { $0.sentTurns.isEmpty && $0.sentGuidance.isEmpty })
+
+            if let item = queue.first {
+                XCTAssertEqual(item.dispatchState, .needsConfirmation)
+                XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.clientMessageID))
+                XCTAssertEqual(fixture.log.sockets.count, socketCount + 1)
+                let retry = try XCTUnwrap(fixture.log.latest(connectedTo: sessionID))
+                retry.emitStatus(.connected)
+                try await waitForWebSocketStatus(.connected, store: store)
+                retry.emitEvent(.turnCompleted(turnMetadata(
+                    sessionID: sessionID, turnID: try XCTUnwrap(fixture.original.activeTurnID)
+                )))
+                try await waitForSentTurnCount(1, socket: retry)
+                XCTAssertEqual(retry.sentTurns.first?.clientMessageID, item.clientMessageID)
+            }
+        }
+    }
+
+    func testNetworkPathChangePreservesBackgroundQueueRejection() async throws {
+        for (index, failure) in [policyRejection, writerConflict].enumerated() {
+            let fixture = try await makeLeftQueueFixture(
+                suffix: "path-background-\(index)",
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let store = fixture.store
+            let originalID = fixture.original.id
+            let background = try XCTUnwrap(fixture.log.latest(connectedTo: originalID))
+            background.emitStatus(.failed(failure))
+            try await waitUntil("原会话的排队项已记录拒绝原因") {
+                store.queuedTurns(sessionID: originalID).first?.dispatchState == .needsConfirmation
+            }
+            let item = try XCTUnwrap(store.queuedTurns(sessionID: originalID).first)
+            XCTAssertNotNil(item.lastError)
+            let socketCount = fixture.log.sockets.count
+
+            try await switchFromWiFiToCellular(store)
+
+            XCTAssertEqual(fixture.log.sockets.count, socketCount, "用户确认前不能重建后台排队连接")
+            XCTAssertNil(store.queuedSessionReconnectTasks[originalID])
+            XCTAssertNil(store.queuedSessionSockets[originalID])
+            XCTAssertEqual(store.queuedTurns(sessionID: originalID), [item])
+            XCTAssertTrue(fixture.log.sockets.allSatisfy { $0.sentTurns.isEmpty && $0.sentGuidance.isEmpty })
+            XCTAssertEqual(store.selectedSessionID, fixture.other.id)
+            XCTAssertEqual(store.webSocketStatus, .connected)
+            XCTAssertTrue(store.canSendInSelectedSession)
+        }
+    }
+
+    func testRejectedQueueDoesNotBlockRecoveryOfOtherSessionOrNextHost() async throws {
+        let fixture = try await makeLeftQueueFixture(
+            suffix: "path-scoped", reconnectDelay: { _ in 60_000_000_000 },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let store = fixture.store
+        let original = fixture.original.id
+        let other = fixture.other.id
+        try XCTUnwrap(fixture.log.latest(connectedTo: original)).emitStatus(.failed(policyRejection))
+        try await waitUntil("原会话已停止重连") { store.hasRejectedSessionConnection(sessionID: original) }
+        try XCTUnwrap(fixture.log.latest(connectedTo: other)).emitStatus(.disconnected)
+        try await waitUntil("当前会话等待重连") { store.webSocketReconnectTask != nil }
+        let count = fixture.log.sockets.count
+        try await switchFromWiFiToCellular(store)
+        XCTAssertEqual(fixture.log.sockets.dropFirst(count).flatMap(\.connectedSessionIDs), [other])
+        XCTAssertTrue(store.hasRejectedSessionConnection(sessionID: original))
+
+        let oldScope = store.appStore.activeHostScope
+        _ = try await store.appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://other.example.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "other", displayName: "Other"), installationID: "other"
+        ))
+        XCTAssertNotEqual(store.appStore.activeHostScope, oldScope)
+        XCTAssertFalse(store.hasRejectedSessionConnection(sessionID: original))
+    }
+
+    private func switchFromWiFiToCellular(_ store: SessionStore) async throws {
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 1, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+        ))
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 2, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesCellular: true)
+        ))
+        let recovery = try XCTUnwrap(store.networkRecoveryTask)
+        await recovery.value
+    }
 
     // MARK: - #802 后台排队连接的重连节奏
 
     func testDeterministicBackgroundConnectionFailureStopsReconnectAndKeepsReasonOnQueuedItem() async throws {
-        let policyRejection = "-32080: gateway policy rejected thread/resume"
         for (index, failure) in [writerConflict, policyRejection].enumerated() {
             let fixture = try await makeLeftQueueFixture(suffix: "deterministic-\(index)", reconnectDelay: { _ in 0 })
             let store = fixture.store
@@ -336,6 +453,7 @@ final class QueuedSessionBackgroundDispatchTests: XCTestCase {
         source: String = "codex",
         runtimeProvider: String? = nil,
         leaveTo destination: LeaveDestination? = .otherSession,
+        enqueue: Bool = true,
         reconnectDelay: ((Int) -> UInt64)? = nil,
         reconnectSleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
         networkPathStatusSource: (any NetworkPathStatusSource)? = nil
@@ -362,7 +480,8 @@ final class QueuedSessionBackgroundDispatchTests: XCTestCase {
             webSocketFactory: { log.make() },
             webSocketReconnectDelayNanoseconds: reconnectDelay,
             webSocketReconnectSleep: reconnectSleep,
-            networkPathStatusSource: networkPathStatusSource
+            networkPathStatusSource: networkPathStatusSource,
+            networkPathChangeDebounceNanoseconds: 0
         )
         await store.refreshAll(autoAttach: false)
         store.takeOverSession(original)
@@ -370,9 +489,11 @@ final class QueuedSessionBackgroundDispatchTests: XCTestCase {
         await store.selectSession(original)
         try XCTUnwrap(log.latest(connectedTo: original.id)).emitStatus(.connected)
         try await waitForWebSocketStatus(.connected, store: store)
-        let didQueue = await store.sendTurn(CodexAppServerTurnPayload(prompt: "后台排队"))
-        XCTAssertTrue(didQueue)
-        XCTAssertEqual(store.queuedTurns(sessionID: original.id).map(\.previewText), ["后台排队"])
+        if enqueue {
+            let didQueue = await store.sendTurn(CodexAppServerTurnPayload(prompt: "后台排队"))
+            XCTAssertTrue(didQueue)
+            XCTAssertEqual(store.queuedTurns(sessionID: original.id).map(\.previewText), ["后台排队"])
+        }
 
         switch destination {
         case .sessionList:

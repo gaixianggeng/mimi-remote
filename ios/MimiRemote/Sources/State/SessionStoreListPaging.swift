@@ -30,7 +30,9 @@ extension SessionStore {
         isBackgroundPoll: Bool = false
     ) async {
         let canReportForeground: () -> Bool = {
-            foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
+            // 自动补刷可以更新列表，不能抹掉会话拒绝。凭据终止仍由失败处理优先判断。
+            if !showLoading, self.isShowingSessionConnectionRejection { return false }
+            return foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
         }
         var projectID = projectID
         guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {

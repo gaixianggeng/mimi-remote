@@ -1161,6 +1161,9 @@ final class AppStore: ObservableObject {
         let version: VersionResponse
         do {
             version = try await client.version()
+            if affectsConnectionStatus {
+                try verifyRejectedConnectionTarget(version: version, endpoint: normalized, token: token)
+            }
             appendStage(.version, since: versionStartedAt, status: .succeeded)
         } catch {
             try recordFailure(.version, since: versionStartedAt, error: error)
@@ -1207,6 +1210,7 @@ final class AppStore: ObservableObject {
         try Task.checkCancellation()
         try publishReport()
         if affectsConnectionStatus {
+            nonCalibratablePreflightFailureScope = nil
             connectionStatus = .connected(version.version)
         }
         return normalized

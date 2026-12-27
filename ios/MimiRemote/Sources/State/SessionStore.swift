@@ -435,6 +435,8 @@ final class SessionStore: ObservableObject {
     var connectedHostScope: HostScope?
     // Socket 退役后仍保留故障所属会话，防止把另一会话的连接结果用于当前页面。
     var webSocketStatusLease: HostSessionLease?
+    /// 硬性拒绝只暂停对应电脑与会话的自动连接，用户重试仍可重新验证。
+    var rejectedSessionConnectionLeases: Set<HostSessionLease> = []
     var connectedCredentialFingerprint: String?
     // iPad 同时保留父会话与一个子会话阅读区；子会话使用独立只读订阅，
     // 不复用 selectedSession 的前台 socket，避免切换右栏时断开父会话。
@@ -1421,6 +1423,9 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID[location.sessionID] = queue
         }
         if didPersist {
+            if location.index == 0 {
+                resumeRejectedSessionConnection(sessionID: location.sessionID)
+            }
             ensureQueuedSessionMonitoring(sessionID: location.sessionID)
             dispatchNextQueuedRunningTurnIfIdle(sessionID: location.sessionID)
         }

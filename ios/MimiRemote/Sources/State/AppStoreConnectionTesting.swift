@@ -52,7 +52,9 @@ extension AppStore {
         timeout: TimeInterval
     ) async -> Bool {
         let normalized = AgentAPIClient.normalizedEndpoint(endpoint)
-        guard activeRuntimeIdentity == runtimeIdentity(endpoint: normalized, token: token),
+        // 老连接上的活动只能证明原来的握手有效；明确拒绝后需要重新验证网关。
+        guard !hasUnresolvedProbeRejection,
+              activeRuntimeIdentity == runtimeIdentity(endpoint: normalized, token: token),
               let bundle = activeRuntimeBundle else {
             return false
         }
@@ -150,7 +152,10 @@ extension AppStore {
 
     /// 放弃失去归属的探测。新线路不能继承旧连接的成功或错误，新的状态写入同样不能被清空。
     func acceptsPreflightResult(_ scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot) -> Bool {
-        if scope.canVerify(self) { return true }
+        if scope.canVerify(self) {
+            // 等待 Ping 或身份查询期间，另一条测速可能已取得更新的明确拒绝。
+            return !hasUnresolvedProbeRejection || connectionStatusRevision == snapshot.revision &+ 1
+        }
         if case .testing = connectionStatus, connectionStatusRevision == snapshot.revision &+ 1,
            connectionTermination == nil {
             connectionStatus = .idle
@@ -200,6 +205,24 @@ extension AppStore {
     private func preserveDefinitiveProbeFailure(_ error: Error) {
         if acceptsCredentialInvalidation(error) || Self.blocksBusinessSuccessConnectionCalibration(error) {
             nonCalibratablePreflightFailureScope = ConnectionProbeScope(self)
+        }
+    }
+
+    private var hasUnresolvedProbeRejection: Bool {
+        nonCalibratablePreflightFailureScope == ConnectionProbeScope(self)
+    }
+
+    /// 设置页只有核对当前目标并完成新握手后才能解除拒绝。临时本地代理仍需核对远端安装身份。
+    func verifyRejectedConnectionTarget(version: VersionResponse, endpoint: String, token: String) throws {
+        guard hasUnresolvedProbeRejection else { return }
+        let matchesEndpoint = AgentAPIClient.normalizedEndpoint(connectionEndpoint) == endpoint
+            || (!isTailcatExperimentModeEnabled && AgentAPIClient.normalizedEndpoint(self.endpoint) == endpoint)
+        guard matchesEndpoint, self.token == token else { throw CancellationError() }
+        if let profile = activeConnectionProfile,
+           isTailcatExperimentModeEnabled || !HostConnectionEndpointPolicy.isLoopbackEndpoint(endpoint) {
+            try Self.validateInstallationIdentity(
+                actual: version.installationID, expected: profile.installationID, profileName: profile.displayName
+            )
         }
     }
 
@@ -323,7 +346,7 @@ extension AppStore {
     /// 会话 WebSocket 真正连上时调用。这是比探测更强的「已连接」证据，用来覆盖冷启动首个
     /// preflight 在隧道建好前留下的失败值。凭据失效等终态不能被一条迟到的连接改写。
     func markLiveConnectionEstablished() {
-        guard connectionTermination == nil else { return }
+        guard connectionTermination == nil, !hasUnresolvedProbeRejection else { return }
         if case .connected = connectionStatus { return }
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
@@ -337,8 +360,7 @@ extension AppStore {
               connectionTermination == nil,
               !requiresRePairing,
               !isCredentialMemorySuspended,
-              authenticatedCredentialFingerprint != nil,
-              nonCalibratablePreflightFailureScope != ConnectionProbeScope(self) else {
+              authenticatedCredentialFingerprint != nil else {
             return
         }
         if isTailcatExperimentModeEnabled, tailcatExperimentEndpoint == nil {

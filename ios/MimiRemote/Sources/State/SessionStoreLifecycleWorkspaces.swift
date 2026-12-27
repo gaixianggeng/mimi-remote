@@ -928,7 +928,7 @@ extension SessionStore {
             await reconcilePersistedQueuedTurns()
             guard isCurrent() else { return .cancelled }
             ensureAllQueuedSessionMonitoring()
-            if isSelectionLeaseCurrent(foregroundLease) {
+            if isSelectionLeaseCurrent(foregroundLease), !isShowingSessionConnectionRejection {
                 setStatusMessage(L10n.format(
                     "ui.counts_joined",
                     L10n.plural("ui.recent_workspaces_loaded_count", count: sidebarProjects.count),
@@ -974,7 +974,9 @@ extension SessionStore {
     }
 
     private var settledConnectionFirstLoadOutcome: ConnectionFirstLoadOutcome {
-        connectionTermination == nil && !appStore.requiresRePairing && errorMessage == nil ? .loaded : .failed
+        // 列表成功不会改变已拒绝的会话订阅，也不能因保留它的提示而循环重拉列表。
+        guard connectionTermination == nil, !appStore.requiresRePairing else { return .failed }
+        return errorMessage == nil || isShowingSessionConnectionRejection ? .loaded : .failed
     }
 
     func selectProject(_ project: AgentProject) async {

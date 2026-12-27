@@ -700,8 +700,6 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
 
-        let endpoint = "http://100.64.0.42:8787"
-        let token = "reuse-token"
         let installationID = "install-reuse"
         let project = makeProject(id: "proj_reuse")
         let config = makeDirectAppServerConfig(project: project)
@@ -726,35 +724,9 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             }
         )
 
-        // 通过真实 PreparedHostContext 安装已连上且就绪的 activeRuntimeBundle。
-        let liveTransport = AutoInitProbeTransport()
-        let liveBundle = AppServerRuntimeBundle(
-            endpoint: endpoint,
-            token: token,
-            preparedConfig: config,
-            transportFactory: { liveTransport }
+        let liveBundle = try await installReadyRuntime(
+            in: store, config: config, installationID: installationID, endpoint: "http://100.64.0.42:8787"
         )
-        try await liveBundle.prepareForHostActivation(handshakeTimeout: 2)
-        let prepared = PreparedConnectionSettings(
-            endpoint: endpoint,
-            activeEndpoint: endpoint,
-            token: token,
-            profileTarget: .newProfile(id: "host-reuse", displayName: "Reuse Mac"),
-            installationID: installationID,
-            hostContext: PreparedHostContext(
-                lease: PreparedHostLease(
-                    endpoint: endpoint,
-                    installationID: installationID,
-                    profileTarget: .newProfile(id: "host-reuse", displayName: "Reuse Mac"),
-                    profileRevision: nil,
-                    tokenFingerprint: connectionCredentialFingerprint(token)
-                ),
-                runtimeBundle: liveBundle,
-                expiresAt: Date().addingTimeInterval(60)
-            )
-        )
-        _ = try await store.commitConnectionSettings(prepared)
-        XCTAssertTrue(store.activeRuntimeBundle === liveBundle)
 
         // 模拟旧状态滞留在 .failed；非强制 preflight 应复用现有健康长连接，不新建一次性 WS，同时仍做身份校验。
         store.connectionStatus = .failed("stale failure")
@@ -790,6 +762,81 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             await probeTransportCounter.value() == 1
         }
         await liveBundle.shutdownForHostSwitch()
+    }
+
+    func testAutomaticPreflightCannotClearUpgradeRejectionUsingOldRuntime() async throws {
+        let (app, live, gateway) = try await makeGatewayRetestFixture()
+        let scope = ConnectionProbeScope(app)
+        let wasAlive = await live.hasVerifiedLiveConnection(freshWindow: 0, pingTimeout: 0.2)
+        XCTAssertTrue(wasAlive)
+        await app.testConnection(endpoint: app.connectionEndpoint, token: app.token)
+        let rejection = app.connectionStatus
+        guard case .failed(let reason) = rejection else { return XCTFail("设置页应收到握手拒绝") }
+        XCTAssertEqual(app.lastConnectionTestReport?.stages.last?.kind, .appServerGateway)
+        let rejectedAttempts = await gateway.attempts
+        XCTAssertEqual(rejectedAttempts, 1)
+
+        // 旧连接仍能响应 Ping，版本和安装身份正常，但任何新握手都仍然返回 426。
+        let automatic = await app.preflightConnection()
+        XCTAssertFalse(automatic)
+        XCTAssertEqual(ConnectionProbeScope(app), scope)
+        XCTAssertEqual(app.connectionStatus, rejection)
+        XCTAssertEqual(app.lastError, reason)
+
+        let attemptsBeforeRetry = await gateway.attempts
+        await gateway.respondWithStatus(nil)
+        let verified = await app.preflightConnection(force: true)
+        let finalAttempts = await gateway.attempts
+        XCTAssertEqual(finalAttempts, attemptsBeforeRetry + 1)
+        XCTAssertTrue(verified)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.lastError)
+        await live.shutdownForHostSwitch()
+    }
+
+    func testDelayedSessionConnectionCannotClearUpgradeRejectionBeforeSettingsRetest() async throws {
+        let (app, live, gateway) = try await makeGatewayRetestFixture()
+        let scope = ConnectionProbeScope(app)
+        let project = makeProject(id: "retest")
+        let running = makeSession(
+            id: "running", projectID: project.id, title: "等待订阅", status: "running", source: "codex"
+        )
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [project], sessions: [running]) },
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.connectWebSocket(running)
+        XCTAssertEqual(store.webSocketStatus, .connecting)
+        await app.testConnection(endpoint: app.connectionEndpoint, token: app.token)
+        let rejection = app.connectionStatus
+        guard case .failed(let reason) = rejection else { return XCTFail("设置页应收到握手拒绝") }
+        XCTAssertEqual(app.lastConnectionTestReport?.stages.last?.kind, .appServerGateway)
+
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertEqual(app.connectionStatus, rejection, "旧订阅的连接回调不能代替新握手")
+        XCTAssertEqual(app.lastError, reason)
+
+        await gateway.respondWithStatus(nil)
+        await app.testConnection(endpoint: app.connectionEndpoint, token: app.token)
+        let attempts = await gateway.attempts
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.lastError)
+
+        // 同一作用域重新握手成功后，暂时故障可再次由真实业务成功校正。
+        await gateway.respondWithStatus(503)
+        await app.testConnection(endpoint: app.connectionEndpoint, token: app.token)
+        guard case .failed = app.connectionStatus else { return XCTFail("临时故障应显示失败") }
+        XCTAssertEqual(ConnectionProbeScope(app), scope)
+        let workspace = store.ensureWorkspace(for: project)
+        let result = await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative)
+        XCTAssertNotNil(result.page)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.lastError)
+        await live.shutdownForHostSwitch()
     }
 
     func testAuthenticatedBusinessResponseCalibratesStaleFailedStatusAndRespectsGuardRails() async throws {
@@ -1049,9 +1096,9 @@ final class TransportStabilityRecoveryTests: XCTestCase {
                 prefersLocalConnection: false,
                 agentAPISession: session,
                 gatewayProbeTransportFactory: {
-                    AutoInitProbeTransport { transport in
+                    AutoInitProbeTransport(rejectInitialize: { transport in
                         if onReceive { transport.failReceive(upgradeError) } else { throw upgradeError }
-                    }
+                    })
                 }
             )
             app.endpoint = "https://gateway.test"
@@ -1170,6 +1217,64 @@ final class TransportStabilityRecoveryTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private func makeGatewayRetestFixture() async throws -> (AppStore, AppServerRuntimeBundle, GatewayRetestScript) {
+        let suite = "TransportStability.GatewayRetest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let config = makeDirectAppServerConfig(project: makeProject(id: "retest"))
+        let session = Self.makeStubAppServerConfigSession(config: config)
+        addTeardownBlock { session.invalidateAndCancel() }
+        let gateway = GatewayRetestScript()
+        let app = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            routeProbeTimeout: 2,
+            prefersLocalConnection: false,
+            agentAPISession: session,
+            gatewayProbeTransportFactory: {
+                AutoInitProbeTransport(beforeInitialize: { try await gateway.initialize() })
+            }
+        )
+        let live = try await installReadyRuntime(
+            in: app, config: config, installationID: "install-retest", endpoint: "https://gateway.example.invalid"
+        )
+        return (app, live, gateway)
+    }
+
+    private func installReadyRuntime(
+        in store: AppStore, config: CodexAppServerConfigResponse, installationID: String, endpoint: String
+    ) async throws -> AppServerRuntimeBundle {
+        let token = UUID().uuidString
+        let target = PreparedConnectionProfileTarget.newProfile(id: "host-reuse", displayName: "Reuse Mac")
+        let liveBundle = AppServerRuntimeBundle(
+            endpoint: endpoint,
+            token: token,
+            preparedConfig: config,
+            transportFactory: { AutoInitProbeTransport() }
+        )
+        try await liveBundle.prepareForHostActivation(handshakeTimeout: 2)
+        let prepared = PreparedConnectionSettings(
+            endpoint: endpoint,
+            token: token,
+            profileTarget: target,
+            installationID: installationID,
+            hostContext: PreparedHostContext(
+                lease: PreparedHostLease(
+                    endpoint: endpoint,
+                    installationID: installationID,
+                    profileTarget: target,
+                    profileRevision: nil,
+                    tokenFingerprint: connectionCredentialFingerprint(token)
+                ),
+                runtimeBundle: liveBundle,
+                expiresAt: Date().addingTimeInterval(60)
+            )
+        )
+        _ = try await store.commitConnectionSettings(prepared)
+        XCTAssertTrue(store.activeRuntimeBundle === liveBundle)
+        return liveBundle
+    }
+
     private func makeIsolatedPreflightStore(
         routeProbeTimeout: TimeInterval,
         installationID: String,
@@ -1261,7 +1366,19 @@ private final class StubAppServerConfigURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        let data = Self.lock.withLock { Self.payloadStorage } ?? Data("{}".utf8)
+        let data: Data
+        switch request.url?.path {
+        case "/healthz":
+            data = Data(#"{"ok":true,"version":"test"}"#.utf8)
+        case "/api/version":
+            let version = VersionResponse(name: "agentd", version: "test", installationID: "install-retest")
+            data = (try? JSONEncoder().encode(version)) ?? Data()
+        case "/api/app-server/config":
+            data = Self.lock.withLock { Self.payloadStorage } ?? Data("{}".utf8)
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
         let response = HTTPURLResponse(
             url: request.url ?? URL(string: "http://127.0.0.1:8787")!,
             statusCode: 200,
@@ -1329,12 +1446,33 @@ private final class PingSpyCodexAppServerTransport: CodexAppServerTransport {
     }
 }
 
+private actor GatewayRetestScript {
+    private(set) var attempts = 0
+    private var status: Int? = 426
+
+    func respondWithStatus(_ status: Int?) {
+        self.status = status
+    }
+
+    func initialize() throws {
+        attempts += 1
+        if let status {
+            throw AgentAPIError.server(status: status, message: "gateway upgrade rejected")
+        }
+    }
+}
+
 private final class AutoInitProbeTransport: CodexAppServerTransport {
     private let inner = FakeCodexAppServerTransport()
     private let rejectInitialize: ((FakeCodexAppServerTransport) throws -> Void)?
+    private let beforeInitialize: (@Sendable () async throws -> Void)?
 
-    init(rejectInitialize: ((FakeCodexAppServerTransport) throws -> Void)? = nil) {
+    init(
+        rejectInitialize: ((FakeCodexAppServerTransport) throws -> Void)? = nil,
+        beforeInitialize: (@Sendable () async throws -> Void)? = nil
+    ) {
         self.rejectInitialize = rejectInitialize
+        self.beforeInitialize = beforeInitialize
     }
 
     func connect(url: URL, token: String) async throws {
@@ -1344,6 +1482,7 @@ private final class AutoInitProbeTransport: CodexAppServerTransport {
     func send(_ text: String) async throws {
         try await inner.send(text)
         if let request = try? decodeAppServerRequest(text), request.method == "initialize" {
+            try await beforeInitialize?()
             if let rejectInitialize {
                 try rejectInitialize(inner)
                 return

@@ -9,7 +9,8 @@ extension SessionStore {
         allowNonRunning: Bool = false
     ) {
         // 自动重连不得绕开用户对中断会话的选择。历史仍可通过只读接口查看。
-        guard !awaitingDesktopRecovery(session.id) else { return }
+        guard !awaitingDesktopRecovery(session.id),
+              !isReconnectAttempt || !hasRejectedSessionConnection(sessionID: session.id) else { return }
         // 本地草稿尚无远端 thread id，任何 history/resume/WebSocket 请求都会把 local: id
         // 误送给 app-server。首条消息创建真实 thread 后再按正常路径连接。
         guard !session.isLocalDraft else {
@@ -61,6 +62,7 @@ extension SessionStore {
 
         let hostScope = appStore.activeHostScope
         let eventLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
+        rejectedSessionConnectionLeases.remove(eventLease)
         webSocketConnectionGeneration += 1
         let connectionGeneration = webSocketConnectionGeneration
         let socket: any SessionWebSocketClient = prepared ?? sessionWebSocketFactory?(session) ?? webSocketFactory()
@@ -497,10 +499,14 @@ extension SessionStore {
             } else {
                 setWebSocketStatus(.failed(message))
                 if activeWriterConflict {
+                    if queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false {
+                        stopAutomaticSessionConnection(sessionID: sessionID, message: L10n.text("ui.codex_active_writer_conflict"))
+                    }
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
                     reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
+                    stopAutomaticSessionConnection(sessionID: sessionID, message: L10n.text("ui.error_connection_policy_rejected"))
                     setErrorMessage(
                         L10n.format("ui.the_connection_was_rejected_by_server_policy_and", message),
                         presentation: UserFacingError(
@@ -2875,6 +2881,7 @@ extension SessionStore {
         composerDeliverySelectionCache.clear()
         stopAllQueuedSessionMonitoring()
         cancelAllTurnCompletionReconciliations()
+        rejectedSessionConnectionLeases.removeAll()
         cancelAllMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
         queuedRunningTurnsBySessionID.removeAll()

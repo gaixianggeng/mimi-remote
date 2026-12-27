@@ -1644,6 +1644,7 @@ extension SessionStore {
                !session.isLocalDraft,
                canControlSession(session),
                session.isRunning,
+               !hasRejectedSessionConnection(sessionID: session.id),
                webSocketStatus != .connected || webSocketReconnectTask != nil {
                 cancelWebSocketReconnect(resetAttempts: false)
                 connectWebSocket(
@@ -1663,7 +1664,8 @@ extension SessionStore {
                     forProjectID: selectedProjectID,
                     showLoading: false,
                     reuseRecent: false,
-                    consistency: .fastIndexed
+                    consistency: .fastIndexed,
+                    foregroundLease: currentSelectionLease()
                 )
             } else {
                 await refreshSessionLibraryIndex()
