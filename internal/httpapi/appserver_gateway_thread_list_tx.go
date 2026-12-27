@@ -55,7 +55,8 @@ type upstreamResponseClaim struct {
 // 2) 清理已回包的过期原条目；
 // 3) 对在途 thread/list 原子构造不可变 threadListBinding；
 // 4) 解锁后释放已摘除的 pendingHistory inflight 与 managed lease（严禁持 p.mu 调 cleanupMu/monitor.mu）。
-func (p *appServerGatewayPolicy) claimUpstreamResponse(payload []byte, frame *appServerGatewayFrame) upstreamResponseClaim {
+func (p *appServerGatewayPolicy) claimUpstreamResponse(inbound decodedGatewayFrame) upstreamResponseClaim {
+	frame := inbound.rpc
 	key := gatewayRequestIDKey(frame.ID)
 	if key == "" {
 		return upstreamResponseClaim{}
@@ -64,10 +65,12 @@ func (p *appServerGatewayPolicy) claimUpstreamResponse(payload []byte, frame *ap
 	// 精确检测顶层 result / error 键是否存在（区分 null 与缺键）。
 	hasResultKey := len(bytes.TrimSpace(frame.Result)) > 0
 	hasErrorKey := len(bytes.TrimSpace(frame.Error)) > 0
-	var topLevel map[string]json.RawMessage
-	if json.Unmarshal(payload, &topLevel) == nil {
-		_, hasResultKey = topLevel["result"]
-		_, hasErrorKey = topLevel["error"]
+	if !inbound.exactResponseKeys {
+		var topLevel map[string]json.RawMessage
+		if json.Unmarshal(inbound.payload, &topLevel) == nil {
+			_, hasResultKey = topLevel["result"]
+			_, hasErrorKey = topLevel["error"]
+		}
 	}
 
 	var historyToRelease *appServerGatewayPendingHistoryRequest

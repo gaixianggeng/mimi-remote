@@ -32,8 +32,8 @@ struct ConversationMessageContent: View {
         Group {
             if isQuestionReply {
                 questionReplySurface
-            } else if shouldRenderUserImages {
-                userImageBubbleSurface
+            } else if let images = userImages {
+                userImageBubbleSurface(images)
             } else if isAssistantDocument {
                 assistantDocumentSurface
             } else if message.role == .user {
@@ -49,7 +49,7 @@ struct ConversationMessageContent: View {
             }
     }
 
-    private var userImageBubbleSurface: some View {
+    private func userImageBubbleSurface(_ images: UserImages) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let style = MarkdownStyle.make(
             role: message.role,
@@ -57,12 +57,12 @@ struct ConversationMessageContent: View {
             fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
-        return userImageContent(style: style)
+        return userImageContent(images, style: style)
             .contentShape(.interaction, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .messageContextMenu(
                 for: message,
-                hasSelectableBody: !userImageText.isEmpty,
+                hasSelectableBody: !images.text.isEmpty,
                 retry: {
                     retry(message)
                 },
@@ -202,9 +202,7 @@ struct ConversationMessageContent: View {
             : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(
                 from: message.content, preservingVisualizations: codexItem != nil
             ) : message.content)
-        if shouldRenderUserImages {
-            userImageContent(style: style)
-        } else if shouldRenderStructuredUserPayload {
+        if shouldRenderStructuredUserPayload {
             structuredUserContent(style: style)
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
@@ -282,11 +280,11 @@ struct ConversationMessageContent: View {
         }
     }
 
-    private func userImageContent(style: MarkdownStyle) -> some View {
+    private func userImageContent(_ images: UserImages, style: MarkdownStyle) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let text = userImageText
+        let text = images.text
         let plan = userMarkdownPlan(for: text)
-        let sources = userImageSources
+        let sources = images.sources
         let context = ConversationImageGalleryCollector.context(from: plan?.blocks ?? [], userImages: sources)
         return VStack(alignment: .trailing, spacing: 8) {
             if !text.isEmpty {
@@ -506,12 +504,6 @@ struct ConversationMessageContent: View {
         ConversationUserMessagePresentation.displayContent(from: message.content)
     }
 
-    private var shouldRenderUserImages: Bool {
-        message.role == .user
-            && message.kind == .message
-            && (!payloadImageItems.isEmpty || !contentImageReferences.isEmpty)
-    }
-
     private var shouldRenderStructuredUserPayload: Bool {
         message.role == .user
             && message.kind == .message
@@ -610,35 +602,28 @@ struct ConversationMessageContent: View {
         }
     }
 
-    private var payloadImageItems: [CodexAppServerUserInput] {
-        guard let payload = message.turnPayload else {
-            return []
-        }
-        return payload.input.filter { ConversationImageSource.input($0) != nil }
+    struct UserImages {
+        let sources: [ConversationImageSource]
+        let text: String
     }
 
-    private var contentImageReferences: [ConversationFileReference] {
-        guard message.turnPayload == nil || payloadImageItems.isEmpty else {
-            return []
+    /// 同一次渲染共用图片源与正文，避免为分支、菜单和画廊分别扫描整份 Base64。
+    var userImages: UserImages? {
+        guard message.role == .user, message.kind == .message else { return nil }
+        if let payload = message.turnPayload {
+            let sources = payload.input.compactMap(ConversationImageSource.input)
+            if !sources.isEmpty {
+                return UserImages(sources: sources, text: payloadText)
+            }
         }
-        return ConversationFileReferenceDetector.imageReferences(
+        let references = ConversationFileReferenceDetector.imageReferences(
             in: ConversationUserMessagePresentation.imageReferenceContent(from: message.content)
         )
-    }
-
-    private var userImageSources: [ConversationImageSource] {
-        let payloadSources = payloadImageItems.compactMap(ConversationImageSource.input)
-        if !payloadSources.isEmpty {
-            return payloadSources
-        }
-        return contentImageReferences.map { .localPath($0.path) }
-    }
-
-    private var userImageText: String {
-        if !payloadImageItems.isEmpty {
-            return payloadText
-        }
-        return contentTextWithoutImagePaths
+        guard !references.isEmpty else { return nil }
+        return UserImages(
+            sources: references.map { .localPath($0.path) },
+            text: contentTextWithoutImagePaths(references)
+        )
     }
 
     private var payloadText: String {
@@ -656,9 +641,9 @@ struct ConversationMessageContent: View {
         return ConversationUserMessagePresentation.displayContent(from: text)
     }
 
-    private var contentTextWithoutImagePaths: String {
+    private func contentTextWithoutImagePaths(_ references: [ConversationFileReference]) -> String {
         var text = userDisplayContent
-        for reference in contentImageReferences {
+        for reference in references {
             let fileURL = URL(fileURLWithPath: reference.path).absoluteString
             let variants = [
                 reference.path,

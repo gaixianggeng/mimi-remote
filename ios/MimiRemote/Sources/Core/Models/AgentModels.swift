@@ -1760,6 +1760,8 @@ struct ConversationMessage: Identifiable, Hashable {
     var kind: MessageKind
     var content: String {
         didSet {
+            // 快照副本仍可能展示旧正文。替换缓存，不能清空副本共享的那一份。
+            timelineTextCache = TimelineTextCache()
             if let appendedContentForFingerprint {
                 updateRenderFingerprint(appending: appendedContentForFingerprint)
             } else {
@@ -1783,6 +1785,38 @@ struct ConversationMessage: Identifiable, Hashable {
     private(set) var contentDigest: UInt64
     private(set) var contentByteCount: Int
     private var appendedContentForFingerprint: String?
+
+    // 只在时间线首次估高时扫描正文。流式片段可能与前文合成一个字符或跨段组成图片标记。
+    @MainActor
+    private final class TimelineTextCache {
+        nonisolated init() {}
+        var metrics: (approxLines: Int, hasImageMarker: Bool)?
+    }
+
+    private var timelineTextCache = TimelineTextCache()
+
+#if DEBUG
+    @MainActor var hasCachedTimelineTextMetricsForTesting: Bool { timelineTextCache.metrics != nil }
+#endif
+
+    @MainActor
+    var timelineTextMetrics: (approxLines: Int, hasImageMarker: Bool) {
+        if let metrics = timelineTextCache.metrics { return metrics }
+        // 估高在第 36 行封顶。按 Character 判断换行，图片标记仍需检查全文。
+        let columns = 24
+        let maxLines = 36
+        let lastLineStart = (maxLines - 1) * columns + 1
+        let lines: Int
+        if contentByteCount >= lastLineStart,
+           content.index(content.startIndex, offsetBy: lastLineStart, limitedBy: content.endIndex) != nil {
+            lines = maxLines
+        } else {
+            lines = max(1, (content.count + columns - 1) / columns)
+        }
+        let metrics = (lines, content.contains("![") || content.contains("agentd-history-media://"))
+        timelineTextCache.metrics = metrics
+        return metrics
+    }
 
     var renderFingerprint: ConversationMessageRenderFingerprint {
         ConversationMessageRenderFingerprint(

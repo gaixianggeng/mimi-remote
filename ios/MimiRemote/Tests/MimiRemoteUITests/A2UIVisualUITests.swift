@@ -17,6 +17,63 @@ final class A2UIVisualUITests: XCTestCase {
         return app
     }
 
+    func testLinkedAccentsStayLocalWhenSelectionAndTintChange() {
+        for mode in ["light", "dark"] {
+            let app = XCUIApplication()
+            app.launchArguments = [
+                "--debug-a2ui-p0-gallery", "--debug-a2ui-accents",
+                "-app.language", "en", "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                "-appearance.theme.mode", mode, "-appearance.theme.preset", "codex",
+            ]
+            app.launch()
+            defer { app.terminate() }
+            let first = app.descendants(matching: .any)["a2ui.card.1"].firstMatch
+            let second = app.descendants(matching: .any)["a2ui.card.2"].firstMatch
+            // 官方组件容器会覆盖选项标识，按卡片范围和用户能读到的标签查找。
+            let choice = first.buttons["75%"].firstMatch
+            let task = first.buttons["Design"].firstMatch
+            let ring = first.otherElements["conversation.visual.ring.dial"].firstMatch
+            let checklist = first.otherElements["conversation.visual.ring.items"].firstMatch
+            XCTAssertTrue(choice.waitForExistence(timeout: 12))
+            XCTAssertGreaterThanOrEqual(choice.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(task.frame.height, 44)
+            XCTAssertEqual(ring.label, "progress")
+            XCTAssertEqual(checklist.label, "tasks")
+            choice.tap()
+            choice.tap()
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertTrue((ring.value as? String)?.contains("75") == true)
+            XCTAssertTrue(second.buttons["25%"].firstMatch.isSelected)
+            task.tap()
+            XCTAssertFalse(task.isSelected)
+            XCTAssertEqual(checklist.value as? String, "0%")
+            XCTAssertTrue(second.buttons["Design"].firstMatch.isSelected)
+            task.tap()
+            XCTAssertTrue(task.isSelected)
+            XCTAssertEqual(checklist.value as? String, "50%")
+            retainScreenshot(app, as: "a2ui-local-accents-\(mode)")
+
+            let restore = app.buttons["a2ui.debug.accent.theme"]
+            XCTAssertGreaterThanOrEqual(restore.frame.height, 44)
+            // 点文字上方的留白，验证整个标签区域都能触发恢复主题。
+            restore.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+            XCTAssertTrue(choice.waitForExistence(timeout: 5))
+            XCTAssertTrue(choice.isSelected)
+            XCTAssertTrue((ring.value as? String)?.contains("75") == true)
+            XCTAssertTrue(second.buttons["25%"].firstMatch.isSelected)
+            retainScreenshot(app, as: "a2ui-restored-theme-\(mode)")
+            first.buttons["a2ui.card.review.1"].firstMatch.tap()
+            let summary = app.staticTexts["a2ui.review.summary"]
+            XCTAssertTrue(summary.waitForExistence(timeout: 5))
+            XCTAssertTrue(summary.label.contains("75%"))
+            XCTAssertFalse(summary.label.contains("#B3583B"))
+            retainScreenshot(app, as: "a2ui-review-\(mode)")
+            app.buttons["a2ui.review.cancel"].tap()
+            XCTAssertTrue(summary.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(choice.isSelected)
+        }
+    }
+
     func testNativeMountainTimerPresetsStartPauseAndAppendDraft() {
         let app = launchGallery()
         XCTAssertTrue(app.otherElements["conversation.visual.canvas"].waitForExistence(timeout: 10))

@@ -818,7 +818,7 @@ extension UnifiedWorkbenchShell {
             sessionStore: sessionStore,
             now: now
         ) {
-            sidebarMonitorSections(now: now)
+            makeSidebarMonitorSections(now: now)
         }
         let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
         let canStop = sessionStore.selectedSession.map { session in

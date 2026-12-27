@@ -3,7 +3,8 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import { AgyHistoryStore, type AgyCatalog, type AgySessionBackend } from "../src/agy/catalog.ts";
 import { cursorOrigin, registerOrigins } from "../src/agy/cursorOrigins.ts";
-import type { TurnAttemptRecord } from "../src/agy/overlay.ts";
+import type { PersistedToolMapping, TurnAttemptRecord } from "../src/agy/overlay.ts";
+import { toolItemOutputFingerprint } from "../src/agy/tools.ts";
 
 const threadId = "history";
 const params = { threadId, itemsView: "full", limit: 2 };
@@ -16,6 +17,46 @@ function turn(ordinal: number, label: string): Turn {
     items: [{ type: "plan", id: `${id}:plan`, text: label }],
   };
 }
+
+function command(id: string, command: string, output: string): Turn["items"][number] {
+  return {
+    type: "commandExecution", id, command, aggregatedOutput: output,
+    pluginId: null, scriptPath: null, cwd: "/test", processId: null, source: "agent",
+    status: "completed", commandActions: [], exitCode: 0, durationMs: 10,
+  };
+}
+
+function projectedIDs(items: Turn["items"], mappings: PersistedToolMapping[]) {
+  const store = new AgyHistoryStore(
+    {} as AgyCatalog, {} as AgySessionBackend, undefined, undefined, undefined, undefined, () => mappings,
+  );
+  const native = { ...turn(1, "tools"), items };
+  return store.projectHistory(threadId, [native]).turns[0]!.items.map((item) => item.id);
+}
+
+test("exact IDs consume matching records in original order before grouping by command", () => {
+  const items = [
+    command("tmp-a", "a", ""), command("tmp-b", "b", ""), command("known", "a", ""),
+  ];
+  const mappings: PersistedToolMapping[] = ["a", "b"].map((key) => ({
+    rawToolCallId: key, itemId: "known", itemType: "commandExecution", fingerprint: "cmd:" + key,
+  }));
+  expect(projectedIDs(items, mappings)).toEqual(["tmp-a", "known", "known"]);
+  expect(projectedIDs([...items, items[2]!], mappings)).toEqual(["tmp-a", "tmp-b", "known", "known"]);
+});
+
+test("reverse completion restores unique outputs but never guesses between concurrent duplicates", () => {
+  const items = Array.from({ length: 128 }, (_, i) =>
+    command("tmp-" + i, "run", i < 2 ? "same" : "output-" + i),
+  );
+  const mappings: PersistedToolMapping[] = items.map((item, i) => ({
+    rawToolCallId: String(i), itemId: "stable-" + i, itemType: "commandExecution",
+    fingerprint: "cmd:run", outputFingerprint: toolItemOutputFingerprint(item), overlappedConcurrent: true,
+  }));
+  expect(projectedIDs(items, mappings.reverse())).toEqual(
+    items.map((item, i) => i < 2 ? item.id : "stable-" + i),
+  );
+});
 
 function fixture() {
   const native = [turn(1, "A"), turn(2, "B"), turn(3, "C")];
