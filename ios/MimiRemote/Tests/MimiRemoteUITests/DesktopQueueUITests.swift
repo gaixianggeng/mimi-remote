@@ -119,7 +119,7 @@ final class DesktopQueueUITests: XCTestCase {
         app.launch()
         let fork = app.buttons["desktopQueue.fork"]
         XCTAssertTrue(fork.waitForExistence(timeout: 15))
-        XCTAssertTrue(fork.isHittable)
+        waitUntilHittable(fork)
         fork.tap()
         XCTAssertTrue(app.buttons["desktopFork.confirm"].waitForExistence(timeout: 5))
         let title = app.textFields["desktopFork.title"]

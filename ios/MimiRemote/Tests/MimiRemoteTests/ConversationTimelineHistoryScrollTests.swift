@@ -1193,3 +1193,503 @@ private struct ScrollMediaTestView: View {
         .frame(width: 300)
     }
 }
+
+@MainActor
+extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
+    func testOnlyCurrentSelectionAndPreviouslyDeliveredSubmissionCanResume() throws {
+        let scope = ScopedSessionID(profileID: "profile", sessionID: "conversation")
+        let message = ConversationMessage(role: .assistant, content: "先前的回复")
+        let row = ConversationTimelineItem.message(message)
+        let snapshot = ConversationTimelineSnapshot(
+            scope: scope, rows: [row], rowIDs: [row.id], tail: nil, changes: [.localSubmission], revision: 10
+        )
+        let controller = ConversationTimelineScrollController()
+        let list = UIScrollView(frame: CGRect(x: 0, y: 0, width: 500, height: 600))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.addSubview(list)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        list.contentSize.height = 2_400
+        list.contentOffset.y = 1_800
+        controller.prepare(snapshot)
+        controller.bind(scrollView: list, epoch: controller.epoch)
+        controller.connect(epoch: controller.epoch) { _ in }
+        controller.geometryChanged(try XCTUnwrap(controller.viewport.metrics), epoch: controller.epoch)
+        controller.tailVisibilityChanged(true, epoch: controller.epoch)
+        controller.phaseChanged(.interacting)
+        list.contentOffset.y = 150
+        controller.phaseChanged(.idle)
+        controller.recordAnchorFrame([message.id], CGRect(x: 0, y: 100, width: 500, height: 200))
+        XCTAssertEqual(controller.mode, .readingHistory)
+
+        func lease(host: UInt64 = 1, selection: UInt64 = 1) -> SessionSelectionLease {
+            SessionSelectionLease(
+                hostScope: HostScope(profileID: scope.profileID, installationID: "desktop", generation: host),
+                generation: selection, projectID: nil, sessionID: scope.sessionID
+            )
+        }
+
+        let initial = lease()
+        let version = ConversationTimelineSourceVersions(lifetime: 1, revision: 10, localSubmission: 7)
+        let now = Date()
+        enum Transition { case normal, hiddenCopy, oldTree, temporaryFirst, reused, alreadyBound, returnToTail }
+
+        func canResume(
+            _ transition: Transition = .normal,
+            captured: SessionSelectionLease = initial, target: SessionSelectionLease = initial,
+            next: ConversationTimelineSourceVersions = version, delay: TimeInterval = 0
+        ) -> Bool {
+            let handoff = TimelineLayoutHandoff()
+            handoff.attach(controller, snapshot: snapshot, lease: initial, versions: version, compact: false)
+            let extra = ConversationTimelineScrollController()
+            extra.prepare(snapshot)
+            let otherList = UIScrollView(frame: list.frame)
+            defer { otherList.removeFromSuperview() }
+            func registerExtra() {
+                handoff.attach(
+                    extra, snapshot: snapshot, lease: initial, versions: version, compact: transition != .oldTree
+                )
+            }
+            if transition == .hiddenCopy || transition == .reused {
+                registerExtra()
+                if transition == .hiddenCopy {
+                    window.addSubview(otherList)
+                    otherList.isHidden = true
+                    extra.bind(scrollView: otherList, epoch: extra.epoch)
+                } else {
+                    extra.invalidate()
+                }
+            }
+            handoff.capture(lease: captured, now: now)
+            if transition == .temporaryFirst || transition == .alreadyBound || transition == .oldTree {
+                registerExtra()
+                if transition == .alreadyBound || transition == .oldTree {
+                    window.addSubview(otherList)
+                    extra.bind(scrollView: otherList, epoch: extra.epoch)
+                    extra.invalidate()
+                }
+            }
+            if transition == .returnToTail { controller.returnToTail() }
+            let replacement = transition == .reused ? extra : ConversationTimelineScrollController()
+            replacement.prepare(snapshot)
+            handoff.attach(
+                replacement, snapshot: snapshot, lease: target, versions: next, compact: true,
+                now: now.addingTimeInterval(delay)
+            )
+            return replacement.mode == .readingHistory
+        }
+
+        XCTAssertTrue(canResume())
+        XCTAssertTrue(canResume(.hiddenCopy))
+        XCTAssertTrue(canResume(.oldTree))
+        XCTAssertTrue(canResume(.temporaryFirst))
+        XCTAssertTrue(canResume(.reused))
+        XCTAssertFalse(canResume(.alreadyBound))
+        XCTAssertFalse(canResume(captured: lease(selection: 3), target: lease(selection: 3)))
+        XCTAssertFalse(canResume(target: lease(host: 2)))
+        XCTAssertFalse(canResume(target: lease(selection: 2)))
+        XCTAssertFalse(canResume(next: .init(lifetime: 2, revision: 11, localSubmission: 7)))
+        XCTAssertFalse(canResume(next: .init(lifetime: 1, revision: 11, localSubmission: 11)))
+        XCTAssertFalse(canResume(delay: ComposerLayoutHandoff.restoreWindow + 1))
+        XCTAssertFalse(canResume(.returnToTail))
+    }
+
+    func testSingleReplyKeepsReadingAcrossCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: true)
+    }
+
+    func testReadingSurvivesResizingOldNavigationBeforeCompactPadCommit() async throws {
+        try await exercisePadRoundTrip(reading: true, wrapping: true, delayedNavigation: true)
+    }
+
+    func testReadingRunningReplyWithLongDraftThroughSecondCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: true, running: true, priorRotation: true)
+    }
+
+    func testRepeatedRotationThenReadingPriorReplyAcrossCompactNavigation() async throws {
+        try await exercisePadRoundTrip(reading: true, priorRotation: true)
+    }
+
+    func testRunningReplyReadingOnFirstCompactRotation() async throws {
+        try await exercisePadRoundTrip(reading: true, running: true)
+    }
+
+    func testSingleReplyFollowsTailAcrossCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: false)
+    }
+
+    func testReadingAfterPriorSubmissionSurvivesCompactPadNavigation() async throws {
+        try await exercisePadRoundTrip(reading: true, priorSubmission: true)
+    }
+
+    func testReflowKeepsReadingParagraphAcrossCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: true, wrapping: true)
+    }
+
+    func testReadingParagraphThatWrapsOnlyInPortraitAfterEarlierRotation() async throws {
+        try await exercisePadRoundTrip(
+            reading: true, running: true, delayedNavigation: true, priorRotation: true, mini: true
+        )
+    }
+
+    func testReadingSurvivesLiveReplyBetweenPadResizeAndNavigationCommit() async throws {
+        try await exercisePadRoundTrip(
+            reading: true, running: true, delayedNavigation: true, priorRotation: true, mini: true, liveDuringResize: true
+        )
+    }
+
+    func testOffscreenReplyKeepsReadingAcrossCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: true, separateRows: true)
+    }
+
+    func testLandscapeReadingReturnsWhenPortraitFitEntireConversation() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true)
+    }
+
+    func testLandscapeReadingInSeparateRowsSurvivesRepeatedPortraitFit() async throws {
+        try await exercisePadRoundTrip(reading: true, separateRows: true, fitsPortrait: true)
+    }
+
+    func testLateKeyboardInsetsRestoreReadingWithoutAnotherLayoutPass() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true, delayedKeyboard: true)
+    }
+
+    func testExplicitReturnToTailCancelsReadingAfterPortraitFit() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true, returnInPortrait: true)
+    }
+
+    private func exercisePadRoundTrip(
+        reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false,
+        fitsPortrait: Bool = false, returnInPortrait: Bool = false, delayedKeyboard: Bool = false,
+        running: Bool = false, delayedNavigation: Bool = false, priorRotation: Bool = false,
+        mini: Bool = false, liveDuringResize: Bool = false
+    ) async throws {
+        let suite = "WorkbenchReading.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, nativeHarnessFactory: { _, _ in nil }
+        )
+        if mini {
+            let scale = ThemeStore.defaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
+            defaults.set(scale, forKey: ThemeStore.fontScaleStorageKey)
+        }
+        let project = makeProject(id: "rotation")
+        let provider = running ? "claude" : "codex"
+        var session = makeSession(
+            id: "reading", projectID: project.id, title: "阅读位置", status: running ? "running" : "completed",
+            source: provider, runtimeProvider: provider, resumeID: "reading", activeTurnID: running ? "turn-0" : nil
+        )
+        if running {
+            session.rateLimit = RateLimitSummary(limitName: "Codex", primaryUsedPercent: 85, primaryResetsAt: 1_799_999_999)
+        }
+        let suffix = wrapping ? String(repeating: "隔着窗看街上的人行道，雨点敲着玻璃。", count: 4) : ""
+        let shortCount = delayedKeyboard ? 10 : (separateRows ? 12 : 16)
+        let paragraphCount = fitsPortrait ? shortCount : (wrapping ? 42 : 100)
+        let paragraphs = (1...(mini ? 90 : paragraphCount)).map { index in
+            if mini {
+                let number = String(format: "%02d", index)
+                return "第\(number)段　离线阅读样例。观察本段的位置，再留意下一段开头与输入框之间的距离。"
+            }
+            return "第 \(index) 段，在此阅读一条跨屏回复。" + suffix
+        }
+        let markerIndex = fitsPortrait ? shortCount / 2 + 1 : 23
+        let marker = String(paragraphs[markerIndex].prefix(14))
+        let start = Date()
+        let replies = separateRows ? paragraphs : [paragraphs.joined(separator: "\n\n")]
+        let history = replies.enumerated().map { index, content in
+            CodexHistoryMessage(
+                id: "reply-\(index)", role: "assistant", content: content,
+                createdAt: start.addingTimeInterval(Double(index)),
+                turnID: "turn-\(index)", itemID: "reply-\(index)", sendStatus: running ? .sending : .confirmed,
+                turnLifecycle: running ? .inProgress : .completed
+            )
+        }
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: history)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        store.conversationStore.setHistory(history, sessionID: session.id)
+        if running {
+            store.availableRuntimeProviders = ["codex", "claude"]
+            store.turnSteerRuntimeProviders = ["codex", "claude"]
+            store.webSocketStatus = .connected
+            var draft = ComposerState()
+            draft.draft = String(repeating: "olive river garden ", count: 38)
+            store.saveObservedComposerDraft(draft.draftSnapshot(), for: .session(session.id))
+        }
+        if priorSubmission {
+            store.conversationStore.appendLocalUser("继续", sessionID: session.id, clientMessageID: "earlier")
+            XCTAssertGreaterThan(store.conversationStore.timelineSource(for: session.id).versions.localSubmission, 0)
+        }
+
+        // 保持同一窗口和根视图，只由工作台根据宽度提交新的导航布局。
+        let root = makeWorkbenchShell(
+            appStore: app, sessionStore: store, defaults: defaults,
+            route: .constant(.session(id: session.id, source: .sessions)),
+            interfaceIdiom: UIDevice.current.userInterfaceIdiom == .pad ? nil : .pad, sizeClass: .regular
+        )
+        .environment(\.accessibilityEnabled, true)
+        .environment(\._accessibilityReduceMotion, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        // 长草稿加软键盘只给横向时间线留下小块可用高度。竖屏能一次展示整段时，
+        // 列表会被系统夹到顶部。两边仍为双栏，保留原生列表实例。
+        let smallPad = mini ? CGSize(width: 1_133, height: 744) : CGSize(width: 1_158, height: 756)
+        let wide = fitsPortrait ? CGSize(width: 1_376, height: delayedKeyboard ? 1_032 : 436) : smallPad
+        let narrow = fitsPortrait ? CGSize(width: 1_032, height: 1_376) : CGSize(width: wide.height, height: wide.width)
+        window.frame = CGRect(origin: .zero, size: wide)
+        let controllers = NSHashTable<ConversationTimelineScrollController>.weakObjects()
+        var observed: ConversationTimelineScrollController? {
+            controllers.allObjects.first { controller in
+                guard let list = controller.viewport.scrollView, list.window === window else { return false }
+                return isViewEffectivelyVisible(list, within: window)
+            }
+        }
+        let savedObserver = ConversationTimelineView.testingRowObserver
+        ConversationTimelineView.testingRowObserver = { _, controller in controllers.add(controller) }
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            ConversationTimelineView.testingRowObserver = savedObserver
+            store.disconnectWebSocket()
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func markerY(in list: UICollectionView) -> CGFloat? {
+            var stack: [UIView] = list.visibleCells
+            while let view = stack.popLast() {
+                guard !view.isHidden, view.alpha > 0.01 else { continue }
+                guard let text = view as? MessageTextView else {
+                    stack.append(contentsOf: view.subviews)
+                    continue
+                }
+                let range = (text.text as NSString).range(of: marker)
+                guard range.location != NSNotFound else { continue }
+                let glyphs = text.layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                let rect = text.layoutManager.boundingRect(forGlyphRange: glyphs, in: text.textContainer)
+                if !rect.isEmpty { return text.convert(rect, to: list).midY }
+            }
+            return nil
+        }
+
+        func button() -> NSObject? {
+            findAccessibilityElement(identifier: "conversation.returnToTail", in: window)
+        }
+
+        // 每次重新取当前控制器和真实列表，容器切换后旧列表的 offset 不再代表屏幕。
+        // 等待几何稳定时不要求某个滚动模式，保证回底故障时仍能同时检验竖屏和回横。
+        func settled(_ size: CGSize, _ stage: String, sidebar: Bool? = nil) async throws -> UICollectionView {
+            let deadline = ContinuousClock.now + .seconds(6)
+            var last: [CGFloat] = []
+            weak var lastList: UICollectionView?
+            var lastFrame: CGRect = .zero
+            var stable = 0
+            while ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+                window.frame = CGRect(origin: .zero, size: size)
+                host.view.frame = window.bounds
+                window.layoutIfNeeded()
+                guard let controller = observed, controller.isReadable, !controller.isInteracting,
+                      let list = controller.viewport.scrollView as? UICollectionView,
+                      list.window === window, isViewEffectivelyVisible(list, within: window),
+                      !conversationTimelineIsStabilizing(in: window),
+                      let layout = list.collectionViewLayout as? ConversationTimelineCollectionLayout else {
+                    stable = 0
+                    continue
+                }
+                let frame = list.convert(list.bounds, to: window)
+                lastFrame = frame
+                let viewport = list.bounds.inset(by: list.adjustedContentInset)
+                let height = layout.collectionViewContentSize.height
+                guard abs(window.bounds.width - size.width) < 1, abs(window.bounds.height - size.height) < 1,
+                      (frame.minX >= WorkbenchSidebarSurfaceMetrics.overlayWidth - 2) == (sidebar ?? (size == wide || fitsPortrait)),
+                      abs(frame.maxX - size.width) < 2, viewport.height > (fitsPortrait ? 100 : 200),
+                      height > 400, fitsPortrait || height - viewport.height > 600,
+                      abs(height - list.contentSize.height) < 1 else {
+                    stable = 0
+                    continue
+                }
+                let values = [viewport.width, viewport.height, viewport.minY, height].map { ($0 * 2).rounded() / 2 }
+                stable = lastList === list && last == values ? stable + 1 : 1
+                lastList = list
+                last = values
+                if stable >= 8 { return list }
+            }
+            let reason = "\(stage) 未获得稳定且可滚动的时间线，列表 \(lastFrame)，视口和内容 \(last)"
+            XCTFail(reason)
+            return try XCTUnwrap(observed?.viewport.scrollView as? UICollectionView, stage)
+        }
+
+        func checkTail(_ list: UICollectionView, _ stage: String) {
+            XCTAssertEqual(observed?.mode, .followingTail, stage)
+            XCTAssertLessThanOrEqual(distanceFromBottom(list), 4, stage)
+            XCTAssertEqual(observed?.isTailVisible, true, stage)
+            XCTAssertNil(button(), stage)
+        }
+
+        func checkReading(_ list: UICollectionView, _ stage: String) {
+            let viewport = list.bounds.inset(by: list.adjustedContentInset)
+            let delta = list.contentSize.height - viewport.maxY
+            let detail = "\(stage) 范围 \(list.contentSize.height - viewport.height)，离顶 \(viewport.minY)，离底 \(delta)"
+            XCTAssertEqual(observed?.mode, .readingHistory, detail)
+            XCTAssertGreaterThan(delta, 120, detail)
+            XCTAssertTrue(markerY(in: list).map { (viewport.minY...viewport.maxY).contains($0) } == true, detail)
+            XCTAssertNotNil(button(), detail)
+        }
+
+        var list = try await settled(wide, "初次横屏")
+        checkTail(list, "初次横屏")
+        if priorRotation {
+            checkTail(try await settled(narrow, "先转竖屏"), "先转竖屏")
+            list = try await settled(wide, "首次恢复横屏")
+            checkTail(list, "首次恢复横屏")
+        }
+        if delayedKeyboard {
+            // M5 全屏中，列表已经横置，底部的键盘与 858 字草稿才先后结算。
+            // 内容未变，不会再有一轮消息更新替本轮恢复位置。
+            let view = try XCTUnwrap(list.delegate as? ConversationTimelineCollectionViewController)
+            let controller = try XCTUnwrap(observed)
+            func coverBottom(_ points: CGFloat) {
+                var next = list.contentInset
+                next.bottom = points
+                view.applyContentInsetsIfNeeded(next, scrollController: controller)
+            }
+            coverBottom(814)
+            let readingOffset: CGFloat = 102
+            view.scrollViewWillBeginDragging(list)
+            list.setContentOffset(CGPoint(x: 0, y: readingOffset - list.adjustedContentInset.top), animated: false)
+            view.scrollViewDidScroll(list)
+            view.scrollViewDidEndDragging(list, willDecelerate: false)
+            XCTAssertEqual(controller.mode, .readingHistory)
+            for round in 1...2 {
+                let portrait = try await settled(narrow, "竖屏")
+                XCTAssertTrue(portrait === list)
+                XCTAssertLessThanOrEqual(list.contentSize.height, list.bounds.inset(by: list.adjustedContentInset).height)
+                let landscape = try await settled(wide, "转回横屏")
+                XCTAssertTrue(landscape === list)
+                coverBottom(427)
+                XCTAssertEqual(list.bounds.inset(by: list.adjustedContentInset).minY, 0, accuracy: 1)
+                coverBottom(814)
+                let viewport = list.bounds.inset(by: list.adjustedContentInset)
+                XCTAssertGreaterThan(list.contentSize.height - viewport.height, readingOffset)
+                XCTAssertEqual(viewport.minY, readingOffset, accuracy: 1, "第 \(round) 次转回后，不能等下次转屏才恢复读点")
+                XCTAssertEqual(controller.mode, .readingHistory)
+            }
+            return
+        }
+        var originalLineY: CGFloat?
+        if reading {
+            let viewport = list.bounds.inset(by: list.adjustedContentInset)
+            let delegate = try XCTUnwrap(list.delegate)
+            delegate.scrollViewWillBeginDragging?(list)
+            await Task.yield()
+            if separateRows {
+                if !fitsPortrait { XCTAssertNil(markerY(in: list)) }
+                let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
+                let message = try XCTUnwrap(store.conversationStore.messages(for: session.id).first {
+                    $0.content.contains(marker)
+                })
+                let id = ConversationTimelineItem.message(message).id
+                let row = try XCTUnwrap(layout.frame(forItemID: id))
+                list.setContentOffset(CGPoint(x: 0, y: row.minY - list.adjustedContentInset.top), animated: false)
+                list.layoutIfNeeded()
+                await Task.yield()
+            }
+            let y = try XCTUnwrap(markerY(in: list)) - viewport.height / 3
+            XCTAssertGreaterThan(y, 120, "避开顶部加载历史入口")
+            list.setContentOffset(CGPoint(x: list.contentOffset.x, y: y - list.adjustedContentInset.top), animated: false)
+            delegate.scrollViewDidScroll?(list)
+            delegate.scrollViewDidEndDragging?(list, willDecelerate: false)
+            let before = try await settled(wide, "上翻后")
+            checkReading(before, "上翻后")
+            guard observed?.mode == .readingHistory, distanceFromBottom(before) > 120 else { return }
+            if fitsPortrait || mini {
+                originalLineY = try XCTUnwrap(markerY(in: before)) - before.bounds.inset(by: before.adjustedContentInset).minY
+            }
+        }
+
+        let wideHeight = list.contentSize.height
+        var turns = [(narrow, "竖屏"), (wide, "恢复横屏")]
+        if fitsPortrait, !returnInPortrait {
+            turns.append(contentsOf: [(narrow, "再次竖屏"), (wide, "再次横屏")])
+        }
+        func transitionGate(in controller: UIViewController) -> WorkbenchLayoutModeCommitGate? {
+            if let observer = controller as? WorkbenchSizeTransitionObserver.Controller { return observer.gate }
+            for child in controller.children {
+                if let gate = transitionGate(in: child) { return gate }
+            }
+            return nil
+        }
+
+        for (size, stage) in turns {
+            if delayedNavigation {
+                // UIKit 先按新窗口尺寸布局旧导航，结束转场后才允许切换容器。
+                let gate = try XCTUnwrap(transitionGate(in: host))
+                XCTAssertTrue(gate.hostView?.window === window)
+                let finish = gate.sizeTransitionWillBegin()
+                let intermediate = try await settled(size, "切换前" + stage, sidebar: false)
+                XCTAssertEqual(observed?.mode, .readingHistory)
+                XCTAssertGreaterThan(distanceFromBottom(intermediate), 120)
+                if liveDuringResize && size == narrow {
+                    let appended = "转向期间到来的新回复"
+                    let metadata = AgentEventMetadata(
+                        seq: 1, sessionID: session.id, turnID: "turn-0", itemID: "live-suffix",
+                        messageID: "stream-update", clientMessageID: nil, revision: 1, createdAt: Date()
+                    )
+                    store.conversationStore.applyAssistantDelta(
+                        AgentDelta(text: appended, role: .assistant, kind: .message),
+                        metadata: metadata, fallbackSessionID: session.id
+                    )
+                    let updated = try await settled(size, "转屏中追加消息", sidebar: false)
+                    XCTAssertTrue(updated === intermediate)
+                    XCTAssertEqual(store.conversationStore.messages(for: session.id).last?.content, appended)
+                }
+                finish()
+            }
+            let current = try await settled(size, stage)
+            if mini, size == narrow {
+                XCTAssertGreaterThan(current.contentSize.height, wideHeight * 1.3, "竖屏每段应由一行折为两行")
+            }
+            if fitsPortrait, size == narrow {
+                let area = current.bounds.inset(by: current.adjustedContentInset)
+                XCTAssertLessThanOrEqual(current.contentSize.height, area.height)
+                XCTAssertEqual(observed?.mode, .readingHistory)
+                XCTAssertTrue(current === list)
+                XCTAssertNotNil(markerY(in: current))
+                if returnInPortrait {
+                    let action = try XCTUnwrap(button(), "整篇可见时也能明确回底")
+                    XCTAssertTrue(action.accessibilityActivate())
+                    let returned = try await settled(narrow, "竖屏主动回底")
+                    checkTail(returned, "竖屏主动回底")
+                }
+            } else if reading, !returnInPortrait {
+                checkReading(current, stage)
+                if let originalLineY, !mini || size == wide {
+                    let lineY = try XCTUnwrap(markerY(in: current)) - current.bounds.inset(by: current.adjustedContentInset).minY
+                    XCTAssertEqual(lineY, originalLineY, accuracy: 3, stage)
+                }
+            } else {
+                checkTail(current, stage)
+            }
+        }
+        if reading, !returnInPortrait {
+            let action = try XCTUnwrap(button(), "回横后应仍可主动返回末尾")
+            XCTAssertTrue(action.accessibilityActivate())
+            let returned = try await settled(wide, "主动回底")
+            checkTail(returned, "主动回底")
+        }
+    }
+}

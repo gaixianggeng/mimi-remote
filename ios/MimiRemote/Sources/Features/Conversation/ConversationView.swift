@@ -7,6 +7,125 @@ struct TaskNotificationOffer {
 
 extension EnvironmentValues {
     @Entry var taskNotificationOffer: TaskNotificationOffer? = nil
+    @Entry var padComposerKeyboard: PadComposerKeyboard? = nil
+    @Entry var padComposerEditorLimit: CGFloat? = nil
+}
+
+enum ConversationKeyboardAvoidance {
+    case system, padComposer, desktopQueue
+
+    static func resolve(isPad: Bool, usesPhoneChrome: Bool, hasDesktopQueue: Bool) -> Self {
+        if usesPhoneChrome { return .system }
+        if hasDesktopQueue { return .desktopQueue }
+        return isPad ? .padComposer : .system
+    }
+
+    func handlesKeyboard(editing: Bool) -> Bool {
+        self == .desktopQueue || (self == .padComposer && editing)
+    }
+}
+
+@MainActor
+@Observable
+final class PadComposerKeyboard {
+    private(set) var owner: UUID?
+    private(set) var dockedTop: CGFloat?
+
+    func setEditing(_ editing: Bool, for id: UUID) {
+        guard editing != (owner == id) else { return }
+        owner = editing ? id : nil
+    }
+
+    func updateDockedTop(_ top: CGFloat?) {
+        guard dockedTop != top else { return }
+        dockedTop = top
+    }
+
+    func visibleHeight(from top: CGFloat) -> CGFloat? {
+        guard owner != nil, let dockedTop, dockedTop > top else { return nil }
+        return dockedTop - top
+    }
+
+    func padding(detailBottom: CGFloat) -> CGFloat {
+        guard let dockedTop else { return 0 }
+        // 旋转后导航栈的底边可能越出窗口。沿详情的实际底边避让到键盘顶边，
+        // 不能假定详情始终贴着底部安全区，再固定加一次键盘高度。
+        return max(0, detailBottom - dockedTop)
+    }
+}
+
+// 跨过 860pt 时两棵导航树都会重建。窗口监听必须早于编辑器挂载，并在换树期间继续接收键盘帧。
+// 外层只监听窗口，不干预搜索框和其他页面的系统键盘避让。
+struct PadComposerKeyboardScope: ViewModifier {
+    @State private var keyboard = PadComposerKeyboard()
+
+    func body(content: Content) -> some View {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad && !ProcessInfo.processInfo.isMacCatalystApp
+        content
+            .environment(\.padComposerKeyboard, isPad ? keyboard : nil)
+            .background {
+                if isPad {
+                    ConversationKeyboardReader { _, top in
+                        keyboard.updateDockedTop(top)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+// 同一轮布局内测量底栏和编辑区，差值包含额度、工具行、间距和可选的额外操作。
+// 不能把上轮的文本高度从本轮底栏里减掉，否则会在换行时反复撑开和收缩。
+struct PadComposerHeights: PreferenceKey, Equatable {
+    var bar: CGFloat = 0
+    var editor: CGFloat = 0
+
+    static let defaultValue = Self()
+
+    static func reduce(value: inout Self, nextValue: () -> Self) {
+        let next = nextValue()
+        value.bar = max(value.bar, next.bar)
+        value.editor = max(value.editor, next.editor)
+    }
+}
+
+// 在底栏内读取键盘位置，交互拖动时不反复计算整棵会话树。
+private struct PadComposerKeyboardPadding: ViewModifier {
+    @Environment(\.padComposerKeyboard) private var keyboard
+    @State private var controlsHeight: CGFloat = 0
+    let timelineTop: CGFloat
+    let detailBottom: CGFloat?
+
+    func body(content: Content) -> some View {
+        let padding = detailBottom.flatMap { keyboard?.padding(detailBottom: $0) }
+        let editorLimit = detailBottom.flatMap { _ in
+            keyboard?.visibleHeight(from: timelineTop).map { available in
+                // 通常给两行消息和时间留出空间。mini 横屏显示额度行时，两区平分剩余高度，
+                // 让第三行草稿仍能完整显示，继续输入才在编辑器内滚动。
+                let remaining = max(0, available - controlsHeight)
+                let readingHeight = min(remaining / 2, 2 * ConversationMetrics.hitTarget + 12)
+                return remaining - readingHeight
+            }
+        }
+        content
+            .environment(\.padComposerEditorLimit, editorLimit)
+            .background {
+                if keyboard != nil {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: PadComposerHeights.self, value: .init(bar: proxy.size.height))
+                    }
+                }
+            }
+            .onPreferenceChange(PadComposerHeights.self) { heights in
+                guard heights.editor > 0, heights.bar >= heights.editor else { return }
+                let controls = heights.bar - heights.editor
+                if abs(controlsHeight - controls) > 0.5 {
+                    controlsHeight = controls
+                }
+            }
+            .padding(.bottom, padding ?? 0)
+    }
 }
 
 struct ConversationView: View {
@@ -32,6 +151,8 @@ struct ConversationView: View {
     // 内容真实排版宽度才是唯一可信来源，提案算术只用于测量到达前的首帧。
     @State private var measuredContentWidth: CGFloat?
     @State private var measuredTopStatusHeight: CGFloat = 0
+    @Environment(\.padComposerKeyboard) private var padKeyboard
+    @State private var padEditorID = UUID()
     @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var htmlPreviews = ConversationHTMLPreviews()
     @StateObject private var a2uiController = A2UIConversationController()
@@ -48,6 +169,12 @@ struct ConversationView: View {
     var body: some View {
         let _ = hostConnectionSnapshot
         let tokens = themeStore.tokens(for: colorScheme)
+        let keyboard = ConversationKeyboardAvoidance.resolve(
+            isPad: padKeyboard != nil,
+            usesPhoneChrome: phoneKeyboardVisible != nil,
+            hasDesktopQueue: sessionStore.selectedWriterConflictLease != nil
+        )
+        let isPadComposerEditing = keyboard == .padComposer && padKeyboard?.owner == padEditorID
         let draftCheckRequest = draftRuntimeCheckTaskID
         let draftRuntimeState = resolvedLocalDraftRuntimeCheckState(for: draftCheckRequest)
         let model = ConversationScreenModel(
@@ -100,6 +227,7 @@ struct ConversationView: View {
                     .zIndex(1)
                 ConversationTimelineView(
                     layout: layout,
+                    padComposerKeyboard: isPadComposerEditing ? padKeyboard : nil,
                     // 顶部 underlap 只由辅助功能偏好决定；WebSocket 错误、额度提示等
                     // 瞬态业务状态不得切换 List 的 safe-area 几何，否则材质会消失并跳动。
                     allowsTopUnderlap: Self.shouldAllowTopUnderlap(
@@ -161,7 +289,10 @@ struct ConversationView: View {
                         } else {
                             let composer = ComposerView(
                                 availableWidth: composerWidth,
-                                initialGoalStatusExpanded: initialGoalStatusExpanded
+                                initialGoalStatusExpanded: initialGoalStatusExpanded,
+                                onPadEditingChange: keyboard == .padComposer ? {
+                                    padKeyboard?.setEditing($0, for: padEditorID)
+                                } : nil
                             )
                             .environment(\.phoneConversationAvailableHeight, phoneAvailableDetailHeight)
                             if let batch = sessionStore.selectedDesktopRecovery {
@@ -202,6 +333,10 @@ struct ConversationView: View {
                     )
                 }
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
+                .modifier(PadComposerKeyboardPadding(
+                    timelineTop: proxy.frame(in: .global).minY + (hasTopStatusStrip ? measuredTopStatusHeight : 0),
+                    detailBottom: isPadComposerEditing ? proxy.frame(in: .global).maxY : nil
+                ))
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
             .background {
@@ -277,9 +412,8 @@ struct ConversationView: View {
                     .environmentObject(themeStore)
             }
         }
-        // iPad 上切换会话后 SwiftUI 有时残留上一次的键盘高度，也可能只避开快捷栏。
-        // 电脑执行输入框用当前窗口的停靠键盘范围避让，列表与回到底部按钮共享同一底边。
-        .ignoresSafeArea(.keyboard, edges: usesDesktopKeyboardInset ? .bottom : [])
+        // iPad 旋转后系统可能沿用旧窗口高度。输入区独占避让时，时间线与回到底部按钮共用它的底边。
+        .ignoresSafeArea(.keyboard, edges: keyboard.handlesKeyboard(editing: isPadComposerEditing) ? .bottom : [])
     }
 
     private func recoveryButton(_ batch: DesktopRecoveryBatch) -> some View {
@@ -290,10 +424,6 @@ struct ConversationView: View {
         .buttonStyle(.bordered)
         .tint(themeStore.tokens(for: colorScheme).accentText)
         .accessibilityIdentifier("desktopRecovery.reopen")
-    }
-
-    private var usesDesktopKeyboardInset: Bool {
-        phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil
     }
 
     private var draftRuntimeCheckTaskID: NewSessionRuntimeCheckRequest? {

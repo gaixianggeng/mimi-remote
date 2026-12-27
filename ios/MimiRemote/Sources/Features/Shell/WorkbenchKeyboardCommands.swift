@@ -33,11 +33,17 @@ final class WorkbenchSidebarShortcutCache {
         let members: MemberActivityGroups
     }
 
+    struct Snapshot {
+        let sections: [SessionSidebarSection]
+        let workspaceCounts: [String: Int]
+        let shortcuts: [WorkbenchCommandActions.SidebarShortcut]
+    }
+
     private struct Entry {
         let key: Key
         let computedAt: Date
         let nextTransition: Date
-        let shortcuts: [WorkbenchCommandActions.SidebarShortcut]
+        let snapshot: Snapshot
     }
 
     private var entry: Entry?
@@ -50,6 +56,15 @@ final class WorkbenchSidebarShortcutCache {
         monitorSections: () -> [SessionSidebarSection]
     ) -> [WorkbenchCommandActions.SidebarShortcut] {
         guard !layout.usesPhoneIntegratedBottomChrome, hasConfiguredHost else { return [] }
+        return snapshot(sessionStore: sessionStore, now: now, monitorSections: monitorSections).shortcuts
+    }
+
+    /// 侧栏、提醒和快捷键共享一次分组。只保留当前快照，时间回拨和到期都重新计算。
+    func snapshot(
+        sessionStore: SessionStore,
+        now: Date,
+        monitorSections: () -> [SessionSidebarSection]
+    ) -> Snapshot {
         let library = sessionStore.sessionLibraryProjectionRevisionSnapshot()
         let key = Key(
             storeID: ObjectIdentifier(sessionStore),
@@ -59,14 +74,16 @@ final class WorkbenchSidebarShortcutCache {
             members: sessionStore.appStore.memberIndex.groups
         )
         if let entry, entry.key == key, entry.computedAt <= now, now < entry.nextTransition {
-            return entry.shortcuts
+            return entry.snapshot
         }
-        let buckets = WideSidebarPolicy.splitDutyAndRecent(sections: monitorSections())
+        let sections = monitorSections()
+        let buckets = WideSidebarPolicy.splitDutyAndRecent(sections: sections)
         let result = (buckets.dutyRows + buckets.recentRows).prefix(9).map { row in
             WorkbenchCommandActions.SidebarShortcut(id: row.id, title: row.session.title)
         }
+        let opened = sessionStore.openedWorkspaceSessionLibrarySessions
         let nextAttentionExpiry = SessionAttentionPolicy.nextExpiry(
-            in: sessionStore.openedWorkspaceSessionLibrarySessions,
+            in: opened,
             // 失败会话在到期时刻仍可见，下一次读取才能移到「最近」。
             now: Date(timeIntervalSinceReferenceDate: now.timeIntervalSinceReferenceDate.nextDown)
         )
@@ -75,13 +92,19 @@ final class WorkbenchSidebarShortcutCache {
             let expiry = date.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow)
             return expiry >= now ? expiry : nil
         }.min()
+        // 使用目录确认后的归属计数，不把未确认的全局记录计入具体工作区。
+        var workspaceCounts: [String: Int] = [:]
+        for session in opened {
+            workspaceCounts[session.projectID, default: 0] += 1
+        }
+        let snapshot = Snapshot(sections: sections, workspaceCounts: workspaceCounts, shortcuts: result)
         entry = Entry(
             key: key,
             computedAt: now,
             nextTransition: min(nextAttentionExpiry ?? .distantFuture, nextCompletionTransition ?? .distantFuture),
-            shortcuts: result
+            snapshot: snapshot
         )
-        return result
+        return snapshot
     }
 }
 
