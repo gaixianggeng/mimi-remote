@@ -21,6 +21,8 @@ struct ConversationTimelineView: View {
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
+    @Environment(\.timelineLayoutHandoff) private var timelineLayoutHandoff
+    @Environment(\.workbenchHasCompactTabBar) private var usesCompactNavigation
     @Environment(\.locale) private var locale
     @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
     @Environment(\.openSubagentSession) private var openSubagentSession
@@ -37,6 +39,7 @@ struct ConversationTimelineView: View {
     @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
+    let padComposerKeyboard: PadComposerKeyboard?
     let explicitSessionID: SessionID?
     let allowsTopUnderlap: Bool
     let deepensTopScrollEdge: Bool
@@ -72,6 +75,7 @@ struct ConversationTimelineView: View {
 
     init(
         layout: ConversationLayout,
+        padComposerKeyboard: PadComposerKeyboard? = nil,
         sessionID: SessionID? = nil,
         allowsTopUnderlap: Bool = false,
         deepensTopScrollEdge: Bool = false,
@@ -82,6 +86,7 @@ struct ConversationTimelineView: View {
         onReconnectDraftHost: (() async -> Void)? = nil
     ) {
         self.layout = layout
+        self.padComposerKeyboard = padComposerKeyboard
         explicitSessionID = sessionID
         self.allowsTopUnderlap = allowsTopUnderlap
         self.deepensTopScrollEdge = deepensTopScrollEdge
@@ -241,6 +246,7 @@ struct ConversationTimelineView: View {
                         bottom: proxy.safeAreaInsets.bottom,
                         right: 0
                     ),
+                    visibleBottomInWindow: padComposerKeyboard?.dockedTop == nil ? nil : proxy.frame(in: .global).maxY,
                     environment: environmentBridge,
                     environmentToken: environmentToken,
                     canvasColor: UIColor(tokens.conversationCanvasBackground),
@@ -1049,6 +1055,12 @@ struct ConversationTimelineView: View {
                 presentedCanLoadEarlierHistory = nextCanLoadEarlier
             }
             return
+        }
+        if explicitSessionID == nil, isPhoneDetailActive, !snapshot.rows.isEmpty {
+            timelineLayoutHandoff?.attach(
+                scrollController, snapshot: snapshot, lease: sessionStore.currentSelectionLease(),
+                versions: source.versions, compact: usesCompactNavigation
+            )
         }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()

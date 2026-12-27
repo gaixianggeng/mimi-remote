@@ -16,6 +16,7 @@ final class WorkbenchLayoutModeCommitGate {
     typealias Scheduler = (@escaping @MainActor () -> Void) -> Void
 
     let composerHandoff = ComposerLayoutHandoff()
+    let timelineHandoff = TimelineLayoutHandoff()
     private let schedule: Scheduler
     /// 观察者控制器的视图，用来找到所在窗口。
     weak var hostView: UIView?
@@ -47,6 +48,7 @@ final class WorkbenchLayoutModeCommitGate {
 
     /// 返回过渡结束时调用的闭包；重复调用只生效一次。
     func sizeTransitionWillBegin() -> () -> Void {
+        if activeSizeTransitions == 0 { timelineHandoff.beginSizeTransition() }
         activeSizeTransitions += 1
         var didEnd = false
         return { [weak self] in
@@ -68,10 +70,117 @@ final class WorkbenchLayoutModeCommitGate {
 
     private func flushIfIdle() {
         // 候选列表属于正在输入的 UITextView，不能靠复制拼音到另一个编辑器来恢复。
-        guard activeSizeTransitions == 0, let commit = pendingCommit,
-              !composerHandoff.hasActiveComposition else { return }
-        pendingCommit = nil
-        commit()
+        guard activeSizeTransitions == 0 else { return }
+        if let commit = pendingCommit {
+            guard !composerHandoff.hasActiveComposition else { return }
+            pendingCommit = nil
+            commit()
+        }
+        if activeSizeTransitions == 0 { timelineHandoff.endSizeTransition() }
+    }
+}
+
+/// 导航容器切换时，只把当前工作台的阅读位置交给同一台电脑上的同一会话。
+@MainActor
+final class TimelineLayoutHandoff {
+    private struct ReadingContext: Equatable {
+        let lease: SessionSelectionLease
+        let lifetime: UInt64
+        let localSubmission: UInt64
+    }
+
+    private struct RenderedTimeline {
+        weak var controller: ConversationTimelineScrollController?
+        let epoch: Int
+        let compact: Bool
+        var context: ReadingContext
+
+        @MainActor var isVisible: Bool {
+            guard let list = controller?.viewport.scrollView, let window = list.window,
+                  list.convert(list.bounds, to: window).intersects(window.bounds) else { return false }
+            var ancestor: UIView? = list
+            while let view = ancestor {
+                guard !view.isHidden, view.alpha > 0.01 else { return false }
+                ancestor = view.superview
+            }
+            return true
+        }
+    }
+
+    private var rendered: [RenderedTimeline] = []
+    private var pending: (
+        position: ConversationTimelineScrollController.ReadingPosition,
+        source: RenderedTimeline, capturedAt: Date, id: UUID
+    )?
+
+    func beginSizeTransition() {
+        for item in rendered where item.isVisible {
+            item.controller?.rememberReadingBeforeResize()
+        }
+    }
+
+    func endSizeTransition() {
+        for item in rendered { item.controller?.finishResize() }
+    }
+
+    func capture(lease: SessionSelectionLease, now: Date = Date()) {
+        pending = nil
+        // 从紧凑导航切回侧栏时，SwiftUI 还可能创建一份短命的过渡列表。
+        // 最后注册的未必是用户正在看的那份。只认当前窗口中可见且唯一的列表。
+        let candidates = rendered.filter { $0.context.lease == lease && $0.isVisible }
+        guard candidates.count == 1, let source = candidates.first,
+              let position = source.controller?.readingPositionForLayoutChange(),
+              position.scope.sessionID == lease.sessionID,
+              position.scope.profileID == lease.hostScope.profileID else { return }
+        pending = (position, source, now, UUID())
+    }
+
+    func attach(
+        _ controller: ConversationTimelineScrollController, snapshot: ConversationTimelineSnapshot,
+        lease: SessionSelectionLease, versions: ConversationTimelineSourceVersions,
+        compact: Bool, now: Date = Date()
+    ) {
+        // 新树的首轮投影也会报告早先的发送。只让换树期间的新发送覆盖原阅读位置。
+        let context = ReadingContext(
+            lease: lease, lifetime: versions.lifetime, localSubmission: versions.localSubmission
+        )
+        rendered.removeAll { $0.controller == nil || $0.controller?.epoch != $0.epoch }
+        if let index = rendered.firstIndex(where: { $0.controller === controller }) {
+            if rendered[index].context != context { controller.forgetReadingBeforeResize() }
+            rendered[index].context = context
+            return
+        }
+        rendered.append(RenderedTimeline(
+            controller: controller, epoch: controller.epoch, compact: compact, context: context
+        ))
+        guard let saved = pending else { return }
+        guard saved.source.context == context,
+              (0...ComposerLayoutHandoff.restoreWindow).contains(now.timeIntervalSince(saved.capturedAt)) else {
+            pending = nil
+            return
+        }
+        guard saved.source.compact != compact else { return }
+        if let source = saved.source.controller, source.epoch == saved.source.epoch,
+           source.mode == .followingTail || source.isInteracting {
+            pending = nil
+            return
+        }
+        // 过渡列表也会收到首屏投影。只有绑定滚动视图才算完成交接。
+        controller.resumeLayoutReading(saved.position, in: snapshot) { [weak self, id = saved.id] in
+            guard self?.pending?.id == id else { return }
+            self?.pending = nil
+        }
+    }
+}
+
+private struct TimelineLayoutHandoffKey: EnvironmentKey {
+    static let defaultValue: TimelineLayoutHandoff? = nil
+}
+
+extension EnvironmentValues {
+    var timelineLayoutHandoff: TimelineLayoutHandoff? {
+        get { self[TimelineLayoutHandoffKey.self] }
+        set { self[TimelineLayoutHandoffKey.self] = newValue }
     }
 }
 

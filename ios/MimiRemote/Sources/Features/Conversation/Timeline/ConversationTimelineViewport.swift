@@ -14,6 +14,7 @@ final class ConversationTimelineViewport {
         fileprivate var paragraph: Paragraph?
 
         var hasReadingLine: Bool { paragraph?.line != nil }
+        @MainActor var readingLineY: CGFloat? { paragraph?.line?.screenY }
     }
 
     fileprivate struct Paragraph {
@@ -29,7 +30,7 @@ final class ConversationTimelineViewport {
     fileprivate final class ReadingLine {
         private let context: String
         private let characterOffset: Int
-        private let screenY: CGFloat
+        let screenY: CGFloat
         private weak var resolvedView: MessageTextView?
 
         // 同一轮布局会多次问询偏移。每个文本视图只在正文或排版宽度改变后重新匹配。
@@ -273,8 +274,11 @@ final class ConversationTimelineViewport {
         }
     }
 
-    func captureVisibleAnchor(preferText: Bool = false) -> Anchor? {
-        releaseAnchor()
+    func captureVisibleAnchor(
+        preferText: Bool = false, preferredLineY: CGFloat? = nil, retaining: Bool = true
+    ) -> Anchor? {
+        // 旋转前的预读只取一个快照，不结束原列表尚在进行的历史补页。
+        if retaining { releaseAnchor() }
         guard let scrollView else { return nil }
         // 避免读取到 contentOffset 已变但 cell frame 尚未同步更新的中间态坐标。
         if !isUserScrolling, scrollView.window != nil {
@@ -312,7 +316,9 @@ final class ConversationTimelineViewport {
         }
         guard !candidates.isEmpty else { return nil }
         var anchor = Anchor(candidates: candidates)
-        if preferText, let paragraph = visibleParagraph(in: visibleFrame, candidates: candidates) {
+        if preferText, let paragraph = visibleParagraph(
+            in: visibleFrame, candidates: candidates, preferredLineY: preferredLineY
+        ) {
             anchor.paragraph = paragraph
             // 行被回收时按正文所属的消息定位，不能用屏幕上方仅剩一点的超长上一行。
             if let index = anchor.candidates.firstIndex(where: { $0.id == paragraph.messageID }), index > 0 {
@@ -320,7 +326,7 @@ final class ConversationTimelineViewport {
             }
         }
         // 补齐可能删除摘要或暂时把首个候选移出屏幕，保留其他可见消息作为退路。
-        retainedIDs = Set(candidates.map(\.id))
+        if retaining { retainedIDs = Set(candidates.map(\.id)) }
 #if DEBUG
         let first = anchor.candidates[0]
         Self.testingSelectionObserver?(first.id, first.frame)
@@ -331,10 +337,17 @@ final class ConversationTimelineViewport {
     // 图片可能在一条跨屏回复的中间展开。只在建锚时检查屏内的原生行，不扫描历史。
     private func visibleParagraph(
         in area: CGRect,
-        candidates: [(id: UUID, frame: CGRect)]
+        candidates: [(id: UUID, frame: CGRect)],
+        preferredLineY: CGFloat?
     ) -> Paragraph? {
-        // 避免只剩一行边缘的旧段落压过正在阅读的正文。
-        let readingY = area.minY + area.height / 3
+        // 转回时从交接过来的那一行内取样，不沿用上一份文本视图或缓存。
+        // 若这行已经移出视口，就按当前可见区域重新选择正文。
+        let readingY: CGFloat
+        if let preferredLineY, (area.minY..<area.maxY).contains(preferredLineY + 1) {
+            readingY = preferredLineY + 1
+        } else {
+            readingY = area.minY + area.height / 3
+        }
         var closest = CGFloat.infinity
         var best: Paragraph?
         var siblings: [MessageTextView] = []
